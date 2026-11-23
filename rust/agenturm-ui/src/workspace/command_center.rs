@@ -122,7 +122,12 @@ pub(super) fn draw(
     pending: bool,
     message: Option<&str>,
 ) {
-    let area = frame.area();
+    let full = frame.area();
+    let area = if full.width >= 80 {
+        full.inner(ratatui::layout::Margin::new(1, 0))
+    } else {
+        full
+    };
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         frame.render_widget(
             Paragraph::new("Terminal too small · widen the window"),
@@ -139,6 +144,14 @@ pub(super) fn draw(
         Constraint::Length(3),
     ])
     .areas(area);
+    let [identity, appearance] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(17)]).areas(brand);
+    frame.render_widget(
+        Paragraph::new("F2 Themes")
+            .right_aligned()
+            .style(label_style()),
+        appearance,
+    );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(" Agenturm command center", heading_style()),
@@ -147,9 +160,12 @@ pub(super) fn draw(
                 label_style(),
             ),
         ])),
-        brand,
+        identity,
     );
-    frame.render_widget(Paragraph::new(lines).style(surface(SURFACE)), filters);
+    frame.render_widget(
+        Paragraph::new(lines).style(surface(theme::palette().surface)),
+        filters,
+    );
     let navigation_text = if agents.editing || !agents.search.is_empty() {
         format!(
             " / {}{}",
@@ -170,7 +186,8 @@ pub(super) fn draw(
     );
     if agents.help {
         let help = format!(
-            "{}\n{} · H live Host · U Usage\nTab / Shift+Tab Status filter · / Search · a Reset\nCtrl+F Investigate retained evidence\nEnter Inspect · Esc Back · Ctrl+R / V Review · P Prompts\nX Mark request seen · v Capture availability\nG Group project/source/none · f Tree/flat · o Sort\n←/→ Collapse/expand · p Pause · Y To review\nAlt+↑/↓ Parent/child · Alt+→ Needs attention\n[ Newer · ] Show more · l Latest · R Refresh\nb Tasks · w Workflow · c Copy · x Export · q Quit",
+            "{}\n{} · H live Host · U Usage\nTab / Shift+Tab Status filter · / Search · a Reset\nCtrl+F Investigate retained evidence\nEnter Inspect · Esc Back · Ctrl+R / V Review · P Prompts\nX Mark request seen · v Capture availability\nF2 Themes · Ctrl+P Appearance
+G Group project/source/none · f Tree/flat · o Sort\n←/→ Collapse/expand · p Pause · Y To review\nAlt+↑/↓ Parent/child · Alt+→ Needs attention\n[ Newer · ] Show more · l Latest · R Refresh\nb Tasks · w Workflow · c Copy · x Export · q Quit",
             keymap::navigation_hints(&keymap::NAVIGATION[..5]),
             keymap::navigation_hints(&keymap::NAVIGATION[5..])
         );
@@ -240,11 +257,15 @@ pub(super) fn draw(
             "{indent}{marker} {}",
             visible_text(row.task_title.as_deref().unwrap_or("Untitled session"))
         );
-        rows.push(Row::new([
-            roster_cell(&text, task_width),
-            status(row).into(),
-            age(row.updated_at_unix_ns),
-        ]));
+        let state = status(row);
+        rows.push(
+            Row::new([
+                ratatui::widgets::Cell::from(roster_cell(&text, task_width)),
+                ratatui::widgets::Cell::from(state).style(theme::status(state)),
+                ratatui::widgets::Cell::from(age(row.updated_at_unix_ns)).style(theme::muted()),
+            ])
+            .style(theme::row(position)),
+        );
     }
     let has_more = agents
         .catalog
