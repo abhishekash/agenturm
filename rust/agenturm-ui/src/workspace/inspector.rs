@@ -11,7 +11,6 @@ use super::command_center;
 use super::{RecordedSession, SessionView, age};
 use crate::{MIN_HEIGHT, MIN_WIDTH, keymap, label_style, selection_style, theme, visible_text};
 use ratatui::Frame;
-use ratatui::buffer::CellWidth;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -118,42 +117,16 @@ pub(super) fn draw(
         return;
     }
     let [head, tabs, body, footer] = Layout::vertical([
-        Constraint::Length(2),
+        Constraint::Length(3),
         Constraint::Length(1),
         Constraint::Min(1),
         Constraint::Length(3),
     ])
     .areas(area);
 
-    let name = visible_text(&command_center::name(session));
-    let project = project_label(session);
-    let state_label = session.state.as_deref().unwrap_or("unknown");
-    let mut context = format!(
-        " {} · {} · recorded {} · {}",
-        visible_text(session.provider_label()),
-        visible_text(&project),
-        visible_text(state_label),
-        age(session.updated_at_unix_ns),
-    );
-    if let Some(worker) = session.worker_id.as_deref() {
-        context.push_str(&format!(" · worker {}", visible_text(worker)));
-    }
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                format!(" Agenturm · {name}"),
-                theme::foreground(theme::palette().text).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("   {context}"),
-                if context.cell_width() + name.cell_width() + 14 <= area.width {
-                    label_style()
-                } else {
-                    theme::muted()
-                },
-            ),
-        ]))
-        .block(Block::default().borders(Borders::BOTTOM)),
+        Paragraph::new(inspector_heading(session, area.width))
+            .block(Block::default().borders(Borders::BOTTOM)),
         head,
     );
 
@@ -263,29 +236,15 @@ pub(super) fn draw_prompts(
         return;
     }
     let [head, tabs, body, footer] = Layout::vertical([
-        Constraint::Length(2),
+        Constraint::Length(3),
         Constraint::Length(1),
         Constraint::Min(1),
         Constraint::Length(3),
     ])
     .areas(area);
-    let name = visible_text(&command_center::name(session));
-    let context = format!(
-        " {} · {} · recorded {} · {}",
-        visible_text(session.provider_label()),
-        visible_text(&project_label(session)),
-        visible_text(session.state.as_deref().unwrap_or("unknown")),
-        age(session.updated_at_unix_ns),
-    );
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                format!(" Agenturm · {name}"),
-                theme::foreground(theme::palette().text).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("   {context}"), label_style()),
-        ]))
-        .block(Block::default().borders(Borders::BOTTOM)),
+        Paragraph::new(inspector_heading(session, area.width))
+            .block(Block::default().borders(Borders::BOTTOM)),
         head,
     );
     let mut line = Vec::new();
@@ -319,6 +278,35 @@ pub(super) fn draw_prompts(
         navigator.hints_for(area.width)
     )));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), footer);
+}
+
+/// Keep the task title and session context on separate visible rows. The
+/// previous single-line header let a long title push the provider, project,
+/// recorded state, and update age entirely beyond the right edge—especially in
+/// the 60-column layout. Put status and age first on narrow terminals so they
+/// remain visible when project names are clipped.
+fn inspector_heading(session: &RecordedSession, width: u16) -> Vec<Line<'static>> {
+    let name = visible_text(&command_center::name(session));
+    let provider = visible_text(session.provider_label());
+    let project = visible_text(&project_label(session));
+    let state = visible_text(session.state.as_deref().unwrap_or("unknown"));
+    let updated = age(session.updated_at_unix_ns);
+    let context = if width < 100 {
+        format!(" {state} · updated {updated} · {provider} · {project}")
+    } else {
+        let mut context = format!(" {provider} · {project} · recorded {state} · {updated}");
+        if let Some(worker) = session.worker_id.as_deref() {
+            context.push_str(&format!(" · worker {}", visible_text(worker)));
+        }
+        context
+    };
+    vec![
+        Line::styled(
+            format!(" Agenturm · {name}"),
+            theme::foreground(theme::palette().text).add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(context, label_style()),
+    ]
 }
 
 fn project_label(session: &RecordedSession) -> String {
