@@ -82,10 +82,11 @@ pub use workspace_ledger::{
     ApprovedTaskDraft, ApprovedTaskSource, DesktopAttentionRequest, LegacyActivityId,
     LegacyDesktopAttentionRequest, LegacyTaskOccurrence, LegacyTaskOccurrenceAuthority,
     LegacyTaskScope, LegacyTaskSourceProof, MAX_WORKSPACE_GIT_DIFF_BYTES, MAX_WORKSPACE_PAGE_SIZE,
-    SavedHandoff, SavedTask, SavedTaskDecision, TaskBrief, TaskBriefUpdate, TaskDecisionInput,
-    TaskDecisionKind, TaskDraftApproval, TaskHandoff, TaskSourceProof, WorkflowAlertCandidate,
-    WorkflowDeliveryAttempt, WorkflowNotificationRead, WorkspaceAnchor, WorkspaceError,
-    WorkspaceGitDiff, WorkspaceGitSnapshot, WorkspaceHistory, WorkspaceLedger, WorkspacePage,
+    SavedHandoff, SavedTask, SavedTaskDecision, SavedTaskListItem, TaskBrief, TaskBriefUpdate,
+    TaskDecisionInput, TaskDecisionKind, TaskDraftApproval, TaskHandoff, TaskSourceProof,
+    WorkflowAlertCandidate, WorkflowDeliveryAttempt, WorkflowNotificationRead, WorkspaceAnchor,
+    WorkspaceError, WorkspaceGitDiff, WorkspaceGitSnapshot, WorkspaceHistory, WorkspaceLedger,
+    WorkspacePage,
 };
 
 use agenturm_kernel::ReadSnapshot;

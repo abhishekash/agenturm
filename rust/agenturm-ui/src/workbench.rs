@@ -39,6 +39,7 @@ pub struct TaskEntry {
     pub id: u64,
     pub revision: u64,
     pub anchor: Option<WorkAnchor>,
+    pub link_count: u64,
     pub title: String,
     pub note: String,
     pub completed: bool,
@@ -2669,8 +2670,9 @@ impl Workbench {
                     })
                     .map(|item| {
                         format!(
-                            "{}  {}",
+                            "{} · {} links · {}",
                             if item.completed { "Done" } else { "Open" },
+                            item.link_count,
                             item.title
                         )
                     })
@@ -2935,10 +2937,12 @@ fn draw_footer(frame: &mut Frame, area: Rect, keys: &str, pending: bool, status:
 }
 
 fn task_details(task: &TaskEntry) -> Vec<Line<'static>> {
-    let mut details = task
-        .anchor
-        .as_ref()
-        .map_or_else(|| vec![Line::from("Unlinked task")], anchor_details);
+    let mut details = vec![Line::from(format!("Links · {}", task.link_count))];
+    details.extend(
+        task.anchor
+            .as_ref()
+            .map_or_else(|| vec![Line::from("Unlinked task")], anchor_details),
+    );
     details.extend(task.note.lines().map(|line| Line::from(visible_text(line))));
     details
 }
@@ -3061,6 +3065,7 @@ mod tests {
                         worker: None,
                         turn: None,
                     }),
+                    link_count: 1,
                     title: "Payments API follow-up".into(),
                     note: "check retries".into(),
                     completed: false,
@@ -3069,6 +3074,7 @@ mod tests {
                     id: 2,
                     revision: 8,
                     anchor: None,
+                    link_count: 0,
                     title: "Agenturm docs".into(),
                     note: String::new(),
                     completed: false,

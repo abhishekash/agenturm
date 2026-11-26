@@ -791,18 +791,21 @@ fn string(error: impl std::fmt::Display) -> String {
 }
 
 fn tasks(ledger: &WorkspaceLedger, before: Option<u64>) -> Result<WorkResult, String> {
-    let page = ledger.list_tasks(WORK_PAGE_SIZE, before).map_err(string)?;
+    let page = ledger
+        .list_tasks_with_link_counts(WORK_PAGE_SIZE, before)
+        .map_err(string)?;
     Ok(WorkResult::Tasks {
         items: page
             .items
             .into_iter()
-            .map(|task| TaskEntry {
-                id: task.id,
-                revision: task.revision,
-                anchor: task.anchor.map(from_store),
-                title: task.title,
-                note: task.note,
-                completed: task.completed,
+            .map(|item| TaskEntry {
+                id: item.task.id,
+                revision: item.task.revision,
+                anchor: item.task.anchor.map(from_store),
+                link_count: item.link_count,
+                title: item.task.title,
+                note: item.task.note,
+                completed: item.task.completed,
             })
             .collect(),
         older: page.next_before,

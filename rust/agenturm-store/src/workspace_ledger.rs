@@ -60,6 +60,14 @@ pub struct SavedTask {
     pub workspace_directory: Option<String>,
 }
 
+/// A task row for operator-facing lists. The count contains only retained
+/// workspace links and does not expose linked observation content.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SavedTaskListItem {
+    pub task: SavedTask,
+    pub link_count: u64,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskBrief {
@@ -503,6 +511,50 @@ impl WorkspaceLedger {
         before: Option<u64>,
     ) -> Result<WorkspacePage<SavedTask>> {
         self.list_tasks_including_archived(limit, before, false)
+    }
+
+    /// Lists current tasks with an exact linked-run count for the cockpit.
+    /// The bounded list reads metadata only; it never loads linked evidence.
+    pub fn list_tasks_with_link_counts(
+        &self,
+        limit: usize,
+        before: Option<u64>,
+    ) -> Result<WorkspacePage<SavedTaskListItem>> {
+        self.list(
+            |version| match version {
+                3..=SCHEMA_VERSION => {
+                    "SELECT t.id, t.source_id, t.session_id, t.worker_id, t.turn_id,
+                    t.title, t.note, t.completed, t.archived, t.revision, t.workspace_directory,
+                    (SELECT COUNT(*) FROM agenturm_task_links l WHERE l.task_id = t.id)
+                    FROM agenturm_saved_tasks t WHERE t.history_binding = ?1 AND t.id <= ?2
+                        AND t.archived = 0 ORDER BY t.id DESC LIMIT ?3"
+                }
+                2 => {
+                    "SELECT t.id, t.source_id, t.session_id, t.worker_id, t.turn_id,
+                    t.title, t.note, t.completed, 0, 1, NULL,
+                    (SELECT COUNT(*) FROM agenturm_task_links l WHERE l.task_id = t.id)
+                    FROM agenturm_saved_tasks t WHERE t.history_binding = ?1 AND t.id <= ?2
+                        ORDER BY t.id DESC LIMIT ?3"
+                }
+                _ => {
+                    "SELECT id, source_id, session_id, worker_id, turn_id,
+                    title, note, completed, 0, 1, NULL,
+                    CASE WHEN source_id IS NULL THEN 0 ELSE 1 END
+                    FROM agenturm_saved_tasks WHERE history_binding = ?1 AND id <= ?2
+                    ORDER BY id DESC LIMIT ?3"
+                }
+            },
+            limit,
+            before,
+            |row, id| {
+                let count: i64 = row.get(11)?;
+                Ok(SavedTaskListItem {
+                    task: decode_task(row, id)?,
+                    link_count: u64::try_from(count)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(11, count))?,
+                })
+            },
+        )
     }
 
     /// Bounded title-only projection of current, session-level task anchors.
