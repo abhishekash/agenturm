@@ -1,6 +1,9 @@
 use super::{describe_observation, duration_millis, metric, progress_description, timestamp};
 use agenturm_kernel::{MetricRow, Observation, ObservationKind, TraceSpan};
-use agenturm_ui::{EvidenceRow, EvidenceSpec, EvidenceTable, TraceOperationTarget};
+use agenturm_ui::{
+    EvidenceRow, EvidenceSpec, EvidenceTable, TraceOperationTarget, TraceSpanIdentity,
+    TraceSpanNode,
+};
 use std::collections::HashMap;
 
 pub(super) const ACTIVITY: EvidenceSpec = EvidenceSpec {
@@ -197,7 +200,7 @@ pub(super) fn trace(
     session: &str,
     trace: &str,
     evidence: &super::TraceEvidence<'_>,
-) -> (EvidenceRow, Vec<TraceOperationTarget>) {
+) -> (EvidenceRow, Vec<TraceOperationTarget>, Vec<TraceSpanNode>) {
     let mut root_spans = evidence
         .spans
         .iter()
@@ -244,13 +247,14 @@ pub(super) fn trace(
     details.extend([metric("Source", source), metric("Session", session)]);
     details.extend(trace_span_tree(&evidence.spans));
     let mut targets = Vec::new();
+    let mut tree_nodes = Vec::with_capacity(evidence.spans.len());
     for (row, span) in &evidence.spans {
-        if let (Some(source_id), Some(session_id), Some(operation_id)) = (
+        let target = match (
             span.target_source_id.clone(),
             row.identity.session_id.clone(),
             span.target_operation_id.clone(),
         ) {
-            let target = TraceOperationTarget {
+            (Some(source_id), Some(session_id), Some(operation_id)) => Some(TraceOperationTarget {
                 trace_id: span.trace_id.clone(),
                 span_id: span.span_id.clone(),
                 source_id,
@@ -258,11 +262,31 @@ pub(super) fn trace(
                 worker_id: row.identity.worker_id.clone(),
                 turn_id: row.identity.turn_id.clone(),
                 operation_id,
-            };
-            if !targets.contains(&target) {
-                targets.push(target);
+            }),
+            _ => None,
+        };
+        if let Some(target) = &target {
+            if !targets.contains(target) {
+                targets.push(target.clone());
             }
         }
+        let duration = row
+            .observed_at_unix_ns
+            .saturating_sub(span.started_at_unix_ns);
+        tree_nodes.push(TraceSpanNode {
+            identity: TraceSpanIdentity {
+                trace_id: span.trace_id.clone(),
+                span_id: span.span_id.clone(),
+                source_id: row.harness_id.as_str().to_owned(),
+                event_id: row.event_id.clone(),
+                revision: row.revision,
+            },
+            parent_span_id: span.parent_span_id.clone(),
+            label: format!("Span {}", span.span_id),
+            status: span.status.as_str().to_owned(),
+            duration: duration_millis(duration),
+            target,
+        });
     }
     (
         EvidenceRow {
@@ -270,6 +294,7 @@ pub(super) fn trace(
             details,
         },
         targets,
+        tree_nodes,
     )
 }
 

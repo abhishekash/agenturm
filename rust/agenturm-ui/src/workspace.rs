@@ -21,6 +21,7 @@ mod command_center;
 mod inspector;
 pub(crate) mod prompt;
 mod review_visibility;
+mod trace_tree;
 mod view_io;
 
 use prompt::PromptScreen;
@@ -932,6 +933,12 @@ struct Workspace {
     pending: Option<Change>,
     deferred_request: Option<(WorkspaceRequest, Change)>,
     message: Option<String>,
+    /// Current interactive span tree; it is scoped to the immutable history view.
+    trace_tree: Option<trace_tree::Navigator>,
+    /// Exact span identity to restore when returning from linked Operations.
+    trace_tree_selection: Option<TraceSpanIdentity>,
+    /// Retain expansion state while linked Operations is open.
+    trace_tree_return: Option<trace_tree::Navigator>,
     refresh_after: Instant,
     palette: palette::Palette,
     help: help::Help,
@@ -967,6 +974,9 @@ impl Workspace {
             pending: None,
             deferred_request: None,
             message: None,
+            trace_tree: None,
+            trace_tree_selection: None,
+            trace_tree_return: None,
             refresh_after: Instant::now(),
             palette: palette::Palette::default(),
             help: help::Help::default(),
@@ -2355,6 +2365,41 @@ impl Workspace {
             }
             return false;
         }
+        if let Some(tree) = &mut self.trace_tree {
+            match tree.key(code) {
+                trace_tree::Input::Handled => {}
+                trace_tree::Input::Quit => return true,
+                trace_tree::Input::Close => {
+                    self.trace_tree_selection = tree.selected_identity().cloned();
+                    self.trace_tree = None;
+                    self.message = None;
+                }
+                trace_tree::Input::NoOperation(identity) => {
+                    self.trace_tree_selection = Some(identity);
+                    self.message = Some("The selected span has no exact linked operation".into());
+                }
+                trace_tree::Input::OpenOperation(identity, target) => {
+                    let tree_return = tree.clone();
+                    let origin = view
+                        .page
+                        .ui
+                        .selected_evidence_export()
+                        .map(|(title, _, position, _)| (title.to_owned(), position));
+                    match origin.map_or(Err("The selected trace row is unavailable"), |origin| {
+                        view.page.jump_to_trace_operation(&target, origin)
+                    }) {
+                        Ok(()) => {
+                            self.trace_tree_selection = Some(identity);
+                            self.trace_tree_return = Some(tree_return);
+                            self.trace_tree = None;
+                            self.message = None;
+                        }
+                        Err(message) => self.message = Some(message.into()),
+                    }
+                }
+            }
+            return false;
+        }
         if let Some((kind, picker)) = &mut view.page.operation_picker {
             let review = match &view.selection {
                 HistorySelection::ReviewEdits(session) => Some(session),
@@ -2634,6 +2679,24 @@ impl Workspace {
         if view.page.ui.evidence_key(code) {
             return false;
         }
+        if code == KeyCode::Right && view.page.ui.selected_title() == Some("Traces") {
+            let nodes = view
+                .page
+                .ui
+                .selected_trace_spans()
+                .map(<[_]>::to_vec)
+                .unwrap_or_default();
+            if let Some(mut tree) = trace_tree::Navigator::new(nodes) {
+                if let Some(identity) = &self.trace_tree_selection {
+                    tree.select_identity(identity);
+                }
+                self.trace_tree = Some(tree);
+                self.message = None;
+            } else {
+                self.message = Some("No span hierarchy is available for this trace".into());
+            }
+            return false;
+        }
         if code == KeyCode::Char('o') && view.page.ui.selected_title() == Some("Traces") {
             let origin = view
                 .page
@@ -2680,6 +2743,15 @@ impl Workspace {
         {
             if let Some((title, position)) = view.page.trace_return.take() {
                 view.page.ui.restore_view(Some(&title), position);
+                if let Some(tree) = self.trace_tree_return.take() {
+                    self.trace_tree = Some(tree);
+                } else if let Some(identity) = self.trace_tree_selection.clone()
+                    && let Some(nodes) = view.page.ui.selected_trace_spans().map(<[_]>::to_vec)
+                    && let Some(mut tree) = trace_tree::Navigator::new(nodes)
+                {
+                    tree.select_identity(&identity);
+                    self.trace_tree = Some(tree);
+                }
             }
             return false;
         }
@@ -4798,6 +4870,10 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             return;
         }
         view.page.ui.set_viewport(area.width, area.height);
+        if let Some(tree) = &workspace.trace_tree {
+            tree.draw(frame, area, workspace.message.as_deref());
+            return;
+        }
         let draw_findings = !view.page.ui.help
             && view.page.turn_picker.is_none()
             && area.width >= MIN_WIDTH
@@ -4942,6 +5018,8 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                     "{} · {back_pages}",
                     keymap::hint(&[keymap::id::MCP_PAYLOAD])
                 )
+            } else if view.page.ui.selected_title() == Some("Traces") {
+                format!("→ span tree · o linked operation · {back_pages}")
             } else {
                 back_pages
             };

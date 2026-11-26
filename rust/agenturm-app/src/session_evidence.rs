@@ -922,10 +922,13 @@ fn trace_presentation(
     let mut rows = Vec::new();
     let mut trace_rows = Vec::with_capacity(groups.len());
     let mut trace_targets = Vec::with_capacity(groups.len());
+    let mut trace_spans = Vec::with_capacity(groups.len());
     for ((source, session, trace), evidence) in groups {
-        let (trace_row, operation_targets) = table::trace(source, session, trace, &evidence);
+        let (trace_row, operation_targets, span_nodes) =
+            table::trace(source, session, trace, &evidence);
         trace_rows.push(trace_row);
         trace_targets.push(operation_targets);
+        trace_spans.push(span_nodes);
         let label = match scope {
             ViewScope::Workspace => format!("{trace} · {source} · session {session}"),
             ViewScope::Session => trace.to_owned(),
@@ -958,6 +961,7 @@ fn trace_presentation(
     }
     let mut table = table::TRACES.table(trace_rows);
     table.operation_targets = trace_targets;
+    table.trace_spans = trace_spans;
     (rows, table)
 }
 

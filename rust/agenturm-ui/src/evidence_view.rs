@@ -23,6 +23,29 @@ pub struct EvidenceTable {
     /// Exact operation identities reported by each trace group, aligned with
     /// `rows`. Other evidence tables leave these lists empty.
     pub operation_targets: Vec<Vec<TraceOperationTarget>>,
+    /// Provider-neutral trace span tree facts aligned with `rows`. Only
+    /// structural identity/status/timing and explicit operation targets are
+    /// exposed; span attributes and events remain outside this projection.
+    pub trace_spans: Vec<Vec<TraceSpanNode>>,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct TraceSpanIdentity {
+    pub trace_id: String,
+    pub span_id: String,
+    pub source_id: String,
+    pub event_id: String,
+    pub revision: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TraceSpanNode {
+    pub identity: TraceSpanIdentity,
+    pub parent_span_id: Option<String>,
+    pub label: String,
+    pub status: String,
+    pub duration: String,
+    pub target: Option<TraceOperationTarget>,
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
@@ -44,6 +67,7 @@ impl EvidenceSpec {
         EvidenceTable {
             spec: self,
             operation_targets: vec![Vec::new(); rows.len()],
+            trace_spans: vec![Vec::new(); rows.len()],
             rows,
             context: Vec::new(),
         }

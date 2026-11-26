@@ -20,7 +20,9 @@ mod theme;
 pub mod usage_chart;
 mod workbench;
 mod workspace;
-pub use evidence_view::{EvidenceRow, EvidenceSpec, EvidenceTable, EvidenceTables};
+pub use evidence_view::{
+    EvidenceRow, EvidenceSpec, EvidenceTable, EvidenceTables, TraceSpanIdentity, TraceSpanNode,
+};
 pub use findings::{
     FindingEvaluation, FindingGroup, FindingOccurrence, FindingSource, FindingsPage,
 };
@@ -428,6 +430,15 @@ impl UiModel {
         }
         let actual = *self.evidence_visible().get(self.scroll)?;
         table.operation_targets.get(actual).map(Vec::as_slice)
+    }
+
+    pub(crate) fn selected_trace_spans(&self) -> Option<&[TraceSpanNode]> {
+        let table = self.selected_evidence()?;
+        if table.spec.title != "Traces" {
+            return None;
+        }
+        let actual = *self.evidence_visible().get(self.scroll)?;
+        table.trace_spans.get(actual).map(Vec::as_slice)
     }
 
     pub(crate) fn select_pane_title(&mut self, title: &str) -> bool {
