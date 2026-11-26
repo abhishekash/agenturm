@@ -956,7 +956,7 @@ impl PromptNavigator {
             return Some("Content capture is disabled for this source.".into());
         }
         if self.scope.capture == PromptCapture::MetadataOnly {
-            return Some("Metadata only · captured text is unavailable for this source.".into());
+            return Some("Metadata only · captured text is unavailable in this view.".into());
         }
         self.scope.worker.as_deref().map(|worker| {
             let mut disclosure = format!(
@@ -1012,6 +1012,14 @@ impl PromptNavigator {
 
     fn read(&mut self, original: bool) -> PromptInput {
         if self.scope.capture != PromptCapture::Enabled {
+            self.notice = Some(match self.scope.capture {
+                PromptCapture::Disabled => "Content capture is disabled for this source.".into(),
+                PromptCapture::MetadataOnly => {
+                    "Captured text is unavailable in this view; prompt metadata remains available."
+                        .into()
+                }
+                PromptCapture::Enabled => unreachable!("enabled capture was checked above"),
+            });
             return PromptInput::NoRequests;
         }
         let Some(request) = self.selected_request() else {
@@ -1407,16 +1415,24 @@ impl PromptNavigator {
     }
 
     pub(crate) fn hints(&self) -> &'static str {
+        let can_read = self.scope.capture == PromptCapture::Enabled;
         match self.focus {
             PromptFocus::Reader => {
                 "↑↓ / PgUp/PgDn Scroll · z Readable/Original · ← Prompts · Esc Back"
             }
-            PromptFocus::Chooser if self.chooser.open => {
-                "↑↓ Choose · Home/End · Enter/Space Confirm · Esc Cancel"
+            PromptFocus::Chooser if self.chooser.open && can_read => {
+                "↑↓ Choose · Home/End · Enter/Space Confirm and Read · Esc Cancel"
             }
-            PromptFocus::Chooser => "↑↓/Enter/Space Choose · → Read · Esc Back",
-            PromptFocus::Navigator => {
+            PromptFocus::Chooser if self.chooser.open => {
+                "↑↓ Choose · Home/End · Enter/Space Select · Esc Cancel"
+            }
+            PromptFocus::Chooser if can_read => "↑↓/Enter/Space Choose · → Read · Esc Back",
+            PromptFocus::Chooser => "↑↓/Enter/Space Choose · Esc Back",
+            PromptFocus::Navigator if can_read => {
                 "↑↓ Choose · Enter/→ Read · Home/End · [ ] Older/Newer · l Latest · Esc Back"
+            }
+            PromptFocus::Navigator => {
+                "↑↓ Choose · Home/End · [ ] Older/Newer · l Latest · Esc Back"
             }
         }
     }
@@ -1425,11 +1441,17 @@ impl PromptNavigator {
         if width >= 70 {
             return self.hints();
         }
+        let can_read = self.scope.capture == PromptCapture::Enabled;
         match self.focus {
             PromptFocus::Reader => "↑↓ Scroll · z Mode · ← Prompts · Esc Back",
-            PromptFocus::Chooser if self.chooser.open => "↑↓ · Enter Read · Esc Cancel",
-            PromptFocus::Chooser => "↑↓ Enter Choose · → Read · Esc Back",
-            PromptFocus::Navigator => "↑↓ Choose · Enter Read · Esc Back",
+            PromptFocus::Chooser if self.chooser.open && can_read => {
+                "↑↓ Choose · Enter Read · Esc Cancel"
+            }
+            PromptFocus::Chooser if self.chooser.open => "↑↓ Choose · Enter Select · Esc Cancel",
+            PromptFocus::Chooser if can_read => "↑↓/Enter Choose · → Read · Esc Back",
+            PromptFocus::Chooser => "↑↓/Enter Choose · Esc Back",
+            PromptFocus::Navigator if can_read => "↑↓ Choose · Enter Read · Esc Back",
+            PromptFocus::Navigator => "↑↓ Choose · Esc Back",
         }
     }
 
