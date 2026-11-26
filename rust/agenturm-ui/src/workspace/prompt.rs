@@ -638,8 +638,8 @@ impl PromptStatus {
     }
 }
 
-/// Retained window facts supplied with a page. The navigator never claims a
-/// complete transcript: `limited` says the adapter's cap was reached.
+/// Retained page facts supplied with a page. The navigator never claims a
+/// complete transcript; `limited` is reserved for sources with a hard cap.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub(crate) struct PromptPageMeta {
     pub(crate) retained_cap: Option<usize>,
@@ -872,8 +872,19 @@ impl PromptNavigator {
         self.merge(requests, older);
         if self.requests.is_empty() {
             self.selected = 0;
-            self.status = PromptStatus::EmptyScope;
-            self.earlier_available = false;
+            self.retained_cap = meta.retained_cap;
+            self.earlier_available = meta.earlier_available;
+            self.limited = meta.limited;
+            self.status = if meta.earlier_available {
+                PromptStatus::Loaded {
+                    loaded: 0,
+                    retained_cap: meta.retained_cap,
+                    earlier_available: true,
+                    limited: meta.limited,
+                }
+            } else {
+                PromptStatus::EmptyScope
+            };
             return true;
         }
         self.selected = match selected_key.as_ref() {

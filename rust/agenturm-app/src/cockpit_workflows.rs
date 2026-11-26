@@ -565,16 +565,17 @@ pub(super) fn prompt_history_with(
         .map(|cursor| crate::prompt_history::PromptCursor {
             observed_at_unix_ns: cursor.timestamp,
             event_id: cursor.event_id.clone(),
+            snapshot_id: Some(cursor.snapshot_id),
+            history_identity: Some(cursor.history_identity.clone()),
         });
     let page = read(&owner, cursor.as_ref());
     match page {
         Ok(page) => {
             if let Some(before) = &before
-                && (page.requests.is_empty()
-                    || page.requests.iter().any(|entry| {
-                        entry.snapshot_id != Some(before.snapshot_id)
-                            || entry.history_identity.as_deref() != Some(&before.history_identity)
-                    }))
+                && page.requests.iter().any(|entry| {
+                    entry.snapshot_id != Some(before.snapshot_id)
+                        || entry.history_identity.as_deref() != Some(&before.history_identity)
+                })
             {
                 result.availability = Availability::Stale(
                     "The retained prompt window changed; reopen Prompts".into(),
@@ -585,12 +586,11 @@ pub(super) fn prompt_history_with(
             result.limited = page.limited;
             result.retained_cap = page.retained_cap;
             result.older = page.older.and_then(|cursor| {
-                let proof = page.requests.last()?;
                 Some(agenturm_ui::PromptHistoryCursor {
                     timestamp: cursor.observed_at_unix_ns,
                     event_id: cursor.event_id,
-                    snapshot_id: proof.snapshot_id?,
-                    history_identity: proof.history_identity.clone()?,
+                    snapshot_id: cursor.snapshot_id?,
+                    history_identity: cursor.history_identity?,
                 })
             });
             result.entries = page

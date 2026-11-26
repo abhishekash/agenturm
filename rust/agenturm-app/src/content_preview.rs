@@ -179,26 +179,52 @@ pub(crate) fn parse(args: &[String]) -> Result<ContentOptions, String> {
     })
 }
 
-pub fn list_user_prompts(
+/// Lists one source-proven page of prompt metadata at the pinned history
+/// snapshot. The cursor is opaque to callers beyond its stable key and proof.
+#[cfg(target_os = "linux")]
+pub fn list_user_prompt_page(
     db: &Path,
     config: &Path,
     source_id: &ExtensionId,
     session_id: &str,
+    turn_id: Option<&str>,
+    before: Option<&agenturm_content::PromptPageCursor>,
+    page_size: usize,
     writer: Option<&Store>,
-) -> Result<Vec<PromptReference>, String> {
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(writer) = writer {
-            linux::list(writer, config, source_id, session_id)
-        } else {
-            linux::list(&linux::open_store(db)?, config, source_id, session_id)
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (db, config, source_id, session_id, writer);
-        Err("Prompt preview is available on Linux".into())
-    }
+) -> Result<agenturm_content::PromptReferencePage, String> {
+    let owned;
+    let writer = if let Some(writer) = writer {
+        writer
+    } else {
+        owned = linux::open_store(db)?;
+        &owned
+    };
+    agenturm_content::list_page(
+        writer,
+        &linux::resolver(config),
+        source_id,
+        session_id,
+        turn_id,
+        before,
+        page_size,
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn list_user_prompt_page(
+    db: &Path,
+    config: &Path,
+    source_id: &ExtensionId,
+    session_id: &str,
+    turn_id: Option<&str>,
+    before: Option<&()>,
+    page_size: usize,
+    writer: Option<&Store>,
+) -> Result<(), String> {
+    let _ = (
+        db, config, source_id, session_id, turn_id, before, page_size, writer,
+    );
+    Err("Prompt history is available on Linux".into())
 }
 
 /// Sends an exact user-selected prompt to its final sink while the proof

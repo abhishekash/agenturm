@@ -1,14 +1,9 @@
-//! Bounded prompt-history pages shared by the inspector navigator.
-//!
-//! The content adapter returns one newest-first, snapshot-pinned window of at
-//! most [`agenturm_store::MAX_PROMPT_REFERENCES`] references. This module turns
-//! that window into deterministic older pages without re-querying or widening
-//! scope, and reports the retained cap so the UI never claims a complete
-//! transcript. Grant proof remains in `agenturm-content`; no reference here is
-//! readable until `content_preview::reveal_user_prompt` rechecks the grant.
+//! Snapshot-pinned prompt-history pages shared by the inspector navigator.
+//! Each older page is queried by an exact keyset cursor and re-proved against
+//! the current source and grant; the UI never reconstructs a transcript.
 
 use crate::content_preview::PromptReference;
-use agenturm_kernel::ExtensionId;
+use agenturm_kernel::{ExtensionId, ReadSnapshot};
 use agenturm_store::Store;
 use std::fmt;
 use std::path::Path;
@@ -21,6 +16,8 @@ pub(crate) const DEFAULT_PROMPT_PAGE: usize = 100;
 pub(crate) struct PromptCursor {
     pub(crate) observed_at_unix_ns: u64,
     pub(crate) event_id: String,
+    pub(crate) snapshot_id: Option<ReadSnapshot>,
+    pub(crate) history_identity: Option<String>,
 }
 
 impl PromptCursor {
@@ -28,6 +25,8 @@ impl PromptCursor {
         Self {
             observed_at_unix_ns: reference.observed_at_unix_ns,
             event_id: reference.event_id.clone(),
+            snapshot_id: reference.snapshot_id,
+            history_identity: reference.history_identity.clone(),
         }
     }
 
@@ -40,12 +39,12 @@ impl PromptCursor {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PromptPage {
-    /// One page in the adapter's newest-first order.
+    /// One page in the source-proven newest-first order.
     pub(crate) requests: Vec<PromptReference>,
-    /// References retained in the adapter window, not in the whole session.
+    /// References returned in this page.
     pub(crate) retained: usize,
     pub(crate) retained_cap: usize,
-    /// The continued window reached the adapter cap; older history is Activity's.
+    /// Whether a configured cap has been reached. Cursor pages are currently uncapped.
     pub(crate) limited: bool,
     /// Cursor for the next older page when one exists inside the window.
     pub(crate) older: Option<PromptCursor>,
@@ -182,10 +181,45 @@ pub(crate) fn load_page(
     }
     #[cfg(target_os = "linux")]
     {
-        let references =
-            crate::content_preview::list_user_prompts(db, config, source, session, writer)
-                .map_err(PromptHistoryError::Denied)?;
-        Ok(scoped_window(references, turn, before, page))
+        let before_native = if let Some(cursor) = before {
+            Some(agenturm_content::PromptPageCursor {
+                observed_at_unix_ns: cursor.observed_at_unix_ns,
+                event_id: cursor.event_id.clone(),
+                snapshot_id: cursor.snapshot_id.ok_or_else(|| {
+                    PromptHistoryError::Denied("Prompt page lost its snapshot identity".into())
+                })?,
+                history_identity: cursor.history_identity.clone().ok_or_else(|| {
+                    PromptHistoryError::Denied("Prompt page lost its history identity".into())
+                })?,
+            })
+        } else {
+            None
+        };
+        let result = crate::content_preview::list_user_prompt_page(
+            db,
+            config,
+            source,
+            session,
+            turn,
+            before_native.as_ref(),
+            page.min(agenturm_store::MAX_PROMPT_REFERENCES),
+            writer,
+        )
+        .map_err(PromptHistoryError::Denied)?;
+        let older = result.older.map(|cursor| PromptCursor {
+            observed_at_unix_ns: cursor.observed_at_unix_ns,
+            event_id: cursor.event_id,
+            snapshot_id: Some(cursor.snapshot_id),
+            history_identity: Some(cursor.history_identity),
+        });
+        let requests = result.references;
+        Ok(PromptPage {
+            retained: requests.len(),
+            requests,
+            retained_cap: agenturm_store::MAX_PROMPT_REFERENCES,
+            limited: false,
+            older,
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -294,6 +328,8 @@ mod tests {
         let unknown = PromptCursor {
             observed_at_unix_ns: 250,
             event_id: "event-999".into(),
+            snapshot_id: Some(9.into()),
+            history_identity: Some("history".into()),
         };
         let page = window(
             vec![reference(2, 200), reference(1, 100)],

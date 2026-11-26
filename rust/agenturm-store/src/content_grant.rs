@@ -7,9 +7,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
 
-/// Bounded retained user-prompt references returned by one listing.
-/// The UI reports this as the retained cap; older history stays in Activity.
+/// Maximum user-prompt references returned by one bounded page response.
+/// Older retained rows are queried on demand with the exact snapshot cursor.
 pub const MAX_PROMPT_REFERENCES: usize = 256;
+
+/// One exact, snapshot-pinned page of user prompt references.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UserTextReferencePage {
+    pub snapshot_id: ReadSnapshot,
+    pub references: Vec<(String, UserTextEvidence)>,
+    pub older: bool,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ContentKind {
@@ -482,8 +490,17 @@ impl Store {
         event_id: &str,
         revision: u32,
     ) -> Result<Option<UserTextEvidence>> {
-        let mut found =
-            self.current_user_text_candidates(scope, grant, Some(event_id), None, Some(revision))?;
+        let mut found = self.current_user_text_candidates(
+            scope,
+            grant,
+            Some(event_id),
+            None,
+            Some(revision),
+            None,
+            None,
+            None,
+            1,
+        )?;
         Ok(found.pop().map(|(_, evidence)| evidence))
     }
 
@@ -495,7 +512,55 @@ impl Store {
         grant: &ContentGrant,
         session_id: &str,
     ) -> Result<Vec<(String, UserTextEvidence)>> {
-        self.current_user_text_candidates(scope, grant, None, Some(session_id), None)
+        self.current_user_text_candidates(
+            scope,
+            grant,
+            None,
+            Some(session_id),
+            None,
+            None,
+            None,
+            None,
+            MAX_PROMPT_REFERENCES,
+        )
+    }
+
+    /// Reads one source-proven page at a stable retained-history snapshot.
+    /// The cursor is an exclusive `(timestamp, event_id)` keyset.
+    pub fn current_user_text_reference_page(
+        &self,
+        scope: &ContentGrantScope,
+        grant: &ContentGrant,
+        session_id: &str,
+        turn_id: Option<&str>,
+        before: Option<(u64, &str)>,
+        snapshot_id: Option<ReadSnapshot>,
+        page_size: usize,
+    ) -> Result<UserTextReferencePage> {
+        let (snapshot_id, _) =
+            crate::retention::resolve_read_snapshot(&self.connection, snapshot_id)?;
+        let page_size = page_size.clamp(1, MAX_PROMPT_REFERENCES);
+        let mut references = self.current_user_text_candidates(
+            scope,
+            grant,
+            None,
+            Some(session_id),
+            None,
+            turn_id,
+            before,
+            Some(snapshot_id),
+            page_size + 1,
+        )?;
+        let older = references.len() > page_size;
+        if older {
+            references.remove(0); // discard the oldest look-ahead row
+        }
+        references.reverse(); // newest first, as the navigator expects
+        Ok(UserTextReferencePage {
+            snapshot_id,
+            references,
+            older,
+        })
     }
 
     /// Joins the selected occurrence to its byte proof while the disclosure
@@ -597,6 +662,10 @@ impl Store {
         event_id: Option<&str>,
         session_id: Option<&str>,
         revision: Option<u32>,
+        turn_id: Option<&str>,
+        before: Option<(u64, &str)>,
+        snapshot_id: Option<ReadSnapshot>,
+        limit: usize,
     ) -> Result<Vec<(String, UserTextEvidence)>> {
         self.verify_content_writer()?;
         if matches!(
@@ -623,7 +692,7 @@ impl Store {
         }
         let opencode = scope.kind == ContentKind::OpenCodeUserText;
         let (snapshot_id, watermark) =
-            crate::retention::resolve_read_snapshot(&self.connection, None)?;
+            crate::retention::resolve_read_snapshot(&self.connection, snapshot_id)?;
         let mut statement = self.connection.prepare(
             "SELECT o.event_id, state.cursor, o.session_id, o.worker_id, o.turn_id,
                     o.observed_at_unix_ns, o.revision, proof.cursor
@@ -634,6 +703,9 @@ impl Store {
                 AND ((?6 AND proof.cursor GLOB 'oc4:*') OR (NOT ?6 AND proof.cursor GLOB 'v2:*'))
              WHERE o.source_id = ?1 AND (?2 IS NULL OR o.event_id = ?2) AND (?3 IS NULL OR o.revision = ?3)
                AND (?4 IS NULL OR o.session_id = ?4)
+               AND (?8 IS NULL OR o.turn_id = ?8)
+               AND (?9 IS NULL OR o.observed_at_unix_ns < ?9 OR
+                    (o.observed_at_unix_ns = ?9 AND o.event_id < ?10))
                AND o.scope = 'session' AND o.turn_id IS NOT NULL AND o.operation_id IS NULL
                AND json_extract(o.kind_json, '$.kind') = 'message'
                AND json_extract(o.kind_json, '$.role') = 'user'
@@ -662,9 +734,12 @@ impl Store {
                 event_id,
                 revision,
                 session_id,
-                MAX_PROMPT_REFERENCES,
+                limit.min(i64::MAX as usize),
                 opencode,
                 watermark,
+                turn_id,
+                before.map(|(timestamp, _)| timestamp),
+                before.map(|(_, event_id)| event_id),
             ],
             |row| {
                 let evidence = UserTextEvidence {

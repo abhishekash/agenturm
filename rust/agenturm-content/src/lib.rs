@@ -57,6 +57,23 @@ pub struct PromptReference {
     pub history_identity: Option<String>,
 }
 
+/// Cursor for an older page of exact, grant-checked user prompt references.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PromptPageCursor {
+    pub observed_at_unix_ns: u64,
+    pub event_id: String,
+    pub snapshot_id: ReadSnapshot,
+    pub history_identity: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PromptReferencePage {
+    pub references: Vec<PromptReference>,
+    /// Cursor may refer to a candidate withheld by source verification; it is
+    /// private paging metadata and is never rendered as a prompt row.
+    pub older: Option<PromptPageCursor>,
+}
+
 pub struct PromptSelection<'a> {
     pub session_id: Option<&'a str>,
     pub event_id: &'a str,
@@ -368,6 +385,84 @@ pub fn list(
                 .map_err(|error| error.to_string())?;
             source.verify_additional_checkpoint()?;
             Ok(references)
+        })
+        .map_err(|error| error.to_string())?
+}
+
+/// Lists one native-proof-checked, snapshot-pinned page of user prompts.
+pub fn list_page(
+    store: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    session_id: &str,
+    turn_id: Option<&str>,
+    before: Option<&PromptPageCursor>,
+    page_size: usize,
+) -> Result<PromptReferencePage, String> {
+    if !valid_id(session_id) {
+        return Err("invalid selected session ID".into());
+    }
+    store
+        .with_user_content_fence(|store| {
+            let mut source = BoundSource::open(resolver, source_id)?;
+            let grant = store
+                .current_content_grant(&source.scope)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| missing_approval(source.harness))?;
+            let page_size = page_size.clamp(1, agenturm_store::MAX_PROMPT_REFERENCES);
+            let page = store
+                .current_user_text_reference_page(
+                    &source.scope,
+                    &grant,
+                    session_id,
+                    turn_id,
+                    before.map(|cursor| (cursor.observed_at_unix_ns, cursor.event_id.as_str())),
+                    before.map(|cursor| cursor.snapshot_id),
+                    page_size,
+                )
+                .map_err(|error| error.to_string())?;
+            let history_identity = store
+                .history_identity()
+                .map_err(|error| error.to_string())?;
+            if before.is_some_and(|cursor| cursor.history_identity != history_identity) {
+                return Err(SOURCE_CHANGED.into());
+            }
+            let next = if page.older {
+                page.references
+                    .last()
+                    .map(|(event_id, evidence)| PromptPageCursor {
+                        observed_at_unix_ns: evidence.observed_at_unix_ns,
+                        event_id: event_id.clone(),
+                        snapshot_id: page.snapshot_id,
+                        history_identity: history_identity.clone(),
+                    })
+            } else {
+                None
+            };
+            let evidence = &page.references;
+            let texts = source.prove(evidence, false)?;
+            let mut references = Vec::new();
+            for (event_id, evidence) in evidence {
+                if texts.contains_key(event_id) {
+                    references.push(PromptReference {
+                        event_id: event_id.clone(),
+                        revision: evidence.revision,
+                        turn_id: evidence.turn_id.clone(),
+                        observed_at_unix_ns: evidence.observed_at_unix_ns,
+                        snapshot_id: Some(page.snapshot_id),
+                        history_identity: Some(history_identity.clone()),
+                    });
+                }
+            }
+            let fresh = source.recheck(resolver, source_id)?;
+            store
+                .verify_content_grant(&fresh.scope, &grant)
+                .map_err(|error| error.to_string())?;
+            source.verify_additional_checkpoint()?;
+            Ok(PromptReferencePage {
+                references,
+                older: next,
+            })
         })
         .map_err(|error| error.to_string())?
 }
