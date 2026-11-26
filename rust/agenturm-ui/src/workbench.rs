@@ -2762,13 +2762,15 @@ impl Workbench {
                     .iter()
                     .map(|item| {
                         format!(
-                            "{}  {}",
+                            "{} · {} · {} · {}",
                             if item.seen {
                                 "Pending · seen"
                             } else {
                                 "Pending"
                             },
-                            item.owner.session
+                            request_reason_label(&item.reason),
+                            workspace::age(item.timestamp),
+                            item.owner.session,
                         )
                     })
                     .collect(),
@@ -2966,7 +2968,7 @@ fn request_details(request: &RequestEntry) -> Vec<Line<'static>> {
     lines.extend(anchor_details(&request.owner));
     lines.push(Line::from(visible_text(&format!(
         "{} · {}",
-        request.reason,
+        request_reason_label(&request.reason),
         workspace::age(request.timestamp)
     ))));
     lines.push(Line::from(format!(
@@ -2975,6 +2977,15 @@ fn request_details(request: &RequestEntry) -> Vec<Line<'static>> {
     )));
     lines.push(Line::from("Respond in the native agent terminal."));
     lines
+}
+
+fn request_reason_label(reason: &str) -> &str {
+    match reason {
+        "native_approval_request" | "codex_approval_request" => "Approval requested",
+        "native_user_input_request" | "codex_user_input_request" => "Reply requested",
+        "kiro_interaction_pending" => "Interaction pending",
+        other => other,
+    }
 }
 
 fn anchor_details(anchor: &WorkAnchor) -> Vec<Line<'static>> {
