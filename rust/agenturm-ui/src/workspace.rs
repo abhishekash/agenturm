@@ -1960,6 +1960,16 @@ impl Workspace {
             }
             return true;
         }
+        if key == KeyCode::Char('E') && view.page.ui.activity_errors_available() {
+            if let Some(enabled) = view.page.ui.toggle_activity_errors() {
+                self.message = Some(if enabled {
+                    "Activity filter · explicit failures only".into()
+                } else {
+                    "Activity errors filter cleared".into()
+                });
+            }
+            return true;
+        }
         if let Some(analytics::HistoryAnalytics::Metrics(browser)) = view.active_analytics_mut()
             && (key == KeyCode::Char('/') || browser.editing_filter())
         {
@@ -3611,6 +3621,11 @@ impl Workspace {
                 .last()
                 .is_none_or(|view| !view.page.ui.activity_prompts_available())
                 .then_some("Select the Activity pane first"),
+            keymap::id::ACTIVITY_ERRORS => self
+                .history
+                .last()
+                .is_none_or(|view| !view.page.ui.activity_errors_available())
+                .then_some("Select the Activity pane first"),
             keymap::id::SEARCH => {
                 let focus = self.focus();
                 (focus.text_entry() || focus.chooser())
@@ -3978,6 +3993,7 @@ impl Workspace {
             keymap::id::HANDOFF_COPY => return self.send_key(sender, plain_key('c')),
             keymap::id::EVIDENCE_FILTER => return self.send_key(sender, plain_key('/')),
             keymap::id::ACTIVITY_PROMPTS => return self.send_key(sender, plain_key('F')),
+            keymap::id::ACTIVITY_ERRORS => return self.send_key(sender, plain_key('E')),
             keymap::id::EVIDENCE_HOME_END => {
                 return self.send_key(sender, plain_code(KeyCode::Home));
             }

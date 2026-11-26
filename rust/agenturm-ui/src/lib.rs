@@ -94,6 +94,8 @@ pub struct UiModel {
     /// Python's Activity Prompts control, projected from typed NativeRequest
     /// rows and retained while moving among evidence panes.
     activity_prompts_only: bool,
+    /// Python's Activity Errors control, using only explicit failure results.
+    activity_errors_only: bool,
     evidence_inspection: Option<evidence_view::Inspection>,
     selected: usize,
     scroll: usize,
@@ -168,6 +170,7 @@ impl UiModel {
             evidence: EvidenceTables::new(),
             evidence_filter: BTreeMap::new(),
             activity_prompts_only: false,
+            activity_errors_only: false,
             evidence_inspection: None,
             selected: 0,
             scroll: 0,
@@ -284,18 +287,15 @@ impl UiModel {
         let Some(table) = self.selected_evidence() else {
             return Vec::new();
         };
-        let prompts_only = self.activity_prompts_only && self.selected_title() == Some("Activity");
+        let prompts_only = self.activity_prompts_only();
+        let errors_only = self.activity_errors_only();
         let filter = self
             .selected_evidence_id()
             .and_then(|id| self.evidence_filter.get(&id));
         (0..table.rows.len())
             .filter(|index| {
                 let row = &table.rows[*index];
-                (!prompts_only
-                    || row
-                        .cells
-                        .get(1)
-                        .is_some_and(|kind| kind == "Native request"))
+                Self::activity_mode_matches(row, prompts_only, errors_only)
                     && filter.is_none_or(|filter| Self::evidence_matches(table, filter, *index))
             })
             .collect()
@@ -305,11 +305,40 @@ impl UiModel {
         self.activity_prompts_only && self.selected_title() == Some("Activity")
     }
 
+    fn activity_failure(row: &EvidenceRow) -> bool {
+        row.cells.get(2).is_some_and(|result| {
+            matches!(
+                result.to_ascii_lowercase().as_str(),
+                "error" | "failed" | "denied" | "blocked" | "policy_denied" | "incomplete"
+            )
+        })
+    }
+
+    fn activity_mode_matches(row: &EvidenceRow, prompts_only: bool, errors_only: bool) -> bool {
+        (!prompts_only
+            || row
+                .cells
+                .get(1)
+                .is_some_and(|kind| kind == "Native request"))
+            && (!errors_only || Self::activity_failure(row))
+    }
+
     pub(crate) fn activity_prompts_available(&self) -> bool {
         self.selected_title() == Some("Activity")
             && self.selected_evidence().is_some()
             && self.evidence_inspection.is_none()
             && !self.evidence_filter_editing()
+    }
+
+    pub(crate) fn activity_errors_available(&self) -> bool {
+        self.selected_title() == Some("Activity")
+            && self.selected_evidence().is_some()
+            && self.evidence_inspection.is_none()
+            && !self.evidence_filter_editing()
+    }
+
+    pub(crate) fn activity_errors_only(&self) -> bool {
+        self.activity_errors_only && self.selected_title() == Some("Activity")
     }
 
     /// Toggles the Activity-only projection. Prompt membership comes from the
@@ -320,12 +349,32 @@ impl UiModel {
         }
         let previous = self.evidence_actual_row();
         self.activity_prompts_only = !self.activity_prompts_only;
+        if self.activity_prompts_only {
+            self.activity_errors_only = false;
+        }
+        self.restore_evidence_selection(previous);
+        Some(self.activity_prompts_only)
+    }
+
+    pub(crate) fn toggle_activity_errors(&mut self) -> Option<bool> {
+        if !self.activity_errors_available() {
+            return None;
+        }
+        let previous = self.evidence_actual_row();
+        self.activity_errors_only = !self.activity_errors_only;
+        if self.activity_errors_only {
+            self.activity_prompts_only = false;
+        }
+        self.restore_evidence_selection(previous);
+        Some(self.activity_errors_only)
+    }
+
+    fn restore_evidence_selection(&mut self, previous: Option<usize>) {
         let visible = self.evidence_visible();
         self.scroll = previous
             .and_then(|actual| visible.iter().position(|index| *index == actual))
             .unwrap_or(0);
         self.update_scroll_limit();
-        Some(self.activity_prompts_only)
     }
 
     fn evidence_actual_row(&self) -> Option<usize> {
@@ -344,15 +393,23 @@ impl UiModel {
             .selected_evidence_id()
             .and_then(|id| self.evidence_filter.get(&id))
             .and_then(pane_filter::Filter::label);
-        match (self.activity_prompts_only(), search) {
-            (true, Some(search)) => Some(format!("User prompts only · {search}")),
-            (true, None) => Some("User prompts only · F all activity".into()),
-            (false, search) => search,
+        let mode = if self.activity_prompts_only() {
+            Some("User prompts only · F all activity")
+        } else if self.activity_errors_only() {
+            Some("Errors only · E all activity")
+        } else {
+            None
+        };
+        match (mode, search) {
+            (Some(mode), Some(search)) => Some(format!("{mode} · {search}")),
+            (Some(mode), None) => Some(mode.into()),
+            (None, search) => search,
         }
     }
 
     fn evidence_filter_active(&self) -> bool {
         self.activity_prompts_only()
+            || self.activity_errors_only()
             || self
                 .selected_evidence_id()
                 .and_then(|id| self.evidence_filter.get(&id))
@@ -361,6 +418,8 @@ impl UiModel {
 
     /// Applies `/`, editing keys and Esc-clear to the selected evidence pane.
     pub(crate) fn evidence_filter_key(&mut self, key: KeyCode) -> bool {
+        let prompts_only = self.activity_prompts_only();
+        let errors_only = self.activity_errors_only();
         let Some(id) = self.selected_evidence_id() else {
             return false;
         };
@@ -375,7 +434,10 @@ impl UiModel {
             pane_filter::FilterKey::Handled => true,
             pane_filter::FilterKey::Changed => {
                 let visible = (0..table.rows.len())
-                    .filter(|index| Self::evidence_matches(table, filter, *index))
+                    .filter(|index| {
+                        Self::activity_mode_matches(&table.rows[*index], prompts_only, errors_only)
+                            && Self::evidence_matches(table, filter, *index)
+                    })
                     .collect::<Vec<_>>();
                 let position = previous_actual
                     .and_then(|actual| visible.iter().position(|index| *index == actual))
@@ -395,6 +457,7 @@ impl UiModel {
     /// part of the retained page identity.
     fn inherit_evidence_filters(&mut self, previous: &Self) {
         self.activity_prompts_only = previous.activity_prompts_only;
+        self.activity_errors_only = previous.activity_errors_only;
         for (id, filter) in &previous.evidence_filter {
             if self.evidence.contains_key(id) {
                 self.evidence_filter.insert(id.clone(), filter.committed());
@@ -982,7 +1045,7 @@ fn draw(
             "↑↓ scroll · PgUp/PgDn page · Esc back"
         } else if table.spec.title == "Activity" {
             table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
-            "↑↓ select · Enter inspect · / filter · F prompts only · ←/→ panes · ? help"
+            "↑↓ select · Enter inspect · / filter · F prompts · E errors · ←/→ panes · ? help"
         } else if model
             .selected_trace_operation_targets()
             .is_some_and(|targets| targets.len() == 1)
