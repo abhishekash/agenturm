@@ -177,7 +177,7 @@ fn local_prompt_access_proves_exact_committed_bytes_and_scope() {
         2,
         "local prompts are not credential-filtered"
     );
-    assert_eq!(references[0].turn_id, "turn-secret");
+    assert_eq!(references[0].turn_id, "turn-safe");
     assert_eq!(fixture.list(Some(&store), "other-session", None), vec![]);
     assert_eq!(
         fixture.list(Some(&store), "fixture", Some("other-worker")),
