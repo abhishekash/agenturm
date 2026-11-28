@@ -68,7 +68,7 @@ See [installation and upgrade details](docs/install.md) if the command is not on
 
 | Source | How it connects |
 | --- | --- |
-| Codex, Claude Code, OpenCode, and Pi | Discovers supported local session records. OpenCode’s local database is read-only. |
+| Codex, Claude Code, Kiro, OpenCode, and Pi | Discovers supported local session records. OpenCode’s local database is read-only. |
 | OpenTelemetry-instrumented processes | Sends traces, logs, and metrics to Agenturm’s local OTLP/HTTP receiver. |
 
 The available detail depends on each runtime, its configuration, and the retained records. For process telemetry, the process must already use an OpenTelemetry SDK and exporter; Agenturm does not inject instrumentation. See [usage](docs/usage.md) and [receiver setup](docs/receiver.md).
