@@ -380,10 +380,10 @@ fn remember_user_text_denial(
 }
 
 impl Store {
-    /// Enables local prompt inspection only when this source/kind has never
-    /// been configured. Revoked, restored and differently bound rows are never
-    /// overwritten. Call outside a content-delivery fence, then use the normal
-    /// source-proof and grant checks before disclosing anything.
+    /// Enables local prompt inspection by default. An existing enabled grant
+    /// follows the current binding for this source; a recorded revocation is
+    /// never overwritten. Call outside a content-delivery fence, then use the
+    /// normal source-proof and grant checks before disclosing anything.
     pub fn ensure_default_user_text_grant(&self, scope: &ContentGrantScope) -> Result<()> {
         self.verify_content_writer()?;
         if !scope.kind.is_user_text() {
@@ -397,7 +397,12 @@ impl Store {
             "INSERT INTO agenturm_content_grants
                 (source_id, kind, source_fingerprint, epoch, nonce, enabled)
              VALUES (?1, ?2, ?3, 1, randomblob(16), 1)
-             ON CONFLICT(source_id, kind) DO NOTHING",
+             ON CONFLICT(source_id, kind) DO UPDATE SET
+                 source_fingerprint = excluded.source_fingerprint,
+                 epoch = agenturm_content_grants.epoch + 1,
+                 nonce = randomblob(16)
+             WHERE agenturm_content_grants.enabled = 1
+               AND agenturm_content_grants.source_fingerprint <> excluded.source_fingerprint",
             params![
                 scope.source_id.as_str(),
                 scope.kind.as_str(),
@@ -808,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn default_prompt_grants_are_idempotent_exact_and_user_text_only() {
+    fn default_prompt_grants_follow_enabled_bindings_and_remain_user_text_only() {
         with_default_grant_store(|store, _| {
             let source = ExtensionId::parse("harness.fixture").unwrap();
             for kind in [
@@ -829,8 +834,18 @@ mod tests {
                 );
                 let changed = ContentGrantScope::new(source.clone(), kind, [2; 32]);
                 store.ensure_default_user_text_grant(&changed).unwrap();
-                assert!(store.current_content_grant(&changed).unwrap().is_none());
-                assert_eq!(store.current_content_grant(&scope).unwrap(), Some(grant));
+                let changed_grant = store.current_content_grant(&changed).unwrap().unwrap();
+                assert_eq!(changed_grant.epoch(), grant.epoch() + 1);
+                assert_ne!(
+                    changed_grant.binding_fingerprint(),
+                    grant.binding_fingerprint()
+                );
+                assert!(store.current_content_grant(&scope).unwrap().is_none());
+                store.ensure_default_user_text_grant(&changed).unwrap();
+                assert_eq!(
+                    store.current_content_grant(&changed).unwrap(),
+                    Some(changed_grant)
+                );
                 let sibling = ContentGrantScope::new(
                     ExtensionId::parse("harness.sibling").unwrap(),
                     kind,
@@ -874,9 +889,14 @@ mod tests {
                 );
                 store.ensure_default_user_text_grant(&scope).unwrap();
                 assert!(store.current_content_grant(&scope).unwrap().is_none());
+                let changed = ContentGrantScope::new(source.clone(), scope.kind(), [9; 32]);
+                store.ensure_default_user_text_grant(&changed).unwrap();
+                assert!(store.current_content_grant(&changed).unwrap().is_none());
                 let reopened = Store::open_collector(directory.join("history.sqlite")).unwrap();
                 reopened.ensure_default_user_text_grant(&scope).unwrap();
                 assert!(reopened.current_content_grant(&scope).unwrap().is_none());
+                reopened.ensure_default_user_text_grant(&changed).unwrap();
+                assert!(reopened.current_content_grant(&changed).unwrap().is_none());
                 drop(reopened);
                 let explicit = store.grant_content(&scope).unwrap();
                 assert_eq!(store.current_content_grant(&scope).unwrap(), Some(explicit));

@@ -3,22 +3,24 @@
 In the Linux live local cockpit, open **Prompts** (or press **P** from the agent
 list), select a request, then press **Enter** or **Right**. A previously
 unconfigured source receives a durable user-text-only grant when Prompts opens.
-It covers that source's sessions, not other sources. Session and worker filters
-still limit the selected history. Native prompt reading remains Linux-only.
+An already enabled prompt grant follows that source when its configured binding
+changes, such as after an adapter bundle update. It covers that source's
+sessions, not other sources. Session and worker filters still limit the selected
+history. Native prompt reading remains Linux-only.
 
 ## What stays explicit
 
-- A revoked grant stays off, even if the revocation preceded first access.
-- A changed source binding requires explicit reapproval. Replacing the source
-  file or changing the pinned adapter configuration does not inherit approval.
+- An explicitly revoked grant stays off, even if the revocation preceded first
+  access or the source binding changes afterward.
 - Disabled grants in a backup stay disabled when reopened.
 - Saved-history views, CLI content previews and remote readers do not create
-  default grants. An already enabled grant still follows its existing rules.
+  or rebind default grants; a changed binding there still requires explicit
+  approval.
 - Tool inputs/results, commands, edits, telemetry and evaluations retain
   independent permissions. Enabling prompts does not approve them.
 
-Where permission was explicitly withheld or invalidated, the UI still offers
-**Enable prompt history** (**a**) for deliberate reapproval.
+Where permission was explicitly revoked, the UI still offers **Enable prompt
+history** (**a**) for deliberate reapproval.
 
 ## Opt out for a source
 
