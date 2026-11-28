@@ -451,7 +451,9 @@ fn with_source<T>(
                     event_id: source.event_id.clone(),
                     revision: source.revision,
                     observed_at_unix_ns: current.observed_at_unix_ns,
-                    grant_sha256: hex(current.grant_binding),
+                    // Keep the persisted proof field for compatibility; local
+                    // user prompts bind to the configured source, not a grant.
+                    grant_sha256: hex(current.source_binding),
                     excerpt_sha256: hash(&current.text),
                 },
                 &current.text,

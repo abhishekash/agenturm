@@ -3,9 +3,8 @@
 //! The navigator keeps only typed request metadata: exact source/session/worker/
 //! turn identity, snapshot and history identity, and a presentation label that
 //! the adapter may supply. It never parses a provider envelope. The reader is
-//! the existing grant-fenced [`PromptScreen`]; both the full-screen reader and
-//! the inspector's inline reader use the same 25-second grant, redaction
-//! acknowledgement and readable/original presentation.
+//! a source-verified [`PromptScreen`]; user prompts stay visible until closed,
+//! and the full-screen and inline readers share the same presentation.
 
 // The shared shell dispatch in `workspace.rs`/`keymap.rs` is owned by UI-03.
 // Until that integration pass lands, this module's focused tests exercise the
@@ -38,9 +37,8 @@ pub(crate) struct PromptPresentation {
 }
 
 impl PromptPresentation {
-    /// Compatibility presentation for the existing delivery path, which has no
-    /// adapter-normalized block list yet. Kept so a grant acquired before the
-    /// adapter seam lands still renders exactly as it does today.
+    /// Compatibility presentation for deliveries without adapter-normalized
+    /// prompt metadata.
     pub(crate) fn legacy_envelopes(text: String) -> Self {
         let (readable, hidden_context) = readable_request(&text);
         Self {
@@ -310,13 +308,13 @@ impl PromptBody {
     }
 }
 
-/// Terminal presentation of text already delivered under a content grant.
+/// Terminal presentation of locally captured content.
 pub(crate) struct PromptScreen {
     body: PromptBody,
     pub(crate) acknowledge: Option<mpsc::Sender<()>>,
     pub(crate) active: Arc<Mutex<bool>>,
     guarded_active: Arc<AtomicBool>,
-    expires: Instant,
+    expires: Option<Instant>,
 }
 
 impl PromptScreen {
@@ -329,20 +327,29 @@ impl PromptScreen {
         receiver: PromptReceiver,
         now: Instant,
     ) -> Self {
+        let PromptReceiver {
+            acknowledgement,
+            active,
+            guarded_active,
+            kind,
+            ..
+        } = receiver;
+        let protected = kind != PromptKind::User;
         Self {
-            body: PromptBody::new(presentation, receiver.kind),
-            acknowledge: Some(receiver.acknowledgement),
-            active: receiver.active,
-            guarded_active: receiver.guarded_active,
-            expires: now + DISPLAY_LIFETIME,
+            body: PromptBody::new(presentation, kind),
+            acknowledge: protected.then_some(acknowledgement),
+            active,
+            guarded_active,
+            expires: protected.then_some(now + DISPLAY_LIFETIME),
         }
     }
 
     pub(crate) fn expired(&self, now: Instant) -> bool {
-        now >= self.expires || !self.guarded_active.load(Ordering::Acquire)
+        self.expires
+            .is_some_and(|expires| now >= expires || !self.guarded_active.load(Ordering::Acquire))
     }
 
-    pub(crate) fn expires_at(&self) -> Instant {
+    pub(crate) fn expires_at(&self) -> Option<Instant> {
         self.expires
     }
 
@@ -389,10 +396,10 @@ impl PromptScreen {
             .areas(frame.area());
         let title = match (self.body.kind, self.body.original) {
             (PromptKind::User, true) if main.width >= 51 => {
-                "Granted prompt · captured text · original layout".to_owned()
+                "User prompt · captured text · original layout".to_owned()
             }
-            (PromptKind::User, true) => "Granted prompt · original layout".to_owned(),
-            (PromptKind::User, false) => "Granted prompt · readable".to_owned(),
+            (PromptKind::User, true) => "User prompt · original layout".to_owned(),
+            (PromptKind::User, false) => "User prompt · readable".to_owned(),
             (kind, _) => kind.title().to_owned(),
         };
         self.draw_region(frame, main, title);
@@ -403,17 +410,18 @@ impl PromptScreen {
             _ => "↑↓/PgUp/PgDn scroll · Esc close · closes after 25s",
         };
         let status = if self.body.kind == PromptKind::User && self.body.original {
-            format!("Column {} · closes after 25s", self.body.column + 1)
+            format!("Column {} · local source", self.body.column + 1)
         } else if self.body.truncated() {
-            "Reader limit: text clipped · open Activity for the captured record · closes after 25s"
-                .into()
+            "Reader limit: text clipped · open Activity for the captured record".into()
         } else if self.body.hidden_context() == 1 {
-            "1 runtime context block hidden · closes after 25s".into()
+            "1 runtime context block hidden".into()
         } else if self.body.hidden_context() > 1 {
             format!(
-                "{} runtime context blocks hidden · closes after 25s",
+                "{} runtime context blocks hidden",
                 self.body.hidden_context()
             )
+        } else if self.body.kind == PromptKind::User {
+            "Read from this local source".into()
         } else {
             "Closes after 25s".into()
         };
@@ -427,9 +435,7 @@ impl PromptScreen {
         );
     }
 
-    /// Draws the same granted body inside a caller-provided region. The caller
-    /// remains responsible for the grant deadline, redaction redraw and
-    /// acknowledgement (see the lane note for the exact shell hooks).
+    /// Draws the same body inside a caller-provided region.
     pub(crate) fn draw_region(&mut self, frame: &mut Frame, area: Rect, title: String) {
         let block = panel(title);
         let interior = block.inner(area);
@@ -567,11 +573,8 @@ pub(crate) enum PromptStatus {
     },
     EmptyScope,
     CaptureDisabled,
-    ApprovalRequired(String),
     MissingIdentity,
     Denied(String),
-    Revoked,
-    Expired,
     MissingCapture,
     OutOfScope(String),
     Stale(String),
@@ -604,10 +607,7 @@ impl PromptStatus {
             Self::EmptyScope => "No user prompts were captured for this session.".into(),
             Self::CaptureDisabled => "Content capture is disabled for this source.".into(),
             Self::MissingIdentity => "Prompt history needs a session or agent ID.".into(),
-            Self::Denied(reason) => format!("Prompt access denied · {reason}"),
-            Self::ApprovalRequired(_) => "Prompt history needs your permission · a Enable this source".into(),
-            Self::Revoked => "Prompt access was revoked · captured text cleared.".into(),
-            Self::Expired => "The prompt grant expired · captured text cleared.".into(),
+            Self::Denied(reason) => format!("Could not read prompt source · {reason}"),
             Self::MissingCapture => {
                 "The selected request is no longer in the captured source · older history is in Activity."
                     .into()
@@ -660,7 +660,6 @@ pub(crate) enum PromptInput {
     ReaderClosed,
     MainSession(WorkAnchor),
     LoadEarlier,
-    EnableHistory(WorkAnchor),
     Retry,
     NoRequests,
 }
@@ -892,11 +891,6 @@ impl PromptNavigator {
         true
     }
 
-    pub(crate) fn approval_required(&mut self, reason: String) {
-        self.loading_older = false;
-        self.status = PromptStatus::ApprovalRequired(reason);
-    }
-
     pub(crate) fn deny(&mut self, reason: impl Into<String>) {
         self.loading_older = false;
         self.status = PromptStatus::Denied(reason.into());
@@ -993,7 +987,9 @@ impl PromptNavigator {
     }
 
     fn read(&mut self, original: bool) -> PromptInput {
-        if self.scope.capture != PromptCapture::Enabled {
+        if self.scope.capture == PromptCapture::Disabled
+            || self.scope.capture == PromptCapture::MetadataOnly
+        {
             return PromptInput::NoRequests;
         }
         let Some(request) = self.selected_request() else {
@@ -1012,7 +1008,7 @@ impl PromptNavigator {
         }
     }
 
-    /// Opens the selected request after a granted page arrives. Reused pages
+    /// Opens the selected request after a prompt page arrives. Reused pages
     /// keep an already visible reader instead of issuing the same read again.
     pub(crate) fn open_selected_if_needed(&mut self) -> Option<(PromptEntry, u64)> {
         let key = self.current_key()?;
@@ -1086,16 +1082,6 @@ impl PromptNavigator {
     /// The shell must not send this key to the history-page actions.
     pub(crate) fn key(&mut self, code: KeyCode) -> PromptInput {
         if self.focus != PromptFocus::Reader && !self.chooser.open {
-            if code == KeyCode::Char('a')
-                && matches!(self.status, PromptStatus::ApprovalRequired(_))
-            {
-                return PromptInput::EnableHistory(WorkAnchor {
-                    source: self.scope.source.clone(),
-                    session: self.scope.session.clone(),
-                    worker: self.scope.worker.clone(),
-                    turn: self.scope.turn.clone(),
-                });
-            }
             match code {
                 KeyCode::PageUp if self.earlier_available => return PromptInput::LoadEarlier,
                 KeyCode::Char('R') if self.retry_available() => return PromptInput::Retry,
@@ -1316,8 +1302,7 @@ impl PromptNavigator {
         self.reader.as_ref()
     }
 
-    /// Removes the granted body. The caller must redraw before acknowledging
-    /// redaction, exactly as the full-screen path does.
+    /// Removes the currently displayed body.
     pub(crate) fn take_reader(&mut self) -> Option<PromptScreen> {
         self.reader_epoch = self.reader_epoch.wrapping_add(1);
         self.reader_key = None;
@@ -1331,8 +1316,8 @@ impl PromptNavigator {
         reader
     }
 
-    /// Delivery of a granted body. Rejects a superseded epoch or an identity
-    /// that is not the exact selected request.
+    /// Delivery of a source-verified body. Rejects a superseded epoch or an
+    /// identity that is not the exact selected request.
     pub(crate) fn accept_reader(
         &mut self,
         epoch: u64,
@@ -1382,30 +1367,6 @@ impl PromptNavigator {
         PromptAccepted::Accepted
     }
 
-    pub(crate) fn expire(&mut self, now: Instant) -> bool {
-        let expired = self
-            .reader
-            .as_ref()
-            .is_some_and(|reader| reader.expired(now));
-        if expired {
-            self.take_reader();
-            self.focus = self.default_focus();
-            self.status = PromptStatus::Expired;
-        }
-        expired
-    }
-
-    pub(crate) fn expired_status(&mut self) {
-        self.status = PromptStatus::Expired;
-    }
-
-    pub(crate) fn revoke(&mut self, reason: impl Into<String>) {
-        self.take_reader();
-        self.focus = self.default_focus();
-        self.status = PromptStatus::Revoked;
-        self.notice = Some(reason.into());
-    }
-
     /// Leaves the Prompts section. A late delivery after this call is discarded.
     pub(crate) fn back(&mut self) -> PromptInput {
         self.take_reader();
@@ -1424,9 +1385,6 @@ impl PromptNavigator {
     }
 
     pub(crate) fn hints(&self) -> String {
-        if matches!(self.status, PromptStatus::ApprovalRequired(_)) {
-            return "a Enable this source · Esc Back".into();
-        }
         let mut hints = match self.focus {
             PromptFocus::Reader => {
                 "↑↓ / PgUp/PgDn Scroll · [ ] Previous/next prompt · z Original · Esc Back"
@@ -1445,9 +1403,6 @@ impl PromptNavigator {
     }
 
     pub(crate) fn hints_for(&self, width: u16) -> String {
-        if matches!(self.status, PromptStatus::ApprovalRequired(_)) {
-            return self.hints();
-        }
         if width >= 70 {
             return self.hints();
         }
@@ -1509,27 +1464,6 @@ impl PromptNavigator {
             PromptStatus::Loading { .. } => {
                 lines.push(Line::from(
                     "Requests will appear here when they are captured.",
-                ));
-            }
-            PromptStatus::ApprovalRequired(_) => {
-                lines.push(Line::from(
-                    "Allow Agenturm to read saved prompts from this local source.",
-                ));
-                lines.push(Line::styled(
-                    format!("Source: {}", visible_text(&self.scope.source)),
-                    theme::muted(),
-                ));
-                lines.push(Line::from(
-                    "Applies to user prompts from this source and its sessions.",
-                ));
-                lines.push(Line::styled(
-                    "Tool payload permissions stay separate.",
-                    theme::muted(),
-                ));
-                lines.push(Line::from(""));
-                lines.push(Line::styled(
-                    "a Enable this source · Esc Back",
-                    label_style(),
                 ));
             }
             PromptStatus::CaptureDisabled => {
@@ -1627,10 +1561,9 @@ impl PromptNavigator {
     fn empty_label(&self) -> String {
         match &self.status {
             PromptStatus::CaptureDisabled => "Capture disabled".into(),
-            PromptStatus::ApprovalRequired(_) => "Enable prompt history".into(),
             PromptStatus::MissingIdentity => "Needs a session or agent ID".into(),
             PromptStatus::EmptyScope => "No captured requests".into(),
-            PromptStatus::Denied(_) => "Access denied".into(),
+            PromptStatus::Denied(_) => "Could not read source".into(),
             PromptStatus::Loading { .. } => "Loading…".into(),
             PromptStatus::Unavailable(_) => "Prompt history unavailable".into(),
             PromptStatus::Error(_) => "Could not load prompts".into(),
@@ -1674,9 +1607,6 @@ impl PromptNavigator {
             )];
         }
         match &self.status {
-            PromptStatus::ApprovalRequired(_) => vec![Line::from(
-                "Prompt history needs permission · a Enable this source",
-            )],
             PromptStatus::Denied(reason)
             | PromptStatus::Unavailable(reason)
             | PromptStatus::Error(reason)
@@ -1685,10 +1615,6 @@ impl PromptNavigator {
                 Line::from(visible_text(reason)),
                 Line::styled("R Retry · Esc Back", theme::muted()),
             ],
-            PromptStatus::Revoked => vec![Line::from("Prompt access was revoked.")],
-            PromptStatus::Expired => vec![Line::from(
-                "Prompt text expired · select a prompt to reopen it.",
-            )],
             _ => vec![Line::from("Select a prompt to display it.")],
         }
     }
@@ -1986,7 +1912,7 @@ mod tests {
         assert!(rendered.contains("main-session requests are not included"));
     }
 
-    fn granted(navigator: &mut PromptNavigator, epoch: u64, text: String) -> PromptAccepted {
+    fn delivered(navigator: &mut PromptNavigator, epoch: u64, text: String) -> PromptAccepted {
         let key = navigator.current_key().unwrap();
         let (_delivery, receiver) = prompt_channel(PromptKind::User);
         navigator.accept_reader_presentation(
@@ -2015,7 +1941,7 @@ mod tests {
             .map(|index| format!("Visible line {index}\n"))
             .collect::<String>();
         assert_eq!(
-            granted(&mut navigator, epoch, text),
+            delivered(&mut navigator, epoch, text),
             PromptAccepted::Accepted
         );
         let framed = draw(&mut navigator, 120, 32);
@@ -2040,7 +1966,7 @@ mod tests {
         assert_eq!(entry.event_id, "event-4");
         assert_eq!(navigator.selected_ordinal(), Some(4));
         assert_eq!(
-            granted(&mut navigator, epoch, "Previous prompt".into()),
+            delivered(&mut navigator, epoch, "Previous prompt".into()),
             PromptAccepted::Accepted
         );
         assert!(draw(&mut navigator, 120, 32).contains("Previous prompt"));
@@ -2060,7 +1986,7 @@ mod tests {
             .expect("the latest prompt opens on entry");
         assert_eq!(entry.event_id, "event-3");
         assert_eq!(
-            granted(&mut navigator, epoch, "Latest prompt".into()),
+            delivered(&mut navigator, epoch, "Latest prompt".into()),
             PromptAccepted::Accepted
         );
 
@@ -2098,7 +2024,7 @@ mod tests {
         assert!(!navigator.chooser_open());
         assert_eq!(navigator.focus(), PromptFocus::Reader);
         assert_eq!(
-            granted(&mut navigator, epoch, "Body".into()),
+            delivered(&mut navigator, epoch, "Body".into()),
             PromptAccepted::Accepted
         );
         let framed = draw(&mut navigator, 60, 18);
@@ -2151,7 +2077,7 @@ mod tests {
             })
             .collect::<String>();
         assert_eq!(
-            granted(&mut navigator, epoch, text),
+            delivered(&mut navigator, epoch, text),
             PromptAccepted::Accepted
         );
         draw(&mut navigator, 60, 18);
@@ -2269,14 +2195,18 @@ mod tests {
     }
 
     #[test]
-    fn grants_are_scoped_revoked_expired_and_late_deliveries_are_scoped() {
+    fn prompt_reads_stay_open_until_closed_and_late_deliveries_are_scoped() {
         let mut navigator = loaded(vec![request(1), request(2)]).0;
         navigator.set_layout(80);
         let framed = draw(&mut navigator, 80, 24);
         assert!(framed.contains("Fixture request 2"));
-        navigator.deny("requires approval for the current source");
-        assert!(navigator.status_line().contains("Prompt access denied"));
-        assert!(navigator.status_line().contains("requires approval"));
+        navigator.deny("the selected source could not be read");
+        assert!(
+            navigator
+                .status_line()
+                .contains("Could not read prompt source")
+        );
+        assert!(navigator.status_line().contains("selected source"));
         assert!(
             navigator.selected_request().is_some(),
             "the selected request remains available after a failed read"
@@ -2285,11 +2215,10 @@ mod tests {
         let PromptInput::Read { epoch, .. } = navigator.key(KeyCode::Right) else {
             panic!("Right reads");
         };
-        navigator.revoke("capture policy changed");
+        navigator.close_reader();
         assert!(!navigator.reader_open());
-        assert_eq!(navigator.status(), &PromptStatus::Revoked);
         assert_eq!(
-            granted(&mut navigator, epoch, "late".into()),
+            delivered(&mut navigator, epoch, "late".into()),
             PromptAccepted::Late(PromptLate::Superseded)
         );
 
@@ -2309,15 +2238,26 @@ mod tests {
             PromptAccepted::Late(PromptLate::OutOfScope)
         );
         assert_eq!(
-            granted(&mut navigator, epoch, "body".into()),
+            delivered(&mut navigator, epoch, "body".into()),
             PromptAccepted::Accepted
         );
         let start = Instant::now();
-        assert!(!navigator.expire(start + Duration::from_millis(24_999)));
+        assert!(
+            !navigator
+                .reader_ref()
+                .unwrap()
+                .expired(start + Duration::from_millis(24_999))
+        );
         assert!(navigator.reader_open());
-        assert!(navigator.expire(start + Duration::from_secs(25)));
+        assert!(
+            !navigator
+                .reader_ref()
+                .unwrap()
+                .expired(start + Duration::from_secs(25))
+        );
+        assert!(navigator.reader_open());
+        navigator.close_reader();
         assert!(!navigator.reader_open());
-        assert_eq!(navigator.status(), &PromptStatus::Expired);
     }
 
     #[test]
@@ -2499,7 +2439,7 @@ mod tests {
             );
             let mut prompt = PromptScreen::new(text, receiver, start);
             let readable = draw_prompt(&mut terminal, &mut prompt);
-            assert!(readable.contains("Granted prompt · readable"));
+            assert!(readable.contains("User prompt · readable"));
             assert!(readable.contains("1 runtime context block hidden"));
             assert!(readable.contains("TAIL_MARKER"));
             assert!(!readable.contains("FIXTURE CONTEXT"));
@@ -2531,7 +2471,8 @@ mod tests {
             prompt.key(KeyCode::Char('z'));
             assert_eq!(draw_prompt(&mut terminal, &mut prompt), moved_readable);
             assert!(!prompt.expired(start + Duration::from_millis(24_999)));
-            assert!(prompt.expired(start + Duration::from_secs(25)));
+            assert!(!prompt.expired(start + Duration::from_secs(25)));
+            assert!(prompt.acknowledge.is_none());
         }
     }
 
@@ -2546,7 +2487,7 @@ mod tests {
             .map(|index| format!("Line {index}\n"))
             .collect::<String>();
         assert_eq!(
-            granted(&mut navigator, epoch, text),
+            delivered(&mut navigator, epoch, text),
             PromptAccepted::Accepted
         );
         draw(&mut navigator, 120, 20);

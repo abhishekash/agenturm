@@ -1,11 +1,10 @@
 use super::*;
-use agenturm_content::{PromptListing, ResolvedSource};
+use agenturm_content::ResolvedSource;
 use std::fs;
 
 struct Fixture {
     root: PathBuf,
     resolved: ResolvedSource,
-    automatic: bool,
 }
 
 impl Fixture {
@@ -32,12 +31,16 @@ impl Fixture {
                 source_root,
             },
             root,
-            automatic: true,
         }
     }
 
-    fn list(&self, store: Option<&Store>, session: &str, worker: Option<&str>) -> PromptListing {
-        list_user_prompts_with_access(
+    fn list(
+        &self,
+        store: Option<&Store>,
+        session: &str,
+        worker: Option<&str>,
+    ) -> Vec<PromptReference> {
+        list_user_prompts(
             &self.root.join("history.sqlite"),
             self,
             &ExtensionId::parse("harness.pi").unwrap(),
@@ -61,10 +64,6 @@ impl Fixture {
 }
 
 impl ContentSourceConfig for Fixture {
-    fn default_prompt_history(&self) -> bool {
-        self.automatic
-    }
-
     fn resolve_content_source(&self, id: &ExtensionId) -> Result<ResolvedSource, String> {
         if id.as_str() != self.resolved.source_id {
             return Err("Source is not configured".into());
@@ -80,25 +79,13 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn live_prompt_listing_defaults_on_but_saved_history_and_revocations_stay_explicit() {
+fn local_prompt_listing_needs_no_grant_even_after_a_prior_revocation() {
     let mut fixture = Fixture::new();
     let db = fixture.root.join("history.sqlite");
     let mut store = Store::open_collector(&db).unwrap();
     let scope = fixture.scope();
-    fixture.automatic = false;
-    assert!(matches!(
-        fixture.list(Some(&store), "fixture", None),
-        PromptListing::ApprovalRequired(_)
-    ));
-    assert!(!db.with_extension("sqlite.workspace.sqlite").exists());
-    drop(store);
-    fixture.automatic = true;
-    // A file-backed view without the active writer does not acquire a default.
-    assert!(matches!(
-        fixture.list(None, "fixture", None),
-        PromptListing::ApprovalRequired(_)
-    ));
-    store = Store::open_collector(&db).unwrap();
+    assert!(fixture.list(Some(&store), "fixture", None).is_empty());
+    assert!(store.current_content_grant(&scope).unwrap().is_none());
     let result = crate::cockpit_workflows::execute_prompt_with_config(
         &db,
         Some(&store),
@@ -114,56 +101,40 @@ fn live_prompt_listing_defaults_on_but_saved_history_and_revocations_stay_explic
     let agenturm_ui::WorkResult::PromptHistory(page) = result else {
         panic!("prompt page")
     };
-    assert_eq!(page.availability, agenturm_ui::PromptAvailability::Granted);
     assert_eq!(
-        fixture.list(Some(&store), "fixture", None),
-        PromptListing::Granted(vec![])
+        page.availability,
+        agenturm_ui::PromptAvailability::Available
     );
-    let grant = store.current_content_grant(&scope).unwrap().unwrap();
-    assert_eq!(
-        fixture.list(Some(&store), "fixture", None),
-        PromptListing::Granted(vec![])
-    );
-    assert_eq!(store.current_content_grant(&scope).unwrap(), Some(grant));
-    // Live default access follows an enabled grant to the current binding.
+    assert!(fixture.list(Some(&store), "fixture", None).is_empty());
+    assert!(store.current_content_grant(&scope).unwrap().is_none());
+    // Source-binding changes and old content revocations do not gate prompts.
     fixture.resolved.artifact_sha256 = Some("b".repeat(64));
-    assert_eq!(
-        fixture.list(Some(&store), "fixture", None),
-        PromptListing::Granted(vec![])
-    );
+    assert!(fixture.list(Some(&store), "fixture", None).is_empty());
     let changed_scope = fixture.scope();
     assert!(store.current_content_grant(&scope).unwrap().is_none());
     assert!(
         store
             .current_content_grant(&changed_scope)
             .unwrap()
-            .is_some()
+            .is_none()
     );
     fixture.resolved.artifact_sha256 = Some("a".repeat(64));
-    assert_eq!(
-        fixture.list(Some(&store), "fixture", None),
-        PromptListing::Granted(vec![])
-    );
-    assert!(store.revoke_source_content(scope.source_id()).unwrap());
-    assert!(matches!(
-        fixture.list(Some(&store), "fixture", None),
-        PromptListing::ApprovalRequired(_)
-    ));
     store.grant_content(&scope).unwrap();
-    assert_eq!(
-        fixture.list(Some(&store), "fixture", None),
-        PromptListing::Granted(vec![])
-    );
+    store
+        .revoke_content(scope.source_id(), scope.kind())
+        .unwrap();
+    assert!(fixture.list(Some(&store), "fixture", None).is_empty());
+    assert!(store.current_content_grant(&scope).unwrap().is_none());
 }
 
 #[test]
-fn default_prompt_access_still_proves_exact_committed_bytes_and_scope() {
+fn local_prompt_access_proves_exact_committed_bytes_and_scope() {
     use sha2::{Digest, Sha256};
     let (Some(host), Some(adapter)) = (
         std::env::var_os("AGENTURM_RUNTIME_PLUGIN_HOST"),
         std::env::var_os("AGENTURM_RUNTIME_PI_ADAPTER"),
     ) else {
-        eprintln!("set plugin host and Pi adapter paths to run real default-prompt proof test");
+        eprintln!("set plugin host and Pi adapter paths to run real local-prompt proof test");
         return;
     };
     let mut fixture = Fixture::new();
@@ -200,21 +171,23 @@ fn default_prompt_access_still_proves_exact_committed_bytes_and_scope() {
     .unwrap();
     assert!(!report.has_failures(), "{report:?}");
     let mut store = Store::open_collector(&db).unwrap();
-    let PromptListing::Granted(references) = fixture.list(Some(&store), "fixture", None) else {
-        panic!("default grant")
-    };
-    assert_eq!(references.len(), 1, "credential-like text remains filtered");
-    assert_eq!(references[0].turn_id, "turn-safe");
+    let references = fixture.list(Some(&store), "fixture", None);
     assert_eq!(
-        fixture.list(Some(&store), "other-session", None),
-        PromptListing::Granted(vec![])
+        references.len(),
+        2,
+        "local prompts are not credential-filtered"
     );
+    assert_eq!(references[0].turn_id, "turn-secret");
+    assert_eq!(fixture.list(Some(&store), "other-session", None), vec![]);
     assert_eq!(
         fixture.list(Some(&store), "fixture", Some("other-worker")),
-        PromptListing::Granted(vec![])
+        vec![]
     );
     let scope = fixture.scope();
-    let reference = &references[0];
+    let reference = references
+        .iter()
+        .find(|item| item.turn_id == "turn-safe")
+        .unwrap();
     let mut output = Vec::new();
     let reveal = |output: &mut Vec<u8>, store: &Store| {
         reveal_user_prompt(
@@ -239,17 +212,43 @@ fn default_prompt_access_still_proves_exact_committed_bytes_and_scope() {
             .unwrap()
             .contains("review synthetic changes")
     );
+    let secret_reference = references
+        .iter()
+        .find(|item| item.turn_id == "turn-secret")
+        .unwrap();
+    let mut secret_output = Vec::new();
+    reveal_user_prompt(
+        &db,
+        &fixture,
+        scope.source_id(),
+        PromptSelection {
+            session_id: "fixture",
+            worker_id: None,
+            event_id: &secret_reference.event_id,
+            revision: secret_reference.revision,
+            snapshot_id: secret_reference.snapshot_id,
+            history_identity: secret_reference.history_identity.as_deref(),
+        },
+        &mut secret_output,
+        Some(&store),
+    )
+    .unwrap();
+    assert!(
+        String::from_utf8(secret_output)
+            .unwrap()
+            .contains("API_KEY=fixture-private-value")
+    );
     store
         .revoke_content(scope.source_id(), scope.kind())
         .unwrap();
-    assert!(matches!(
-        fixture.list(Some(&store), "fixture", None),
-        PromptListing::ApprovalRequired(_)
-    ));
-    let mut denied_output = Vec::new();
-    assert!(reveal(&mut denied_output, &store).is_err());
-    assert!(denied_output.is_empty());
-    store.grant_content(&scope).unwrap();
+    assert_eq!(fixture.list(Some(&store), "fixture", None).len(), 2);
+    let mut after_revoke = Vec::new();
+    reveal(&mut after_revoke, &store).unwrap();
+    assert!(
+        String::from_utf8(after_revoke)
+            .unwrap()
+            .contains("review synthetic changes")
+    );
     let bytes = fs::read_to_string(&fixture.resolved.source_root).unwrap();
     fs::write(
         &fixture.resolved.source_root,
@@ -260,6 +259,6 @@ fn default_prompt_access_still_proves_exact_committed_bytes_and_scope() {
     assert!(reveal(&mut changed_output, &store).is_err());
     assert!(
         changed_output.is_empty(),
-        "a default grant never bypasses the committed-byte proof"
+        "a prompt read still requires the exact committed-byte proof"
     );
 }

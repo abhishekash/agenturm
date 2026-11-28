@@ -2,7 +2,7 @@
 
 use crate::{Result, SCHEMA_VERSION, Store, StoreError};
 use agenturm_kernel::{ExtensionId, ReadSnapshot};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -48,17 +48,6 @@ pub enum ContentKind {
 }
 
 impl ContentKind {
-    fn is_user_text(self) -> bool {
-        matches!(
-            self,
-            Self::PiUserText
-                | Self::CodexUserText
-                | Self::ClaudeUserText
-                | Self::KiroUserText
-                | Self::OpenCodeUserText
-        )
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             Self::PiUserText => "pi.user_text",
@@ -359,60 +348,7 @@ fn has_grant_schema(connection: &Connection) -> Result<bool> {
     }
 }
 
-// A missing permission is eligible for the local default. Keep an explicit
-// denial even when it precedes the first listing; never replace another binding.
-fn remember_user_text_denial(
-    connection: &Connection,
-    source_id: &ExtensionId,
-    kind: ContentKind,
-    fingerprint: [u8; 32],
-) -> Result<()> {
-    if kind.is_user_text() {
-        connection.execute(
-            "INSERT INTO agenturm_content_grants
-                (source_id, kind, source_fingerprint, epoch, nonce, enabled)
-             VALUES (?1, ?2, ?3, 1, randomblob(16), 0)
-             ON CONFLICT(source_id, kind) DO NOTHING",
-            params![source_id.as_str(), kind.as_str(), fingerprint],
-        )?;
-    }
-    Ok(())
-}
-
 impl Store {
-    /// Enables local prompt inspection by default. An existing enabled grant
-    /// follows the current binding for this source; a recorded revocation is
-    /// never overwritten. Call outside a content-delivery fence, then use the
-    /// normal source-proof and grant checks before disclosing anything.
-    pub fn ensure_default_user_text_grant(&self, scope: &ContentGrantScope) -> Result<()> {
-        self.verify_content_writer()?;
-        if !scope.kind.is_user_text() {
-            return Err(StoreError::Invalid(
-                "default prompt access requires a user-text kind",
-            ));
-        }
-        let transaction =
-            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "INSERT INTO agenturm_content_grants
-                (source_id, kind, source_fingerprint, epoch, nonce, enabled)
-             VALUES (?1, ?2, ?3, 1, randomblob(16), 1)
-             ON CONFLICT(source_id, kind) DO UPDATE SET
-                 source_fingerprint = excluded.source_fingerprint,
-                 epoch = agenturm_content_grants.epoch + 1,
-                 nonce = randomblob(16)
-             WHERE agenturm_content_grants.enabled = 1
-               AND agenturm_content_grants.source_fingerprint <> excluded.source_fingerprint",
-            params![
-                scope.source_id.as_str(),
-                scope.kind.as_str(),
-                scope.source_fingerprint
-            ],
-        )?;
-        transaction.commit()?;
-        Ok(())
-    }
-
     /// Authorizes an exact host scope. Repeating the same active approval is
     /// idempotent. Re-approval or a changed fingerprint creates a fresh epoch.
     pub fn grant_content(&mut self, scope: &ContentGrantScope) -> Result<ContentGrant> {
@@ -460,7 +396,6 @@ impl Store {
              WHERE source_id = ?1 AND kind = ?2 AND enabled = 1",
             params![source_id.as_str(), kind.as_str()],
         )?;
-        remember_user_text_denial(&transaction, source_id, kind, [0; 32])?;
         transaction.commit()?;
         Ok(changed != 0)
     }
@@ -481,12 +416,6 @@ impl Store {
                 scope.source_fingerprint
             ],
         )?;
-        remember_user_text_denial(
-            &transaction,
-            &scope.source_id,
-            scope.kind,
-            scope.source_fingerprint,
-        )?;
         transaction.commit()?;
         Ok(changed != 0)
     }
@@ -501,15 +430,6 @@ impl Store {
             "UPDATE agenturm_content_grants SET enabled = 0 WHERE source_id = ?1 AND enabled = 1",
             [source_id.as_str()],
         )?;
-        for kind in [
-            ContentKind::PiUserText,
-            ContentKind::CodexUserText,
-            ContentKind::ClaudeUserText,
-            ContentKind::KiroUserText,
-            ContentKind::OpenCodeUserText,
-        ] {
-            remember_user_text_denial(&transaction, source_id, kind, [0; 32])?;
-        }
         transaction.commit()?;
         Ok(changed != 0)
     }
@@ -571,14 +491,12 @@ impl Store {
     pub fn current_user_text_evidence(
         &self,
         scope: &ContentGrantScope,
-        grant: &ContentGrant,
         event_id: &str,
         revision: u32,
         worker_id: Option<&str>,
     ) -> Result<Option<UserTextEvidence>> {
         let mut found = self.current_user_text_candidates(
             scope,
-            grant,
             Some(event_id),
             None,
             worker_id,
@@ -592,15 +510,14 @@ impl Store {
     pub fn current_user_text_references(
         &self,
         scope: &ContentGrantScope,
-        grant: &ContentGrant,
         session_id: &str,
         worker_id: Option<&str>,
     ) -> Result<Vec<(String, UserTextEvidence)>> {
-        self.current_user_text_candidates(scope, grant, None, Some(session_id), worker_id, None)
+        self.current_user_text_candidates(scope, None, Some(session_id), worker_id, None)
     }
 
-    /// Joins the selected occurrence to its byte proof while the disclosure
-    /// caller holds the writer fence. User-text approvals grant no access here.
+    /// Joins the selected operation to its byte proof while the disclosure
+    /// caller holds the writer fence. Operation payloads use their own grant.
     pub fn current_codex_operation_evidence(
         &self,
         scope: &ContentGrantScope,
@@ -694,7 +611,6 @@ impl Store {
     fn current_user_text_candidates(
         &self,
         scope: &ContentGrantScope,
-        grant: &ContentGrant,
         event_id: Option<&str>,
         session_id: Option<&str>,
         worker_id: Option<&str>,
@@ -716,7 +632,16 @@ impl Store {
         ) {
             return Err(StoreError::StaleContentGrant);
         }
-        self.verify_content_grant(scope, grant)?;
+        if !matches!(
+            scope.kind,
+            ContentKind::PiUserText
+                | ContentKind::CodexUserText
+                | ContentKind::ClaudeUserText
+                | ContentKind::KiroUserText
+                | ContentKind::OpenCodeUserText
+        ) {
+            return Err(StoreError::StaleContentGrant);
+        }
         let version = self
             .connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
@@ -796,177 +721,6 @@ mod tests {
     use std::fs;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    fn with_default_grant_store(test: impl FnOnce(&mut Store, &std::path::Path)) {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "agenturm-default-prompt-{}-{unique}",
-            std::process::id()
-        ));
-        fs::create_dir(&directory).unwrap();
-        let mut store = Store::open_collector(directory.join("history.sqlite")).unwrap();
-        test(&mut store, &directory);
-        drop(store);
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn default_prompt_grants_follow_enabled_bindings_and_remain_user_text_only() {
-        with_default_grant_store(|store, _| {
-            let source = ExtensionId::parse("harness.fixture").unwrap();
-            for kind in [
-                ContentKind::PiUserText,
-                ContentKind::CodexUserText,
-                ContentKind::ClaudeUserText,
-                ContentKind::KiroUserText,
-                ContentKind::OpenCodeUserText,
-            ] {
-                let scope = ContentGrantScope::new(source.clone(), kind, [1; 32]);
-                assert!(store.current_content_grant(&scope).unwrap().is_none());
-                store.ensure_default_user_text_grant(&scope).unwrap();
-                let grant = store.current_content_grant(&scope).unwrap().unwrap();
-                store.ensure_default_user_text_grant(&scope).unwrap();
-                assert_eq!(
-                    store.current_content_grant(&scope).unwrap(),
-                    Some(grant.clone())
-                );
-                let changed = ContentGrantScope::new(source.clone(), kind, [2; 32]);
-                store.ensure_default_user_text_grant(&changed).unwrap();
-                let changed_grant = store.current_content_grant(&changed).unwrap().unwrap();
-                assert_eq!(changed_grant.epoch(), grant.epoch() + 1);
-                assert_ne!(
-                    changed_grant.binding_fingerprint(),
-                    grant.binding_fingerprint()
-                );
-                assert!(store.current_content_grant(&scope).unwrap().is_none());
-                store.ensure_default_user_text_grant(&changed).unwrap();
-                assert_eq!(
-                    store.current_content_grant(&changed).unwrap(),
-                    Some(changed_grant)
-                );
-                let sibling = ContentGrantScope::new(
-                    ExtensionId::parse("harness.sibling").unwrap(),
-                    kind,
-                    [1; 32],
-                );
-                assert!(store.current_content_grant(&sibling).unwrap().is_none());
-            }
-            for kind in [
-                ContentKind::PiEditDetail,
-                ContentKind::PiMcpDetail,
-                ContentKind::CodexMcpPayload,
-                ContentKind::ClaudeMcpPayload,
-                ContentKind::CodexEditDetail,
-                ContentKind::ClaudeEditDetail,
-                ContentKind::OpenCodeEditDetail,
-                ContentKind::CodexCommandDetail,
-                ContentKind::TelemetrySpanPayload,
-                ContentKind::TelemetryLogText,
-                ContentKind::EvalResultDetail,
-            ] {
-                let scope = ContentGrantScope::new(source.clone(), kind, [1; 32]);
-                assert!(store.ensure_default_user_text_grant(&scope).is_err());
-                assert!(store.current_content_grant(&scope).unwrap().is_none());
-            }
-        });
-    }
-
-    #[test]
-    fn prompt_default_never_undoes_revocation_before_or_after_first_access() {
-        with_default_grant_store(|store, directory| {
-            for (index, before) in [true, false].into_iter().enumerate() {
-                let source = ExtensionId::parse(format!("harness.fixture{index}")).unwrap();
-                let scope =
-                    ContentGrantScope::new(source.clone(), ContentKind::PiUserText, [3; 32]);
-                if !before {
-                    store.ensure_default_user_text_grant(&scope).unwrap();
-                }
-                assert_eq!(
-                    store.revoke_content(&source, scope.kind()).unwrap(),
-                    !before
-                );
-                store.ensure_default_user_text_grant(&scope).unwrap();
-                assert!(store.current_content_grant(&scope).unwrap().is_none());
-                let changed = ContentGrantScope::new(source.clone(), scope.kind(), [9; 32]);
-                store.ensure_default_user_text_grant(&changed).unwrap();
-                assert!(store.current_content_grant(&changed).unwrap().is_none());
-                let reopened = Store::open_collector(directory.join("history.sqlite")).unwrap();
-                reopened.ensure_default_user_text_grant(&scope).unwrap();
-                assert!(reopened.current_content_grant(&scope).unwrap().is_none());
-                reopened.ensure_default_user_text_grant(&changed).unwrap();
-                assert!(reopened.current_content_grant(&changed).unwrap().is_none());
-                drop(reopened);
-                let explicit = store.grant_content(&scope).unwrap();
-                assert_eq!(store.current_content_grant(&scope).unwrap(), Some(explicit));
-            }
-            let source = ExtensionId::parse("harness.bound").unwrap();
-            let scope = ContentGrantScope::new(source, ContentKind::CodexUserText, [4; 32]);
-            assert!(!store.revoke_bound_content(&scope).unwrap());
-            store.ensure_default_user_text_grant(&scope).unwrap();
-            assert!(store.current_content_grant(&scope).unwrap().is_none());
-            let replacement =
-                ContentGrantScope::new(scope.source_id().clone(), scope.kind(), [5; 32]);
-            let explicit = store.grant_content(&replacement).unwrap();
-            assert!(!store.revoke_bound_content(&scope).unwrap());
-            assert_eq!(
-                store.current_content_grant(&replacement).unwrap(),
-                Some(explicit)
-            );
-        });
-    }
-
-    #[test]
-    fn source_revocation_before_first_access_blocks_all_prompt_defaults_only_for_that_source() {
-        with_default_grant_store(|store, _| {
-            let source = ExtensionId::parse("harness.revoked").unwrap();
-            assert!(!store.revoke_source_content(&source).unwrap());
-            for kind in [
-                ContentKind::PiUserText,
-                ContentKind::CodexUserText,
-                ContentKind::ClaudeUserText,
-                ContentKind::KiroUserText,
-                ContentKind::OpenCodeUserText,
-            ] {
-                let scope = ContentGrantScope::new(source.clone(), kind, [6; 32]);
-                store.ensure_default_user_text_grant(&scope).unwrap();
-                assert!(store.current_content_grant(&scope).unwrap().is_none());
-                let other = ContentGrantScope::new(
-                    ExtensionId::parse("harness.other").unwrap(),
-                    kind,
-                    [6; 32],
-                );
-                store.ensure_default_user_text_grant(&other).unwrap();
-                assert!(store.current_content_grant(&other).unwrap().is_some());
-            }
-        });
-    }
-
-    #[test]
-    fn prompt_defaults_cannot_write_through_readers_or_reauthorize_backup_grants() {
-        with_default_grant_store(|store, directory| {
-            let scope = ContentGrantScope::new(
-                ExtensionId::parse("harness.pi").unwrap(),
-                ContentKind::PiUserText,
-                [7; 32],
-            );
-            let reader = Store::open_read_only(directory.join("history.sqlite")).unwrap();
-            assert!(reader.ensure_default_user_text_grant(&scope).is_err());
-            assert!(store.current_content_grant(&scope).unwrap().is_none());
-            drop(reader);
-            store.ensure_default_user_text_grant(&scope).unwrap();
-            let original = store.current_content_grant(&scope).unwrap().unwrap();
-            let backup = directory.join("backup.sqlite");
-            store.backup_to(&backup).unwrap();
-            let mut restored = Store::open_collector(&backup).unwrap();
-            restored.ensure_default_user_text_grant(&scope).unwrap();
-            assert!(restored.current_content_grant(&scope).unwrap().is_none());
-            assert!(restored.verify_content_grant(&scope, &original).is_err());
-            assert!(restored.grant_content(&scope).is_ok());
-        });
-    }
-
     #[test]
     fn worker_prompt_candidates_exclude_siblings_and_root_messages() {
         use agenturm_kernel::{
@@ -986,7 +740,6 @@ mod tests {
         let mut store = Store::open(&db).unwrap();
         let source = ExtensionId::parse("harness.codex").unwrap();
         let scope = ContentGrantScope::new(source.clone(), ContentKind::CodexUserText, [6; 32]);
-        let grant = store.grant_content(&scope).unwrap();
         let observations = [
             ("root-message", None, "root-turn", 1),
             ("worker-a-message", Some("worker-a"), "worker-a-turn", 2),
@@ -1021,7 +774,7 @@ mod tests {
         let references = store
             .with_user_content_fence(|store| {
                 store
-                    .current_user_text_references(&scope, &grant, "root-session", Some("worker-a"))
+                    .current_user_text_references(&scope, "root-session", Some("worker-a"))
                     .unwrap()
             })
             .unwrap();
@@ -1031,7 +784,7 @@ mod tests {
         let root_references = store
             .with_user_content_fence(|store| {
                 store
-                    .current_user_text_references(&scope, &grant, "root-session", None)
+                    .current_user_text_references(&scope, "root-session", None)
                     .unwrap()
             })
             .unwrap();
@@ -1042,7 +795,7 @@ mod tests {
             store
                 .with_user_content_fence(|store| {
                     store
-                        .current_user_text_evidence(&scope, &grant, "worker-a-message", 0, None)
+                        .current_user_text_evidence(&scope, "worker-a-message", 0, None)
                         .unwrap()
                 })
                 .unwrap()
@@ -1052,13 +805,7 @@ mod tests {
             store
                 .with_user_content_fence(|store| {
                     store
-                        .current_user_text_evidence(
-                            &scope,
-                            &grant,
-                            "worker-b-message",
-                            0,
-                            Some("worker-a"),
-                        )
+                        .current_user_text_evidence(&scope, "worker-b-message", 0, Some("worker-a"))
                         .unwrap()
                 })
                 .unwrap()

@@ -1759,18 +1759,15 @@ impl Workspace {
         self.prompt_receiver = Some(receiver);
     }
 
-    /// Routes one key to the integrated prompt navigator. Reads reuse the
-    /// existing grant-checked `RevealPrompt` path; the navigator only stores
-    /// identifiers and accepts a delivery for the exact selected request.
+    /// Routes one key to the prompt navigator. The navigator stores only
+    /// identifiers and accepts text for the exact selected request.
     fn prompt_nav_key(
         &mut self,
         sender: &mpsc::Sender<WorkspaceRequest>,
         key: event::KeyEvent,
     ) -> bool {
         let code = keymap::plain(key).unwrap_or(KeyCode::Null);
-        // The navigator may drop/replace its body on these keys. Extract its
-        // redaction acknowledgement BEFORE it mutates, and send only after the
-        // next flushed public frame.
+        // Clear the previous body before replacing it or leaving the reader.
         let main_navigation = code == KeyCode::Char('m')
             && self.prompt_nav.as_ref().is_some_and(|nav| {
                 nav.scope().worker.is_some() && nav.scope().main_session.is_some()
@@ -1810,17 +1807,6 @@ impl Workspace {
             }
             prompt::PromptInput::LoadEarlier => {
                 self.load_prompt_page(sender, true);
-                true
-            }
-            prompt::PromptInput::EnableHistory(anchor) => {
-                if self.pending.is_none() {
-                    nav.begin_load();
-                    self.request(
-                        sender,
-                        WorkspaceRequest::Work(WorkCommand::EnablePromptHistory(anchor.clone())),
-                        Change::Work(Some(anchor)),
-                    );
-                }
                 true
             }
             prompt::PromptInput::Retry => {
@@ -1890,7 +1876,7 @@ impl Workspace {
             return;
         }
         match page.availability {
-            PromptAvailability::Granted => {
+            PromptAvailability::Available => {
                 nav.set_capture(prompt::PromptCapture::Enabled);
                 let accepted = nav.accept_page(
                     token,
@@ -1910,7 +1896,6 @@ impl Workspace {
                 }
             }
             PromptAvailability::MissingIdentity => nav.missing_identity(),
-            PromptAvailability::ApprovalRequired(reason) => nav.approval_required(reason),
             PromptAvailability::Denied(reason) => nav.deny(reason),
             PromptAvailability::Unavailable(reason) => nav.unavailable(reason),
             PromptAvailability::Stale(reason) => nav.stale(reason),
@@ -1992,21 +1977,6 @@ impl Workspace {
             .as_ref()
             .is_some_and(|prompt| prompt.expired(now))
             && self.dismiss_prompt()
-    }
-
-    fn expire_prompt_nav(&mut self, now: Instant) -> bool {
-        let expired = self
-            .prompt_nav
-            .as_ref()
-            .and_then(|nav| nav.reader_ref())
-            .is_some_and(|reader| reader.expired(now));
-        if expired {
-            self.redact_prompt_nav(true);
-            if let Some(nav) = &mut self.prompt_nav {
-                nav.expired_status();
-            }
-        }
-        expired
     }
 
     fn private_display_gate(&self) -> Option<Arc<Mutex<bool>>> {
@@ -3698,13 +3668,6 @@ impl Workspace {
                 .as_ref()
                 .is_none_or(|nav| !nav.retry_available())
                 .then_some("No failed prompt load to retry"),
-            keymap::id::PROMPT_ENABLE => self
-                .prompt_nav
-                .as_ref()
-                .is_none_or(|nav| {
-                    !matches!(nav.status(), prompt::PromptStatus::ApprovalRequired(_))
-                })
-                .then_some("Select a local source that needs prompt permission"),
             keymap::id::PROMPT_READ
             | keymap::id::PROMPT_OLDER
             | keymap::id::PROMPT_NEWER
@@ -4096,7 +4059,6 @@ impl Workspace {
             keymap::id::EVIDENCE_PAGE => {
                 return self.send_key(sender, plain_code(KeyCode::PageDown));
             }
-            keymap::id::PROMPT_ENABLE => return self.send_key(sender, plain_key('a')),
             keymap::id::PROMPT_READ => {
                 return self.send_key(sender, plain_code(KeyCode::Enter));
             }
@@ -4492,7 +4454,6 @@ pub fn run_workspace_with_stop(
                     dirty = true;
                 }
                 dirty |= workspace.expire_prompt(Instant::now());
-                dirty |= workspace.expire_prompt_nav(Instant::now());
                 if dirty {
                     let active = workspace.private_display_gate();
                     let gate = active.as_ref().and_then(|active| active.lock().ok());
@@ -6753,7 +6714,7 @@ mod tests {
     }
 
     #[test]
-    fn text_focus_and_private_modal_precede_global_shortcuts() {
+    fn text_focus_and_local_prompt_precede_global_shortcuts() {
         let mut workspace = Workspace::new();
         workspace.agents.update(catalog(vec![session(
             "harness.codex",
@@ -6792,7 +6753,7 @@ mod tests {
         assert!(!workspace.agents.help && !workspace.agents.paused);
         assert!(requests.try_recv().is_err());
         assert!(!press(&mut workspace, &sender, KeyCode::Esc));
-        assert!(workspace.prompt.is_none() && workspace.redact_then_acknowledge.is_some());
+        assert!(workspace.prompt.is_none() && workspace.redact_then_acknowledge.is_none());
         assert!(!workspace.key(&sender, review));
         assert!(
             matches!(requests.try_recv(), Ok(WorkspaceRequest::History { selection: HistorySelection::Session(row, SessionView::Review), before: None, .. }) if row.session_id == "selected")
@@ -6800,82 +6761,53 @@ mod tests {
     }
 
     #[test]
-    fn prompt_layout_keeps_the_original_deadline_and_redaction_acknowledgement() {
+    fn local_prompt_stays_open_until_closed_without_display_acknowledgement() {
         let now = Instant::now();
-        for exit in [
-            Some(event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-            Some(event::KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
-            Some(event::KeyEvent::new(
-                KeyCode::Char('c'),
-                KeyModifiers::CONTROL,
-            )),
-            None,
-        ] {
-            let mut workspace = Workspace::new();
-            let (_producer, frames) = mpsc::channel();
-            let (acknowledgement, original_ack) = mpsc::channel();
-            let active = Arc::new(Mutex::new(true));
-            let receiver = PromptReceiver {
-                frames,
-                acknowledgement,
-                active: Arc::clone(&active),
-                guarded_active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                kind: PromptKind::User,
-            };
-            let (sender, requests) = mpsc::channel();
-            workspace.prompt = Some(PromptScreen::new(
-                "SCOPED_PROMPT_TEXT".into(),
-                receiver,
-                now,
-            ));
+        let mut workspace = Workspace::new();
+        let (_producer, frames) = mpsc::channel();
+        let (acknowledgement, original_ack) = mpsc::channel();
+        let active = Arc::new(Mutex::new(true));
+        let receiver = PromptReceiver {
+            frames,
+            acknowledgement,
+            active: Arc::clone(&active),
+            guarded_active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            kind: PromptKind::User,
+        };
+        let (sender, requests) = mpsc::channel();
+        workspace.prompt = Some(PromptScreen::new("LOCAL_PROMPT_TEXT".into(), receiver, now));
 
-            let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
-            let mut draw = |workspace: &mut Workspace| {
-                terminal
-                    .draw(|frame| draw_workspace(frame, workspace))
-                    .unwrap();
-                terminal
-                    .backend()
-                    .buffer()
-                    .content()
-                    .iter()
-                    .map(|cell| cell.symbol())
-                    .collect::<String>()
-            };
-            assert!(draw(&mut workspace).contains("SCOPED_PROMPT_TEXT"));
-            for _ in 0..3 {
-                assert!(!press(&mut workspace, &sender, KeyCode::Char('z')));
-                assert!(!workspace.expire_prompt(now + Duration::from_millis(24_999)));
-                assert!(draw(&mut workspace).contains("SCOPED_PROMPT_TEXT"));
-            }
-            for code in [KeyCode::Char('v'), KeyCode::Char('X')] {
-                assert!(!press(&mut workspace, &sender, code));
-            }
-            assert!(requests.try_recv().is_err());
-            assert!(workspace.view_io.clipboard.is_none());
-            assert!(workspace.view_io.form.is_none());
-            let prompt = workspace.prompt.as_ref().unwrap();
-            assert!(Arc::ptr_eq(&prompt.active, &active));
-            assert!(prompt.acknowledge.is_some());
-            assert_eq!(original_ack.try_recv(), Err(mpsc::TryRecvError::Empty));
+        let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+        let mut draw = |workspace: &mut Workspace| {
+            terminal
+                .draw(|frame| draw_workspace(frame, workspace))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let rendered = draw(&mut workspace);
+        assert!(rendered.contains("LOCAL_PROMPT_TEXT"));
+        assert!(rendered.contains("local source"));
+        assert!(!rendered.contains("closes after 25s"));
+        assert!(!workspace.expire_prompt(now + Duration::from_secs(25)));
+        assert!(draw(&mut workspace).contains("LOCAL_PROMPT_TEXT"));
+        let prompt = workspace.prompt.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&prompt.active, &active));
+        assert!(prompt.acknowledge.is_none());
+        assert!(original_ack.try_recv().is_err());
+        assert!(requests.try_recv().is_err());
+        assert!(workspace.view_io.clipboard.is_none());
+        assert!(workspace.view_io.form.is_none());
 
-            if let Some(key) = exit {
-                let quits = workspace.key(&sender, key);
-                assert_eq!(quits, key.code != KeyCode::Esc);
-                if quits {
-                    assert!(workspace.dismiss_prompt());
-                }
-            } else {
-                assert!(workspace.expire_prompt(now + Duration::from_secs(25)));
-            }
-            assert!(workspace.prompt.is_none());
-            assert_eq!(original_ack.try_recv(), Err(mpsc::TryRecvError::Empty));
-            assert!(!draw(&mut workspace).contains("SCOPED_PROMPT_TEXT"));
-            assert_eq!(original_ack.try_recv(), Err(mpsc::TryRecvError::Empty));
-            workspace.acknowledge_redaction();
-            assert_eq!(original_ack.try_recv(), Ok(()));
-            assert!(workspace.redact_then_acknowledge.is_none());
-        }
+        assert!(!press(&mut workspace, &sender, KeyCode::Esc));
+        assert!(workspace.prompt.is_none());
+        assert!(!draw(&mut workspace).contains("LOCAL_PROMPT_TEXT"));
+        assert!(original_ack.try_recv().is_err());
     }
 
     #[test]
@@ -9150,9 +9082,8 @@ mod tests {
     }
 
     #[test]
-    fn prompt_permission_action_keeps_the_exact_source_session_and_worker() {
-        let mut row = session("harness.codex.exact", "permission-session", "running", None);
-        row.worker_id = Some("worker-a".into());
+    fn prompt_history_opens_without_an_enable_action() {
+        let row = session("harness.codex.exact", "prompt-session", "running", None);
         let anchor = WorkAnchor::from(&row);
         let mut workspace = Workspace::new();
         workspace.history.push(HistoryView::new(
@@ -9161,41 +9092,23 @@ mod tests {
         ));
         let (sender, requests) = mpsc::channel();
         press(&mut workspace, &sender, KeyCode::Char('P'));
-        let _ = requests.try_recv().unwrap();
-        let mut page = prompt_page(anchor.clone());
-        page.entries.clear();
-        page.availability = crate::workbench::PromptAvailability::ApprovalRequired(
-            "Current source needs approval".into(),
-        );
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(WorkspaceRequest::Work(WorkCommand::Prompts(owner))) if owner == anchor
+        ));
+        let page = prompt_page(anchor.clone());
         workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::PromptHistory(page))));
-        for (width, height) in [(120, 32), (80, 24), (60, 18)] {
-            let text = workspace_text(&mut workspace, width, height);
-            assert!(text.contains("Enable prompt history"), "{text}");
-            assert!(text.contains("a Enable this source"), "{text}");
-            assert!(!text.contains("Access denied"), "{text}");
-            assert!(!text.contains("Metadata only"), "{text}");
-        }
-        press(&mut workspace, &sender, KeyCode::Enter);
-        assert!(
-            requests.try_recv().is_err(),
-            "Reading never silently grants access"
+        assert_eq!(
+            workspace.prompt_nav.as_ref().unwrap().selected_ordinal(),
+            Some(1)
         );
-        press(&mut workspace, &sender, KeyCode::Char('a'));
-        assert!(
-            matches!(requests.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::EnablePromptHistory(owner))) if owner == anchor)
-        );
-        workspace.finish(Err("The source changed before approval".into()));
-        let text = workspace_text(&mut workspace, 80, 24);
-        assert!(
-            text.contains("The source changed before approval"),
-            "{text}"
-        );
-        assert!(!text.contains("Loading prompt history"), "{text}");
-        press(&mut workspace, &sender, KeyCode::Char('a'));
-        assert!(
-            requests.try_recv().is_err(),
-            "Only the approval-required state enables this action"
-        );
+        workspace.start_deferred_prompt_read(&sender);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(WorkspaceRequest::Work(WorkCommand::RevealPrompt(entry, _)))
+                if entry.event_id == "prompt-event"
+        ));
+        assert!(workspace.prompt_read_epoch.is_some());
     }
 
     #[test]
@@ -9216,12 +9129,15 @@ mod tests {
         let mut page = prompt_page(anchor);
         page.entries.clear();
         page.availability = crate::workbench::PromptAvailability::Denied(
-            "Approval required for this source".into(),
+            "The selected source could not be verified".into(),
         );
         workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::PromptHistory(page))));
         for (width, height) in [(120, 32), (80, 24), (60, 18)] {
             let text = workspace_text(&mut workspace, width, height);
-            assert!(text.contains("Approval required for this source"), "{text}");
+            assert!(
+                text.contains("The selected source could not be verified"),
+                "{text}"
+            );
             assert!(!text.contains("Metadata only"), "{text}");
         }
     }
@@ -9253,7 +9169,7 @@ mod tests {
                 retained_cap: 256,
                 limited: false,
                 older: None,
-                availability: crate::workbench::PromptAvailability::Granted,
+                availability: crate::workbench::PromptAvailability::Available,
                 entries: vec![PromptEntry {
                     anchor: WorkAnchor {
                         source: "harness.codex".into(),
@@ -9441,7 +9357,7 @@ mod tests {
             retained_cap: 256,
             limited: false,
             older: None,
-            availability: crate::workbench::PromptAvailability::Granted,
+            availability: crate::workbench::PromptAvailability::Available,
         }
     }
 
@@ -9508,7 +9424,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_private_reader_redacts_before_ack_and_never_caches_a_captured_label() {
+    fn inline_local_reader_clears_on_navigation_and_never_caches_a_prompt_label() {
         for action in 0..5 {
             let (mut workspace, ack, guarded) = inline_private_fixture();
             let (sender, _requests) = mpsc::channel();
@@ -9532,11 +9448,29 @@ mod tests {
                     press(&mut workspace, &sender, KeyCode::Char('['));
                 }
                 2 => {
-                    assert!(workspace.expire_prompt_nav(Instant::now() + Duration::from_secs(26)));
+                    assert!(
+                        !workspace
+                            .prompt_nav
+                            .as_ref()
+                            .unwrap()
+                            .reader_ref()
+                            .unwrap()
+                            .expired(Instant::now() + Duration::from_secs(26))
+                    );
+                    press(&mut workspace, &sender, KeyCode::Esc);
                 }
                 3 => {
                     guarded.store(false, Ordering::Release);
-                    assert!(workspace.expire_prompt_nav(Instant::now()));
+                    assert!(
+                        !workspace
+                            .prompt_nav
+                            .as_ref()
+                            .unwrap()
+                            .reader_ref()
+                            .unwrap()
+                            .expired(Instant::now())
+                    );
+                    press(&mut workspace, &sender, KeyCode::Esc);
                 }
                 _ => {
                     assert!(workspace.key(
@@ -9546,10 +9480,7 @@ mod tests {
                     assert!(workspace.redact_prompt_nav(true));
                 }
             }
-            assert!(
-                matches!(ack.try_recv(), Err(mpsc::TryRecvError::Empty)),
-                "ACK must stay connected until redraw"
-            );
+            assert!(ack.try_recv().is_err(), "local prompts do not use an ACK");
             for (width, height) in [(120, 32), (80, 24), (60, 18)] {
                 assert!(
                     !workspace_text(&mut workspace, width, height)
@@ -9557,31 +9488,30 @@ mod tests {
                 );
             }
             workspace.acknowledge_redaction();
-            assert_eq!(ack.try_recv(), Ok(()));
+            assert!(ack.try_recv().is_err());
         }
     }
 
     #[test]
-    fn inline_private_reader_checks_the_same_locked_display_gate_as_fullscreen() {
-        let (mut workspace, ack, _guarded) = inline_private_fixture();
-        let active = workspace.private_display_gate().unwrap();
-        *active.lock().unwrap() = false;
-        let gate = active.lock().unwrap();
-        workspace.enforce_private_display_gate(*gate);
+    fn local_inline_prompt_does_not_use_a_revocable_display_gate() {
+        let (mut workspace, ack, guarded) = inline_private_fixture();
+        guarded.store(false, Ordering::Release);
+        assert!(workspace.private_display_gate().is_none());
+        assert!(workspace_text(&mut workspace, 80, 24).contains("PRIVATE_FIRST_LINE_MARKER"));
+        assert!(ack.try_recv().is_err());
+        let (sender, _) = mpsc::channel();
+        press(&mut workspace, &sender, KeyCode::Esc);
         assert!(!workspace_text(&mut workspace, 80, 24).contains("PRIVATE_FIRST_LINE_MARKER"));
-        assert!(matches!(ack.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        workspace.acknowledge_redaction();
-        assert_eq!(ack.try_recv(), Ok(()));
     }
 
     #[test]
-    fn an_unavailable_main_session_key_does_not_mutate_a_private_reader() {
+    fn an_unavailable_main_session_key_does_not_mutate_a_local_prompt_reader() {
         let (mut workspace, ack, _guarded) = inline_private_fixture();
         let (sender, requests) = mpsc::channel();
         press(&mut workspace, &sender, KeyCode::Char('m'));
         assert!(workspace_text(&mut workspace, 80, 24).contains("PRIVATE_FIRST_LINE_MARKER"));
         assert!(workspace.redact_then_acknowledge.is_none());
-        assert!(matches!(ack.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(ack.try_recv().is_err());
         assert!(requests.try_recv().is_err());
     }
 

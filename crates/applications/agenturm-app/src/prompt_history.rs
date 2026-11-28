@@ -4,8 +4,8 @@
 //! most [`agenturm_store::MAX_PROMPT_REFERENCES`] references. This module turns
 //! that window into deterministic older pages without re-querying or widening
 //! scope, and reports the retained cap so the UI never claims a complete
-//! transcript. Grant proof remains in `agenturm-content`; no reference here is
-//! readable until `content_preview::reveal_user_prompt` rechecks the grant.
+//! transcript. No prompt grant is needed; `agenturm-content` still proves the
+//! exact selected occurrence against the current local source before reading.
 
 use crate::content_preview::PromptReference;
 use agenturm_kernel::ExtensionId;
@@ -71,9 +71,8 @@ impl PromptPage {
 pub(crate) enum PromptHistoryError {
     MissingIdentity,
     /// The source changed or its capture could not be proven. The reason is
-    /// shown verbatim; a missing approval has its own recoverable state.
+    /// shown verbatim.
     Denied(String),
-    ApprovalRequired(String),
     /// The capability is not present in this build or mode.
     Unavailable(String),
 }
@@ -84,7 +83,7 @@ impl fmt::Display for PromptHistoryError {
             Self::MissingIdentity => {
                 formatter.write_str("Prompt history needs a session or agent ID")
             }
-            Self::Denied(reason) | Self::ApprovalRequired(reason) => formatter.write_str(reason),
+            Self::Denied(reason) => formatter.write_str(reason),
             Self::Unavailable(reason) => formatter.write_str(reason),
         }
     }
@@ -135,7 +134,7 @@ pub(crate) fn window(
     }
 }
 
-/// Loads one prompt-history page under the current grant.
+/// Loads one prompt-history page from the exact local source.
 pub(crate) fn scoped_window(
     references: Vec<PromptReference>,
     turn: Option<&str>,
@@ -157,7 +156,7 @@ pub(crate) fn scoped_window(
     result
 }
 
-/// Loads one prompt-history page under the current grant.
+/// Loads one prompt-history page from the exact local source.
 pub(crate) struct PromptReadScope<'a> {
     pub(crate) source: &'a ExtensionId,
     pub(crate) session: &'a str,
@@ -165,7 +164,7 @@ pub(crate) struct PromptReadScope<'a> {
     pub(crate) turn: Option<&'a str>,
 }
 
-/// Loads one prompt-history page under the current grant.
+/// Loads one prompt-history page from the exact local source.
 pub(crate) fn load_page(
     db: &Path,
     config: &(impl crate::content_preview::ContentSourceConfig + ?Sized),
@@ -185,16 +184,9 @@ pub(crate) fn load_page(
     }
     #[cfg(target_os = "linux")]
     {
-        let references = match crate::content_preview::list_user_prompts_with_access(
-            db, config, source, session, worker, writer,
-        )
-        .map_err(PromptHistoryError::Denied)?
-        {
-            agenturm_content::PromptListing::Granted(references) => references,
-            agenturm_content::PromptListing::ApprovalRequired(reason) => {
-                return Err(PromptHistoryError::ApprovalRequired(reason));
-            }
-        };
+        let references =
+            crate::content_preview::list_user_prompts(db, config, source, session, worker, writer)
+                .map_err(PromptHistoryError::Denied)?;
         Ok(scoped_window(references, turn, before, page))
     }
     #[cfg(not(target_os = "linux"))]

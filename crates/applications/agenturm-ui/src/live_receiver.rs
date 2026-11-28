@@ -201,9 +201,10 @@ impl LiveProtectedDisplay {
     }
 
     fn frame_gate(&self) -> Option<FrameGate> {
+        let expires = self.screen.as_ref()?.expires_at()?;
         Some(FrameGate {
             active: Arc::clone(self.gate.as_ref()?),
-            expires: self.screen.as_ref()?.expires_at(),
+            expires,
         })
     }
 
