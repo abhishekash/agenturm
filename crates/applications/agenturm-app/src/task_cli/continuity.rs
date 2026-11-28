@@ -391,7 +391,9 @@ fn with_frozen_source<T>(
 
 fn check_proof(frozen: &TaskSourceProof, current: &TaskSourceProof) -> TaskResult<()> {
     if frozen != current {
-        return Err("The source evidence or its approval changed. Prepare a new draft against the current evidence.".into());
+        return Err(
+            "The source evidence changed. Prepare a new draft against the current evidence.".into(),
+        );
     }
     Ok(())
 }

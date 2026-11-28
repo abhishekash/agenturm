@@ -225,7 +225,7 @@ fn tasks_share_the_cockpit_ledger_and_validate_exact_history_links() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn source_backed_task_drafts_require_the_same_exact_live_grant_and_keep_authored_state() {
+fn source_backed_task_drafts_bind_exact_local_prompts_and_keep_authored_state() {
     use serde_json::json;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
@@ -313,7 +313,16 @@ fn source_backed_task_drafts_require_the_same_exact_live_grant_and_keep_authored
         "--review-file",
         review_file.to_str().unwrap(),
     ];
-    assert_failure(run(&db, &review_args));
+    let receipt_draft = run(&db, &review_args);
+    assert!(
+        receipt_draft.status.success(),
+        "{}",
+        String::from_utf8_lossy(&receipt_draft.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&receipt_draft.stdout).unwrap()["excerpt"],
+        content
+    );
     let task = self::json(
         &db,
         &[
@@ -345,18 +354,6 @@ fn source_backed_task_drafts_require_the_same_exact_live_grant_and_keep_authored
             path,
         ]
     };
-    let acquire = || {
-        invoke(&[
-            "content",
-            "grant",
-            "--db",
-            db_arg,
-            "--source-id",
-            "harness.pi",
-            "--config",
-            config_arg,
-        ])
-    };
     let draft_path = draft.to_str().unwrap();
     let unbound_path = unbound.to_str().unwrap();
     let prepare = |turn| {
@@ -364,9 +361,8 @@ fn source_backed_task_drafts_require_the_same_exact_live_grant_and_keep_authored
         args.extend(["--task-id", &id]);
         run(&db, &args)
     };
-    assert_failure(prepare("turn-1"));
-    assert!(!draft.exists());
-    check(acquire());
+    check(prepare("turn-1"));
+    assert!(draft.exists());
     let mut forged_review = receipt.clone();
     for (name, altered) in [
         ("history_identity", json!("1".repeat(32))),
@@ -399,19 +395,8 @@ fn source_backed_task_drafts_require_the_same_exact_live_grant_and_keep_authored
         .unwrap()
         .backup_to(&restored_copy)
         .unwrap();
-    check(invoke(&[
-        "content",
-        "grant",
-        "--db",
-        restored_copy.to_str().unwrap(),
-        "--source-id",
-        "harness.pi",
-        "--config",
-        config_arg,
-    ]));
     assert_failure(run(&restored_copy, &review_args));
     assert_failure(prepare("another-turn"));
-    check(prepare("turn-1"));
     assert_failure(prepare("turn-1"));
     assert_eq!(
         std::fs::metadata(&draft).unwrap().permissions().mode() & 0o777,
@@ -532,11 +517,10 @@ fn source_backed_task_drafts_require_the_same_exact_live_grant_and_keep_authored
         "--source-id",
         "harness.pi",
     ]));
-    assert_failure(run(&db, &reveal_args));
-    assert_failure(run(&db, &review_args));
-    assert_failure(approve(pending_review_draft.to_str().unwrap(), &db));
-    check(acquire());
-    assert_failure(run(&db, &reveal_args));
+    check(run(&db, &reveal_args));
+    check(run(&db, &review_args));
+    check(approve(pending_review_draft.to_str().unwrap(), &db));
+    check(run(&db, &reveal_args));
     assert_failure(approve(pending_review_draft.to_str().unwrap(), &db));
     let metadata = self::json(&db, &["continuity", &id]);
     assert_eq!(
@@ -559,7 +543,7 @@ fn source_backed_task_drafts_require_the_same_exact_live_grant_and_keep_authored
     Store::restore_workspace_bundle(&backup, &restored).unwrap();
     let restored_db = restored.join("history.sqlite");
     assert_failure(approve(unbound_path, &restored_db));
-    assert_failure(run(&restored_db, &reveal_args));
+    assert_eq!(self::json(&restored_db, &reveal_args)["excerpt"], content);
     assert_eq!(self::json(&restored_db, &["continuity", &id]), metadata);
 }
 
