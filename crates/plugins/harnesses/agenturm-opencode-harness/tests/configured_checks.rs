@@ -271,7 +271,7 @@ fn run(command: &mut Command) -> String {
 }
 
 #[test]
-fn opencode_turns_and_granted_prompts_survive_collection_and_reopen() {
+fn opencode_turns_and_prompts_are_source_proven_without_grants() {
     use sha2::{Digest, Sha256};
 
     let (Some(app), Some(host)) = (
@@ -381,15 +381,8 @@ fn opencode_turns_and_granted_prompts_survive_collection_and_reopen() {
         }
         command
     };
-    assert!(
-        !request("list")
-            .args(["--session-id", "ses_schema_fixture"])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    run(&mut request("grant"));
+    // Revoking private tool-content grants must not disable local prompts.
+    run(&mut request("revoke"));
     let listed = run(request("list").args(["--session-id", "ses_schema_fixture"]));
     let listed: Value = serde_json::from_str(&listed).unwrap();
     assert_eq!(listed.as_array().unwrap().len(), 2);
@@ -531,29 +524,22 @@ fn opencode_turns_and_granted_prompts_survive_collection_and_reopen() {
         .arg(&bundle)
         .arg("--output")
         .arg(&restored));
-    assert!(
-        !Command::new(&app)
-            .args(["content", "preview", "--db"])
-            .arg(restored.join("history.sqlite"))
-            .args([
-                "--source-id",
-                "harness.opencode",
-                "--event-id",
-                event,
-                "--revision",
-                "0",
-                "--config"
-            ])
-            .arg(&config)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    let restored_preview = run(Command::new(&app)
+        .args(["content", "preview", "--db"])
+        .arg(restored.join("history.sqlite"))
+        .args([
+            "--source-id",
+            "harness.opencode",
+            "--event-id",
+            event,
+            "--revision",
+            "0",
+            "--config",
+        ])
+        .arg(&config));
+    assert_eq!(restored_preview.trim(), r#""review fixture scenario""#);
 
     run(&mut request("revoke"));
-    assert!(!preview.output().unwrap().status.success());
-    run(&mut request("grant"));
     assert_eq!(run(&mut preview).trim(), r#""review fixture scenario""#);
 
     // Updating native bytes without changing the recorded timestamp must
@@ -570,10 +556,7 @@ fn opencode_turns_and_granted_prompts_survive_collection_and_reopen() {
     fs::rename(&source, &replacement).unwrap();
     fs::copy(&replacement, &source).unwrap();
     assert!(!preview.output().unwrap().status.success());
-    run(&mut request("grant"));
-    assert!(!preview.output().unwrap().status.success());
     fs::rename(&replacement, &source).unwrap();
-    run(&mut request("grant"));
     collect();
     assert_eq!(run(&mut preview).trim(), r#""review fixture scenario""#);
 
