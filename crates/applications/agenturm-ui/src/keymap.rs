@@ -118,7 +118,6 @@ pub(crate) mod id {
     pub(crate) const ACTIVITY_PROMPTS: &str = "activity.prompts-only";
     pub(crate) const EVIDENCE_HOME_END: &str = "evidence.home-end";
     pub(crate) const EVIDENCE_PAGE: &str = "evidence.page";
-    pub(crate) const PROMPT_ENABLE: &str = "prompt.enable";
     pub(crate) const PROMPT_READ: &str = "prompt.read";
     pub(crate) const PROMPT_OLDER: &str = "prompt.older";
     pub(crate) const PROMPT_NEWER: &str = "prompt.newer";
@@ -520,42 +519,34 @@ pub(crate) const ACTIONS: &[Action] = &[
         &[Context::CommandCenter, Context::History],
     ),
     action(
-        id::PROMPT_ENABLE,
-        "a",
-        "Enable prompt history for this source",
-        "Allow user-text reads from this exact local source; tool payload permissions stay separate",
-        Group::Review,
-        &[Context::History],
-    ),
-    action(
         id::PROMPT_READ,
         "Enter / →",
-        "Read selected request",
-        "Read the selected request under the current grant; the navigator keeps its scope",
+        "Reopen selected prompt",
+        "The latest prompt opens automatically; use these keys to reopen the selected text",
         Group::Review,
         &[Context::History],
     ),
     action(
         id::PROMPT_OLDER,
         "[",
-        "Earlier loaded request",
-        "Select the previous loaded request without scrolling the captured body",
+        "Earlier loaded prompt",
+        "Open the previous prompt directly",
         Group::Review,
         &[Context::History],
     ),
     action(
         id::PROMPT_NEWER,
         "]",
-        "Newer loaded request",
-        "Select the next loaded request without scrolling the captured body",
+        "Newer loaded prompt",
+        "Open the next prompt directly",
         Group::Review,
         &[Context::History],
     ),
     action(
         id::PROMPT_LATEST,
         "l",
-        "Latest loaded request",
-        "Select the newest loaded request in the exact source/session/worker scope",
+        "Latest loaded prompt",
+        "Open the newest prompt in the current scope",
         Group::Review,
         &[Context::History],
     ),
@@ -1169,7 +1160,7 @@ impl Focus {
         )
     }
 
-    /// A prompt reader owns Escape and never yields a granted body to help or
+    /// A prompt reader owns Escape and never yields its body to help or
     /// global navigation. It has the same precedence as `PrivatePrompt`.
     pub(crate) fn prompt_reader(self) -> bool {
         matches!(self, Self::PromptReader | Self::PrivatePrompt)

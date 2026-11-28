@@ -79,7 +79,7 @@ pub struct PromptEntry {
     pub history_identity: Option<String>,
 }
 
-/// Cursor and proof for paging only within one granted retained prompt window.
+/// Cursor and proof for paging only within one retained prompt window.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PromptHistoryCursor {
     pub timestamp: u64,
@@ -90,8 +90,7 @@ pub struct PromptHistoryCursor {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PromptAvailability {
-    Granted,
-    ApprovalRequired(String),
+    Available,
     MissingIdentity,
     Denied(String),
     Unavailable(String),
@@ -249,6 +248,7 @@ pub struct PromptDelivery {
     acknowledgement: mpsc::Receiver<()>,
     active: Arc<Mutex<bool>>,
     guarded_active: Arc<AtomicBool>,
+    requires_acknowledgement: bool,
 }
 
 pub(super) struct PromptReceiver {
@@ -275,7 +275,7 @@ pub(super) enum PromptKind {
 impl PromptKind {
     pub(super) fn title(self) -> &'static str {
         match self {
-            Self::User => "Granted prompt",
+            Self::User => "User prompt",
             Self::Mcp => "Granted MCP payload",
             Self::Edit => "Granted file edit",
             Self::Telemetry => "Producer-captured text",
@@ -300,6 +300,7 @@ pub(super) fn prompt_channel(kind: PromptKind) -> (PromptDelivery, PromptReceive
             acknowledgement: ack,
             active: Arc::clone(&active),
             guarded_active: Arc::clone(&guarded_active),
+            requires_acknowledgement: kind != PromptKind::User,
         },
         PromptReceiver {
             frames: received,
@@ -312,13 +313,20 @@ pub(super) fn prompt_channel(kind: PromptKind) -> (PromptDelivery, PromptReceive
 }
 
 impl PromptDelivery {
-    /// Deliver one frame and check a revocable receiver authority until the
-    /// terminal has redrawn its metadata view and acknowledged redaction.
-    /// Each verification callback must honor the supplied absolute deadline.
+    /// Deliver one guarded private-payload frame after rechecking revocable
+    /// authority through the terminal's redaction acknowledgement. Local user
+    /// prompts take the unguarded immediate-delivery path. Each verification
+    /// callback must honor the supplied absolute deadline.
     pub fn flush_guarded(
         &mut self,
         mut verify: impl FnMut(Instant) -> Result<(), String>,
     ) -> Result<(), String> {
+        if !self.requires_acknowledgement {
+            return self
+                .frames
+                .send(std::mem::take(&mut self.buffer))
+                .map_err(|_| "Private content window closed".into());
+        }
         const INTERVAL: Duration = Duration::from_secs(1);
         const CHECK_LIMIT: Duration = Duration::from_millis(750);
         const DISPLAY_LIMIT: Duration = Duration::from_secs(30);
@@ -382,6 +390,9 @@ impl io::Write for PromptDelivery {
         self.frames
             .send(std::mem::take(&mut self.buffer))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "prompt window closed"))?;
+        if !self.requires_acknowledgement {
+            return Ok(());
+        }
         if self
             .acknowledgement
             .recv_timeout(Duration::from_secs(30))
@@ -518,8 +529,6 @@ pub enum WorkCommand {
     Seen(RequestEntry),
     Locate(RequestEntry),
     Prompts(WorkAnchor),
-    /// Explicit user consent, limited to user text from this exact local source.
-    EnablePromptHistory(WorkAnchor),
     PromptPage {
         anchor: WorkAnchor,
         before: Option<PromptHistoryCursor>,
@@ -2793,7 +2802,7 @@ impl Workbench {
                     .get(selected)
                     .map(|item| anchor_details(&item.anchor))
                     .unwrap_or_default(),
-                "No prompt references for this exact session. Collection must record a user turn; reading its text also needs a source grant.",
+                "No prompt references for this exact session. Collection must record a user turn before its text can be read.",
             ),
             WorkResult::TelemetrySpans(spans) => (
                 "Captured span text",
@@ -3050,6 +3059,22 @@ mod tests {
 
     fn key(code: KeyCode) -> event::KeyEvent {
         event::KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn user_prompt_delivery_does_not_wait_for_display_acknowledgement() {
+        use std::io::Write;
+
+        let (mut delivery, receiver) = prompt_channel(PromptKind::User);
+        delivery
+            .write_all(&serde_json::to_vec("local prompt").unwrap())
+            .unwrap();
+        delivery.flush().unwrap();
+        let frame = receiver.frames.try_recv().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<String>(&frame).unwrap(),
+            "local prompt"
+        );
     }
 
     fn tasks() -> WorkResult {

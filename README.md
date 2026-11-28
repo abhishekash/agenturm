@@ -68,7 +68,7 @@ See [installation and upgrade details](docs/install.md) if the command is not on
 
 | Source | How it connects |
 | --- | --- |
-| Codex, Claude Code, OpenCode, and Pi | Discovers supported local session records. OpenCode’s local database is read-only. |
+| Codex, Claude Code, Kiro, OpenCode, and Pi | Discovers supported local session records. OpenCode’s local database is read-only. |
 | OpenTelemetry-instrumented processes | Sends traces, logs, and metrics to Agenturm’s local OTLP/HTTP receiver. |
 
 The available detail depends on each runtime, its configuration, and the retained records. For process telemetry, the process must already use an OpenTelemetry SDK and exporter; Agenturm does not inject instrumentation. See [usage](docs/usage.md) and [receiver setup](docs/receiver.md).
@@ -107,7 +107,7 @@ Session records and telemetry can contain prompts, commands, file paths, tool in
 
 - The normal workflow stores data in local SQLite; the receiver binds to loopback by default.
 - Local inspection does not require an Agenturm account or API key.
-- Linux live prompt history is enabled by default, including after source-binding updates; explicit revocations are respected and tool payload permissions stay separate. [Access and opt-out](docs/default-prompt-history.html).
+- Linux prompt history opens locally without an enable step, timeout, or display acknowledgement; exact source proofs still apply and tool payload permissions stay separate. [Prompt privacy](docs/default-prompt-history.html).
 - Content access and exports have explicit boundaries. Retention is logical deletion, not secure erasure.
 
 Read [privacy and capture boundaries](docs/privacy.md) before sharing a database or review export. For network access, follow the receiver guide’s authentication and TLS requirements rather than exposing the local receiver directly.

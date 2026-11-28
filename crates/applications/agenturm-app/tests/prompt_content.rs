@@ -263,7 +263,7 @@ fn failure_candidates_page_retained_metadata_at_one_snapshot() {
 }
 
 #[test]
-fn preview_requires_a_current_grant_and_exact_committed_pi_bytes() {
+fn prompts_are_grant_free_and_require_exact_committed_pi_bytes() {
     let (Some(plugin_host), Some(adapter)) = (
         std::env::var_os("AGENTURM_RUNTIME_PLUGIN_HOST"),
         std::env::var_os("AGENTURM_RUNTIME_PI_ADAPTER"),
@@ -379,7 +379,6 @@ fn preview_requires_a_current_grant_and_exact_committed_pi_bytes() {
             &["--config", config_arg, "--session-id", session_id],
         )
     };
-    let approve = || content("grant", &["--config", config_arg]);
     let preview = |event_id: &str| {
         content(
             "preview",
@@ -447,13 +446,10 @@ fn preview_requires_a_current_grant_and_exact_committed_pi_bytes() {
         result[0]["source_reference"].as_str().unwrap().to_owned()
     };
 
-    denied(list("pi-fixture"), "requires approval");
-    denied(preview(event("turn-1")), "requires approval");
-    let blocked = records(investigate("review message", None));
-    assert_eq!(blocked.len(), 1);
-    assert_eq!(blocked[0]["unavailable_candidates"], 1);
-    assert_eq!(blocked[0]["matched"], 0);
-    checked(approve());
+    checked(content("revoke", &[]));
+    let local_prompts: Value = serde_json::from_str(&checked(list("pi-fixture"))).unwrap();
+    assert_eq!(local_prompts.as_array().unwrap().len(), 3);
+    assert_eq!(checked(preview(event("turn-1"))), "\"review message\"\n");
 
     let first_page = records(investigate("REVIEW message", None));
     let first_cursor = first_page[0]["next_cursor"].as_str().unwrap();
@@ -510,6 +506,14 @@ fn preview_requires_a_current_grant_and_exact_committed_pi_bytes() {
                 "history_identity": identity,
             },
             {
+                "event_id": event("turn-2"),
+                "revision": 0,
+                "turn_id": "turn-2",
+                "observed_at_unix_ns": 1795176001000000000u64,
+                "snapshot_id": snapshot,
+                "history_identity": identity,
+            },
+            {
                 "event_id": event("turn-safe"),
                 "revision": 0,
                 "turn_id": "turn-safe",
@@ -553,7 +557,10 @@ fn preview_requires_a_current_grant_and_exact_committed_pi_bytes() {
         )),
         "\"second private prompt\"\n"
     );
-    denied(preview(event("turn-2")), "possible credential");
+    assert_eq!(
+        checked(preview(event("turn-2"))),
+        "\"API_KEY=fixture-private-value\"\n"
+    );
     denied(preview("pi:forged"), "selected revision is unavailable");
 
     fs::write(&source, initial.replace("review message", "changed source")).unwrap();
@@ -577,16 +584,18 @@ fn preview_requires_a_current_grant_and_exact_committed_pi_bytes() {
     denied(preview(event("turn-1")), "writer lease unavailable");
     drop(holder);
     checked(content("revoke", &[]));
-    denied(
-        inspect_source(event("turn-1"), reference),
-        "source evidence is unavailable",
+    assert_eq!(checked(preview(event("turn-1"))), "\"review message\"\n");
+    assert_eq!(
+        serde_json::from_str::<Value>(&checked(list("pi-fixture")))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        3
     );
-    denied(list("pi-fixture"), "requires approval");
-    denied(preview(event("turn-1")), "requires approval");
-    checked(approve());
-    denied(
-        inspect_source(event("turn-1"), reference),
-        "source evidence is unavailable",
+    assert_eq!(
+        records(inspect_source(event("turn-1"), reference))[0]["evidence"],
+        json!({"text": "review message"})
     );
     let renewed_reference = exact_match();
 
@@ -602,9 +611,9 @@ fn preview_requires_a_current_grant_and_exact_committed_pi_bytes() {
     checked(collect());
     assert_eq!(checked(preview(event("turn-1"))), "\"review message\"\n");
     let newer: Value = serde_json::from_str(&checked(list("pi-fixture"))).unwrap();
-    assert_eq!(newer.as_array().unwrap().len(), 3);
+    assert_eq!(newer.as_array().unwrap().len(), 4);
     assert_eq!(newer[0]["turn_id"], "turn-1");
-    assert_eq!(newer[2]["turn_id"], "turn-3");
+    assert_eq!(newer[3]["turn_id"], "turn-3");
     assert_eq!(
         records(inspect_source(event("turn-1"), &renewed_reference))[0]["revision"],
         0
@@ -624,8 +633,11 @@ fn preview_requires_a_current_grant_and_exact_committed_pi_bytes() {
     let replacement = scratch.0.join("replacement.jsonl");
     fs::copy(&source, &replacement).unwrap();
     fs::rename(replacement, &source).unwrap();
-    denied(list("pi-fixture"), "requires approval");
-    denied(preview(event("turn-1")), "requires approval");
+    denied(
+        list("pi-fixture"),
+        "no longer matches the committed checkpoint",
+    );
+    denied(preview(event("turn-1")), "selected revision is unavailable");
 }
 
 #[test]
@@ -700,8 +712,7 @@ fn codex_preview_reveals_only_exact_native_user_items() {
             &["--config", config_arg, "--session-id", "codex-fixture"],
         )
     };
-    denied(list(), "requires approval");
-    checked(content("grant", &["--config", config_arg]));
+    checked(content("revoke", &[]));
     let references = checked(list());
     let references = serde_json::from_str::<Value>(&references).unwrap();
     let rows = references.as_array().unwrap();
@@ -825,6 +836,15 @@ fn codex_preview_reveals_only_exact_native_user_items() {
     checked(content("revoke", &["--kind", "codex.mcp_payload"]));
     denied(mcp("alpha", "alpha", "codex-fixture"), "requires approval");
     assert_eq!(checked(preview(&event_id)), "\"review recorded output\"\n");
+    checked(content("revoke", &[]));
+    assert_eq!(
+        serde_json::from_str::<Value>(&checked(list()))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     fs::write(
         &source,
         initial.replace("review recorded output", "edited recorded output"),
@@ -834,8 +854,7 @@ fn codex_preview_reveals_only_exact_native_user_items() {
         preview(&event_id),
         "no longer matches the committed checkpoint",
     );
-    checked(content("revoke", &[]));
-    denied(list(), "requires approval");
+    denied(list(), "no longer matches the committed checkpoint");
 }
 
 #[test]
@@ -2019,8 +2038,7 @@ fn claude_and_kiro_preview_the_exact_native_user_rows() {
             run(&command)
         };
         let list = || content("list", &["--config", config_arg, "--session-id", session]);
-        denied(list(), "requires approval");
-        checked(content("grant", &["--config", config_arg]));
+        checked(content("revoke", &[]));
         let references = serde_json::from_str::<Value>(&checked(list())).unwrap();
         let rows = references.as_array().unwrap();
         assert_eq!(
@@ -2044,7 +2062,10 @@ fn claude_and_kiro_preview_the_exact_native_user_rows() {
         ));
         assert_eq!(preview, "\"review synthetic handoff\"\n");
         checked(content("revoke", &[]));
-        denied(list(), "requires approval");
+        assert_eq!(
+            serde_json::from_str::<Value>(&checked(list())).unwrap(),
+            references
+        );
     }
 }
 

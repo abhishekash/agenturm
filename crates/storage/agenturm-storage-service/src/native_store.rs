@@ -1414,11 +1414,10 @@ impl NativeStore {
         )
     }
 
-    /// Consume an exact prompt while the broker's revocation and retention
-    /// fence is held. The callback must be bounded and use local resources.
-    /// If it publishes private bytes, it must use a sink whose publication
-    /// deadline expires before the broker's 32-second ACK wait.
-    /// A failed callback closes the connection without acknowledging delivery.
+    /// Consume one source-verified prompt. The broker validates the exact row
+    /// and native bytes under its store fence, then releases that fence before
+    /// sending the proof or waiting for the transport acknowledgement. The
+    /// callback should still use bounded local resources.
     pub fn with_verified_prompt<T>(
         &self,
         source: &ExtensionId,
@@ -1431,6 +1430,7 @@ impl NativeStore {
     }
 
     /// Recheck an optional history snapshot under the same fence as the proof.
+    /// The consumer callback runs after the broker has released that fence.
     pub fn with_verified_prompt_at_snapshot<T>(
         &self,
         source: &ExtensionId,

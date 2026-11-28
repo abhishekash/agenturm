@@ -28,25 +28,23 @@ This does not erase content already stored. To stop native session discovery, us
 
 ## Native prompt history
 
-On Linux, opening Prompts in the live local cockpit enables user-text access
-for a previously unconfigured source. This is a durable, source-bound grant,
-not an additional copy of the transcript: text is read from the existing native
-source when requested. Prompts may contain private project data or secrets;
-credential-like text filtering is best-effort, not a guarantee.
+On Linux, opening Prompts reads user text from the existing native source when
+requested. It does not create an additional transcript copy or send prompt text
+off the machine. Prompt text may contain private project data or secrets; the
+reader enforces size limits and sanitizes terminal controls, but does not guess
+which text is sensitive.
 
-Explicit revocations (including those made before first access), disabled grants
-in backups, and changed bindings are never automatically overwritten. To opt
-out for a source, stop its collector and run `agenturm content revoke --db
-<history.sqlite> --source-id <source-id>`. This revokes all private-content kinds
-for that source, not just prompts. Re-enabling requires an explicit approval.
-It does not erase native logs or stored history.
+Prompt reading does not depend on content grants, including grants explicitly
+revoked earlier. `agenturm content revoke --db <history.sqlite> --source-id
+<source-id>` still revokes other private-content access for that source, such as
+tool payloads, but does not disable local prompt reading or erase native logs or
+stored history.
 
 Tool payloads, commands, edits, telemetry and evaluations keep their separate
-permissions. Saved-history views, CLI content previews, and remote readers do
-not create default grants. Exact session/worker, committed-checkpoint, snapshot,
-history-identity and fenced-delivery checks still apply. There is no new network
-transfer, AI-provider call or automatic export. See the
-[full prompt access boundary](default-prompt-history.html).
+permissions. Exact session/worker, committed-checkpoint, snapshot and
+history-identity checks still apply to selected prompts. The reader stays open
+until closed or another prompt is selected; there is no display timeout or
+acknowledgement step. See the [full prompt access boundary](default-prompt-history.html).
 
 ## Local UI preferences and exports
 

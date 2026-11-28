@@ -1,4 +1,4 @@
-//! Host verification for explicit private previews from installed harnesses.
+//! Host verification for local prompts and approved private previews.
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
@@ -13,16 +13,9 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "Usage: agenturm content binding|grant|revoke --kind pi.mcp_payload|codex.mcp_payload|claude.mcp_payload|...\n       agenturm content preview --kind pi.mcp_payload|codex.mcp_payload|claude.mcp_payload --db <path> --config <path> --source-id <id> --session-id <id> --turn-id <id> --operation-id <id> --event-id <id> --revision <revision>";
 
-/// The configuration that actually authorized collection. Default cockpit
-/// sessions use their live collector; explicit histories reload their file.
+/// The configuration that supplied the local source. The live cockpit uses
+/// its collector; explicit histories reload their configured source file.
 pub trait ContentSourceConfig {
-    /// Only the live local collector opts into default prompt authorization.
-    /// File-backed histories, CLI previews and remote readers stay explicit.
-    #[cfg(target_os = "linux")]
-    fn default_prompt_history(&self) -> bool {
-        false
-    }
-
     #[cfg(target_os = "linux")]
     fn resolve_content_source(
         &self,
@@ -50,8 +43,7 @@ impl ContentSourceConfig for PathBuf {
     }
 }
 
-/// Proof-eligible metadata for a single retained user prompt. The selection
-/// grants no authority and is checked anew before any text is delivered.
+/// Proof-eligible metadata for one locally recorded user prompt.
 #[cfg(target_os = "linux")]
 pub use agenturm_content::PromptReference;
 #[cfg(not(target_os = "linux"))]
@@ -220,14 +212,14 @@ pub(crate) fn parse(args: &[String]) -> Result<ContentOptions, String> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn list_user_prompts_with_access(
+pub(crate) fn list_user_prompts(
     db: &Path,
     config: &(impl ContentSourceConfig + ?Sized),
     source: &ExtensionId,
     session: &str,
     worker: Option<&str>,
     writer: Option<&Store>,
-) -> Result<agenturm_content::PromptListing, String> {
+) -> Result<Vec<PromptReference>, String> {
     let opened;
     let store = if let Some(writer) = writer {
         writer
@@ -235,48 +227,10 @@ pub(crate) fn list_user_prompts_with_access(
         opened = linux::open_store(db)?;
         &opened
     };
-    if writer.is_some() && config.default_prompt_history() {
-        let bound = agenturm_content::bind(&linux::resolver(config), source, None)?;
-        store
-            .ensure_default_user_text_grant(bound.scope())
-            .map_err(|error| error.to_string())?;
-    }
-    agenturm_content::list_for_worker_with_access(
-        store,
-        &linux::resolver(config),
-        source,
-        session,
-        worker,
-    )
+    agenturm_content::list_for_worker(store, &linux::resolver(config), source, session, worker)
 }
 
-/// Mint a user-text-only grant for the exact retained source selected in the UI.
-#[cfg(target_os = "linux")]
-pub(crate) fn prompt_grant_scope(
-    store: &Store,
-    config: &(impl ContentSourceConfig + ?Sized),
-    owner: &agenturm_ui::WorkAnchor,
-) -> Result<agenturm_store::ContentGrantScope, String> {
-    if owner.session.trim().is_empty() {
-        return Err("Select a recorded session first".into());
-    }
-    let source = ExtensionId::parse(&owner.source).map_err(|error| error.to_string())?;
-    let page = store
-        .query_observations(&agenturm_kernel::ObservationQuery {
-            harness_id: Some(owner.source.clone()),
-            session_id: Some(owner.session.clone()),
-            ..agenturm_kernel::ObservationQuery::latest(1)
-        })
-        .map_err(|error| error.to_string())?;
-    if page.observations.is_empty() {
-        return Err("This session is no longer recorded for the selected source".into());
-    }
-    let bound = agenturm_content::bind(&linux::resolver(config), &source, None)?;
-    Ok(bound.scope().clone())
-}
-
-/// Sends an exact user-selected prompt to its final sink while the proof
-/// and authorization fence is held. The sink must complete delivery on flush.
+/// Sends an exact locally selected prompt after proving its source bytes.
 pub(super) struct PromptSelection<'a> {
     pub session_id: &'a str,
     pub worker_id: Option<&'a str>,

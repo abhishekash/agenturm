@@ -1,4 +1,17 @@
-//! Shared bounds and filtering for private text.
+//! Shared bounds and filtering for private text payloads.
+
+/// Bound and sanitize text read directly from a user's local prompt history.
+/// Unlike tool payloads, prompts are not heuristically filtered for secrets.
+pub fn bounded_local_prompt(text: String, max_bytes: usize) -> Result<String, String> {
+    if text.is_empty() || text.len() > max_bytes {
+        return Err("Content is unavailable within the preview text limit".into());
+    }
+    let text = clean_controls(text);
+    if text.is_empty() {
+        return Err("Content is unavailable within the preview text limit".into());
+    }
+    Ok(text)
+}
 
 pub fn bounded_text_preview(text: String, max_bytes: usize) -> Result<String, String> {
     if text.is_empty() || text.len() > max_bytes {
@@ -57,11 +70,14 @@ pub fn bounded_text_preview(text: String, max_bytes: usize) -> Result<String, St
     if known_credential || password_command || bearer_value || assigned_credential || uri_credential
     {
         return Err(
-            "Prompt preview withheld because it contains possible credential material".into(),
+            "Private text preview withheld because it contains possible credential material".into(),
         );
     }
-    let text: String = text
-        .chars()
+    bounded_local_prompt(text, max_bytes)
+}
+
+fn clean_controls(text: String) -> String {
+    text.chars()
         .filter(|&character| {
             matches!(character, '\n' | '\t')
                 || (!character.is_control()
@@ -70,9 +86,21 @@ pub fn bounded_text_preview(text: String, max_bytes: usize) -> Result<String, St
                         '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
                     ))
         })
-        .collect();
-    if text.is_empty() {
-        return Err("Content is unavailable within the preview text limit".into());
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_prompts_keep_credential_like_text_but_remain_bounded_and_sanitized() {
+        let prompt = "API_KEY=fixture-secret\u{0007} keep this request\u{202e}";
+        assert_eq!(
+            bounded_local_prompt(prompt.into(), prompt.len()).unwrap(),
+            "API_KEY=fixture-secret keep this request"
+        );
+        assert!(bounded_local_prompt(prompt.into(), prompt.len() - 1).is_err());
+        assert!(bounded_text_preview(prompt.into(), prompt.len()).is_err());
     }
-    Ok(text)
 }

@@ -8,7 +8,7 @@ use agenturm_kernel::{ExtensionId, ReadSnapshot};
 use agenturm_opencode_harness::PromptSourceStamp;
 use agenturm_store::{
     CodexOperationEvidence, CodexOperationSelection, ContentGrantScope, ContentKind, Store,
-    UserTextEvidence, bounded_text_preview,
+    UserTextEvidence, bounded_local_prompt, bounded_text_preview,
 };
 use rustix::fs::{Mode, OFlags, open, openat};
 use serde::{Deserialize, Serialize};
@@ -74,7 +74,7 @@ pub struct VerifiedPrompt {
     pub worker_id: Option<String>,
     pub turn_id: String,
     pub observed_at_unix_ns: u64,
-    pub grant_binding: [u8; 32],
+    pub source_binding: [u8; 32],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -337,26 +337,6 @@ pub fn list_for_worker(
     session_id: &str,
     worker_id: Option<&str>,
 ) -> Result<Vec<PromptReference>, String> {
-    match list_for_worker_with_access(store, resolver, source_id, session_id, worker_id)? {
-        PromptListing::Granted(references) => Ok(references),
-        PromptListing::ApprovalRequired(reason) => Err(reason),
-    }
-}
-
-/// A missing approval is a recoverable UI state, separate from source/proof errors.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PromptListing {
-    Granted(Vec<PromptReference>),
-    ApprovalRequired(String),
-}
-
-pub fn list_for_worker_with_access(
-    store: &Store,
-    resolver: &SourceResolver<'_>,
-    source_id: &ExtensionId,
-    session_id: &str,
-    worker_id: Option<&str>,
-) -> Result<PromptListing, String> {
     if !valid_id(session_id) {
         return Err("invalid selected session ID".into());
     }
@@ -366,19 +346,11 @@ pub fn list_for_worker_with_access(
     store
         .with_user_content_fence(|store| {
             let mut source = BoundSource::open(resolver, source_id)?;
-            let Some(grant) = store
-                .current_content_grant(&source.scope)
-                .map_err(|error| error.to_string())?
-            else {
-                return Ok(PromptListing::ApprovalRequired(missing_approval(
-                    source.harness,
-                )));
-            };
             let evidence = store
-                .current_user_text_references(&source.scope, &grant, session_id, worker_id)
+                .current_user_text_references(&source.scope, session_id, worker_id)
                 .map_err(|error| error.to_string())?;
             let Some((_, first)) = evidence.first() else {
-                return Ok(PromptListing::Granted(Vec::new()));
+                return Ok(Vec::new());
             };
             let texts = source.prove(&evidence, false)?;
             let identity = store
@@ -390,8 +362,8 @@ pub fn list_for_worker_with_access(
                 if evidence.cursor != first.cursor {
                     return Err(SOURCE_CHANGED.into());
                 }
-                // An otherwise valid reference can be ineligible for
-                // disclosure, for example if its text looks like a credential.
+                // A recorded row can still be ineligible when its exact
+                // native occurrence cannot be proved.
                 if texts.contains_key(event_id) {
                     references.push(PromptReference {
                         event_id: event_id.clone(),
@@ -404,11 +376,11 @@ pub fn list_for_worker_with_access(
                 }
             }
             let fresh = source.recheck(resolver, source_id)?;
-            store
-                .verify_content_grant(&fresh.scope, &grant)
-                .map_err(|error| error.to_string())?;
+            if fresh.scope != source.scope {
+                return Err(SOURCE_CHANGED.into());
+            }
             source.verify_additional_checkpoint()?;
-            Ok(PromptListing::Granted(references))
+            Ok(references)
         })
         .map_err(|error| error.to_string())?
 }
@@ -445,18 +417,20 @@ pub fn reveal_selected_prompt(
     selection: PromptSelection<'_>,
     output: &mut dyn Write,
 ) -> Result<(), String> {
-    with_selected_prompt(writer, resolver, source_id, selection, |prompt| {
-        // JSON escaping keeps controls out of terminal output. The source
-        // validator has already removed C1 and Unicode direction controls.
-        let mut line =
-            serde_json::to_vec(&prompt.text).map_err(|_| "cannot encode user-text preview")?;
-        line.push(b'\n');
-        write_output(output, &line)
-    })?
+    // Prove the exact retained row while writes are serialized, then release
+    // the store fence before invoking a potentially blocking output sink.
+    let text = with_selected_prompt(writer, resolver, source_id, selection, |prompt| {
+        prompt.text.clone()
+    })?;
+    // JSON escaping keeps controls out of terminal output. The source
+    // validator has already removed C1 and Unicode direction controls.
+    let mut line = serde_json::to_vec(&text).map_err(|_| "cannot encode user-text preview")?;
+    line.push(b'\n');
+    write_output(output, &line)
 }
 
-/// Read exact native evidence and consume it while the current approval and
-/// retained store revision are serialized against revocation and retention.
+/// Read exact native evidence and consume it while the source binding and
+/// retained store revision are serialized against replacement and retention.
 pub fn with_verified_prompt<T>(
     writer: &Store,
     resolver: &SourceResolver<'_>,
@@ -749,10 +723,6 @@ fn verified_prompt(
         return Err("invalid selected worker ID".into());
     }
     let mut source = BoundSource::open(resolver, source_id)?;
-    let grant = store
-        .current_content_grant(&source.scope)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| missing_approval(source.harness))?;
     match (snapshot_id, history_identity) {
         (None, None) => {}
         (Some(snapshot), Some(identity)) => {
@@ -773,7 +743,7 @@ fn verified_prompt(
         _ => return Err("The selected prompt reference is incomplete".into()),
     }
     let evidence = store
-        .current_user_text_evidence(&source.scope, &grant, event_id, revision, worker_id)
+        .current_user_text_evidence(&source.scope, event_id, revision, worker_id)
         .map_err(|error| error.to_string())?
         .filter(|evidence| {
             session_id.is_none_or(|session| {
@@ -789,7 +759,7 @@ fn verified_prompt(
         .ok_or(NO_EVIDENCE)?;
     let fresh = source.recheck(resolver, source_id)?;
     if store
-        .current_user_text_evidence(&fresh.scope, &grant, event_id, revision, worker_id)
+        .current_user_text_evidence(&fresh.scope, event_id, revision, worker_id)
         .map_err(|error| error.to_string())?
         .as_ref()
         != Some(&evidence)
@@ -806,15 +776,8 @@ fn verified_prompt(
         worker_id: evidence.worker_id,
         turn_id: evidence.turn_id,
         observed_at_unix_ns: evidence.observed_at_unix_ns,
-        grant_binding: grant.binding_fingerprint(),
+        source_binding: source.scope.source_fingerprint(),
     })
-}
-
-fn missing_approval(harness: Harness) -> String {
-    format!(
-        "{} user-text preview requires approval for the current source",
-        harness.label()
-    )
 }
 
 fn write_output(output: &mut dyn Write, bytes: &[u8]) -> Result<(), String> {
@@ -2654,7 +2617,7 @@ fn text_preview(content: UserContent) -> Result<String, String> {
             .collect::<Vec<_>>()
             .join("\n"),
     };
-    bounded_text_preview(text, MAX_TEXT_BYTES)
+    bounded_local_prompt(text, MAX_TEXT_BYTES)
 }
 
 fn open_member(path: &Path, harness: Harness) -> Result<File, String> {

@@ -390,7 +390,7 @@ mod linux {
 
         fn grant(&self) -> String {
             let fingerprint = match self {
-                Self::Prompt(prompt) => prompt.grant_binding,
+                Self::Prompt(prompt) => prompt.source_binding,
                 Self::Edit(edit) => edit.grant_binding,
                 Self::Command(command) => command.grant_binding,
             };

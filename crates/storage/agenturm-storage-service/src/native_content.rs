@@ -392,7 +392,7 @@ pub(crate) fn verify_prompt(
     output: &mut Disclosure<'_>,
 ) -> Result<(), PrivateEvidenceFailure> {
     let config = config.ok_or(PrivateEvidenceFailure::Unavailable)?;
-    agenturm_content::with_verified_prompt(
+    let staged = agenturm_content::with_verified_prompt(
         store,
         &config.resolver(allowed),
         &selection.source_id,
@@ -400,7 +400,7 @@ pub(crate) fn verify_prompt(
         &selection.event_id,
         selection.revision,
         |prompt| {
-            output.publish_proof(
+            output.stage_prompt_proof(
                 store,
                 selection.snapshot_id,
                 (
@@ -412,7 +412,12 @@ pub(crate) fn verify_prompt(
             )
         },
     )
-    .map_err(|_| PrivateEvidenceFailure::Unavailable)?
+    .map_err(|_| PrivateEvidenceFailure::Unavailable)?;
+    staged?;
+    // Native source and selected history row are now proven and the store
+    // fence is released. Sending can wait for the receiver, so it must not
+    // extend the fence.
+    output.publish_staged()
 }
 
 pub(crate) fn verify_operation(
@@ -527,6 +532,7 @@ pub(crate) struct Disclosure<'a> {
     stream: &'a mut UnixStream,
     request: &'a native::ReplyIdentity,
     buffer: Vec<u8>,
+    staged: Option<serde_json::Value>,
     published: bool,
     acknowledged: bool,
 }
@@ -537,6 +543,7 @@ impl<'a> Disclosure<'a> {
             stream,
             request,
             buffer: Vec::new(),
+            staged: None,
             published: false,
             acknowledged: false,
         }
@@ -576,6 +583,44 @@ impl<'a> Disclosure<'a> {
             .map_err(|_| PrivateEvidenceFailure::Unavailable)
     }
 
+    fn stage_prompt_proof(
+        &mut self,
+        store: &Store,
+        snapshot_id: Option<ReadSnapshot>,
+        occurrence: (&ExtensionId, &str, u32),
+        payload: impl Serialize,
+    ) -> Result<(), PrivateEvidenceFailure> {
+        if self.published || self.staged.is_some() || !self.buffer.is_empty() {
+            return Err(PrivateEvidenceFailure::Unavailable);
+        }
+        if let Some(snapshot_id) = snapshot_id {
+            let (source_id, event_id, revision) = occurrence;
+            let retained = store
+                .contains_observation_at_snapshot(source_id, event_id, revision, snapshot_id)
+                .map_err(|error| match error {
+                    StoreError::ExpiredHistorySnapshot { .. } => {
+                        PrivateEvidenceFailure::SnapshotExpired
+                    }
+                    _ => PrivateEvidenceFailure::Unavailable,
+                })?;
+            if !retained {
+                return Err(PrivateEvidenceFailure::Unavailable);
+            }
+        }
+        self.staged =
+            Some(serde_json::to_value(payload).map_err(|_| PrivateEvidenceFailure::Unavailable)?);
+        Ok(())
+    }
+
+    fn publish_staged(&mut self) -> Result<(), PrivateEvidenceFailure> {
+        let payload = self
+            .staged
+            .take()
+            .ok_or(PrivateEvidenceFailure::Unavailable)?;
+        self.publish(payload)
+            .map_err(|_| PrivateEvidenceFailure::Unavailable)
+    }
+
     fn publish<T: Serialize>(&mut self, payload: T) -> io::Result<()> {
         if self.published {
             return Err(io::Error::other(
@@ -600,7 +645,8 @@ impl<'a> Disclosure<'a> {
 
 impl Write for Disclosure<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.published || bytes.len() > MAX_PAYLOAD - self.buffer.len() {
+        if self.published || self.staged.is_some() || bytes.len() > MAX_PAYLOAD - self.buffer.len()
+        {
             return Err(io::Error::other("private evidence frame exceeds its bound"));
         }
         self.buffer.extend_from_slice(bytes);
@@ -608,7 +654,7 @@ impl Write for Disclosure<'_> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.published || self.buffer.is_empty() {
+        if self.published || self.staged.is_some() || self.buffer.is_empty() {
             return Err(io::Error::other(
                 "private evidence can only be delivered once",
             ));
@@ -890,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_private_delivery_keeps_revocation_serialized_until_ack() {
+    fn prompt_delivery_releases_revocation_fence_before_ack() {
         let fixture = Fixture::new();
         let authorizer = fixture.open_store();
         let mut revoker = fixture.open_store();
@@ -926,10 +972,12 @@ mod tests {
                     .unwrap();
             });
             started.recv_timeout(Duration::from_secs(1)).unwrap();
-            assert!(matches!(
-                completion.recv_timeout(Duration::from_millis(100)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ));
+            assert!(
+                completion
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .unwrap()
+            );
             let ack = serde_json::to_vec(&json!({
                 "identity": frame["identity"], "challenge": frame["result"]["Ok"]["challenge"],
             }))
@@ -939,24 +987,15 @@ mod tests {
             client.shutdown(std::net::Shutdown::Write).unwrap();
             assert_eq!(read_fixture_frame(&mut client)["result"], "acknowledged");
             assert!(delivered.join().unwrap());
-            assert!(
-                completion
-                    .recv_timeout(Duration::from_secs(2))
-                    .unwrap()
-                    .unwrap()
-            );
         });
         let store = fixture.open_store();
         let mut output = Vec::new();
-        assert_eq!(
-            fixture.disclose(&store, &mut output),
-            Err(PrivateEvidenceFailure::Unavailable)
-        );
-        assert!(output.is_empty());
+        fixture.disclose(&store, &mut output).unwrap();
+        assert_eq!(output, b"\"review note fixture\"\n");
     }
 
     #[test]
-    fn typed_prompt_requires_bound_reader_and_disconnect_releases_fence() {
+    fn typed_prompt_checks_role_and_snapshot_then_releases_fence_before_ack() {
         let fixture = Fixture::new();
         let mut authorizer = fixture.open_store();
         let history = authorizer.ensure_history_identity().unwrap();
@@ -964,7 +1003,7 @@ mod tests {
             .query_observations(&agenturm_kernel::ObservationQuery::latest(1))
             .unwrap()
             .snapshot_id;
-        // The grant and exact row survive; the old snapshot does not.
+        // The exact row survives; the old snapshot does not.
         assert_eq!(
             authorizer
                 .prune_observations_before(1)
@@ -1056,28 +1095,28 @@ mod tests {
             assert_eq!(prompt.session_id, "proof-session");
             assert_eq!(prompt.turn_id, "user-one");
             assert_eq!(prompt.observed_at_unix_ns, 1_000_000_000);
-            assert_ne!(prompt.grant_binding, [0; 32]);
+            assert_ne!(prompt.source_binding, [0; 32]);
             let (finished, completion) = mpsc::channel();
             threads.spawn(move || {
                 finished
                     .send(revoker.revoke_bound_content(&fixture.scope))
                     .unwrap();
             });
-            assert!(matches!(
-                completion.recv_timeout(Duration::from_millis(100)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ));
-            drop(client);
-            assert_eq!(
-                delivery.join().unwrap(),
-                Err(PrivateEvidenceFailure::Unavailable)
-            );
             assert!(
                 completion
                     .recv_timeout(Duration::from_secs(2))
                     .unwrap()
                     .unwrap()
             );
+            let ack = serde_json::to_vec(&json!({
+                "identity": frame["identity"], "challenge": frame["result"]["Ok"]["challenge"],
+            }))
+            .unwrap();
+            client.write_all(&(ack.len() as u32).to_be_bytes()).unwrap();
+            client.write_all(&ack).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(read_fixture_frame(&mut client)["result"], "acknowledged");
+            assert_eq!(delivery.join().unwrap(), Ok(()));
         });
     }
 

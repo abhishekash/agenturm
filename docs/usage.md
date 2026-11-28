@@ -18,14 +18,14 @@ those agents. Press **F1** in the monitor for keyboard help.
 ## Prompt history
 
 On Linux, press **P** from the agent list or choose **Prompts** in the inspector.
-The live local monitor enables user-prompt history by default for previously
-unconfigured sources. Explicit revocations and changed source bindings are not
-silently re-enabled. Choose a request and press **Enter** or **Right** to read it.
-Tool payloads remain separately permissioned; saved-history views, CLI previews,
-and remote readers do not acquire default grants.
+The latest request opens automatically; use **[** and **]** to move through the
+prompts. Local prompt text opens without an enable step, including after a prior
+content revocation. The reader stays open until closed or another prompt is
+selected; there is no display timeout or acknowledgement. Tool payloads remain
+separately permissioned.
 
-See [access boundaries and opting out](default-prompt-history.html). Native
-prompt reading remains unavailable on macOS.
+See [local prompt history and privacy boundaries](default-prompt-history.html).
+Native prompt reading remains unavailable on macOS.
 
 ## Collect OpenTelemetry from a process
 

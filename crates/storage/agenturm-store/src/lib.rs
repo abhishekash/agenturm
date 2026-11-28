@@ -64,7 +64,7 @@ pub use linked_trace::{
 };
 #[cfg(target_os = "linux")]
 pub use native_codex_metadata::{CodexThreadMetadata, read_codex_thread_metadata};
-pub use private_text::bounded_text_preview;
+pub use private_text::{bounded_local_prompt, bounded_text_preview};
 pub use retention::RetentionOutcome;
 pub use review_ledger::{ReviewDecisionNote, ReviewError, ReviewKey, ReviewLedger, ReviewVersion};
 pub use session_catalog::{
