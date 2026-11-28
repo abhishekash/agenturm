@@ -125,13 +125,25 @@ fn live_prompt_listing_defaults_on_but_saved_history_and_revocations_stay_explic
         PromptListing::Granted(vec![])
     );
     assert_eq!(store.current_content_grant(&scope).unwrap(), Some(grant));
-    // A changed binding is not silently reapproved.
+    // Live default access follows an enabled grant to the current binding.
     fixture.resolved.artifact_sha256 = Some("b".repeat(64));
-    assert!(matches!(
+    assert_eq!(
         fixture.list(Some(&store), "fixture", None),
-        PromptListing::ApprovalRequired(_)
-    ));
+        PromptListing::Granted(vec![])
+    );
+    let changed_scope = fixture.scope();
+    assert!(store.current_content_grant(&scope).unwrap().is_none());
+    assert!(
+        store
+            .current_content_grant(&changed_scope)
+            .unwrap()
+            .is_some()
+    );
     fixture.resolved.artifact_sha256 = Some("a".repeat(64));
+    assert_eq!(
+        fixture.list(Some(&store), "fixture", None),
+        PromptListing::Granted(vec![])
+    );
     assert!(store.revoke_source_content(scope.source_id()).unwrap());
     assert!(matches!(
         fixture.list(Some(&store), "fixture", None),

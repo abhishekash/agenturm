@@ -8,16 +8,15 @@
 </style>
 <main>
 <h1>Default local prompt history</h1>
-<p>In the Linux live local cockpit, open <strong>Prompts</strong> (or press <strong>P</strong> from the agent list), select a request, then press <strong>Enter</strong> or <strong>Right</strong>. A previously unconfigured source receives a durable user-text-only grant when Prompts opens. It covers that source's sessions, not other sources. Session and worker filters still limit the selected history. Native prompt reading remains Linux-only.</p>
+<p>In the Linux live local cockpit, open <strong>Prompts</strong> (or press <strong>P</strong> from the agent list), select a request, then press <strong>Enter</strong> or <strong>Right</strong>. A previously unconfigured source receives a durable user-text-only grant when Prompts opens. An already enabled prompt grant follows that source when its configured binding changes, such as after an adapter bundle update. It covers that source's sessions, not other sources. Session and worker filters still limit the selected history. Native prompt reading remains Linux-only.</p>
 <h2>What stays explicit</h2>
 <ul>
-<li>Revoked grants stay off, even when revocation preceded first access.</li>
-<li>Changed source bindings require explicit reapproval. Replacing the source file or changing pinned adapter configuration does not inherit approval.</li>
+<li>Explicitly revoked grants stay off, even when revocation preceded first access or the source binding changes afterward.</li>
 <li>Disabled backup grants stay disabled when reopened.</li>
-<li>Saved-history views, CLI content previews and remote readers do not create default grants. An already enabled grant still follows its existing rules.</li>
+<li>Saved-history views, CLI content previews and remote readers do not create or rebind default grants; a changed binding there still requires explicit approval.</li>
 <li>Tool inputs/results, commands, edits, telemetry and evaluations retain independent permissions.</li>
 </ul>
-<p>Where permission was withheld or invalidated, the UI still offers <strong>Enable prompt history</strong> (<strong>a</strong>) for deliberate reapproval.</p>
+<p>Where permission was explicitly revoked, the UI still offers <strong>Enable prompt history</strong> (<strong>a</strong>) for deliberate reapproval.</p>
 <h2>Opt out for a source</h2>
 <p>Stop the collector using that history so the command can acquire its writer lease, then use the exact database path and source ID:</p>
 <pre>agenturm content revoke --db &lt;history.sqlite&gt; --source-id &lt;source-id&gt;</pre>
