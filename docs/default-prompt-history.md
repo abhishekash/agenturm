@@ -1,12 +1,12 @@
 # Default local prompt history
 
 In the Linux live local cockpit, open **Prompts** (or press **P** from the agent
-list), select a request, then press **Enter** or **Right**. A previously
-unconfigured source receives a durable user-text-only grant when Prompts opens.
-An already enabled prompt grant follows that source when its configured binding
-changes, such as after an adapter bundle update. It covers that source's
-sessions, not other sources. Session and worker filters still limit the selected
-history. Native prompt reading remains Linux-only.
+list). The latest request opens automatically; use **[** and **]** to browse.
+A previously unconfigured source receives a durable user-text-only grant when
+Prompts opens. An already enabled prompt grant follows that source when its
+configured binding changes, such as after an adapter bundle update. It covers
+that source's sessions, not other sources. Session and worker filters still
+limit the selected history. Native prompt reading remains Linux-only.
 
 ## What stays explicit
 

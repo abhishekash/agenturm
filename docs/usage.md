@@ -19,8 +19,9 @@ those agents. Press **F1** in the monitor for keyboard help.
 
 On Linux, press **P** from the agent list or choose **Prompts** in the inspector.
 The live local monitor enables user-prompt history by default for previously
-unconfigured sources. Explicit revocations and changed source bindings are not
-silently re-enabled. Choose a request and press **Enter** or **Right** to read it.
+unconfigured sources, and existing enabled grants follow source-binding updates.
+Explicit revocations remain off. The latest request opens automatically; use
+**[** and **]** to move through the prompts.
 Tool payloads remain separately permissioned; saved-history views, CLI previews,
 and remote readers do not acquire default grants.
 

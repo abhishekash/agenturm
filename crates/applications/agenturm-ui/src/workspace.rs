@@ -1876,6 +1876,7 @@ impl Workspace {
 
     fn accept_prompt_page(&mut self, token: u64, page: crate::workbench::PromptHistoryPage) {
         use crate::workbench::PromptAvailability;
+        let mut open_selected = None;
         let Some(nav) = &mut self.prompt_nav else {
             return;
         };
@@ -1905,6 +1906,7 @@ impl Workspace {
                 );
                 if accepted {
                     self.prompt_cursor = page.older;
+                    open_selected = nav.open_selected_if_needed();
                 }
             }
             PromptAvailability::MissingIdentity => nav.missing_identity(),
@@ -1912,6 +1914,9 @@ impl Workspace {
             PromptAvailability::Denied(reason) => nav.deny(reason),
             PromptAvailability::Unavailable(reason) => nav.unavailable(reason),
             PromptAvailability::Stale(reason) => nav.stale(reason),
+        }
+        if let Some(read) = open_selected {
+            self.deferred_prompt_read = Some(read);
         }
         self.message = None;
     }
@@ -9266,14 +9271,18 @@ mod tests {
         ))));
         let navigator = workspace.prompt_nav.as_ref().unwrap();
         assert_eq!(navigator.status_line(), "1 loaded · oldest first");
-        assert_eq!(workspace.focus(), keymap::Focus::PromptNavigator);
-        assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+        assert_eq!(workspace.focus(), keymap::Focus::PromptReader);
+        workspace.start_deferred_prompt_read(&sender);
         assert!(matches!(
             requests.try_recv(),
             Ok(WorkspaceRequest::Work(WorkCommand::RevealPrompt(entry, _)))
                 if entry.event_id == "event-1"
         ));
         assert!(workspace.prompt_read_epoch.is_some());
+        let rendered = workspace_text(&mut workspace, 120, 32);
+        assert!(rendered.contains("Loading prompt"), "{rendered}");
+        assert!(!rendered.contains("Source  harness.codex"), "{rendered}");
+        assert!(!rendered.contains("turn-1"), "{rendered}");
         // Reader focus owns the first Escape (closing the pending read); the
         // navigator owns the next one and leaves the Prompts section.
         assert!(!press(&mut workspace, &sender, KeyCode::Esc));
@@ -9644,6 +9653,9 @@ mod tests {
             for (width, height) in [(120, 32), (80, 24), (60, 18)] {
                 assert!(workspace_text(&mut workspace, width, height).contains("Request"));
             }
+            // The first Escape returns from the automatically opened prompt;
+            // the second leaves Prompts.
+            press(&mut workspace, &sender, KeyCode::Esc);
             press(&mut workspace, &sender, KeyCode::Esc);
             assert!(workspace.prompt_nav.is_none());
             assert_eq!(workspace.history.len(), usize::from(from_turn));
@@ -9706,6 +9718,8 @@ mod tests {
             history_identity: "history".into(),
         });
         workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::PromptHistory(page))));
+        // Close the selected prompt to access the request-list actions.
+        press(&mut workspace, &sender, KeyCode::Esc);
         workspace.run_action(&sender, keymap::id::PROMPT_EARLIER_PAGE);
         assert!(
             matches!(requests.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::PromptPage { anchor: selected, before: Some(_) })) if selected == anchor)
