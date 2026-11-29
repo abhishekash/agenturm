@@ -3517,6 +3517,25 @@ impl Drop for WatchSignalRegistrations {
 }
 
 type CollectorMaintenance<S> = fn(&mut S) -> Result<(), String>;
+type CatalogMaintenance<S> = fn(&mut S) -> Result<bool, String>;
+
+fn advance_local_session_catalog(store: &mut Store) -> Result<bool, String> {
+    let start = Instant::now();
+    // Commit each step independently. Share the writer with collection and
+    // keep per-tick maintenance bounded, even for a single very large session.
+    for _ in 0..4 {
+        let step = store
+            .backfill_session_catalog(4096)
+            .map_err(|error| format!("Session catalog backfill could not advance: {error}"))?;
+        if step.ready {
+            return Ok(true);
+        }
+        if start.elapsed() >= Duration::from_millis(50) {
+            break;
+        }
+    }
+    Ok(false)
+}
 
 pub struct ConfiguredCollector<S = Store> {
     kernel: Kernel,
@@ -3536,6 +3555,7 @@ pub struct ConfiguredCollector<S = Store> {
     next_scan: Instant,
     local_maintenance: Option<CollectorMaintenance<S>>,
     next_maintenance: Instant,
+    catalog_maintenance: Option<CatalogMaintenance<S>>,
     host_capture: Option<host_cli::HostCaptureSchedule>,
 }
 
@@ -3580,6 +3600,7 @@ impl ConfiguredCollector {
         stop: Option<&Arc<AtomicBool>>,
     ) -> Result<Self, String> {
         let mut collector = Self::with_store(config, database, store, stop)?;
+        collector.catalog_maintenance = Some(advance_local_session_catalog);
         collector.local_maintenance = Some(|store| {
             store
                 .apply_current_automatic_retention()
@@ -3598,6 +3619,7 @@ impl ConfiguredCollector {
         stop: Option<&Arc<AtomicBool>>,
     ) -> Result<Self, String> {
         let mut collector = Self::with_store_mode(config, database, store, stop, true)?;
+        collector.catalog_maintenance = Some(advance_local_session_catalog);
         collector.local_maintenance = Some(|store| {
             store
                 .apply_current_automatic_retention()
@@ -3645,6 +3667,7 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             next_scan: Instant::now() + FOLLOW_INTERVAL,
             local_maintenance: None,
             next_maintenance: Instant::now(),
+            catalog_maintenance: None,
             host_capture: config.host_capture,
         };
         for source in config.sources {
@@ -3818,6 +3841,16 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
         if let Some(message) = maintenance_error {
             report.summary.push_str(&format!("{message}\n"));
             report.global_failures.push(message);
+        }
+        if !shutdown_requested && let Some(advance) = self.catalog_maintenance {
+            match advance(&mut self.store) {
+                Ok(true) => self.catalog_maintenance = None,
+                Ok(false) => {}
+                Err(message) => {
+                    report.summary.push_str(&format!("{message}\n"));
+                    report.global_failures.push(message);
+                }
+            }
         }
         if let Some(follow) = &self.follow {
             report.discovery = Some(follow.coverage);
