@@ -84,7 +84,9 @@ class Cockpit:
             # Ratatui paints cell diffs: the full token can exist on screen
             # even when it never appears contiguously in the byte stream.
             if last_chunk is not None:
-                if not token or any(token in row for row in self.screen.display) == present:
+                matched = (token() if callable(token)
+                           else any(token in row for row in self.screen.display))
+                if matched == present:
                     return (last_chunk - started) / 1_000_000, last_chunk
             left = (deadline - time.monotonic_ns()) / 1_000_000_000
             if left <= 0:
@@ -97,6 +99,10 @@ class Cockpit:
                 self.stream.feed(chunk)
             else:
                 last_chunk = None
+
+    def selected_roster_row(self):
+        return next((i for i, row in enumerate(self.screen.display)
+                     if row.lstrip(" │").startswith("› ")), None)
 
     def drain(self):
         # Bound the drain even when the collector produces continuous updates.
@@ -139,6 +145,22 @@ def run(args, home, sandbox, reviews=None):
             sample, _ = cockpit.expect("terminal output after Down", "", started)
             result.setdefault("down_first_output_ms", []).append(sample)
         cockpit.drain()
+        for _ in range(args.selection_roundtrips):
+            selected = cockpit.selected_roster_row()
+            if selected is None:
+                raise RuntimeError("no visible roster selection")
+            for key in (b"\x1b[B", b"\x1b[A"):
+                previous = cockpit.selected_roster_row()
+                started = cockpit.send(key)
+                sample, _ = cockpit.expect(
+                    "visible roster selection movement",
+                    lambda: (current := cockpit.selected_roster_row()) is not None
+                    and current != previous,
+                    started,
+                )
+                result.setdefault("roster_selection_ms", []).append(sample)
+            if cockpit.selected_roster_row() != selected:
+                raise RuntimeError("selection did not return to the same row")
         if args.latest_prompt:
             started = cockpit.send(b"P")
             first, last_chunk = cockpit.expect("prompt reader", args.reader_token, started)
@@ -213,6 +235,8 @@ def main():
     parser.add_argument("--roster-only", action="store_true", help="skip opening the inspector")
     parser.add_argument("--runs", type=int, default=12)
     parser.add_argument("--moves", type=int, default=15)
+    parser.add_argument("--selection-roundtrips", type=int, default=0,
+                        help="time visible Down/Up pairs without changing the selected session")
     parser.add_argument("--width", type=int, default=80)
     parser.add_argument("--height", type=int, default=24)
     parser.add_argument("--timeout", type=float, default=30)
@@ -225,7 +249,8 @@ def main():
         parser.error("provide both synthetic prompt tokens, and only in live mode")
     if args.stall_review and (not args.latest_prompt or args.legacy_prompt_back):
         parser.error("--stall-review requires a live prompt fixture and the new reader")
-    if args.runs < 1 or args.moves < 0 or args.width < 60 or args.height < 18 or args.timeout <= 0:
+    if (args.runs < 1 or min(args.moves, args.selection_roundtrips) < 0 or args.width < 60
+            or args.height < 18 or args.timeout <= 0):
         parser.error("expected positive runs/timeout, nonnegative moves and at least 60×18")
     samples = {}
     with ExitStack() as stack:

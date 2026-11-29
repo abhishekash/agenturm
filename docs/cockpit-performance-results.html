@@ -83,54 +83,85 @@ th{background:var(--panel)}tbody tr:last-child td{border-bottom:0}
 </tr>
 <tr>
 <td>Indexed, migrated million-observation archive: first selectable roster</td>
-<td style="text-align: right;">13.33 ms</td>
-<td style="text-align: right;">16.21 ms</td>
+<td style="text-align: right;">13.30 ms</td>
+<td style="text-align: right;">15.73 ms</td>
 </tr>
 <tr>
 <td>Indexed, million-observation live history with collector running: first selectable roster</td>
-<td style="text-align: right;">12.38 ms</td>
-<td style="text-align: right;">16.03 ms</td>
+<td style="text-align: right;">12.83 ms</td>
+<td style="text-align: right;">18.33 ms</td>
+</tr>
+<tr>
+<td>Same live history: visible selection movement</td>
+<td style="text-align: right;">0.71 ms</td>
+<td style="text-align: right;">1.01 ms</td>
 </tr>
 <tr>
 <td>Same live history: P to reader</td>
-<td style="text-align: right;">0.35 ms</td>
-<td style="text-align: right;">0.71 ms</td>
+<td style="text-align: right;">0.32 ms</td>
+<td style="text-align: right;">0.72 ms</td>
 </tr>
 <tr>
 <td>Same live history: P to verified prompt text</td>
-<td style="text-align: right;">17.50 ms</td>
-<td style="text-align: right;">18.12 ms</td>
-</tr>
-<tr>
-<td>Same live history: [ to adjacent prompt text</td>
-<td style="text-align: right;">8.79 ms</td>
-<td style="text-align: right;">10.86 ms</td>
-</tr>
-<tr>
-<td>Same live history: Esc back from the reader</td>
-<td style="text-align: right;">5.27 ms</td>
-<td style="text-align: right;">10.27 ms</td>
+<td style="text-align: right;">17.25 ms</td>
+<td style="text-align: right;">17.79 ms</td>
 </tr>
 <tr>
 <td>Same live history: Enter to ready inspector</td>
-<td style="text-align: right;">9.15 ms</td>
-<td style="text-align: right;">11.56 ms</td>
+<td style="text-align: right;">10.12 ms</td>
+<td style="text-align: right;">11.83 ms</td>
 </tr>
 <tr>
-<td>Same live history: Esc back from the inspector</td>
-<td style="text-align: right;">6.46 ms</td>
-<td style="text-align: right;">12.98 ms</td>
+<td>Live history with roster enrichment held: first selectable roster</td>
+<td style="text-align: right;">13.47 ms</td>
+<td style="text-align: right;">15.12 ms</td>
 </tr>
 <tr>
-<td>Same live history: quit to process exit</td>
-<td style="text-align: right;">2.15 ms</td>
-<td style="text-align: right;">3.22 ms</td>
+<td>Same stalled-enrichment scenario: visible selection movement</td>
+<td style="text-align: right;">0.68 ms</td>
+<td style="text-align: right;">1.03 ms</td>
+</tr>
+<tr>
+<td>Same stalled-enrichment scenario: P to reader</td>
+<td style="text-align: right;">0.35 ms</td>
+<td style="text-align: right;">3.37 ms</td>
+</tr>
+<tr>
+<td>Same stalled-enrichment scenario: P to verified prompt text</td>
+<td style="text-align: right;">17.20 ms</td>
+<td style="text-align: right;">17.56 ms</td>
+</tr>
+<tr>
+<td>Same stalled-enrichment scenario: [ to previous prompt text</td>
+<td style="text-align: right;">8.76 ms</td>
+<td style="text-align: right;">8.94 ms</td>
+</tr>
+<tr>
+<td>Same stalled-enrichment scenario: ] back to latest prompt text</td>
+<td style="text-align: right;">8.77 ms</td>
+<td style="text-align: right;">12.22 ms</td>
+</tr>
+<tr>
+<td>Same stalled-enrichment scenario: Esc back from the reader</td>
+<td style="text-align: right;">6.81 ms</td>
+<td style="text-align: right;">11.06 ms</td>
+</tr>
+<tr>
+<td>Same stalled-enrichment scenario: Esc back from the inspector</td>
+<td style="text-align: right;">7.98 ms</td>
+<td style="text-align: right;">10.80 ms</td>
+</tr>
+<tr>
+<td>Same stalled-enrichment scenario: quit to process exit</td>
+<td style="text-align: right;">2.17 ms</td>
+<td style="text-align: right;">3.25 ms</td>
 </tr>
 </tbody>
 </table></div>
-<p>Twelve runs per scenario. The live workload appended a prompt through the configured source, moving its session above the first-page boundary, and acknowledged nine synthetic metric exports during interactive sampling. The source's prior content revocation remained in force. The candidate archive and live startup values use migrated synthetic fixtures and warm filesystem runs. Desktop load varied, especially for the baseline archive; the controlled SQLite comparison is a better measure of storage work. The PTY sees cells decoded from terminal output, not their display time in a terminal emulator.</p>
+<p>Twelve launches per scenario and 72 visible selection changes per live scenario. The live fixture was prepared by appending a prompt through the configured source, moving its session above the first-page boundary. The final measurement acknowledged 29 synthetic metric exports across both live scenarios. The selected source's Pi user-text grant was granted and then explicitly revoked; the database showed it remained disabled before and after both scenarios. In the stalled run an exclusive lock on a synthetic review sidecar held enrichment until the roster was visible again after Esc. The harness verifies the loading notice persists through that return and disappears after unlock. Independent interaction tests cover focus, exact selection preservation and late responses.</p>
+<p>Candidate startup values use migrated synthetic fixtures and warm filesystem runs. Desktop load varied, especially for the baseline archive; the controlled SQLite comparison is a better measure of storage work. The PTY sees cells decoded from terminal output, not their display time in a terminal emulator.</p>
 <p>The separate 200-session / 20,000-observation archive stayed at schema 28 to cover the legacy read path. Selectable-roster p95 was 306.14 ms baseline and 124.51 ms candidate. Down-to-first-output p95 was 2.15 and 1.76 ms respectively over 180 keys per build; this is a terminal-output proxy, not a measurement of selection movement during sustained ingestion. Release <code>TestBackend</code> render-only p95 for a 1,000-row roster at 120×32 went from 27.52 to 0.93 ms; filtered evidence went from 3.63 to 0.66 ms. Deterministic render tests additionally cover Unicode, focus, and resize at 60×18, 80×24 and 120×32.</p>
-<p>Workspace qualification: 1,077 tests passed and four opt-in tests were skipped in the ordinary run. Workspace/all-target Clippy and formatting checks passed.</p>
+<p>Final workspace qualification, including the integrated attention/permissions changes: 1,095 tests passed and five opt-in tests were skipped in the ordinary run. Workspace/all-target Clippy and formatting checks passed.</p>
 <h2 id="reproduce">Reproduce</h2>
 <pre><code class="language-sh">cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -141,11 +172,11 @@ python -m pip install pyte==0.8.2  # use a temporary virtual environment
 python scripts/benchmark-cockpit.py ./target/release/agenturm \
   --archive /path/to/synthetic/history.sqlite --runs 12
 </code></pre>
-<p>The PTY harness accepts an isolated synthetic <code>--fixture-home</code> for live prompt tests. Pass the expected latest and older synthetic text as short <code>--latest-prompt</code> and <code>--older-prompt</code> tokens, and <code>--moves 0</code> to use the initially selected row. It reports counts and durations only; it does not save PTY output. Fixture setup and SQLite backfill are outside the steady-state samples. Terminal-emulator presentation is not included.</p>
+<p>The PTY harness accepts an isolated synthetic <code>--fixture-home</code> for live prompt tests. Pass the expected latest and older synthetic text as short <code>--latest-prompt</code> and <code>--older-prompt</code> tokens, and <code>--moves 0</code> to use the initially selected row. Use <code>--selection-roundtrips 3</code> to verify visible Down/Up movement without changing the session used for prompts. Use <code>--stall-review</code> to keep enrichment pending until after Esc; the flag refuses to touch an existing review ledger. Run a fixture collector separately and grant then revoke the selected source's Pi user-text grant before starting it to reproduce the revocation case. The harness reports counts and durations only; it does not save PTY output. Fixture setup and SQLite backfill are outside the steady-state samples. Terminal-emulator presentation is not included.</p>
 <h2 id="remaining-qualification">Remaining qualification</h2>
 <ul>
 <li>Add a writer-fenced private-preview transport before automatically installing or switching a cockpit to the managed daemon. Qualify the actual systemd deployment separately from the process fixture.</li>
-<li>The deterministic tests hold a roster refresh and enrichment open while exercising movement, prompt and inspector navigation. The PTY and SQLite runs are complementary, not a wall-clock measurement of those deliberately stalled tests. They do not split every foreground sample into queue, SQLite, native read, model and terminal phases.</li>
+<li>The deterministic tests hold an entire roster refresh as well as enrichment open. The PTY timing run holds the review sidecar during enrichment only. The timings do not split every foreground sample into queue, SQLite, native read, model and terminal phases.</li>
 <li>Measure cold-cache startup, sustained collector CPU/throughput, WAL checkpoint progress, and retention under long-running real workloads before tuning source rotation or maintenance further. Do not extrapolate the synthetic percentiles to all histories or terminals.</li>
 </ul>
 <p><a href="cockpit-performance-results.html">Self-contained HTML</a> · <a href="cockpit-performance-plan.html">Plan</a> · <a href="cockpit-performance-audit.html">Baseline audit</a></p>
