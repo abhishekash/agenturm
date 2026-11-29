@@ -15,6 +15,16 @@ Build on commit `3b8bea8`. Its release build opened a populated inspector in 9�
 
 These are engineering targets to test in release builds. They add no operator setup, confirmation, approval, reveal action or acknowledgement.
 
+## Collection while the cockpit is closed
+
+Extend the existing Linux systemd user service into the long-lived owner of the live history database. Today the service runs `collect --watch` for configured sources and host measurements. The live cockpit separately starts a local OpenTelemetry receiver that accepts metrics, traces and logs. Move that receiver into the service alongside source discovery, collection and retention. Reuse the existing receiver routes, configuration and admission code. [Service unit](../crates/applications/agenturm-service/src/lib.rs) · [Cockpit startup](../crates/applications/agenturm-app/src/cockpit_startup.rs) · [Telemetry receiver](../crates/applications/agenturm-app/src/trace_receiver.rs)
+
+Use the existing writer lease to give one process ownership of ingestion for each live store. The daemon commits each batch and its affected session summaries together, acknowledges durable ingestion after commit, and resumes from committed source cursors after restart. Opening a second cockpit should create only another history reader. Both cockpits can read committed summaries directly from SQLite and fetch detail on selection.
+
+On a normal Linux launch, open saved history immediately and start or attach to the user service in the background. Retain embedded collection for environments without a user service manager and keep explicit archive opens read-only. Keep the local prompt read on the interactive path, with the existing source binding available independently of the ingestion queue. Opening prompt history must work during an ingestion backlog with the same single key.
+
+Exercise the process boundary in the live workload. Close every cockpit, submit known metrics, traces and logs, and allow a configured source to advance. Reopen two cockpits and verify both see the committed data, one writer and one receiver. Restart the daemon, replay an acknowledged batch and check the retained count and cursor. Measure foreground p95 during sustained ingestion and first selectable roster with the service already running.
+
 ## 1. Capture the navigation baseline
 
 Use the 200-session, 20,000-observation fixture for quick iteration. Use the one-million-observation fixture in section 3 as the reference workload for both storage and end-to-end latency targets. Give it skewed session sizes, timestamp ties, and a synthetic native transcript for the selected session. For repeatable storage comparisons, control the writer and replay the specified append. For live cockpit qualification, enable active collection and exercise the same selection. Run archive navigation separately.
@@ -63,7 +73,7 @@ For inspectors, time extension evaluation and pane construction separately. Keep
 
 ## Delivery and release
 
-Capture the baseline first. The foreground loader and catalog migration can then land independently. The loader gives a user who already has a selectable session an immediate response during refresh. The indexed catalog shortens the wait before the user can make that first selection. Progressive enrichment connects the two by making the first summary rows actionable as soon as they arrive.
+Capture the baseline first. Move live capture into the user service alongside the foreground-reader work. The catalog migration can land independently through the shared storage admission path. The foreground loader gives a user who already has a selectable session an immediate response during refresh. The indexed catalog shortens the wait before the user can make that first selection. Progressive enrichment connects the two by making the first summary rows actionable as soon as they arrive.
 
 Run one integrated release test on the reference fixture. Launch the live cockpit, append the event from section 3, and hold roster enrichment open. Select the updated session, press `P`, read the expected prompt, browse to its neighbor, and return to the same session while enrichment is still pending. Release enrichment and confirm that the selection survives the update. Record the startup, selection and key-to-text timings from this sequence against the targets above. Run the archive path separately for roster and snapshot correctness, and report first-upgrade costs separately from steady-state timings.
 
