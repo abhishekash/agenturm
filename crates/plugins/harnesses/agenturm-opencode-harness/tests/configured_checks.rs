@@ -358,9 +358,11 @@ fn opencode_turns_and_prompts_are_source_proven_without_grants() {
     // User prompts, completed tool calls, and idle outcomes are not evidence
     // that OpenCode has a pending approval. Do not infer attention without a
     // source contract that identifies the request and its current state.
-    assert!(!rows
-        .iter()
-        .any(|row| row["observation"]["kind"] == "native_request"));
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row["observation"]["kind"] == "native_request")
+    );
     let failed = rows
         .iter()
         .find(|row| {
