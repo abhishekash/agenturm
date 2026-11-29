@@ -409,6 +409,8 @@ struct AdapterCatalogEntry {
     plugin_id: String,
     #[serde(default)]
     display_name: Option<Box<str>>,
+    #[serde(default)]
+    roster_format: Option<Box<str>>,
     adapter: PathBuf,
     sha256: String,
     protocol: u32,
@@ -423,6 +425,7 @@ struct AdapterCatalogEntry {
 struct ValidatedAdapter {
     adapter: PathBuf,
     display_name: Option<Box<str>>,
+    roster_format: Option<Box<str>>,
     sha256: String,
     features: Vec<String>,
     observation_format: ObservationFormat,
@@ -2531,7 +2534,7 @@ fn enrich_session_catalog(
         append_roster_notice(
             catalog,
             format!(
-                "Native title coverage is partial · {incomplete_names} Claude transcript(s) have only verified header metadata within the scan budget"
+                "Native title coverage is partial · {incomplete_names} source(s) have only verified header metadata within the scan budget"
             ),
         );
     }
@@ -4589,6 +4592,10 @@ fn validate_collection_config(
         _ => unreachable!("collection config version was validated"),
     };
 
+    let roster_formats = catalog
+        .iter()
+        .filter_map(|(id, adapter)| Some((id.clone(), adapter.roster_format.clone()?)))
+        .collect();
     let provider_display_names = catalog
         .iter()
         .filter_map(|(id, adapter)| Some((id.clone(), adapter.display_name.clone()?)))
@@ -4648,6 +4655,7 @@ fn validate_collection_config(
         follow,
         host_capture,
         provider_display_names,
+        roster_formats,
     })
 }
 
@@ -4799,6 +4807,13 @@ fn decode_adapter_catalog(
         {
             return Err(format!("invalid display_name for {}", plugin.plugin_id));
         }
+        if plugin
+            .roster_format
+            .as_deref()
+            .is_some_and(|id| !valid_plugin_feature(id))
+        {
+            return Err(format!("invalid roster_format for {}", plugin.plugin_id));
+        }
         if plugin.protocol != 1 {
             return Err(format!(
                 "unsupported plugin protocol for {}",
@@ -4854,6 +4869,7 @@ fn decode_adapter_catalog(
         let adapter = ValidatedAdapter {
             adapter: plugin.adapter,
             display_name: plugin.display_name,
+            roster_format: plugin.roster_format,
             sha256: plugin.sha256,
             features: plugin.features,
             observation_format,
@@ -4995,6 +5011,7 @@ fn canonicalize_with_missing_suffix(path: &std::path::Path) -> Result<PathBuf, S
 #[derive(Debug)]
 struct ValidatedCollectionConfig {
     provider_display_names: BTreeMap<String, Box<str>>,
+    roster_formats: BTreeMap<String, Box<str>>,
     plugin_host: PathBuf,
     sources: Vec<ConfiguredSource>,
     follow: Option<FollowSources>,
@@ -5852,6 +5869,7 @@ mod tests {
         };
         let config = ValidatedCollectionConfig {
             provider_display_names: BTreeMap::new(),
+            roster_formats: BTreeMap::new(),
             plugin_host: root.join("plugin-host"),
             sources: vec![source],
             host_capture: None,
@@ -6954,6 +6972,7 @@ mod tests {
         let plugin_id = source.plugin_id.clone();
         let mut config = ValidatedCollectionConfig {
             provider_display_names: BTreeMap::new(),
+            roster_formats: BTreeMap::new(),
             plugin_host: root.join("plugin-host"),
             sources: Vec::new(),
             host_capture: None,
@@ -6963,6 +6982,7 @@ mod tests {
                     plugin_id.clone(),
                     ValidatedAdapter {
                         display_name: None,
+                        roster_format: None,
                         adapter: root.join("adapter"),
                         sha256: "a".repeat(64),
                         features: vec!["source-adapter/1".into()],

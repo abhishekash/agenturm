@@ -16,6 +16,8 @@ use super::{NativeContext, SessionKey};
 use crate::discovery::{AuthorizedSource, SourceAuthority};
 use unicode_segmentation::UnicodeSegmentation;
 
+mod registered;
+
 const CODEX: &str = "example.rust-codex-harness";
 const CLAUDE: &str = "example.rust-claude-harness";
 const MAX_HEADER_BYTES: usize = 256 * 1024;
@@ -90,8 +92,22 @@ fn load_bound(
     let mut candidates = Vec::new();
     let mut scopes = BTreeMap::<String, usize>::new();
     let mut claude_budget = MAX_CLAUDE_ROSTER_BYTES;
+    let mut label_sources = Vec::new();
     for source in authority.sources.iter().rev().chain(&recovered) {
-        if !seen.insert(source.source_id.as_str())
+        if !seen.insert(source.source_id.as_str()) {
+            continue;
+        }
+        let format = authority
+            .roster_formats
+            .get(&source.plugin_id)
+            .map(AsRef::as_ref);
+        if let Some(reader) = registered::reader(&source.plugin_id, format) {
+            if sources.contains(source.source_id.as_str()) {
+                label_sources.push((source, reader));
+            }
+            continue;
+        }
+        if format.is_some()
             || !matches!(source.plugin_id.as_str(), CODEX | CLAUDE)
             || (source.plugin_id == CLAUDE && !sources.contains(source.source_id.as_str()))
         {
@@ -108,6 +124,7 @@ fn load_bound(
         }
     }
 
+    let label_groups = registered::collect(&current, page, label_sources);
     let allowed_home = authority.codex_home.as_ref().filter(|home| {
         candidates.iter().any(|candidate| {
             candidate.plugin == CODEX && candidate.path.starts_with(home.join("sessions"))
@@ -133,6 +150,9 @@ fn load_bound(
         .verify_native_context_snapshot(page.snapshot_id)
         .ok()?;
     let mut result = BTreeMap::new();
+    for group in label_groups {
+        group.deliver(&current, &mut result);
+    }
     for mut candidate in candidates {
         if !still_bound(&current, &candidate) {
             continue;
@@ -726,6 +746,55 @@ mod tests {
     }
 
     #[test]
+    fn registered_jsonl_label_needs_the_exact_worker_and_committed_bytes() {
+        use agenturm_roster_api::LabelRead;
+
+        let scratch = Scratch::new();
+        let mut store = Store::open_collector(scratch.0.join("history.sqlite")).unwrap();
+        let path = scratch.0.join("member.jsonl");
+        let raw = concat!(
+            r#"{"type":"session","id":"header","sessionId":"owner","agentId":"child","cwd":"/work/cart"}"#,
+            "\n",
+            r#"{"type":"custom","name":{"text":"ignore this unrelated field"}}"#,
+            "\n",
+            r#"{"type":"session_info","name":"Old label"}"#,
+            "\n",
+            r#"{"type":"session_info","agentId":"child","name":"New label"}"#,
+            "\n",
+        );
+        let source = seed(
+            &mut store,
+            path,
+            "fixture.compatible",
+            "local.member",
+            "owner",
+            raw,
+        );
+        let cursor = store.source_cursor(&source.source_id).unwrap().unwrap();
+        let reader = registered::reader(&source.plugin_id, Some("pi-session-info/1")).unwrap();
+        let read = |owner: &str, worker: Option<&str>, mut budget: u64| {
+            (reader.read)(LabelRead {
+                path: &source.source_root,
+                file: &mut open_member(&source.source_root).unwrap(),
+                cursor: &cursor,
+                owners: &BTreeMap::from([(owner.to_owned(), worker.map(str::to_owned))]),
+                byte_budget: &mut budget,
+            })
+        };
+        assert!(read("header", Some("child"), 4096).is_empty());
+        assert!(read("owner", Some("sibling"), 4096).is_empty());
+        assert!(read("owner", None, 4096).is_empty());
+        let full = read("owner", Some("child"), 4096);
+        assert_eq!(full["owner"].title.as_deref(), Some("New label"));
+        let bounded = read("owner", Some("child"), 0);
+        assert!(bounded["owner"].title.is_none() && bounded["owner"].partial_title);
+        assert_eq!(bounded["owner"].workspace.as_deref(), Some("/work/cart"));
+        // Same inode and header, and an equally long rewritten prefix.
+        fs::write(&source.source_root, raw.replace("New label", "Bad label")).unwrap();
+        assert!(read("owner", Some("child"), 4096).is_empty());
+    }
+
+    #[test]
     fn restart_recovers_retained_metadata_before_collection_and_denies_replacement() {
         let scratch = Scratch::new();
         let db = scratch.0.join("history.sqlite");
@@ -762,6 +831,7 @@ mod tests {
         .unwrap();
         let authority = SourceAuthority {
             sources: Vec::new(),
+            roster_formats: Default::default(),
             provider_display_names: Default::default(),
             codex_home: Some(home),
             follow: Some(follow),
@@ -816,6 +886,7 @@ mod tests {
         )).unwrap();
         let authority = SourceAuthority {
             sources: vec![bound, one, two],
+            roster_formats: Default::default(),
             provider_display_names: Default::default(),
             codex_home: Some(home.clone()),
             follow: None,
@@ -897,6 +968,7 @@ mod tests {
             sources: vec![source],
             codex_home: None,
             follow: None,
+            roster_formats: Default::default(),
             provider_display_names: Default::default(),
         };
         let projected = super::super::super::load_session_catalog_with_sources(
@@ -1012,6 +1084,7 @@ mod tests {
         let path = source.source_root.clone();
         let authority = SourceAuthority {
             sources: vec![source, invalid_prelude],
+            roster_formats: Default::default(),
             provider_display_names: Default::default(),
             codex_home: None,
             follow: None,
@@ -1071,6 +1144,7 @@ mod tests {
             sources: vec![source],
             codex_home: None,
             follow: None,
+            roster_formats: Default::default(),
             provider_display_names: Default::default(),
         };
         let catalog = super::super::super::load_session_catalog_with_sources(

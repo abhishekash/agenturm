@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Session names in the Agents roster</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Session names in the Agents roster</h1>
+<p>On Linux, the <strong>Task</strong> column uses a linked, operator-saved task title first. Without one, Agenturm looks for a native session name for that exact source and session. For example, a Pi session named <strong>Fix tax rounding</strong> and an OpenCode session titled <strong>Check refunds</strong> appear under those names, even if both providers use the same session ID.</p>
+<h2 id="where-a-name-comes-from">Where a name comes from</h2>
+<ul>
+<li><strong>Pi:</strong> The last committed <code>session_info.name</code> for the session (and the exact worker, if present). A later empty name clears an earlier name. An available, verified header <code>cwd</code> supplies the project, not the title.</li>
+<li><strong>OpenCode:</strong> The <code>title</code> on the matching <code>session_v2</code> row; <code>directory</code> supplies the project. A generated slug, message body or tool argument isn't a substitute. An older schema without a title can still supply a recorded directory.</li>
+<li><strong>Codex and Claude Code:</strong> Existing verified native title and nickname readers still apply. A provider display name, like <strong>Pi</strong>, is not a session name.</li>
+</ul>
+<p>If no name is available, the roster uses the provider and any recorded project. Otherwise identical unnamed rows get short numbers rather than timestamps in the title. The <strong>Updated</strong> column still shows recency. The wide <strong>Selected task</strong> panel says <strong>Session name unavailable</strong>; that means Agenturm has no usable name, not that the native session was definitely never named.</p>
+<p><strong>Give an unnamed session a local title:</strong> Select its row, press <strong>b</strong> (Saved tasks), then <strong>n</strong> (new task linked to the selection). Type a title and press <strong>Ctrl+S</strong>. This names the session in Agenturm, not in the native application. Use a session row: a link limited to a worker or turn does not name its whole session. To read the prompt yourself instead, press <strong>P</strong> on the row. Agenturm never silently uses that prompt as a title.</p>
+<h2 id="why-a-native-name-can-be-unavailable">Why a native name can be unavailable</h2>
+<p>Names are read-only display metadata, not new observations stored in the archive. The local history must still match its configured, pinned source and committed collection checkpoint. A detached backup, a moved or replaced source, a rename not yet collected, an unsupported format, or an unsafe title may have no usable native name. No migration or reimport is required for an existing compatible checkpoint.</p>
+<p>Pi verifies the committed prefix, with a 1 MiB line limit, a 16 MiB post-header limit per transcript, and a shared 32 MiB post-header budget per roster read (newest sources first). If the scan is too large, Agenturm can still use a verified header project and reports partial name coverage. OpenCode opens one read-only SQLite snapshot for the matching source and looks up indexed rows only. If the database or its WAL no longer matches the committed signature, Agenturm withholds those labels until collection catches up.</p>
+<h2 id="configured-adapters-and-replay">Configured adapters and replay</h2>
+<p>A v2 collection's plugin catalog can optionally declare <code>&quot;roster_format&quot;: &quot;pi-session-info/1&quot;</code> or <code>&quot;roster_format&quot;: &quot;opencode-session-v2/1&quot;</code>. This selects an installed metadata reader; it neither executes code for display nor grants access to prompts or tool content. The two bundled harness IDs work with their existing catalogs. An unrecognized format supplies no native label; it does not disable collection. Only the Linux local reader is qualified here.</p>
+<p>Run the regression on a synthetic archive with a Python interpreter that has <code>pyte==0.8.2</code>:</p>
+<pre><code class="language-sh">cargo build --locked --bin agenturm --bin agenturm-plugin-host --bin agenturm-pi-harness --bin agenturm-opencode-harness
+fixture=crates/applications/agenturm-app/tests/fixtures/standalone_harness
+cargo build --locked --manifest-path &quot;$fixture/Cargo.toml&quot; --target-dir target
+python3 scripts/usability/roster_names.py --bin-dir target/debug --fixture-adapter target/debug/standalone-test-harness
+</code></pre>
+<p>The replay starts without saved task titles. It checks the terminal at 60×18, 80×24, and 120×36, including an independent configured adapter sharing the same native session ID. It also opens the no-argument cockpit on isolated follow roots and exercises naming an unnamed row, renames before and after collection, a replaced transcript, saved-title precedence and an unknown label format. These are automated terminal checks, not a human usability study.</p>
+<footer><a href="session-names.md">Markdown source</a></footer></main></body></html>

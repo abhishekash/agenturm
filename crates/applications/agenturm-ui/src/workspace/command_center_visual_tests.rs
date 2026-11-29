@@ -1068,6 +1068,22 @@ fn command_center_labels_keep_tied_worker_numbers_when_reordered_or_paged() {
 }
 
 #[test]
+fn unnamed_sessions_use_stable_numbers_not_activity_timestamps_as_titles() {
+    let mut first = super::tests::session("harness.pi", "opaque-a", "running", None);
+    first.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+    first.project_path = Some("/work/storefront".into());
+    let mut next = first.clone();
+    next.session_id = "opaque-b".into();
+    next.updated_at_unix_ns = first.updated_at_unix_ns + 2_000_000_000;
+    let mut labels = command_center::CatalogLabels::default();
+    labels.update(&[next.clone(), first.clone()]);
+    assert_eq!(labels.session_name(&first), "Pi session 1 · storefront");
+    assert_eq!(labels.session_name(&next), "Pi session 2 · storefront");
+    labels.update(std::slice::from_ref(&next));
+    assert_eq!(labels.session_name(&next), "Pi session 2 · storefront");
+}
+
+#[test]
 fn command_center_labels_enrich_only_the_exact_owner_and_reject_machine_names() {
     let mut catalog = attention_fixture(AttentionVariant::Base).catalog;
     let owner = catalog.sessions[0].pending_requests[0].owner.clone();

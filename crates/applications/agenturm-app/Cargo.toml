@@ -29,6 +29,8 @@ agenturm-content = { path = "../../plugins/host/agenturm-content" }
 agenturm-storage-service = { path = "../../storage/agenturm-storage-service" }
 agenturm-jsonl-source = { path = "../../plugins/host/agenturm-jsonl-source" }
 agenturm-opencode-harness = { path = "../../plugins/harnesses/agenturm-opencode-harness" }
+agenturm-pi-harness = { path = "../../plugins/harnesses/agenturm-pi-harness" }
+agenturm-roster-api = { path = "../../plugins/api/agenturm-roster-api" }
 rustix = { version = "1.1", features = ["fs"] }
 time = { version = "0.3", features = ["parsing", "local-offset"] }
 

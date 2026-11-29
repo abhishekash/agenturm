@@ -99,16 +99,19 @@ fn fallback_name(provider: &str, worker: bool) -> String {
     }
 }
 
-pub(super) fn name(row: &RecordedSession) -> std::borrow::Cow<'_, str> {
+fn recorded_name(row: &RecordedSession) -> Option<&str> {
     let nickname = row
         .native_context
         .as_deref()
         .and_then(|c| c.agent_name.as_deref());
-    if let Some(title) = [row.task_title.as_deref(), nickname]
+    [row.task_title.as_deref(), nickname]
         .into_iter()
         .flatten()
         .find(|text| usable_name(row, text))
-    {
+}
+
+pub(super) fn name(row: &RecordedSession) -> std::borrow::Cow<'_, str> {
+    if let Some(title) = recorded_name(row) {
         return crate::human_task_title(title.trim()).into();
     }
     let provider = provider(row);
@@ -289,7 +292,8 @@ impl CatalogLabels {
         });
         add_distinguishing_labels(&mut self.names, |key| Some(provider(rows[key]).to_owned()));
         add_distinguishing_labels(&mut self.names, |key| {
-            recorded_time(rows[key].updated_at_unix_ns)
+            let row = rows[key];
+            recorded_name(row).and_then(|_| recorded_time(row.updated_at_unix_ns))
         });
         for (label, keys) in label_groups(&self.names) {
             if keys.len() > 1 || self.numbers.contains_key(&label) {
@@ -298,10 +302,18 @@ impl CatalogLabels {
                     let next = numbers.len() + 1;
                     let number = numbers.entry(key.clone()).or_insert(next);
                     let kind = if key.2.is_some() { "Worker" } else { "Session" };
-                    self.names
+                    let name = self
+                        .names
                         .get_mut(&key)
-                        .expect("group contains an owner label")
-                        .push_str(&format!(" · {kind} {number}"));
+                        .expect("group contains an owner label");
+                    let row = rows[&key];
+                    if recorded_name(row).is_none() && row.parent_session_id.is_none() {
+                        // "Pi session 2 · storefront", not "Pi session · storefront · Session 2".
+                        let prefix = fallback_name(provider(row), key.2.is_some());
+                        name.insert_str(prefix.len(), &format!(" {number}"));
+                    } else {
+                        name.push_str(&format!(" · {kind} {number}"));
+                    }
                 }
             }
         }
@@ -1531,6 +1543,13 @@ fn draw_task_detail(
         lines.push(Line::styled(reason, status_style(session)));
     }
     lines.push(Line::from(""));
+    if recorded_name(session).is_none() {
+        lines.push(Line::styled("Session name unavailable", theme::muted()));
+        if session.worker_id.is_none() {
+            lines.push(Line::from("b then n: add a task title"));
+        }
+        lines.push(Line::from(""));
+    }
     lines.push(Line::styled("Project", theme::muted()));
     lines.push(Line::from(short_path(project(session), summary.width)));
     if let Some(activity) = session

@@ -300,6 +300,7 @@ fn install(options: &InstallOptions) -> Result<String, String> {
         .find(|entry| entry.plugin_id == manifest.plugin_id)
     {
         new_entry.display_name = existing.display_name.clone();
+        new_entry.roster_format = existing.roster_format.clone();
         if existing == &new_entry {
             // Check the input even on an exact retry. The previously installed
             // bytes alone do not prove the newly supplied package.
@@ -598,6 +599,7 @@ fn existing_plugins(root: &File, artifacts: &File) -> Result<Vec<ManagedEntry>, 
             &entry.observation_format.to_string(),
         );
         managed.display_name = entry.display_name;
+        managed.roster_format = entry.roster_format;
         entries.push(managed);
     }
     Ok(entries)
@@ -608,6 +610,8 @@ struct ManagedEntry {
     plugin_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     display_name: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    roster_format: Option<Box<str>>,
     adapter: String,
     sha256: String,
     protocol: u32,
@@ -619,6 +623,7 @@ fn catalog_entry(plugin_id: &str, sha256: &str, features: &[String], format: &st
     ManagedEntry {
         plugin_id: plugin_id.into(),
         display_name: None,
+        roster_format: None,
         adapter: format!("{ARTIFACTS}/{sha256}"),
         sha256: sha256.into(),
         protocol: 1,

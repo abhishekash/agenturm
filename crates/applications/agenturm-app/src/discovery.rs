@@ -40,6 +40,8 @@ pub(crate) struct SourceAuthority {
     pub(crate) sources: Vec<AuthorizedSource>,
     pub(crate) codex_home: Option<PathBuf>,
     pub(crate) provider_display_names: BTreeMap<String, Box<str>>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) roster_formats: BTreeMap<String, Box<str>>,
 }
 
 impl SourceAuthority {

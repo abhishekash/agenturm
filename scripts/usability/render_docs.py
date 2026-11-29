@@ -11,6 +11,7 @@ SOURCES = (
     "docs/usability/audit-prompt.md",
     "docs/usability/results.md",
     "docs/usability/panel-ledger.md",
+    "docs/usability/session-names.md",
     ".agents/skills/agenturm-inspect/SKILL.md",
 )
 CSS = """
