@@ -13,6 +13,8 @@
 
 #![forbid(unsafe_code)]
 
+pub use agenturm_protocol::permission;
+
 mod read_snapshot;
 pub use read_snapshot::{ReadIncarnation, ReadSnapshot};
 
@@ -252,6 +254,7 @@ pub enum ObservationKind {
     OtlpErrorLog(telemetry_summary::OtlpErrorLog),
     InternalReview(agenturm_protocol::native_review::InternalReview),
     NativeRequest(agenturm_protocol::native_review::NativeRequest),
+    PermissionDecision(agenturm_protocol::permission::PermissionDecision),
     Lifecycle {
         state: String,
         reason_code: Option<String>,
@@ -1646,6 +1649,14 @@ fn validate_raw_observation_slice(
                 || !request.is_valid())
         {
             return Err("native requests require a session, turn and opaque request ID".into());
+        }
+        if let ObservationKind::PermissionDecision(decision) = &row.kind
+            && (row.identity.scope != ObservationScope::Session
+                || !decision.is_valid(row.identity.worker_id.as_deref()))
+        {
+            return Err(
+                "permission decisions require valid session-scoped decision evidence".into(),
+            );
         }
         if let ObservationKind::Activity { category } = &row.kind
             && (category.is_empty()

@@ -934,6 +934,49 @@ mod tests {
     }
 
     #[test]
+    fn resolving_one_of_multiple_interactions_keeps_the_turn_paused() {
+        let first = row("u1", 0, json!({"type":"user"}));
+        let context = initial_context(Path::new("/x/sess_one/messages.jsonl"), &first).unwrap();
+        let (_, running) = translate_line(&first, &context, "generation", 0).unwrap();
+        let first_pending = row(
+            "p1",
+            1,
+            json!({"type":"pending_interaction","toolCallId":"call-1"}),
+        );
+        let (_, waiting) = translate_line(&first_pending, &running, "generation", 1).unwrap();
+        let second_pending = row(
+            "p2",
+            2,
+            json!({"type":"pending_interaction","toolCallId":"call-2"}),
+        );
+        let (_, waiting) = translate_line(&second_pending, &waiting, "generation", 2).unwrap();
+
+        let first_resolution = row(
+            "r1",
+            3,
+            json!({"type":"interaction_resolved","toolCallId":"call-1"}),
+        );
+        let (facts, still_waiting) =
+            translate_line(&first_resolution, &waiting, "generation", 3).unwrap();
+        assert!(
+            facts
+                .iter()
+                .all(|fact| fact["payload"]["state"] != "running")
+        );
+        assert_eq!(still_waiting.pending_interactions.len(), 1);
+
+        let last_resolution = row(
+            "r2",
+            4,
+            json!({"type":"interaction_resolved","toolCallId":"call-2"}),
+        );
+        let (facts, resumed) =
+            translate_line(&last_resolution, &still_waiting, "generation", 4).unwrap();
+        assert_eq!(facts[1]["payload"]["state"], "running");
+        assert!(resumed.pending_interactions.is_empty());
+    }
+
+    #[test]
     fn consent_rounds_are_distinct_across_checkpoint_restore() {
         let first = row("u1", 0, json!({"type":"user"}));
         let context = initial_context(Path::new("/x/sess_one/messages.jsonl"), &first).unwrap();

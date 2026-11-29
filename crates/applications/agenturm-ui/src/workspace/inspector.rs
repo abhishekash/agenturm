@@ -28,16 +28,18 @@ pub(super) enum Tab {
     Activity,
     Mcp,
     Tools,
+    Permissions,
 }
 
 impl Tab {
-    const ORDER: [Tab; 6] = [
+    const ORDER: [Tab; 7] = [
         Tab::Overview,
         Tab::Prompts,
         Tab::Details,
         Tab::Activity,
         Tab::Mcp,
         Tab::Tools,
+        Tab::Permissions,
     ];
 
     pub(super) fn label(self) -> &'static str {
@@ -48,6 +50,7 @@ impl Tab {
             Self::Activity => "Activity",
             Self::Mcp => "MCP",
             Self::Tools => "Tools",
+            Self::Permissions => "Permissions",
         }
     }
 
@@ -58,6 +61,7 @@ impl Tab {
             SessionView::Activity => Some(Self::Activity),
             SessionView::Mcp => Some(Self::Mcp),
             SessionView::Tools => Some(Self::Tools),
+            SessionView::Permissions => Some(Self::Permissions),
             _ => None,
         }
     }
@@ -69,6 +73,7 @@ impl Tab {
             Self::Activity => Some(SessionView::Activity),
             Self::Mcp => Some(SessionView::Mcp),
             Self::Tools => Some(SessionView::Tools),
+            Self::Permissions => Some(SessionView::Permissions),
             Self::Prompts => None,
         }
     }

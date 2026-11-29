@@ -222,7 +222,9 @@ fn start_collection(directory: &Path, db: &Path, live: &Arc<LiveStartup>) -> Res
     let service_error = {
         match start_user_service(db) {
             Ok(config) => {
-                live.set_config(config);
+                if installed_config.as_ref() != Some(&config) {
+                    live.set_config(config);
+                }
                 live.set_notice("Background user service · shared saved history".into());
                 return Ok(());
             }
@@ -235,6 +237,7 @@ fn start_collection(directory: &Path, db: &Path, live: &Arc<LiveStartup>) -> Res
     if live.stop.load(Ordering::Relaxed) {
         return Ok(());
     }
+    let explicitly_managed = installed_config.is_some();
     let config_path = match installed_config {
         Some(path) => path,
         None => {
@@ -275,7 +278,11 @@ fn start_collection(directory: &Path, db: &Path, live: &Arc<LiveStartup>) -> Res
         .store
         .initialize_managed_retention()
         .map_err(|error| format!("initialize managed retention failed: {error}"))?;
-    let embedded = format!("Embedded collection · user service unavailable\n{service_error}");
+    let embedded = if explicitly_managed {
+        format!("Embedded collection · user service unavailable\n{service_error}")
+    } else {
+        "Embedded collection · runs while the cockpit is open".into()
+    };
     live.set_notice(embedded.clone());
     let receiver_live = Arc::clone(live);
     let (private_requests, private_inbox) = mpsc::sync_channel::<PrivateRequest>(1);
@@ -323,10 +330,14 @@ fn start_user_service(db: &Path) -> Result<PathBuf, String> {
 }
 
 fn default_collection_config(directory: &Path) -> Result<PathBuf, String> {
-    let path = directory.join("sources.json");
-    if path.is_file() {
-        return Ok(path);
+    let operator_config = directory.join("sources.json");
+    if operator_config.is_file() {
+        return Ok(operator_config);
     }
+    // Keep generated paths separate from user configuration. Discovery uses
+    // this executable's bundle, so a release update must refresh the paths
+    // rather than continuing to trust a previous release's adapter catalog.
+    let path = directory.join(".cockpit-sources.json");
     let config = discovery::discover(discovery::DEFAULT_SESSIONS_PER_HARNESS, true)?;
     let write = || -> std::io::Result<()> {
         let mut builder = fs::DirBuilder::new();
@@ -349,16 +360,7 @@ fn default_collection_config(directory: &Path) -> Result<PathBuf, String> {
         let result = file
             .write_all(config.as_bytes())
             .and_then(|()| file.sync_all())
-            .and_then(|()| {
-                // Publish the complete file without replacing an operator's config
-                // or the config written by a concurrent cockpit.
-                match fs::hard_link(&temporary, &path) {
-                    Err(error) if error.kind() == ErrorKind::AlreadyExists && path.is_file() => {
-                        Ok(())
-                    }
-                    result => result,
-                }
-            });
+            .and_then(|()| fs::rename(&temporary, &path));
         let _ = fs::remove_file(temporary);
         result
     };

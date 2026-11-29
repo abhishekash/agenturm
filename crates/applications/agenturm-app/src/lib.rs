@@ -22,6 +22,7 @@ mod eval_detail_cli;
 mod eval_import;
 mod findings;
 mod handoff_export;
+mod history_change_watch;
 mod host_cli;
 mod inspector_activity;
 mod investigate_cli;
@@ -1820,13 +1821,22 @@ pub fn execute_cockpit_with_extensions(
         .map(Store::open_read_only)
         .transpose()
         .map_err(|error| format!("open store failed: {error}"))?;
-    // Share startup and source authority, not a connection or a loader queue.
+    let roster_changed = Arc::new(agenturm_ui::RosterWakeSignal::default());
+    // Share startup and the watcher, not a history connection or loader queue.
     let startup = std::sync::OnceLock::new();
+    let history_watch = std::sync::OnceLock::new();
     let open = || {
-        startup
+        let startup = startup
             .get_or_init(|| cockpit_startup::prepare_cockpit_store(db))
             .as_ref()
-            .map_err(Clone::clone)
+            .map_err(Clone::clone)?;
+        // A separate SQLite connection sees commits from either collector.
+        // Periodic roster refresh still works if the watcher cannot start.
+        history_watch.get_or_init(|| {
+            let signal = Arc::clone(&roster_changed);
+            history_change_watch::HistoryChangeWatch::start(&startup.db, move || signal.raise())
+        });
+        Ok::<_, String>(startup)
     };
     let lane = |mut app: AgenturmApp, mut store: Option<Store>| {
         move |request: WorkspaceRequest, cancel: Arc<AtomicBool>| {
@@ -1918,6 +1928,7 @@ pub fn execute_cockpit_with_extensions(
                 })
         },
         Arc::clone(&ui_stop),
+        Some(Arc::clone(&roster_changed)),
     )
     .map_err(|error| error.to_string())
 }
@@ -2107,10 +2118,10 @@ fn load_progressive_roster(
     stop: &AtomicBool,
     publish: &mut dyn FnMut(WorkspaceResponse) -> bool,
 ) -> Result<WorkspaceResponse, String> {
-    let page = query_roster_page(store, None)?;
+    let mut page = query_roster_page(store, None)?;
     let mut catalog = basic_session_catalog(store, &page);
-    catalog.notice = notice();
     if page.sessions.is_empty() {
+        catalog.notice = notice();
         return Ok(WorkspaceResponse::Sessions(catalog));
     }
     let mut initial = catalog.clone();
@@ -2119,7 +2130,7 @@ fn load_progressive_roster(
         return Ok(WorkspaceResponse::Sessions(catalog));
     }
     let sources = sources();
-    enrich_session_catalog(store, db, &page, &mut catalog, sources.as_ref());
+    enrich_session_catalog(store, db, &mut page, &mut catalog, true, sources.as_ref());
     #[cfg(target_os = "linux")]
     if !stop.load(Ordering::Acquire) && attention::poll_workflow_delivery(store, db, stop).is_err()
     {
@@ -2164,10 +2175,51 @@ fn load_session_catalog_with_sources(
     before: Option<SessionCursor>,
     source_authority: Option<&discovery::SourceAuthority>,
 ) -> Result<SessionCatalog, String> {
-    let page = query_roster_page(store, before)?;
+    let pin_pending = before.is_none();
+    let mut page = query_roster_page(store, before)?;
     let mut catalog = basic_session_catalog(store, &page);
-    enrich_session_catalog(store, db, &page, &mut catalog, source_authority);
+    enrich_session_catalog(
+        store,
+        db,
+        &mut page,
+        &mut catalog,
+        pin_pending,
+        source_authority,
+    );
     Ok(catalog)
+}
+
+fn basic_recorded_session(
+    session: &agenturm_store::SessionSummary,
+    snapshot_id: agenturm_kernel::ReadSnapshot,
+    history_identity: Option<&str>,
+) -> RecordedSession {
+    let life = session.lifecycle.as_ref();
+    RecordedSession {
+        harness_id: session.harness_id.as_str().to_owned(),
+        session_id: session.session_id.clone(),
+        project_origin: None,
+        project_path: None,
+        task_title: None,
+        native_context: None,
+        worker_id: life.and_then(|life| life.worker_id.clone()),
+        pending_requests: Vec::new(),
+        history_identity: history_identity.map(str::to_owned),
+        updated_at_unix_ns: session.observed_at_unix_ns,
+        snapshot_id,
+        state: life.map(|life| life.state.clone()),
+        reason: life.and_then(|life| life.reason_code.clone()),
+        turn_id: life.and_then(|life| life.turn_id.clone()),
+        parent_session_id: session.parent_session_id.clone(),
+        relationship_kind: session.relationship_kind,
+        review_version: ReviewVersion {
+            receipt_sequence: session.review_version.receipt_sequence,
+            retained_observations: session.review_version.retained_observations,
+        },
+        reviewed: false,
+        review_status_known: false,
+        pending_status_known: false,
+    }
 }
 
 fn basic_session_catalog(
@@ -2179,32 +2231,7 @@ fn basic_session_catalog(
         .sessions
         .iter()
         .map(|session| {
-            let life = session.lifecycle.as_ref();
-            RecordedSession {
-                harness_id: session.harness_id.as_str().to_owned(),
-                session_id: session.session_id.clone(),
-                project_origin: None,
-                project_path: None,
-                task_title: None,
-                native_context: None,
-                worker_id: life.and_then(|life| life.worker_id.clone()),
-                pending_requests: Vec::new(),
-                history_identity: history_identity.clone(),
-                updated_at_unix_ns: session.observed_at_unix_ns,
-                snapshot_id: page.snapshot_id,
-                state: life.map(|life| life.state.clone()),
-                reason: life.and_then(|life| life.reason_code.clone()),
-                turn_id: life.and_then(|life| life.turn_id.clone()),
-                parent_session_id: session.parent_session_id.clone(),
-                relationship_kind: session.relationship_kind,
-                review_version: ReviewVersion {
-                    receipt_sequence: session.review_version.receipt_sequence,
-                    retained_observations: session.review_version.retained_observations,
-                },
-                reviewed: false,
-                review_status_known: false,
-                pending_status_known: false,
-            }
+            basic_recorded_session(session, page.snapshot_id, history_identity.as_deref())
         })
         .collect();
     let older = page.next_before.as_ref().map(|cursor| SessionCursor {
@@ -2224,10 +2251,83 @@ fn basic_session_catalog(
 fn enrich_session_catalog(
     store: &impl HistoryReader,
     db: &std::path::Path,
-    page: &agenturm_store::SessionPage,
+    page: &mut agenturm_store::SessionPage,
     catalog: &mut SessionCatalog,
+    pin_pending: bool,
     source_authority: Option<&discovery::SourceAuthority>,
 ) {
+    if page.sessions.is_empty() {
+        return;
+    }
+    let mut pending = std::collections::HashMap::<_, Vec<_>>::new();
+    let mut pending_status_known = false;
+    match cockpit_workflows::roster_pending(store, db, page.snapshot_id) {
+        Ok((requests, partial)) => {
+            pending_status_known = !partial;
+            if partial {
+                append_roster_notice(catalog, "Pending request coverage is partial".into());
+            }
+            for item in requests {
+                pending
+                    .entry((item.owner.source.clone(), item.owner.session.clone()))
+                    .or_default()
+                    .push(item);
+            }
+            if pin_pending {
+                // Resolve exact source/session facts at the initial watermark.
+                // The extra rows must not move the regular pagination cursor.
+                let included = page
+                    .sessions
+                    .iter()
+                    .map(|row| (row.harness_id.as_str(), row.session_id.as_str()))
+                    .collect::<std::collections::HashSet<_>>();
+                let keys = pending
+                    .keys()
+                    .filter(|(source, session)| {
+                        !included.contains(&(source.as_str(), session.as_str()))
+                    })
+                    .map(|(source, session)| agenturm_store::SessionKey {
+                        harness_id: source.clone(),
+                        session_id: session.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                let count = keys.len();
+                if count > 0 {
+                    match store.query_sessions(&SessionQuery {
+                        session_keys: Some(keys),
+                        snapshot_id: Some(page.snapshot_id),
+                        ..SessionQuery::latest(count)
+                    }) {
+                        Ok(pinned) if pinned.snapshot_id == page.snapshot_id => {
+                            let history_identity = catalog
+                                .sessions
+                                .first()
+                                .and_then(|row| row.history_identity.clone());
+                            catalog.sessions.extend(pinned.sessions.iter().map(|row| {
+                                basic_recorded_session(
+                                    row,
+                                    page.snapshot_id,
+                                    history_identity.as_deref(),
+                                )
+                            }));
+                            if pinned.sessions.len() != count {
+                                append_roster_notice(
+                                    catalog,
+                                    "Pending session pinning is partial".into(),
+                                );
+                            }
+                            page.sessions.extend(pinned.sessions);
+                        }
+                        _ => append_roster_notice(
+                            catalog,
+                            "Pending session pinning is unavailable".into(),
+                        ),
+                    }
+                }
+            }
+        }
+        Err(_) => append_roster_notice(catalog, "Pending request status unavailable".into()),
+    }
     let mut titles = session_titles::load(store, db, page);
     let mut activity = session_titles::last_activity(store, page);
     let mut projects = session_projects::load(store.session_title_store(), db, page);
@@ -2241,45 +2341,23 @@ fn enrich_session_catalog(
             session_id: session.session_id.clone(),
         })
         .collect::<Vec<_>>();
-    let (reviewed, mut notice) = match ReviewLedger::open(db)
+    let reviewed = match ReviewLedger::open(db)
         .and_then(|ledger| ledger.reviewed_in(&keys, page.snapshot_id.incarnation()))
     {
-        Ok(reviewed) => (Some(reviewed), None),
-        Err(error) => (None, Some(format!("Review status unavailable: {error}"))),
-    };
-    let mut pending = std::collections::HashMap::<_, Vec<_>>::new();
-    let mut pending_status_known = page.sessions.is_empty();
-    if !page.sessions.is_empty() {
-        match cockpit_workflows::roster_pending(store, db, page.snapshot_id) {
-            Ok((requests, partial)) => {
-                pending_status_known = !partial;
-                for item in requests {
-                    pending
-                        .entry((item.owner.source.clone(), item.owner.session.clone()))
-                        .or_default()
-                        .push(item);
-                }
-                if partial && notice.is_none() {
-                    notice = Some("Pending request coverage is partial".into());
-                }
-            }
-            Err(_) if notice.is_none() => {
-                notice = Some("Pending request status unavailable".into())
-            }
-            Err(_) => {}
+        Ok(reviewed) => Some(reviewed),
+        Err(error) => {
+            append_roster_notice(catalog, format!("Review status unavailable: {error}"));
+            None
         }
-    }
+    };
     let incomplete_names = native.values().filter(|row| row.partial_title).count();
     if incomplete_names > 0 {
-        let partial = format!(
-            "Native title coverage is partial · {incomplete_names} Claude transcript(s) have only verified header metadata within the scan budget"
+        append_roster_notice(
+            catalog,
+            format!(
+                "Native title coverage is partial · {incomplete_names} Claude transcript(s) have only verified header metadata within the scan budget"
+            ),
         );
-        if let Some(current) = &mut notice {
-            current.push_str(" · ");
-            current.push_str(&partial);
-        } else {
-            notice = Some(partial);
-        }
     }
     for ((row, session), key) in catalog.sessions.iter_mut().zip(&page.sessions).zip(keys) {
         let session_key = (session.harness_id.clone(), session.session_id.clone());
@@ -2325,7 +2403,6 @@ fn enrich_session_catalog(
         row.reviewed =
             reviewed.as_ref().and_then(|rows| rows.get(&key)) == Some(&session.review_version);
     }
-    catalog.notice = notice;
 }
 
 /// The host resolves the local calendar boundary once per catalog read. The
@@ -2926,6 +3003,7 @@ fn load_workspace_history(
                 SessionView::Mcp => panes.mcp,
                 SessionView::Tools => Some(panes.tools),
                 SessionView::Review => panes.review,
+                SessionView::Permissions => panes.permissions,
                 SessionView::Usage => panes.usage,
                 SessionView::Traces => unreachable!("traces have their own projection"),
             };
@@ -3356,7 +3434,7 @@ fn history_page_data(page: agenturm_kernel::ObservationPage) -> serde_json::Valu
                     "method":method.as_str(), "duration_ns":duration_ns.map(|nanos| nanos.to_string()),
                     "result":result,
                 }),
-                ObservationKind::TraceSpanSummary(_) | ObservationKind::OtlpActivityLog(_) | ObservationKind::OtlpErrorLog(_) | ObservationKind::InternalReview(_) | ObservationKind::NativeRequest(_) | ObservationKind::MetricPoint(_) | ObservationKind::MetricDescriptor(_) => serde_json::to_value(&row.kind)
+                ObservationKind::TraceSpanSummary(_) | ObservationKind::OtlpActivityLog(_) | ObservationKind::OtlpErrorLog(_) | ObservationKind::InternalReview(_) | ObservationKind::NativeRequest(_) | ObservationKind::PermissionDecision(_) | ObservationKind::MetricPoint(_) | ObservationKind::MetricDescriptor(_) => serde_json::to_value(&row.kind)
                     .expect("typed metric metadata serializes"),
                 ObservationKind::TraceSpan(span) => {
                     let mut evidence = serde_json::json!({
@@ -4937,6 +5015,168 @@ mod tests {
         )
         .unwrap();
         assert!(delivered);
+    }
+
+    #[test]
+    fn catalog_pins_native_pending_session_outside_newest_page_without_moving_cursor() {
+        use agenturm_kernel::native_attention::{
+            NativeAttentionCapture, NativeAttentionKind, NativeAttentionScope,
+        };
+        use agenturm_kernel::{ObservationIdentity, ObservationStore};
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "agenturm-catalog-native-pin-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("history.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let source = ExtensionId::parse("harness.codex").unwrap();
+        let mut older = Observation {
+            harness_id: source.clone(),
+            event_id: "old-native-owner".into(),
+            revision: 0,
+            identity: ObservationIdentity::session("old-native-session"),
+            observed_at_unix_ns: 1,
+            kind: ObservationKind::Lifecycle {
+                state: "paused".into(),
+                reason_code: None,
+            },
+        };
+        older.identity.turn_id = Some("native-turn".into());
+        older.identity.worker_id = Some("native-worker".into());
+        let mut newer = (0..199)
+            .map(|index| Observation {
+                harness_id: source.clone(),
+                event_id: format!("new-session-{index}"),
+                revision: 0,
+                identity: ObservationIdentity::session(format!("new-session-{index}")),
+                observed_at_unix_ns: 10 + index,
+                kind: ObservationKind::Activity {
+                    category: "tool".into(),
+                },
+            })
+            .collect::<Vec<_>>();
+        newer.push(older);
+        ObservationStore::commit(&mut store, source.as_str(), None, "sessions", &newer).unwrap();
+        let other_source = ExtensionId::parse("harness.other").unwrap();
+        ObservationStore::commit(
+            &mut store,
+            other_source.as_str(),
+            None,
+            "same-session-id",
+            &[Observation {
+                harness_id: other_source.clone(),
+                event_id: "different-native-owner".into(),
+                revision: 0,
+                identity: ObservationIdentity::session("old-native-session"),
+                observed_at_unix_ns: 1000,
+                kind: ObservationKind::Lifecycle {
+                    state: "running".into(),
+                    reason_code: None,
+                },
+            }],
+        )
+        .unwrap();
+
+        let capture = NativeAttentionCapture {
+            history_binding: store.history_identity().unwrap(),
+            scope: NativeAttentionScope {
+                source_id: source.as_str().into(),
+                session_id: "old-native-session".into(),
+                turn_id: "native-turn".into(),
+                worker_id: Some("native-worker".into()),
+            },
+            sender_id: "a".repeat(32),
+            event_id: "native-pending-event".into(),
+            sequence: 1,
+            kind: NativeAttentionKind::ApprovalRequested,
+            request_id: Some("native-pending-request".into()),
+            source_time_unix_ns: None,
+        };
+        store
+            .admit_native_attention(&ExtensionId::parse("otlp.capture").unwrap(), &capture, None)
+            .unwrap();
+
+        let regular_page = store.query_sessions(&SessionQuery::latest(200)).unwrap();
+        assert!(
+            regular_page
+                .sessions
+                .iter()
+                .all(|row| row.harness_id != source || row.session_id != "old-native-session")
+        );
+        let expected_cursor = regular_page.next_before.unwrap();
+        let mut basic_published = false;
+        let final_response = load_progressive_roster(
+            &store,
+            &db,
+            || None,
+            || None,
+            &AtomicBool::new(false),
+            &mut |response| {
+                let WorkspaceResponse::Sessions(basic) = response else {
+                    panic!("expected a basic roster");
+                };
+                assert_eq!(basic.sessions.len(), 200);
+                assert!(
+                    basic
+                        .sessions
+                        .iter()
+                        .all(|row| !row.pending_status_known && !row.review_status_known)
+                );
+                basic_published = true;
+                true
+            },
+        )
+        .unwrap();
+        assert!(basic_published);
+        let WorkspaceResponse::Sessions(catalog) = final_response else {
+            panic!("expected an enriched roster");
+        };
+        assert_eq!(catalog.sessions.len(), 201);
+        let pinned = catalog
+            .sessions
+            .iter()
+            .find(|row| row.harness_id == source.as_str() && row.session_id == "old-native-session")
+            .expect("native pending owner is pinned");
+        assert_eq!(pinned.pending_requests.len(), 1);
+        assert!(pinned.pending_status_known);
+        assert_eq!(pinned.snapshot_id, regular_page.snapshot_id);
+        assert_eq!(pinned.state.as_deref(), Some("paused"));
+        assert_eq!(pinned.worker_id.as_deref(), Some("native-worker"));
+        let other = catalog
+            .sessions
+            .iter()
+            .find(|row| {
+                row.harness_id == other_source.as_str() && row.session_id == pinned.session_id
+            })
+            .unwrap();
+        assert_eq!(other.state.as_deref(), Some("running"));
+        assert!(other.pending_status_known && other.pending_requests.is_empty());
+        assert!(
+            catalog.older.is_some(),
+            "the regular page cursor remains available"
+        );
+        let cursor = catalog.older.as_ref().unwrap();
+        assert_eq!(cursor.harness_id, expected_cursor.harness_id);
+        assert_eq!(cursor.session_id, expected_cursor.session_id);
+        assert_eq!(
+            cursor.updated_at_unix_ns,
+            expected_cursor.observed_at_unix_ns
+        );
+        assert_eq!(cursor.snapshot_id, expected_cursor.snapshot_id);
+        let catalog_keys = catalog
+            .sessions
+            .iter()
+            .map(|row| (row.harness_id.clone(), row.session_id.clone()))
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(catalog_keys.len(), catalog.sessions.len());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

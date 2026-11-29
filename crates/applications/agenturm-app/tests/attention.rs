@@ -86,6 +86,229 @@ fn attention_cli_reopens_seen_state_and_watches_only_changes() {
 }
 
 #[test]
+fn codex_approval_and_kiro_input_resolve_by_runtime_and_replay_cleanly() {
+    let scratch = Scratch::new();
+    let database = scratch.0.join("demo-history.sqlite");
+    let fixtures = [
+        ("harness.codex", "codex-session", "codex_approval_request"),
+        ("harness.kiro", "kiro-session", "kiro_interaction_pending"),
+    ];
+    let mut writer = Store::open(&database).unwrap();
+    for (source_name, session, reason) in fixtures {
+        let source = ExtensionId::parse(source_name).unwrap();
+        let mut requested = lifecycle(&source, "request", "paused", Some(reason), 10);
+        requested.identity.session_id = Some(session.into());
+        ObservationStore::commit(
+            &mut writer,
+            source.as_str(),
+            None,
+            "requested",
+            &[requested],
+        )
+        .unwrap();
+    }
+    let quiet_source = ExtensionId::parse("harness.codex").unwrap();
+    let mut quiet = lifecycle(&quiet_source, "quiet-active", "running", None, 11);
+    quiet.identity.session_id = Some("quiet-session".into());
+    ObservationStore::commit(
+        &mut writer,
+        quiet_source.as_str(),
+        Some("requested"),
+        "quiet-active",
+        &[quiet],
+    )
+    .unwrap();
+
+    let initial = snapshot(&database, &["status"]);
+    assert_eq!(initial["pending"].as_array().unwrap().len(), 2);
+    let codex = initial["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["source_id"] == "harness.codex")
+        .unwrap();
+    assert_eq!(codex["reason_code"], "codex_approval_request");
+    assert_eq!(codex["session_id"], "codex-session");
+    let kiro = initial["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["source_id"] == "harness.kiro")
+        .unwrap();
+    assert_eq!(kiro["reason_code"], "kiro_interaction_pending");
+    assert_eq!(kiro["session_id"], "kiro-session");
+    let summary = Command::new(env!("CARGO_BIN_EXE_agenturm"))
+        .args(["cockpit", "--once", "--json", "--db"])
+        .arg(&database)
+        .output()
+        .unwrap();
+    assert!(summary.status.success());
+    let sessions: Value = serde_json::from_slice(&summary.stdout).unwrap();
+    assert!(sessions["sessions"].as_array().unwrap().iter().any(|row| {
+        row["session_id"] == "quiet-session" && row["lifecycle"]["state"] == "running"
+    }));
+
+    // A fresh Store and a fresh CLI process replay the same isolated history.
+    drop(writer);
+    assert_eq!(
+        snapshot(&database, &["status"])["pending"],
+        initial["pending"]
+    );
+
+    for (resolved_index, (source_name, session, reason)) in fixtures.into_iter().enumerate() {
+        let source = ExtensionId::parse(source_name).unwrap();
+        let mut resolved = lifecycle(&source, "resolved", "completed", None, 20);
+        resolved.identity.session_id = Some(session.into());
+        let mut writer = Store::open(&database).unwrap();
+        ObservationStore::commit(
+            &mut writer,
+            source.as_str(),
+            Some(if source_name == "harness.codex" {
+                "quiet-active"
+            } else {
+                "requested"
+            }),
+            "resolved",
+            &[resolved],
+        )
+        .unwrap();
+        drop(writer);
+        let after_resolution = snapshot(&database, &["status"]);
+        assert!(
+            !after_resolution["pending"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["source_id"] == source_name && row["reason_code"] == reason),
+            "resolution for {source_name} clears only its own request"
+        );
+        assert_eq!(
+            after_resolution["pending"].as_array().unwrap().len(),
+            1 - resolved_index
+        );
+        let replay = snapshot(&database, &["watch", "--once"]);
+        assert_eq!(replay["pending"], after_resolution["pending"]);
+    }
+    let final_state = snapshot(&database, &["status"]);
+    assert!(final_state["pending"].as_array().unwrap().is_empty());
+    assert!(
+        !database.with_extension("sqlite.workspace.sqlite").exists(),
+        "the validation never writes the user's workspace history"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "Opt-in real PTY benchmark; requires Python 3"]
+fn live_fixture_receipt_to_visible_roster_latency() {
+    use std::io::Write;
+
+    fn now_ns() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+    }
+
+    const SAMPLES: usize = 24;
+    let scratch = Scratch::new();
+    let database = scratch.0.join("live-timing.sqlite");
+    let source = ExtensionId::parse("harness.codex").unwrap();
+    let mut writer = Store::open(&database).unwrap();
+    let initial = lifecycle(&source, "initial", "running", None, now_ns());
+    ObservationStore::commit(&mut writer, source.as_str(), None, "initial", &[initial]).unwrap();
+
+    let mut pty = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../scripts/pty_render_capture.py"
+        ))
+        .arg(env!("CARGO_BIN_EXE_agenturm"))
+        .arg(&database)
+        .arg("Working")
+        .env("HOME", &scratch.0)
+        .env("XDG_CONFIG_HOME", &scratch.0)
+        .env("XDG_STATE_HOME", &scratch.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut commands = pty.stdin.take().unwrap();
+    let mut replies = BufReader::new(pty.stdout.take().unwrap());
+    let mut line = String::new();
+    replies.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "ready");
+
+    let mut latency_ms = Vec::new();
+    let mut ingest_us = Vec::new();
+    let mut previous = String::from("initial");
+    for sample in 0..SAMPLES {
+        if sample > 0 {
+            // Close the prior request before emitting a distinct one. The
+            // intermediate Working state also makes each target marker a
+            // contiguous set of changed terminal cells in Ratatui output.
+            let event = format!("resolved-fixture-{sample:02}");
+            let resolved = lifecycle(&source, &event, "running", None, now_ns());
+            ObservationStore::commit(
+                &mut writer,
+                source.as_str(),
+                Some(&previous),
+                &event,
+                &[resolved],
+            )
+            .unwrap();
+            writeln!(commands, "{} Working", now_ns()).unwrap();
+            line.clear();
+            assert_ne!(
+                replies.read_line(&mut line).unwrap(),
+                0,
+                "missing resolution frame"
+            );
+            previous = event;
+        }
+        let (reason, marker) = if sample % 2 == 0 {
+            ("codex_approval_request", "Approval")
+        } else {
+            ("codex_user_input_request", "Input")
+        };
+        let event = format!("live-fixture-{sample:02}");
+        let emitted_ns = now_ns();
+        let pending = lifecycle(&source, &event, "paused", Some(reason), emitted_ns);
+        ObservationStore::commit(
+            &mut writer,
+            source.as_str(),
+            Some(&previous),
+            &event,
+            &[pending],
+        )
+        .unwrap();
+        let receipt_ns = now_ns();
+        ingest_us.push(receipt_ns.saturating_sub(emitted_ns) / 1_000);
+        writeln!(commands, "{receipt_ns} {marker}").unwrap();
+        line.clear();
+        replies.read_line(&mut line).unwrap();
+        latency_ms.push(
+            line.trim()
+                .parse::<u64>()
+                .unwrap_or_else(|_| panic!("missing PTY sample {sample} for {marker}: {line:?}")),
+        );
+        previous = event;
+    }
+    drop(commands);
+    assert!(pty.wait().unwrap().success());
+    latency_ms.sort_unstable();
+    ingest_us.sort_unstable();
+    let p95 = (SAMPLES * 95).div_ceil(100) - 1;
+    eprintln!(
+        "Open PTY, synthetic local history, n={SAMPLES}: emit-to-receipt p95={} µs; receipt-to-visible p50={} ms, p95={} ms, max={} ms",
+        ingest_us[p95],
+        latency_ms[SAMPLES / 2],
+        latency_ms[p95],
+        latency_ms[SAMPLES - 1]
+    );
+}
+
+#[test]
 fn attention_rejects_missing_history_without_creating_state() {
     let scratch = Scratch::new();
     let missing = scratch.0.join("absent.sqlite");
@@ -233,7 +456,7 @@ fn desktop_attention_claims_only_fresh_exact_requests_once_across_processes() {
     for line in output.lines() {
         assert_eq!(
             line,
-            "--app-name=Agenturm -- Agenturm attention 1 recorded attention request(s). Open Agenturm to inspect and respond in your agent terminal."
+            "--app-name=Agenturm -- Agenturm attention Approval requested. Open Agenturm to inspect and respond in the agent terminal."
         );
     }
 }
@@ -383,7 +606,7 @@ fn workflow_policy_delivers_only_proven_native_threshold_crossings() {
     assert!(notify_poll("0")["desktop_delivery"].is_null());
     assert_eq!(
         std::fs::read_to_string(&log).unwrap(),
-        "--app-name=Agenturm -- Agenturm attention 2 recorded attention item(s). Open Agenturm Workflow to inspect.\n"
+        "--app-name=Agenturm -- Agenturm attention 2 workflow alerts. Open Workflow to inspect.\n"
     );
 
     ledger
@@ -417,9 +640,7 @@ fn workflow_policy_delivers_only_proven_native_threshold_crossings() {
     assert!(notify_poll("0")["desktop_delivery"].is_null());
     assert_eq!(
         std::fs::read_to_string(&log).unwrap().lines().last(),
-        Some(
-            "--app-name=Agenturm -- Agenturm attention 1 recorded attention item(s). Open Agenturm Workflow to inspect."
-        )
+        Some("--app-name=Agenturm -- Agenturm attention Workflow alert. Open Workflow to inspect.")
     );
     assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 2);
 }

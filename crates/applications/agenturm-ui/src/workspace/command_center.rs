@@ -151,6 +151,11 @@ fn supporting_parts(
     .flatten()
 }
 
+fn show_roster_outcome(row: &RecordedSession) -> bool {
+    (row.reason.is_some() || row.state.as_deref() == Some("interrupted"))
+        && row.state.as_deref().and_then(outcome_label).is_some()
+}
+
 pub(super) fn group(row: &RecordedSession, grouping: Grouping) -> &str {
     match grouping {
         Grouping::Project => project(row),
@@ -303,9 +308,11 @@ impl Roster {
                 .as_ref()
                 .is_some_and(|title| titles[&title.to_ascii_lowercase()] > 1);
             let height = 1 + u16::from(
-                supporting_parts(row, agents.grouping, duplicate)
-                    .next()
-                    .is_some(),
+                !row.pending_requests.is_empty()
+                    || show_roster_outcome(row)
+                    || supporting_parts(row, agents.grouping, duplicate)
+                        .next()
+                        .is_some(),
             );
             roster.task_rows.push(roster.rows.len());
             roster.rows.push(DisplayRow::Task {
@@ -461,18 +468,136 @@ fn filter_lines(agents: &AgentList, width: u16) -> Vec<Line<'static>> {
 }
 
 fn status(row: &RecordedSession) -> &'static str {
-    if row.pending_requests.iter().any(|request| !request.seen) {
-        return "Needs you";
+    if !row.pending_requests.is_empty() {
+        let approvals = row
+            .pending_requests
+            .iter()
+            .filter(|request| is_approval_reason(&request.reason))
+            .count();
+        let inputs = row
+            .pending_requests
+            .iter()
+            .filter(|request| is_input_reason(&request.reason))
+            .count();
+        if approvals == row.pending_requests.len() {
+            return "Approval";
+        }
+        if inputs == row.pending_requests.len() {
+            return "Input";
+        }
+        return "Request";
     }
     match row.state.as_deref() {
-        Some("failed") => "Error",
-        Some("interrupted" | "waiting" | "blocked") => "Needs you",
+        Some("failed") => "Failed",
+        Some("interrupted") => "Interrupt",
+        Some("waiting") => "Waiting",
+        Some("blocked") => "Blocked",
         _ if !row.pending_status_known => "Unknown",
         Some("running" | "started" | "restored") => "Working",
         Some("completed" | "ended") => "Ready",
         Some("paused") => "Paused",
-        Some("idle" | "stopped" | "cancelled" | "closed") => "Inactive",
+        Some("cancelled" | "canceled") => "Cancelled",
+        Some("idle" | "stopped" | "closed") => "Inactive",
         Some(_) | None => "Unknown",
+    }
+}
+
+fn status_style(row: &RecordedSession) -> Style {
+    if !row.pending_requests.is_empty() {
+        theme::status("Needs you")
+    } else {
+        theme::status(row.state.as_deref().unwrap_or_default())
+    }
+}
+
+fn is_approval_reason(reason: &str) -> bool {
+    matches!(reason, "native_approval_request" | "codex_approval_request")
+}
+
+fn is_input_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "native_user_input_request" | "codex_user_input_request" | "kiro_interaction_pending"
+    )
+}
+
+pub(super) fn attention_context(row: &RecordedSession) -> Option<String> {
+    if row.pending_requests.is_empty() {
+        return None;
+    }
+
+    let latest = row
+        .pending_requests
+        .iter()
+        .max_by_key(|request| request.timestamp)?;
+    let mut labels = vec![request_label(&latest.reason)];
+    if row.pending_requests.len() > 1 {
+        labels.push(format!("{} open", row.pending_requests.len()));
+    }
+    labels.push(age(latest.timestamp));
+    if let Some(worker) = latest.owner.worker.as_deref() {
+        labels.push(format!("worker {}", visible_text(worker)));
+    }
+    Some(labels.join(" · "))
+}
+
+fn request_label(reason: &str) -> String {
+    if is_approval_reason(reason) || reason == "approval" {
+        "Approval requested".into()
+    } else if is_input_reason(reason) || reason == "input" || reason == "user_input" {
+        "Input requested".into()
+    } else if reason.trim().is_empty() {
+        "Request open".into()
+    } else {
+        display_reason(reason)
+    }
+}
+
+fn outcome_label(state: &str) -> Option<&'static str> {
+    Some(match state {
+        "failed" => "Run failed",
+        "interrupted" => "Run interrupted",
+        "blocked" => "Blocked",
+        "waiting" => "Waiting",
+        "cancelled" | "canceled" => "Run cancelled",
+        _ => return None,
+    })
+}
+
+pub(super) fn outcome_context(row: &RecordedSession) -> Option<String> {
+    let state = row.state.as_deref()?;
+    let label = outcome_label(state)?;
+    let reason = row
+        .reason
+        .as_deref()
+        .filter(|reason| !reason.trim().is_empty())
+        .map(display_reason);
+    Some(match (state, reason) {
+        ("interrupted", None) => format!("{label} — inspect last activity"),
+        (_, Some(reason)) => format!("{label} · {reason}"),
+        (_, None) => label.to_owned(),
+    })
+}
+
+fn display_reason(reason: &str) -> String {
+    match reason {
+        "codex_approval_request" | "native_approval_request" | "approval" => {
+            "Approval requested".into()
+        }
+        "codex_user_input_request" | "native_user_input_request" => "Input requested".into(),
+        "kiro_interaction_pending" | "input" | "user_input" => "Input requested".into(),
+        "cancelled" | "canceled" | "routine_cancellation" => "Run cancelled".into(),
+        value => value
+            .split('_')
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let mut chars = part.chars();
+                chars.next().map_or_else(String::new, |first| {
+                    first.to_uppercase().collect::<String>() + chars.as_str()
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
     }
 }
 
@@ -807,6 +932,12 @@ fn draw_with_window(
     });
     let hints = if agents.editing {
         "Enter / Esc keep search   Backspace edit"
+    } else if agents
+        .current()
+        .and_then(super::locatable_request)
+        .is_some()
+    {
+        "Enter inspect   L locate terminal   / search   ? help"
     } else if !agents.search.is_empty() {
         "Enter inspect   / edit search   a reset   ? help"
     } else if area.width >= 80 {
@@ -858,8 +989,16 @@ fn task_row(
         roster_cell(&text, task_width),
         theme::foreground(theme::palette().text),
     )];
-    let supporting = supporting_parts(row, agents.grouping, duplicate)
-        .map(visible_text)
+    let attention_or_outcome = attention_context(row).or_else(|| {
+        if show_roster_outcome(row) {
+            outcome_context(row)
+        } else {
+            None
+        }
+    });
+    let supporting = attention_or_outcome
+        .into_iter()
+        .chain(supporting_parts(row, agents.grouping, duplicate).map(visible_text))
         .collect::<Vec<_>>()
         .join(" · ");
     if !supporting.is_empty() {
@@ -879,7 +1018,7 @@ fn task_row(
         if matches!(status, "Ready" | "Inactive" | "Unknown") {
             theme::muted()
         } else {
-            theme::status(status)
+            status_style(row)
         },
     ));
     if show_updated {
@@ -972,24 +1111,16 @@ fn draw_task_detail(
         .collect::<Vec<_>>();
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
-        Span::styled(status(session).to_owned(), theme::status(status(session))),
+        Span::styled(status(session).to_owned(), status_style(session)),
         Span::styled(format!("  ·  {}", provider(session)), theme::muted()),
     ]));
     lines.push(Line::styled(
         format!("Updated {}", age(session.updated_at_unix_ns)),
         theme::muted(),
     ));
-    let unseen = session
-        .pending_requests
-        .iter()
-        .filter(|request| !request.seen)
-        .count();
-    if unseen > 0 {
+    if let Some(reason) = attention_context(session).or_else(|| outcome_context(session)) {
         lines.push(Line::from(""));
-        lines.push(Line::styled(
-            format!("{} pending request(s)", unseen),
-            theme::status("Needs you"),
-        ));
+        lines.push(Line::styled(reason, status_style(session)));
     }
     lines.push(Line::from(""));
     lines.push(Line::styled("Project", theme::muted()));
@@ -1018,10 +1149,14 @@ fn draw_task_detail(
     frame.render_widget(Paragraph::new(lines), summary);
     frame.render_widget(
         Paragraph::new(vec![
-            Line::styled("Open task", theme::muted()),
-            action_hint("Enter", "Overview & details"),
+            Line::styled("Open this session", theme::muted()),
+            action_hint("Enter", "Session details"),
             action_hint("P", "Prompt history"),
-            action_hint("s", "Session activity"),
+            if super::locatable_request(session).is_some() {
+                action_hint("L", "Locate terminal")
+            } else {
+                action_hint("s", "Session activity")
+            },
         ]),
         actions,
     );

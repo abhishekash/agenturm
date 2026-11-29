@@ -21,6 +21,7 @@ pub(super) struct SessionPaneIds {
     pub(super) evidence: EvidenceTables,
     pub(super) review: Option<ExtensionId>,
     pub(super) usage: Option<ExtensionId>,
+    pub(super) permissions: Option<ExtensionId>,
 }
 
 pub(super) struct WorkspacePaneIds {
@@ -192,6 +193,8 @@ pub(super) fn add_session_panes_for_view(
     });
     let review = needs(SessionView::Review)
         .then(|| review_rows(&evidence, &recorded_turn_endings(&evidence)));
+    let permissions = needs(SessionView::Permissions)
+        .then(|| permission_rows(&evidence, session.worker_id.as_deref()));
     let traces = view
         .is_none()
         .then(|| trace_presentation(&evidence, ViewScope::Session));
@@ -237,6 +240,103 @@ pub(super) fn add_session_panes_for_view(
         tools,
         review,
         usage,
+        permissions: permissions
+            .map(|rows| insert_pane(snapshot, "app.session-permissions", "Permissions", rows)),
+    }
+}
+
+fn permission_rows(evidence: &[&Observation], selected_worker: Option<&str>) -> Vec<MetricRow> {
+    use agenturm_kernel::permission::{PermissionDecisionKind, PermissionOrigin, PermissionScope};
+    let mut rows = vec![metric(
+        "Allowed now",
+        "Unknown · no authoritative effective-permission snapshot is recorded",
+    )];
+    let decisions = evidence
+        .iter()
+        .filter_map(|row| match &row.kind {
+            ObservationKind::PermissionDecision(decision)
+                if matches!(
+                    decision.scope,
+                    PermissionScope::Session | PermissionScope::Project
+                ) || row.identity.worker_id.as_deref() == selected_worker =>
+            {
+                Some((*row, decision))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if decisions.is_empty() {
+        rows.push(metric(
+            "Decision history",
+            "Grant history unavailable for this session",
+        ));
+    } else {
+        rows.push(metric(
+            "Decision history",
+            format!("{} recorded decisions", decisions.len()),
+        ));
+        for (row, decision) in decisions {
+            let action = match decision.decision {
+                PermissionDecisionKind::Allowed => "Allowed",
+                PermissionDecisionKind::Denied => "Denied",
+            };
+            let origin = match decision.origin {
+                PermissionOrigin::User => "User decision",
+                PermissionOrigin::Automatic => "Automatic decision",
+                PermissionOrigin::Rule => "Rule decision",
+                PermissionOrigin::Unknown => "Decision actor unknown",
+            };
+            let worker = row
+                .identity
+                .worker_id
+                .as_deref()
+                .map(|worker| format!(" · worker {worker}"))
+                .unwrap_or_default();
+            rows.push(metric(
+                &format!("{action} · {}", decision.capability),
+                format!(
+                    "{} · {} · {} · {}{}",
+                    decision.target,
+                    scope_label(decision.scope),
+                    origin,
+                    timestamp(row),
+                    worker
+                ),
+            ));
+        }
+    }
+    let pending = evidence
+        .iter()
+        .filter_map(|row| match &row.kind {
+            ObservationKind::NativeRequest(request)
+                if row.identity.worker_id.as_deref() == selected_worker =>
+            {
+                Some(request.request_kind.as_str())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if !pending.is_empty() {
+        rows.push(metric(
+            "Observed requests",
+            format!("{} observed · {}", pending.len(), pending.join(", ")),
+        ));
+    }
+    rows.push(metric(
+        "Current-state note",
+        "A decision records one event; it does not prove a grant is still active",
+    ));
+    rows
+}
+
+fn scope_label(scope: agenturm_kernel::permission::PermissionScope) -> &'static str {
+    use agenturm_kernel::permission::PermissionScope;
+    match scope {
+        PermissionScope::Once => "once",
+        PermissionScope::Session => "session scope",
+        PermissionScope::Worker => "worker scope",
+        PermissionScope::Project => "project scope",
+        PermissionScope::Unknown => "scope unknown",
     }
 }
 
@@ -332,7 +432,8 @@ fn latest_progress<'a>(
         | ObservationKind::MetricPoint(_)
         | ObservationKind::MetricDescriptor(_)
         | ObservationKind::HostSample(_)
-        | ObservationKind::InternalReview(_) => None,
+        | ObservationKind::InternalReview(_)
+        | ObservationKind::PermissionDecision(_) => None,
         kind => {
             let (label, value) = describe_observation(kind);
             Some((*row, label, value))
@@ -1389,6 +1490,19 @@ pub(super) fn describe_observation(kind: &ObservationKind) -> (&'static str, Str
                 request.state.as_str()
             ),
         ),
+        ObservationKind::PermissionDecision(decision) => (
+            "Permission decision",
+            format!(
+                "{} {} · {} · {}",
+                match decision.decision {
+                    agenturm_kernel::permission::PermissionDecisionKind::Allowed => "allowed",
+                    agenturm_kernel::permission::PermissionDecisionKind::Denied => "denied",
+                },
+                decision.capability,
+                decision.target,
+                scope_label(decision.scope)
+            ),
+        ),
         ObservationKind::TraceSpanSummary(summary) => (
             "Span classification",
             format!(
@@ -1648,6 +1762,88 @@ mod tests {
     }
 
     #[test]
+    fn permission_history_is_session_and_worker_scoped_and_fails_closed() {
+        use agenturm_kernel::permission::{
+            PermissionDecision, PermissionDecisionKind, PermissionOrigin, PermissionScope,
+        };
+        let decision = |sequence, session: &str, worker: &str, target: &str| {
+            let mut row = observation(
+                sequence,
+                ObservationKind::PermissionDecision(PermissionDecision {
+                    request_id: None,
+                    decision: PermissionDecisionKind::Allowed,
+                    capability: "write_files".into(),
+                    target: target.into(),
+                    scope: PermissionScope::Worker,
+                    origin: PermissionOrigin::User,
+                }),
+                Some("turn-1"),
+            );
+            row.identity.session_id = Some(session.into());
+            row.identity.worker_id = Some(worker.into());
+            row
+        };
+        let mut selected = recorded_session("harness.codex", "session-a");
+        selected.worker_id = Some("worker-a".into());
+        let mut other_source = decision(5, "session-a", "worker-a", "./other-source/");
+        other_source.harness_id = ExtensionId::parse("harness.other").unwrap();
+        let mut snapshot = Snapshot {
+            observations: vec![
+                decision(1, "session-a", "worker-a", "./worker-a/"),
+                decision(2, "session-a", "worker-b", "./worker-b/"),
+                decision(3, "session-b", "worker-a", "./other-session/"),
+                other_source,
+            ],
+            ..Snapshot::default()
+        };
+        let mut sibling_request = observation(
+            4,
+            ObservationKind::NativeRequest(agenturm_kernel::native_review::NativeRequest {
+                request_id: "b".repeat(64),
+                request_kind: agenturm_kernel::native_review::NativeRequestKind::Approval,
+                state: agenturm_kernel::native_review::NativeRequestState::Requested,
+            }),
+            Some("turn-1"),
+        );
+        sibling_request.identity.worker_id = Some("worker-b".into());
+        snapshot.observations.push(sibling_request);
+        let panes =
+            add_session_panes_for_view(&mut snapshot, &selected, Some(SessionView::Permissions));
+        let rows = &snapshot.panes[panes.permissions.as_ref().unwrap()].rows;
+        assert_eq!(
+            rows[0],
+            metric(
+                "Allowed now",
+                "Unknown · no authoritative effective-permission snapshot is recorded"
+            )
+        );
+        assert_eq!(rows[1], metric("Decision history", "1 recorded decisions"));
+        assert!(rows.iter().any(|row| row.value.contains("./worker-a/")));
+        assert!(!rows.iter().any(|row| row.value.contains("./worker-b/")));
+        assert!(!rows.iter().any(|row| row.label == "Observed requests"));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.value.contains("./other-session/"))
+        );
+
+        assert!(!rows.iter().any(|row| row.value.contains("./other-source/")));
+
+        selected.worker_id = None;
+        let panes =
+            add_session_panes_for_view(&mut snapshot, &selected, Some(SessionView::Permissions));
+        let main = &snapshot.panes[panes.permissions.as_ref().unwrap()].rows;
+        assert!(!main.iter().any(|row| row.label == "Observed requests"));
+        assert!(!main.iter().any(|row| row.value.contains("./worker-a/")));
+
+        let no_evidence = permission_rows(&[], Some("worker-a"));
+        assert!(no_evidence.iter().any(|row| {
+            row.label == "Decision history"
+                && row.value == "Grant history unavailable for this session"
+        }));
+    }
+
+    #[test]
     fn declared_worker_links_keep_exact_parent_scope_and_page_coverage() {
         let source = ExtensionId::parse("harness.claude.worker-fixture").unwrap();
         let declaration = |time, child: &str, parent: Option<&str>, turn: &str, op: &str| {
@@ -1902,7 +2098,7 @@ mod tests {
 
         let mut empty = Snapshot::default();
         add_session_panes(&mut empty, &recorded_session("harness.codex", "session-a"));
-        assert_eq!(empty.panes.len(), 7);
+        assert_eq!(empty.panes.len(), 8);
         let overview = &pane(&empty, "overview").rows;
         assert!(
             overview
@@ -1952,6 +2148,7 @@ mod tests {
         let panes =
             add_session_panes_for_view(&mut snapshot, &session, Some(SessionView::Overview));
         assert!(panes.mcp.is_none() && panes.usage.is_none() && panes.review.is_none());
+        assert!(panes.permissions.is_none());
         for id in [
             &panes.overview,
             &panes.details,
