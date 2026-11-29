@@ -228,15 +228,24 @@ pub(super) fn turn_page(mut snapshot: Snapshot, turn: &RecordedTurn) -> HistoryP
 }
 
 /// Turn-scoped Review: the same exact turn query, with Review rows selected.
-pub(super) fn turn_review_page(snapshot: Snapshot, turn: &RecordedTurn) -> HistoryPage {
+pub(super) fn turn_review_page(
+    snapshot: Snapshot,
+    turn: &RecordedTurn,
+    task: Option<&str>,
+    preview: bool,
+) -> HistoryPage {
     let mut page = turn_page(snapshot, turn);
-    let rows = crate::session_evidence::turn_review_rows(&page.snapshot);
+    let (rows, table, targets) =
+        crate::session_evidence::turn_review_rows(&page.snapshot, turn, task);
     let pane = crate::session_evidence::insert_pane(
         &mut page.snapshot,
         "app.turn-review",
         "Review · exact turn",
         rows,
     );
+    page.features.turn_review_targets = Some(Box::new(targets));
+    page.features.review_edit_preview = preview && turn.worker_id.is_none();
+    page.evidence_tables.insert(pane.clone(), table);
     page.review_pane = Some(pane.clone());
     page.initial_pane = Some(pane);
     page

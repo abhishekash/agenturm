@@ -3142,7 +3142,13 @@ fn load_workspace_history(
                 &turn.turn_id,
                 turn.worker_id.as_deref(),
             );
-            Ok(inspector_activity::turn_review_page(snapshot, &turn))
+            let task = session_titles::review_title(store, db, &turn);
+            Ok(inspector_activity::turn_review_page(
+                snapshot,
+                &turn,
+                task.as_deref(),
+                store.allows_private_capture(),
+            ))
         }
         HistorySelection::Session(session, view) => {
             if view == SessionView::Traces {

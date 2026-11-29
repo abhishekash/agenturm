@@ -302,7 +302,16 @@ impl<'a> Entry<'a> {
                         .into(),
                     None => "Ready for review".into(),
                 };
-                ("review", None, review.changed_at_unix_ns, action)
+                (
+                    "review",
+                    None,
+                    review.changed_at_unix_ns,
+                    review
+                        .summary
+                        .as_deref()
+                        .map(str::to_owned)
+                        .unwrap_or(action),
+                )
             }
             HomeRow::Working { .. } => (
                 "session",

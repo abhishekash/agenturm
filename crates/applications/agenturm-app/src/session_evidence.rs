@@ -10,6 +10,7 @@ use agenturm_ui::{
 
 pub(crate) mod permissions;
 mod table;
+pub(super) mod turn_review;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct SessionPaneIds {
@@ -309,10 +310,74 @@ fn scope_label(scope: agenturm_kernel::permission::PermissionScope) -> &'static 
 /// Review rows for one exact recorded turn. The same typed checks, edits,
 /// errors, usage and context projection as the session Review, scoped by the
 /// query the app already pinned to the turn.
-pub(super) fn turn_review_rows(snapshot: &Snapshot) -> Vec<MetricRow> {
-    let evidence: Vec<_> = snapshot.observations.iter().collect();
-    let endings = recorded_turn_endings(&evidence);
-    review_rows(&evidence, &endings)
+pub(super) fn turn_review_rows(
+    snapshot: &Snapshot,
+    turn: &agenturm_ui::RecordedTurn,
+    task: Option<&str>,
+) -> (
+    Vec<MetricRow>,
+    EvidenceTable,
+    agenturm_ui::TurnReviewTargets,
+) {
+    use agenturm_ui::{EvidenceRow, EvidenceSpec, TurnReviewTargets};
+    let evidence: Vec<_> = snapshot
+        .observations
+        .iter()
+        .filter(|row| {
+            row.harness_id.as_str() == turn.harness_id
+                && row.identity.scope == ObservationScope::Session
+                && row.identity.session_id.as_deref() == Some(turn.session_id.as_str())
+                && row.identity.worker_id == turn.worker_id
+                && row.identity.turn_id.as_deref() == Some(turn.turn_id.as_str())
+        })
+        .collect();
+    let review = turn_review::project(&evidence, snapshot.observations_truncated);
+    let mut context = Vec::new();
+    if let Some(task) = task {
+        context.push(metric("Task", task));
+    }
+    let outcome = turn.lifecycle.as_ref().map_or_else(
+        || "No terminal outcome recorded".into(),
+        |(state, reason)| lifecycle(state, reason.as_deref()),
+    );
+    context.extend([
+        metric("Reported state", outcome),
+        metric("Checks and edits", review.summary),
+        metric(
+            "Coverage",
+            if snapshot.observations_truncated {
+                "Partial turn history · earlier evidence may be missing"
+            } else {
+                "Recorded turn only · unrecorded work is unknown"
+            },
+        ),
+    ]);
+    let spec = EvidenceSpec {
+        title: "Review · exact turn",
+        inspector: "Selected review evidence",
+        columns: &[("Event", 14), ("Recorded evidence", 42)],
+        empty: "No checks, edits or other review evidence retained on this page.",
+    };
+    let mut rows = context.clone();
+    let mut targets = TurnReviewTargets {
+        selected: review.selected,
+        events: Vec::new(),
+    };
+    let entries = review
+        .entries
+        .into_iter()
+        .map(|entry| {
+            targets.events.push((entry.event_id, entry.revision));
+            rows.push(metric(entry.kind, entry.label.clone()));
+            EvidenceRow {
+                cells: vec![entry.kind.into(), entry.label],
+                details: entry.metadata,
+            }
+        })
+        .collect();
+    let mut table = spec.table(entries);
+    table.context = context;
+    (rows, table, targets)
 }
 
 /// Overview leads with recorded work and coverage. Exact identifiers belong to

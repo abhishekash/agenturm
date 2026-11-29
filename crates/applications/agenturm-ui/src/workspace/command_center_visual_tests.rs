@@ -820,6 +820,7 @@ fn attention_fixture(variant: AttentionVariant) -> AttentionFixture {
             lifecycle: Some(("completed".into(), None)),
         },
         changed_at_unix_ns: evidence[2].observed_at_unix_ns,
+        summary: Some("1 file edit recorded after the test passed".into()),
     }));
     docs.home_evidence.working_at_unix_ns = Some(evidence[3].observed_at_unix_ns);
     let mut sessions = vec![billing, parent, cli, web, docs];

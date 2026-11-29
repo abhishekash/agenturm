@@ -8,7 +8,7 @@ use agenturm_ui::{HomeEvidence, HomeReview, RecordedTurn};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::HistoryReader;
+use super::{HistoryReader, session_evidence::turn_review};
 
 const MAX_TITLE_BYTES: usize = 256;
 const ROSTER_EVIDENCE_LIMIT: usize = 256;
@@ -27,6 +27,14 @@ pub(super) fn load(
         .iter()
         .map(|row| (row.harness_id.clone(), row.session_id.clone()))
         .collect::<BTreeSet<_>>();
+    load_titles(store, workspace, &keys)
+}
+
+fn load_titles(
+    store: &impl HistoryReader,
+    workspace: &Path,
+    keys: &BTreeSet<SessionKey>,
+) -> BTreeMap<SessionKey, String> {
     let tasks = store
         .workspace_ledger(workspace)
         .and_then(|ledger| {
@@ -35,7 +43,24 @@ pub(super) fn load(
                 .map_err(|error| error.to_string())
         })
         .unwrap_or_default();
-    task_titles(&keys, tasks)
+    task_titles(keys, tasks)
+}
+
+pub(super) fn review_title(
+    store: &impl HistoryReader,
+    workspace: &Path,
+    turn: &RecordedTurn,
+) -> Option<String> {
+    // The task ledger here is session-scoped. Never substitute a parent
+    // session's title for an exact worker's task.
+    if turn.worker_id.is_some() {
+        return None;
+    }
+    let key = (
+        ExtensionId::parse(&turn.harness_id).ok()?,
+        turn.session_id.clone(),
+    );
+    load_titles(store, workspace, &BTreeSet::from([key.clone()])).remove(&key)
 }
 
 #[derive(Default)]
@@ -48,6 +73,7 @@ pub(super) struct RosterActivity {
 struct TurnActivity {
     action_at: Option<u64>,
     material_at: Option<u64>,
+    summary: Option<Box<str>>,
 }
 
 pub(super) fn roster_activity(store: &impl HistoryReader, page: &SessionPage) -> RosterActivity {
@@ -70,13 +96,14 @@ pub(super) fn roster_activity(store: &impl HistoryReader, page: &SessionPage) ->
         .collect();
     RosterActivity {
         captions: activity_captions(&keys, &evidence.observations),
-        turns: turn_activity(&page.sessions, &evidence.observations),
+        turns: turn_activity(&page.sessions, &evidence.observations, evidence.has_more),
     }
 }
 
 fn turn_activity(
     sessions: &[SessionSummary],
     observations: &[Observation],
+    partial: bool,
 ) -> BTreeMap<SessionKey, TurnActivity> {
     let anchors = sessions
         .iter()
@@ -85,22 +112,37 @@ fn turn_activity(
             let turn = life.turn_id.as_deref()?;
             Some((
                 (&row.harness_id, row.session_id.as_str()),
-                (turn, life.worker_id.as_deref()),
+                (
+                    turn,
+                    life.worker_id.as_deref(),
+                    matches!(life.state.as_str(), "completed" | "failed"),
+                ),
             ))
         })
         .collect::<BTreeMap<_, _>>();
     let mut turns = BTreeMap::<_, TurnActivity>::new();
+    let mut review_events = BTreeMap::<SessionKey, Vec<&Observation>>::new();
     for observation in observations {
         let identity = &observation.identity;
         let (Some(session), Some(turn)) = (&identity.session_id, identity.turn_id.as_deref())
         else {
             continue;
         };
+        let Some(&(anchored_turn, anchored_worker, is_review)) =
+            anchors.get(&(&observation.harness_id, session.as_str()))
+        else {
+            continue;
+        };
         if identity.scope != ObservationScope::Session
-            || anchors.get(&(&observation.harness_id, session.as_str()))
-                != Some(&(turn, identity.worker_id.as_deref()))
+            || (anchored_turn, anchored_worker) != (turn, identity.worker_id.as_deref())
         {
             continue;
+        }
+        if is_review {
+            review_events
+                .entry((observation.harness_id.clone(), session.clone()))
+                .or_default()
+                .push(observation);
         }
         let material = matches!(
             &observation.kind,
@@ -130,6 +172,13 @@ fn turn_activity(
                 facts.material_at = facts.material_at.max(at);
             }
         }
+    }
+    for (key, evidence) in review_events {
+        turns.entry(key).or_default().summary = Some(
+            turn_review::project(&evidence, partial)
+                .summary
+                .into_boxed_str(),
+        );
     }
     turns
 }
@@ -170,6 +219,9 @@ impl RosterActivity {
                             lifecycle: Some((life.state.clone(), life.reason_code.clone())),
                         },
                         changed_at_unix_ns,
+                        summary: facts
+                            .and_then(|facts| facts.summary.clone())
+                            .or_else(|| Some("Check evidence unavailable on this page".into())),
                     }));
                 }
             }
@@ -305,7 +357,7 @@ mod tests {
 
     fn home(session: &SessionSummary, events: &[Observation], unreviewed: bool) -> HomeEvidence {
         let activity = RosterActivity {
-            turns: turn_activity(std::slice::from_ref(session), events),
+            turns: turn_activity(std::slice::from_ref(session), events, false),
             ..Default::default()
         };
         activity.home_evidence(
@@ -374,6 +426,51 @@ mod tests {
                 .changed_at_unix_ns,
             110
         );
+    }
+
+    #[test]
+    fn home_and_exact_review_share_the_pi_check_before_edit_summary() {
+        let mut pi = summary("completed", 130);
+        pi.harness_id = ExtensionId::parse("fixture.pi").unwrap();
+        let change = agenturm_kernel::pi_file_change(
+            "edit",
+            Some(&serde_json::json!({
+                "path": "src/routes.rs", "oldText": "old route", "newText": "new route"
+            })),
+        )
+        .unwrap();
+        let observations = vec![
+            event(&pi, 110, check()),
+            event(&pi, 120, ObservationKind::FileChange(change)),
+            event(
+                &pi,
+                130,
+                ObservationKind::Lifecycle {
+                    state: "completed".into(),
+                    reason_code: None,
+                },
+            ),
+        ];
+        let review = home(&pi, &observations, true).review.unwrap();
+        let (rows, table, targets) = super::super::session_evidence::turn_review_rows(
+            &agenturm_kernel::Snapshot {
+                observations,
+                ..Default::default()
+            },
+            &review.turn,
+            Some("Route cleanup"),
+        );
+        let wording = review.summary.as_deref().unwrap();
+        assert!(wording.contains("file edit recorded after"), "{wording}");
+        assert!(wording.contains("passed"), "{wording}");
+        assert!(
+            rows.iter()
+                .any(|row| row.label == "Checks and edits" && row.value == wording)
+        );
+        assert_eq!(targets.events[targets.selected.unwrap()].0, "event-120");
+        assert_eq!(table.context[0].value, "Route cleanup");
+        // FileChange has an admitted count, not a public path.
+        assert!(!format!("{rows:?}{table:?}").contains("src/routes.rs"));
     }
 
     #[test]

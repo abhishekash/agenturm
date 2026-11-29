@@ -91,6 +91,7 @@ pub struct HomeEvidence {
 pub struct HomeReview {
     pub turn: RecordedTurn,
     pub changed_at_unix_ns: u64,
+    pub summary: Option<Box<str>>,
 }
 
 /// Explicit display metadata, separate from stable source/session identity.
@@ -4109,6 +4110,53 @@ impl Workspace {
         if code == KeyCode::Char('e')
             && !view.page.ui.help
             && view.page.reviewing()
+            && let HistorySelection::TurnReview(turn) = &view.selection
+        {
+            let target = view
+                .page
+                .ui
+                .evidence_actual_row()
+                .and_then(|index| view.page.turn_review_targets.as_ref()?.events.get(index));
+            let operation = target.and_then(|(event_id, revision)| {
+                view.page.operation_details.iter().find(|entry| {
+                    entry.kind == OperationDetailKind::Edit
+                        && entry.event_id == *event_id
+                        && entry.revision == *revision
+                        && entry.source_id == turn.harness_id
+                        && entry.session_id == turn.session_id
+                        && entry.turn_id == turn.turn_id
+                })
+            });
+            if let Some(operation) = operation
+                && view.page.review_edit_preview
+                && turn.worker_id.is_none()
+                && view.page.snapshot_id == turn.snapshot_id
+                && let Some(identity) = &view.page.history_identity
+            {
+                let (delivery, receiver) = prompt_channel(PromptKind::Edit);
+                let selection = ReviewEditSelection {
+                    operation: operation.clone(),
+                    snapshot_id: view.page.snapshot_id,
+                    history_identity: identity.clone(),
+                };
+                self.request(
+                    sender,
+                    WorkspaceRequest::Work(WorkCommand::RevealReviewEdit(
+                        Box::new(selection),
+                        delivery,
+                    )),
+                    Change::Work(None),
+                );
+                self.prompt_receiver = Some(receiver);
+            } else {
+                self.message =
+                    Some("No permitted file preview for the selected review item".into());
+            }
+            return false;
+        }
+        if code == KeyCode::Char('e')
+            && !view.page.ui.help
+            && view.page.reviewing()
             && let HistorySelection::Session(session, _) = &view.selection
         {
             let selection = HistorySelection::ReviewEdits(Box::new(session.clone()));
@@ -6603,7 +6651,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 && workspace.message.is_none()
                 && workspace.pending.is_none()
             {
-                format!("g permissions · P prompts · {status}")
+                "Enter evidence · e file · P prompts · g permissions".to_owned()
             } else {
                 status
             };
@@ -11596,6 +11644,85 @@ mod tests {
             workspace.history.last().map(|view| &view.selection),
             Some(HistorySelection::Turn(turn)) if turn.turn_id == "turn-7"
         ));
+    }
+
+    #[test]
+    fn exact_turn_review_opens_the_selected_edit_with_its_snapshot_proof() {
+        let row = session("fixture.pi", "turn-session", "completed", None);
+        let turn = RecordedTurn {
+            harness_id: row.harness_id.clone(),
+            session_id: row.session_id.clone(),
+            turn_id: "turn-7".into(),
+            worker_id: None,
+            snapshot_id: row.snapshot_id,
+            lifecycle: Some(("completed".into(), None)),
+        };
+        let mut page = review_page();
+        page.snapshot.history_snapshot_id = turn.snapshot_id;
+        page.history_identity = Some("verified".into());
+        let pane = page.review_pane.clone().unwrap();
+        page.evidence_tables.insert(
+            pane,
+            crate::evidence_view::EvidenceSpec {
+                title: "Review",
+                inspector: "Evidence",
+                columns: &[("Event", 20)],
+                empty: "No entries",
+            }
+            .table(
+                ["Test passed", "1 file changed"]
+                    .into_iter()
+                    .map(|label| crate::evidence_view::EvidenceRow {
+                        cells: vec![label.into()],
+                        details: vec![],
+                    })
+                    .collect(),
+            ),
+        );
+        page.features.turn_review_targets = Some(Box::new(TurnReviewTargets {
+            selected: Some(1),
+            events: vec![("test-event".into(), 0), ("exact-edit".into(), 9)],
+        }));
+        page.features.review_edit_preview = true;
+        let actual = OperationDetailEntry {
+            kind: OperationDetailKind::Edit,
+            source_id: turn.harness_id.clone(),
+            session_id: turn.session_id.clone(),
+            turn_id: turn.turn_id.clone(),
+            operation_id: "edit-op".into(),
+            event_id: "exact-edit".into(),
+            revision: 9,
+            label: "1 file changed".into(),
+        };
+        page.operation_details = vec![
+            OperationDetailEntry {
+                event_id: "other-edit".into(),
+                ..actual.clone()
+            },
+            actual,
+        ];
+        let mut workspace = Workspace::new();
+        workspace.history.push(HistoryView::new(
+            HistorySelection::TurnReview(Box::new(turn.clone())),
+            page,
+        ));
+        let (sender, requests) = mpsc::channel();
+        assert_eq!(
+            workspace
+                .history
+                .last()
+                .unwrap()
+                .page
+                .ui
+                .evidence_actual_row(),
+            Some(1)
+        );
+        press(&mut workspace, &sender, KeyCode::Char('e'));
+        assert!(
+            matches!(requests.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::RevealReviewEdit(edit, _)))
+            if edit.operation.event_id == "exact-edit" && edit.operation.revision == 9
+                && edit.snapshot_id == turn.snapshot_id && edit.history_identity == "verified")
+        );
     }
 
     #[test]
