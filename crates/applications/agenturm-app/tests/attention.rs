@@ -107,11 +107,6 @@ fn codex_approval_and_kiro_input_resolve_by_runtime_and_replay_cleanly() {
         )
         .unwrap();
     }
-    let receipt_time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos()
-        .to_string();
     let quiet_source = ExtensionId::parse("harness.codex").unwrap();
     let mut quiet = lifecycle(&quiet_source, "quiet-active", "running", None, 11);
     quiet.identity.session_id = Some("quiet-session".into());
@@ -160,39 +155,7 @@ fn codex_approval_and_kiro_input_resolve_by_runtime_and_replay_cleanly() {
         initial["pending"]
     );
 
-    #[cfg(unix)]
-    {
-        let output = Command::new("python3")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../../scripts/pty_render_capture.py"
-            ))
-            .arg(env!("CARGO_BIN_EXE_agenturm"))
-            .arg(&database)
-            .arg(&receipt_time)
-            .arg("codex-session")
-            .output()
-            .expect("start the isolated PTY acceptance capture");
-        assert!(
-            output.status.success(),
-            "PTY capture failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let rendered: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(rendered["fixture"], true);
-        assert!(
-            rendered["visible"]
-                .as_str()
-                .unwrap()
-                .contains("codex-session")
-        );
-        eprintln!(
-            "fixture timing only: receipt-to-PTY-visible-render={} ms (synthetic history; app startup included)",
-            rendered["receipt_to_visible_ms"]
-        );
-    }
-
-    for (source_name, session, reason) in fixtures {
+    for (resolved_index, (source_name, session, reason)) in fixtures.into_iter().enumerate() {
         let source = ExtensionId::parse(source_name).unwrap();
         let mut resolved = lifecycle(&source, "resolved", "completed", None, 20);
         resolved.identity.session_id = Some(session.into());
@@ -219,6 +182,10 @@ fn codex_approval_and_kiro_input_resolve_by_runtime_and_replay_cleanly() {
                 .any(|row| row["source_id"] == source_name && row["reason_code"] == reason),
             "resolution for {source_name} clears only its own request"
         );
+        assert_eq!(
+            after_resolution["pending"].as_array().unwrap().len(),
+            1 - resolved_index
+        );
         let replay = snapshot(&database, &["watch", "--once"]);
         assert_eq!(replay["pending"], after_resolution["pending"]);
     }
@@ -227,6 +194,90 @@ fn codex_approval_and_kiro_input_resolve_by_runtime_and_replay_cleanly() {
     assert!(
         !database.with_extension("sqlite.workspace.sqlite").exists(),
         "the validation never writes the user's workspace history"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "Opt-in real PTY benchmark; requires Python 3"]
+fn live_fixture_receipt_to_visible_roster_latency() {
+    use std::io::Write;
+
+    fn now_ns() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+    }
+
+    const SAMPLES: usize = 24;
+    let scratch = Scratch::new();
+    let database = scratch.0.join("live-timing.sqlite");
+    let source = ExtensionId::parse("harness.codex").unwrap();
+    let mut writer = Store::open(&database).unwrap();
+    let initial = lifecycle(&source, "initial", "running", None, now_ns());
+    ObservationStore::commit(&mut writer, source.as_str(), None, "initial", &[initial]).unwrap();
+
+    let mut pty = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../scripts/pty_render_capture.py"
+        ))
+        .arg(env!("CARGO_BIN_EXE_agenturm"))
+        .arg(&database)
+        .arg("Working")
+        .env("HOME", &scratch.0)
+        .env("XDG_CONFIG_HOME", &scratch.0)
+        .env("XDG_STATE_HOME", &scratch.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut commands = pty.stdin.take().unwrap();
+    let mut replies = BufReader::new(pty.stdout.take().unwrap());
+    let mut line = String::new();
+    replies.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "ready");
+
+    let mut latency_ms = Vec::new();
+    let mut ingest_us = Vec::new();
+    let mut previous = String::from("initial");
+    for sample in 0..SAMPLES {
+        let (reason, marker) = if sample % 2 == 0 {
+            ("codex_approval_request", "Approval")
+        } else {
+            ("codex_user_input_request", "Input")
+        };
+        let event = format!("live-fixture-{sample:02}");
+        let emitted_ns = now_ns();
+        let pending = lifecycle(&source, &event, "paused", Some(reason), emitted_ns);
+        ObservationStore::commit(
+            &mut writer,
+            source.as_str(),
+            Some(&previous),
+            &event,
+            &[pending],
+        )
+        .unwrap();
+        let receipt_ns = now_ns();
+        ingest_us.push(receipt_ns.saturating_sub(emitted_ns) / 1_000);
+        writeln!(commands, "{receipt_ns} {marker}").unwrap();
+        line.clear();
+        replies.read_line(&mut line).unwrap();
+        latency_ms.push(line.trim().parse::<u64>().expect("expected a PTY sample"));
+        previous = event;
+    }
+    drop(commands);
+    assert!(pty.wait().unwrap().success());
+    latency_ms.sort_unstable();
+    ingest_us.sort_unstable();
+    let p95 = (SAMPLES * 95).div_ceil(100) - 1;
+    eprintln!(
+        "Open PTY, synthetic local history, n={SAMPLES}: emit-to-receipt p95={} µs; receipt-to-visible p50={} ms, p95={} ms, max={} ms",
+        ingest_us[p95],
+        latency_ms[SAMPLES / 2],
+        latency_ms[p95],
+        latency_ms[SAMPLES - 1]
     );
 }
 
