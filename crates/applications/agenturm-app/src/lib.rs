@@ -1856,56 +1856,68 @@ pub fn execute_cockpit_with_extensions(
                     .or_else(|| native_session_context::configured_sources(&startup.db))
             })
             .flatten();
-            workspace_response_with_sources(
-                &mut app,
-                store.as_ref().expect("history opened"),
-                &startup.db,
-                request,
-                || startup.notice(),
-                native_sources.as_ref(),
-                &cancel,
-            )
+            store
+                .as_ref()
+                .expect("history opened")
+                .with_read_cancellation(Arc::clone(&cancel), |store| {
+                    workspace_response_with_sources(
+                        &mut app,
+                        store,
+                        &startup.db,
+                        request,
+                        || startup.notice(),
+                        native_sources.as_ref(),
+                        &cancel,
+                    )
+                })
         }
     };
     let ui_stop = Arc::new(AtomicBool::new(false));
     let mut commands = lane(AgenturmApp::default_composition(), None);
     let foreground = lane(app, None);
-    let refresh = lane(AgenturmApp::default_composition(), archive);
+    let mut roster_store = archive;
     agenturm_ui::run_workspace_with_readers(
         |request| commands(request, Arc::clone(&ui_stop)),
         foreground,
-        refresh,
+        |request, cancel, publish| {
+            if !matches!(request, WorkspaceRequest::Sessions(None)) {
+                return Err("Roster worker received an unexpected request".into());
+            }
+            let startup = open()?;
+            if cancel.load(Ordering::Acquire) {
+                return Err("Roster read cancelled".into());
+            }
+            if roster_store.is_none() {
+                roster_store = Some(
+                    Store::open_read_only(&startup.db)
+                        .map_err(|error| format!("Open roster history failed: {error}"))?,
+                );
+            }
+            roster_store
+                .as_ref()
+                .expect("roster history opened")
+                .with_read_cancellation(Arc::clone(&cancel), |store| {
+                    load_progressive_roster(
+                        store,
+                        &startup.db,
+                        || startup.notice(),
+                        || {
+                            startup
+                                .source_authority()
+                                .or_else(|| native_session_context::configured_sources(&startup.db))
+                        },
+                        &cancel,
+                        publish,
+                    )
+                })
+        },
         Arc::clone(&ui_stop),
     )
     .map_err(|error| error.to_string())
 }
 
 pub fn execute_inspect_ui(options: &InspectOptions) -> Result<(), String> {
-    let mut app = AgenturmApp::default_composition();
-    install_process_extensions(&mut app, &options.extensions)?;
-    let store = Store::open_read_only(&options.db)
-        .map_err(|error| format!("open store failed: {error}"))?;
-    let db = options.db.clone();
-    let ui_stop = Arc::new(AtomicBool::new(false));
-    let loader_stop = Arc::clone(&ui_stop);
-    agenturm_ui::run_workspace_with_stop(
-        move |request| {
-            let native_sources = matches!(request, WorkspaceRequest::Sessions(_))
-                .then(|| native_session_context::configured_sources(&db))
-                .flatten();
-            workspace_response_with_sources(
-                &mut app,
-                &store,
-                &db,
-                request,
-                || None,
-                native_sources.as_ref(),
-                &loader_stop,
-            )
-        },
-        ui_stop,
-    )
-    .map_err(|error| error.to_string())
+    execute_cockpit_with_extensions(Some(&options.db), options.extensions.clone())
 }
 
 fn install_process_extensions(

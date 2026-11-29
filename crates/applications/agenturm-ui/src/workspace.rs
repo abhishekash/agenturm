@@ -428,12 +428,16 @@ impl AgentList {
         self.catalog.as_ref().is_some_and(|current| {
             current.older == incoming.older
                 && current.sessions.len() == incoming.sessions.len()
-                && current.sessions.iter().zip(&incoming.sessions).all(|(a, b)| {
-                    a.harness_id == b.harness_id
-                        && a.session_id == b.session_id
-                        && a.snapshot_id == b.snapshot_id
-                        && a.review_version == b.review_version
-                })
+                && current
+                    .sessions
+                    .iter()
+                    .zip(&incoming.sessions)
+                    .all(|(a, b)| {
+                        a.harness_id == b.harness_id
+                            && a.session_id == b.session_id
+                            && a.snapshot_id == b.snapshot_id
+                            && a.review_version == b.review_version
+                    })
         })
     }
 
@@ -1088,6 +1092,7 @@ struct Workspace {
     readers: Option<WorkspaceReaders>,
     foreground_read: Option<(reader::Ticket, RosterStamp)>,
     roster_refresh: Option<(reader::Ticket, RosterStamp)>,
+    enriching_roster: bool,
     view_io: view_io::ViewIo,
     agents: AgentList,
     newer_sessions: VecDeque<SessionCatalog>,
@@ -1126,6 +1131,7 @@ impl Workspace {
             readers: None,
             foreground_read: None,
             roster_refresh: None,
+            enriching_roster: false,
             view_io: view_io::ViewIo::default(),
             agents: AgentList::default(),
             newer_sessions: VecDeque::new(),
@@ -1166,6 +1172,7 @@ impl Workspace {
         change: Change,
     ) {
         if matches!(change, Change::RefreshSessions) && self.readers.is_some() {
+            self.enriching_roster = false;
             self.refresh_after = Instant::now() + REFRESH_INTERVAL;
             self.roster_refresh = self.roster_active().then(|| {
                 let stamp = self.roster_stamp();
@@ -1180,7 +1187,10 @@ impl Workspace {
             }
             return;
         }
-        self.roster_refresh = None;
+        if !self.enriching_roster || matches!(change, Change::OlderSessions) {
+            self.roster_refresh = None;
+            self.enriching_roster = false;
+        }
         if let Some(readers) = &self.readers
             && change.replaceable()
         {
@@ -1234,10 +1244,11 @@ impl Workspace {
             return;
         }
         let stamp = self.roster_stamp();
-        if self
-            .roster_refresh
-            .as_ref()
-            .is_some_and(|(_, expected)| *expected != stamp || !self.roster_active())
+        if !self.enriching_roster
+            && self
+                .roster_refresh
+                .as_ref()
+                .is_some_and(|(_, expected)| *expected != stamp || !self.roster_active())
         {
             self.roster_refresh = None;
         }
@@ -1278,20 +1289,53 @@ impl Workspace {
     }
 
     fn accept_refresh(&mut self, completion: reader::Completion) -> bool {
-        if !self.roster_active()
-            || !self
-                .roster_refresh
-                .as_ref()
-                .is_some_and(|(ticket, expected)| {
-                    Arc::ptr_eq(&ticket.0, &completion.cancelled)
-                        && *expected == self.roster_stamp()
-                })
+        if !self
+            .roster_refresh
+            .as_ref()
+            .is_some_and(|(ticket, expected)| {
+                Arc::ptr_eq(&ticket.0, &completion.cancelled)
+                    && (self.enriching_roster
+                        || (self.roster_active() && *expected == self.roster_stamp()))
+            })
         {
             return false;
         }
-        self.roster_refresh = None;
-        self.finish_refresh(completion.result);
-        true
+        if completion.finished {
+            self.roster_refresh = None;
+            if std::mem::take(&mut self.enriching_roster) {
+                self.refresh_after = Instant::now() + REFRESH_INTERVAL;
+                return match completion.result {
+                    Ok(WorkspaceResponse::Sessions(catalog)) => self.agents.enrich(catalog),
+                    _ => false,
+                };
+            }
+            self.finish_refresh(completion.result);
+            return true;
+        }
+        let Ok(WorkspaceResponse::Sessions(catalog)) = completion.result else {
+            return false;
+        };
+        if self.agents.same_page(&catalog) {
+            // Refresh metadata without flashing a basic page over existing labels.
+            self.enriching_roster = true;
+            return false;
+        }
+        // A label/status-filtered view must not jump while those inputs are
+        // still unknown. Wait for the final page in that case.
+        if self
+            .agents
+            .catalog
+            .as_ref()
+            .is_none_or(|p| p.sessions.is_empty())
+            || (self.agents.filter == Filter::All
+                && self.agents.time_scope == TimeScope::All
+                && self.agents.search.is_empty())
+        {
+            self.finish_refresh(Ok(WorkspaceResponse::Sessions(catalog)));
+            self.enriching_roster = true;
+            return true;
+        }
+        false
     }
 
     fn finish_refresh(&mut self, result: Result<WorkspaceResponse, String>) {
@@ -2029,6 +2073,7 @@ impl Workspace {
         self.agents.paused = !self.agents.paused;
         if self.agents.paused {
             self.roster_refresh = None;
+            self.enriching_roster = false;
         }
         self.message = Some(
             if self.agents.paused {
@@ -4635,14 +4680,30 @@ type ReadLoader<'a> = Box<
     dyn FnMut(WorkspaceRequest, Arc<AtomicBool>) -> Result<WorkspaceResponse, String> + Send + 'a,
 >;
 
+type RefreshLoader<'a> = Box<
+    dyn FnMut(
+            WorkspaceRequest,
+            Arc<AtomicBool>,
+            &mut dyn FnMut(WorkspaceResponse) -> bool,
+        ) -> Result<WorkspaceResponse, String>
+        + Send
+        + 'a,
+>;
+
 /// Run with independent connections for foreground reads and background roster
 /// refresh. The read callbacks receive a request-local cancellation flag that
-/// is set on replacement, navigation away or terminal exit. All other
-/// commands stay on the ordered `load` path.
+/// is set on replacement or terminal exit. The roster refresh can publish
+/// a selectable page before returning enriched rows for the same snapshot.
+/// Commands that may mutate state stay on the ordered `load` path.
 pub fn run_workspace_with_readers(
     load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
     read: impl FnMut(WorkspaceRequest, Arc<AtomicBool>) -> Result<WorkspaceResponse, String> + Send,
-    refresh: impl FnMut(WorkspaceRequest, Arc<AtomicBool>) -> Result<WorkspaceResponse, String> + Send,
+    refresh: impl FnMut(
+        WorkspaceRequest,
+        Arc<AtomicBool>,
+        &mut dyn FnMut(WorkspaceResponse) -> bool,
+    ) -> Result<WorkspaceResponse, String>
+    + Send,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
     run_workspace_internal(load, Some((Box::new(read), Box::new(refresh))), stop)
@@ -4650,7 +4711,7 @@ pub fn run_workspace_with_readers(
 
 fn run_workspace_internal(
     mut load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
-    readers: Option<(ReadLoader<'_>, ReadLoader<'_>)>,
+    readers: Option<(ReadLoader<'_>, RefreshLoader<'_>)>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
     let review_preferences = review_visibility::path();
@@ -4672,7 +4733,7 @@ fn run_workspace_internal(
         });
         let readers = readers.map(|(read, refresh)| WorkspaceReaders {
             foreground: reader::Reader::spawn(scope, read),
-            refresh: reader::Reader::spawn(scope, refresh),
+            refresh: reader::Reader::spawn_progressive(scope, refresh),
         });
         let stop_on_exit = StopWorkspaceLoader(&stop);
         let terminal_result = ratatui::run(|terminal| {

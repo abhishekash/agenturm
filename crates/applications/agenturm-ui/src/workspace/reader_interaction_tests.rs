@@ -116,6 +116,7 @@ fn direct_prompt_text_and_back_do_not_wait_for_a_stalled_roster_refresh() {
         // Simulate completion winning the send/cancel race: the UI fences
         // queued results too, rather than relying on cooperative cancellation.
         assert!(!workspace.accept_refresh(reader::Completion {
+            finished: true,
             cancelled: cancel,
             result: Ok(WorkspaceResponse::Sessions(catalog(vec![session(
                 "harness.pi",
@@ -126,6 +127,91 @@ fn direct_prompt_text_and_back_do_not_wait_for_a_stalled_roster_refresh() {
         }));
         assert_eq!(workspace.agents.current().unwrap().session_id, "selected");
         release.send(()).unwrap();
+    });
+}
+
+#[test]
+fn staged_roster_accepts_navigation_and_enriches_the_same_snapshot_in_place() {
+    let (release, blocked) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let mut workspace = with_readers(
+            scope,
+            |request, _| match request {
+                WorkspaceRequest::Work(WorkCommand::Prompts(owner)) => {
+                    assert_eq!(owner.session, "selected");
+                    Ok(WorkspaceResponse::Work(WorkResult::PromptHistory(
+                        prompt_page(owner),
+                    )))
+                }
+                WorkspaceRequest::Work(WorkCommand::RevealPrompt(_, mut delivery)) => {
+                    reveal(&mut delivery, "PROMPT BEFORE ENRICHMENT")
+                }
+                WorkspaceRequest::History {
+                    selection: HistorySelection::Session(row, _),
+                    ..
+                } => {
+                    assert_eq!(row.session_id, "selected");
+                    Ok(WorkspaceResponse::History(session_history_page(&[
+                        "Session overview",
+                    ])))
+                }
+                _ => panic!("unexpected foreground request"),
+            },
+            |_, _| panic!("replaced by progressive fixture"),
+        );
+        workspace.agents = AgentList::default();
+        workspace.readers.as_mut().unwrap().refresh =
+            reader::Reader::spawn_progressive(scope, move |_, cancelled, publish| {
+                let mut selected = session("harness.pi", "selected", "running", None);
+                selected.updated_at_unix_ns += 10;
+                selected.pending_status_known = false;
+                selected.review_status_known = false;
+                let mut page = catalog(vec![
+                    selected,
+                    session("harness.pi", "other", "running", None),
+                ]);
+                assert!(publish(WorkspaceResponse::Sessions(page.clone())));
+                blocked.recv_timeout(TEST_TIMEOUT).unwrap();
+                assert!(!cancelled.load(Ordering::Acquire));
+                page.sessions[0].task_title = Some("Enriched selected title".into());
+                page.sessions[0].review_status_known = true;
+                page.sessions[0].pending_status_known = true;
+                Ok(WorkspaceResponse::Sessions(page))
+            });
+        let (command, _) = mpsc::channel();
+        press(&mut workspace, &command, KeyCode::Char('R'));
+        let take_refresh = |workspace: &mut Workspace| {
+            let refresh = workspace
+                .readers
+                .as_ref()
+                .unwrap()
+                .refresh
+                .wait_for_completion();
+            assert!(workspace.accept_refresh(refresh));
+        };
+        take_refresh(&mut workspace);
+        assert!(!workspace.agents.current().unwrap().pending_status_known);
+        press(&mut workspace, &command, KeyCode::Down);
+        assert_eq!(workspace.agents.current().unwrap().session_id, "other");
+        press(&mut workspace, &command, KeyCode::Up);
+        press(&mut workspace, &command, KeyCode::Enter);
+        finish_read(&mut workspace, &command);
+        assert!(!workspace.history.is_empty());
+        press(&mut workspace, &command, KeyCode::Esc);
+        press(&mut workspace, &command, KeyCode::Char('P'));
+        finish_read(&mut workspace, &command);
+        finish_read(&mut workspace, &command);
+        assert!(workspace_text(&mut workspace, 80, 24).contains("PROMPT BEFORE ENRICHMENT"));
+        press(&mut workspace, &command, KeyCode::Esc);
+        release.send(()).unwrap();
+        take_refresh(&mut workspace);
+        let selected = workspace.agents.current().unwrap();
+        assert_eq!(selected.session_id, "selected");
+        assert_eq!(
+            selected.task_title.as_deref(),
+            Some("Enriched selected title")
+        );
+        assert!(selected.pending_status_known && selected.review_status_known);
     });
 }
 
@@ -198,6 +284,7 @@ fn rapid_prompt_navigation_replaces_pending_reads_and_escape_rejects_late_text()
         release.send(()).unwrap();
         assert!(!delivered.recv_timeout(TEST_TIMEOUT).unwrap());
         assert!(!workspace.accept_read(reader::Completion {
+            finished: true,
             cancelled,
             result: Err("late read error".into()),
         }));

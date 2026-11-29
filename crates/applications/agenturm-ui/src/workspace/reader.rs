@@ -28,6 +28,7 @@ struct Mailbox {
 
 pub(super) struct Completion {
     pub(super) cancelled: Arc<AtomicBool>,
+    pub(super) finished: bool,
     pub(super) result: Result<WorkspaceResponse, String>,
 }
 
@@ -42,6 +43,19 @@ impl Reader {
     pub(super) fn spawn<'scope>(
         scope: &'scope std::thread::Scope<'scope, '_>,
         mut load: impl FnMut(WorkspaceRequest, Arc<AtomicBool>) -> Result<WorkspaceResponse, String>
+        + Send
+        + 'scope,
+    ) -> Self {
+        Self::spawn_progressive(scope, move |request, cancel, _| load(request, cancel))
+    }
+
+    pub(super) fn spawn_progressive<'scope>(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        mut load: impl FnMut(
+            WorkspaceRequest,
+            Arc<AtomicBool>,
+            &mut dyn FnMut(WorkspaceResponse) -> bool,
+        ) -> Result<WorkspaceResponse, String>
         + Send
         + 'scope,
     ) -> Self {
@@ -66,11 +80,21 @@ impl Reader {
                 if job.cancelled.load(Ordering::Acquire) {
                     continue;
                 }
-                let result = load(job.request, Arc::clone(&job.cancelled));
+                let result = load(job.request, Arc::clone(&job.cancelled), &mut |response| {
+                    !job.cancelled.load(Ordering::Acquire)
+                        && send
+                            .send(Completion {
+                                cancelled: Arc::clone(&job.cancelled),
+                                finished: false,
+                                result: Ok(response),
+                            })
+                            .is_ok()
+                });
                 if !job.cancelled.load(Ordering::Acquire)
                     && send
                         .send(Completion {
                             cancelled: job.cancelled,
+                            finished: true,
                             result,
                         })
                         .is_err()
