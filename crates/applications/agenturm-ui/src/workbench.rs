@@ -728,6 +728,7 @@ impl Draft {
 
 pub(super) enum WorkInput {
     Reveal(PromptEntry),
+    OpenRequest(Box<RequestEntry>),
     RevealTelemetry(TelemetrySpanEntry),
     RevealEvaluation(evaluation::EvaluationDetailEntry),
     Copy(String),
@@ -1244,6 +1245,23 @@ impl Workbench {
             Ok(delivery_label(updated.state))
         } else {
             Err("The workflow delivery receipt changed")
+        }
+    }
+
+    pub(super) fn can_open_request(&self) -> bool {
+        if self.help
+            || self.show_workflow_alerts
+            || self.workflow_settings.is_some()
+            || self.resume_preview.is_some()
+        {
+            return false;
+        }
+        match &self.data {
+            WorkResult::Workflow { items, .. } | WorkResult::AttentionRequests(items) => self
+                .cursor
+                .selected()
+                .is_some_and(|index| index < items.len()),
+            _ => false,
         }
     }
 
@@ -2043,7 +2061,13 @@ impl Workbench {
             (WorkResult::Handoffs { .. }, crate::keymap::NEWER | crate::keymap::LATEST) => {
                 return WorkInput::Command(WorkCommand::Handoffs(None));
             }
-            (WorkResult::AttentionRequests(items), KeyCode::Enter | KeyCode::Char('X'))
+            (
+                WorkResult::Workflow { items, .. } | WorkResult::AttentionRequests(items),
+                KeyCode::Enter,
+            ) if let Some(item) = items.get(selected) => {
+                return WorkInput::OpenRequest(Box::new(item.clone()));
+            }
+            (WorkResult::AttentionRequests(items), KeyCode::Char('r' | 'X'))
                 if let Some(item) = items.get(selected).filter(|item| !item.seen) =>
             {
                 return WorkInput::Command(WorkCommand::Seen(item.clone()));
@@ -2756,8 +2780,8 @@ impl Workbench {
             ),
             WorkResult::TaskWorkspace { .. } => return,
             WorkResult::AttentionRequests(items) => (
-                "Mark one pending request seen",
-                "Enter mark seen · ↑↓ select · Esc back",
+                "Pending requests",
+                "Enter inspect · r mark seen · ↑↓ select · Esc back",
                 items
                     .iter()
                     .map(|item| request_summary(item, labels))
@@ -2778,9 +2802,9 @@ impl Workbench {
                     .workflow_delivery(selected)
                     .is_some_and(|delivery| delivery.state.retryable())
                 {
-                    "r seen · l locate · c copy resume · R refresh · Esc back\nTab incidents · S settings · T retry delivery"
+                    "Enter inspect · r seen · l locate · c copy resume · R refresh · Esc back\nTab incidents · S settings · T retry delivery"
                 } else {
-                    "r seen · l locate · c copy resume · R refresh · Esc back\nTab incidents · S settings"
+                    "Enter inspect · r seen · l locate · c copy resume · R refresh · Esc back\nTab incidents · S settings"
                 },
                 items
                     .iter()

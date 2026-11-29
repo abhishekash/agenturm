@@ -1271,9 +1271,18 @@ struct HomeCursor {
     frame_revision: Option<u64>,
 }
 
+/// A local detail route over a retained occurrence; caller state is suspended,
+/// not rebuilt, while the operator inspects it.
 struct RequestDetail {
     request: RequestEntry,
     scroll: u16,
+    caller: RequestCaller,
+    caller_message: Option<String>,
+}
+
+enum RequestCaller {
+    Home,
+    Workflow(Box<Workbench>),
 }
 
 struct Workspace {
@@ -1450,6 +1459,7 @@ impl Workspace {
 
     fn roster_active(&self) -> bool {
         self.history.is_empty()
+            && self.request_detail.is_none()
             && self.work.is_none()
             && self.investigation.is_none()
             && self.prompt.is_none()
@@ -2126,11 +2136,9 @@ impl Workspace {
         };
         let selection = match row {
             HomeRow::Request { request, .. } => {
-                self.request_detail = session
-                    .pending_requests
-                    .get(request)
-                    .cloned()
-                    .map(|request| RequestDetail { request, scroll: 0 });
+                if let Some(request) = session.pending_requests.get(request).cloned() {
+                    self.open_request(request, RequestCaller::Home);
+                }
                 return;
             }
             HomeRow::Review { .. } => {
@@ -2144,6 +2152,26 @@ impl Workspace {
             }
         };
         self.open(sender, selection);
+    }
+
+    fn open_request(&mut self, request: RequestEntry, caller: RequestCaller) {
+        self.generation = self.generation.wrapping_add(1);
+        self.request_detail = Some(RequestDetail {
+            request,
+            scroll: 0,
+            caller,
+            caller_message: self.message.take(),
+        });
+    }
+
+    fn close_request(&mut self) {
+        if let Some(detail) = self.request_detail.take() {
+            if let RequestCaller::Workflow(work) = detail.caller {
+                self.work = Some(*work);
+            }
+            self.message = detail.caller_message;
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     fn home_key(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, code: KeyCode) -> bool {
@@ -2857,6 +2885,22 @@ impl Workspace {
             return false;
         }
         let code = keymap::plain(key).unwrap_or(KeyCode::Null);
+        if let Some(detail) = &mut self.request_detail {
+            match code {
+                KeyCode::Esc => self.close_request(),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    detail.scroll = detail.scroll.saturating_add(1)
+                }
+                KeyCode::Up | KeyCode::Char('k') => detail.scroll = detail.scroll.saturating_sub(1),
+                KeyCode::Home => detail.scroll = 0,
+                _ => {
+                    if let Some(destination) = keymap::destination(code) {
+                        self.switch_view(sender, destination);
+                    }
+                }
+            }
+            return code == KeyCode::Char('q');
+        }
         if self.prompt.is_none() && self.prompt_nav.is_some() {
             if code == KeyCode::Char('q') {
                 return true;
@@ -2994,6 +3038,12 @@ impl Workspace {
                 return false;
             }
             match work.key(key) {
+                WorkInput::OpenRequest(request) if self.pending.is_none() => {
+                    if let Some(caller) = self.work.take() {
+                        self.open_request(*request, RequestCaller::Workflow(Box::new(caller)));
+                    }
+                }
+                WorkInput::OpenRequest(_) => {}
                 WorkInput::Reveal(entry) if self.pending.is_none() => self.reveal(sender, entry),
                 WorkInput::Reveal(entry) if self.prompt_receiver.is_none() => {
                     self.queued_prompt = Some(entry)
@@ -3090,22 +3140,6 @@ impl Workspace {
         if key.code == KeyCode::Char('f') && key.modifiers == KeyModifiers::CONTROL {
             self.open_investigation();
             return false;
-        }
-        if let Some(detail) = &mut self.request_detail {
-            match code {
-                KeyCode::Esc => self.request_detail = None,
-                KeyCode::Down | KeyCode::Char('j') => {
-                    detail.scroll = detail.scroll.saturating_add(1)
-                }
-                KeyCode::Up | KeyCode::Char('k') => detail.scroll = detail.scroll.saturating_sub(1),
-                KeyCode::Home => detail.scroll = 0,
-                _ => {
-                    if let Some(destination) = keymap::destination(code) {
-                        self.switch_view(sender, destination);
-                    }
-                }
-            }
-            return code == KeyCode::Char('q');
         }
         if self.history.is_empty() {
             return if self.home.active {
@@ -4412,12 +4446,28 @@ impl Workspace {
                 (focus.text_entry() || focus.chooser())
                     .then_some("A text or chooser control owns this key")
             }
+            keymap::id::INSPECT if self.request_detail.is_some() => {
+                Some("Already inspecting a request")
+            }
+            keymap::id::INSPECT if self.work.as_ref().is_some_and(Workbench::can_open_request) => {
+                None
+            }
+            keymap::id::INSPECT if !history && self.home.active && self.work.is_none() => self
+                .agents
+                .home_sections
+                .rows()
+                .next()
+                .is_none()
+                .then_some("No selection to inspect"),
             keymap::id::INSPECT => {
                 (!history && !self.agents.show_more_selected && self.agents.current().is_none())
                     .then_some("No selection to inspect")
             }
-            keymap::id::BACK => (!history && self.work.is_none() && self.investigation.is_none())
-                .then_some("Already at the cockpit root"),
+            keymap::id::BACK => (!history
+                && self.work.is_none()
+                && self.investigation.is_none()
+                && self.request_detail.is_none())
+            .then_some("Already at the cockpit root"),
             _ => None,
         }
     }
@@ -5516,6 +5566,15 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
         );
         return;
     }
+    if let Some(detail) = &mut workspace.request_detail {
+        draw_home_request(
+            frame,
+            detail,
+            &workspace.agents.catalog_labels,
+            workspace.source,
+        );
+        return;
+    }
     if let Some(work) = &mut workspace.work {
         let area = if work.is_host_view() {
             navigation::history_bar(frame, full, Destination::Host, &mut workspace.pointer)
@@ -6036,15 +6095,6 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             };
             frame.render_widget(Paragraph::new(status), footer);
         }
-        return;
-    }
-    if let Some(detail) = &mut workspace.request_detail {
-        draw_home_request(
-            frame,
-            detail,
-            &workspace.agents.catalog_labels,
-            workspace.source,
-        );
         return;
     }
     let notice = workspace
@@ -9037,6 +9087,50 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             },
         )
+    }
+
+    #[test]
+    fn request_detail_returns_to_the_exact_workflow_selection_without_marking_seen() {
+        let (sender, receiver) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        let mut session = session("harness.codex", "fixture-session", "paused", None);
+        session.turn_id = Some("fixture-turn".into());
+        let mut first = pending_request(&session);
+        first.owner.turn.clone_from(&session.turn_id);
+        first.command = Some("cargo test -p billing".into());
+        let mut second = first.clone();
+        second.event_id = "second-occurrence".into();
+        second.command = Some("cargo test -p settlements".into());
+        workspace.work = Some(Workbench::new(
+            WorkResult::Workflow {
+                items: vec![first.clone(), second.clone()],
+                partial: false,
+                deliveries: Vec::new(),
+            },
+            None,
+        ));
+        press(&mut workspace, &sender, KeyCode::Down);
+        assert_eq!(workspace.action_unavailable(keymap::id::INSPECT), None);
+        assert!(!workspace.run_action(&sender, keymap::id::INSPECT));
+        assert!(workspace.work.is_none());
+        assert_eq!(workspace.request_detail.as_ref().unwrap().request, second);
+        assert!(workspace_text(&mut workspace, 60, 18).contains("cargo test -p settlements"));
+        press(&mut workspace, &sender, KeyCode::Esc);
+        press(&mut workspace, &sender, KeyCode::Enter);
+        assert_eq!(workspace.request_detail.as_ref().unwrap().request, second);
+        press(&mut workspace, &sender, KeyCode::Esc);
+        press(&mut workspace, &sender, KeyCode::Up);
+        press(&mut workspace, &sender, KeyCode::Enter);
+        assert_eq!(workspace.request_detail.as_ref().unwrap().request, first);
+        press(&mut workspace, &sender, KeyCode::Esc);
+        assert!(
+            receiver.try_recv().is_err(),
+            "inspection must not write seen state"
+        );
+        press(&mut workspace, &sender, KeyCode::Char('r'));
+        assert!(
+            matches!(receiver.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::Seen(item))) if item == first)
+        );
     }
 
     #[test]
