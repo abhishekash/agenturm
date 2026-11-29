@@ -256,6 +256,34 @@ impl Store {
         )?)
     }
 
+    /// Does any retained revision of this exact source/session/worker event exist
+    /// at the pinned watermark? No payload is selected. Unlike a revision proof
+    /// this witnesses the owner, not a particular recorded action or outcome.
+    pub fn contains_owner_event_at_snapshot(
+        &self,
+        source: &agenturm_kernel::ExtensionId,
+        session: &str,
+        worker: Option<&str>,
+        event_id: &str,
+        snapshot: ReadSnapshot,
+    ) -> Result<bool> {
+        crate::validate_identifier(event_id, crate::MAX_EVENT_ID_BYTES, "event ID")?;
+        let tx = self.connection.unchecked_transaction()?;
+        let (_, watermark) = resolve_read_snapshot(&tx, Some(snapshot))?;
+        let mut stmt = tx.prepare_cached(
+            "SELECT 1 FROM agenturm_observations o JOIN agenturm_history_batches h USING (request_id)
+             WHERE o.source_id=?1 AND o.event_id=?2 AND o.scope='session'
+               AND o.session_id=?3 AND o.worker_id IS ?4 AND h.sequence<=?5 LIMIT 1"
+        )?;
+        Ok(stmt.exists(params![
+            source.as_str(),
+            event_id,
+            session,
+            worker,
+            watermark
+        ])?)
+    }
+
     /// Atomically removes observations strictly older than the supplied cutoff.
     /// Unknown-time neutral session discovery ages from its first admission.
     /// Equal cutoffs are idempotent and lowering the cutoff is an error.

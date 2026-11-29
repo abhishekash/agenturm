@@ -14,6 +14,19 @@ pub struct SessionLabel {
 
 pub type Labels = BTreeMap<String, SessionLabel>;
 
+/// Optional capability for a reader to ask whether one same-owner event was
+/// admitted by the pinned history. The host supplies source, worker and watermark;
+/// the reader cannot choose them or read the event contents.
+pub type OwnerEventLookup<'a> = dyn FnMut(&str, &str) -> bool + 'a;
+pub type WitnessedRead = fn(LabelRead<'_>, &mut OwnerEventLookup<'_>) -> Labels;
+
+/// A format can opt into a bounded owner lookup without changing the original
+/// reader contract. Hosts without this capability can still call `reader.read`.
+pub struct Registration {
+    pub reader: Reader,
+    pub witnessed: Option<WitnessedRead>,
+}
+
 /// Only owners on the pinned roster for this one configured source. A worker
 /// must match exactly; absence means session-level metadata, not any worker.
 pub struct LabelRead<'a> {

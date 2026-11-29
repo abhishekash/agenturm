@@ -3,19 +3,24 @@ use super::{
     AuthorizedSource, ExtensionId, Metadata, NativeContext, PathBuf, SessionKey, SessionPage,
     Store, label, open_member, safe_display, same_stamp, workspace,
 };
-use agenturm_roster_api::{LabelRead, Labels, Reader};
+use agenturm_roster_api::{LabelRead, Labels, Reader, Registration};
 use std::collections::BTreeMap;
 
-const READERS: &[Reader] = &[
-    agenturm_pi_harness::SESSION_LABELS,
-    agenturm_opencode_harness::SESSION_LABELS,
+const READERS: &[Registration] = &[
+    Registration {
+        reader: agenturm_pi_harness::SESSION_LABELS,
+        witnessed: None,
+    },
+    agenturm_opencode_harness::SESSION_ROSTER,
 ];
 const BUDGET_PER_FORMAT: u64 = 32 * 1024 * 1024;
 
-pub(super) fn reader(plugin: &str, format: Option<&str>) -> Option<&'static Reader> {
-    READERS
-        .iter()
-        .find(|r| format.map_or(r.default_plugin == plugin, |id| r.format == id))
+pub(super) fn reader(plugin: &str, format: Option<&str>) -> Option<&'static Registration> {
+    READERS.iter().find(|r| {
+        format.map_or(r.reader.default_plugin == plugin, |id| {
+            r.reader.format == id
+        })
+    })
 }
 
 pub(super) struct Group {
@@ -30,7 +35,7 @@ pub(super) struct Group {
 pub(super) fn collect(
     store: &Store,
     page: &SessionPage,
-    mut sources: Vec<(&AuthorizedSource, &'static Reader)>,
+    mut sources: Vec<(&AuthorizedSource, &'static Registration)>,
 ) -> Vec<Group> {
     if sources.is_empty() {
         return Vec::new();
@@ -55,24 +60,50 @@ pub(super) fn collect(
     let mut budgets = BTreeMap::new();
     sources
         .into_iter()
-        .filter_map(|(source, reader)| {
+        .filter_map(|(source, registration)| {
+            let reader = &registration.reader;
+            let source_id = ExtensionId::parse(&source.source_id).ok()?;
             let sessions = owners.get(source.source_id.as_str())?;
             let cursor = store.source_cursor(&source.source_id).ok()??;
             let mut file = open_member(&source.source_root)?;
             let stamp = file.metadata().ok()?;
-            let mut labels = (reader.read)(LabelRead {
+            let request = LabelRead {
                 path: &source.source_root,
                 file: &mut file,
                 cursor: &cursor,
                 owners: sessions,
                 byte_budget: budgets.entry(reader.format).or_insert(BUDGET_PER_FORMAT),
-            });
+            };
+            let mut labels = match registration.witnessed {
+                None => (reader.read)(request),
+                Some(read) => {
+                    let mut remaining = sessions.len();
+                    read(request, &mut |session, event| {
+                        let Some(worker) = sessions.get(session) else {
+                            return false;
+                        };
+                        if remaining == 0 {
+                            return false;
+                        }
+                        remaining -= 1;
+                        store
+                            .contains_owner_event_at_snapshot(
+                                &source_id,
+                                session,
+                                worker.as_deref(),
+                                event,
+                                page.snapshot_id,
+                            )
+                            .unwrap_or(false)
+                    })
+                }
+            };
             labels.retain(|id, _| sessions.contains_key(id));
             if labels.is_empty() || !same_stamp(&file, &stamp) {
                 return None;
             }
             Some(Group {
-                source: ExtensionId::parse(&source.source_id).ok()?,
+                source: source_id,
                 path: source.source_root.clone(),
                 cursor,
                 stamp,

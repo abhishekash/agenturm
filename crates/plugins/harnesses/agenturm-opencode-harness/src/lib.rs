@@ -4,7 +4,7 @@
 
 mod sqlite;
 
-pub use sqlite::roster::SESSION_LABELS;
+pub use sqlite::roster::{SESSION_LABELS, SESSION_ROSTER};
 
 pub use sqlite::{
     PatchPartEvidence, PromptSourceStamp, ProvenPatchPart, UserPromptEvidence, poll, poll_legacy,

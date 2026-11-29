@@ -12,6 +12,9 @@ use super::{HistoryReader, session_evidence::turn_review};
 
 const MAX_TITLE_BYTES: usize = 256;
 const ROSTER_EVIDENCE_LIMIT: usize = 256;
+// Keep cold enrichment bounded even when one session dominates the global tail.
+pub(super) const UNNAMED_OWNER_LIMIT: usize = 32;
+const OWNER_TAIL: usize = 24;
 type SessionKey = (ExtensionId, String);
 
 pub(super) fn load(
@@ -92,7 +95,12 @@ pub(super) fn roster_activity(store: &impl HistoryReader, page: &SessionPage) ->
     let keys = page
         .sessions
         .iter()
-        .map(|row| (row.harness_id.clone(), row.session_id.clone()))
+        .map(|s| {
+            (
+                (s.harness_id.clone(), s.session_id.clone()),
+                s.lifecycle.as_ref().and_then(|l| l.worker_id.clone()),
+            )
+        })
         .collect();
     RosterActivity {
         captions: activity_captions(&keys, &evidence.observations),
@@ -268,45 +276,129 @@ fn safe_title(text: &str) -> Option<String> {
 }
 
 fn activity_captions(
-    keys: &BTreeSet<SessionKey>,
+    owners: &BTreeMap<SessionKey, Option<String>>,
     observations: &[Observation],
 ) -> BTreeMap<SessionKey, String> {
     let mut captions = BTreeMap::new();
-    // The retained page is chronological. Later structural work updates the
-    // caption independently of the recorded native or operator title.
-    for observation in observations {
-        let Some(session) = observation.identity.session_id.as_ref() else {
+    for row in observations {
+        let Some(session) = row.identity.session_id.as_ref() else {
             continue;
         };
-        let key = (observation.harness_id.clone(), session.clone());
-        if keys.contains(&key)
-            && let Some(label) = activity_caption(&observation.kind)
+        let key = (row.harness_id.clone(), session.clone());
+        if row.identity.scope == ObservationScope::Session
+            && owners.get(&key) == Some(&row.identity.worker_id)
+            && let Some((rank, caption)) = activity_caption(&row.kind)
         {
-            captions.insert(key, label);
+            // Break ties in favor of a specific check/patch over its generic tool
+            // event. A later operation always supersedes an earlier check.
+            let order = (row.observed_at_unix_ns, rank);
+            if captions.get(&key).is_none_or(|(prior, _)| order >= *prior) {
+                captions.insert(key, (order, caption));
+            }
         }
     }
     captions
+        .into_iter()
+        .map(|(key, (_, value))| (key, value))
+        .collect()
 }
 
-fn activity_caption(kind: &ObservationKind) -> Option<String> {
+pub(super) fn owner_caption(
+    store: &agenturm_store::Store,
+    snapshot: ReadSnapshot,
+    key: &SessionKey,
+    worker: Option<&str>,
+) -> Option<String> {
+    let page = store
+        .query_observations(&ObservationQuery {
+            snapshot_id: Some(snapshot),
+            harness_id: Some(key.0.as_str().into()),
+            session_id: Some(key.1.clone()),
+            ..ObservationQuery::latest(OWNER_TAIL)
+        })
+        .ok()?;
+    if page.snapshot_id != snapshot {
+        return None;
+    }
+    activity_captions(
+        &BTreeMap::from([(key.clone(), worker.map(str::to_owned))]),
+        &page.observations,
+    )
+    .remove(key)
+}
+
+fn activity_caption(kind: &ObservationKind) -> Option<(u8, String)> {
+    let outcome = |result: &str| match result {
+        "started" => "started",
+        "succeeded" => "succeeded",
+        "failed" => "failed",
+        "denied" => "denied",
+        _ => "outcome unknown",
+    };
     Some(match kind {
-        ObservationKind::PullRequestRaised { repository, number } => {
+        ObservationKind::PullRequestRaised { repository, number } => (
+            3,
             safe_title(&format!("Pull request #{number} · {repository}"))
-                .unwrap_or_else(|| format!("Pull request #{number}"))
-        }
-        ObservationKind::FileEdit(_) => "Recorded file edit".into(),
-        ObservationKind::FileChange(_) => "Recorded file change".into(),
-        ObservationKind::McpCall { tool, .. } => tool.as_deref().and_then(safe_title).map_or_else(
-            || "Recorded MCP operation".into(),
-            |tool| format!("MCP · {tool}"),
+                .unwrap_or_else(|| format!("Pull request #{number}")),
         ),
-        ObservationKind::Check { .. } => "Recorded check".into(),
-        ObservationKind::Tool { category, .. } if category == "shell" => {
-            "Recorded shell activity".into()
+        ObservationKind::FileEdit(_) => {
+            let (kind, detail) = super::session_evidence::describe_observation(kind);
+            (3, format!("{kind} · {detail}"))
         }
-        ObservationKind::Tool { .. } => "Recorded tool activity".into(),
-        ObservationKind::TraceSpan(_) => "Recorded trace".into(),
-        ObservationKind::TraceProgress(_) => "Recorded trace progress".into(),
+        ObservationKind::FileChange(change) => (
+            3,
+            format!(
+                "Reported change · {} {}",
+                change.files,
+                if change.files == 1 { "file" } else { "files" }
+            ),
+        ),
+        ObservationKind::McpCall {
+            server,
+            tool,
+            result,
+            ..
+        } => {
+            let server = server.as_deref().and_then(safe_title);
+            let tool = tool.as_deref().and_then(safe_title);
+            let target = match (server, tool) {
+                (Some(server), Some(tool)) => Some(format!("{server} / {tool}")),
+                (Some(server), None) => Some(format!("server {server}")),
+                (None, Some(tool)) => Some(format!("tool {tool}")),
+                (None, None) => None,
+            };
+            let mut label = format!("MCP {}", outcome(result));
+            if let Some(target) = target {
+                label.push_str(" · ");
+                label.push_str(&target);
+            }
+            (3, label)
+        }
+        ObservationKind::Check { category, result } => {
+            let check = match category.as_str() {
+                "test" => "Tests",
+                "lint" => "Lint",
+                "build" => "Build",
+                _ => "Check",
+            };
+            let result = match result.as_str() {
+                "passed" => "passed",
+                "failed" => "failed",
+                _ => "result unknown",
+            };
+            (3, format!("{check} {result}"))
+        }
+        ObservationKind::Tool { category, result } => {
+            let tool = match category.as_str() {
+                "file" => "File operation",
+                "shell" => "Shell command",
+                "mcp" => "MCP call",
+                _ => "Tool call",
+            };
+            (2, format!("{tool} {}", outcome(result)))
+        }
+        ObservationKind::TraceSpan(_) => (1, "Recorded trace".into()),
+        ObservationKind::TraceProgress(_) => (1, "Recorded trace progress".into()),
         _ => return None,
     })
 }
@@ -508,6 +600,64 @@ mod tests {
     }
 
     #[test]
+    fn cold_owner_caption_uses_exact_pinned_work_not_another_workers_or_a_later_receipt() {
+        let mut store = agenturm_store::Store::open(":memory:").unwrap();
+        let session = summary("running", 10);
+        let key = (session.harness_id.clone(), session.session_id.clone());
+        let tool = || ObservationKind::Tool {
+            category: "file".into(),
+            result: "started".into(),
+        };
+        let mut coarse = event(&session, 10, tool());
+        coarse.event_id = "z-coarse".into();
+        let mut sibling = event(&session, 11, tool());
+        sibling.identity.worker_id = None;
+        let batch = |prior, next, rows: &[Observation]| {
+            agenturm_store::ObservationBatch::from_observations(key.0.as_str(), prior, next, rows)
+                .unwrap()
+        };
+        store
+            .commit_batch(&batch(
+                None,
+                "one",
+                &[event(&session, 10, check()), coarse, sibling],
+            ))
+            .unwrap();
+        let pinned = store.observation_page(1).unwrap().snapshot_id;
+        // The session falls entirely outside the global roster evidence tail.
+        let mut other = session.clone();
+        other.session_id = "busy-owner".into();
+        let busy = (0..=ROSTER_EVIDENCE_LIMIT)
+            .map(|i| event(&other, 20 + i as u64, usage()))
+            .collect::<Vec<_>>();
+        store
+            .commit_batch(&batch(Some("one"), "two", &busy))
+            .unwrap();
+        let busy_snapshot = store.observation_page(1).unwrap().snapshot_id;
+        assert_eq!(
+            owner_caption(&store, busy_snapshot, &key, Some("worker")).as_deref(),
+            Some("Tests passed")
+        );
+        assert!(owner_caption(&store, busy_snapshot, &key, Some("absent")).is_none());
+        store
+            .commit_batch(&batch(
+                Some("two"),
+                "three",
+                &[event(&session, 400, tool())],
+            ))
+            .unwrap();
+        let latest = store.observation_page(1).unwrap().snapshot_id;
+        assert_eq!(
+            owner_caption(&store, pinned, &key, Some("worker")).as_deref(),
+            Some("Tests passed")
+        );
+        assert_eq!(
+            owner_caption(&store, latest, &key, Some("worker")).as_deref(),
+            Some("File operation started")
+        );
+    }
+
+    #[test]
     fn saved_titles_and_activity_captions_use_exact_source_and_session_keys() {
         let codex = ExtensionId::parse("harness.codex").unwrap();
         let pi = ExtensionId::parse("harness.pi").unwrap();
@@ -565,8 +715,9 @@ mod tests {
             observed_at_unix_ns: 1,
             kind,
         };
+        let owners = keys.into_iter().map(|key| (key, None)).collect();
         let derived = activity_captions(
-            &keys,
+            &owners,
             &[
                 row(
                     codex.clone(),
@@ -599,9 +750,9 @@ mod tests {
         );
         assert_eq!(
             derived,
-            BTreeMap::from([(selected(&pi), "Recorded file edit".into())])
+            BTreeMap::from([(selected(&pi), "File edit · 1 updated".into())])
         );
-        assert!(activity_captions(&keys, &[]).is_empty());
+        assert!(activity_captions(&owners, &[]).is_empty());
         assert!(safe_title("Hidden\x1b title").is_none());
     }
 }

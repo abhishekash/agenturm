@@ -4963,6 +4963,80 @@ mod tests {
     }
 
     #[test]
+    fn owner_witness_is_bound_to_source_session_worker_and_retained_snapshot() {
+        let db = TempDb::new();
+        let mut store = Store::open_collector(&db.0).unwrap();
+        let before = store.observation_page(1).unwrap().snapshot_id;
+        let mut admitted = event("witness", "session-1", 10);
+        admitted.revision = u32::MAX;
+        store
+            .commit_batch(&batch("initial", vec![admitted]))
+            .unwrap();
+        let pinned = store.observation_page(1).unwrap().snapshot_id;
+        let source = ExtensionId::parse("harness.codex").unwrap();
+        let other = ExtensionId::parse("fixture.reader").unwrap();
+        let contains = |source, session, worker, event, snapshot| {
+            store
+                .contains_owner_event_at_snapshot(source, session, worker, event, snapshot)
+                .unwrap()
+        };
+        assert!(contains(
+            &source,
+            "session-1",
+            Some("worker-1"),
+            "witness",
+            pinned
+        ));
+        assert!(!contains(
+            &source,
+            "session-1",
+            Some("worker-1"),
+            "witness",
+            before
+        ));
+        assert!(!contains(
+            &other,
+            "session-1",
+            Some("worker-1"),
+            "witness",
+            pinned
+        ));
+        assert!(!contains(
+            &source,
+            "session-2",
+            Some("worker-1"),
+            "witness",
+            pinned
+        ));
+        assert!(!contains(&source, "session-1", None, "witness", pinned));
+        assert!(!contains(
+            &source,
+            "session-1",
+            Some("worker-2"),
+            "witness",
+            pinned
+        ));
+        assert!(!contains(
+            &source,
+            "session-1",
+            Some("worker-1"),
+            "other",
+            pinned
+        ));
+        store.prune_observations_before(11).unwrap();
+        assert!(matches!(
+            store.contains_owner_event_at_snapshot(
+                &source,
+                "session-1",
+                Some("worker-1"),
+                "witness",
+                pinned
+            ),
+            Err(StoreError::ExpiredHistorySnapshot { .. })
+        ));
+    }
+
+    #[test]
     fn v9_readers_and_leased_migration_preserve_existing_snapshot_ids() {
         let db = TempDb::new();
         let initial = batch("initial", vec![event("event-1", "session-1", 10)]);

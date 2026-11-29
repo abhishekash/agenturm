@@ -2538,6 +2538,7 @@ fn enrich_session_catalog(
             ),
         );
     }
+    let mut remaining_owner_reads = session_titles::UNNAMED_OWNER_LIMIT;
     for ((row, session), key) in catalog.sessions.iter_mut().zip(&page.sessions).zip(keys) {
         let session_key = (session.harness_id.clone(), session.session_id.clone());
         let metadata = native.remove(&session_key);
@@ -2560,6 +2561,22 @@ fn enrich_session_catalog(
         let last_activity = activity
             .captions
             .remove(&session_key)
+            .or_else(|| {
+                let local = store.session_title_store()?;
+                if remaining_owner_reads == 0
+                    || task_title.is_some()
+                    || metadata.as_ref().is_some_and(|m| m.agent_name.is_some())
+                {
+                    return None;
+                }
+                remaining_owner_reads -= 1;
+                session_titles::owner_caption(
+                    local,
+                    page.snapshot_id,
+                    &session_key,
+                    row.worker_id.as_deref(),
+                )
+            })
             .map(String::into_boxed_str);
         let native_context = if metadata.is_some() || last_activity.is_some() {
             let metadata = metadata.unwrap_or_default();

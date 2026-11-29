@@ -8,15 +8,31 @@ On Linux, the **Task** column uses a linked, operator-saved task title first. Wi
 - **OpenCode:** The `title` on the matching `session_v2` row; `directory` supplies the project. A generated slug, message body or tool argument isn't a substitute. An older schema without a title can still supply a recorded directory.
 - **Codex and Claude Code:** Existing verified native title and nickname readers still apply. A provider display name, like **Pi**, is not a session name.
 
-If no name is available, the roster uses the provider and any recorded project. Otherwise identical unnamed rows get short numbers rather than timestamps in the title. The **Updated** column still shows recency. The wide **Selected task** panel says **Session name unavailable**; that means Agenturm has no usable name, not that the native session was definitely never named.
+## What changes on screen
 
-**Give an unnamed session a local title:** Select its row, press **b** (Saved tasks), then **n** (new task linked to the selection). Type a title and press **Ctrl+S**. This names the session in Agenturm, not in the native application. Use a session row: a link limited to a worker or turn does not name its whole session. To read the prompt yourself instead, press **P** on the row. Agenturm never silently uses that prompt as a title.
+In **Agents**, press **O** for **History** to include older sessions. These are examples from a synthetic archive, not titles taken from a user's prompts:
+
+| Case | Previously, first line of Task | Now, first line of Task |
+| --- | --- | --- |
+| OpenCode is rescanning messages; this session was admitted on an earlier pass | OpenCode session | Check refunds |
+| Unnamed Pi session with an explicitly failed test check | Pi session · storefront | Last: Tests failed |
+| No verified name or usable recent action | Pi session · storefront | Pi session · storefront |
+
+**Last:** describes recorded work, not the task's name or the outcome of the whole session. When it leads a row, the stable session or worker label stays on the second line. Press **/** and type an action or result such as **tests failed** to filter by a displayed caption. A named row keeps its title; an open request keeps priority over its owner's activity. The **Updated** column is the row's recency, not necessarily the time of the specific action.
+
+Captions use only admitted structural events for the exact source, session and worker: for example, **File operation succeeded** does not say which file was touched, or whether it was written. A later reported change supersedes an earlier check. Lookup is bounded: beyond the newest 256 observations overall, the local reader can sample the last 24 session observations for up to 32 otherwise unnamed rows on a page. No caption does **not** mean no work happened.
+
+Otherwise identical unnamed rows get short numbers rather than timestamps in the title. The wide **Selected task** panel says **Session name unavailable** when Agenturm has no usable name; that does not mean the native session was definitely never named.
+
+**Name it in Pi:** In the Pi session itself, enter a command such as `/name Fix tax rounding`. Once Agenturm collects that name, it replaces the fallback without needing a saved task.
+
+**Give an unnamed session an Agenturm-only title:** Select its row, press **b** (Saved tasks), then **n** (new task linked to the selection). Type a title and press **Ctrl+S**. This names the session in Agenturm, not in the native application. Use a session row: a link limited to a worker or turn does not name its whole session. To read the prompt yourself instead, press **P** on the row. Agenturm never silently uses that prompt as a title.
 
 ## Why a native name can be unavailable
 
 Names are read-only display metadata, not new observations stored in the archive. The local history must still match its configured, pinned source and committed collection checkpoint. A detached backup, a moved or replaced source, a rename not yet collected, an unsupported format, or an unsafe title may have no usable native name. No migration or reimport is required for an existing compatible checkpoint.
 
-Pi verifies the committed prefix, with a 1 MiB line limit, a 16 MiB post-header limit per transcript, and a shared 32 MiB post-header budget per roster read (newest sources first). If the scan is too large, Agenturm can still use a verified header project and reports partial name coverage. OpenCode opens one read-only SQLite snapshot for the matching source and looks up indexed rows only. If the database or its WAL no longer matches the committed signature, Agenturm withholds those labels until collection catches up.
+Pi verifies the committed prefix, with a 1 MiB line limit, a 16 MiB post-header limit per transcript, and a shared 32 MiB post-header budget per roster read (newest sources first). If the scan is too large, Agenturm can still use a verified header project and reports partial name coverage. OpenCode opens a read-only SQLite snapshot for the matching source and looks up indexed rows only. A sweep visits messages and parts before session rows. During that sweep, a session row not yet revisited can supply a title **only** if its session-level lifecycle event from this same database identity was already admitted for the exact owner at the roster's snapshot. The host checks membership, not event contents. A newly discovered message alone cannot supply that proof. A replacement database must establish its own ownership; if the database or WAL no longer matches the committed signature, labels are withheld.
 
 ## Configured adapters and replay
 
@@ -31,4 +47,4 @@ cargo build --locked --manifest-path "$fixture/Cargo.toml" --target-dir target
 python3 scripts/usability/roster_names.py --bin-dir target/debug --fixture-adapter target/debug/standalone-test-harness
 ```
 
-The replay starts without saved task titles. It checks the terminal at 60×18, 80×24, and 120×36, including an independent configured adapter sharing the same native session ID. It also opens the no-argument cockpit on isolated follow roots and exercises naming an unnamed row, renames before and after collection, a replaced transcript, saved-title precedence and an unknown label format. These are automated terminal checks, not a human usability study.
+The replay starts without saved task titles. It checks the terminal at 60×18, 80×24, and 120×36, including an independent configured adapter sharing the same native session ID. It also opens the no-argument cockpit on isolated follow roots. It checks the first line of an unnamed Pi row; naming it locally; OpenCode titles during a partial rescan versus a first admission; renames before and after collection; a replaced transcript and database; saved-title precedence; and an unknown label format. These are automated terminal checks, not a human usability study.
