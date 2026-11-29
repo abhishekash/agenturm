@@ -825,6 +825,38 @@ fn session_status_rank(row: &RecordedSession) -> u8 {
     }
 }
 
+// Palette keys are searchable but are not used as row labels or details.
+fn session_choice_key(row: &RecordedSession) -> String {
+    let mut key = format!("session|{}|{}", row.harness_id, row.session_id);
+    if let Some(worker) = &row.worker_id {
+        key.push('|');
+        key.push_str(worker);
+    }
+    key
+}
+
+// Reader failures can contain backend diagnostics instead of presentation
+// text. Keep those diagnostics out of ordinary status messages; never apply
+// this check to prompts, paths, commands or other authored evidence.
+fn has_opaque_reference(text: &str) -> bool {
+    text.split(|ch: char| !ch.is_ascii_hexdigit() && ch != '-')
+        .any(|token| {
+            let hex = token.bytes().filter(u8::is_ascii_hexdigit).count();
+            (hex >= 32 && hex == token.len())
+                || (hex == 32
+                    && token.len() == 36
+                    && [8, 13, 18, 23].iter().all(|&i| token.as_bytes()[i] == b'-'))
+        })
+}
+
+fn public_diagnostic(reason: String, fallback: &str) -> String {
+    if has_opaque_reference(&reason) {
+        fallback.into()
+    } else {
+        reason
+    }
+}
+
 fn session_key(row: &RecordedSession) -> (String, String) {
     (row.harness_id.clone(), row.session_id.clone())
 }
@@ -1505,7 +1537,9 @@ impl Workspace {
                 self.newer_sessions.clear();
             }
             Ok(WorkspaceResponse::SessionsUnchanged) => {}
-            Err(error) => self.message = Some(error),
+            Err(error) => {
+                self.message = Some(public_diagnostic(error, "Could not refresh sessions"));
+            }
             _ => self.message = Some("History reader returned an unexpected response".into()),
         }
     }
@@ -1545,6 +1579,10 @@ impl Workspace {
                 }
             }
             (_, Err(error)) => {
+                let error = public_diagnostic(
+                    error,
+                    "Could not load the selected history or complete the action",
+                );
                 self.prompt_receiver = None;
                 if let Some(form) = &mut self.view_io.review_form {
                     form.message = Some(error.clone());
@@ -3853,9 +3891,8 @@ impl Workspace {
         if let Some(view) = self.history.last() {
             if let HistorySelection::Session(session, mode) = &view.selection {
                 current.push(format!(
-                    "Session {} / {} · {:?}",
-                    visible_text(&session.harness_id),
-                    visible_text(&session.session_id),
+                    "Session {} · {:?}",
+                    visible_text(&self.agents.catalog_labels.session_name(session)),
                     mode
                 ));
                 if inspector::Tab::from_view(*mode).is_some() {
@@ -4222,51 +4259,25 @@ impl Workspace {
             "SESSIONS",
         )];
         entries.extend(catalog.sessions.iter().map(|row| {
-            let project = command_center::project(row);
-            let native = row
-                .native_context
-                .as_deref()
-                .map_or_else(String::new, |context| {
-                    [
-                        context.agent_name.as_deref(),
-                        context.agent_role.as_deref(),
-                        context.agent_path.as_deref(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .filter(|value| !value.trim().is_empty())
-                    .map(visible_text)
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-                });
-            let mut detail = format!(
-                "{} · {}",
-                command_center::provider(row),
-                visible_text(project)
-            );
-            if !native.is_empty() {
-                detail.push_str(" · ");
-                detail.push_str(&native);
-            }
-            if let Some(worker) = row.worker_id.as_deref().filter(|id| !id.trim().is_empty()) {
-                detail.push_str(" · worker ");
-                detail.push_str(&visible_text(worker));
-            }
-            detail.push_str(&format!(
-                " · {} · {}",
-                visible_text(&row.harness_id),
-                visible_text(&row.session_id)
-            ));
             palette::Entry::command(
-                format!("session|{}|{}", row.harness_id, row.session_id),
-                command_center::name(row).to_string(),
-                detail,
+                session_choice_key(row),
+                self.agents.catalog_labels.session_name(row).into_owned(),
+                format!(
+                    "{} · {}",
+                    command_center::provider(row),
+                    visible_text(command_center::project(row)),
+                ),
                 "SESSIONS",
             )
         }));
         self.palette.open_sessions(entries);
-        if let Some((source, id)) = &self.agents.session_scope {
-            self.palette.select_key(&format!("session|{source}|{id}"));
+        if let Some(scope) = &self.agents.session_scope
+            && let Some(row) = catalog
+                .sessions
+                .iter()
+                .find(|row| session_key(row) == *scope)
+        {
+            self.palette.select_key(&session_choice_key(row));
         }
         self.message = None;
     }
@@ -4281,24 +4292,17 @@ impl Workspace {
                 Some("Session scope cleared · showing all sessions in this time scope".into());
             return;
         }
-        let mut parts = choice.splitn(3, '|');
-        let (Some("session"), Some(source), Some(id)) = (parts.next(), parts.next(), parts.next())
-        else {
-            self.message = Some("That session choice is not valid".into());
-            return;
-        };
-        let identity = (source.to_owned(), id.to_owned());
-        let exists = self.agents.catalog.as_ref().is_some_and(|catalog| {
+        let Some(row) = self.agents.catalog.as_ref().and_then(|catalog| {
             catalog
                 .sessions
                 .iter()
-                .any(|row| session_key(row) == identity)
-        });
-        if !exists {
+                .find(|row| session_choice_key(row) == choice)
+        }) else {
             self.message =
                 Some("That session is no longer available. Choose another session.".into());
             return;
-        }
+        };
+        let identity = session_key(row);
         self.agents.session_scope = Some(identity.clone());
         self.agents.subtree_scope = false;
         self.agents.apply_filters(Some(&identity));
@@ -4315,7 +4319,7 @@ impl Workspace {
                 "Session scope · {}",
                 self.agents
                     .current()
-                    .map(|row| visible_text(&command_center::name(row)))
+                    .map(|row| visible_text(&self.agents.catalog_labels.session_name(row)))
                     .unwrap_or_else(|| "selected session".into())
             ));
         }
@@ -5144,7 +5148,7 @@ fn pending_evidence_titles(selection: &HistorySelection) -> Option<(&'static str
 }
 
 struct ReviewEditView<'a> {
-    session: &'a RecordedSession,
+    owner_label: &'a str,
     entries: &'a [OperationDetailEntry],
     older: bool,
     newer: bool,
@@ -5164,18 +5168,7 @@ fn draw_review_edits(frame: &mut Frame, view: ReviewEditView<'_>, selection: &mu
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(" Review file edits").style(heading_style()),
-            Line::from(format!(
-                " Source  {}",
-                visible_text(&view.session.harness_id)
-            )),
-            Line::from(format!(
-                " Session  {}",
-                visible_text(&view.session.session_id)
-            )),
-            Line::from(format!(
-                " Evidence {} · Snapshot {}",
-                view.session.review_version.receipt_sequence, view.session.snapshot_id,
-            )),
+            Line::from(format!(" {}", visible_text(view.owner_label))),
         ]),
         context,
     );
@@ -5192,14 +5185,12 @@ fn draw_review_edits(frame: &mut Frame, view: ReviewEditView<'_>, selection: &mu
         );
     } else {
         frame.render_stateful_widget(
-            List::new(view.entries.iter().map(|entry| {
-                ListItem::new(format!(
-                    "{} · rev {}",
-                    visible_text(&entry.label),
-                    entry.revision
-                ))
-            }))
-            .block(panel(" Codex file edits "))
+            List::new(
+                view.entries
+                    .iter()
+                    .map(|entry| ListItem::new(visible_text(&entry.label))),
+            )
+            .block(panel(" Recorded file edits "))
             .highlight_symbol("› ")
             .highlight_style(selection_style()),
             list,
@@ -5211,18 +5202,8 @@ fn draw_review_edits(frame: &mut Frame, view: ReviewEditView<'_>, selection: &mu
         .and_then(|index| view.entries.get(index))
     {
         frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(format!(
-                    " Main worker · Turn {}",
-                    visible_text(&entry.turn_id)
-                )),
-                Line::from(format!(" Operation {}", visible_text(&entry.operation_id))),
-                Line::from(format!(
-                    " Event {} · rev {}",
-                    visible_text(&entry.event_id),
-                    entry.revision
-                )),
-            ]),
+            Paragraph::new(format!(" Selected edit · {}", visible_text(&entry.label)))
+                .wrap(Wrap { trim: true }),
             receipt,
         );
     }
@@ -5257,6 +5238,29 @@ fn draw_review_edits(frame: &mut Frame, view: ReviewEditView<'_>, selection: &mu
     );
 }
 
+// The chooser still matches against its original query/key. Only the search
+// field changes when showing that query would disclose a private reference.
+fn private_session_query(workspace: &Workspace) -> bool {
+    if workspace.palette.kind() != Some(palette::Kind::Sessions) {
+        return false;
+    }
+    let query = workspace.palette.query().trim();
+    !query.is_empty()
+        && (has_opaque_reference(query)
+            || workspace.agents.catalog.as_ref().is_some_and(|catalog| {
+                query.split_whitespace().any(|word| {
+                    catalog.sessions.iter().any(|row| {
+                        word.eq_ignore_ascii_case(&row.session_id)
+                            || word.eq_ignore_ascii_case(&row.harness_id)
+                            || row
+                                .worker_id
+                                .as_ref()
+                                .is_some_and(|id| word.eq_ignore_ascii_case(id))
+                    })
+                })
+            }))
+}
+
 fn draw_workspace(frame: &mut Frame, workspace: &mut Workspace) {
     workspace.pointer.clear_frame();
     draw_workspace_base(frame, workspace);
@@ -5266,7 +5270,9 @@ fn draw_workspace(frame: &mut Frame, workspace: &mut Workspace) {
     if workspace.help.is_open() {
         workspace.help.draw(frame);
     } else if workspace.palette.is_open() {
-        workspace.palette.draw(frame);
+        workspace
+            .palette
+            .draw_with_query_visibility(frame, private_session_query(workspace));
     }
 }
 
@@ -5315,6 +5321,17 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
         return;
     }
     if let Some(navigator) = &mut workspace.prompt_nav {
+        let scope = navigator.scope();
+        if scope.worker.is_some() {
+            navigator.set_owner_label(workspace.agents.catalog_labels.request_context(
+                &WorkAnchor {
+                    source: scope.source.clone(),
+                    session: scope.session.clone(),
+                    worker: scope.worker.clone(),
+                    turn: None,
+                },
+            ));
+        }
         if let Some(HistoryView {
             selection: HistorySelection::Session(session, _),
             ..
@@ -5330,8 +5347,11 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 area,
                 session,
                 navigator,
-                workspace.pending.is_some(),
-                workspace.message.as_deref(),
+                inspector::Presentation {
+                    labels: &workspace.agents.catalog_labels,
+                    pending: workspace.pending.is_some(),
+                    message: workspace.message.as_deref(),
+                },
                 &mut workspace.pointer,
             );
         } else {
@@ -5476,7 +5496,11 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 draw_review_edits(
                     frame,
                     ReviewEditView {
-                        session,
+                        owner_label: &format!(
+                            "{} · {}",
+                            session.provider_label(),
+                            workspace.agents.catalog_labels.session_name(session),
+                        ),
                         entries: &view.page.operation_details,
                         older: view.page.ui.older_cursor().is_some(),
                         newer: !view.newer.is_empty(),
@@ -5541,8 +5565,11 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 area,
                 view,
                 tab,
-                workspace.pending.is_some(),
-                workspace.message.as_deref(),
+                inspector::Presentation {
+                    labels: &workspace.agents.catalog_labels,
+                    pending: workspace.pending.is_some(),
+                    message: workspace.message.as_deref(),
+                },
                 &mut workspace.pointer,
             );
             if focus == Some(keymap::Focus::HistorySearch) {
@@ -5593,7 +5620,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(nav);
             let heading = match &view.selection {
                 HistorySelection::Session(session, SessionView::Mcp) => {
-                    let selected_name = session.display_name();
+                    let selected_name = workspace.agents.catalog_labels.session_name(session);
                     let parent_name = session.parent_session_id.as_deref().map(|parent_id| {
                         workspace
                             .agents
@@ -5603,10 +5630,19 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                                 catalog.sessions.iter().find(|candidate| {
                                     candidate.harness_id == session.harness_id
                                         && candidate.session_id == parent_id
+                                        && candidate.worker_id.is_none()
                                 })
                             })
-                            .map(RecordedSession::display_name)
-                            .map_or_else(|| parent_id.to_owned(), |name| name.into_owned())
+                            .map_or_else(
+                                || "Parent session".into(),
+                                |parent| {
+                                    workspace
+                                        .agents
+                                        .catalog_labels
+                                        .session_name(parent)
+                                        .into_owned()
+                                },
+                            )
                     });
                     let child_count = workspace.agents.catalog.as_ref().map_or(0, |catalog| {
                         catalog
@@ -6352,7 +6388,11 @@ mod tests {
     #[test]
     fn review_session_edits_keep_the_pinned_occurrence_and_return_to_decisions() {
         let (sender, requests) = mpsc::channel();
-        let mut session = session("harness.codex.fixture", "selected", "completed", None);
+        let private_session = "b47a20e9-408a-403a-a897-e223c73d823d";
+        let digest = "5c92e17add8a01f63d957b32b5cd8240f898fb3231af8157bf45126a99caa13e";
+        let authored_path = "src/67db5441-ef46-48ba-98de-d9cee5fd79f9.rs";
+        let mut session = session("harness.codex.fixture", private_session, "completed", None);
+        session.task_title = Some("Route cleanup".into());
         session.history_identity = Some("review-history".into());
         let pane = ExtensionId::parse("app.session-review").unwrap();
         let mut review = empty_history_page();
@@ -6402,7 +6442,8 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(rendered.contains("No eligible edits in this range"));
-        assert!(rendered.contains("Evidence 7 · Snapshot 9") && rendered.contains("] older"));
+        assert!(rendered.contains("Route cleanup") && rendered.contains("] older"));
+        assert!(!rendered.contains(private_session) && !rendered.contains("Snapshot 9"));
         press(&mut workspace, &sender, KeyCode::Char(']'));
         assert!(matches!(requests.try_recv(), Ok(WorkspaceRequest::History {
             selection: HistorySelection::ReviewEdits(row), before: Some(before), ..
@@ -6421,8 +6462,8 @@ mod tests {
                 turn_id: turn.into(),
                 event_id: event.into(),
                 revision,
-                operation_id: "same-operation".into(),
-                label: "One file changed".into(),
+                operation_id: digest.into(),
+                label: authored_path.into(),
             })
             .collect();
         workspace.finish(Ok(WorkspaceResponse::History(page)));
@@ -6434,7 +6475,21 @@ mod tests {
             && entry.operation.revision == 2 && entry.operation.source_id == session.harness_id
             && entry.operation.session_id == session.session_id && entry.snapshot_id == session.snapshot_id
             && Some(&entry.history_identity) == session.history_identity.as_ref()));
-        workspace.finish(Err("No current edit approval".into()));
+        workspace.finish(Err(format!(
+            "Could not read {private_session} · digest {digest}"
+        )));
+        terminal
+            .draw(|frame| draw_workspace(frame, &mut workspace))
+            .unwrap();
+        let rendered = terminal.backend().to_string();
+        assert!(rendered.contains(authored_path), "{rendered}");
+        assert!(
+            rendered.contains("Could not load the selected history"),
+            "{rendered}"
+        );
+        for private in [private_session, digest, &digest[..8], "turn-a", "edit-a"] {
+            assert!(!rendered.contains(private), "{rendered}");
+        }
         assert_eq!(
             workspace
                 .history
@@ -9706,7 +9761,8 @@ mod tests {
 
     #[test]
     fn session_chooser_searches_worker_identity_and_stays_usable_at_the_floor() {
-        let mut first = session("harness.codex", "session-a", "running", None);
+        let private_session = "b47a20e9-408a-403a-a897-e223c73d823d";
+        let mut first = session("harness.codex", private_session, "running", None);
         first.task_title = Some("Payments API".into());
         first.project_path = Some("/work/payments-api".into());
         first.project_origin = Some(ProjectOrigin::OperatorTaskWorkspace);
@@ -9732,7 +9788,7 @@ mod tests {
         }
         assert_eq!(
             workspace.palette.selected().map(|entry| entry.key.clone()),
-            Some("session|harness.claude|session-b".into())
+            Some(session_choice_key(&second))
         );
         workspace.key(&sender, ctrl(KeyCode::Char('a')));
         for ch in "worker-9f2a".chars() {
@@ -9740,7 +9796,15 @@ mod tests {
         }
         assert_eq!(
             workspace.palette.selected().map(|entry| entry.key.clone()),
-            Some("session|harness.codex|session-a".into())
+            Some(session_choice_key(&first))
+        );
+        workspace.key(&sender, ctrl(KeyCode::Char('a')));
+        for ch in private_session.chars() {
+            press(&mut workspace, &sender, KeyCode::Char(ch));
+        }
+        assert_eq!(
+            workspace.palette.selected().unwrap().key,
+            session_choice_key(&first)
         );
         let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
         terminal
@@ -9755,11 +9819,12 @@ mod tests {
             .collect();
         assert!(text.contains("Choose agent session"), "{text}");
         assert!(text.contains("Payments API"), "{text}");
+        assert!(text.contains("[private reference]"), "{text}");
+        for private in [private_session, "worker-9f2a", "harness.codex"] {
+            assert!(!text.contains(private), "{text}");
+        }
         assert!(!press(&mut workspace, &sender, KeyCode::Enter));
-        assert_eq!(
-            workspace.agents.session_scope,
-            Some(("harness.codex".into(), "session-a".into()))
-        );
+        assert_eq!(workspace.agents.session_scope, Some(session_key(&first)));
         assert_eq!(workspace.agents.current(), Some(&first));
 
         // An empty result stays open and clear/cancel work at 60x18.
@@ -9787,10 +9852,7 @@ mod tests {
         assert!(workspace.palette.query().is_empty());
         assert!(!press(&mut workspace, &sender, KeyCode::Esc));
         assert!(!workspace.palette.is_open());
-        assert_eq!(
-            workspace.agents.session_scope,
-            Some(("harness.codex".into(), "session-a".into()))
-        );
+        assert_eq!(workspace.agents.session_scope, Some(session_key(&first)));
     }
 
     #[test]

@@ -672,6 +672,7 @@ struct PromptChooser {
 
 pub(crate) struct PromptNavigator {
     scope: PromptScope,
+    owner_label: Option<String>,
     requests: Vec<PromptRequest>,
     selected: usize,
     focus: PromptFocus,
@@ -705,6 +706,7 @@ impl PromptNavigator {
         };
         Self {
             scope,
+            owner_label: None,
             requests: Vec::new(),
             selected: 0,
             focus,
@@ -903,12 +905,16 @@ impl PromptNavigator {
 
     pub(crate) fn deny(&mut self, reason: impl Into<String>) {
         self.loading_older = false;
-        self.status = PromptStatus::Denied(reason.into());
+        self.status =
+            PromptStatus::Denied(public_diagnostic(reason.into(), "Prompt access was denied"));
     }
 
     pub(crate) fn unavailable(&mut self, reason: impl Into<String>) {
         self.loading_older = false;
-        self.status = PromptStatus::Unavailable(reason.into());
+        self.status = PromptStatus::Unavailable(public_diagnostic(
+            reason.into(),
+            "The prompt source is unavailable",
+        ));
     }
 
     pub(crate) fn capture_disabled(&mut self) {
@@ -924,16 +930,29 @@ impl PromptNavigator {
     }
 
     pub(crate) fn out_of_scope(&mut self, reason: impl Into<String>) {
-        self.status = PromptStatus::OutOfScope(reason.into());
+        self.status = PromptStatus::OutOfScope(public_diagnostic(
+            reason.into(),
+            "The request scope did not match",
+        ));
     }
 
     pub(crate) fn stale(&mut self, reason: impl Into<String>) {
         self.loading_older = false;
-        self.status = PromptStatus::Stale(reason.into());
+        self.status = PromptStatus::Stale(public_diagnostic(
+            reason.into(),
+            "Reopen Prompts to refresh the source",
+        ));
     }
 
     pub(crate) fn fail(&mut self, reason: impl Into<String>) {
-        self.status = PromptStatus::Error(reason.into());
+        self.status = PromptStatus::Error(public_diagnostic(
+            reason.into(),
+            "The reader could not load this page",
+        ));
+    }
+
+    pub(super) fn set_owner_label(&mut self, label: String) {
+        self.owner_label = Some(label);
     }
 
     /// Disclosure shown next to the navigator, separate from the loaded status.
@@ -944,11 +963,13 @@ impl PromptNavigator {
         if self.scope.capture == PromptCapture::MetadataOnly {
             return Some("Metadata only · captured text is unavailable for this source.".into());
         }
-        self.scope.worker.as_deref().map(|worker| {
-            let mut disclosure = format!(
-                "Worker-scoped · exact worker {} · main-session requests are not included.",
-                visible_text(worker)
-            );
+        self.scope.worker.as_ref().map(|_| {
+            let mut disclosure = String::from("Worker-scoped · ");
+            if let Some(label) = &self.owner_label {
+                disclosure.push_str(&visible_text(label));
+                disclosure.push_str(" · ");
+            }
+            disclosure.push_str("main-session requests are not included.");
             if self.scope.main_session.is_some() {
                 disclosure.push_str(" m Main session");
             }
@@ -1317,7 +1338,10 @@ impl PromptNavigator {
 
     pub(crate) fn fail_read(&mut self, reason: String) {
         self.reading = false;
-        self.read_error = Some(reason);
+        self.read_error = Some(public_diagnostic(
+            reason,
+            "The reader could not open this prompt",
+        ));
     }
 
     pub(crate) fn reader(&mut self) -> Option<&mut PromptScreen> {
@@ -1937,6 +1961,7 @@ mod tests {
         assert!(worker.accept_page(token, Vec::new(), PromptPageMeta::default()));
         let rendered = draw(&mut worker, 120, 32);
         assert!(rendered.contains("Worker-scoped"));
+        assert!(!rendered.contains("exact-worker"));
         assert!(rendered.contains("main-session requests are not included"));
     }
 
@@ -2312,9 +2337,11 @@ mod tests {
                 limited: false,
             },
         ));
+        navigator.set_owner_label("Kiro · Release notes › Changelog".into());
         let disclosure = navigator.disclosure().unwrap();
         assert!(disclosure.contains("Worker-scoped"));
-        assert!(disclosure.contains("worker-a"));
+        assert!(disclosure.contains("Kiro · Release notes › Changelog"));
+        assert!(!disclosure.contains("worker-a"));
         assert!(disclosure.contains("main-session requests are not included"));
         assert_eq!(
             navigator

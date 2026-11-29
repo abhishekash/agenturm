@@ -114,11 +114,7 @@ fn operation_detail(row: &Observation) -> Option<OperationDetailEntry> {
         event_id: row.event_id.clone(),
         revision: row.revision,
         operation_id: operation.clone(),
-        label: format!(
-            "{label} · {} · turn {}",
-            operation.chars().take(8).collect::<String>(),
-            turn.chars().take(8).collect::<String>()
-        ),
+        label,
     })
 }
 
@@ -147,7 +143,7 @@ pub(super) fn review_edits(
     for _ in 0..4 {
         let retained = store
             .query_observations(&query)
-            .map_err(|error| format!("Read Review edits failed: {error}"))?;
+            .map_err(|_| "Review edits are unavailable from the selected history")?;
         if retained.snapshot_id != session.snapshot_id
             || retained.observations.len() > query.limit
             || retained.observations.iter().any(|row| {
@@ -195,32 +191,17 @@ fn is_turn_end(state: &str) -> bool {
 }
 
 pub(super) fn turn_page(mut snapshot: Snapshot, turn: &RecordedTurn) -> HistoryPage {
-    let mut rows = vec![
-        MetricRow {
-            label: "Source".into(),
-            value: turn.harness_id.clone(),
-        },
-        MetricRow {
-            label: "Session".into(),
-            value: turn.session_id.clone(),
-        },
-        MetricRow {
-            label: "Turn".into(),
-            value: turn.turn_id.clone(),
-        },
-    ];
-    if let Some(worker) = &turn.worker_id {
-        rows.push(MetricRow {
-            label: "Worker".into(),
-            value: worker.clone(),
-        });
-    }
+    let mut rows = vec![MetricRow {
+        label: "Turn owner".into(),
+        value: if turn.worker_id.is_some() {
+            "Worker"
+        } else {
+            "Main agent"
+        }
+        .into(),
+    }];
     rows.extend(snapshot.observations.iter().rev().map(|row| {
         let (label, value) = crate::session_evidence::describe_observation(&row.kind);
-        let value = match row.identity.operation_id.as_deref() {
-            Some(operation) => format!("{value} · operation {operation}"),
-            None => value,
-        };
         MetricRow {
             label: label.into(),
             value,
@@ -623,8 +604,13 @@ mod tests {
         let pane = &page.snapshot.panes[&ExtensionId::parse("app.turn-activity").unwrap()];
         assert!(pane.rows.iter().any(|row| {
             row.label == "Pull request raised"
-                && row.value == "https://github.com/owner/repo/pull/16 · operation create-call"
+                && row.value == "https://github.com/owner/repo/pull/16"
         }));
+        assert!(
+            pane.rows
+                .iter()
+                .all(|row| !row.value.contains("create-call"))
+        );
         drop(writer);
         drop(store);
         fs::remove_dir_all(directory).unwrap();

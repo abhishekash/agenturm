@@ -97,15 +97,25 @@ impl Tab {
     }
 }
 
+pub(super) struct Presentation<'a> {
+    pub labels: &'a command_center::CatalogLabels,
+    pub pending: bool,
+    pub message: Option<&'a str>,
+}
+
 pub(super) fn draw(
     frame: &mut Frame,
     area: Rect,
     view: &mut HistoryView,
     tab: Tab,
-    pending: bool,
-    message: Option<&str>,
+    presentation: Presentation<'_>,
     pointer: &mut Pointer,
 ) {
+    let Presentation {
+        labels,
+        pending,
+        message,
+    } = presentation;
     let HistorySelection::Session(session, mode) = &view.selection else {
         return;
     };
@@ -127,7 +137,7 @@ pub(super) fn draw(
     ])
     .areas(area);
 
-    draw_header(frame, head, session);
+    draw_header(frame, head, session, labels);
     draw_tabs(frame, tabs, tab, Some(pointer));
 
     let ui = &page.ui;
@@ -191,10 +201,14 @@ pub(super) fn draw_prompts(
     area: Rect,
     session: &RecordedSession,
     navigator: &mut super::prompt::PromptNavigator,
-    pending: bool,
-    message: Option<&str>,
+    presentation: Presentation<'_>,
     pointer: &mut Pointer,
 ) {
+    let Presentation {
+        labels,
+        pending,
+        message,
+    } = presentation;
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         frame.render_widget(
             Paragraph::new("Terminal too small · widen the window to inspect Agenturm")
@@ -211,7 +225,7 @@ pub(super) fn draw_prompts(
         Constraint::Length(3),
     ])
     .areas(area);
-    draw_header(frame, head, session);
+    draw_header(frame, head, session, labels);
     navigator.set_layout(area.width);
     let browsing = navigator.section_navigation_available();
     draw_tabs(frame, tabs, Tab::Prompts, browsing.then_some(pointer));
@@ -236,20 +250,22 @@ pub(super) fn draw_prompts(
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), footer);
 }
 
-fn draw_header(frame: &mut Frame, head: Rect, session: &RecordedSession) {
-    let name = visible_text(&command_center::name(session));
+fn draw_header(
+    frame: &mut Frame,
+    head: Rect,
+    session: &RecordedSession,
+    labels: &command_center::CatalogLabels,
+) {
+    let name = visible_text(&labels.session_name(session));
     let project = project_label(session);
     let state_label = session.state.as_deref().unwrap_or("unknown");
-    let mut context = format!(
+    let context = format!(
         " {} · {} · recorded {} · {}",
         visible_text(session.provider_label()),
         visible_text(&project),
         visible_text(state_label),
         age(session.updated_at_unix_ns),
     );
-    if let Some(worker) = session.worker_id.as_deref() {
-        context.push_str(&format!(" · worker {}", visible_text(worker)));
-    }
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(

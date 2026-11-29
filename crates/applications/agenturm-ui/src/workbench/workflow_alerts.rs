@@ -9,7 +9,7 @@ use agenturm_kernel::workflow_alerts::{
 const SPEC: EvidenceSpec = EvidenceSpec {
     title: "Workflow incidents",
     inspector: "Selected incident",
-    columns: &[("Incident", 3), ("Session", 5), ("Delivery", 3)],
+    columns: &[("Incident", 3), ("Owner", 5), ("Delivery", 3)],
     empty: "No incidents established by this history page.",
 };
 
@@ -20,6 +20,7 @@ pub(super) struct Alerts {
     inbox: Box<WorkflowAlertInbox>,
     selected: Option<usize>,
     detail: Option<Inspection>,
+    technical_details: bool,
     scroll_bounds: (usize, usize),
     notice: Option<&'static str>,
     include_older_completions: bool,
@@ -31,6 +32,7 @@ impl Alerts {
             inbox,
             selected: None,
             detail: None,
+            technical_details: false,
             scroll_bounds: (1, 0),
             notice: None,
             include_older_completions: false,
@@ -56,6 +58,7 @@ impl Alerts {
             });
         if selected.is_none() {
             self.detail = None;
+            self.technical_details = false;
         }
         self.notice = if !same_history && !inbox.page.alerts.is_empty() {
             Some("Incident history changed · showing the latest page")
@@ -119,11 +122,20 @@ impl Alerts {
 
     pub(super) fn key(&mut self, code: KeyCode) -> WorkInput {
         if let Some(detail) = &mut self.detail {
-            if code == KeyCode::Esc {
-                self.detail = None;
-            } else {
-                let (page, limit) = self.scroll_bounds;
-                detail.key(code, page, limit);
+            match code {
+                KeyCode::Esc if self.technical_details => {
+                    self.technical_details = false;
+                    *detail = Inspection::default();
+                }
+                KeyCode::Esc => self.detail = None,
+                KeyCode::Char('d') => {
+                    self.technical_details = !self.technical_details;
+                    *detail = Inspection::default();
+                }
+                _ => {
+                    let (page, limit) = self.scroll_bounds;
+                    detail.key(code, page, limit);
+                }
             }
             return WorkInput::None;
         }
@@ -152,7 +164,7 @@ impl Alerts {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.selected = visible.get(position.saturating_sub(1)).copied()
             }
-            KeyCode::Enter => self.detail = self.table().open_inspection(position),
+            KeyCode::Enter => self.detail = Some(Inspection::default()),
             _ => {}
         }
         WorkInput::None
@@ -162,8 +174,11 @@ impl Alerts {
         self.detail.is_some()
     }
 
-    fn table(&self) -> EvidenceTable {
+    fn table(&self, labels: &command_center::CatalogLabels) -> EvidenceTable {
         let mut spec = SPEC;
+        if self.technical_details {
+            spec.inspector = "Technical Details";
+        }
         if self.inbox.page.partial {
             spec.title = "Workflow incidents · partial";
             spec.empty = "No incidents established in available evidence. Coverage is partial.";
@@ -184,20 +199,15 @@ impl Alerts {
                     .delivery(alert)
                     .map_or("Unrecorded", |delivery| delivery_label(delivery.state));
                 let label = kind(&alert.kind);
+                let owner = labels.request_context(&WorkAnchor {
+                    source: alert.scope.source_id.as_str().to_owned(),
+                    session: alert.scope.session_id.clone(),
+                    worker: alert.scope.worker_id.clone(),
+                    turn: Some(alert.scope.turn_id.clone()),
+                });
                 let mut details = vec![
-                    value("Observed owner", observed_owner(alert)),
+                    value("Observed owner", &owner),
                     value("Incident", label),
-                    value("Source", alert.scope.source_id.as_str()),
-                    value("Session", &alert.scope.session_id),
-                    value("Turn", &alert.scope.turn_id),
-                    value("Worker", alert.scope.worker_id.as_deref().unwrap_or("Main")),
-                    value(
-                        "Evidence",
-                        format!(
-                            "{} · revision {}",
-                            alert.evidence.event_id, alert.evidence.revision
-                        ),
-                    ),
                     value(
                         "Coverage",
                         match alert.coverage {
@@ -234,12 +244,21 @@ impl Alerts {
                 if let Some(threshold) = alert.threshold {
                     details.push(value("Threshold", amount(&alert.kind, threshold)));
                 }
+                if self.technical_details {
+                    details.splice(
+                        1..1,
+                        [
+                            value("Source", alert.scope.source_id.as_str()),
+                            value("Session", &alert.scope.session_id),
+                            value("Turn", &alert.scope.turn_id),
+                            value("Worker", alert.scope.worker_id.as_deref().unwrap_or("Main")),
+                            value("Evidence event", &alert.evidence.event_id),
+                            value("Evidence revision", alert.evidence.revision.to_string()),
+                        ],
+                    );
+                }
                 EvidenceRow {
-                    cells: vec![
-                        label.into(),
-                        alert.scope.session_id.clone(),
-                        delivery.into(),
-                    ],
+                    cells: vec![label.into(), owner, delivery.into()],
                     details,
                 }
             })
@@ -259,7 +278,13 @@ impl Alerts {
         table
     }
 
-    pub(super) fn draw(&mut self, frame: &mut Frame, pending: bool, status: Option<&str>) {
+    pub(super) fn draw(
+        &mut self,
+        frame: &mut Frame,
+        pending: bool,
+        status: Option<&str>,
+        labels: &command_center::CatalogLabels,
+    ) {
         let status = status.or(self.notice);
         let [header, body, foot] = Layout::vertical([
             Constraint::Length(1),
@@ -267,7 +292,7 @@ impl Alerts {
             Constraint::Length(3),
         ])
         .areas(frame.area());
-        let table = self.table();
+        let table = self.table(labels);
         frame.render_widget(
             Paragraph::new(format!(" Agenturm / {}", table.spec.title)).style(heading_style()),
             header,
@@ -283,7 +308,11 @@ impl Alerts {
             self.scroll_bounds = (page, limit);
             detail.clamp(limit);
             table.draw_expanded(frame, body, index, detail);
-            "↑↓ scroll · PgUp/PgDn · Esc incidents"
+            if self.technical_details {
+                "↑↓ scroll · PgUp/PgDn · Esc incident detail"
+            } else {
+                "↑↓ scroll · PgUp/PgDn · d Details · Esc incidents"
+            }
         } else {
             table.draw(frame, body, index);
             if self.retry().is_some() {
@@ -302,19 +331,6 @@ impl Alerts {
         };
         draw_footer(frame, foot, keys, pending, status);
     }
-}
-
-fn observed_owner(alert: &WorkflowAlert) -> String {
-    let owner = match alert.scope.worker_id.as_deref() {
-        Some(worker) => format!("worker {worker} · session {}", alert.scope.session_id),
-        None => format!("main session {}", alert.scope.session_id),
-    };
-    format!(
-        "{} · {} · turn {}",
-        alert.scope.source_id.as_str(),
-        owner,
-        alert.scope.turn_id
-    )
 }
 
 fn approval_state(value: &WorkflowAlertKind) -> &'static str {
@@ -378,13 +394,22 @@ mod tests {
     };
     use ratatui::{Terminal, backend::TestBackend};
 
+    fn draw(browser: &mut Alerts, frame: &mut Frame) {
+        browser.draw(
+            frame,
+            false,
+            None,
+            &command_center::CatalogLabels::default(),
+        );
+    }
+
     #[test]
     fn incidents_preserve_exact_scope_and_only_the_current_failed_delivery_can_retry() {
         let alert = |id: &str, worker: &str| WorkflowAlert {
             id: id.into(),
             scope: WorkflowAlertScope {
                 source_id: ExtensionId::parse("harness.codex.fixture").unwrap(),
-                session_id: "same-session".into(),
+                session_id: "f103bb8d-225e-42ca-a6fd-c46e60bafbd0".into(),
                 turn_id: "recorded-turn".into(),
                 worker_id: Some(worker.into()),
             },
@@ -400,7 +425,8 @@ mod tests {
             coverage: WorkflowAlertCoverage::ReportedLowerBound,
             quiet: false,
         };
-        let chosen = alert("chosen", "worker-a");
+        let mut chosen = alert("chosen", "worker-a");
+        chosen.evidence.event_id = "b73e99065809aee865a75e8a9d87356c".into();
         let sibling = alert("sibling", "worker-b");
         let exact_authority = WorkflowNotificationAuthority {
             history_identity: "exact-history".into(),
@@ -432,12 +458,13 @@ mod tests {
                 authority, key, expected_revision: 7, expected_attempt: 1,
             }) if authority == exact_authority && key == [8; 32]));
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal
-                .draw(|frame| browser.draw(frame, false, None))
-                .unwrap();
+            terminal.draw(|frame| draw(&mut browser, frame)).unwrap();
             let text = terminal.backend().to_string();
             assert!(text.contains("Workflow incidents · partial"));
             assert!(text.contains("USD threshold"));
+            assert!(text.contains("Codex worker"));
+            assert!(!text.contains(&chosen.scope.session_id));
+            assert!(!text.contains(&chosen.evidence.event_id));
             assert!(text.contains("T retry delivery"));
             assert!(
                 text.contains("h older"),
@@ -452,15 +479,38 @@ mod tests {
                 "default retry footer clipped at {width} columns: {text}"
             );
             browser.key(KeyCode::Enter);
-            terminal
-                .draw(|frame| browser.draw(frame, false, None))
-                .unwrap();
+            terminal.draw(|frame| draw(&mut browser, frame)).unwrap();
             let text = terminal.backend().to_string();
             assert!(text.contains("Observed owner"));
-            assert!(text.contains("worker worker-a"));
+            assert!(text.contains("Codex worker"));
             assert!(text.contains("Recorded approval state"));
+            assert!(text.contains("d Details"));
+            for identity in [
+                chosen.scope.source_id.as_str(),
+                chosen.scope.session_id.as_str(),
+                chosen.scope.turn_id.as_str(),
+                chosen.evidence.event_id.as_str(),
+                "worker-a",
+                "worker-b",
+            ] {
+                assert!(!text.contains(identity), "leaked {identity}: {text}");
+            }
+            browser.key(KeyCode::Char('d'));
+            terminal.draw(|frame| draw(&mut browser, frame)).unwrap();
+            let text = terminal.backend().to_string();
+            assert!(text.contains("Technical Details"));
+            assert!(text.contains(&chosen.scope.session_id));
+            assert!(text.contains(&chosen.evidence.event_id));
             assert!(text.contains("worker-a"));
             assert!(!text.contains("worker-b"));
+            browser.key(KeyCode::Esc);
+            terminal.draw(|frame| draw(&mut browser, frame)).unwrap();
+            assert!(
+                !terminal
+                    .backend()
+                    .to_string()
+                    .contains(&chosen.scope.session_id)
+            );
             browser.key(KeyCode::Esc);
             let mut updated = delivery.clone();
             updated.attempt = 2;
@@ -490,9 +540,7 @@ mod tests {
                 deliveries: vec![(chosen.id.clone(), delivery.clone())],
             }));
             assert_eq!(browser.selected_alert(), page.alerts.first());
-            terminal
-                .draw(|frame| browser.draw(frame, false, None))
-                .unwrap();
+            terminal.draw(|frame| draw(&mut browser, frame)).unwrap();
             assert!(
                 terminal
                     .backend()
@@ -608,7 +656,9 @@ mod tests {
         let mut browser = Alerts::new(fixture_inbox(alerts.clone()));
         browser.selected = Some(3);
         browser.key(KeyCode::Enter);
+        browser.key(KeyCode::Char('d'));
         assert!(browser.inspecting());
+        assert!(browser.technical_details);
 
         let mut reordered = alerts.clone();
         reordered.reverse();
@@ -617,12 +667,14 @@ mod tests {
         browser.apply(same_history);
         assert_eq!(browser.selected_alert(), Some(&chosen));
         assert!(browser.inspecting());
+        assert!(browser.technical_details);
 
         let mut other_history = fixture_inbox(reordered.clone());
         other_history.page.history_identity = "history-b".into();
         other_history.page.snapshot_id = 25.into();
         browser.apply(other_history);
         assert!(!browser.inspecting());
+        assert!(!browser.technical_details);
         assert_eq!(browser.selected_alert(), Some(&reordered[0]));
     }
 
@@ -677,9 +729,7 @@ mod tests {
         with_retry.key(KeyCode::Char('h'));
         for (width, height) in [(120, 32), (80, 24), (60, 18)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal
-                .draw(|frame| with_retry.draw(frame, false, None))
-                .unwrap();
+            terminal.draw(|frame| draw(&mut with_retry, frame)).unwrap();
             let text = terminal.backend().to_string();
             assert!(
                 text.contains("T retry delivery"),
@@ -707,7 +757,7 @@ mod tests {
         for (width, height) in [(120, 32), (80, 24), (60, 18)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
-                .draw(|frame| without_retry.draw(frame, false, None))
+                .draw(|frame| draw(&mut without_retry, frame))
                 .unwrap();
             let text = terminal.backend().to_string();
             assert!(
@@ -720,7 +770,7 @@ mod tests {
             );
             without_retry.key(KeyCode::Char('h'));
             terminal
-                .draw(|frame| without_retry.draw(frame, false, None))
+                .draw(|frame| draw(&mut without_retry, frame))
                 .unwrap();
             let text = terminal.backend().to_string();
             assert!(

@@ -1081,6 +1081,39 @@ fn command_center_labels_enrich_only_the_exact_owner_and_reject_machine_names() 
 }
 
 #[test]
+fn command_center_ordinary_views_do_not_echo_fixture_keys() {
+    let AttentionFixture {
+        mut catalog,
+        evidence,
+        ..
+    } = attention_fixture(AttentionVariant::Base);
+    let ObservationKind::FileChange(change) = &evidence[1].kind else {
+        panic!("expected a recorded edit")
+    };
+    let digest = &change.digest;
+    let billing = &mut catalog.sessions[0];
+    billing.pending_requests[0].owner.worker = Some(BILLING_SESSION.into());
+    billing.pending_requests[0].reason = digest.clone();
+    let web = &mut catalog.sessions[3];
+    web.state = Some("failed".into());
+    web.reason = Some(digest.clone());
+    let mut agents = AgentList {
+        flat: true,
+        grouping: command_center::Grouping::Source,
+        ..AgentList::default()
+    };
+    agents.update(catalog);
+    for (width, height) in [(120, 32), (80, 24), (60, 18)] {
+        let text = lines(&render(&mut agents, width, height, false, None)).join("\n");
+        for private in [BILLING_SOURCE, BILLING_SESSION, digest.as_str()] {
+            assert!(!text.contains(private), "{width}: {text}");
+        }
+        assert!(text.contains("Invoice rounding"), "{width}: {text}");
+        assert!(text.contains("Request open"), "{width}: {text}");
+    }
+}
+
+#[test]
 fn attention_demo_rows_name_codex_approval_kiro_input_and_quiet_activity() {
     // The legacy roster folds delegated workers. Use All agents' flat view
     // to check both requests without changing the fixture's recorded ancestry.

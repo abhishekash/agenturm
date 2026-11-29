@@ -460,10 +460,12 @@ impl Roster {
         for (position, row) in tasks.enumerate() {
             let key = group(row, agents.grouping);
             if previous != Some(key) {
-                let label = if agents.grouping == Grouping::Project {
-                    agents.catalog_labels.projects.get(key).map(String::as_str)
-                } else {
-                    None
+                let label = match agents.grouping {
+                    Grouping::Project => {
+                        agents.catalog_labels.projects.get(key).map(String::as_str)
+                    }
+                    Grouping::Source => Some(provider(row)),
+                    Grouping::None => None,
                 };
                 let label =
                     label.map_or_else(|| visible_text(key).into(), std::borrow::Cow::Borrowed);
@@ -730,8 +732,11 @@ pub(super) fn attention_context(row: &RecordedSession) -> Option<String> {
         labels.push(format!("{} open", row.pending_requests.len()));
     }
     labels.push(age(latest.timestamp));
-    if let Some(worker) = latest.owner.worker.as_deref() {
-        labels.push(format!("worker {}", visible_text(worker)));
+    if latest.owner.worker.is_some() && latest.owner.worker != row.worker_id {
+        labels.push(fallback_name(
+            legacy_provider_label(&latest.owner.source),
+            true,
+        ));
     }
     Some(labels.join(" · "))
 }
@@ -741,10 +746,8 @@ pub(crate) fn request_label(reason: &str) -> String {
         "Approval requested".into()
     } else if is_input_reason(reason) || reason == "input" || reason == "user_input" {
         "Input requested".into()
-    } else if reason.trim().is_empty() {
-        "Request open".into()
     } else {
-        display_reason(reason)
+        "Request open".into()
     }
 }
 
@@ -762,11 +765,7 @@ fn outcome_label(state: &str) -> Option<&'static str> {
 pub(super) fn outcome_context(row: &RecordedSession) -> Option<String> {
     let state = row.state.as_deref()?;
     let label = outcome_label(state)?;
-    let reason = row
-        .reason
-        .as_deref()
-        .filter(|reason| !reason.trim().is_empty())
-        .map(display_reason);
+    let reason = row.reason.as_deref().and_then(display_reason);
     Some(match (state, reason) {
         ("interrupted", None) => format!("{label} — inspect last activity"),
         (_, Some(reason)) => format!("{label} · {reason}"),
@@ -774,26 +773,24 @@ pub(super) fn outcome_context(row: &RecordedSession) -> Option<String> {
     })
 }
 
-fn display_reason(reason: &str) -> String {
-    match reason {
-        "codex_approval_request" | "native_approval_request" | "approval" => {
-            "Approval requested".into()
+fn display_reason(reason: &str) -> Option<&'static str> {
+    // Reason codes are machine metadata, not sentences to echo. Recognize
+    // legacy values only; the observed run state is enough for other sources.
+    Some(match reason {
+        "codex_approval_request" | "native_approval_request" | "approval" => "Approval requested",
+        "codex_user_input_request"
+        | "native_user_input_request"
+        | "kiro_interaction_pending"
+        | "input"
+        | "user_input" => "Input requested",
+        "cancelled" | "canceled" | "routine_cancellation" | "kiro_cancelled" => "Run cancelled",
+        "user_cancelled" => "User Cancelled",
+        "codex_task_aborted" | "codex_turn_aborted" | "pi_stop_aborted" => "Execution stopped",
+        "codex_task_failed" | "kiro_error" | "pi_stop_error" | "opencode_idle_failed" => {
+            "Execution reported an error"
         }
-        "codex_user_input_request" | "native_user_input_request" => "Input requested".into(),
-        "kiro_interaction_pending" | "input" | "user_input" => "Input requested".into(),
-        "cancelled" | "canceled" | "routine_cancellation" => "Run cancelled".into(),
-        value => value
-            .split('_')
-            .filter(|part| !part.is_empty())
-            .map(|part| {
-                let mut chars = part.chars();
-                chars.next().map_or_else(String::new, |first| {
-                    first.to_uppercase().collect::<String>() + chars.as_str()
-                })
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-    }
+        _ => return None,
+    })
 }
 
 pub(super) fn draw(

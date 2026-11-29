@@ -109,16 +109,13 @@ pub(super) fn execute(
                 request.format.as_str(),
                 request.directory.as_deref(),
             )?;
-            let mut scope = format!(
-                "{} / {}",
-                request.query.anchor.source, request.query.anchor.session
-            );
-            if let Some(turn) = &request.query.anchor.turn {
-                scope.push_str(&format!(" / turn {turn}"));
+            let mut scope = match (&request.query.anchor.worker, &request.query.anchor.turn) {
+                (Some(_), Some(_)) => "Selected worker turn",
+                (None, Some(_)) => "Selected turn",
+                (Some(_), None) => "Selected worker",
+                (None, None) => "Selected session",
             }
-            if let Some(worker) = &request.query.anchor.worker {
-                scope.push_str(&format!(" / worker {worker}"));
-            }
+            .to_owned();
             if let Some(directory) = &request.directory {
                 scope.push_str(&format!(" / exported to {directory}"));
             } else {
