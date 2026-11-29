@@ -272,10 +272,12 @@ fn start_notifier(claimed: usize, includes_alerts: bool) -> Notifier {
     };
 
     let body = if includes_alerts {
-        format!("{claimed} recorded attention item(s). Open Agenturm Workflow to inspect.")
+        let item = if claimed == 1 { "item" } else { "items" };
+        format!("Agenturm recorded {claimed} attention {item}. Open Workflow to inspect.")
     } else {
+        let request = if claimed == 1 { "request" } else { "requests" };
         format!(
-            "{claimed} recorded attention request(s). Open Agenturm to inspect and respond in your agent terminal."
+            "Agenturm recorded {claimed} attention {request}. Open Agenturm to inspect and respond in the agent terminal."
         )
     };
     match Command::new("notify-send")
