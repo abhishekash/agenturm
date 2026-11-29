@@ -102,12 +102,20 @@ impl Filter {
     }
 
     pub(super) fn matches<'a>(&self, fields: impl IntoIterator<Item = &'a str>) -> bool {
-        if !self.active() {
-            return true;
-        }
+        self.matcher().is_none_or(|matcher| matcher.matches(fields))
+    }
+
+    pub(super) fn matcher(&self) -> Option<Matcher> {
+        self.active().then(|| Matcher(self.query.to_lowercase()))
+    }
+}
+
+pub(super) struct Matcher(String);
+
+impl Matcher {
+    pub(super) fn matches<'a>(&self, fields: impl IntoIterator<Item = &'a str>) -> bool {
         let fields: Vec<_> = fields.into_iter().map(str::to_lowercase).collect();
-        self.query
-            .to_lowercase()
+        self.0
             .split_whitespace()
             .all(|word| fields.iter().any(|field| field.contains(word)))
     }

@@ -190,11 +190,15 @@ pub(super) fn draw(
         table.draw(frame, body, ui.selected_title().unwrap_or("Tools"));
         Some(table.key_hint().to_owned())
     } else if let Some(table) = ui.selected_evidence() {
-        let visible = ui.evidence_visible();
+        // The session inspector uses the page-filter empty state even when
+        // its evidence table has no rows before filtering.
+        let visible = ui
+            .evidence_visible()
+            .or_else(|| table.rows.is_empty().then_some(&[]));
         if let Some(inspection) = &ui.evidence_inspection {
-            table.draw_expanded_filtered(frame, body, Some(&visible), ui.scroll, inspection);
+            table.draw_expanded_filtered(frame, body, visible, ui.scroll, inspection);
         } else {
-            table.draw_with_inspector_filtered(frame, body, Some(&visible), ui.scroll, true);
+            table.draw_with_inspector_filtered(frame, body, visible, ui.scroll, true);
         }
         Some("↑↓ select · Enter inspect · / filter · Esc back".to_owned())
     } else {

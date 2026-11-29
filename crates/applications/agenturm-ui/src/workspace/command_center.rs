@@ -1,12 +1,15 @@
 //! Full-width task navigation; inspectors open through the normal history stack.
 use super::*;
+use ratatui::widgets::HighlightSpacing;
+use std::ops::Range;
 
-const FILTERS: [Filter; 5] = [
+const FILTERS: [Filter; 6] = [
     Filter::All,
     Filter::Attention,
     Filter::Active,
     Filter::Finished,
     Filter::Inactive,
+    Filter::ToReview,
 ];
 const COMMAND_CENTER_MIN_WIDTH: u16 = 60;
 const COMMAND_CENTER_MIN_HEIGHT: u16 = 18;
@@ -118,60 +121,34 @@ pub(super) fn name(row: &RecordedSession) -> std::borrow::Cow<'_, str> {
     label.into()
 }
 
-fn supporting_context(row: &RecordedSession, grouping: Grouping, duplicate: bool) -> String {
-    let has_specific_name = row
-        .task_title
-        .as_deref()
-        .is_some_and(|value| !value.trim().is_empty())
-        || row
-            .native_context
-            .as_deref()
-            .and_then(|context| context.agent_name.as_deref())
-            .is_some_and(|value| !value.trim().is_empty());
-    let mut parts = Vec::new();
-    if has_specific_name
-        && let Some(value) = row
-            .native_context
-            .as_deref()
-            .and_then(|context| context.agent_name.as_deref())
-            .filter(|value| !value.is_empty())
-        && name(row).as_ref() != value
-    {
-        parts.push(visible_text(value));
-    }
-    if row
-        .task_title
-        .as_deref()
-        .is_none_or(|value| value.trim().is_empty())
-        && let Some(activity) = row
-            .native_context
-            .as_deref()
-            .and_then(|context| context.last_activity.as_deref())
-            .filter(|value| !value.trim().is_empty())
-    {
-        parts.push(visible_text(activity));
-    }
-    if duplicate {
-        parts.push("Same name".into());
-    }
-    if has_specific_name
-        && let Some(value) = row
-            .native_context
-            .as_deref()
-            .and_then(|context| context.agent_role.as_deref())
-            .filter(|value| !value.is_empty())
-    {
-        parts.push(visible_text(value));
-    }
-    if has_specific_name && grouping != Grouping::Project && row.project_origin.is_some() {
-        let path = project(row);
-        let short = std::path::Path::new(path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(path);
-        parts.push(visible_text(short));
-    }
-    parts.join(" · ")
+fn supporting_parts(
+    row: &RecordedSession,
+    grouping: Grouping,
+    duplicate: bool,
+) -> impl Iterator<Item = &str> {
+    let context = row.native_context.as_deref();
+    let title = row.task_title.as_deref().filter(|v| !v.trim().is_empty());
+    let agent = context.and_then(|c| c.agent_name.as_deref());
+    let has_name = title.is_some() || agent.is_some_and(|v| !v.trim().is_empty());
+    [
+        agent.filter(|v| !v.is_empty() && title.is_some_and(|title| title != *v)),
+        context
+            .and_then(|c| c.last_activity.as_deref())
+            .filter(|v| title.is_none() && !v.trim().is_empty()),
+        duplicate.then_some("Same name"),
+        context
+            .and_then(|c| c.agent_role.as_deref())
+            .filter(|v| has_name && !v.is_empty()),
+        (has_name && grouping != Grouping::Project && row.project_origin.is_some()).then(|| {
+            let path = project(row);
+            std::path::Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(path)
+        }),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 pub(super) fn group(row: &RecordedSession, grouping: Grouping) -> &str {
@@ -182,13 +159,210 @@ pub(super) fn group(row: &RecordedSession, grouping: Grouping) -> &str {
     }
 }
 
+/// Catalog-wide presentation facts, independent of which tasks are visible.
+#[derive(Default)]
+pub(super) struct CatalogLabels {
+    projects: HashMap<String, String>,
+    mixed_providers: bool,
+}
+
+impl CatalogLabels {
+    pub(super) fn new(sessions: &[RecordedSession]) -> Self {
+        let paths: BTreeSet<_> = sessions.iter().map(project).collect();
+        let mut suffix_counts = HashMap::new();
+        for &path in &paths {
+            // Count distinct raw paths that equal the suffix or end in
+            // `/{suffix}`, just as the original disambiguation did.
+            for suffix in
+                std::iter::once(path).chain(path.match_indices('/').map(|(i, _)| &path[i + 1..]))
+            {
+                *suffix_counts.entry(suffix).or_insert(0usize) += 1;
+            }
+        }
+        let projects = paths
+            .into_iter()
+            .map(|path| {
+                let mut label = None;
+                if path != "No recorded project" {
+                    let parts = path
+                        .split('/')
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>();
+                    for depth in 1..=parts.len() {
+                        let suffix = parts[parts.len() - depth..].join("/");
+                        let own_suffix = path == suffix
+                            || path.strip_suffix(&suffix).is_some_and(|p| p.ends_with('/'));
+                        if suffix_counts.get(suffix.as_str()).copied().unwrap_or(0)
+                            == usize::from(own_suffix)
+                        {
+                            label = Some(visible_text(&suffix));
+                            break;
+                        }
+                    }
+                }
+                (path.to_owned(), label.unwrap_or_else(|| visible_text(path)))
+            })
+            .collect();
+        let mixed_providers = sessions.first().is_some_and(|first| {
+            let first = provider(first);
+            sessions.iter().any(|row| provider(row) != first)
+        });
+        Self {
+            projects,
+            mixed_providers,
+        }
+    }
+}
+
+#[derive(Default)]
+struct FilterCounts {
+    today: usize,
+    history: usize,
+    filters: [usize; FILTERS.len()],
+    errors: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Roster {
+    counts: FilterCounts,
+    rows: Vec<DisplayRow>,
+    /// Map selection in the task list to the display row, including headings.
+    task_rows: Vec<usize>,
+}
+
+enum DisplayRow {
+    Group(String),
+    Task {
+        position: usize,
+        duplicate: bool,
+        height: u16,
+    },
+    More,
+}
+
+impl DisplayRow {
+    fn height(&self) -> u16 {
+        match self {
+            Self::Task { height, .. } => *height,
+            _ => 1,
+        }
+    }
+}
+
+impl Roster {
+    /// Rebuild only when the roster inputs change, never on scroll or resize.
+    pub(super) fn new(agents: &AgentList) -> Self {
+        let mut roster = Self::default();
+        let Some(catalog) = &agents.catalog else {
+            return roster;
+        };
+        for row in &catalog.sessions {
+            if !agents.in_identity_scope(row) {
+                continue;
+            }
+            let today = TimeScope::Today.accepts(row, catalog.day_start_unix_ns);
+            roster.counts.today += usize::from(today);
+            roster.counts.history += 1;
+            if today || agents.time_scope == TimeScope::All {
+                for filter in FILTERS {
+                    roster.counts.filters[filter as usize] += usize::from(filter.accepts(row));
+                }
+                roster.counts.errors += usize::from(errors_only(row));
+            }
+        }
+        let tasks = agents
+            .visible
+            .iter()
+            .map(|item| &catalog.sessions[item.index]);
+        let mut groups = HashMap::new();
+        let mut titles = HashMap::new();
+        for row in tasks.clone() {
+            *groups.entry(group(row, agents.grouping)).or_insert(0usize) += 1;
+            if let Some(title) = &row.task_title {
+                *titles.entry(title.to_ascii_lowercase()).or_insert(0usize) += 1;
+            }
+        }
+        let mut previous = None;
+        for (position, row) in tasks.enumerate() {
+            let key = group(row, agents.grouping);
+            if previous != Some(key) {
+                let label = if agents.grouping == Grouping::Project {
+                    agents.catalog_labels.projects.get(key).map(String::as_str)
+                } else {
+                    None
+                };
+                let label =
+                    label.map_or_else(|| visible_text(key).into(), std::borrow::Cow::Borrowed);
+                roster
+                    .rows
+                    .push(DisplayRow::Group(format!(" {label} · {}", groups[key])));
+                previous = Some(key);
+            }
+            let duplicate = row
+                .task_title
+                .as_ref()
+                .is_some_and(|title| titles[&title.to_ascii_lowercase()] > 1);
+            let height = 1 + u16::from(
+                supporting_parts(row, agents.grouping, duplicate)
+                    .next()
+                    .is_some(),
+            );
+            roster.task_rows.push(roster.rows.len());
+            roster.rows.push(DisplayRow::Task {
+                position,
+                duplicate,
+                height,
+            });
+        }
+        if catalog.older.is_some() {
+            roster.rows.push(DisplayRow::More);
+        }
+        roster
+    }
+
+    /// Match Table's viewport: start at the retained offset, scroll just
+    /// enough to fit the selected row, and allow one partial bottom row.
+    /// A distant jump only inspects heights near the two viewport edges.
+    fn window(&self, offset: usize, selected: Option<usize>, capacity: u16) -> Range<usize> {
+        if self.rows.is_empty() {
+            return 0..0;
+        }
+        let mut start = offset.min(self.rows.len() - 1);
+        if let Some(selected) = selected {
+            start = start.min(selected);
+        }
+        let mut end = start;
+        let mut left = capacity;
+        for row in &self.rows[start..] {
+            if row.height() > left {
+                break;
+            }
+            left -= row.height();
+            end += 1;
+        }
+        if let Some(selected) = selected.filter(|&selected| selected >= end) {
+            let earliest = start;
+            end = selected + 1;
+            start = end;
+            left = capacity;
+            for row in self.rows[earliest..end].iter().rev() {
+                if row.height() > left {
+                    break;
+                }
+                left -= row.height();
+                start -= 1;
+            }
+        }
+        if left > 0 && end < self.rows.len() {
+            end += 1;
+        }
+        start..end
+    }
+}
+
 fn filter_lines(agents: &AgentList, width: u16) -> Vec<Line<'static>> {
     let loaded = agents.catalog.is_some();
-    let sessions = agents
-        .catalog
-        .as_ref()
-        .map(|catalog| catalog.sessions.as_slice())
-        .unwrap_or(&[]);
+    let counts = &agents.roster.counts;
     let count = |value: usize| {
         if loaded {
             value.to_string()
@@ -196,14 +370,6 @@ fn filter_lines(agents: &AgentList, width: u16) -> Vec<Line<'static>> {
             "—".to_owned()
         }
     };
-    let scoped = |row: &RecordedSession| agents.in_identity_scope(row);
-    let today = sessions
-        .iter()
-        .filter(|row| scoped(row))
-        .filter(|row| TimeScope::Today.accepts(row, agents.day_start()))
-        .count();
-    let history = sessions.iter().filter(|row| scoped(row)).count();
-    let in_time = |row: &RecordedSession| agents.in_session_scope(row);
     let mut time = Vec::new();
     let time_chip = |label: &str, value: String, active: bool| {
         (
@@ -221,12 +387,12 @@ fn filter_lines(agents: &AgentList, width: u16) -> Vec<Line<'static>> {
     };
     time.push(time_chip(
         "T Today",
-        count(today),
+        count(counts.today),
         agents.time_scope == TimeScope::Today,
     ));
     time.push(time_chip(
         "O History",
-        count(history),
+        count(counts.history),
         agents.time_scope == TimeScope::All,
     ));
     let mut spans = Vec::new();
@@ -246,17 +412,10 @@ fn filter_lines(agents: &AgentList, width: u16) -> Vec<Line<'static>> {
     let filters = if width < 90 {
         vec![agents.filter]
     } else {
-        let mut filters = FILTERS.to_vec();
-        if agents.filter == Filter::ToReview {
-            filters.push(Filter::ToReview);
-        }
-        filters
+        FILTERS[..5 + usize::from(agents.filter == Filter::ToReview)].to_vec()
     };
     for filter in filters {
-        let matching = sessions
-            .iter()
-            .filter(|row| in_time(row) && filter.accepts(row))
-            .count();
+        let matching = counts.filters[filter as usize];
         chips.push((
             if filter == agents.filter {
                 format!(" [{} {}] ", filter.label(), count(matching))
@@ -273,10 +432,7 @@ fn filter_lines(agents: &AgentList, width: u16) -> Vec<Line<'static>> {
     if width < 90 {
         chips.push((" Tab change ".into(), theme::muted()));
     }
-    let errors = sessions
-        .iter()
-        .filter(|row| in_time(row) && errors_only(row))
-        .count();
+    let errors = counts.errors;
     if errors > 0 || agents.errors_only {
         chips.push((
             format!(" E Errors {} ", count(errors)),
@@ -304,7 +460,7 @@ fn filter_lines(agents: &AgentList, width: u16) -> Vec<Line<'static>> {
     lines
 }
 
-fn status(row: &RecordedSession) -> &str {
+fn status(row: &RecordedSession) -> &'static str {
     if row.pending_requests.iter().any(|request| !request.seen) {
         return "Needs you";
     }
@@ -325,6 +481,23 @@ pub(super) fn draw(
     agents: &mut AgentList,
     pending: bool,
     message: Option<&str>,
+) {
+    draw_with_window(frame, agents, pending, message, Roster::window);
+}
+
+#[cfg(test)]
+pub(super) fn draw_full_table(frame: &mut Frame, agents: &mut AgentList) {
+    draw_with_window(frame, agents, false, None, |roster, _, _, _| {
+        0..roster.rows.len()
+    });
+}
+
+fn draw_with_window(
+    frame: &mut Frame,
+    agents: &mut AgentList,
+    pending: bool,
+    message: Option<&str>,
+    window: impl FnOnce(&Roster, usize, Option<usize>, u16) -> Range<usize>,
 ) {
     let full = frame.area();
     let area = if full.width >= 80 {
@@ -430,10 +603,7 @@ pub(super) fn draw(
         .catalog
         .as_ref()
         .is_some_and(|catalog| catalog.older.is_some());
-    let mixed_providers = sessions.is_some_and(|rows| {
-        rows.first()
-            .is_some_and(|first| rows.iter().any(|row| provider(row) != provider(first)))
-    });
+    let mixed_providers = agents.catalog_labels.mixed_providers;
     let roster_title = sessions
         .and_then(|rows| rows.first())
         .filter(|_| !mixed_providers)
@@ -463,115 +633,64 @@ pub(super) fn draw(
     // In a narrow mixed-provider list, identity wins over recency. The exact
     // update time remains available in the task inspector.
     let show_updated = !mixed_providers || table_area.width >= 72;
-    let mut rows = Vec::new();
-    let mut selected_display = None;
-    let mut previous_project = None;
     let fixed_width = 13 + if show_provider { 11 } else { 0 } + if show_updated { 9 } else { 0 };
     let task_width = table_area.width.saturating_sub(fixed_width);
-    let mut group_counts = std::collections::HashMap::new();
-    let mut title_counts = std::collections::HashMap::new();
-    for row in agents
-        .visible
-        .iter()
-        .filter_map(|item| sessions?.get(item.index))
-    {
-        *group_counts
-            .entry(group(row, agents.grouping))
-            .or_insert(0usize) += 1;
-        if let Some(title) = &row.task_title {
-            *title_counts
-                .entry(title.to_ascii_lowercase())
-                .or_insert(0usize) += 1;
-        }
-    }
-    for (position, item) in agents.visible.iter().enumerate() {
-        let Some(row) = sessions.and_then(|rows| rows.get(item.index)) else {
-            continue;
-        };
-        let group_name = group(row, agents.grouping);
-        if previous_project != Some(group_name) {
-            let count = group_counts[group_name];
-            rows.push(
-                Row::new([
-                    roster_cell(
-                        &format!(" {} · {count}", group_label(group_name, agents)),
-                        task_width,
-                    ),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                ])
-                .style(theme::muted().add_modifier(Modifier::BOLD)),
-            );
-            previous_project = Some(group_name);
-        }
-        if !agents.show_more_selected && agents.selection.selected() == Some(position) {
-            selected_display = Some(rows.len());
-        }
-        let marker = if item.has_children {
-            if agents.collapsed.contains(&session_key(row)) {
-                "▸"
-            } else {
-                "▾"
-            }
-        } else {
-            " "
-        };
-        let indent = "  ".repeat(item.depth.min(4));
-        let text = if item.has_children {
-            format!("{indent}{marker} {}", visible_text(&name(row)))
-        } else {
-            format!("{indent}  {}", visible_text(&name(row)))
-        };
-        let duplicate = row
-            .task_title
-            .as_ref()
-            .is_some_and(|title| title_counts[&title.to_ascii_lowercase()] > 1);
-        let supporting = supporting_context(row, agents.grouping, duplicate);
-        let mut title = vec![Line::styled(
-            roster_cell(&text, task_width),
-            theme::foreground(theme::palette().text),
-        )];
-        if !supporting.is_empty() {
-            title.push(Line::styled(
-                roster_cell(&format!("{indent}  {supporting}"), task_width),
-                theme::muted(),
-            ));
-        }
-        let height = title.len() as u16;
-        let mut cells = vec![Text::from(title)];
-        if show_provider {
-            cells.push(Text::styled(roster_cell(provider(row), 10), theme::muted()));
-        }
-        cells.push(Text::styled(
-            status(row),
-            if matches!(status(row), "Ready" | "Inactive" | "Unknown") {
-                theme::muted()
-            } else {
-                theme::status(status(row))
-            },
-        ));
-        if show_updated {
-            cells.push(Text::styled(
-                roster_cell(&age(row.updated_at_unix_ns), 8),
-                theme::muted(),
-            ));
-        }
-        rows.push(
-            Row::new(cells)
-                .height(height)
-                .style(surface(theme::palette().surface)),
-        );
-    }
-    if has_more {
-        if agents.show_more_selected {
-            selected_display = Some(rows.len());
-        }
-        rows.push(Row::new(["  Show more · Enter / ]", "", ""]).style(label_style()));
-    }
+    let roster = &agents.roster;
+    let selected_display = if agents.show_more_selected && has_more {
+        Some(roster.rows.len() - 1)
+    } else {
+        agents
+            .selection
+            .selected()
+            .and_then(|i| roster.task_rows.get(i).copied())
+    };
+    // The one-line column header has a one-line bottom margin.
+    let range = window(
+        roster,
+        agents.display_offset,
+        selected_display,
+        table_area.height.saturating_sub(2),
+    );
+    let start = range.start;
     let mut selection = TableState::default()
-        .with_selected(selected_display)
-        .with_offset(agents.display_offset);
+        .with_selected(
+            selected_display
+                .filter(|index| range.contains(index))
+                .map(|index| index - start),
+        )
+        .with_offset(
+            agents
+                .display_offset
+                .saturating_sub(start)
+                .min(range.len().saturating_sub(1)),
+        );
+    let rows = roster.rows[range].iter().map(|display| match display {
+        DisplayRow::Group(label) => Row::new([
+            roster_cell(label, task_width),
+            String::new(),
+            String::new(),
+            String::new(),
+        ])
+        .style(theme::muted().add_modifier(Modifier::BOLD)),
+        DisplayRow::More => Row::new(["  Show more · Enter / ]", "", ""]).style(label_style()),
+        DisplayRow::Task {
+            position,
+            duplicate,
+            ..
+        } => {
+            let item = &agents.visible[*position];
+            let row = &sessions.expect("visible tasks have a catalog")[item.index];
+            task_row(
+                agents,
+                row,
+                item,
+                *duplicate,
+                task_width,
+                show_provider,
+                show_updated,
+            )
+        }
+    });
     let mut widths = vec![Constraint::Fill(1)];
     let mut headings = vec![" Task"];
     if show_provider {
@@ -588,12 +707,17 @@ pub(super) fn draw(
         Table::new(rows, widths)
             .header(Row::new(headings).style(theme::muted()).bottom_margin(1))
             .column_spacing(1)
+            .highlight_spacing(if selected_display.is_some() {
+                HighlightSpacing::Always
+            } else {
+                HighlightSpacing::Never
+            })
             .highlight_symbol("› ")
             .row_highlight_style(selection_style()),
         table_area,
         &mut selection,
     );
-    agents.display_offset = selection.offset();
+    agents.display_offset = start + selection.offset();
     let empty_state = agents.visible.is_empty().then(|| match sessions {
         None if pending => "Loading session evidence…",
         None => "Session history unavailable · R retry",
@@ -710,6 +834,65 @@ fn active_control_style() -> Style {
     theme::foreground(theme::palette().text).add_modifier(Modifier::BOLD)
 }
 
+fn task_row(
+    agents: &AgentList,
+    row: &RecordedSession,
+    item: &AgentRow,
+    duplicate: bool,
+    task_width: u16,
+    show_provider: bool,
+    show_updated: bool,
+) -> Row<'static> {
+    let marker = if item.has_children {
+        if agents.collapsed.contains(&session_key(row)) {
+            "▸"
+        } else {
+            "▾"
+        }
+    } else {
+        " "
+    };
+    let indent = "  ".repeat(item.depth.min(4));
+    let text = format!("{indent}{marker} {}", visible_text(&name(row)));
+    let mut title = vec![Line::styled(
+        roster_cell(&text, task_width),
+        theme::foreground(theme::palette().text),
+    )];
+    let supporting = supporting_parts(row, agents.grouping, duplicate)
+        .map(visible_text)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if !supporting.is_empty() {
+        title.push(Line::styled(
+            roster_cell(&format!("{indent}  {supporting}"), task_width),
+            theme::muted(),
+        ));
+    }
+    let height = title.len() as u16;
+    let mut cells = vec![Text::from(title)];
+    if show_provider {
+        cells.push(Text::styled(roster_cell(provider(row), 10), theme::muted()));
+    }
+    let status = status(row);
+    cells.push(Text::styled(
+        status,
+        if matches!(status, "Ready" | "Inactive" | "Unknown") {
+            theme::muted()
+        } else {
+            theme::status(status)
+        },
+    ));
+    if show_updated {
+        cells.push(Text::styled(
+            roster_cell(&age(row.updated_at_unix_ns), 8),
+            theme::muted(),
+        ));
+    }
+    Row::new(cells)
+        .height(height)
+        .style(surface(theme::palette().surface))
+}
+
 fn preview_lines(text: &str, width: u16, limit: usize) -> Vec<String> {
     let mut lines = theme::wrap_cells(text, usize::from(width));
     if lines.len() > limit {
@@ -719,34 +902,6 @@ fn preview_lines(text: &str, width: u16, limit: usize) -> Vec<String> {
         }
     }
     lines
-}
-
-/// Keep the full path as the grouping key; shorten only its presentation. Add
-/// parent components until equal project basenames can be told apart.
-fn group_label(key: &str, agents: &AgentList) -> String {
-    if agents.grouping != Grouping::Project || key == "No recorded project" {
-        return visible_text(key);
-    }
-    let paths = agents
-        .catalog
-        .as_ref()
-        .map(|catalog| catalog.sessions.as_slice())
-        .unwrap_or(&[]);
-    let parts = key
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
-    for depth in 1..=parts.len() {
-        let suffix = parts[parts.len() - depth..].join("/");
-        let collision = paths.iter().any(|row| {
-            let other = project(row);
-            other != key && (other == suffix || other.ends_with(&format!("/{suffix}")))
-        });
-        if !collision {
-            return visible_text(&suffix);
-        }
-    }
-    visible_text(key)
 }
 
 fn short_path(path: &str, width: u16) -> String {

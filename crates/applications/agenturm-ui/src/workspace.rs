@@ -347,6 +347,8 @@ struct AgentList {
     help: bool,
     show_more_selected: bool,
     display_offset: usize,
+    catalog_labels: command_center::CatalogLabels,
+    roster: command_center::Roster,
     paused: bool,
     collapsed: BTreeSet<(String, String)>,
     time_scope: TimeScope,
@@ -410,6 +412,7 @@ impl AgentList {
                 }
             }
         }
+        self.catalog_labels = command_center::CatalogLabels::new(&catalog.sessions);
         self.catalog = Some(catalog);
         self.apply_filters(identity.as_ref());
         self.lost_selection
@@ -585,6 +588,7 @@ impl AgentList {
             selected.unwrap_or_else(|| previous.min(self.visible.len().saturating_sub(1)));
         self.selection
             .select((!self.visible.is_empty()).then_some(selected));
+        self.roster = command_center::Roster::new(self);
     }
 
     fn toggle_tree(&mut self) {
@@ -9383,14 +9387,14 @@ mod tests {
         ));
         let (sender, _requests) = mpsc::channel();
         let view = workspace.history.last().unwrap();
-        assert_eq!(view.page.ui.evidence_visible(), vec![0, 1]);
+        assert_eq!(view.page.ui.evidence_visible(), None);
         assert!(!press(&mut workspace, &sender, KeyCode::Char('/')));
         for ch in "write".chars() {
             press(&mut workspace, &sender, KeyCode::Char(ch));
         }
         assert!(!press(&mut workspace, &sender, KeyCode::Enter));
         let view = workspace.history.last().unwrap();
-        assert_eq!(view.page.ui.evidence_visible(), vec![1]);
+        assert_eq!(view.page.ui.evidence_visible(), Some(&[1][..]));
         assert!(
             view.page
                 .ui
@@ -9429,7 +9433,7 @@ mod tests {
         );
         let mut replacement = PageView::new(next, false);
         replacement.inherit_filters(&workspace.history.last().unwrap().page);
-        assert_eq!(replacement.ui.evidence_visible(), vec![0]);
+        assert_eq!(replacement.ui.evidence_visible(), Some(&[0][..]));
         let _ = width;
     }
 
