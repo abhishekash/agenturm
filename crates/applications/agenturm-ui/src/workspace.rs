@@ -209,7 +209,9 @@ impl TimeScope {
             agenturm_kernel::session_scope::SessionScopeFacts {
                 state: row.state.as_deref(),
                 updated_at_unix_ns: row.updated_at_unix_ns,
-                pending_input: row.pending_requests.iter().any(|request| !request.seen),
+                // Acknowledging the notification does not resolve the request.
+                // Keep an open request in Today until fresh evidence clears it.
+                pending_input: !row.pending_requests.is_empty(),
                 reviewed: row.reviewed,
             },
             day_start_unix_ns,
@@ -276,7 +278,7 @@ impl Filter {
         match self {
             Self::All => "All",
             Self::Active => "Working",
-            Self::Attention => "Needs you",
+            Self::Attention => "Attention",
             Self::Finished => "Ready",
             Self::Inactive => "Inactive",
             Self::ToReview => "To review",
@@ -292,7 +294,7 @@ impl Filter {
                     && matches!(state, Some("running" | "started" | "restored"))
             }
             Self::Attention => {
-                session.pending_requests.iter().any(|request| !request.seen)
+                !session.pending_requests.is_empty()
                     || matches!(
                         state,
                         Some("failed" | "interrupted" | "waiting" | "blocked")
@@ -677,7 +679,7 @@ impl AgentList {
 }
 
 fn session_status_rank(row: &RecordedSession) -> u8 {
-    if row.pending_requests.iter().any(|request| !request.seen) {
+    if !row.pending_requests.is_empty() {
         return 3;
     }
     match row.state.as_deref() {
@@ -7670,7 +7672,7 @@ mod tests {
                 );
             }
             if width >= 120 {
-                for count in ["Needs you 1", "Working 1", "Ready 1", "Inactive 1"] {
+                for count in ["Attention 1", "Working 1", "Ready 1", "Inactive 1"] {
                     assert!(text.contains(count), "{text}");
                 }
                 for group in ["beta · 1", "No recorded project", "Unknown"] {
