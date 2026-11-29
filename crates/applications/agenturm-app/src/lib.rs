@@ -2811,6 +2811,20 @@ fn load_workspace_history(
                     page.snapshot.history_snapshot_id,
                 )?));
             }
+            if matches!(
+                view,
+                SessionView::Overview
+                    | SessionView::Details
+                    | SessionView::Activity
+                    | SessionView::Tools
+            ) {
+                page.features.inspector_panes = Box::new([
+                    (SessionView::Overview, panes.overview.clone()),
+                    (SessionView::Details, panes.details.clone()),
+                    (SessionView::Activity, panes.activity.clone()),
+                    (SessionView::Tools, panes.tools.clone()),
+                ]);
+            }
             page.initial_pane = Some(select_pane(panes));
             Ok(page)
         }

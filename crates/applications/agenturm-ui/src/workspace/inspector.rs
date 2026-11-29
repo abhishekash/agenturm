@@ -179,7 +179,14 @@ pub(super) fn draw(
     draw_tabs(frame, tabs, state);
 
     let ui = &page.ui;
-    let content_hint = if let Some(table) = page.operation_table.active(ui) {
+    let content_hint = if state.tab == Tab::Prompts {
+        frame.render_widget(
+            Paragraph::new("Press Enter to open recorded prompts for this session.")
+                .wrap(Wrap { trim: true }),
+            body,
+        );
+        None
+    } else if let Some(table) = page.operation_table.active(ui) {
         table.draw(frame, body, ui.selected_title().unwrap_or("Tools"));
         Some(table.key_hint().to_owned())
     } else if let Some(table) = ui.selected_evidence() {
@@ -196,15 +203,7 @@ pub(super) fn draw(
     };
 
     let hints = if state.tabs_focused {
-        format!(
-            "↑↓ scroll · {}",
-            keymap::hint(&[
-                keymap::id::INSPECTOR_SECTIONS,
-                keymap::id::INSPECT,
-                keymap::id::BACK,
-                keymap::id::HELP,
-            ])
-        )
+        "←/→ section · Enter/↓ open · Esc back · ? help".to_owned()
     } else {
         format!(
             "↑↓ scroll · {}",

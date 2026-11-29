@@ -377,15 +377,22 @@ impl AgentList {
                     .collect::<BTreeSet<_>>()
             })
             .unwrap_or_default();
-        // Delegated agents stay available in the tree but start folded. Existing
-        // explicit expansions/collapses survive refreshes by stable identity.
+        // Fold new parents once, preserving explicit expansions on refresh.
         if !self.flat {
+            let parents: BTreeSet<_> = catalog
+                .sessions
+                .iter()
+                .filter(|row| row.relationship_kind == Some(RelationshipKind::Delegated))
+                .filter_map(|row| {
+                    Some((
+                        source_family(&row.harness_id),
+                        row.parent_session_id.as_deref()?,
+                    ))
+                })
+                .collect();
             for row in &catalog.sessions {
-                let has_delegate = catalog.sessions.iter().any(|candidate| {
-                    candidate.parent_session_id.as_deref() == Some(row.session_id.as_str())
-                        && source_family(&candidate.harness_id) == source_family(&row.harness_id)
-                        && candidate.relationship_kind == Some(RelationshipKind::Delegated)
-                });
+                let has_delegate =
+                    parents.contains(&(source_family(&row.harness_id), row.session_id.as_str()));
                 let key = session_key(row);
                 if has_delegate
                     && !previous_identities.contains(&key)
@@ -1615,10 +1622,36 @@ impl Workspace {
             self.inspector.tab.previous()
         };
         self.inspector.tab = next;
-        self.inspector.tabs_focused = focus_tabs;
+        self.inspector.tabs_focused = focus_tabs || next == inspector::Tab::Prompts;
         self.message = None;
         match next.view() {
             Some(view) if view != current => {
+                // These four panes are built together from the same pinned page.
+                // MCP uses a separate projection. Moving off an older page
+                // retains the existing behavior of opening the newest page.
+                if let Some(history) = self.history.last_mut()
+                    && history.page.review_before.is_none()
+                    && history.newer.is_empty()
+                    && let Some((_, id)) = history
+                        .page
+                        .inspector_panes
+                        .iter()
+                        .find(|(mode, _)| *mode == view)
+                    && let Some(index) = history
+                        .page
+                        .ui
+                        .panes
+                        .iter()
+                        .position(|pane| pane.id.as_ref() == Some(id))
+                {
+                    let ui = &mut history.page.ui;
+                    ui.selected = index;
+                    ui.scroll = 0;
+                    ui.evidence_inspection = None;
+                    ui.update_scroll_limit();
+                    history.selection = HistorySelection::Session(session, view);
+                    return;
+                }
                 self.select_session_mode(sender, session, view);
             }
             Some(_) => {}
@@ -4368,6 +4401,8 @@ pub fn run_workspace_with_stop(
             workspace.include_reviews = include_reviews;
             let mut appearance = theme::Picker::new();
             let mut dirty = true;
+            let idle_poll = Duration::from_millis(80);
+            let mut result_poll = idle_poll;
             loop {
                 if let Some(receiver) = &workspace.prompt_receiver
                     && let Ok(bytes) = receiver.frames.try_recv()
@@ -4455,6 +4490,7 @@ pub fn run_workspace_with_stop(
                 }
                 dirty |= workspace.expire_prompt(Instant::now());
                 if dirty {
+                    result_poll = Duration::from_millis(8);
                     let active = workspace.private_display_gate();
                     let gate = active.as_ref().and_then(|active| active.lock().ok());
                     if active.is_some() {
@@ -4493,7 +4529,15 @@ pub fn run_workspace_with_stop(
                     output.write_all(&bytes)?;
                     output.flush()?;
                 }
-                if event::poll(Duration::from_millis(80))? {
+                // A completed loader request cannot wake crossterm. Check soon
+                // after dispatch, then back off while a slow read is running.
+                let wait = if workspace.pending.is_some() || workspace.prompt_receiver.is_some() {
+                    result_poll
+                } else {
+                    idle_poll
+                };
+                result_poll = (result_poll * 2).min(idle_poll);
+                if event::poll(wait)? {
                     match event::read()? {
                         Event::Key(key)
                             if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
@@ -6871,6 +6915,72 @@ mod tests {
             }) if row.session_id == "selected" && selected == mode));
             workspace.finish(Ok(WorkspaceResponse::History(empty_history_page())));
         }
+    }
+
+    #[test]
+    fn inspector_switches_shared_panes_without_a_loader_round_trip() {
+        let row = session("harness.codex", "selected", "completed", None);
+        let mut workspace = Workspace::new();
+        let mut page = session_history_page(&[]);
+        let mut shared = Vec::new();
+        for (mode, id, title) in [
+            (
+                SessionView::Overview,
+                "app.session-overview",
+                "Session overview",
+            ),
+            (
+                SessionView::Details,
+                "app.session-details.1",
+                "Session details",
+            ),
+            (SessionView::Activity, "app.session-activity", "Activity"),
+        ] {
+            let id = agenturm_kernel::ExtensionId::parse(id).unwrap();
+            shared.push((mode, id.clone()));
+            page.snapshot.panes.insert(
+                id,
+                agenturm_kernel::PaneModel {
+                    title: title.into(),
+                    rows: vec![],
+                },
+            );
+        }
+        page.features.inspector_panes = shared.into_boxed_slice();
+        workspace.history.push(HistoryView::new(
+            HistorySelection::Session(row.clone(), SessionView::Overview),
+            page,
+        ));
+        let (sender, requests) = mpsc::channel();
+        for tab in [
+            inspector::Tab::Prompts,
+            inspector::Tab::Details,
+            inspector::Tab::Activity,
+        ] {
+            press(&mut workspace, &sender, KeyCode::Right);
+            assert_eq!(workspace.inspector.tab, tab);
+            assert!(requests.try_recv().is_err());
+            if let Some(mode) = tab.view() {
+                assert!(matches!(&workspace.history[0].selection,
+                    HistorySelection::Session(selected, view) if selected == &row && *view == mode));
+                assert_eq!(
+                    workspace.history[0].page.ui.selected_title(),
+                    Some(if mode == SessionView::Details {
+                        "Session details"
+                    } else {
+                        "Activity"
+                    })
+                );
+            }
+        }
+        press(&mut workspace, &sender, KeyCode::Right);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(WorkspaceRequest::History {
+                selection: HistorySelection::Session(_, SessionView::Mcp),
+                ..
+            })
+        ));
     }
 
     #[test]

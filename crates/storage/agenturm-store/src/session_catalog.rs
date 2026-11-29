@@ -138,6 +138,19 @@ impl Store {
         let transaction = self.connection.unchecked_transaction()?;
         let (snapshot_id, receipt_watermark) =
             retention::resolve_read_snapshot(&transaction, query.snapshot_id)?;
+        // Only reuse the unrestricted first page. Resolve its watermark and
+        // retention incarnation in this transaction before consulting the cache.
+        let cacheable = allowed_sources.is_none()
+            && query.harness_id.is_none()
+            && query.before.is_none()
+            && query.snapshot_id.is_none();
+        if cacheable
+            && let Some((limit, page)) = &*self.latest_session_page.borrow()
+            && *limit == query.limit
+            && page.snapshot_id == snapshot_id
+        {
+            return Ok(page.clone());
+        }
         let mut list = transaction.prepare_cached(
             "SELECT o.source_id, o.session_id, MAX(o.observed_at_unix_ns) AS latest,
                     MAX(h.sequence), COUNT(*)
@@ -250,11 +263,16 @@ impl Store {
         } else {
             None
         };
-        Ok(SessionPage {
+        let page = SessionPage {
             sessions,
             snapshot_id,
             next_before,
-        })
+        };
+        if cacheable {
+            self.latest_session_page
+                .replace(Some((query.limit, page.clone())));
+        }
+        Ok(page)
     }
 }
 

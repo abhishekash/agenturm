@@ -582,6 +582,8 @@ pub struct RecordedTurn {
 
 #[derive(Default)]
 pub struct HistoryFeatures {
+    /// Exact inspector panes built from the same unprojected session page.
+    pub inspector_panes: Box<[(SessionView, ExtensionId)]>,
     /// Ordered continuation of the unfiltered history page.
     pub continuation: Option<Box<ObservationPosition>>,
     pub metric_history: Option<Box<agenturm_kernel::retained_history::MetricHistoryPage>>,
@@ -605,6 +607,7 @@ pub struct HistoryPage {
 }
 
 struct PageView {
+    inspector_panes: Box<[(SessionView, ExtensionId)]>,
     snapshot_id: ReadSnapshot,
     review_before: Option<ObservationPosition>,
     review_events: Vec<ObservationPosition>,
@@ -686,6 +689,7 @@ impl PageView {
         ui.turn_available = !in_turn && !page.turns.is_empty();
         Self {
             snapshot_id,
+            inspector_panes: page.features.inspector_panes,
             review_before: None,
             review_events,
             history_identity: page.history_identity,

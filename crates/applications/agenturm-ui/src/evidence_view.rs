@@ -265,10 +265,8 @@ impl EvidenceTable {
         visible: Option<&[usize]>,
         selected: usize,
     ) {
-        let rows_source: Vec<usize> = visible
-            .map(<[usize]>::to_vec)
-            .unwrap_or_else(|| (0..self.rows.len()).collect());
-        if rows_source.is_empty() {
+        let count = visible.map_or(self.rows.len(), <[usize]>::len);
+        if count == 0 {
             frame.render_widget(
                 Paragraph::new(if visible.is_some() {
                     "No loaded row matches this page filter · Esc clears"
@@ -289,8 +287,13 @@ impl EvidenceTable {
             .map(|&(_, weight)| Constraint::Fill(weight));
         let header =
             Row::new(self.spec.columns.iter().map(|&(title, _)| title)).style(heading_style());
-        let rows = rows_source.iter().filter_map(|index| {
-            let row = self.rows.get(*index)?;
+        // Rows and the column header each occupy one line inside the border.
+        let capacity = usize::from(area.height.saturating_sub(3));
+        let selected = selected.min(count - 1);
+        let start = (selected + 1).saturating_sub(capacity);
+        let rows = (start..count.min(start + capacity)).filter_map(|position| {
+            let index = visible.map_or(position, |indices| indices[position]);
+            let row = self.rows.get(index)?;
             Some(
                 Row::new(row.cells.iter().enumerate().map(|(column, value)| {
                     let cell = Cell::from(visible_text(value));
@@ -305,10 +308,10 @@ impl EvidenceTable {
                         cell
                     }
                 }))
-                .style(theme::row(*index)),
+                .style(theme::row(index)),
             )
         });
-        let mut cursor = TableState::default().with_selected(Some(selected));
+        let mut cursor = TableState::default().with_selected(Some(selected.saturating_sub(start)));
         let table = Table::new(rows, columns)
             .block(panel(self.spec.title))
             .header(header)

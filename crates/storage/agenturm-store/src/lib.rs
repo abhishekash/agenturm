@@ -975,6 +975,7 @@ fn migrate_v7_to_v8(connection: &mut Connection) -> Result<()> {
 /// transactions. Read-only connections do not take the lease.
 pub struct Store {
     connection: Connection,
+    latest_session_page: std::cell::RefCell<Option<(usize, SessionPage)>>,
     created_new: bool,
     #[cfg(target_os = "linux")]
     writer_lease: Option<agenturm_storage_lease::WriterLease>,
@@ -1012,6 +1013,7 @@ impl Store {
             let connection = Self::initialize_writable_connection(connection)?;
             lease.verify_admission().map_err(StoreError::WriterLease)?;
             return Ok(Self {
+                latest_session_page: Default::default(),
                 connection,
                 created_new,
                 writer_lease: Some(lease),
@@ -1022,6 +1024,7 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
         Ok(Self {
+            latest_session_page: Default::default(),
             connection: Self::initialize_writable_connection(connection)?,
             created_new: false,
             #[cfg(target_os = "linux")]
@@ -1080,6 +1083,7 @@ impl Store {
         validate_marked_shape(&transaction, schema_version)?;
         transaction.commit()?;
         Ok(Self {
+            latest_session_page: Default::default(),
             connection,
             created_new: false,
             #[cfg(target_os = "linux")]
@@ -5429,6 +5433,22 @@ mod tests {
         let first = reader.query_sessions(&SessionQuery::latest(1)).unwrap();
         assert_eq!(first.sessions[0].session_id, "recent-session");
         assert_eq!(first.sessions[0].observed_at_unix_ns, 30);
+        assert_eq!(
+            reader.query_sessions(&SessionQuery::latest(1)).unwrap(),
+            first
+        );
+        let restricted = reader
+            .query_sessions_from_sources(&SessionQuery::latest(1), &BTreeSet::new())
+            .unwrap();
+        assert!(restricted.sessions.is_empty());
+        assert_eq!(
+            reader
+                .query_sessions(&SessionQuery::latest(2))
+                .unwrap()
+                .sessions
+                .len(),
+            2
+        );
 
         writer
             .commit_batch(&batch_after(

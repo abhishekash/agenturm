@@ -467,22 +467,29 @@ pub(super) fn draw(
     let mut previous_project = None;
     let fixed_width = 13 + if show_provider { 11 } else { 0 } + if show_updated { 9 } else { 0 };
     let task_width = table_area.width.saturating_sub(fixed_width);
+    let mut group_counts = std::collections::HashMap::new();
+    let mut title_counts = std::collections::HashMap::new();
+    for row in agents
+        .visible
+        .iter()
+        .filter_map(|item| sessions?.get(item.index))
+    {
+        *group_counts
+            .entry(group(row, agents.grouping))
+            .or_insert(0usize) += 1;
+        if let Some(title) = &row.task_title {
+            *title_counts
+                .entry(title.to_ascii_lowercase())
+                .or_insert(0usize) += 1;
+        }
+    }
     for (position, item) in agents.visible.iter().enumerate() {
         let Some(row) = sessions.and_then(|rows| rows.get(item.index)) else {
             continue;
         };
         let group_name = group(row, agents.grouping);
         if previous_project != Some(group_name) {
-            let count = agents
-                .visible
-                .iter()
-                .filter(|item| {
-                    sessions.is_some_and(|rows| {
-                        rows.get(item.index)
-                            .is_some_and(|row| group(row, agents.grouping) == group_name)
-                    })
-                })
-                .count();
+            let count = group_counts[group_name];
             rows.push(
                 Row::new([
                     roster_cell(
@@ -515,20 +522,10 @@ pub(super) fn draw(
         } else {
             format!("{indent}  {}", visible_text(&name(row)))
         };
-        let duplicate = row.task_title.as_ref().is_some_and(|title| {
-            agents
-                .visible
-                .iter()
-                .filter_map(|item| sessions.and_then(|rows| rows.get(item.index)))
-                .filter(|other| {
-                    other
-                        .task_title
-                        .as_ref()
-                        .is_some_and(|other| other.eq_ignore_ascii_case(title))
-                })
-                .count()
-                > 1
-        });
+        let duplicate = row
+            .task_title
+            .as_ref()
+            .is_some_and(|title| title_counts[&title.to_ascii_lowercase()] > 1);
         let supporting = supporting_context(row, agents.grouping, duplicate);
         let mut title = vec![Line::styled(
             roster_cell(&text, task_width),
@@ -688,9 +685,9 @@ pub(super) fn draw(
     } else if !agents.search.is_empty() {
         "Enter inspect   / edit search   a reset   ? help"
     } else if area.width >= 80 {
-        "Enter inspect   / search   Tab filter   : commands   ? help"
+        "↑↓ select   Enter inspect   / search   Tab filter   : commands   ? help"
     } else {
-        "Enter inspect   / search   Tab filter   ? help"
+        "↑↓ select  Enter inspect  / search  Tab filter  ? help"
     };
     frame.render_widget(
         Paragraph::new(vec![
