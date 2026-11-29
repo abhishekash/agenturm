@@ -10,6 +10,7 @@
 pub mod host;
 pub mod metric;
 pub mod observation;
+pub mod tracing_setup;
 
 use std::fmt;
 use std::io::{self, Read, Write};

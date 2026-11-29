@@ -16,3 +16,4 @@ pub const LABEL_READER: agenturm_protocol::roster::SessionLabelReader =
             sqlite::session_labels(path, cursor, sessions).unwrap_or_default()
         },
     };
+pub mod tracing_setup;

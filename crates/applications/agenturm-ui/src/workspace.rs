@@ -1383,6 +1383,8 @@ struct Workspace {
     help: help::Help,
     pointer: navigation::Pointer,
     theme_request: bool,
+    tracing_available: bool,
+    tracing_request: bool,
     pending_task_search: bool,
     generation: u64,
     pending_generation: Option<u64>,
@@ -1425,6 +1427,8 @@ impl Workspace {
             help: help::Help::default(),
             pointer: navigation::Pointer::default(),
             theme_request: false,
+            tracing_available: false,
+            tracing_request: false,
             pending_task_search: false,
             generation: 0,
             pending_generation: None,
@@ -5017,6 +5021,7 @@ impl Workspace {
     }
 
     fn palette_entries(&mut self) -> Vec<palette::Entry> {
+        let tracing_available = self.tracing_available;
         let context = self.context();
         keymap::actions(context)
             .filter(|action| {
@@ -5041,6 +5046,14 @@ impl Workspace {
                     ),
                 }
             })
+            .chain(tracing_available.then(|| {
+                palette::Entry::command(
+                    "manage-local-tracing",
+                    "Manage local tracing",
+                    "Choose which harnesses export traces",
+                    "Settings",
+                )
+            }))
             .collect()
     }
 
@@ -5246,6 +5259,7 @@ impl Workspace {
         match id {
             keymap::id::PALETTE => self.open_palette(),
             keymap::id::THEMES => self.theme_request = true,
+            "manage-local-tracing" if self.tracing_available => self.tracing_request = true,
             keymap::id::HELP => self.open_help(),
             keymap::id::GO_HOME => self.switch_view(sender, Destination::Home),
             keymap::id::GO_AGENTS => self.switch_view(sender, Destination::Agents),
@@ -5658,7 +5672,14 @@ pub fn run_workspace_with_roster_signal(
     stop: Arc<AtomicBool>,
     roster_changed: Option<Arc<RosterWakeSignal>>,
 ) -> io::Result<()> {
-    run_workspace_internal(load, None, stop, roster_changed, WorkspaceSource::Live)
+    run_workspace_internal(
+        load,
+        None,
+        stop,
+        roster_changed,
+        WorkspaceSource::Live,
+        None,
+    )
 }
 
 type ReadLoader<'a> = Box<
@@ -5693,12 +5714,38 @@ pub fn run_workspace_with_readers(
     roster_changed: Option<Arc<RosterWakeSignal>>,
     source: WorkspaceSource,
 ) -> io::Result<()> {
+    run_workspace_with_tracing(
+        load,
+        read,
+        progressive_refresh,
+        stop,
+        roster_changed,
+        source,
+        None,
+    )
+}
+
+pub fn run_workspace_with_tracing(
+    load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
+    read: impl FnMut(WorkspaceRequest, Arc<AtomicBool>) -> Result<WorkspaceResponse, String> + Send,
+    progressive_refresh: impl FnMut(
+        WorkspaceRequest,
+        Arc<AtomicBool>,
+        &mut dyn FnMut(WorkspaceResponse) -> bool,
+    ) -> Result<WorkspaceResponse, String>
+    + Send,
+    stop: Arc<AtomicBool>,
+    roster_changed: Option<Arc<RosterWakeSignal>>,
+    source: WorkspaceSource,
+    setup: Option<Box<dyn crate::tracing_setup::Setup>>,
+) -> io::Result<()> {
     run_workspace_internal(
         load,
         Some((Box::new(read), Box::new(progressive_refresh))),
         stop,
         roster_changed,
         source,
+        setup,
     )
 }
 
@@ -5708,6 +5755,7 @@ fn run_workspace_internal(
     stop: Arc<AtomicBool>,
     roster_changed: Option<Arc<RosterWakeSignal>>,
     source: WorkspaceSource,
+    setup: Option<Box<dyn crate::tracing_setup::Setup>>,
 ) -> io::Result<()> {
     // Timing is opt-in and never writes over the terminal's alternate screen.
     let timings = std::env::var_os("AGENTURM_TIMINGS").is_some()
@@ -5738,6 +5786,8 @@ fn run_workspace_internal(
             let _mouse = navigation::MouseCapture::start()?;
             let mut workspace = Workspace::new();
             workspace.source = source;
+            workspace.tracing_available = setup.is_some();
+            let mut tracing = setup.map(|s| crate::tracing_setup::Picker::start(scope, s));
             workspace.readers = readers;
             workspace.include_reviews = include_reviews;
             let mut appearance = theme::Picker::new();
@@ -5746,6 +5796,12 @@ fn run_workspace_internal(
             let mut result_poll = idle_poll;
             loop {
                 let mut roster_wake_render_at = None;
+                if let Some(t) = tracing.as_mut() {
+                    if std::mem::take(&mut workspace.tracing_request) {
+                        t.open();
+                    }
+                    dirty |= t.poll();
+                }
                 if let Some(receiver) = &workspace.prompt_receiver
                     && let Ok(bytes) = receiver.frames.try_recv()
                 {
@@ -5801,6 +5857,12 @@ fn run_workspace_internal(
                 dirty |=
                     workspace.refresh_roster_if_due(&request, roster_changed.as_deref(), timings);
                 dirty |= workspace.expire_prompt(Instant::now());
+                let tracing_visible = workspace.prompt.is_none()
+                    && !workspace
+                        .prompt_nav
+                        .as_ref()
+                        .is_some_and(|nav| nav.reader_open() || nav.read_pending())
+                    && !appearance.active();
                 if dirty {
                     result_poll = Duration::from_millis(8);
                     let active = workspace.private_display_gate();
@@ -5819,6 +5881,9 @@ fn run_workspace_internal(
                                 .is_some_and(|nav| nav.reader_open())
                         {
                             appearance.draw(frame);
+                            if tracing_visible && let Some(t) = tracing.as_mut() {
+                                t.draw(frame);
+                            }
                         }
                     })?;
                     if let Some(raised_at) = roster_wake_render_at.take() {
@@ -5869,6 +5934,14 @@ fn run_workspace_internal(
                         Event::Key(key)
                             if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                         {
+                            if tracing_visible
+                                && let Some(t) = tracing.as_mut()
+                                && t.handles_key(key)
+                            {
+                                t.key(key);
+                                dirty = true;
+                                continue;
+                            }
                             if workspace.prompt.is_none()
                                 && !workspace
                                     .prompt_nav
@@ -5909,6 +5982,14 @@ fn run_workspace_internal(
                             dirty = true;
                         }
                         Event::Mouse(event) if !appearance.active() => {
+                            if tracing_visible
+                                && let Some(t) = tracing.as_mut()
+                                && t.handles_mouse(event)
+                            {
+                                t.mouse(event);
+                                dirty = true;
+                                continue;
+                            }
                             dirty |= workspace.mouse(&request, event);
                             if std::mem::take(&mut workspace.theme_request) {
                                 appearance.open();
