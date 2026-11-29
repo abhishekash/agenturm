@@ -243,6 +243,29 @@ fn live_fixture_receipt_to_visible_roster_latency() {
     let mut ingest_us = Vec::new();
     let mut previous = String::from("initial");
     for sample in 0..SAMPLES {
+        if sample > 0 {
+            // Close the prior request before emitting a distinct one. The
+            // intermediate Working state also makes each target marker a
+            // contiguous set of changed terminal cells in Ratatui output.
+            let event = format!("resolved-fixture-{sample:02}");
+            let resolved = lifecycle(&source, &event, "running", None, now_ns());
+            ObservationStore::commit(
+                &mut writer,
+                source.as_str(),
+                Some(&previous),
+                &event,
+                &[resolved],
+            )
+            .unwrap();
+            writeln!(commands, "{} Working", now_ns()).unwrap();
+            line.clear();
+            assert_ne!(
+                replies.read_line(&mut line).unwrap(),
+                0,
+                "missing resolution frame"
+            );
+            previous = event;
+        }
         let (reason, marker) = if sample % 2 == 0 {
             ("codex_approval_request", "Approval")
         } else {
@@ -264,7 +287,11 @@ fn live_fixture_receipt_to_visible_roster_latency() {
         writeln!(commands, "{receipt_ns} {marker}").unwrap();
         line.clear();
         replies.read_line(&mut line).unwrap();
-        latency_ms.push(line.trim().parse::<u64>().expect("expected a PTY sample"));
+        latency_ms.push(
+            line.trim()
+                .parse::<u64>()
+                .unwrap_or_else(|_| panic!("missing PTY sample {sample} for {marker}: {line:?}")),
+        );
         previous = event;
     }
     drop(commands);

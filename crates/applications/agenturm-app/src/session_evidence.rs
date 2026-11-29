@@ -2063,7 +2063,7 @@ mod tests {
 
         let mut empty = Snapshot::default();
         add_session_panes(&mut empty, &recorded_session("harness.codex", "session-a"));
-        assert_eq!(empty.panes.len(), 7);
+        assert_eq!(empty.panes.len(), 8);
         let overview = &pane(&empty, "overview").rows;
         assert!(
             overview

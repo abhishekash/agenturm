@@ -173,7 +173,25 @@ impl Store {
         let transaction = self.connection.unchecked_transaction()?;
         let (snapshot_id, receipt_watermark) =
             retention::resolve_read_snapshot(&transaction, query.snapshot_id)?;
-        let mut list = transaction.prepare_cached(
+        let sql = if query.session_keys.is_some() {
+            // Drive the lookup from the bounded key list, not from an
+            // observation scan with a correlated JSON predicate per row.
+            "WITH pinned(source_id, session_id) AS (
+                 SELECT DISTINCT json_extract(value, '$.harness_id'),
+                                 json_extract(value, '$.session_id')
+                   FROM json_each(?3)
+             )
+             SELECT o.source_id, o.session_id, MAX(o.observed_at_unix_ns) AS latest,
+                    MAX(h.sequence), COUNT(*)
+             FROM pinned AS p
+             CROSS JOIN agenturm_observations AS o INDEXED BY agenturm_observations_by_session
+               ON o.session_id = p.session_id AND o.source_id = p.source_id
+             JOIN agenturm_history_batches AS h ON h.request_id = o.request_id
+             WHERE h.sequence <= ?1
+             GROUP BY o.session_id, o.source_id
+             ORDER BY latest DESC, o.source_id DESC, o.session_id DESC
+             LIMIT ?2"
+        } else {
             "SELECT o.source_id, o.session_id, MAX(o.observed_at_unix_ns) AS latest,
                     MAX(h.sequence), COUNT(*)
              FROM agenturm_observations AS o
@@ -181,45 +199,45 @@ impl Store {
              WHERE o.session_id IS NOT NULL AND h.sequence <= ?1
                AND (?2 IS NULL OR o.source_id = ?2)
                AND (?7 IS NULL OR o.source_id IN (SELECT value FROM json_each(?7)))
-               AND (?8 IS NULL OR EXISTS (
-                    SELECT 1 FROM json_each(?8) AS pinned
-                    WHERE json_extract(pinned.value, '$.harness_id') = o.source_id
-                      AND json_extract(pinned.value, '$.session_id') = o.session_id
-               ))
              GROUP BY o.session_id, o.source_id
              HAVING ?3 IS NULL OR (latest, o.source_id, o.session_id) < (?3, ?4, ?5)
              ORDER BY latest DESC, o.source_id DESC, o.session_id DESC
-             LIMIT ?6",
-        )?;
-        let before = query.before.as_ref();
-        let mut rows = list.query_map(
-            params![
-                receipt_watermark,
-                query.harness_id,
-                before.map(|position| position.observed_at_unix_ns as i64),
-                before.map(|position| position.harness_id.as_str()),
-                before.map(|position| position.session_id.as_str()),
-                (query.limit + 1) as i64,
-                allowed_sources.map(serde_json::to_string).transpose()?,
-                query
-                    .session_keys
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?,
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, u64>(2)?,
-                    ReviewVersion {
-                        receipt_sequence: row.get(3)?,
-                        retained_observations: row.get(4)?,
-                        read_incarnation: snapshot_id.incarnation(),
-                    },
-                ))
-            },
-        )?;
+             LIMIT ?6"
+        };
+        let mut list = transaction.prepare_cached(sql)?;
+        let map = |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u64>(2)?,
+                ReviewVersion {
+                    receipt_sequence: row.get(3)?,
+                    retained_observations: row.get(4)?,
+                    read_incarnation: snapshot_id.incarnation(),
+                },
+            ))
+        };
+        let limit = (query.limit + 1) as i64;
+        let mut rows = if let Some(keys) = &query.session_keys {
+            list.query_map(
+                params![receipt_watermark, limit, serde_json::to_string(keys)?],
+                map,
+            )?
+        } else {
+            let before = query.before.as_ref();
+            list.query_map(
+                params![
+                    receipt_watermark,
+                    query.harness_id,
+                    before.map(|position| position.observed_at_unix_ns as i64),
+                    before.map(|position| position.harness_id.as_str()),
+                    before.map(|position| position.session_id.as_str()),
+                    limit,
+                    allowed_sources.map(serde_json::to_string).transpose()?,
+                ],
+                map,
+            )?
+        };
 
         // Load lifecycle and relationship facts only for these summaries.
         // The session/time index can walk backward to a matching occurrence.

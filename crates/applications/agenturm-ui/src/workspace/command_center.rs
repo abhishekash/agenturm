@@ -811,7 +811,7 @@ pub(super) fn draw(
         .and_then(super::locatable_request)
         .is_some()
     {
-        "Enter inspect   l locate terminal   / search   ? help"
+        "Enter inspect   L locate terminal   / search   ? help"
     } else if !agents.search.is_empty() {
         "Enter inspect   / edit search   a reset   ? help"
     } else if area.width >= 80 {
@@ -988,7 +988,7 @@ fn draw_task_detail(
             action_hint("Enter", "Session details"),
             action_hint("P", "Prompt history"),
             if super::locatable_request(session).is_some() {
-                action_hint("l", "Locate terminal")
+                action_hint("L", "Locate terminal")
             } else {
                 action_hint("s", "Session activity")
             },

@@ -777,7 +777,7 @@ pub(crate) const ACTIONS: &[Action] = &[
     ),
     action(
         id::ROSTER_LOCATE,
-        "l",
+        "L",
         "Locate terminal",
         "Jump only if the selected pending request has a verified local tmux destination",
         Group::Workflow,

@@ -2111,10 +2111,19 @@ fn load_session_catalog_with_sources(
         match cockpit_workflows::roster_pending(store, db, page.snapshot_id) {
             Ok((requests, partial)) => {
                 let mut pinned_keys = Vec::new();
-                let mut seen_keys = std::collections::HashSet::new();
+                let mut included = page
+                    .sessions
+                    .iter()
+                    .map(|session| {
+                        (
+                            session.harness_id.as_str().to_owned(),
+                            session.session_id.clone(),
+                        )
+                    })
+                    .collect::<std::collections::HashSet<_>>();
                 for item in requests {
-                    if item.reason.starts_with("native_")
-                        && seen_keys.insert((item.owner.source.clone(), item.owner.session.clone()))
+                    if query.before.is_none()
+                        && included.insert((item.owner.source.clone(), item.owner.session.clone()))
                     {
                         pinned_keys.push(agenturm_store::SessionKey {
                             harness_id: item.owner.source.clone(),
@@ -2133,29 +2142,10 @@ fn load_session_catalog_with_sources(
                         session_keys: Some(pinned_keys),
                         ..SessionQuery::latest(1)
                     }) {
-                        Ok(pinned) => {
-                            let mut included = page
-                                .sessions
-                                .iter()
-                                .map(|session| {
-                                    (
-                                        session.harness_id.as_str().to_owned(),
-                                        session.session_id.clone(),
-                                    )
-                                })
-                                .collect::<std::collections::HashSet<_>>();
-                            page.sessions
-                                .extend(pinned.sessions.into_iter().filter(|session| {
-                                    included.insert((
-                                        session.harness_id.as_str().to_owned(),
-                                        session.session_id.clone(),
-                                    ))
-                                }));
+                        Ok(pinned) if pinned.snapshot_id == page.snapshot_id => {
+                            page.sessions.extend(pinned.sessions);
                         }
-                        Err(_) if notice.is_none() => {
-                            notice = Some("Pending session pinning is unavailable".into())
-                        }
-                        Err(_) => {}
+                        _ => notice = Some("Pending session pinning is unavailable".into()),
                     }
                 }
                 if partial && notice.is_none() {

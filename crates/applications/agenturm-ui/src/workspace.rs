@@ -4088,9 +4088,8 @@ impl Workspace {
                 );
             }
             keymap::id::WORKFLOW_SEEN => return self.send_key(sender, plain_key('r')),
-            keymap::id::ROSTER_LOCATE | keymap::id::WORKFLOW_LOCATE => {
-                return self.send_key(sender, plain_key('l'));
-            }
+            keymap::id::ROSTER_LOCATE => return self.send_key(sender, plain_key('L')),
+            keymap::id::WORKFLOW_LOCATE => return self.send_key(sender, plain_key('l')),
             keymap::id::WORKFLOW_RESUME => return self.send_key(sender, plain_key('c')),
             keymap::id::WORKFLOW_RETRY => return self.send_key(sender, plain_key('T')),
             keymap::id::WORKFLOW_SETTINGS => return self.send_key(sender, plain_key('S')),
@@ -4289,7 +4288,7 @@ impl Workspace {
                     );
                 }
             }
-            KeyCode::Char('l') => {
+            KeyCode::Char('L') => {
                 if let Some(request) = self.agents.current().and_then(locatable_request) {
                     self.request(
                         sender,
@@ -7779,14 +7778,14 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         let mut workspace = Workspace::new();
         workspace.agents.update(catalog(vec![row.clone()]));
-        press(&mut workspace, &sender, KeyCode::Char('l'));
+        press(&mut workspace, &sender, KeyCode::Char('L'));
         assert!(
             receiver.try_recv().is_err(),
             "must not guess a worker terminal"
         );
         row.pending_requests.push(request.clone());
         workspace.agents.update(catalog(vec![row]));
-        press(&mut workspace, &sender, KeyCode::Char('l'));
+        press(&mut workspace, &sender, KeyCode::Char('L'));
         assert!(matches!(
             receiver.try_recv(),
             Ok(WorkspaceRequest::Work(WorkCommand::Locate(found))) if found == request
@@ -7797,9 +7796,11 @@ mod tests {
     fn selecting_session_survives_attention_reorder() {
         let selected = session("harness.pi", "alpha", "running", None);
         let other = session("harness.codex", "zeta", "running", None);
-        let mut agents = AgentList::default();
-        agents.flat = true;
-        agents.grouping = command_center::Grouping::None;
+        let mut agents = AgentList {
+            flat: true,
+            grouping: command_center::Grouping::None,
+            ..AgentList::default()
+        };
         agents.update(catalog(vec![selected.clone(), other.clone()]));
         agents.move_selection(true);
         assert_eq!(
@@ -8686,8 +8687,10 @@ mod tests {
         reviewed_failure.updated_at_unix_ns = day + 1;
         reviewed_failure.reviewed = true;
 
-        let mut agents = AgentList::default();
-        agents.flat = true;
+        let mut agents = AgentList {
+            flat: true,
+            ..AgentList::default()
+        };
         agents.update(catalog_at(
             vec![
                 active.clone(),
