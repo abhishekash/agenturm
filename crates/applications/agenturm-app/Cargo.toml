@@ -7,6 +7,12 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+agenturm-protocol = { path = "../../core/agenturm-protocol" }
+agenturm-claude-harness = { path = "../../plugins/harnesses/agenturm-claude-harness" }
+agenturm-codex-harness = { path = "../../plugins/harnesses/agenturm-codex-harness" }
+agenturm-opencode-harness = { path = "../../plugins/harnesses/agenturm-opencode-harness" }
+agenturm-pi-harness = { path = "../../plugins/harnesses/agenturm-pi-harness" }
+agenturm-kiro-harness = { path = "../../plugins/harnesses/agenturm-kiro-harness" }
 agenturm-kernel = { path = "../../core/agenturm-kernel" }
 agenturm-runtime = { path = "../../plugins/host/agenturm-runtime" }
 agenturm-service = { path = "../agenturm-service" }
@@ -28,7 +34,6 @@ signal-hook = { version = "0.3", features = ["extended-siginfo"] }
 agenturm-content = { path = "../../plugins/host/agenturm-content" }
 agenturm-storage-service = { path = "../../storage/agenturm-storage-service" }
 agenturm-jsonl-source = { path = "../../plugins/host/agenturm-jsonl-source" }
-agenturm-opencode-harness = { path = "../../plugins/harnesses/agenturm-opencode-harness" }
 rustix = { version = "1.1", features = ["fs"] }
 time = { version = "0.3", features = ["parsing", "local-offset"] }
 

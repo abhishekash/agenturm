@@ -17,6 +17,7 @@ mod operation_table;
 mod palette;
 mod pane_filter;
 mod theme;
+pub mod tracing_setup;
 pub mod usage_chart;
 mod workbench;
 mod workspace;
@@ -57,7 +58,7 @@ pub use workspace::{
     HistorySelection, McpSearchScope, NativeSessionContext, ProjectOrigin, RecordedSession,
     ReviewVersion, RosterWakeSignal, SessionCatalog, SessionCursor, SessionView, WorkspaceRequest,
     WorkspaceResponse, WorkspaceView, run_workspace, run_workspace_with_readers,
-    run_workspace_with_roster_signal, run_workspace_with_stop,
+    run_workspace_with_roster_signal, run_workspace_with_stop, run_workspace_with_tracing,
 };
 
 use agenturm_kernel::ReadSnapshot;

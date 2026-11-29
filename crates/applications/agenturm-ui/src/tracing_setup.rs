@@ -1,0 +1,539 @@
+//! Local tracing picker. A dedicated worker owns discovery and settings I/O.
+use crate::{Block, Borders, Frame, Line, Modifier, Paragraph, Rect, Span, Style, theme};
+use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::widgets::Clear;
+use std::sync::mpsc;
+
+#[derive(Clone, Debug)]
+pub struct HarnessRow {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub available: bool,
+    pub status: String,
+}
+pub trait Setup: Send {
+    fn first_launch(&self) -> bool;
+    fn remember(&self) -> Result<(), String>;
+    fn list(&self) -> Vec<HarnessRow>;
+    fn apply(&self, id: &str, enabled: bool) -> Result<HarnessRow, String>;
+}
+enum Command {
+    List(u64),
+    Apply(Vec<(String, bool)>),
+    Skip,
+}
+enum Reply {
+    Offer,
+    Rows(u64, Vec<HarnessRow>),
+    Applied(
+        Vec<(String, Result<HarnessRow, String>)>,
+        Result<(), String>,
+    ),
+    Skipped(Result<(), String>),
+}
+#[derive(PartialEq)]
+enum Page {
+    Closed,
+    Offer,
+    Loading,
+    List,
+    Saving,
+}
+pub(crate) struct Picker {
+    command: mpsc::Sender<Command>,
+    replies: mpsc::Receiver<Reply>,
+    page: Page,
+    rows: Vec<(HarnessRow, bool)>,
+    cursor: usize,
+    first: usize,
+    bounds: Rect,
+    message: Option<String>,
+    saved: bool,
+    generation: u64,
+}
+impl Picker {
+    pub(crate) fn start<'s>(scope: &'s std::thread::Scope<'s, '_>, setup: Box<dyn Setup>) -> Self {
+        let (command, requests) = mpsc::channel();
+        let (send, replies) = mpsc::channel();
+        scope.spawn(move || {
+            if setup.first_launch() {
+                let _ = send.send(Reply::Offer);
+            }
+            for request in requests {
+                let reply = match request {
+                    Command::List(gen_id) => Reply::Rows(gen_id, setup.list()),
+                    Command::Skip => Reply::Skipped(setup.remember()),
+                    Command::Apply(changes) => {
+                        let results = changes
+                            .into_iter()
+                            .map(|(id, desired)| {
+                                let result = setup.apply(&id, desired);
+                                (id, result)
+                            })
+                            .collect();
+                        Reply::Applied(results, setup.remember())
+                    }
+                };
+                if send.send(reply).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            command,
+            replies,
+            page: Page::Closed,
+            rows: vec![],
+            cursor: 0,
+            first: 0,
+            bounds: Rect::default(),
+            message: None,
+            saved: false,
+            generation: 0,
+        }
+    }
+    pub(crate) fn active(&self) -> bool {
+        self.page != Page::Closed
+    }
+    pub(crate) fn open(&mut self) {
+        self.message = None;
+        self.cursor = 0;
+        self.first = 0;
+        self.page = Page::Loading;
+        self.generation = self.generation.wrapping_add(1);
+        self.saved = false;
+        let _ = self.command.send(Command::List(self.generation));
+    }
+    pub(crate) fn poll(&mut self) -> bool {
+        let Ok(reply) = self.replies.try_recv() else {
+            return false;
+        };
+        match reply {
+            Reply::Offer if !self.active() => {
+                self.cursor = 0;
+                self.page = Page::Offer;
+            }
+            Reply::Rows(id, rows) if self.page == Page::Loading && id == self.generation => {
+                self.rows = rows
+                    .into_iter()
+                    .map(|row| {
+                        let desired = row.enabled;
+                        (row, desired)
+                    })
+                    .collect();
+                self.page = Page::List;
+            }
+            Reply::Skipped(Ok(())) => self.page = Page::Closed,
+            Reply::Skipped(Err(error)) => {
+                self.message = Some(error);
+                self.page = Page::Offer;
+            }
+            Reply::Applied(results, preference) => {
+                let mut failed = false;
+                for (id, result) in results {
+                    if let Some((row, desired)) = self.rows.iter_mut().find(|(r, _)| r.id == id) {
+                        match result {
+                            Ok(current) => {
+                                *row = current;
+                                failed |= row.enabled != *desired;
+                            }
+                            Err(error) => {
+                                row.status = error;
+                                failed = true;
+                            }
+                        }
+                    }
+                }
+                self.saved = preference.is_ok() && !failed;
+                self.message = Some(match preference {
+                    Err(err) => err,
+                    Ok(()) if failed => "Check rows below · Enter to retry".into(),
+                    Ok(()) => "Saved · new sessions use these settings".into(),
+                });
+                self.page = Page::List;
+            }
+            _ => {}
+        }
+        true
+    }
+    fn skip(&mut self) {
+        self.page = Page::Saving;
+        let _ = self.command.send(Command::Skip);
+    }
+    fn apply(&mut self) {
+        let changes: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|(row, desired)| row.enabled != *desired)
+            .map(|(row, desired)| (row.id.clone(), *desired))
+            .collect();
+        if changes.is_empty() && self.saved {
+            self.page = Page::Closed;
+            return;
+        }
+        if changes.is_empty() {
+            self.skip();
+            return;
+        }
+        self.page = Page::Saving;
+        let _ = self.command.send(Command::Apply(changes));
+    }
+    fn toggle(&mut self) {
+        if let Some((row, desired)) = self.rows.get_mut(self.cursor)
+            && row.available
+        {
+            *desired = !*desired;
+            self.saved = false;
+            self.message = None;
+        }
+    }
+    pub(crate) fn handles_key(&mut self, key: KeyEvent) -> bool {
+        if key
+            .modifiers
+            .contains(crossterm::event::KeyModifiers::CONTROL)
+            && key.code == KeyCode::Char('c')
+        {
+            return false;
+        }
+        if self.page == Page::Offer
+            && !matches!(
+                key.code,
+                KeyCode::Char('e' | 's')
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Tab
+                    | KeyCode::Enter
+                    | KeyCode::Esc
+            )
+        {
+            // Keep the normal Home shortcuts available on the very first launch.
+            self.page = Page::Closed;
+            return false;
+        }
+        self.active()
+    }
+    pub(crate) fn key(&mut self, key: KeyEvent) {
+        match (&self.page, key.code) {
+            (Page::Offer, KeyCode::Char('s') | KeyCode::Esc) => self.skip(),
+            (Page::Offer, KeyCode::Left | KeyCode::Right | KeyCode::Tab) => {
+                self.cursor = 1 - self.cursor
+            }
+            (Page::Offer, KeyCode::Enter) if self.cursor == 1 => self.skip(),
+            (Page::Offer, KeyCode::Char('e') | KeyCode::Enter) => self.open(),
+            (Page::List | Page::Loading, KeyCode::Esc | KeyCode::Char('q')) => {
+                self.page = Page::Closed
+            }
+            (Page::List, KeyCode::Up | KeyCode::Char('k')) => {
+                self.cursor = self.cursor.saturating_sub(1)
+            }
+            (Page::List, KeyCode::Down | KeyCode::Char('j')) => {
+                self.cursor = (self.cursor + 1).min(self.rows.len().saturating_sub(1))
+            }
+            (Page::List, KeyCode::Char(' ')) => self.toggle(),
+            (Page::List, KeyCode::Enter) => self.apply(),
+            _ => {}
+        }
+    }
+    pub(crate) fn handles_mouse(&mut self, event: MouseEvent) -> bool {
+        if self.page == Page::Offer
+            && matches!(
+                event.kind,
+                MouseEventKind::Down(_) | MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+            )
+            && !self.bounds.contains((event.column, event.row).into())
+        {
+            self.page = Page::Closed;
+            return false;
+        }
+        self.active()
+    }
+    pub(crate) fn mouse(&mut self, event: MouseEvent) {
+        if event.kind != MouseEventKind::Down(MouseButton::Left)
+            || !self.bounds.contains((event.column, event.row).into())
+        {
+            return;
+        }
+        let x = event.column - self.bounds.x;
+        let y = event.row - self.bounds.y;
+        match self.page {
+            Page::Offer if y == 4 && (2..12).contains(&x) => self.open(),
+            Page::Offer if y == 4 && (13..23).contains(&x) => self.skip(),
+            Page::List if y >= 2 && y < self.bounds.height.saturating_sub(2) => {
+                let i = self.first + usize::from(y - 2);
+                if i < self.rows.len() {
+                    self.cursor = i;
+                    self.toggle();
+                }
+            }
+            Page::List if y == self.bounds.height.saturating_sub(2) => {
+                if self.saved || self.rows.is_empty() {
+                    if (2..13).contains(&x) {
+                        self.apply();
+                    }
+                } else {
+                    match x {
+                        2..=14 => self.toggle(),
+                        19..=30 => self.apply(),
+                        34..=45 => self.page = Page::Closed,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    pub(crate) fn draw(&mut self, frame: &mut Frame<'_>) {
+        if !self.active() {
+            return;
+        }
+        let colors = theme::palette();
+        let screen = frame.area();
+        let width = screen.width.min(68);
+        let height = screen.height.min(if self.page == Page::List {
+            (self.rows.len() as u16 + 4).max(6)
+        } else {
+            7
+        });
+        let area = Rect::new(
+            (screen.width - width) / 2,
+            if self.page == Page::Offer {
+                screen.height.saturating_sub(height + 1)
+            } else {
+                (screen.height - height) / 2
+            },
+            width,
+            height,
+        );
+        self.bounds = area;
+        frame.render_widget(Clear, area);
+        let panel = Style::default().bg(colors.panel).fg(colors.text);
+        let focus = panel.fg(colors.primary).add_modifier(Modifier::BOLD);
+        let muted = panel.fg(colors.muted);
+        frame.render_widget(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Local tracing ")
+                .border_style(panel.fg(colors.primary))
+                .style(panel),
+            area,
+        );
+        let mut lines = vec![];
+        match self.page {
+            Page::Offer => {
+                lines.push(Line::styled("Enable local tracing for your agents?", focus));
+                lines.push(Line::from(
+                    "Choose which agents send traces to this computer.",
+                ));
+                lines.push(Line::styled(self.message.as_deref().unwrap_or(""), muted));
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        " [E]nable ",
+                        if self.cursor == 0 {
+                            focus.reversed()
+                        } else {
+                            muted
+                        },
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        " [S]kip ",
+                        if self.cursor == 1 {
+                            focus.reversed()
+                        } else {
+                            muted
+                        },
+                    ),
+                    Span::styled("    q Quit", muted),
+                ]));
+            }
+            Page::Loading => lines.push(Line::from("Looking for local harnesses…")),
+            Page::Saving => lines.push(Line::from("Saving tracing settings…")),
+            Page::List => {
+                lines.push(Line::styled(
+                    self.message
+                        .as_deref()
+                        .unwrap_or("Choose harnesses for local traces"),
+                    focus,
+                ));
+                let visible = usize::from(height.saturating_sub(4));
+                self.first = self
+                    .first
+                    .min(self.cursor)
+                    .max((self.cursor + 1).saturating_sub(visible));
+                for (i, (row, desired)) in
+                    self.rows.iter().enumerate().skip(self.first).take(visible)
+                {
+                    let mark = if !row.available {
+                        " – "
+                    } else if *desired {
+                        "[x]"
+                    } else {
+                        "[ ]"
+                    };
+                    let status = if row.enabled != *desired && row.status == "Off" {
+                        "Enable on apply"
+                    } else if row.enabled != *desired && row.status.starts_with("Configured") {
+                        "Disable on apply"
+                    } else {
+                        &row.status
+                    };
+                    lines.push(Line::styled(
+                        format!("{mark} {:<12} {status}", row.name),
+                        if i == self.cursor {
+                            focus.reversed()
+                        } else {
+                            panel
+                        },
+                    ));
+                }
+                if self.rows.is_empty() {
+                    lines.push(Line::styled("No harnesses detected", muted));
+                }
+                while lines.len() < usize::from(height.saturating_sub(3)) {
+                    lines.push(Line::default());
+                }
+                let footer = if self.rows.is_empty() || self.saved {
+                    "Enter  Done"
+                } else {
+                    "Space  Toggle    Enter  Apply    Esc  Cancel"
+                };
+                lines.push(Line::styled(footer, muted));
+            }
+            Page::Closed => {}
+        }
+        frame.render_widget(
+            Paragraph::new(lines).style(panel),
+            Rect::new(
+                area.x + 2,
+                area.y + 1,
+                width.saturating_sub(4),
+                height.saturating_sub(2),
+            ),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn fixture() -> (Picker, mpsc::Receiver<Command>, mpsc::Sender<Reply>) {
+        let (command, requests) = mpsc::channel();
+        let (send, replies) = mpsc::channel();
+        (
+            Picker {
+                command,
+                replies,
+                page: Page::Closed,
+                rows: vec![],
+                cursor: 0,
+                first: 0,
+                bounds: Rect::default(),
+                message: None,
+                saved: false,
+                generation: 0,
+            },
+            requests,
+            send,
+        )
+    }
+    fn key(picker: &mut Picker, code: KeyCode) {
+        picker.key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    fn row(id: &str) -> HarnessRow {
+        HarnessRow {
+            id: id.into(),
+            name: id.into(),
+            enabled: false,
+            available: true,
+            status: "Off".into(),
+        }
+    }
+    #[test]
+    fn offer_skip_cancel_and_stale_discovery() {
+        let (mut p, requests, send) = fixture();
+        send.send(Reply::Offer).unwrap();
+        p.poll();
+        key(&mut p, KeyCode::Char('s'));
+        assert!(matches!(requests.recv().unwrap(), Command::Skip));
+        send.send(Reply::Skipped(Ok(()))).unwrap();
+        p.poll();
+        assert!(!p.active());
+        p.open();
+        let Command::List(old) = requests.recv().unwrap() else {
+            panic!()
+        };
+        key(&mut p, KeyCode::Esc);
+        p.open();
+        let Command::List(current) = requests.recv().unwrap() else {
+            panic!()
+        };
+        send.send(Reply::Rows(old, vec![row("obsolete")])).unwrap();
+        p.poll();
+        assert!(p.rows.is_empty());
+        send.send(Reply::Rows(current, vec![])).unwrap();
+        p.poll();
+        for (w, h) in [(60, 18), (80, 24), (120, 32)] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| p.draw(f)).unwrap();
+            let rendered = t
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(rendered.contains("No harnesses detected") && rendered.contains("Enter  Done"));
+        }
+        key(&mut p, KeyCode::Esc);
+        assert!(requests.try_recv().is_err());
+    }
+    #[test]
+    fn apply_retries_only_failed_rows_and_discards_unapplied_changes() {
+        let (mut p, requests, send) = fixture();
+        p.open();
+        let Command::List(id) = requests.recv().unwrap() else {
+            panic!()
+        };
+        send.send(Reply::Rows(id, vec![row("one"), row("two")]))
+            .unwrap();
+        p.poll();
+        key(&mut p, KeyCode::Char(' '));
+        key(&mut p, KeyCode::Down);
+        key(&mut p, KeyCode::Char(' '));
+        key(&mut p, KeyCode::Enter);
+        let Command::Apply(changes) = requests.recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(changes.len(), 2);
+        let mut one = row("one");
+        one.enabled = true;
+        send.send(Reply::Applied(
+            vec![
+                ("one".into(), Ok(one)),
+                ("two".into(), Err("Could not write".into())),
+            ],
+            Ok(()),
+        ))
+        .unwrap();
+        p.poll();
+        assert_eq!(p.rows[1].0.status, "Could not write");
+        key(&mut p, KeyCode::Enter);
+        let Command::Apply(changes) = requests.recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(changes, vec![("two".into(), true)]);
+        let mut two = row("two");
+        two.enabled = true;
+        send.send(Reply::Applied(vec![("two".into(), Ok(two))], Ok(())))
+            .unwrap();
+        p.poll();
+        assert!(p.saved);
+        key(&mut p, KeyCode::Char(' '));
+        key(&mut p, KeyCode::Esc);
+        assert!(!p.active() && requests.try_recv().is_err());
+    }
+}

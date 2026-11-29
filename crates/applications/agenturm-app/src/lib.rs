@@ -55,6 +55,7 @@ mod trace_import;
 mod trace_progress;
 mod trace_receiver;
 mod trace_run;
+mod tracing_setup;
 mod usage_history;
 mod view_export;
 mod workflow_alerts;
@@ -1895,7 +1896,7 @@ pub fn execute_cockpit_with_extensions(
     let mut roster_store = archive;
     let mut roster_revision = None;
     let mut first_roster = true;
-    agenturm_ui::run_workspace_with_readers(
+    agenturm_ui::run_workspace_with_tracing(
         |request| commands(request, Arc::clone(&ui_stop)),
         foreground,
         |request, cancel, publish| {
@@ -1972,6 +1973,13 @@ pub fn execute_cockpit_with_extensions(
         },
         Arc::clone(&ui_stop),
         Some(Arc::clone(&roster_changed)),
+        (db.is_none()
+            && std::io::IsTerminal::is_terminal(&std::io::stdin())
+            && std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        .then(|| {
+            Box::<tracing_setup::LocalSetup>::default()
+                as Box<dyn agenturm_ui::tracing_setup::Setup>
+        }),
     )
     .map_err(|error| error.to_string())
 }
