@@ -63,6 +63,7 @@ pub(super) fn selection(projection: &HistoryProjection) -> (Option<&'static str>
         HistoryProjection::Usage => ("usage", None),
         HistoryProjection::Relationships => ("relationships", None),
         HistoryProjection::WorkflowAlerts => ("workflow_alerts", None),
+        HistoryProjection::RequestTransitions => ("request_transitions", None),
     };
     (Some(name), filter)
 }
@@ -73,6 +74,22 @@ pub(super) const WORKFLOW_ALERTS_FILTER: &str = "
     observation.scope='session'
     AND substr(observation.source_id,1,5)<>'otlp.'
     AND json_extract(observation.kind_json,'$.kind') IN ('lifecycle','usage','reported_cost')
+    AND NOT EXISTS (
+        SELECT 1 FROM agenturm_observations correction
+        JOIN agenturm_history_batches correction_batch
+          ON correction_batch.request_id=correction.request_id
+        WHERE correction.source_id=observation.source_id AND correction.event_id=observation.event_id
+          AND correction.revision>observation.revision AND correction_batch.sequence<=?1
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM agenturm_retired_observations retired
+        WHERE retired.source_id=observation.source_id AND retired.event_id=observation.event_id
+          AND retired.revision>observation.revision
+    )";
+
+pub(super) const REQUEST_TRANSITIONS_FILTER: &str = "
+    observation.scope='session'
+    AND json_extract(observation.kind_json,'$.kind') IN ('lifecycle','native_request','permission_decision')
     AND NOT EXISTS (
         SELECT 1 FROM agenturm_observations correction
         JOIN agenturm_history_batches correction_batch
@@ -112,6 +129,7 @@ pub(super) fn require_cursor(
     }
     let workflow_filter = match projection {
         HistoryProjection::WorkflowAlerts => WORKFLOW_ALERTS_FILTER,
+        HistoryProjection::RequestTransitions => REQUEST_TRANSITIONS_FILTER,
         _ => "1",
     };
     let sql = format!(
@@ -154,6 +172,12 @@ pub(super) fn require_cursor(
 fn matches_projection(kind: &ObservationKind, projection: &HistoryProjection) -> bool {
     match (kind, projection) {
         (ObservationKind::HostSample(_), _) => false,
+        (
+            ObservationKind::Lifecycle { .. }
+            | ObservationKind::NativeRequest(_)
+            | ObservationKind::PermissionDecision(_),
+            HistoryProjection::RequestTransitions,
+        ) => true,
         (
             ObservationKind::TraceSpanSummary(_) | ObservationKind::MetricDescriptor(_),
             HistoryProjection::Activity,

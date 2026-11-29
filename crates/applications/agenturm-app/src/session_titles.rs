@@ -1,11 +1,14 @@
 //! Saved task labels and separate retained activity captions.
 
-use agenturm_kernel::{ExtensionId, Observation, ObservationKind, ObservationQuery};
-use agenturm_store::{SessionPage, bounded_text_preview};
+use agenturm_kernel::{
+    ExtensionId, Observation, ObservationKind, ObservationQuery, ObservationScope, ReadSnapshot,
+};
+use agenturm_store::{SessionPage, SessionSummary, bounded_text_preview};
+use agenturm_ui::{HomeEvidence, HomeReview, RecordedTurn};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::HistoryReader;
+use super::{HistoryReader, session_evidence::turn_review};
 
 const MAX_TITLE_BYTES: usize = 256;
 const ROSTER_EVIDENCE_LIMIT: usize = 256;
@@ -24,6 +27,14 @@ pub(super) fn load(
         .iter()
         .map(|row| (row.harness_id.clone(), row.session_id.clone()))
         .collect::<BTreeSet<_>>();
+    load_titles(store, workspace, &keys)
+}
+
+fn load_titles(
+    store: &impl HistoryReader,
+    workspace: &Path,
+    keys: &BTreeSet<SessionKey>,
+) -> BTreeMap<SessionKey, String> {
     let tasks = store
         .workspace_ledger(workspace)
         .and_then(|ledger| {
@@ -32,31 +43,195 @@ pub(super) fn load(
                 .map_err(|error| error.to_string())
         })
         .unwrap_or_default();
-    task_titles(&keys, tasks)
+    task_titles(keys, tasks)
 }
 
-pub(super) fn last_activity(
+pub(super) fn review_title(
     store: &impl HistoryReader,
-    page: &SessionPage,
-) -> BTreeMap<SessionKey, String> {
+    workspace: &Path,
+    turn: &RecordedTurn,
+) -> Option<String> {
+    // The task ledger here is session-scoped. Never substitute a parent
+    // session's title for an exact worker's task.
+    if turn.worker_id.is_some() {
+        return None;
+    }
+    let key = (
+        ExtensionId::parse(&turn.harness_id).ok()?,
+        turn.session_id.clone(),
+    );
+    load_titles(store, workspace, &BTreeSet::from([key.clone()])).remove(&key)
+}
+
+#[derive(Default)]
+pub(super) struct RosterActivity {
+    pub captions: BTreeMap<SessionKey, String>,
+    turns: BTreeMap<SessionKey, TurnActivity>,
+}
+
+#[derive(Default)]
+struct TurnActivity {
+    action_at: Option<u64>,
+    material_at: Option<u64>,
+    summary: Option<Box<str>>,
+}
+
+pub(super) fn roster_activity(store: &impl HistoryReader, page: &SessionPage) -> RosterActivity {
     if page.sessions.is_empty() {
-        return BTreeMap::new();
+        return RosterActivity::default();
+    }
+    let Ok(evidence) = store.query_observations(&ObservationQuery {
+        snapshot_id: Some(page.snapshot_id),
+        ..ObservationQuery::latest(ROSTER_EVIDENCE_LIMIT)
+    }) else {
+        return RosterActivity::default();
+    };
+    if evidence.snapshot_id != page.snapshot_id {
+        return RosterActivity::default();
     }
     let keys = page
         .sessions
         .iter()
         .map(|row| (row.harness_id.clone(), row.session_id.clone()))
         .collect();
-    let Ok(evidence) = store.query_observations(&ObservationQuery {
-        snapshot_id: Some(page.snapshot_id),
-        ..ObservationQuery::latest(ROSTER_EVIDENCE_LIMIT)
-    }) else {
-        return BTreeMap::new();
-    };
-    if evidence.snapshot_id != page.snapshot_id {
-        return BTreeMap::new();
+    RosterActivity {
+        captions: activity_captions(&keys, &evidence.observations),
+        turns: turn_activity(&page.sessions, &evidence.observations, evidence.has_more),
     }
-    activity_captions(&keys, &evidence.observations)
+}
+
+fn turn_activity(
+    sessions: &[SessionSummary],
+    observations: &[Observation],
+    partial: bool,
+) -> BTreeMap<SessionKey, TurnActivity> {
+    let anchors = sessions
+        .iter()
+        .filter_map(|row| {
+            let life = row.lifecycle.as_ref()?;
+            let turn = life.turn_id.as_deref()?;
+            Some((
+                (&row.harness_id, row.session_id.as_str()),
+                (
+                    turn,
+                    life.worker_id.as_deref(),
+                    matches!(life.state.as_str(), "completed" | "failed"),
+                ),
+            ))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut turns = BTreeMap::<_, TurnActivity>::new();
+    let mut review_events = BTreeMap::<SessionKey, Vec<&Observation>>::new();
+    for observation in observations {
+        let identity = &observation.identity;
+        let (Some(session), Some(turn)) = (&identity.session_id, identity.turn_id.as_deref())
+        else {
+            continue;
+        };
+        let Some(&(anchored_turn, anchored_worker, is_review)) =
+            anchors.get(&(&observation.harness_id, session.as_str()))
+        else {
+            continue;
+        };
+        if identity.scope != ObservationScope::Session
+            || (anchored_turn, anchored_worker) != (turn, identity.worker_id.as_deref())
+        {
+            continue;
+        }
+        if is_review {
+            review_events
+                .entry((observation.harness_id.clone(), session.clone()))
+                .or_default()
+                .push(observation);
+        }
+        let material = matches!(
+            &observation.kind,
+            ObservationKind::Check { .. }
+                | ObservationKind::FileChange(_)
+                | ObservationKind::FileEdit(_)
+        );
+        // A source-backed start/resume is an action even when no tool has
+        // run yet. A consent decision or a telemetry update alone is not.
+        let started_or_resumed = matches!(&observation.kind, ObservationKind::Lifecycle { state, .. }
+            if matches!(state.as_str(), "running" | "started" | "restored"));
+        if material
+            || started_or_resumed
+            || matches!(
+                &observation.kind,
+                ObservationKind::Tool { .. }
+                    | ObservationKind::McpCall { .. }
+                    | ObservationKind::PullRequestRaised { .. }
+            )
+        {
+            let facts = turns
+                .entry((observation.harness_id.clone(), session.clone()))
+                .or_default();
+            let at = Some(observation.observed_at_unix_ns);
+            facts.action_at = facts.action_at.max(at);
+            if material {
+                facts.material_at = facts.material_at.max(at);
+            }
+        }
+    }
+    for (key, evidence) in review_events {
+        turns.entry(key).or_default().summary = Some(
+            turn_review::project(&evidence, partial)
+                .summary
+                .into_boxed_str(),
+        );
+    }
+    turns
+}
+
+impl RosterActivity {
+    pub fn home_evidence(
+        &self,
+        key: &SessionKey,
+        session: &SessionSummary,
+        snapshot_id: ReadSnapshot,
+        day_start_unix_ns: u64,
+        unreviewed: bool,
+    ) -> HomeEvidence {
+        let mut evidence = HomeEvidence::default();
+        let Some(life) = &session.lifecycle else {
+            return evidence;
+        };
+        let Some(turn_id) = &life.turn_id else {
+            return evidence;
+        };
+        let facts = self.turns.get(key);
+        match life.state.as_str() {
+            "completed" | "failed" if unreviewed => {
+                // The session's latest timestamp can be unrelated (e.g. usage).
+                // Only the exact lifecycle and same-turn material facts age review.
+                let changed_at_unix_ns = facts
+                    .and_then(|facts| facts.material_at)
+                    .unwrap_or(0)
+                    .max(life.observed_at_unix_ns);
+                if changed_at_unix_ns >= day_start_unix_ns {
+                    evidence.review = Some(Box::new(HomeReview {
+                        turn: RecordedTurn {
+                            harness_id: session.harness_id.as_str().to_owned(),
+                            session_id: session.session_id.clone(),
+                            turn_id: turn_id.clone(),
+                            worker_id: life.worker_id.clone(),
+                            snapshot_id,
+                            lifecycle: Some((life.state.clone(), life.reason_code.clone())),
+                        },
+                        changed_at_unix_ns,
+                        summary: facts
+                            .and_then(|facts| facts.summary.clone())
+                            .or_else(|| Some("Check evidence unavailable on this page".into())),
+                    }));
+                }
+            }
+            "running" | "started" | "restored" => {
+                evidence.working_at_unix_ns = facts.and_then(|facts| facts.action_at)
+            }
+            _ => {}
+        }
+        evidence
+    }
 }
 
 fn task_titles(
@@ -140,6 +315,197 @@ fn activity_caption(kind: &ObservationKind) -> Option<String> {
 mod tests {
     use super::*;
     use agenturm_kernel::{ObservationIdentity, TraceSpan, TraceStatus};
+    use agenturm_store::{ReviewVersion, SessionLifecycle};
+
+    fn summary(state: &str, lifecycle_at: u64) -> SessionSummary {
+        SessionSummary {
+            harness_id: ExtensionId::parse("fixture.independent").unwrap(),
+            session_id: "session".into(),
+            observed_at_unix_ns: 200,
+            review_version: ReviewVersion {
+                read_incarnation: None,
+                receipt_sequence: 1,
+                retained_observations: 1,
+            },
+            lifecycle: Some(SessionLifecycle {
+                observed_at_unix_ns: lifecycle_at,
+                state: state.into(),
+                reason_code: None,
+                worker_id: Some("worker".into()),
+                turn_id: Some("current".into()),
+            }),
+            parent_session_id: None,
+            relationship_kind: None,
+        }
+    }
+
+    fn event(session: &SessionSummary, at: u64, kind: ObservationKind) -> Observation {
+        let life = session.lifecycle.as_ref().unwrap();
+        Observation {
+            harness_id: session.harness_id.clone(),
+            identity: ObservationIdentity {
+                worker_id: life.worker_id.clone(),
+                turn_id: life.turn_id.clone(),
+                ..ObservationIdentity::session(session.session_id.clone())
+            },
+            event_id: format!("event-{at}"),
+            revision: 0,
+            observed_at_unix_ns: at,
+            kind,
+        }
+    }
+
+    fn home(session: &SessionSummary, events: &[Observation], unreviewed: bool) -> HomeEvidence {
+        let activity = RosterActivity {
+            turns: turn_activity(std::slice::from_ref(session), events, false),
+            ..Default::default()
+        };
+        activity.home_evidence(
+            &(session.harness_id.clone(), session.session_id.clone()),
+            session,
+            ReadSnapshot::from(7),
+            100,
+            unreviewed,
+        )
+    }
+
+    fn check() -> ObservationKind {
+        ObservationKind::Check {
+            category: "test".into(),
+            result: "passed".into(),
+        }
+    }
+
+    fn usage() -> ObservationKind {
+        ObservationKind::Usage {
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            total_tokens: Some(100_000),
+        }
+    }
+
+    #[test]
+    fn home_review_uses_lifecycle_or_exact_turn_material_time() {
+        let today = summary("failed", 105);
+        let review = home(&today, &[event(&today, 200, usage())], true)
+            .review
+            .unwrap();
+        assert_eq!(review.changed_at_unix_ns, 105);
+        assert_eq!(review.turn.harness_id, today.harness_id.as_str());
+        assert_eq!(review.turn.session_id, today.session_id);
+        assert_eq!(review.turn.turn_id, "current");
+        assert_eq!(review.turn.worker_id.as_deref(), Some("worker"));
+        assert_eq!(review.turn.snapshot_id, ReadSnapshot::from(7));
+        assert_eq!(review.turn.lifecycle, Some(("failed".into(), None)));
+        assert!(home(&today, &[], false).review.is_none());
+
+        let older = summary("completed", 90);
+        let mut wrong_turn = event(&older, 180, check());
+        wrong_turn.identity.turn_id = Some("other".into());
+        let mut wrong_worker = event(&older, 181, check());
+        wrong_worker.identity.worker_id = None;
+        let mut wrong_source = event(&older, 182, check());
+        wrong_source.harness_id = ExtensionId::parse("fixture.other").unwrap();
+        let mut wrong_session = event(&older, 183, check());
+        wrong_session.identity.session_id = Some("other".into());
+        let mut events = vec![
+            wrong_turn,
+            wrong_worker,
+            wrong_source,
+            wrong_session,
+            event(&older, 200, usage()),
+        ];
+        assert!(home(&older, &events, true).review.is_none());
+        events.push(event(&older, 110, check()));
+        assert_eq!(
+            home(&older, &events, true)
+                .review
+                .unwrap()
+                .changed_at_unix_ns,
+            110
+        );
+    }
+
+    #[test]
+    fn home_and_exact_review_share_the_pi_check_before_edit_summary() {
+        let mut pi = summary("completed", 130);
+        pi.harness_id = ExtensionId::parse("fixture.pi").unwrap();
+        let change = agenturm_kernel::pi_file_change(
+            "edit",
+            Some(&serde_json::json!({
+                "path": "src/routes.rs", "oldText": "old route", "newText": "new route"
+            })),
+        )
+        .unwrap();
+        let observations = vec![
+            event(&pi, 110, check()),
+            event(&pi, 120, ObservationKind::FileChange(change)),
+            event(
+                &pi,
+                130,
+                ObservationKind::Lifecycle {
+                    state: "completed".into(),
+                    reason_code: None,
+                },
+            ),
+        ];
+        let review = home(&pi, &observations, true).review.unwrap();
+        let (rows, table, targets) = super::super::session_evidence::turn_review_rows(
+            &agenturm_kernel::Snapshot {
+                observations,
+                ..Default::default()
+            },
+            &review.turn,
+            Some("Route cleanup"),
+        );
+        let wording = review.summary.as_deref().unwrap();
+        assert!(wording.contains("file edit recorded after"), "{wording}");
+        assert!(wording.contains("passed"), "{wording}");
+        assert!(
+            rows.iter()
+                .any(|row| row.label == "Checks and edits" && row.value == wording)
+        );
+        assert_eq!(targets.events[targets.selected.unwrap()].0, "event-120");
+        assert_eq!(table.context[0].value, "Route cleanup");
+        // FileChange has an admitted count, not a public path.
+        assert!(!format!("{rows:?}{table:?}").contains("src/routes.rs"));
+    }
+
+    #[test]
+    fn home_working_requires_an_action_on_the_current_active_turn() {
+        let mut active = summary("running", 105);
+        let mut prior = event(&active, 190, check());
+        prior.identity.turn_id = Some("prior".into());
+        let mut events = vec![prior, event(&active, 200, usage())];
+        assert!(home(&active, &events, true).working_at_unix_ns.is_none());
+        events.push(event(
+            &active,
+            105,
+            ObservationKind::Lifecycle {
+                state: "running".into(),
+                reason_code: None,
+            },
+        ));
+        assert_eq!(home(&active, &events, false).working_at_unix_ns, Some(105));
+        events.extend([
+            event(
+                &active,
+                130,
+                ObservationKind::Tool {
+                    category: "read".into(),
+                    result: "ok".into(),
+                },
+            ),
+            event(&active, 120, check()),
+        ]);
+        assert_eq!(home(&active, &events, false).working_at_unix_ns, Some(130));
+        active.lifecycle.as_mut().unwrap().state = "paused".into();
+        assert!(home(&active, &events, true).working_at_unix_ns.is_none());
+        active.lifecycle = None;
+        assert!(home(&active, &events, true).working_at_unix_ns.is_none());
+    }
 
     #[test]
     fn saved_titles_and_activity_captions_use_exact_source_and_session_keys() {

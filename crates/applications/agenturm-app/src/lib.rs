@@ -32,6 +32,7 @@ mod metric_history;
 mod native_session_context;
 #[cfg(target_os = "linux")]
 mod new_window;
+mod permission_history;
 mod private_output;
 mod prompt_history;
 #[cfg(target_os = "linux")]
@@ -406,6 +407,8 @@ struct AdapterCatalogFile {
 #[serde(deny_unknown_fields)]
 struct AdapterCatalogEntry {
     plugin_id: String,
+    #[serde(default)]
+    display_name: Option<Box<str>>,
     adapter: PathBuf,
     sha256: String,
     protocol: u32,
@@ -419,6 +422,7 @@ struct AdapterCatalogEntry {
 #[derive(Debug)]
 struct ValidatedAdapter {
     adapter: PathBuf,
+    display_name: Option<Box<str>>,
     sha256: String,
     features: Vec<String>,
     observation_format: ObservationFormat,
@@ -1851,6 +1855,18 @@ pub fn execute_cockpit_with_extensions(
                 {
                     return startup.prompt(command).map(WorkspaceResponse::Work);
                 }
+                WorkspaceRequest::History {
+                    selection: HistorySelection::PermissionTimeline(mut route),
+                    before,
+                    include_reviews,
+                } if db.is_some() => {
+                    route.live = false;
+                    WorkspaceRequest::History {
+                        selection: HistorySelection::PermissionTimeline(route),
+                        before,
+                        include_reviews,
+                    }
+                }
                 request => request,
             };
             if store.is_none() {
@@ -1862,6 +1878,12 @@ pub fn execute_cockpit_with_extensions(
             let native_sources = matches!(
                 request,
                 WorkspaceRequest::Sessions(_)
+                    | WorkspaceRequest::MoreRequests(_)
+                    | WorkspaceRequest::Work(
+                        agenturm_ui::WorkCommand::RequestActions(_)
+                            | agenturm_ui::WorkCommand::Locate(_)
+                            | agenturm_ui::WorkCommand::WorkflowResume(_)
+                    )
                     | WorkspaceRequest::History {
                         selection: HistorySelection::All(_),
                         ..
@@ -1972,6 +1994,11 @@ pub fn execute_cockpit_with_extensions(
         },
         Arc::clone(&ui_stop),
         Some(Arc::clone(&roster_changed)),
+        if db.is_some() {
+            agenturm_ui::WorkspaceSource::Archive
+        } else {
+            agenturm_ui::WorkspaceSource::Live
+        },
     )
     .map_err(|error| error.to_string())
 }
@@ -2085,8 +2112,10 @@ fn workspace_response_with_sources(
             };
             Ok(WorkspaceResponse::Sessions(catalog))
         }
+        WorkspaceRequest::MoreRequests(from) => more_requests(store, db, from, native_sources),
         WorkspaceRequest::Work(command) => {
-            cockpit_workflows::execute(store, db, command, stop).map(WorkspaceResponse::Work)
+            cockpit_workflows::execute(store, db, command, native_sources, stop)
+                .map(WorkspaceResponse::Work)
         }
         WorkspaceRequest::MarkReviewed(session) => {
             cockpit_workflows::verify_review_snapshot(store, &session)?;
@@ -2129,6 +2158,9 @@ fn workspace_response_with_sources(
             let selected_agent_scope = matches!(&selection, HistorySelection::Session(_, _));
             let mut page =
                 load_workspace_history(app, store, db, selection, before, include_reviews)?;
+            if page.features.permission_timeline.is_some() {
+                return Ok(WorkspaceResponse::History(page));
+            }
             page.history_identity = store.workspace_history_identity();
             page.private_telemetry_history = store.private_telemetry_history();
             if store.session_title_store().is_some() && !selected_agent_scope {
@@ -2167,7 +2199,11 @@ fn load_progressive_roster(
 ) -> Result<WorkspaceResponse, String> {
     let mut catalog = basic_session_catalog(store, &page);
     if page.sessions.is_empty() {
-        catalog.notice = notice();
+        let sources = sources();
+        enrich_session_catalog(store, db, &mut page, &mut catalog, true, sources.as_ref());
+        if let Some(status) = notice() {
+            append_roster_notice(&mut catalog, status);
+        }
         return Ok(WorkspaceResponse::Sessions(catalog));
     }
     let mut initial = catalog.clone();
@@ -2244,6 +2280,7 @@ fn basic_recorded_session(
     RecordedSession {
         harness_id: session.harness_id.as_str().to_owned(),
         session_id: session.session_id.clone(),
+        provider_display_name: None,
         project_origin: None,
         project_path: None,
         task_title: None,
@@ -2265,6 +2302,7 @@ fn basic_recorded_session(
         reviewed: false,
         review_status_known: false,
         pending_status_known: false,
+        home_evidence: Default::default(),
     }
 }
 
@@ -2289,9 +2327,88 @@ fn basic_session_catalog(
     SessionCatalog {
         sessions,
         older,
+        request_continuation: None,
         notice: None,
         day_start_unix_ns: local_day_start_unix_ns(),
     }
+}
+
+fn more_requests(
+    store: &impl HistoryReader,
+    db: &std::path::Path,
+    from: agenturm_ui::RequestContinuation,
+    source_authority: Option<&discovery::SourceAuthority>,
+) -> Result<WorkspaceResponse, String> {
+    let snapshot = from.proof.snapshot_id;
+    let identity = &from.proof.history_identity;
+    let page = cockpit_workflows::roster_pending_page(store, db, snapshot, Some(&from))?;
+    let mut pending = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for item in page.items {
+        pending
+            .entry((item.owner.source.clone(), item.owner.session.clone()))
+            .or_default()
+            .push(item);
+    }
+    let count = pending.len();
+    let mut rows = Vec::new();
+    if count != 0 {
+        let exact = store.query_sessions(&SessionQuery {
+            session_keys: Some(
+                pending
+                    .keys()
+                    .map(|(source, session)| agenturm_store::SessionKey {
+                        harness_id: source.clone(),
+                        session_id: session.clone(),
+                    })
+                    .collect(),
+            ),
+            snapshot_id: Some(snapshot),
+            ..SessionQuery::latest(count)
+        })?;
+        if exact.snapshot_id != snapshot || exact.next_before.is_some() {
+            return Err("Pending session history changed; refresh Home".into());
+        }
+        let mut titles = session_titles::load(store, db, &exact);
+        let mut projects = session_projects::load(store.session_title_store(), db, &exact);
+        for session in exact.sessions {
+            let key = (
+                session.harness_id.as_str().to_owned(),
+                session.session_id.clone(),
+            );
+            let Some(requests) = pending.remove(&key) else {
+                return Err("Pending session scope changed; refresh Home".into());
+            };
+            let mut row = basic_recorded_session(&session, snapshot, identity.as_deref());
+            let context_key = (session.harness_id.clone(), session.session_id.clone());
+            row.task_title = titles.remove(&context_key).map(String::into_boxed_str);
+            if let Some(project) = projects.remove(&context_key) {
+                row.project_path = Some(project.into_boxed_str());
+                row.project_origin = Some(ProjectOrigin::OperatorTaskWorkspace);
+            }
+            row.pending_requests = requests;
+            row.pending_status_known = !page.partial;
+            rows.push(row);
+        }
+    }
+    if store.workspace_history_identity() != *identity
+        || (store.session_title_store().is_some()
+            && !Store::open_read_only(db).ok().is_some_and(|current| {
+                current.workspace_history_identity() == *identity
+                    && current.read_incarnation().ok() == Some(snapshot.incarnation())
+            }))
+    {
+        return Err("Pending request history changed; refresh Home".into());
+    }
+    if let Some(authority) = source_authority {
+        authority.label_sessions(&mut rows);
+    }
+    let partial = page.partial || !pending.is_empty();
+    Ok(WorkspaceResponse::MoreRequests {
+        from,
+        rows,
+        next: page.next,
+        partial,
+    })
 }
 
 fn enrich_session_catalog(
@@ -2302,18 +2419,22 @@ fn enrich_session_catalog(
     pin_pending: bool,
     source_authority: Option<&discovery::SourceAuthority>,
 ) {
-    if page.sessions.is_empty() {
-        return;
-    }
     let mut pending = std::collections::HashMap::<_, Vec<_>>::new();
     let mut pending_status_known = false;
-    match cockpit_workflows::roster_pending(store, db, page.snapshot_id) {
-        Ok((requests, partial)) => {
+    match cockpit_workflows::roster_pending_page(store, db, page.snapshot_id, None) {
+        Ok(cockpit_workflows::PendingRequestPage {
+            items,
+            partial,
+            next,
+        }) => {
             pending_status_known = !partial;
+            if pin_pending {
+                catalog.request_continuation = next;
+            }
             if partial {
                 append_roster_notice(catalog, "Pending request coverage is partial".into());
             }
-            for item in requests {
+            for item in items {
                 pending
                     .entry((item.owner.source.clone(), item.owner.session.clone()))
                     .or_default()
@@ -2345,10 +2466,7 @@ fn enrich_session_catalog(
                         ..SessionQuery::latest(count)
                     }) {
                         Ok(pinned) if pinned.snapshot_id == page.snapshot_id => {
-                            let history_identity = catalog
-                                .sessions
-                                .first()
-                                .and_then(|row| row.history_identity.clone());
+                            let history_identity = store.workspace_history_identity();
                             catalog.sessions.extend(pinned.sessions.iter().map(|row| {
                                 basic_recorded_session(
                                     row,
@@ -2374,8 +2492,14 @@ fn enrich_session_catalog(
         }
         Err(_) => append_roster_notice(catalog, "Pending request status unavailable".into()),
     }
+    if page.sessions.is_empty() {
+        return;
+    }
+    if let Some(authority) = source_authority {
+        authority.label_sessions(&mut catalog.sessions);
+    }
     let mut titles = session_titles::load(store, db, page);
-    let mut activity = session_titles::last_activity(store, page);
+    let mut activity = session_titles::roster_activity(store, page);
     let mut projects = session_projects::load(store.session_title_store(), db, page);
     let mut native =
         native_session_context::load(store.session_title_store(), db, page, source_authority);
@@ -2430,7 +2554,10 @@ fn enrich_session_catalog(
         let (project_path, project_origin) = project.map_or((None, None), |(path, origin)| {
             (Some(path.into_boxed_str()), Some(origin))
         });
-        let last_activity = activity.remove(&session_key).map(String::into_boxed_str);
+        let last_activity = activity
+            .captions
+            .remove(&session_key)
+            .map(String::into_boxed_str);
         let native_context = if metadata.is_some() || last_activity.is_some() {
             let metadata = metadata.unwrap_or_default();
             Some(Box::new(NativeSessionContext {
@@ -2454,6 +2581,13 @@ fn enrich_session_catalog(
         row.review_status_known = reviewed.is_some();
         row.reviewed =
             reviewed.as_ref().and_then(|rows| rows.get(&key)) == Some(&session.review_version);
+        row.home_evidence = activity.home_evidence(
+            &session_key,
+            session,
+            page.snapshot_id,
+            catalog.day_start_unix_ns,
+            row.review_status_known && !row.reviewed,
+        );
     }
 }
 
@@ -2496,6 +2630,12 @@ fn local_day_start_unix_ns() -> u64 {
 }
 
 trait HistoryReader: ObservationStore {
+    fn query_pending_requests(
+        &self,
+        _query: &agenturm_store::request_index_page::RequestQuery,
+    ) -> Result<Option<agenturm_store::request_index_page::RequestPage>, String> {
+        Ok(None)
+    }
     fn review_ledger(
         &self,
         marker: &std::path::Path,
@@ -2587,6 +2727,12 @@ trait HistoryReader: ObservationStore {
 }
 
 impl HistoryReader for Store {
+    fn query_pending_requests(
+        &self,
+        query: &agenturm_store::request_index_page::RequestQuery,
+    ) -> Result<Option<agenturm_store::request_index_page::RequestPage>, String> {
+        Store::query_pending_requests(self, query, None).map_err(|error| error.to_string())
+    }
     fn review_ledger(
         &self,
         path: &std::path::Path,
@@ -2703,6 +2849,21 @@ impl HistoryReader for Store {
 
 #[cfg(target_os = "linux")]
 impl HistoryReader for agenturm_storage_service::NativeStore {
+    fn query_pending_requests(
+        &self,
+        query: &agenturm_store::request_index_page::RequestQuery,
+    ) -> Result<Option<agenturm_store::request_index_page::RequestPage>, String> {
+        use agenturm_storage_service::{ReaderHistoryReply, ReaderHistoryRequest};
+        match self
+            .reader_history(ReaderHistoryRequest::PendingRequests {
+                query: query.clone(),
+            })
+            .map_err(|error| error.to_string())?
+        {
+            ReaderHistoryReply::PendingRequests(page) => Ok(page),
+            _ => Err("Native reader returned an unexpected request page".into()),
+        }
+    }
     fn private_telemetry_history(&self) -> Option<String> {
         self.read_binding()
             .and_then(agenturm_storage_service::logical_read_identity)
@@ -2828,7 +2989,9 @@ fn load_workspace_history(
     include_reviews: bool,
 ) -> Result<agenturm_ui::HistoryPage, String> {
     let (source, session, pinned) = match &selection {
-        HistorySelection::All(_) => (None, None, None),
+        HistorySelection::PermissionTimeline(_)
+        | HistorySelection::PermissionEvent(_)
+        | HistorySelection::All(_) => (None, None, None),
         HistorySelection::McpSearch {
             scope, snapshot_id, ..
         } => {
@@ -2875,6 +3038,29 @@ fn load_workspace_history(
         limit: INSPECT_PAGE_SIZE,
     };
     match selection {
+        // Permission routes own their watermark; a generic history cursor
+        // cannot override the opening proof or the exact event's snapshot.
+        HistorySelection::PermissionTimeline(route) => {
+            permission_history::timeline(store, db, &route)
+        }
+        HistorySelection::PermissionEvent(reference) => {
+            permission_history::event(store, db, &reference)
+        }
+        HistorySelection::Session(session, SessionView::Permissions) => {
+            permission_history::timeline(
+                store,
+                db,
+                &agenturm_ui::PermissionRoute {
+                    owner: agenturm_ui::WorkAnchor::from(&session),
+                    request: None,
+                    proof: agenturm_ui::RequestProof {
+                        snapshot_id: session.snapshot_id,
+                        history_identity: session.history_identity.clone(),
+                    },
+                    live: false,
+                },
+            )
+        }
         HistorySelection::ReviewEdits(session) => {
             inspector_activity::review_edits(store, &session, query)
         }
@@ -2956,7 +3142,13 @@ fn load_workspace_history(
                 &turn.turn_id,
                 turn.worker_id.as_deref(),
             );
-            Ok(inspector_activity::turn_review_page(snapshot, &turn))
+            let task = session_titles::review_title(store, db, &turn);
+            Ok(inspector_activity::turn_review_page(
+                snapshot,
+                &turn,
+                task.as_deref(),
+                store.allows_private_capture(),
+            ))
         }
         HistorySelection::Session(session, view) => {
             if view == SessionView::Traces {
@@ -3702,15 +3894,18 @@ impl Drop for WatchSignalRegistrations {
 type CollectorMaintenance<S> = fn(&mut S) -> Result<(), String>;
 type CatalogMaintenance<S> = fn(&mut S) -> Result<bool, String>;
 
-fn advance_local_session_catalog(store: &mut Store) -> Result<bool, String> {
+fn advance_local_history_indexes(store: &mut Store) -> Result<bool, String> {
     let start = Instant::now();
-    // Commit each step independently. Share the writer with collection and
-    // keep per-tick maintenance bounded, even for a single very large session.
+    // Give both indexes a bounded slot under the same writer lease. Each
+    // step commits independently and collection can continue between ticks.
     for _ in 0..4 {
-        let step = store
+        let catalog = store
             .backfill_session_catalog(4096)
             .map_err(|error| format!("Session catalog backfill could not advance: {error}"))?;
-        if step.ready {
+        let requests = store
+            .backfill_request_index(32)
+            .map_err(|error| format!("Request index backfill could not advance: {error}"))?;
+        if catalog.ready && requests.ready {
             return Ok(true);
         }
         if start.elapsed() >= Duration::from_millis(50) {
@@ -3789,7 +3984,7 @@ impl ConfiguredCollector {
         stop: Option<&Arc<AtomicBool>>,
     ) -> Result<Self, String> {
         let mut collector = Self::with_store(config, database, store, stop)?;
-        collector.catalog_maintenance = Some(advance_local_session_catalog);
+        collector.catalog_maintenance = Some(advance_local_history_indexes);
         collector.local_maintenance = Some(|store| {
             store
                 .apply_current_automatic_retention()
@@ -3808,7 +4003,7 @@ impl ConfiguredCollector {
         stop: Option<&Arc<AtomicBool>>,
     ) -> Result<Self, String> {
         let mut collector = Self::with_store_mode(config, database, store, stop, true)?;
-        collector.catalog_maintenance = Some(advance_local_session_catalog);
+        collector.catalog_maintenance = Some(advance_local_history_indexes);
         collector.local_maintenance = Some(|store| {
             store
                 .apply_current_automatic_retention()
@@ -4394,6 +4589,10 @@ fn validate_collection_config(
         _ => unreachable!("collection config version was validated"),
     };
 
+    let provider_display_names = catalog
+        .iter()
+        .filter_map(|(id, adapter)| Some((id.clone(), adapter.display_name.clone()?)))
+        .collect();
     let (sources, follow) = match config.follow {
         Some(mut selection) => {
             selection.validate_catalog_targets(&catalog)?;
@@ -4448,6 +4647,7 @@ fn validate_collection_config(
         sources,
         follow,
         host_capture,
+        provider_display_names,
     })
 }
 
@@ -4592,6 +4792,13 @@ fn decode_adapter_catalog(
     for mut plugin in catalog.plugins {
         ExtensionId::parse(plugin.plugin_id.clone())
             .map_err(|_| "plugin catalog contains an invalid plugin ID".to_owned())?;
+        if plugin
+            .display_name
+            .as_deref()
+            .is_some_and(|name| !valid_provider_display_name(name))
+        {
+            return Err(format!("invalid display_name for {}", plugin.plugin_id));
+        }
         if plugin.protocol != 1 {
             return Err(format!(
                 "unsupported plugin protocol for {}",
@@ -4646,6 +4853,7 @@ fn decode_adapter_catalog(
             .map_err(|_| format!("adapter artifact hash mismatch for {}", plugin.plugin_id))?;
         let adapter = ValidatedAdapter {
             adapter: plugin.adapter,
+            display_name: plugin.display_name,
             sha256: plugin.sha256,
             features: plugin.features,
             observation_format,
@@ -4656,6 +4864,20 @@ fn decode_adapter_catalog(
         }
     }
     Ok(plugins)
+}
+
+fn valid_provider_display_name(value: &str) -> bool {
+    const MAX_BYTES: usize = 128;
+    !value.trim().is_empty()
+        && value.len() <= MAX_BYTES
+        && !value.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                )
+        })
 }
 
 fn valid_config_path(path: &std::path::Path) -> bool {
@@ -4772,6 +4994,7 @@ fn canonicalize_with_missing_suffix(path: &std::path::Path) -> Result<PathBuf, S
 
 #[derive(Debug)]
 struct ValidatedCollectionConfig {
+    provider_display_names: BTreeMap<String, Box<str>>,
     plugin_host: PathBuf,
     sources: Vec<ConfiguredSource>,
     follow: Option<FollowSources>,
@@ -5021,6 +5244,143 @@ mod tests {
     use super::*;
 
     #[test]
+    fn provider_display_names_are_bounded_printable_text() {
+        assert!(valid_provider_display_name("Independent Reader"));
+        assert!(valid_provider_display_name("Lecteur indépendant"));
+        assert!(valid_provider_display_name(&"é".repeat(64)));
+        assert!(!valid_provider_display_name(&"é".repeat(65)));
+        for invalid in [
+            "",
+            "  ",
+            "Reader\nName",
+            "Reader\x1b[0m",
+            "Reader\u{202e}Name",
+            "\u{200b}",
+        ] {
+            assert!(!valid_provider_display_name(invalid), "{invalid:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_registered_provider_label_reaches_session_catalog() {
+        use serde_json::json;
+        use std::fs;
+
+        let (Ok(host), Ok(adapter)) = (
+            std::env::var("AGENTURM_RUNTIME_PLUGIN_HOST"),
+            std::env::var("AGENTURM_RUNTIME_STANDALONE_ADAPTER"),
+        ) else {
+            eprintln!(
+                "skipping standalone label test: set plugin host and standalone adapter paths"
+            );
+            return;
+        };
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "agenturm-provider-label-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let config = root.join("sources.json");
+        let catalog = root.join("plugins.json");
+        let db = root.join("agenturm.sqlite");
+        let hash = std::process::Command::new("sha256sum")
+            .arg(&adapter)
+            .output()
+            .unwrap();
+        assert!(hash.status.success());
+        let digest = std::str::from_utf8(&hash.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        let plugin = "fixture.standalone-harness";
+        let display_name = "Independent Reader";
+        let mut registration = json!({
+            "version": 1,
+            "plugins": [{
+                "plugin_id": plugin,
+                "display_name": display_name,
+                "adapter": adapter,
+                "sha256": digest,
+                "protocol": 1,
+                "features": ["source-adapter/1", "configured-root/1"],
+                "observation_format": "agenturm-observations/1",
+            }],
+        });
+        fs::write(&catalog, serde_json::to_vec(&registration).unwrap()).unwrap();
+        let sources = ["reader.fixture", "reader.fixture.other"].map(|source_id| {
+            let path = root.join(source_id);
+            fs::write(&path, "tokens=42\n").unwrap();
+            json!({"plugin_id": plugin, "source_root": path, "source_id": source_id})
+        });
+        let mut collection = json!({
+            "version": 2,
+            "plugin_host": host,
+            "plugin_catalog": "plugins.json",
+            "sources": sources,
+        });
+        fs::write(&config, serde_json::to_vec(&collection).unwrap()).unwrap();
+        let report = execute_collect(&ConfiguredCollectOptions {
+            config: config.clone(),
+            db: db.clone(),
+            watch_interval: None,
+        })
+        .unwrap();
+        assert!(!report.has_failures(), "{}", report.summary);
+
+        let store = Store::open_read_only(&db).unwrap();
+        let read_catalog = || {
+            let authority = native_session_context::sources_from_config(&config).unwrap();
+            load_session_catalog_with_sources(&store, &db, None, Some(&authority)).unwrap()
+        };
+        let registered = read_catalog();
+        assert_eq!(registered.sessions.len(), 2);
+        assert!(
+            registered
+                .sessions
+                .iter()
+                .all(|row| row.provider_label() == display_name)
+        );
+
+        // Retain the second source's history, but remove its catalog binding.
+        collection["sources"].as_array_mut().unwrap().pop();
+        fs::write(&config, serde_json::to_vec(&collection).unwrap()).unwrap();
+        let labeled = read_catalog();
+        assert_eq!(labeled.sessions.len(), 2);
+        for row in &labeled.sessions {
+            assert_eq!(row.session_id, "standalone-session");
+            match row.harness_id.as_str() {
+                "reader.fixture" => {
+                    assert_eq!(row.provider_display_name.as_deref(), Some(display_name));
+                    assert_eq!(row.provider_label(), display_name);
+                }
+                "reader.fixture.other" => assert!(row.provider_display_name.is_none()),
+                other => panic!("unexpected source: {other}"),
+            }
+        }
+        registration["plugins"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("display_name");
+        fs::write(&catalog, serde_json::to_vec(&registration).unwrap()).unwrap();
+        let legacy = read_catalog();
+        assert_eq!(legacy.sessions.len(), 2);
+        assert!(
+            legacy
+                .sessions
+                .iter()
+                .all(|row| row.provider_display_name.is_none())
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn roster_is_selectable_before_optional_source_metadata_is_resolved() {
         let mut store = Store::open(":memory:").unwrap();
         let source = ExtensionId::parse("harness.fixture").unwrap();
@@ -5202,6 +5562,14 @@ mod tests {
         assert_eq!(pinned.snapshot_id, regular_page.snapshot_id);
         assert_eq!(pinned.state.as_deref(), Some("paused"));
         assert_eq!(pinned.worker_id.as_deref(), Some("native-worker"));
+        let home = agenturm_ui::HomeSections::from_catalog(Some(&catalog));
+        let [agenturm_ui::HomeRow::Request { session, request }] = home.needs_you.as_slice() else {
+            panic!("the pinned request should appear on Home");
+        };
+        assert_eq!(
+            catalog.sessions[*session].pending_requests[*request],
+            pinned.pending_requests[0]
+        );
         let other = catalog
             .sessions
             .iter()
@@ -5229,6 +5597,164 @@ mod tests {
             .map(|row| (row.harness_id.clone(), row.session_id.clone()))
             .collect::<std::collections::HashSet<_>>();
         assert_eq!(catalog_keys.len(), catalog.sessions.len());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn home_request_continuation_pins_exact_owners_at_the_original_snapshot() {
+        use agenturm_kernel::ObservationIdentity;
+        let dir = std::env::temp_dir().join(format!(
+            "agenturm-request-continuation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("history.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let source = ExtensionId::parse("harness.codex").unwrap();
+        let rows = (1..=201)
+            .map(|i| {
+                let mut identity =
+                    ObservationIdentity::session(if i == 201 { "extra" } else { "first" });
+                identity.turn_id = Some(format!("turn-{i}"));
+                Observation {
+                    harness_id: source.clone(),
+                    event_id: format!("wait-{i}"),
+                    revision: 0,
+                    identity,
+                    observed_at_unix_ns: i,
+                    kind: ObservationKind::Lifecycle {
+                        state: "paused".into(),
+                        reason_code: Some("codex_approval_request".into()),
+                    },
+                }
+            })
+            .collect::<Vec<_>>();
+        ObservationStore::commit(&mut store, source.as_str(), None, "requests", &rows).unwrap();
+        let noise = ExtensionId::parse("harness.noise").unwrap();
+        let newer = (0..200)
+            .map(|i| Observation {
+                harness_id: noise.clone(),
+                event_id: format!("noise-{i}"),
+                revision: 0,
+                identity: ObservationIdentity::session(if i == 0 {
+                    "extra".into()
+                } else {
+                    format!("noise-{i}")
+                }),
+                observed_at_unix_ns: 300 + i,
+                kind: ObservationKind::SessionStarted,
+            })
+            .collect::<Vec<_>>();
+        ObservationStore::commit(&mut store, noise.as_str(), None, "noise", &newer).unwrap();
+        let ledger = agenturm_store::WorkspaceLedger::open(&db).unwrap();
+        ledger
+            .mark_request_seen(
+                &agenturm_store::WorkspaceAnchor {
+                    harness_id: source.clone(),
+                    session_id: "first".into(),
+                    turn_id: Some("turn-1".into()),
+                    worker_id: None,
+                },
+                "wait-1",
+                0,
+            )
+            .unwrap();
+        let regular = query_roster_page(&store, None).unwrap();
+        let catalog = load_session_catalog(&store, &db, None).unwrap();
+        let (inventory, partial) =
+            cockpit_workflows::pending_requests_with_seen(&store, &ledger).unwrap();
+        let first = catalog
+            .sessions
+            .iter()
+            .find(|row| row.harness_id == source.as_str() && row.session_id == "first")
+            .unwrap();
+        assert_eq!(inventory.len(), 201);
+        assert!(
+            first
+                .pending_requests
+                .iter()
+                .all(|item| inventory.contains(item))
+        );
+        assert!(
+            inventory
+                .iter()
+                .any(|item| item.event_id == "wait-1" && item.seen)
+                && !partial
+        );
+        let from = catalog
+            .request_continuation
+            .clone()
+            .expect("first request page has a continuation");
+        assert_eq!(from.proof.snapshot_id, regular.snapshot_id);
+        assert_eq!(
+            catalog.older.as_ref().unwrap().session_id,
+            regular.next_before.unwrap().session_id
+        );
+        assert_eq!(
+            catalog
+                .sessions
+                .iter()
+                .map(|row| row.pending_requests.len())
+                .sum::<usize>(),
+            200
+        );
+        assert!(
+            catalog
+                .notice
+                .as_deref()
+                .is_none_or(|notice| !notice.contains("Pending request coverage"))
+        );
+        assert!(
+            !catalog
+                .sessions
+                .iter()
+                .any(|row| row.harness_id == source.as_str() && row.session_id == "extra")
+        );
+        let mut replacement = rows.last().unwrap().clone();
+        replacement.revision = 1;
+        replacement.kind = ObservationKind::Lifecycle {
+            state: "completed".into(),
+            reason_code: None,
+        };
+        ObservationStore::commit(
+            &mut store,
+            source.as_str(),
+            Some("requests"),
+            "retired",
+            &[replacement],
+        )
+        .unwrap();
+        let mut invalid = from.clone();
+        invalid.proof.history_identity = Some("different-history".into());
+        assert!(more_requests(&store, &db, invalid, None).is_err());
+        let WorkspaceResponse::MoreRequests {
+            from: echoed,
+            rows,
+            next,
+            partial,
+        } = more_requests(&store, &db, from.clone(), None).unwrap()
+        else {
+            panic!("expected another request page")
+        };
+        assert_eq!(echoed, from);
+        assert!(next.is_none() && !partial);
+        let [row] = rows.as_slice() else {
+            panic!("expected one exact owner")
+        };
+        assert_eq!(row.harness_id, source.as_str());
+        assert_eq!(row.session_id, "extra");
+        assert_eq!(row.snapshot_id, regular.snapshot_id);
+        assert_eq!(row.pending_requests[0].event_id, "wait-201");
+        assert!(inventory.contains(&row.pending_requests[0]));
+        let (cli, partial) =
+            cockpit_workflows::roster_pending(&store, &db, regular.snapshot_id).unwrap();
+        assert_eq!(cli, inventory);
+        assert!(!partial);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -5325,6 +5851,7 @@ mod tests {
             observation_format: ObservationFormat::default(),
         };
         let config = ValidatedCollectionConfig {
+            provider_display_names: BTreeMap::new(),
             plugin_host: root.join("plugin-host"),
             sources: vec![source],
             host_capture: None,
@@ -6426,6 +6953,7 @@ mod tests {
         let id = ExtensionId::parse(&source.source_id).unwrap();
         let plugin_id = source.plugin_id.clone();
         let mut config = ValidatedCollectionConfig {
+            provider_display_names: BTreeMap::new(),
             plugin_host: root.join("plugin-host"),
             sources: Vec::new(),
             host_capture: None,
@@ -6434,6 +6962,7 @@ mod tests {
                 catalog: BTreeMap::from([(
                     plugin_id.clone(),
                     ValidatedAdapter {
+                        display_name: None,
                         adapter: root.join("adapter"),
                         sha256: "a".repeat(64),
                         features: vec!["source-adapter/1".into()],

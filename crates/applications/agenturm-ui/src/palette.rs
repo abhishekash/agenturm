@@ -251,7 +251,12 @@ impl Palette {
             .min(self.visible.len().saturating_sub(1));
     }
 
+    #[cfg(test)]
     pub(crate) fn draw(&self, frame: &mut Frame) {
+        self.draw_with_query_visibility(frame, false);
+    }
+
+    pub(crate) fn draw_with_query_visibility(&self, frame: &mut Frame, private_query: bool) {
         if !self.open {
             return;
         }
@@ -288,6 +293,8 @@ impl Palette {
 
         let search_line = if self.query.is_empty() {
             theme::clip_cells(" Search  type to search…", usize::from(search.width))
+        } else if private_query {
+            theme::clip_cells(" Search  [private reference]", usize::from(search.width))
         } else {
             format!(
                 " Search  {}▏",

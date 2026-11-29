@@ -242,7 +242,9 @@ impl Workspace {
                 return Some(analytics.loaded_view());
             }
             let scope = match &view.selection {
-                HistorySelection::ReviewEdits(_) => return None,
+                HistorySelection::ReviewEdits(_)
+                | HistorySelection::PermissionTimeline(_)
+                | HistorySelection::PermissionEvent(_) => return None,
                 HistorySelection::All(_) => "Workspace · loaded metadata page".into(),
                 HistorySelection::Session(session, _) => {
                     format!("{} / {}", session.harness_id, session.session_id)
@@ -532,6 +534,7 @@ mod tests {
         workspace.agents.catalog = Some(SessionCatalog {
             sessions: Vec::new(),
             older: None,
+            request_continuation: None,
             notice: None,
             day_start_unix_ns: 0,
         });

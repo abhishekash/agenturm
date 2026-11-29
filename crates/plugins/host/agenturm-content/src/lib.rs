@@ -2860,7 +2860,7 @@ mod cf11_cf12_operation_proof_tests {
 
     #[test]
     fn pi_edit_reveal_requires_exact_admitted_assistant_tool_and_summary() {
-        let args = json!({"path":"src/main.rs","oldText":"before","newText":"after"});
+        let args = json!({"path":"src/routes.rs","oldText":"before","newText":"after"});
         let row = json!({"type":"message","id":"assistant-row","timestamp":TIME,
         "message":{"role":"assistant","content":[
             {"type":"toolCall","id":"call_1|fc_1","name":"edit","arguments":args}
@@ -2883,6 +2883,8 @@ mod cf11_cf12_operation_proof_tests {
             .operation_payload(OperationDetailKind::Edit, &operation, &selection, &proof)
             .unwrap();
         assert!(matches!(payload, OperationPayload::PiEdit(_)));
+        let output: String = serde_json::from_str(&payload.encode(true).unwrap()).unwrap();
+        assert!(output.starts_with("Pi edit target src/routes.rs"));
 
         let wrong_operation = pi_selection(&prefix.cursor.generation, "other-call");
         assert!(

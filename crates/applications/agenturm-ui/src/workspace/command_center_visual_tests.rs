@@ -5,6 +5,7 @@
 //! scripts/render_rust_command_center.py renders those cells for visual review.
 
 use super::*;
+use agenturm_kernel::{FileChange, Observation, ObservationIdentity, ObservationKind};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 use serde_json::{Value, json};
 
@@ -15,6 +16,7 @@ fn task(id: &str, title: &str, state: &str, project: &str, minutes: u64) -> Reco
         .as_nanos() as u64;
     RecordedSession {
         harness_id: "harness.codex".into(),
+        provider_display_name: None,
         session_id: id.into(),
         worker_id: None,
         task_title: Some(title.into()),
@@ -37,6 +39,7 @@ fn task(id: &str, title: &str, state: &str, project: &str, minutes: u64) -> Reco
         pending_status_known: true,
         history_identity: None,
         pending_requests: Vec::new(),
+        home_evidence: HomeEvidence::default(),
     }
 }
 
@@ -154,6 +157,7 @@ fn fixture() -> AgentList {
     let mut agents = AgentList::default();
     agents.update(SessionCatalog {
         sessions,
+        request_continuation: None,
         older: Some(SessionCursor {
             harness_id: "harness.codex".into(),
             session_id: "fixture-cursor-opaque".into(),
@@ -188,6 +192,7 @@ fn long_catalog(len: usize) -> SessionCatalog {
         .collect();
     SessionCatalog {
         sessions,
+        request_continuation: None,
         older: Some(SessionCursor {
             harness_id: "harness.codex".into(),
             session_id: "long-catalog-cursor".into(),
@@ -385,6 +390,7 @@ fn roster_render_facts_refresh_with_visibility_and_catalog() {
     agents.update(SessionCatalog {
         sessions: vec![row],
         older: None,
+        request_continuation: None,
         notice: None,
         day_start_unix_ns: 1,
     });
@@ -451,6 +457,12 @@ fn render(
     pending: bool,
     message: Option<&str>,
 ) -> Buffer {
+    render_frame(width, height, |frame| {
+        draw_agents(frame, agents, pending, message)
+    })
+}
+
+fn render_frame(width: u16, height: u16, draw: impl FnOnce(&mut Frame)) -> Buffer {
     // Optional visual-review runs load a real theme preference from the
     // caller's isolated XDG_CONFIG_HOME. The picker reads it through the same
     // API as the application; no test mutates environment or user settings.
@@ -462,7 +474,7 @@ fn render(
                 Block::default().style(surface(theme::palette().canvas)),
                 frame.area(),
             );
-            draw_agents(frame, agents, pending, message);
+            draw(frame);
         })
         .unwrap();
     terminal.backend().buffer().clone()
@@ -631,52 +643,805 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
 }
 
 fn record_request(owner: &mut RecordedSession, reason: &str, event: &str, seen: bool) {
+    let mut anchor = WorkAnchor::from(&*owner);
+    anchor.turn.clone_from(&owner.turn_id);
     owner.pending_requests.push(RequestEntry {
-        owner: WorkAnchor::from(&*owner),
+        owner: anchor,
         event_id: event.into(),
         revision: 0,
         timestamp: owner.updated_at_unix_ns,
         reason: reason.into(),
+        kind: None,
+        command: None,
         seen,
         proof: RequestProof {
             snapshot_id: owner.snapshot_id,
-            history_identity: None,
+            history_identity: owner.history_identity.clone(),
         },
     });
 }
 
+const BILLING_SOURCE: &str = "harness.codex.2ac379be614865d30f98bade9b77d921";
+const CLI_SOURCE: &str = "harness.kiro.194ca796ce4a08fbbf4dc95c465abc4a";
+const WEB_SOURCE: &str = "harness.pi.4bfe167b16c9a0ed67a44e4aa357b81f";
+const DOCS_SOURCE: &str = "harness.claude.7352d21d51cd97afeb8868f1dad01b77";
+const BILLING_SESSION: &str = "b47a20e9-408a-403a-a897-e223c73d823d";
+const APPROVAL_EVENT: &str = "e-8f634a";
+const INPUT_EVENT: &str = "e-f69e20";
+
+enum AttentionVariant {
+    Base,
+    TwoRequestsInTurn,
+    SameNamedWorkers,
+}
+
+struct AttentionFixture {
+    catalog: SessionCatalog,
+    evidence: [Observation; 4],
+}
+
+fn attention_fixture(variant: AttentionVariant) -> AttentionFixture {
+    let recorded = |source: &str, session, turn: &str, title, state, project, minutes| {
+        let mut row = task(session, title, state, project, minutes);
+        row.harness_id = source.into();
+        row.turn_id = Some(turn.into());
+        row.history_identity = Some("h-dd0396".into());
+        row
+    };
+    let mut billing = recorded(
+        BILLING_SOURCE,
+        BILLING_SESSION,
+        "t-b7314f",
+        "Invoice rounding",
+        "waiting",
+        "/work/billing",
+        4,
+    );
+    record_request(&mut billing, "codex_approval_request", APPROVAL_EVENT, true);
+    billing.pending_requests[0].command = Some("cargo test -p billing".into());
+    if matches!(variant, AttentionVariant::TwoRequestsInTurn) {
+        record_request(&mut billing, "codex_approval_request", "e-857d82", false);
+    }
+
+    let parent = recorded(
+        CLI_SOURCE,
+        "s-d379e8",
+        "t-a10ef3",
+        "Release notes",
+        "idle",
+        "/work/cli",
+        2,
+    );
+    let mut cli = recorded(
+        CLI_SOURCE,
+        "s-1a35e9",
+        "t-1c9eb6",
+        "Changelog",
+        "waiting",
+        "/work/cli",
+        1,
+    );
+    cli.parent_session_id = Some(parent.session_id.clone());
+    cli.relationship_kind = Some(RelationshipKind::Delegated);
+    cli.worker_id = Some("w-7142ce".into());
+    record_request(&mut cli, "kiro_interaction_pending", INPUT_EVENT, false);
+
+    let mut web = recorded(
+        WEB_SOURCE,
+        "s-c18701",
+        "t-a424ed",
+        "Route cleanup",
+        "completed",
+        "/work/web",
+        2,
+    );
+    web.native_context = Some(Box::new(NativeSessionContext {
+        last_activity: Some("Edited src/routes.rs".into()),
+        ..NativeSessionContext::default()
+    }));
+    let mut docs = recorded(
+        DOCS_SOURCE,
+        "s-86b4ab",
+        "t-25fb26",
+        "Install guide",
+        "running",
+        "/work/docs",
+        0,
+    );
+    docs.native_context = Some(Box::new(NativeSessionContext {
+        last_activity: Some("Reading README.md".into()),
+        ..NativeSessionContext::default()
+    }));
+
+    let observation =
+        |row: &RecordedSession, event: &str, operation: Option<&str>, before: u64, kind| {
+            let mut identity = ObservationIdentity::session(row.session_id.as_str());
+            identity.turn_id.clone_from(&row.turn_id);
+            identity.worker_id.clone_from(&row.worker_id);
+            identity.operation_id = operation.map(str::to_owned);
+            Observation {
+                harness_id: ExtensionId::parse(row.harness_id.as_str()).unwrap(),
+                identity,
+                event_id: event.into(),
+                revision: 0,
+                observed_at_unix_ns: row.updated_at_unix_ns - before,
+                kind,
+            }
+        };
+    let evidence = [
+        observation(
+            &web,
+            "e-a73fdc",
+            Some("o-42837a"),
+            20_000_000_000,
+            ObservationKind::Check {
+                category: "test".into(),
+                result: "passed".into(),
+            },
+        ),
+        observation(
+            &web,
+            "e-d89821",
+            Some("o-703daa"),
+            10_000_000_000,
+            ObservationKind::FileChange(FileChange {
+                files: 1,
+                digest: "5c92e17add8a01f63d957b32b5cd8240f898fb3231af8157bf45126a99caa13e".into(),
+            }),
+        ),
+        observation(
+            &web,
+            "e-2c61a9",
+            None,
+            0,
+            ObservationKind::Lifecycle {
+                state: "completed".into(),
+                reason_code: None,
+            },
+        ),
+        observation(
+            &docs,
+            "e-c83884",
+            Some("o-a2f447"),
+            0,
+            ObservationKind::Tool {
+                category: "read".into(),
+                result: "success".into(),
+            },
+        ),
+    ];
+    web.home_evidence.review = Some(Box::new(HomeReview {
+        turn: RecordedTurn {
+            harness_id: web.harness_id.clone(),
+            session_id: web.session_id.clone(),
+            turn_id: web.turn_id.clone().unwrap(),
+            worker_id: None,
+            snapshot_id: web.snapshot_id,
+            lifecycle: Some(("completed".into(), None)),
+        },
+        changed_at_unix_ns: evidence[2].observed_at_unix_ns,
+        summary: Some("1 file edit recorded after the test passed".into()),
+    }));
+    docs.home_evidence.working_at_unix_ns = Some(evidence[3].observed_at_unix_ns);
+    let mut sessions = vec![billing, parent, cli, web, docs];
+    if matches!(variant, AttentionVariant::SameNamedWorkers) {
+        let source = "harness.kiro.0a698baac103741c4b779cea221493e3";
+        let other_parent = recorded(
+            source,
+            "s-10a8c5",
+            "t-cd64a8",
+            "Upgrade notes",
+            "idle",
+            "/work/cli",
+            2,
+        );
+        let mut other_worker = recorded(
+            source,
+            "s-b34a85",
+            "t-475fb3",
+            "Changelog",
+            "waiting",
+            "/work/cli",
+            1,
+        );
+        other_worker.parent_session_id = Some(other_parent.session_id.clone());
+        other_worker.relationship_kind = Some(RelationshipKind::Delegated);
+        other_worker.worker_id = Some("w-ee18ea".into());
+        record_request(
+            &mut other_worker,
+            "kiro_interaction_pending",
+            "e-523610",
+            false,
+        );
+        sessions.extend([other_parent, other_worker]);
+    }
+    AttentionFixture {
+        catalog: SessionCatalog {
+            sessions,
+            older: None,
+            request_continuation: None,
+            notice: None,
+            day_start_unix_ns: 1,
+        },
+        evidence,
+    }
+}
+
+impl AttentionFixture {
+    fn metadata_only(mut self) -> Self {
+        self.catalog.sessions[0].pending_requests[0].command = None;
+        self
+    }
+}
+
+#[test]
+fn command_center_attention_fixture_keeps_exact_request_and_evidence_identities() {
+    let full = attention_fixture(AttentionVariant::Base);
+    let mut expected_approval = full.catalog.sessions[0].pending_requests[0].clone();
+    assert_eq!(
+        expected_approval.command.take().as_deref(),
+        Some("cargo test -p billing")
+    );
+    let metadata_only = full.metadata_only();
+    let [billing, parent, cli, web, docs] = metadata_only.catalog.sessions.as_slice() else {
+        panic!("expected four tasks and the recorded Kiro parent");
+    };
+    let [approval] = billing.pending_requests.as_slice() else {
+        panic!("expected one approval");
+    };
+    let [input] = cli.pending_requests.as_slice() else {
+        panic!("expected one input request");
+    };
+    assert_eq!(approval, &expected_approval);
+    assert_eq!(
+        (approval.event_id.as_str(), input.event_id.as_str()),
+        (APPROVAL_EVENT, INPUT_EVENT)
+    );
+    assert_eq!(
+        approval.owner,
+        WorkAnchor {
+            source: BILLING_SOURCE.into(),
+            session: BILLING_SESSION.into(),
+            worker: None,
+            turn: Some("t-b7314f".into()),
+        }
+    );
+    assert_eq!(
+        input.owner,
+        WorkAnchor {
+            source: CLI_SOURCE.into(),
+            session: "s-1a35e9".into(),
+            worker: Some("w-7142ce".into()),
+            turn: Some("t-1c9eb6".into()),
+        }
+    );
+    assert_eq!(cli.parent_session_id.as_ref(), Some(&parent.session_id));
+    assert_eq!(cli.relationship_kind, Some(RelationshipKind::Delegated));
+    assert!(approval.timestamp < input.timestamp);
+    for (request, owner) in [(approval, billing), (input, cli)] {
+        assert_eq!(request.proof.snapshot_id, owner.snapshot_id);
+        assert_eq!(request.proof.history_identity, owner.history_identity);
+    }
+    assert!(web.pending_requests.is_empty() && docs.pending_requests.is_empty());
+    assert_eq!(docs.state.as_deref(), Some("running"));
+
+    let [check, edit, completed, read] = &metadata_only.evidence;
+    for (event, row, event_id) in [
+        (check, web, "e-a73fdc"),
+        (edit, web, "e-d89821"),
+        (completed, web, "e-2c61a9"),
+        (read, docs, "e-c83884"),
+    ] {
+        assert_eq!(event.harness_id.as_str(), row.harness_id);
+        assert_eq!(event.identity.session_id.as_ref(), Some(&row.session_id));
+        assert_eq!(event.identity.turn_id, row.turn_id);
+        assert_eq!(event.identity.worker_id, row.worker_id);
+        assert_eq!((event.event_id.as_str(), event.revision), (event_id, 0));
+    }
+    assert!(matches!(&check.kind, ObservationKind::Check { result, .. } if result == "passed"));
+    assert!(matches!(&edit.kind, ObservationKind::FileChange(change) if change.is_valid()));
+    assert!(
+        matches!(&completed.kind, ObservationKind::Lifecycle { state, .. } if state == "completed")
+    );
+    assert!(matches!(&read.kind, ObservationKind::Tool { category, .. } if category == "read"));
+    assert_ne!(check.identity.operation_id, edit.identity.operation_id);
+    assert!(check.observed_at_unix_ns < edit.observed_at_unix_ns);
+    assert!(edit.observed_at_unix_ns < completed.observed_at_unix_ns);
+}
+
+#[test]
+fn command_center_attention_fixture_distinguishes_same_turn_requests() {
+    let demo = attention_fixture(AttentionVariant::TwoRequestsInTurn);
+    let [first, second] = demo.catalog.sessions[0].pending_requests.as_slice() else {
+        panic!("expected two requests in the billing turn");
+    };
+    assert_eq!(first.owner, second.owner);
+    assert_eq!(first.proof, second.proof);
+    assert_eq!(first.timestamp, second.timestamp);
+    assert_eq!(
+        (first.event_id.as_str(), second.event_id.as_str()),
+        (APPROVAL_EVENT, "e-857d82")
+    );
+    assert!(first.seen && !second.seen);
+}
+
+#[test]
+fn command_center_attention_fixture_keeps_same_named_workers_distinct_on_refresh() {
+    let mut catalog = attention_fixture(AttentionVariant::SameNamedWorkers).catalog;
+    let workers = catalog
+        .sessions
+        .iter()
+        .filter(|row| row.worker_id.is_some())
+        .collect::<Vec<_>>();
+    let [first, second] = workers.as_slice() else {
+        panic!("expected two delegated workers");
+    };
+    assert_eq!(first.display_name(), second.display_name());
+    assert_eq!(first.provider_label(), second.provider_label());
+    assert_ne!(first.parent_session_id, second.parent_session_id);
+    let first = first.pending_requests[0].clone();
+    let second = second.pending_requests[0].clone();
+    assert_ne!(first.owner.source, second.owner.source);
+    assert_ne!(first.owner.session, second.owner.session);
+    assert_ne!(first.owner.worker, second.owner.worker);
+    assert_ne!(first.owner.turn, second.owner.turn);
+    assert_ne!(first.event_id, second.event_id);
+
+    let mut agents = AgentList {
+        flat: true,
+        ..AgentList::default()
+    };
+    agents.update(catalog.clone());
+    assert_eq!(
+        agents.catalog_labels.request_context(&first.owner),
+        "Kiro · Release notes › Changelog"
+    );
+    assert_eq!(
+        agents.catalog_labels.request_context(&second.owner),
+        "Kiro · Upgrade notes › Changelog"
+    );
+    let key = (second.owner.source.clone(), second.owner.session.clone());
+    agents.apply_filters(Some(&key));
+    assert_eq!(
+        agents.current().unwrap().pending_requests.as_slice(),
+        std::slice::from_ref(&second)
+    );
+    let selected_before = agents.selection.selected();
+    let first_session = first.owner.session.clone();
+    let first_worker = catalog
+        .sessions
+        .iter_mut()
+        .find(|row| row.session_id == first_session)
+        .unwrap();
+    first_worker.updated_at_unix_ns = second.timestamp + 1;
+    first_worker.task_title = Some("History".into());
+    catalog.sessions.reverse();
+    assert!(!agents.update(catalog));
+    assert_ne!(agents.selection.selected(), selected_before);
+    assert_eq!(
+        agents.current().unwrap().pending_requests.as_slice(),
+        std::slice::from_ref(&second)
+    );
+    assert_eq!(
+        agents.catalog_labels.request_context(&first.owner),
+        "Kiro · Release notes › History"
+    );
+    assert_eq!(
+        agents.catalog_labels.request_context(&second.owner),
+        "Kiro · Upgrade notes › Changelog"
+    );
+}
+
+#[test]
+fn command_center_labels_keep_tied_worker_numbers_when_reordered_or_paged() {
+    let mut catalog = attention_fixture(AttentionVariant::SameNamedWorkers).catalog;
+    catalog.sessions.retain(|row| row.worker_id.is_some());
+    for row in &mut catalog.sessions {
+        row.parent_session_id = None;
+        row.updated_at_unix_ns = 0;
+    }
+    let context = |agents: &AgentList, row: &RecordedSession| {
+        agents
+            .catalog_labels
+            .request_context(&row.pending_requests[0].owner)
+    };
+    let mut agents = AgentList::default();
+    agents.update(catalog.clone());
+    let [a, b] = catalog.sessions.as_slice() else {
+        panic!("two workers")
+    };
+    let a_label = context(&agents, a);
+    let b_label = context(&agents, b);
+    assert_ne!(a_label, b_label);
+    for label in [&a_label, &b_label] {
+        assert!(label.starts_with("Kiro · Changelog · Worker "), "{label}");
+    }
+    let mut single_page = catalog.clone();
+    single_page.sessions.remove(0);
+    agents.update(single_page);
+    assert_eq!(context(&agents, b), b_label);
+    let (a, b) = (a.clone(), b.clone());
+    catalog.sessions.reverse();
+    agents.update(catalog);
+    assert_eq!(context(&agents, &a), a_label);
+    assert_eq!(context(&agents, &b), b_label);
+}
+
+#[test]
+fn command_center_labels_enrich_only_the_exact_owner_and_reject_machine_names() {
+    let mut catalog = attention_fixture(AttentionVariant::Base).catalog;
+    let owner = catalog.sessions[0].pending_requests[0].owner.clone();
+    let mut labels = command_center::CatalogLabels::default();
+    assert_eq!(labels.request_context(&owner), "Codex session");
+    let billing = &mut catalog.sessions[0];
+    let title = billing.task_title.take();
+    billing.native_context = Some(Box::new(NativeSessionContext {
+        agent_name: Some("e5e8bc96-7dce-4ee0-8ec4-668811b47f75".into()),
+        ..NativeSessionContext::default()
+    }));
+    let mut different_owner = owner.clone();
+    different_owner.source = "fixture.61c2".into();
+    let mut different_row = billing.clone();
+    different_row.harness_id.clone_from(&different_owner.source);
+    different_row.task_title = Some("Another task".into());
+    different_row.provider_display_name = Some("Independent Reader".into());
+    labels.update(std::slice::from_ref(billing));
+    assert_eq!(
+        labels.request_context(&owner),
+        "Codex · Codex session · billing"
+    );
+    assert_eq!(labels.request_context(&different_owner), "Agent session");
+    billing.task_title = title;
+    catalog.sessions.push(different_row);
+    labels.update(&catalog.sessions);
+    assert_eq!(labels.request_context(&owner), "Codex · Invoice rounding");
+    assert_eq!(
+        labels.request_context(&different_owner),
+        "Independent Reader · Another task"
+    );
+    different_owner.worker = Some("x-ca23".into());
+    assert_eq!(
+        labels.request_context(&different_owner),
+        "Independent Reader worker"
+    );
+}
+
+#[test]
+fn command_center_home_projects_exact_waits_independently_of_roster_filtering() {
+    use command_center::{HomeRow, HomeSections, RequestCoverage};
+    let mut agents = AgentList::default();
+    let mut catalog = attention_fixture(AttentionVariant::TwoRequestsInTurn).catalog;
+    catalog.sessions[0].pending_requests[1].timestamp = 0;
+    catalog.sessions[0].state = Some("running".into());
+    catalog.sessions[0].home_evidence.working_at_unix_ns = Some(123);
+    catalog.sessions[2].pending_status_known = false;
+    catalog.notice = Some("Pending request coverage is partial".into());
+    agents.update(catalog);
+    assert!(
+        !agents.visible.iter().any(|row| row.index == 2),
+        "delegated worker is collapsed in All agents"
+    );
+    let home = HomeSections::from_catalog(agents.catalog.as_ref());
+    assert_eq!(home.request_coverage, RequestCoverage::Incomplete);
+    assert_eq!(
+        home.needs_you,
+        [
+            HomeRow::Request {
+                session: 0,
+                request: 0
+            },
+            HomeRow::Request {
+                session: 2,
+                request: 0
+            },
+            HomeRow::Request {
+                session: 0,
+                request: 1
+            }
+        ]
+    );
+    assert_eq!(home.for_review, [HomeRow::Review { session: 3 }]);
+    assert_eq!(home.working, [HomeRow::Working { session: 4 }]);
+    assert_eq!(home.rows().count(), 5);
+}
+
+fn render_home(
+    width: u16,
+    height: u16,
+    agents: &AgentList,
+    selected: usize,
+    offset: &mut usize,
+    source: &str,
+) -> Buffer {
+    let sections = command_center::HomeSections::from_catalog(agents.catalog.as_ref());
+    render_frame(width, height, |frame| {
+        command_center::home::draw(
+            frame,
+            command_center::home::Presentation {
+                agents,
+                sections: &sections,
+                selected,
+                offset,
+                source,
+                message: None,
+            },
+            &mut navigation::Pointer::default(),
+        );
+    })
+}
+
+#[test]
+fn command_center_pinned_frames_keep_home_readable() {
+    let mut agents = AgentList::default();
+    agents.update(attention_fixture(AttentionVariant::Base).catalog);
+    for (width, height, wide) in [
+        (120, 32, true),
+        (120, 31, false),
+        (119, 32, false),
+        (80, 24, false),
+        (60, 18, false),
+    ] {
+        let buffer = render_home(width, height, &agents, 0, &mut 0, "Live");
+        let rows = glyph_lines(&buffer);
+        let text = rows.join("\n");
+        assert_eq!(buffer.area, Rect::new(0, 0, width, height));
+        assert!(rows[0].contains("Agenturm  Agents") && rows[0].ends_with("Live"));
+        assert!(rows[1].starts_with("Needs you"));
+        assert!(rows[2].starts_with("› Approve cargo test -p billing"));
+        assert!(rows[3].starts_with("  billing · Codex · Invoice rounding"));
+        assert!(rows[4].starts_with("  Input requested"));
+        assert!(rows[5].starts_with("  cli · Kiro · Release notes › Changelog"));
+        assert!(rows[6].starts_with("      ") && rows[7].starts_with("For review"));
+        assert!(rows[9].contains("web · Pi · Route cleanup"));
+        assert!(rows[10].starts_with("      ") && rows[11].starts_with("Working"));
+        assert!(rows[12].contains("Reading README.md"));
+        assert!(rows[13].contains("docs · Claude Code · Install guide"));
+        assert_eq!(
+            text.matches('›').count(),
+            2,
+            "one marker and one breadcrumb"
+        );
+        assert_eq!(text.matches("Enter inspect").count(), 1);
+        assert!(rows.last().unwrap().contains("Enter inspect"));
+        for hidden in [
+            "1 Agents",
+            APPROVAL_EVENT,
+            INPUT_EVENT,
+            BILLING_SESSION,
+            BILLING_SOURCE,
+            "t-b7314f",
+        ] {
+            assert!(!text.contains(hidden), "unexpected text: {hidden}");
+        }
+        let right = if wide { 65 } else { width };
+        assert_eq!(buffer[(right - 1, 2)].symbol(), "m", "right-aligned age");
+        for y in 1..height - 1 {
+            assert_eq!(rows[y as usize].contains('│'), wide);
+            if wide {
+                assert_eq!(buffer[(65, y)].symbol(), "│");
+            }
+        }
+        assert_eq!(text.matches("Selected request").count(), usize::from(wide));
+        if wide {
+            assert!(rows[4].split_once('│').unwrap().1.trim().is_empty());
+            assert!(rows[5].contains("Command    cargo test -p billing"));
+        }
+        if colors() {
+            assert_eq!(buffer[(0, 2)].bg, theme::palette().cursor);
+            assert_eq!(buffer[(right - 1, 3)].bg, theme::palette().cursor);
+            assert_ne!(buffer[(0, 4)].bg, buffer[(0, 2)].bg);
+        } else {
+            assert!(
+                buffer
+                    .content()
+                    .iter()
+                    .all(|cell| cell.fg == Color::Reset && cell.bg == Color::Reset)
+            );
+            assert!(buffer[(0, 2)].modifier.contains(Modifier::REVERSED));
+            assert!(buffer[(right - 1, 3)].modifier.contains(Modifier::REVERSED));
+        }
+        capture("home", &buffer);
+    }
+}
+
+#[test]
+fn command_center_pinned_frames_keep_home_unicode_and_metadata_truthful() {
+    let command = format!(
+        "cargo test -p 請求 e\u{301} {} 終",
+        "--test integration ".repeat(6)
+    );
+    for (width, height) in [(120, 32), (80, 24), (60, 18)] {
+        let mut fixture = attention_fixture(AttentionVariant::Base);
+        fixture.catalog.sessions[0].pending_requests[0].command = Some(command.clone().into());
+        let mut agents = AgentList::default();
+        agents.update(fixture.catalog);
+        let buffer = render_home(width, height, &agents, 0, &mut 0, "Archive");
+        let rows = glyph_lines(&buffer);
+        assert!(rows[0].ends_with("Archive"));
+        assert!(rows[2].starts_with("› Approve cargo test -p 請求 e\u{301} "));
+        assert!(rows[2].contains('…'));
+        assert_eq!(buffer[(24, 2)].symbol(), "請");
+        assert_eq!(buffer[(26, 2)].symbol(), "求");
+        assert_eq!(buffer[(29, 2)].symbol(), "e\u{301}");
+        assert_eq!(rows.iter().any(|row| row.contains('終')), width == 120);
+        assert!(rows.last().unwrap().contains("Enter inspect"));
+        capture("home-long-command", &buffer);
+
+        agents.update(
+            attention_fixture(AttentionVariant::Base)
+                .metadata_only()
+                .catalog,
+        );
+        let buffer = render_home(width, height, &agents, 0, &mut 0, "Live");
+        let rows = glyph_lines(&buffer);
+        assert!(rows[2].starts_with("› Approval requested"));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("cargo test") || row.contains("Command"))
+        );
+        capture("home-metadata-only", &buffer);
+    }
+}
+
+#[test]
+fn command_center_home_frame_keeps_whole_rows_in_view_when_scrolling() {
+    let mut catalog = attention_fixture(AttentionVariant::Base).catalog;
+    for n in 0..8 {
+        record_request(
+            &mut catalog.sessions[0],
+            "approval",
+            &format!("extra-{n}"),
+            false,
+        );
+    }
+    let mut agents = AgentList::default();
+    agents.update(catalog);
+    let mut offset = 0;
+    let buffer = render_home(60, 18, &agents, 11, &mut offset, "Live");
+    assert!(offset > 0);
+    let rows = glyph_lines(&buffer);
+    let focused = rows.iter().position(|row| row.starts_with('›')).unwrap();
+    assert!(rows[focused].contains("Reading README.md"));
+    assert!(rows[focused + 1].contains("Install guide"));
+    assert!(focused + 1 < rows.len() - 1);
+    let buffer = render_home(60, 18, &agents, 0, &mut offset, "Live");
+    assert_eq!(offset, 0);
+    assert!(glyph_lines(&buffer)[2].starts_with("› Approve cargo test -p billing"));
+}
+
+#[test]
+fn command_center_home_frame_distinguishes_coverage_and_resize_notice() {
+    let mut agents = AgentList::default();
+    let render = |agents: &AgentList| glyph_lines(&render_home(60, 18, agents, 0, &mut 0, "Live"));
+    assert!(render(&agents)[1].starts_with("Checking requests"));
+    let mut catalog = attention_fixture(AttentionVariant::Base).catalog;
+    for session in &mut catalog.sessions {
+        session.pending_requests.clear();
+    }
+    agents.update(catalog.clone());
+    assert!(render(&agents)[1].starts_with("No open requests"));
+    assert!(render(&agents)[2].starts_with("For review"));
+    catalog.sessions[0].pending_status_known = false;
+    agents.update(catalog.clone());
+    assert!(render(&agents)[1].starts_with("Request history incomplete"));
+    catalog.sessions.clear();
+    agents.update(catalog);
+    assert!(render(&agents)[1].starts_with("No sessions discovered"));
+    let buffer = render_home(59, 18, &agents, 0, &mut 0, "Live");
+    assert!(
+        lines(&buffer)
+            .join("\n")
+            .contains("Terminal too small · need 60×18")
+    );
+}
+
+#[test]
+fn command_center_home_requires_material_review_and_proven_work() {
+    use command_center::{HomeRow, HomeSections, RequestCoverage};
+    let mut catalog = attention_fixture(AttentionVariant::Base).catalog;
+    let changed = catalog.sessions[3]
+        .home_evidence
+        .review
+        .as_ref()
+        .unwrap()
+        .changed_at_unix_ns;
+    catalog.day_start_unix_ns = changed;
+    let mut old = catalog.sessions[3].clone();
+    old.session_id = "s-14a".into();
+    let old_review = old.home_evidence.review.as_mut().unwrap();
+    old_review.turn.session_id = old.session_id.clone();
+    old_review.changed_at_unix_ns = changed - 1;
+    old_review.turn.lifecycle = Some(("failed".into(), None));
+    old.state = Some("failed".into());
+    let mut quiet = catalog.sessions[4].clone();
+    quiet.session_id = "s-04a".into();
+    quiet.home_evidence.working_at_unix_ns = None;
+    catalog.sessions.extend([old, quiet]);
+    let home = HomeSections::from_catalog(Some(&catalog));
+    assert_eq!(home.request_coverage, RequestCoverage::Known);
+    assert_eq!(home.for_review, [HomeRow::Review { session: 3 }]);
+    assert_eq!(home.working, [HomeRow::Working { session: 4 }]);
+    catalog.sessions[3].reviewed = true;
+    assert!(
+        HomeSections::from_catalog(Some(&catalog))
+            .for_review
+            .is_empty()
+    );
+    assert_eq!(
+        HomeSections::from_catalog(None).request_coverage,
+        RequestCoverage::Checking
+    );
+    catalog.sessions.clear();
+    assert_eq!(
+        HomeSections::from_catalog(Some(&catalog)).request_coverage,
+        RequestCoverage::EmptyCatalog
+    );
+}
+
+#[test]
+fn command_center_ordinary_views_do_not_echo_fixture_keys() {
+    let AttentionFixture {
+        mut catalog,
+        evidence,
+        ..
+    } = attention_fixture(AttentionVariant::Base);
+    let ObservationKind::FileChange(change) = &evidence[1].kind else {
+        panic!("expected a recorded edit")
+    };
+    let digest = &change.digest;
+    let billing = &mut catalog.sessions[0];
+    billing.pending_requests[0].owner.worker = Some(BILLING_SESSION.into());
+    billing.pending_requests[0].reason = digest.clone();
+    let web = &mut catalog.sessions[3];
+    web.state = Some("failed".into());
+    web.reason = Some(digest.clone());
+    let mut agents = AgentList {
+        flat: true,
+        grouping: command_center::Grouping::Source,
+        ..AgentList::default()
+    };
+    agents.update(catalog);
+    for (width, height) in [(120, 32), (80, 24), (60, 18)] {
+        let text = lines(&render(&mut agents, width, height, false, None)).join("\n");
+        for private in [BILLING_SOURCE, BILLING_SESSION, digest.as_str()] {
+            assert!(!text.contains(private), "{width}: {text}");
+        }
+        assert!(text.contains("Invoice rounding"), "{width}: {text}");
+        assert!(text.contains("Request open"), "{width}: {text}");
+    }
+}
+
 #[test]
 fn attention_demo_rows_name_codex_approval_kiro_input_and_quiet_activity() {
-    let project = "/work/agenturm-demo";
-    let mut codex = task("fixture-codex-approval", "Payments", "waiting", project, 0);
-    let mut kiro = task("fixture-kiro-input", "Checkout", "waiting", project, 0);
-    kiro.harness_id = "harness.kiro".into();
-    let quiet = task("fixture-quiet-build", "Build docs", "running", project, 8);
-    record_request(&mut codex, "codex_approval_request", "codex-approval", true);
-    record_request(&mut kiro, "kiro_interaction_pending", "kiro-input", false);
-    let mut agents = AgentList::default();
-    agents.update(SessionCatalog {
-        sessions: vec![quiet, codex, kiro],
-        older: None,
-        notice: None,
-        day_start_unix_ns: 1,
-    });
+    // The legacy roster folds delegated workers. Use All agents' flat view
+    // to check both requests without changing the fixture's recorded ancestry.
+    let mut agents = AgentList {
+        flat: true,
+        ..AgentList::default()
+    };
+    agents.update(
+        attention_fixture(AttentionVariant::Base)
+            .metadata_only()
+            .catalog,
+    );
     let text = lines(&render(&mut agents, 120, 32, false, None)).join("\n");
     for expected in [
-        "Payments",
+        "Invoice rounding",
         "Approval",
         "Approval requested",
-        "Checkout",
+        "Changelog",
         "Input",
         "Input requested",
-        "Build docs",
+        "Route cleanup",
+        "Install guide",
         "Working",
         "Attention 2",
     ] {
         assert!(text.contains(expected), "missing {expected}:\n{text}");
     }
     assert!(
-        !text.contains("Needs you · Build docs"),
+        !text.contains("Needs you · Install guide"),
         "quiet activity is not an attention request"
     );
 }
@@ -740,6 +1505,7 @@ fn command_center_pinned_frames_distinguish_loading_empty_and_failure() {
                 agents.update(SessionCatalog {
                     sessions: vec![],
                     older: None,
+                    request_continuation: None,
                     notice: None,
                     day_start_unix_ns: 1,
                 });

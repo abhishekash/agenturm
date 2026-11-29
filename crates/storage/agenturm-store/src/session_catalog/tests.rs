@@ -113,7 +113,8 @@ fn version(connection: &Connection) -> i64 {
 
 fn downgrade(connection: &Connection, version: i64) {
     connection
-        .execute_batch("DROP TABLE agenturm_session_catalog_state")
+        .execute_batch("DROP TABLE IF EXISTS agenturm_request_index_state; DROP TABLE IF EXISTS agenturm_request_index;
+                        DROP TABLE agenturm_session_catalog_state")
         .unwrap();
     if version < 29 {
         connection

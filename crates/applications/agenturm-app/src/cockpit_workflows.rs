@@ -1,14 +1,18 @@
-use agenturm_kernel::{ExtensionId, Observation, ObservationKind, ObservationQuery, ReadSnapshot};
+use agenturm_kernel::native_review::NativeRequestKind;
+use agenturm_kernel::{ExtensionId, Observation, ObservationQuery, ReadSnapshot};
+use agenturm_store::request_projection::{self, event_position};
 use agenturm_store::{
     ReviewKey, ReviewVersion as StoredReviewVersion, Store, TaskBriefUpdate, TaskDecisionInput,
     TaskDecisionKind, WorkspaceAnchor, WorkspaceLedger,
 };
 use agenturm_ui::{
-    HandoffEntry, PromptEntry, RecordedSession, RequestEntry, RequestProof, ReviewNoteEntry,
-    ReviewVersion, TaskDecisionEntry, TaskEntry, WorkAnchor, WorkCommand, WorkResult,
+    HandoffEntry, PromptEntry, RecordedSession, RequestActions, RequestEntry, RequestProof,
+    ReviewNoteEntry, ReviewVersion, TaskDecisionEntry, TaskEntry, WorkAnchor, WorkCommand,
+    WorkResult,
 };
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+mod request_status;
 
 const WORK_PAGE_SIZE: usize = 100;
 const WORKFLOW_EVIDENCE_LIMIT: usize = 5000;
@@ -77,6 +81,7 @@ pub(super) fn execute(
     store: &impl super::HistoryReader,
     db: &Path,
     command: WorkCommand,
+    sources: Option<&super::discovery::SourceAuthority>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<WorkResult, String> {
     match command {
@@ -109,16 +114,13 @@ pub(super) fn execute(
                 request.format.as_str(),
                 request.directory.as_deref(),
             )?;
-            let mut scope = format!(
-                "{} / {}",
-                request.query.anchor.source, request.query.anchor.session
-            );
-            if let Some(turn) = &request.query.anchor.turn {
-                scope.push_str(&format!(" / turn {turn}"));
+            let mut scope = match (&request.query.anchor.worker, &request.query.anchor.turn) {
+                (Some(_), Some(_)) => "Selected worker turn",
+                (None, Some(_)) => "Selected turn",
+                (Some(_), None) => "Selected worker",
+                (None, None) => "Selected session",
             }
-            if let Some(worker) = &request.query.anchor.worker {
-                scope.push_str(&format!(" / worker {worker}"));
-            }
+            .to_owned();
             if let Some(directory) = &request.directory {
                 scope.push_str(&format!(" / exported to {directory}"));
             } else {
@@ -429,9 +431,16 @@ pub(super) fn execute(
         }
         WorkCommand::SessionAttention(session) => session_attention(store, db, session),
         WorkCommand::Seen(item) => mark_seen(store, db, item),
+        WorkCommand::RequestStatus(request) => Ok(request_status::read(store, db, request, stop)),
+        WorkCommand::RequestActions(request) => {
+            let actions = verified_route(store, db, &request, sources)
+                .map_or_else(|_| RequestActions::default(), |route| route.actions());
+            Ok(WorkResult::RequestActions { request, actions })
+        }
         WorkCommand::WorkflowResume(item) => {
-            verify_current_request(store, &item)?;
-            let runtime = resume_runtime(&item.owner)?;
+            let runtime = verified_route(store, db, &item, sources)?
+                .resume_runtime()
+                .ok_or("This provider does not have a supported native resume command")?;
             Ok(WorkResult::WorkflowResume(Box::new(
                 agenturm_ui::WorkflowResume {
                     request: item,
@@ -439,17 +448,9 @@ pub(super) fn execute(
                 },
             )))
         }
-        WorkCommand::Locate(item) => {
-            verify_current_request(store, &item)?;
-            if item.owner.worker.is_some() {
-                return Err(
-                    "This request belongs to a worker. Its native terminal could not be verified."
-                        .into(),
-                );
-            }
-            super::workflow_route::locate(&item.owner.source, &item.owner.session)
-                .map(WorkResult::Status)
-        }
+        WorkCommand::Locate(item) => verified_route(store, db, &item, sources)?
+            .locate()
+            .map(WorkResult::Status),
         command => execute_prompt(db, None, command),
     }
 }
@@ -936,19 +937,140 @@ pub(super) fn request_key(row: &RequestEntry) -> Result<(WorkspaceAnchor, String
     ))
 }
 
+pub(super) struct PendingRequestPage {
+    pub items: Vec<RequestEntry>,
+    pub partial: bool,
+    pub next: Option<agenturm_ui::RequestContinuation>,
+}
+
+fn indexed_pending(
+    store: &impl super::HistoryReader,
+    query: &agenturm_store::request_index_page::RequestQuery,
+) -> Result<Option<PendingRequestPage>, String> {
+    let history_identity = store.workspace_history_identity();
+    let Some(page) = store.query_pending_requests(query)? else {
+        return Ok(None);
+    };
+    if query.snapshot_id.is_some_and(|id| id != page.snapshot_id)
+        || history_identity != store.workspace_history_identity()
+    {
+        return Err("The selected request history changed".into());
+    }
+    let proof = RequestProof {
+        snapshot_id: page.snapshot_id,
+        history_identity,
+    };
+    let next = page
+        .next
+        .map(|cursor| {
+            Ok::<_, String>(agenturm_ui::RequestContinuation {
+                proof: proof.clone(),
+                token: serde_json::to_string(&cursor).map_err(string)?,
+            })
+        })
+        .transpose()?;
+    let items = page
+        .pending
+        .into_iter()
+        .map(|row| RequestEntry {
+            owner: from_store(row.owner),
+            event_id: row.event_id,
+            revision: row.revision,
+            timestamp: row.timestamp,
+            reason: row.reason,
+            kind: Some(row.kind),
+            command: None,
+            seen: false,
+            proof: proof.clone(),
+        })
+        .collect();
+    Ok(Some(PendingRequestPage {
+        items,
+        partial: page.partial,
+        next,
+    }))
+}
+
+fn pending_query(
+    owner: Option<&WorkAnchor>,
+    snapshot_id: Option<ReadSnapshot>,
+) -> Result<agenturm_store::request_index_page::RequestQuery, String> {
+    Ok(agenturm_store::request_index_page::RequestQuery {
+        source_id: owner
+            .map(|owner| ExtensionId::parse(&owner.source))
+            .transpose()
+            .map_err(string)?,
+        session_id: owner.map(|owner| owner.session.clone()),
+        snapshot_id,
+        after: None,
+        limit: MAX_REQUESTS,
+    })
+}
+
 fn pending_requests(
     store: &impl super::HistoryReader,
     owner: Option<&WorkAnchor>,
     snapshot_id: Option<ReadSnapshot>,
 ) -> Result<(Vec<RequestEntry>, bool), String> {
-    let page = store
-        .query_observations(&ObservationQuery {
-            harness_id: owner.map(|owner| owner.source.clone()),
-            session_id: owner.map(|owner| owner.session.clone()),
-            snapshot_id,
-            ..ObservationQuery::latest(WORKFLOW_EVIDENCE_LIMIT)
-        })
-        .map_err(string)?;
+    let mut query = pending_query(owner, snapshot_id)?;
+    let Some(mut page) = indexed_pending(store, &query)? else {
+        return fallback_pending(store, owner, snapshot_id);
+    };
+    // Non-paged consumers share the predicate but can collect several pinned
+    // pages. A real scan cap is incomplete coverage; a Home continuation isn't.
+    let mut items = page.items;
+    let mut partial = page.partial;
+    for _ in 0..7 {
+        let Some(next) = page.next else {
+            break;
+        };
+        query.snapshot_id = Some(next.proof.snapshot_id);
+        query.after = Some(serde_json::from_str(&next.token).map_err(string)?);
+        page = indexed_pending(store, &query)?.ok_or("Pending request index became unavailable")?;
+        items.append(&mut page.items);
+        partial |= page.partial;
+    }
+    if page.next.is_some() {
+        if owner.is_some() {
+            return Err("Too many pending requests to verify this session".into());
+        }
+        partial = true;
+    }
+    items.sort_by(|a, b| {
+        (b.timestamp, &b.owner.source, &b.event_id).cmp(&(
+            a.timestamp,
+            &a.owner.source,
+            &a.event_id,
+        ))
+    });
+    Ok((items, partial))
+}
+
+fn fallback_pending(
+    store: &impl super::HistoryReader,
+    owner: Option<&WorkAnchor>,
+    snapshot_id: Option<ReadSnapshot>,
+) -> Result<(Vec<RequestEntry>, bool), String> {
+    let query = ObservationQuery {
+        harness_id: owner.map(|owner| owner.source.clone()),
+        session_id: owner.map(|owner| owner.session.clone()),
+        snapshot_id,
+        ..ObservationQuery::latest(WORKFLOW_EVIDENCE_LIMIT)
+    };
+    let page = if owner.is_some() {
+        store
+            .query_projected_history(
+                &query,
+                &agenturm_kernel::retained_history::HistoryProjection::RequestTransitions,
+                None,
+                None,
+            )
+            .or_else(|_| store.query_observations(&query).map_err(string))?
+    } else {
+        // Keep the compatibility window and its coverage semantics for readers
+        // or retained snapshots not covered by a ready request index.
+        store.query_observations(&query).map_err(string)?
+    };
     if snapshot_id.is_some_and(|snapshot| snapshot != page.snapshot_id) {
         return Err("The selected request history snapshot changed".into());
     }
@@ -972,6 +1094,15 @@ fn pending_requests(
         return Err("Native attention history changed; refresh Workflow".into());
     }
     for request in native.pending {
+        let (kind, reason) = match request.kind {
+            agenturm_kernel::native_attention::NativeAttentionKind::ApprovalRequested => {
+                (NativeRequestKind::Approval, "native_approval_request")
+            }
+            agenturm_kernel::native_attention::NativeAttentionKind::ReplyRequested => {
+                (NativeRequestKind::UserInput, "native_user_input_request")
+            }
+            _ => continue,
+        };
         results.push(RequestEntry {
             owner: WorkAnchor {
                 source: request.scope.source_id,
@@ -982,14 +1113,9 @@ fn pending_requests(
             event_id: request.event_id,
             revision: 0,
             timestamp: request.receipt_time_unix_ns,
-            reason: if request.kind
-                == agenturm_kernel::native_attention::NativeAttentionKind::ApprovalRequested
-            {
-                "native_approval_request"
-            } else {
-                "native_user_input_request"
-            }
-            .into(),
+            command: None,
+            reason: reason.into(),
+            kind: Some(kind),
             seen: false,
             proof: proof.clone(),
         });
@@ -1001,6 +1127,7 @@ fn pending_requests(
             &a.event_id,
         ))
     });
+    results.dedup_by(|left, right| same_request(left, right) && left.timestamp == right.timestamp);
     let partial = page.has_more || native.truncated || results.len() > MAX_REQUESTS;
     results.truncate(MAX_REQUESTS);
     Ok((results, partial))
@@ -1021,6 +1148,54 @@ pub(super) fn roster_pending(
     requests_with_seen(store, &store.workspace_ledger(db)?, None, Some(snapshot_id))
 }
 
+pub(super) fn roster_pending_page(
+    store: &impl super::HistoryReader,
+    db: &Path,
+    snapshot_id: ReadSnapshot,
+    from: Option<&agenturm_ui::RequestContinuation>,
+) -> Result<PendingRequestPage, String> {
+    let ledger = store.workspace_ledger(db)?;
+    let mut query = pending_query(None, Some(snapshot_id))?;
+    if let Some(from) = from {
+        if from.proof.history_identity.is_none()
+            || from.proof.history_identity != store.workspace_history_identity()
+            || from.proof.snapshot_id != snapshot_id
+            || from.token.len() > 32 * 1024
+        {
+            return Err(
+                "The pending request continuation no longer belongs to this history".into(),
+            );
+        }
+        query.after = Some(serde_json::from_str(&from.token).map_err(string)?);
+    }
+    if let Some(mut page) = indexed_pending(store, &query)? {
+        apply_seen(&ledger, &mut page.items)?;
+        return Ok(page);
+    }
+    if from.is_some() {
+        return Err("Pending request index became unavailable; refresh Home".into());
+    }
+    let (mut items, partial) = fallback_pending(store, None, Some(snapshot_id))?;
+    apply_seen(&ledger, &mut items)?;
+    Ok(PendingRequestPage {
+        items,
+        partial,
+        next: None,
+    })
+}
+
+pub(super) fn indexed_pending_with_seen_at(
+    store: &impl super::HistoryReader,
+    ledger: &WorkspaceLedger,
+    snapshot_id: ReadSnapshot,
+) -> Result<Option<PendingRequestPage>, String> {
+    let mut page = indexed_pending(store, &pending_query(None, Some(snapshot_id))?)?;
+    if let Some(page) = &mut page {
+        apply_seen(ledger, &mut page.items)?;
+    }
+    Ok(page)
+}
+
 fn requests_with_seen(
     store: &impl super::HistoryReader,
     ledger: &WorkspaceLedger,
@@ -1028,15 +1203,25 @@ fn requests_with_seen(
     snapshot_id: Option<ReadSnapshot>,
 ) -> Result<(Vec<RequestEntry>, bool), String> {
     let (mut items, partial) = pending_requests(store, owner, snapshot_id)?;
-    let keys = items
-        .iter()
-        .map(request_key)
-        .collect::<Result<Vec<_>, _>>()?;
-    let seen = ledger.seen_requests(&keys).map_err(string)?;
-    for (item, key) in items.iter_mut().zip(keys) {
-        item.seen = seen.contains(&key);
-    }
+    apply_seen(ledger, &mut items)?;
     Ok((items, partial))
+}
+
+pub(super) fn apply_seen(
+    ledger: &WorkspaceLedger,
+    items: &mut [RequestEntry],
+) -> Result<(), String> {
+    for chunk in items.chunks_mut(agenturm_store::MAX_WORKSPACE_PAGE_SIZE) {
+        let keys = chunk
+            .iter()
+            .map(request_key)
+            .collect::<Result<Vec<_>, _>>()?;
+        let seen = ledger.seen_requests(&keys).map_err(string)?;
+        for (item, key) in chunk.iter_mut().zip(keys) {
+            item.seen = seen.contains(&key);
+        }
+    }
+    Ok(())
 }
 
 fn session_attention(
@@ -1090,37 +1275,26 @@ fn same_request(left: &RequestEntry, right: &RequestEntry) -> bool {
         && left.proof.snapshot_id.incarnation() == right.proof.snapshot_id.incarnation()
 }
 
-fn resume_runtime(owner: &WorkAnchor) -> Result<agenturm_ui::ResumeRuntime, String> {
-    if owner.worker.is_some()
-        || owner.session.len() > 200
-        || !owner
-            .session
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        || !owner
-            .session
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
-    {
-        return Err(
-            "A resume command requires an exact main session with a safe native identifier".into(),
-        );
-    }
-    for (source, runtime) in [
-        ("harness.codex", agenturm_ui::ResumeRuntime::Codex),
-        ("harness.claude", agenturm_ui::ResumeRuntime::Claude),
-    ] {
-        if owner.source == source
-            || owner
-                .source
-                .strip_prefix(source)
-                .is_some_and(|rest| rest.starts_with('.'))
+fn verified_route<'a>(
+    store: &impl super::HistoryReader,
+    db: &Path,
+    request: &'a RequestEntry,
+    sources: Option<&super::discovery::SourceAuthority>,
+) -> Result<super::workflow_route::NativeRoute<'a>, String> {
+    let sources = sources.ok_or("No configured native source was verified for this request")?;
+    verify_current_request(store, request)?;
+    let route = super::workflow_route::NativeRoute::bind(&request.owner, Some(sources))?;
+    // A long-lived local reader can still have a replaced history open.
+    if store.session_title_store().is_some() {
+        let current = Store::open_read_only(db).map_err(string)?;
+        if Some(current.history_identity().map_err(string)?) != request.proof.history_identity
+            || current.read_incarnation().map_err(string)?
+                != request.proof.snapshot_id.incarnation()
         {
-            return Ok(runtime);
+            return Err("The selected request history changed".into());
         }
     }
-    Err("This provider does not have a supported native resume command".into())
+    Ok(route)
 }
 
 pub(crate) fn verify_current_request(
@@ -1171,100 +1345,27 @@ fn mark_seen(
 }
 
 pub(super) fn project_requests(rows: &[Observation], proof: &RequestProof) -> Vec<RequestEntry> {
-    let mut latest_revisions = HashMap::new();
-    for row in rows
-        .iter()
-        .filter(|row| matches!(row.kind, ObservationKind::Lifecycle { .. }))
-    {
-        let stored = latest_revisions
-            .entry((row.harness_id.as_str(), row.event_id.as_str()))
-            .or_insert(row);
-        if row.revision > stored.revision {
-            *stored = row;
-        }
-    }
-    let mut latest_states = HashMap::new();
-    for row in latest_revisions.into_values() {
-        let Some(session) = row.identity.session_id.as_deref() else {
-            continue;
-        };
-        let key = (
-            row.harness_id.as_str(),
-            session,
-            row.identity.worker_id.as_deref(),
-            row.identity.turn_id.as_deref(),
-        );
-        let stored = latest_states.entry(key).or_insert(row);
-        if (row.observed_at_unix_ns, event_position(&row.event_id))
-            > (stored.observed_at_unix_ns, event_position(&stored.event_id))
-        {
-            *stored = row;
-        }
-    }
-    let mut results = latest_states
+    request_projection::pending_requests(rows)
         .into_iter()
-        .filter_map(|((source, session, worker, turn), row)| {
-            let ObservationKind::Lifecycle {
-                state,
-                reason_code: Some(reason),
-            } = &row.kind
-            else {
-                return None;
-            };
-            if state != "paused"
-                || !matches!(
-                    reason.as_str(),
-                    "codex_approval_request"
-                        | "codex_user_input_request"
-                        | "kiro_interaction_pending"
-                )
-            {
-                return None;
-            }
-            Some(RequestEntry {
-                owner: WorkAnchor {
-                    source: source.into(),
-                    session: session.into(),
-                    worker: worker.map(str::to_owned),
-                    turn: turn.map(str::to_owned),
-                },
-                event_id: row.event_id.clone(),
-                revision: row.revision,
-                timestamp: row.observed_at_unix_ns,
-                reason: reason.clone(),
-                seen: false,
-                proof: proof.clone(),
-            })
+        .map(|row| RequestEntry {
+            owner: from_store(row.owner),
+            event_id: row.event_id,
+            revision: row.revision,
+            timestamp: row.timestamp,
+            reason: row.reason.to_owned(),
+            kind: Some(row.kind),
+            command: None,
+            seen: false,
+            proof: proof.clone(),
         })
-        .collect::<Vec<_>>();
-    results.sort_unstable_by(|a, b| {
-        (b.timestamp, &b.owner.source, &b.event_id).cmp(&(
-            a.timestamp,
-            &a.owner.source,
-            &a.event_id,
-        ))
-    });
-    results
-}
-
-fn event_position(event_id: &str) -> (&str, u64, &str) {
-    // Codex emits the rollout offset as a decimal event ID component. Use
-    // numeric order within that rollout when native timestamps are equal.
-    if event_id.starts_with("codex:")
-        && let Some((position, _)) = event_id.rsplit_once(':')
-        && let Some((rollout, offset)) = position.rsplit_once(':')
-        && let Ok(offset) = offset.parse()
-    {
-        return (rollout, offset, event_id);
-    }
-    (event_id, 0, event_id)
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::HistoryReader;
-    use agenturm_kernel::ObservationIdentity;
+    use agenturm_kernel::{ObservationIdentity, ObservationKind};
 
     fn execute(
         store: &impl crate::HistoryReader,
@@ -1275,6 +1376,7 @@ mod tests {
             store,
             db,
             command,
+            None,
             &std::sync::atomic::AtomicBool::new(false),
         )
     }
@@ -1290,6 +1392,134 @@ mod tests {
         ));
         std::fs::create_dir(&directory).unwrap();
         directory
+    }
+
+    #[test]
+    fn request_live_status_uses_exact_scope_and_never_treats_a_tool_result_as_resolution() {
+        use agenturm_kernel::ObservationStore;
+        use agenturm_ui::RequestLiveStatus;
+        let dir = scratch("live-request");
+        let db = dir.join("history.sqlite");
+        let mut store = Store::open(&db).unwrap();
+        let source = ExtensionId::parse("harness.codex").unwrap();
+        let event = |id: &str, timestamp, turn: &str, worker: Option<&str>, kind| {
+            let mut identity = ObservationIdentity::session("owner");
+            identity.turn_id = Some(turn.into());
+            identity.worker_id = worker.map(str::to_owned);
+            Observation {
+                harness_id: source.clone(),
+                identity,
+                event_id: id.into(),
+                revision: 0,
+                observed_at_unix_ns: timestamp,
+                kind,
+            }
+        };
+        let lifecycle = |state: &str, reason: Option<&str>| ObservationKind::Lifecycle {
+            state: state.into(),
+            reason_code: reason.map(str::to_owned),
+        };
+        let wait = event(
+            "request",
+            10,
+            "selected",
+            None,
+            lifecycle("paused", Some("codex_approval_request")),
+        );
+        store.commit(source.as_str(), None, "a", &[wait]).unwrap();
+        let pinned = pending_requests(&store, None, None).unwrap().0.remove(0);
+        let state = |store: &Store| {
+            let WorkResult::RequestStatus {
+                request,
+                status,
+                watermark,
+            } = request_status::read(
+                store,
+                &db,
+                Box::new(pinned.clone()),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            else {
+                unreachable!()
+            };
+            assert_eq!(*request, pinned);
+            if let Some(snapshot) = watermark {
+                assert_eq!(
+                    snapshot.incarnation(),
+                    pinned.proof.snapshot_id.incarnation()
+                );
+                assert!(snapshot.watermark() >= pinned.proof.snapshot_id.watermark());
+            }
+            status
+        };
+        store
+            .commit(
+                source.as_str(),
+                Some("a"),
+                "b",
+                &[
+                    event(
+                        "tool",
+                        11,
+                        "selected",
+                        None,
+                        ObservationKind::Tool {
+                            category: "shell".into(),
+                            result: "succeeded".into(),
+                        },
+                    ),
+                    event(
+                        "worker-resume",
+                        12,
+                        "selected",
+                        Some("worker"),
+                        lifecycle("running", None),
+                    ),
+                    event(
+                        "other-turn",
+                        13,
+                        "elsewhere",
+                        None,
+                        lifecycle("completed", None),
+                    ),
+                ],
+            )
+            .unwrap();
+        assert_eq!(state(&store), RequestLiveStatus::Pending);
+        store
+            .commit(
+                source.as_str(),
+                Some("b"),
+                "c",
+                &[event(
+                    "resume",
+                    14,
+                    "selected",
+                    None,
+                    lifecycle("running", None),
+                )],
+            )
+            .unwrap();
+        assert_eq!(state(&store), RequestLiveStatus::Working);
+        store
+            .commit(
+                source.as_str(),
+                Some("c"),
+                "d",
+                &[event(
+                    "complete",
+                    15,
+                    "selected",
+                    None,
+                    lifecycle("completed", None),
+                )],
+            )
+            .unwrap();
+        assert_eq!(state(&store), RequestLiveStatus::ForReview);
+        store.prune_observations_before(11).unwrap();
+        assert_eq!(state(&store), RequestLiveStatus::Incomplete);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -1710,6 +1940,185 @@ mod tests {
         drop(ledger);
         drop(store);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn native_handoff_is_bound_to_the_configured_plugin_and_exact_current_occurrence() {
+        use agenturm_kernel::ObservationStore;
+
+        let dir = scratch("verified-native-handoff");
+        let db = dir.join("history.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let bundled = "fixture.opaque-source";
+        let independent = "harness.codex.independent";
+        let entry = |source: &str, event: &str, turn: &str, worker: Option<&str>, revision, at| {
+            let mut identity = ObservationIdentity::session("synthetic-handoff-session-22");
+            identity.turn_id = Some(turn.into());
+            identity.worker_id = worker.map(str::to_owned);
+            Observation {
+                harness_id: ExtensionId::parse(source).unwrap(),
+                event_id: event.into(),
+                revision,
+                identity,
+                observed_at_unix_ns: at,
+                kind: ObservationKind::Lifecycle {
+                    state: "paused".into(),
+                    reason_code: Some("codex_approval_request".into()),
+                },
+            }
+        };
+        store
+            .commit(
+                bundled,
+                None,
+                "one",
+                &[
+                    entry(bundled, "first", "turn-a", None, 0, 10),
+                    entry(bundled, "second", "turn-b", None, 0, 20),
+                    entry(bundled, "worker", "turn-a", Some("worker-a"), 0, 30),
+                ],
+            )
+            .unwrap();
+        store
+            .commit(
+                independent,
+                None,
+                "one",
+                &[entry(independent, "first", "turn-a", None, 0, 40)],
+            )
+            .unwrap();
+        let independent_plugin = "fixture.independent-adapter";
+        let plugins = [
+            (agenturm_runtime::CODEX_PLUGIN_ID, "codex-adapter"),
+            (independent_plugin, "independent-adapter"),
+        ]
+        .map(|(plugin_id, adapter)| {
+            std::fs::write(dir.join(adapter), b"adapter-artifact").unwrap();
+            serde_json::json!({
+                "plugin_id": plugin_id,
+                "adapter": adapter,
+                "sha256": "2de1f3a1752dc35308e48cde8ee2e146620d022fa0974ffbd4acf078bcb665f0",
+                "protocol": 1,
+                "features": ["source-adapter/1", "configured-root/1"]
+            })
+        });
+        std::fs::write(
+            dir.join("plugins.json"),
+            serde_json::json!({
+                "version": 1, "plugins": plugins
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let config = dir.join("sources.json");
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "version": 2,
+                "plugin_host": "host",
+                "plugin_catalog": "plugins.json",
+                "sources": [
+                    {"source_id": bundled, "plugin_id": agenturm_runtime::CODEX_PLUGIN_ID,
+                     "source_root": "codex.jsonl"},
+                    {"source_id": independent, "plugin_id": independent_plugin,
+                     "source_root": "independent.jsonl"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let authority = crate::native_session_context::sources_from_config(&config).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let run =
+            |store: &Store, command, sources| super::execute(store, &db, command, sources, &stop);
+        let offer = |store: &Store, item: &RequestEntry, sources| {
+            let WorkResult::RequestActions { request, actions } = run(
+                store,
+                WorkCommand::RequestActions(Box::new(item.clone())),
+                sources,
+            )
+            .unwrap() else {
+                panic!("expected exact request actions");
+            };
+            assert_eq!(request.as_ref(), item);
+            actions
+        };
+        let pending = pending_requests(&store, None, None).unwrap().0;
+        let select = |source: &str, event: &str| {
+            pending
+                .iter()
+                .find(|item| item.owner.source == source && item.event_id == event)
+                .unwrap()
+                .clone()
+        };
+        let first = select(bundled, "first");
+        let second = select(bundled, "second");
+        let fixture = select(independent, "first");
+        let worker = select(bundled, "worker");
+        let mut unknown = first.clone();
+        unknown.proof.history_identity = None;
+        let mut wrong_turn = first.clone();
+        wrong_turn.owner.turn.clone_from(&second.owner.turn);
+        for item in [&fixture, &worker, &unknown, &wrong_turn] {
+            let actions = offer(&store, item, Some(&authority));
+            assert!(!actions.locate && !actions.copy_resume && actions.launch_label.is_none());
+            assert!(run(&store, WorkCommand::Locate(item.clone()), Some(&authority)).is_err());
+            assert!(
+                run(
+                    &store,
+                    WorkCommand::WorkflowResume(item.clone()),
+                    Some(&authority)
+                )
+                .is_err()
+            );
+        }
+        assert!(!offer(&store, &first, None).copy_resume);
+        let mut ambiguous = authority.clone();
+        ambiguous.sources.push(authority.sources[0].clone());
+        let actions = offer(&store, &first, Some(&ambiguous));
+        assert!(!actions.locate && !actions.copy_resume && actions.launch_label.is_none());
+        let offered = offer(&store, &first, Some(&authority));
+        assert!(offered.copy_resume);
+        if !offered.locate {
+            assert_eq!(offered.launch_label.as_deref(), Some("Codex"));
+        }
+        let WorkResult::WorkflowResume(receipt) = run(
+            &store,
+            WorkCommand::WorkflowResume(first.clone()),
+            Some(&authority),
+        )
+        .unwrap() else {
+            panic!("expected verified resume receipt");
+        };
+        assert_eq!(receipt.request, first);
+        assert_eq!(receipt.runtime, agenturm_ui::ResumeRuntime::Codex);
+
+        store
+            .commit(
+                bundled,
+                Some("one"),
+                "two",
+                &[entry(bundled, "first", "turn-a", None, 1, 10)],
+            )
+            .unwrap();
+        let stale = offer(&store, &first, Some(&authority));
+        assert!(!stale.locate && !stale.copy_resume && stale.launch_label.is_none());
+        assert!(run(&store, WorkCommand::Locate(first.clone()), Some(&authority)).is_err());
+        assert!(run(&store, WorkCommand::WorkflowResume(first), Some(&authority)).is_err());
+        assert!(offer(&store, &second, Some(&authority)).copy_resume);
+
+        store.prune_observations_before(15).unwrap();
+        let expired = offer(&store, &second, Some(&authority));
+        assert!(!expired.locate && !expired.copy_resume && expired.launch_label.is_none());
+        let fresh = pending_requests(&store, None, None)
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|item| item.owner.source == bundled && item.event_id == "second")
+            .unwrap();
+        assert!(offer(&store, &fresh, Some(&authority)).copy_resume);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

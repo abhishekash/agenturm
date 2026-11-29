@@ -90,12 +90,15 @@ impl NativeRequestKind {
 #[serde(rename_all = "snake_case")]
 pub enum NativeRequestState {
     Requested,
+    /// An exact request closed. This is not evidence of allow, deny, actor or scope.
+    Closed,
 }
 
 impl NativeRequestState {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Requested => "requested",
+            Self::Closed => "closed",
         }
     }
 }
@@ -119,6 +122,15 @@ fn sha256(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_request_round_trips_without_a_decision() {
+        let payload = serde_json::json!({ "request_id": "a".repeat(64), "request_kind": "approval", "state": "closed" });
+        let row: NativeRequest = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(row.state, NativeRequestState::Closed);
+        assert!(row.is_valid());
+        assert_eq!(serde_json::to_value(row).unwrap(), payload);
+    }
 
     #[test]
     fn review_fields_and_state_are_exact() {

@@ -39,6 +39,62 @@ pub(crate) struct SourceAuthority {
     pub(crate) follow: Option<FollowDiscovery>,
     pub(crate) sources: Vec<AuthorizedSource>,
     pub(crate) codex_home: Option<PathBuf>,
+    pub(crate) provider_display_names: BTreeMap<String, Box<str>>,
+}
+
+impl SourceAuthority {
+    /// Only an exact, unique configured member can authorize native handoff.
+    pub(super) fn handoff_plugin(&self, source_id: &str) -> Option<String> {
+        let mut explicit = self
+            .sources
+            .iter()
+            .filter(|source| source.source_id == source_id);
+        if let Some(source) = explicit.next() {
+            return explicit.next().is_none().then(|| source.plugin_id.clone());
+        }
+        let wanted = BTreeSet::from([source_id.to_owned()]);
+        let mut recovered = self.follow.as_ref()?.retained_sources(&wanted, true).ok()?;
+        match recovered.as_mut_slice() {
+            [source] if source.source_id == source_id => {
+                Some(std::mem::take(&mut source.plugin_id))
+            }
+            _ => None,
+        }
+    }
+
+    /// Presentation only: join the catalog to exact configured source IDs, never
+    /// to a session ID, an event-supplied name, or a source namespace alone.
+    pub(super) fn label_sessions(&self, sessions: &mut [agenturm_ui::RecordedSession]) {
+        if self.provider_display_names.is_empty() {
+            return;
+        }
+        let explicit = self
+            .sources
+            .iter()
+            .map(|source| (source.source_id.as_str(), source.plugin_id.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        let recovered = self.follow.as_ref().map_or_else(Vec::new, |follow| {
+            let wanted = sessions
+                .iter()
+                .filter(|row| !explicit.contains_key(row.harness_id.as_str()))
+                .map(|row| row.harness_id.clone())
+                .collect();
+            follow
+                .authorize_retained_sources(&wanted)
+                .unwrap_or_default()
+        });
+        let recovered = recovered
+            .iter()
+            .map(|source| (source.source_id.as_str(), source.plugin_id.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        for row in sessions {
+            row.provider_display_name = explicit
+                .get(row.harness_id.as_str())
+                .or_else(|| recovered.get(row.harness_id.as_str()))
+                .and_then(|plugin| self.provider_display_names.get(*plugin))
+                .cloned();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -481,6 +537,14 @@ impl FollowDiscovery {
         &self,
         wanted: &BTreeSet<String>,
     ) -> Result<Vec<AuthorizedSource>, String> {
+        self.retained_sources(wanted, false)
+    }
+
+    fn retained_sources(
+        &self,
+        wanted: &BTreeSet<String>,
+        require_complete: bool,
+    ) -> Result<Vec<AuthorizedSource>, String> {
         if wanted.len() > MAX_RETAINED_AUTHORITY_SOURCES {
             return Err("retained discovery exceeds the 256 source limit".into());
         }
@@ -533,6 +597,9 @@ impl FollowDiscovery {
                     });
                 }
             }
+        }
+        if require_complete && coverage.scan_partial {
+            return Err("Configured source discovery was incomplete".into());
         }
         Ok(sources)
     }

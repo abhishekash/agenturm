@@ -326,7 +326,9 @@ pub(super) fn prune_in(
         &format!("DELETE FROM agenturm_observations WHERE {PRUNABLE_OBSERVATION}"),
         [cutoff],
     )?;
+    let head = receipt_head(transaction)?;
     if removed_observations > 0 {
+        crate::request_index::rebuild(transaction, &affected_sessions, head)?;
         crate::session_catalog::backfill::recompute_removed_keys(transaction, &affected_sessions)?;
         crate::eval_outcome::purge_unretained(transaction)?;
         crate::eval_detail::purge_unretained(transaction)?;
@@ -343,6 +345,7 @@ pub(super) fn prune_in(
             [],
         )?;
     }
+    crate::request_index::discard_old_intervals(transaction, head)?;
     transaction.execute(
         "UPDATE agenturm_retention_state SET cutoff_unix_ns = ?1,
                 snapshot_offset = ?2, minimum_snapshot_id = ?3 WHERE singleton = 1",

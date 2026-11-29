@@ -1,0 +1,280 @@
+use super::{
+    cockpit_pty::Cockpit, collect_once, standalone_collection_config, temporary_directory,
+};
+use agenturm_store::Store;
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const APP: &str = env!("CARGO_BIN_EXE_agenturm");
+// The bundled four-session release story asserts these same rendered facts,
+// independent of provider labels and native event IDs.
+const AUTHORITY_UNKNOWN: &str = "Allowed now: unknown · no authoritative snapshot";
+const EXECUTION_SUCCEEDED: &str = "Execution succeeded";
+const DECISION_LINK: &str = "Exact decision link recorded";
+const NO_HANDOFF: &[&str] = &[
+    "locate terminal",
+    "copy resume",
+    "Open Agent session",
+    "Open this session",
+];
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn runtime_path(name: &str) -> String {
+    let value = std::env::var(name).unwrap_or_else(|_| panic!("set {name} to an absolute path"));
+    let path = Path::new(&value);
+    assert!(
+        path.is_absolute() && path.is_file(),
+        "invalid {name}: {value}"
+    );
+    value
+}
+
+fn wait_for_cursor(db: &Path, source: &str, cursor: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let observed = Store::open_read_only(db)
+            .unwrap()
+            .source_cursor(source)
+            .unwrap();
+        if observed.as_deref() == Some(cursor) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{source}: expected {cursor}, got {observed:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn approval_is_pending(db: &Path, source: &str) -> bool {
+    let output = Command::new(APP)
+        .args(["attention", "status", "--db"])
+        .arg(db)
+        .output()
+        .expect("read CLI attention status");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status: Value = serde_json::from_slice(&output.stdout).expect("attention status JSON");
+    assert_eq!(status["partial"], false, "{status}");
+    let pending = status["pending"].as_array().unwrap();
+    assert!(
+        pending
+            .iter()
+            .any(|row| row["source_id"] == source && row["event_id"] == "e-c073"),
+        "unrelated worker input must remain pending: {status}"
+    );
+    pending.iter().any(|row| {
+        row["source_id"] == source
+            && row["event_id"] == "e-f7e8"
+            && row["reason_code"] == "native_approval_request"
+    })
+}
+
+#[test]
+#[ignore = "requires AGENTURM_TEST_PYTHON (with pyte), AGENTURM_RUNTIME_PLUGIN_HOST, and AGENTURM_RUNTIME_STANDALONE_ADAPTER, all absolute"]
+fn standalone_configured_cockpit_release_story() {
+    runtime_path("AGENTURM_TEST_PYTHON");
+    let host = runtime_path("AGENTURM_RUNTIME_PLUGIN_HOST");
+    let adapter = runtime_path("AGENTURM_RUNTIME_STANDALONE_ADAPTER");
+    for (source, with_decision) in [("fixture.4d9a", true), ("fixture.391e", false)] {
+        run_story(source, with_decision, &host, &adapter);
+    }
+}
+
+fn run_story(source: &str, with_decision: bool, host: &str, adapter: &str) {
+    // Isolate the two runs so their similarly named approvals cannot select or
+    // refresh one another. Bootstrap with the CLI, then let the open cockpit's
+    // normal configured collector admit each subsequent source stage.
+    let home = Scratch(temporary_directory());
+    let state = home.0.join(".local/state/agenturm-rust");
+    let fixture = home.0.join("fixture");
+    let config = standalone_collection_config(
+        &fixture,
+        host,
+        adapter,
+        "agenturm-observations/1",
+        &[(source, "observability=waiting")],
+    );
+    fs::create_dir_all(&state).expect("create isolated state directory");
+    fs::rename(fixture.join("plugins.json"), state.join("plugins.json"))
+        .expect("install standalone catalog next to live config");
+    let config_used_by_cockpit = state.join("live-sources.json");
+    fs::rename(config, &config_used_by_cockpit).expect("install live collection config");
+    let db = state.join("history.sqlite");
+    let output = collect_once(&config_used_by_cockpit, &db);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains(&format!("{source}: committed 8 observation(s)")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("ACK sent=true"), "{stdout}");
+    assert!(approval_is_pending(&db, source));
+
+    let stage = |next: &str, cursor: &str| {
+        let stage = if with_decision {
+            format!("observability={next}")
+        } else {
+            format!("observability={next}-without-decision")
+        };
+        let staged = fixture.join("next-stage");
+        fs::write(&staged, stage).expect("write next fixture stage");
+        fs::rename(staged, fixture.join(source)).expect("publish fixture stage atomically");
+        wait_for_cursor(&db, source, cursor);
+    };
+
+    let mut cockpit = Cockpit::launch(APP, &home.0, None, 132, 38);
+    cockpit.wait(&["Agents"], &[]);
+    cockpit.key(":");
+    cockpit.key("Home");
+    cockpit.wait(&["Open requests, recent results and recorded work"], &[]);
+    cockpit.key("\r");
+    cockpit.wait(
+        &["Needs you", "› Approval requested", "Input requested"],
+        &[],
+    );
+    cockpit.key("\r");
+    cockpit.wait(
+        &[
+            "Agenturm / Request",
+            "Approval requested",
+            "Awaiting response",
+            "g permission history",
+        ],
+        NO_HANDOFF,
+    );
+    cockpit.key("l");
+    cockpit.key("c");
+    cockpit.wait(&["Agenturm / Request", "Awaiting response"], NO_HANDOFF);
+    cockpit.resize(112, 28);
+    cockpit.key("g");
+    cockpit.wait(
+        &["Permission history", AUTHORITY_UNKNOWN, "Request observed"],
+        &["Decision", EXECUTION_SUCCEEDED],
+    );
+
+    stage("resumed", "c-77f3");
+    assert_eq!(approval_is_pending(&db, source), !with_decision);
+    if with_decision {
+        cockpit.wait(&["Permission history", "Decision"], &[EXECUTION_SUCCEEDED]);
+        cockpit.key("j");
+        let timeline = cockpit.wait(&["› Decision", AUTHORITY_UNKNOWN], &[EXECUTION_SUCCEEDED]);
+        assert!(
+            timeline
+                .lines()
+                .any(|row| row.starts_with("› Decision") && row.ends_with("Allowed")),
+            "{timeline}"
+        );
+        cockpit.key("\r");
+        cockpit.wait(
+            &[
+                "Permission event · pinned",
+                "Capability · shell",
+                "Target · cargo test -p billing",
+                "Scope · once",
+                "Origin · User",
+                "Exact request link recorded",
+                AUTHORITY_UNKNOWN,
+            ],
+            &[EXECUTION_SUCCEEDED],
+        );
+        cockpit.key("\x1b");
+        cockpit.wait(&["Permission history", "Decision"], &[EXECUTION_SUCCEEDED]);
+    }
+    // A running lifecycle fact alone must not resolve the request, grant
+    // authority, or manufacture an execution result.
+    cockpit.key("\x1b");
+    cockpit.wait(
+        &[
+            "Agenturm / Request",
+            if with_decision {
+                "Working · request closed"
+            } else {
+                "Awaiting response"
+            },
+        ],
+        NO_HANDOFF,
+    );
+    cockpit.key("g");
+    cockpit.wait(
+        &["Permission history", "Request observed", AUTHORITY_UNKNOWN],
+        if with_decision {
+            &[EXECUTION_SUCCEEDED]
+        } else {
+            &["Decision", EXECUTION_SUCCEEDED]
+        },
+    );
+
+    stage("completed", "c-139a");
+    assert!(!approval_is_pending(&db, source));
+    inspect_outcome(&mut cockpit, with_decision);
+    cockpit.key("\x1b");
+    cockpit.wait(
+        &["Permission history", EXECUTION_SUCCEEDED],
+        if with_decision { &[] } else { &["Decision"] },
+    );
+    cockpit.key("\x1b");
+    cockpit.wait(
+        &["Agenturm / Request", "request closed"],
+        &["Awaiting response"],
+    );
+    cockpit.key("\x1b");
+    let home = cockpit.wait(
+        &["For review", "No check recorded"],
+        &["Approval requested"],
+    );
+    assert!(
+        home.lines()
+            .any(|row| row.starts_with('›') && row.contains("No check recorded")),
+        "Home did not follow the resolved request to its review:\n{home}"
+    );
+    cockpit.key("\r");
+    cockpit.wait(&["Enter evidence", "g permissions"], &[]);
+    cockpit.key("g");
+    inspect_outcome(&mut cockpit, with_decision);
+}
+
+fn inspect_outcome(cockpit: &mut Cockpit, with_decision: bool) {
+    cockpit.wait(
+        &[
+            "Permission history",
+            "Request observed",
+            "Outcome",
+            EXECUTION_SUCCEEDED,
+            AUTHORITY_UNKNOWN,
+        ],
+        if with_decision { &[] } else { &["Decision"] },
+    );
+    cockpit.key("\x1b[F");
+    cockpit.wait(&["› Outcome", EXECUTION_SUCCEEDED], &[]);
+    cockpit.key("\r");
+    let mut facts = vec![
+        "Permission event · pinned",
+        EXECUTION_SUCCEEDED,
+        "Exact request link recorded",
+        AUTHORITY_UNKNOWN,
+    ];
+    if with_decision {
+        facts.push(DECISION_LINK);
+    }
+    cockpit.wait(&facts, if with_decision { &[] } else { &[DECISION_LINK] });
+}

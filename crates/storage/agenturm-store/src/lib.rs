@@ -28,6 +28,9 @@ mod native_codex_metadata;
 #[cfg(target_os = "linux")]
 pub mod native_outbox;
 mod private_text;
+mod request_index;
+pub mod request_index_page;
+pub mod request_projection;
 mod retention;
 mod review_ledger;
 mod session_catalog;
@@ -65,6 +68,7 @@ pub use linked_trace::{
 #[cfg(target_os = "linux")]
 pub use native_codex_metadata::{CodexThreadMetadata, read_codex_thread_metadata};
 pub use private_text::{bounded_local_prompt, bounded_text_preview};
+pub use request_index::RequestIndexBackfill;
 pub use retention::RetentionOutcome;
 pub use review_ledger::{ReviewDecisionNote, ReviewError, ReviewKey, ReviewLedger, ReviewVersion};
 pub use session_catalog::{
@@ -103,7 +107,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 30;
+const SCHEMA_VERSION: i64 = 32;
 pub const MAX_HOST_HISTORY_PAGE: usize = 64;
 const MAX_BATCH_EVENTS: usize = 2_048;
 pub const MAX_OTLP_BATCH_SPANS: usize = 1_024;
@@ -133,7 +137,9 @@ const STORE_MARKER_V26: &str = "agenturm.observation-store.v26";
 const STORE_MARKER_V27: &str = "agenturm.observation-store.v27";
 const STORE_MARKER_V28: &str = "agenturm.observation-store.v28";
 const STORE_MARKER_V29: &str = "agenturm.observation-store.v29";
-const STORE_MARKER: &str = "agenturm.observation-store.v30";
+const STORE_MARKER_V30: &str = "agenturm.observation-store.v30";
+const STORE_MARKER_V31: &str = "agenturm.observation-store.v31";
+const STORE_MARKER: &str = "agenturm.observation-store.v32";
 const STORE_MARKER_V9: &str = "agenturm.observation-store.v9";
 const STORE_MARKER_V8: &str = "agenturm.observation-store.v8";
 const STORE_MARKER_V7: &str = "agenturm.observation-store.v7";
@@ -671,6 +677,18 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
         expected.push(("table".into(), "agenturm_session_catalog_state".into()));
         session_catalog::backfill::validate_schema(connection)?;
     }
+    if version >= 31 {
+        expected.extend([
+            ("table".into(), "agenturm_request_index".into()),
+            ("table".into(), "agenturm_request_index_state".into()),
+            ("index".into(), "agenturm_request_index_active".into()),
+            ("index".into(), "agenturm_request_index_closed".into()),
+        ]);
+        request_index::validate_schema(connection, version)?;
+    }
+    if version >= 32 {
+        expected.push(("index".into(), "agenturm_request_index_by_age".into()));
+    }
     expected.sort();
     if objects != expected {
         return Err(StoreError::UnrecognizedDatabase);
@@ -711,6 +729,8 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
         27 => STORE_MARKER_V27,
         28 => STORE_MARKER_V28,
         29 => STORE_MARKER_V29,
+        30 => STORE_MARKER_V30,
+        31 => STORE_MARKER_V31,
         SCHEMA_VERSION => STORE_MARKER,
         _ => return Err(StoreError::UnrecognizedDatabase),
     };
@@ -1239,6 +1259,7 @@ impl Store {
             native_attention::create_schema(&transaction)?;
             history_read::create_indexes(&transaction)?;
             session_catalog::backfill::install(&transaction)?;
+            request_index::install(&transaction, true)?;
             initialize_history_identity(&transaction)?;
             transaction.commit()?;
         } else if schema_version == 2 {
@@ -1639,6 +1660,30 @@ impl Store {
                 session_catalog::backfill::install(&transaction)?;
                 transaction.execute(
                     "UPDATE agenturm_store_meta SET value=?1 WHERE key='format'",
+                    [STORE_MARKER_V30],
+                )?;
+                transaction.pragma_update(
+                    None,
+                    "user_version",
+                    session_catalog::SCHEMA_WITH_READINESS,
+                )?;
+            }
+            transaction.commit()?;
+        }
+        if (2..SCHEMA_VERSION).contains(&schema_version) {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let version: i64 =
+                transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if (30..SCHEMA_VERSION).contains(&version) {
+                validate_marked_shape(&transaction, version)?;
+                if version == 30 {
+                    request_index::install(&transaction, false)?;
+                } else {
+                    request_index::upgrade_v31(&transaction)?;
+                }
+                transaction.execute(
+                    "UPDATE agenturm_store_meta SET value=?1 WHERE key='format'",
                     [STORE_MARKER],
                 )?;
                 transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -1793,6 +1838,7 @@ impl Store {
         let mut inserted = 0;
         let mut admitted_new_event = false;
         let mut session_deltas = BTreeMap::<&str, session_catalog::backfill::Delta>::new();
+        let mut request_events = Vec::new();
         #[cfg(test)]
         let maintain_catalog = !session_catalog::tests::legacy_catalog();
         #[cfg(not(test))]
@@ -1823,6 +1869,16 @@ impl Store {
                 return Err(StoreError::RequestConflict);
             }
             admitted_new_event = true;
+            if observation.revision > 0
+                || matches!(
+                    &observation.kind,
+                    ObservationKind::NativeRequest(_)
+                        | ObservationKind::PermissionDecision(_)
+                        | ObservationKind::Lifecycle { .. }
+                )
+            {
+                request_events.push(observation.event_id.as_str());
+            }
             let timestamp = i64::try_from(observation.observed_at_unix_ns)
                 .map_err(|_| StoreError::Invalid("timestamp exceeds SQLite INTEGER"))?;
             let retained = retention::observation_age_time(observation, timestamp, admitted_at)
@@ -1911,6 +1967,11 @@ impl Store {
                 .into_iter()
                 .map(|(session, delta)| (&batch.source_id, session, delta.with_sequence(sequence))),
         )?;
+        if !request_events.is_empty() {
+            let keys =
+                request_index::affected_sessions(&transaction, &batch.source_id, &request_events)?;
+            request_index::rebuild(&transaction, &keys, sequence)?;
+        }
         transaction.execute(
             "INSERT INTO agenturm_source_state (source_id, cursor) VALUES (?1, ?2)
              ON CONFLICT(source_id) DO UPDATE SET cursor = excluded.cursor",
@@ -2230,10 +2291,10 @@ impl Store {
                 receipt_watermark,
             )?;
         }
-        let workflow_filter = if projection == Some("workflow_alerts") {
-            history_projection::WORKFLOW_ALERTS_FILTER
-        } else {
-            "1"
+        let exact_projection_filter = match projection {
+            Some("workflow_alerts") => history_projection::WORKFLOW_ALERTS_FILTER,
+            Some("request_transitions") => history_projection::REQUEST_TRANSITIONS_FILTER,
+            _ => "1",
         };
         // Keep exact scopes and keyset boundaries visible to SQLite's planner.
         // Nullable-parameter ORs prevent an indexed session seek and make an
@@ -2322,7 +2383,8 @@ impl Store {
                    WHEN 'usage' THEN json_extract(observation.kind_json,'$.kind') IN (
                        'usage','credit_usage','reported_cost','span_token_usage')
                    WHEN 'relationships' THEN json_extract(observation.kind_json,'$.kind') IN ('relationship','worker_spawn','worker_launch')
-                   WHEN 'workflow_alerts' THEN ({workflow_filter})
+                   WHEN 'workflow_alerts' THEN ({exact_projection_filter})
+                   WHEN 'request_transitions' THEN ({exact_projection_filter})
                    ELSE ?16 IS NULL
                END
                AND {cursor_filter}

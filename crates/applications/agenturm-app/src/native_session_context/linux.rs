@@ -762,6 +762,7 @@ mod tests {
         .unwrap();
         let authority = SourceAuthority {
             sources: Vec::new(),
+            provider_display_names: Default::default(),
             codex_home: Some(home),
             follow: Some(follow),
         };
@@ -815,6 +816,7 @@ mod tests {
         )).unwrap();
         let authority = SourceAuthority {
             sources: vec![bound, one, two],
+            provider_display_names: Default::default(),
             codex_home: Some(home.clone()),
             follow: None,
         };
@@ -895,6 +897,7 @@ mod tests {
             sources: vec![source],
             codex_home: None,
             follow: None,
+            provider_display_names: Default::default(),
         };
         let projected = super::super::super::load_session_catalog_with_sources(
             &store,
@@ -1009,6 +1012,7 @@ mod tests {
         let path = source.source_root.clone();
         let authority = SourceAuthority {
             sources: vec![source, invalid_prelude],
+            provider_display_names: Default::default(),
             codex_home: None,
             follow: None,
         };
@@ -1067,6 +1071,7 @@ mod tests {
             sources: vec![source],
             codex_home: None,
             follow: None,
+            provider_display_names: Default::default(),
         };
         let catalog = super::super::super::load_session_catalog_with_sources(
             &store,

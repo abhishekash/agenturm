@@ -101,6 +101,7 @@ impl CockpitStartup {
                     follow: None,
                     sources: Vec::new(),
                     codex_home: None,
+                    provider_display_names: Default::default(),
                 }),
         )
     }

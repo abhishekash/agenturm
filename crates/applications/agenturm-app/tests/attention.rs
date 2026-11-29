@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+#[path = "support/cockpit_pty.rs"]
+mod cockpit_pty;
+
 #[test]
 fn attention_cli_reopens_seen_state_and_watches_only_changes() {
     let scratch = Scratch::new();
@@ -23,6 +27,36 @@ fn attention_cli_reopens_seen_state_and_watches_only_changes() {
         1,
     );
     ObservationStore::commit(&mut writer, source_id.as_str(), None, "first", &[pending]).unwrap();
+
+    // The old request is outside the bounded compatibility scan, but a ready
+    // index must still report it and follow its seen/retired transitions.
+    let noise = ExtensionId::parse("harness.noise").unwrap();
+    let mut previous = None;
+    for (batch, range) in [0..1000, 1000..2000, 2000..3000, 3000..4000, 4000..5001]
+        .into_iter()
+        .enumerate()
+    {
+        let rows = range
+            .map(|i| Observation {
+                harness_id: noise.clone(),
+                event_id: format!("noise-{i}"),
+                revision: 0,
+                identity: ObservationIdentity::session("unrelated"),
+                observed_at_unix_ns: 100 + i,
+                kind: ObservationKind::SessionStarted,
+            })
+            .collect::<Vec<_>>();
+        let cursor = batch.to_string();
+        ObservationStore::commit(
+            &mut writer,
+            noise.as_str(),
+            previous.as_deref(),
+            &cursor,
+            &rows,
+        )
+        .unwrap();
+        previous = Some(cursor);
+    }
 
     let status = snapshot(&database, &["status"]);
     assert_eq!(status["type"], "snapshot");
@@ -195,6 +229,1030 @@ fn codex_approval_and_kiro_input_resolve_by_runtime_and_replay_cleanly() {
         !database.with_extension("sqlite.workspace.sqlite").exists(),
         "the validation never writes the user's workspace history"
     );
+}
+
+mod observability_demo {
+    use super::*;
+    use agenturm_kernel::native_review::{NativeRequest, NativeRequestKind, NativeRequestState};
+    use agenturm_kernel::permission::{
+        PermissionDecision, PermissionDecisionKind, PermissionOrigin, PermissionScope,
+    };
+    use agenturm_kernel::{ObservationQuery, RelationshipKind, pi_file_change};
+    use agenturm_store::{SessionQuery, WorkspaceGitSnapshot};
+    use serde_json::json;
+
+    const MINUTE: u64 = 60_000_000_000;
+    const COMMAND: &str = "cargo test -p billing";
+    const ROUTES: &str = "src/routes.rs";
+    const README: &str = "README.md";
+    const CODEX: &str = "harness.codex.2ac379be614865d30f98bade9b77d921";
+    const KIRO: &str = "harness.kiro.194ca796ce4a08fbbf4dc95c465abc4a";
+    const OTHER_KIRO: &str = "harness.kiro.0a698baac103741c4b779cea221493e3";
+    const PI: &str = "harness.pi.4bfe167b16c9a0ed67a44e4aa357b81f";
+    const CLAUDE: &str = "harness.claude.7352d21d51cd97afeb8868f1dad01b77";
+
+    #[derive(Clone, Copy)]
+    enum Scenario {
+        Full,
+        MetadataOnly,
+        ConcurrentRequests,
+        DuplicateWorkers,
+    }
+
+    struct Owner {
+        source: ExtensionId,
+        identity: ObservationIdentity,
+    }
+
+    impl Owner {
+        fn new(source: &str, key: u64, worker: bool) -> Self {
+            let mut identity = ObservationIdentity::session(opaque(key));
+            identity.turn_id = Some(opaque(key + 1));
+            identity.worker_id = worker.then(|| opaque(key + 2));
+            Self {
+                source: ExtensionId::parse(source).unwrap(),
+                identity,
+            }
+        }
+
+        fn event(&self, key: u64, at: u64, kind: ObservationKind) -> Observation {
+            Observation {
+                harness_id: self.source.clone(),
+                event_id: opaque(key),
+                revision: 0,
+                identity: self.identity.clone(),
+                observed_at_unix_ns: at,
+                kind,
+            }
+        }
+
+        fn lifecycle(&self, key: u64, at: u64, state: &str, reason: Option<&str>) -> Observation {
+            let mut event = lifecycle(&self.source, &opaque(key), state, reason, at);
+            event.identity = self.identity.clone();
+            event
+        }
+
+        fn turn(&self, store: &Store) -> Vec<Observation> {
+            store
+                .query_worker_turn_observations(
+                    &ObservationQuery {
+                        harness_id: Some(self.source.as_str().into()),
+                        session_id: self.identity.session_id.clone(),
+                        ..ObservationQuery::latest(32)
+                    },
+                    self.identity.turn_id.as_deref().unwrap(),
+                    self.identity.worker_id.as_deref(),
+                )
+                .unwrap()
+                .observations
+        }
+
+        fn label(&self, database: &Path, project: &str, title: &str, at: u64) {
+            let ledger = WorkspaceLedger::open(database).unwrap();
+            let task = ledger
+                .create_task(
+                    Some(&WorkspaceAnchor {
+                        harness_id: self.source.clone(),
+                        session_id: self.identity.session_id.clone().unwrap(),
+                        worker_id: None,
+                        turn_id: None,
+                    }),
+                    title,
+                    "",
+                )
+                .unwrap();
+            assert!(
+                ledger
+                    .save_task_workspace_snapshot(
+                        task.id,
+                        &WorkspaceGitSnapshot {
+                            repository_root: database
+                                .with_file_name(project)
+                                .to_str()
+                                .unwrap()
+                                .into(),
+                            branch: None,
+                            head_commit: None,
+                            staged_changes: 0,
+                            unstaged_changes: 0,
+                            untracked_files: 0,
+                            captured_at_unix_ns: at,
+                        },
+                    )
+                    .unwrap()
+            );
+        }
+    }
+
+    struct Demo {
+        at: u64,
+        invoice: Owner,
+        release: Owner,
+        changelog: Owner,
+        routes: Owner,
+        install: Owner,
+        approval: Observation,
+        // Native detail is test data, not part of the content-free request,
+        // tool or file-change contracts. A later test can supply it at reveal.
+        native_details: Vec<(Observation, Value)>,
+    }
+
+    impl Demo {
+        fn seed(store: &mut Store, database: &Path, at: u64, scenario: Scenario) -> Self {
+            let invoice = Owner::new(CODEX, 100, false);
+            let release = Owner::new(KIRO, 200, false);
+            let changelog = Owner::new(KIRO, 210, true);
+            let routes = Owner::new(PI, 300, false);
+            let install = Owner::new(CLAUDE, 400, false);
+            let approval_at = at - 4 * MINUTE;
+            let approval = request(
+                &invoice,
+                1000,
+                1001,
+                approval_at,
+                NativeRequestKind::Approval,
+            );
+            let mut codex = vec![
+                invoice.lifecycle(1002, approval_at, "paused", None),
+                approval.clone(),
+            ];
+            if matches!(scenario, Scenario::ConcurrentRequests) {
+                // Same exact owner/turn, but a separate request, event and operation.
+                codex.push(request(
+                    &invoice,
+                    1003,
+                    1004,
+                    approval_at + 1,
+                    NativeRequestKind::Approval,
+                ));
+            }
+            commit(store, &invoice, 1010, &codex);
+            invoice.label(database, "billing", "Invoice rounding", at);
+
+            Self::seed_worker(store, database, &release, &changelog, 2000, at - MINUTE);
+            release.label(database, "cli", "Release notes", at);
+            if matches!(scenario, Scenario::DuplicateWorkers) {
+                let other_parent = Owner::new(OTHER_KIRO, 220, false);
+                let other_worker = Owner::new(OTHER_KIRO, 230, true);
+                Self::seed_worker(
+                    store,
+                    database,
+                    &other_parent,
+                    &other_worker,
+                    2010,
+                    at - MINUTE + 1,
+                );
+                other_parent.label(database, "cli", "Upgrade notes", at);
+            }
+
+            let mut check = routes.event(
+                3000,
+                at - 3 * MINUTE,
+                ObservationKind::Check {
+                    category: "test".into(),
+                    result: "passed".into(),
+                },
+            );
+            check.identity.operation_id = Some(opaque(3001));
+            let edit_args = json!({"path": ROUTES, "oldText": "old route", "newText": "new route"});
+            let mut edit = routes.event(
+                3002,
+                at - 2 * MINUTE,
+                ObservationKind::FileChange(pi_file_change("edit", Some(&edit_args)).unwrap()),
+            );
+            edit.identity.operation_id = Some(opaque(3003));
+            commit(
+                store,
+                &routes,
+                3010,
+                &[
+                    check,
+                    edit.clone(),
+                    routes.lifecycle(3004, at - MINUTE, "completed", None),
+                ],
+            );
+            routes.label(database, "web", "Route cleanup", at);
+
+            let mut read = install.event(
+                4000,
+                at,
+                ObservationKind::Tool {
+                    category: "file".into(),
+                    result: "started".into(),
+                },
+            );
+            read.identity.operation_id = Some(opaque(4001));
+            commit(
+                store,
+                &install,
+                4010,
+                &[
+                    install.lifecycle(4002, at - MINUTE, "running", None),
+                    read.clone(),
+                ],
+            );
+            install.label(database, "docs", "Install guide", at);
+
+            let mut native_details = vec![
+                (edit, edit_args),
+                (read, json!({"name": "Read", "file_path": README})),
+            ];
+            if !matches!(scenario, Scenario::MetadataOnly) {
+                native_details.push((approval.clone(), json!({"command": COMMAND})));
+            }
+            Self {
+                at,
+                invoice,
+                release,
+                changelog,
+                routes,
+                install,
+                approval,
+                native_details,
+            }
+        }
+
+        fn seed_worker(
+            store: &mut Store,
+            database: &Path,
+            parent: &Owner,
+            worker: &Owner,
+            key: u64,
+            at: u64,
+        ) {
+            let mut relation = worker.event(
+                key,
+                at - MINUTE,
+                ObservationKind::Relationship {
+                    relationship_kind: RelationshipKind::Delegated,
+                    parent_session_id: parent.identity.session_id.clone().unwrap(),
+                },
+            );
+            relation.identity =
+                ObservationIdentity::session(worker.identity.session_id.clone().unwrap());
+            let mut started = parent.event(key + 1, at - MINUTE, ObservationKind::SessionStarted);
+            started.identity.turn_id = None;
+            commit(
+                store,
+                worker,
+                key + 5,
+                &[
+                    started,
+                    relation,
+                    worker.lifecycle(key + 2, at, "paused", None),
+                    request(worker, key + 3, key + 4, at, NativeRequestKind::UserInput),
+                ],
+            );
+            worker.label(database, "cli", "Changelog", at);
+        }
+
+        fn detail(&self, event: &Observation) -> Option<&Value> {
+            self.native_details
+                .iter()
+                .find_map(|(key, detail)| (key == event).then_some(detail))
+        }
+
+        fn allow_once_and_resume(&self, store: &mut Store) {
+            let ObservationKind::NativeRequest(request) = &self.approval.kind else {
+                unreachable!()
+            };
+            let mut decision = self.invoice.event(
+                1020,
+                self.at + 1,
+                ObservationKind::PermissionDecision(PermissionDecision {
+                    request_id: Some(request.request_id.clone()),
+                    decision: PermissionDecisionKind::Allowed,
+                    capability: "shell".into(),
+                    target: self.detail(&self.approval).unwrap()["command"]
+                        .as_str()
+                        .unwrap()
+                        .into(),
+                    scope: PermissionScope::Once,
+                    origin: PermissionOrigin::User,
+                }),
+            );
+            decision.identity.operation_id = self.approval.identity.operation_id.clone();
+            commit(
+                store,
+                &self.invoice,
+                1022,
+                &[
+                    decision,
+                    self.invoice.lifecycle(1021, self.at + 2, "running", None),
+                ],
+            );
+        }
+
+        #[cfg(unix)]
+        fn retry(&self, store: &mut Store) -> Observation {
+            let retry = request(
+                &self.invoice,
+                1040,
+                1041,
+                self.at + 6,
+                NativeRequestKind::Approval,
+            );
+            commit(
+                store,
+                &self.invoice,
+                1043,
+                &[
+                    self.invoice.lifecycle(1042, self.at + 5, "paused", None),
+                    retry.clone(),
+                ],
+            );
+            retry
+        }
+
+        #[cfg(unix)]
+        fn deny_retry(&self, store: &mut Store, retry: &Observation) {
+            let ObservationKind::NativeRequest(request) = &retry.kind else {
+                unreachable!()
+            };
+            let mut decision = self.invoice.event(
+                1050,
+                self.at + 7,
+                ObservationKind::PermissionDecision(PermissionDecision {
+                    request_id: Some(request.request_id.clone()),
+                    decision: PermissionDecisionKind::Denied,
+                    capability: "shell".into(),
+                    target: COMMAND.into(),
+                    scope: PermissionScope::Once,
+                    origin: PermissionOrigin::User,
+                }),
+            );
+            decision
+                .identity
+                .operation_id
+                .clone_from(&retry.identity.operation_id);
+            commit(store, &self.invoice, 1051, &[decision]);
+        }
+
+        fn exit_zero_and_end(&mut self, store: &mut Store) {
+            let mut result = self.invoice.event(
+                1030,
+                self.at + 3,
+                ObservationKind::Tool {
+                    category: "shell".into(),
+                    result: "succeeded".into(),
+                },
+            );
+            result.identity.operation_id = self.approval.identity.operation_id.clone();
+            commit(
+                store,
+                &self.invoice,
+                1032,
+                &[
+                    result.clone(),
+                    self.invoice.lifecycle(1031, self.at + 4, "completed", None),
+                ],
+            );
+            self.native_details.push((result, json!({"exit_code": 0})));
+        }
+    }
+
+    fn opaque(key: u64) -> String {
+        format!("90ca063f-386e-4756-99df-{key:012x}")
+    }
+
+    fn request(
+        owner: &Owner,
+        key: u64,
+        operation: u64,
+        at: u64,
+        kind: NativeRequestKind,
+    ) -> Observation {
+        let mut event = owner.event(
+            key,
+            at,
+            ObservationKind::NativeRequest(NativeRequest {
+                request_id: format!("{key:064x}"),
+                request_kind: kind,
+                state: NativeRequestState::Requested,
+            }),
+        );
+        event.identity.operation_id = Some(opaque(operation));
+        event
+    }
+
+    fn commit(store: &mut Store, owner: &Owner, cursor: u64, events: &[Observation]) {
+        let source = owner.source.as_str();
+        let previous = store.source_cursor(source).unwrap();
+        ObservationStore::commit(store, source, previous.as_deref(), &opaque(cursor), events)
+            .unwrap();
+    }
+
+    fn setup(scenario: Scenario) -> (Scratch, PathBuf, Store, Demo) {
+        let scratch = Scratch::new();
+        // Seed the same history that a no-argument, live cockpit will open.
+        let database = scratch.0.join(".local/state/agenturm-rust/history.sqlite");
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let mut store = Store::open(&database).unwrap();
+        let at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let demo = Demo::seed(&mut store, &database, at, scenario);
+        (scratch, database, store, demo)
+    }
+
+    #[test]
+    fn attention_demo_replays_scoped_request_decision_and_outcome() {
+        let (_scratch, database, mut store, mut demo) = setup(Scenario::Full);
+        let state = snapshot(&database, &["status"]);
+        let pending = state["pending"].as_array().unwrap();
+        assert_eq!(pending.len(), 2);
+        for owner in [&demo.invoice, &demo.changelog] {
+            assert!(pending.iter().any(|row| {
+                row["source_id"] == owner.source.as_str()
+                    && row["session_id"].as_str() == owner.identity.session_id.as_deref()
+                    && row["turn_id"].as_str() == owner.identity.turn_id.as_deref()
+                    && row["worker_id"].as_str() == owner.identity.worker_id.as_deref()
+            }));
+        }
+        assert_eq!(demo.approval.observed_at_unix_ns, demo.at - 4 * MINUTE);
+        assert_eq!(demo.detail(&demo.approval).unwrap()["command"], COMMAND);
+        let worker_turn = demo.changelog.turn(&store);
+        assert!(worker_turn.iter().any(|event| {
+            event.observed_at_unix_ns == demo.at - MINUTE
+                && matches!(&event.kind, ObservationKind::NativeRequest(request)
+                    if request.request_kind == NativeRequestKind::UserInput)
+        }));
+        let kiro_pending = pending.iter().find(|row| row["source_id"] == KIRO).unwrap();
+
+        let routes = demo.routes.turn(&store);
+        let [check, edit, end] = routes.as_slice() else {
+            panic!("expected check, edit and turn end")
+        };
+        assert!(matches!(&check.kind, ObservationKind::Check { result, .. } if result == "passed"));
+        assert!(matches!(edit.kind, ObservationKind::FileChange(_)));
+        assert_eq!(demo.detail(edit).unwrap()["path"], ROUTES);
+        assert_ne!(check.identity.operation_id, edit.identity.operation_id);
+        assert!(
+            matches!(&end.kind, ObservationKind::Lifecycle { state, .. } if state == "completed")
+        );
+
+        let install = demo.install.turn(&store);
+        assert!(
+            matches!(&install[0].kind, ObservationKind::Lifecycle { state, .. } if state == "running")
+        );
+        assert_eq!(
+            demo.detail(install.last().unwrap()).unwrap()["file_path"],
+            README
+        );
+        let catalog = store.query_sessions(&SessionQuery::latest(20)).unwrap();
+        let child = catalog
+            .sessions
+            .iter()
+            .find(|row| Some(&row.session_id) == demo.changelog.identity.session_id.as_ref())
+            .unwrap();
+        assert_eq!(child.harness_id, demo.changelog.source);
+        assert_eq!(child.parent_session_id, demo.release.identity.session_id);
+        assert_eq!(child.relationship_kind, Some(RelationshipKind::Delegated));
+
+        demo.allow_once_and_resume(&mut store);
+        let answered = demo.invoice.turn(&store);
+        let decision = &answered[2];
+        let ObservationKind::NativeRequest(request) = &demo.approval.kind else {
+            unreachable!()
+        };
+        assert!(
+            matches!(&decision.kind, ObservationKind::PermissionDecision(decision)
+            if decision.request_id.as_deref() == Some(request.request_id.as_str())
+                && decision.origin == PermissionOrigin::User && decision.scope == PermissionScope::Once
+                && decision.decision == PermissionDecisionKind::Allowed && decision.target == COMMAND)
+        );
+        assert_eq!(decision.identity, demo.approval.identity);
+        assert!(
+            matches!(&answered[3].kind, ObservationKind::Lifecycle { state, .. } if state == "running")
+        );
+        assert!(
+            !answered
+                .iter()
+                .any(|event| matches!(event.kind, ObservationKind::Tool { .. }))
+        );
+        assert_eq!(
+            snapshot(&database, &["status"])["pending"],
+            json!([kiro_pending])
+        );
+
+        demo.exit_zero_and_end(&mut store);
+        drop(store);
+        let reopened = Store::open_read_only(&database).unwrap();
+        let finished = demo.invoice.turn(&reopened);
+        assert_eq!(&finished[..answered.len()], answered.as_slice());
+        let [outcome, end] = &finished[answered.len()..] else {
+            panic!("expected tool result and turn end")
+        };
+        assert!(
+            matches!(&outcome.kind, ObservationKind::Tool { category, result } if category == "shell" && result == "succeeded")
+        );
+        assert_eq!(outcome.identity, decision.identity);
+        assert_eq!(demo.detail(outcome).unwrap()["exit_code"], 0);
+        assert!(
+            matches!(&end.kind, ObservationKind::Lifecycle { state, .. } if state == "completed")
+        );
+        assert_eq!(
+            snapshot(&database, &["watch", "--once"])["pending"],
+            json!([kiro_pending])
+        );
+    }
+
+    #[cfg(unix)]
+    const HANDOFF: &[&str] = &[
+        "locate terminal",
+        "copy resume",
+        "Open Invoice rounding in",
+        "Open Changelog in",
+        "Verified terminal located",
+        "No terminal could be verified",
+        "Resume command copied",
+    ];
+
+    #[cfg(unix)]
+    fn open_cockpit_home(scratch: &Scratch) -> crate::cockpit_pty::Cockpit {
+        let mut cockpit = crate::cockpit_pty::Cockpit::launch(
+            env!("CARGO_BIN_EXE_agenturm"),
+            &scratch.0,
+            None,
+            60,
+            18,
+        );
+        cockpit.wait(
+            &["Agenturm command center", "[1 Agents]", "Invoice rounding"],
+            &["Needs you"],
+        );
+        cockpit.key(":");
+        cockpit.key("Home");
+        cockpit.wait(&["Open requests, recent results"], &[]);
+        cockpit.key("\r");
+        cockpit
+    }
+
+    #[cfg(unix)]
+    fn exact_attention(database: &Path, expected: &[(&Observation, &str)]) {
+        let status = snapshot(database, &["status"]);
+        assert_eq!(snapshot(database, &["watch", "--once"]), status);
+        assert_eq!(status["partial"], false, "{status}");
+        let pending = status["pending"].as_array().unwrap();
+        assert_eq!(pending.len(), expected.len(), "{status}");
+        for (event, reason) in expected {
+            let row = json!({
+                "source_id": event.harness_id.as_str(),
+                "session_id": event.identity.session_id,
+                "worker_id": event.identity.worker_id,
+                "turn_id": event.identity.turn_id,
+                "event_id": event.event_id,
+                "revision": event.revision,
+                "observed_at_unix_ns": event.observed_at_unix_ns.to_string(),
+                "reason_code": reason,
+                "seen": false,
+            });
+            assert!(pending.contains(&row), "missing {row} in {status}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn worker_request(demo: &Demo, store: &Store) -> Observation {
+        demo.changelog
+            .turn(store)
+            .into_iter()
+            .find(|event| {
+                matches!(&event.kind, ObservationKind::NativeRequest(request)
+                if request.request_kind == NativeRequestKind::UserInput)
+            })
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "real cockpit PTY; set AGENTURM_TEST_PYTHON to a Python 3 interpreter with pyte"]
+    fn attention_demo_release_story_through_cockpit() {
+        let (scratch, database, mut store, mut demo) = setup(Scenario::Full);
+        let input = worker_request(&demo, &store);
+        let worker = (&input, "native_user_input_request");
+        exact_attention(
+            &database,
+            &[(&demo.approval, "native_approval_request"), worker],
+        );
+
+        let mut cockpit = open_cockpit_home(&scratch);
+        let home = cockpit.wait(
+            &[
+                "Needs you",
+                "Invoice rounding",
+                "Input requested",
+                "Changelog",
+                "For review",
+                "edit recorded after the test passed",
+                "Route cleanup",
+                "Working",
+                "Install guide",
+            ],
+            &[CODEX, "Selected request"],
+        );
+        let mut rows = home.lines();
+        assert!(rows.next().unwrap().ends_with("Live"), "{home}");
+        assert_eq!(rows.next().unwrap(), "Needs you", "{home}");
+        assert!(
+            rows.next().unwrap().starts_with("› Approval requested"),
+            "{home}"
+        );
+        assert!(rows.next().unwrap().contains("Invoice rounding"), "{home}");
+
+        cockpit.key("\r");
+        cockpit.wait(
+            &[
+                "Agenturm / Request",
+                "Invoice rounding",
+                "Awaiting response",
+                "g permission history",
+            ],
+            HANDOFF,
+        );
+        // The bundled source is not configured and the HOME contains no native
+        // content or terminal bindings. Only the fixture writer answers it.
+        cockpit.key("l");
+        cockpit.wait(&["Awaiting response"], HANDOFF);
+        demo.allow_once_and_resume(&mut store);
+        cockpit.wait(
+            &["Invoice rounding", "Working · request closed"],
+            &["Awaiting response"],
+        );
+        exact_attention(&database, &[worker]);
+        cockpit.key("g");
+        cockpit.wait(
+            &[
+                "Permission history",
+                "Invoice rounding",
+                "Request observed",
+                "Allowed",
+                "unknown",
+            ],
+            &["Execution succeeded"],
+        );
+        cockpit.key("j");
+        let selected = cockpit.wait(&["› Decision"], &["Execution succeeded"]);
+        assert!(
+            selected
+                .lines()
+                .any(|line| line.starts_with("› Decision") && line.ends_with("Allowed")),
+            "{selected}"
+        );
+
+        // Keep the selection live while the writer commits an actual outcome.
+        demo.exit_zero_and_end(&mut store);
+        let updated = cockpit.wait(&["› Decision", "Execution succeeded"], &[]);
+        assert!(
+            updated
+                .lines()
+                .any(|line| line.starts_with("› Decision") && line.ends_with("Allowed")),
+            "{updated}"
+        );
+        exact_attention(&database, &[worker]);
+        cockpit.resize(120, 32);
+        let wide_footer = format!("{} ↑↓ select · Enter event", "\n".repeat(20));
+        let wide = cockpit.wait(&["› Decision", "Execution succeeded", &wide_footer], &[]);
+        assert!(
+            wide.lines()
+                .nth(31)
+                .unwrap_or_default()
+                .contains("Enter event"),
+            "{wide}"
+        );
+        cockpit.key("\r");
+        let decision_fields = [
+            "Permission event · pinned",
+            "Invoice rounding",
+            "Allowed",
+            "Scope · once",
+            "Origin · User",
+            COMMAND,
+            "Exact request link recorded",
+        ];
+        let decision = cockpit.wait(&decision_fields, &["Execution succeeded"]);
+        cockpit.key("\x1b");
+        cockpit.wait(
+            &["Permission history", "› Decision"],
+            &["Permission event · pinned"],
+        );
+        cockpit.key("j");
+        cockpit.wait(&["› Outcome", "Execution succeeded"], &["› Decision"]);
+        cockpit.key("\r");
+        let outcome_fields = [
+            "Permission event · pinned",
+            "Invoice rounding",
+            "Execution succeeded",
+            "Exact request link recorded",
+            "Exact decision link recorded",
+        ];
+        let outcome = cockpit.wait(&outcome_fields, &["Tool call denied"]);
+        cockpit.key("\x1b");
+        cockpit.wait(
+            &["Permission history", "› Outcome"],
+            &["Permission event · pinned"],
+        );
+        cockpit.key("\x1b");
+        cockpit.wait(
+            &[
+                "Agenturm / Request",
+                "Invoice rounding",
+                "For review · request closed",
+            ],
+            &[],
+        );
+        cockpit.key("\x1b");
+        let home = cockpit.wait(
+            &[
+                "For review",
+                "Selected review",
+                "Invoice rounding",
+                "No check recorded",
+            ],
+            &["Agenturm / Request"],
+        );
+        let mut lines = home.lines();
+        assert!(
+            lines.any(|line| line.starts_with('›') && line.contains("No check recorded")),
+            "{home}"
+        );
+        assert!(
+            lines
+                .next()
+                .unwrap_or_default()
+                .split('│')
+                .next()
+                .unwrap()
+                .contains("Invoice rounding"),
+            "{home}"
+        );
+        cockpit.key("\r");
+        cockpit.wait(
+            &["Review · exact turn", "Invoice rounding", "Enter evidence"],
+            &["Needs you"],
+        );
+        cockpit.key("g");
+        cockpit.wait(
+            &[
+                "Permission history",
+                "Invoice rounding",
+                "Execution succeeded",
+            ],
+            &[],
+        );
+        cockpit.key("j");
+        cockpit.wait(&["› Decision"], &[]);
+        cockpit.key("\r");
+        assert_eq!(
+            cockpit.wait(&decision_fields, &["Execution succeeded"]),
+            decision
+        );
+        cockpit.key("\x1b");
+        cockpit.wait(
+            &["Permission history", "› Decision"],
+            &["Permission event · pinned"],
+        );
+        cockpit.key("j");
+        cockpit.wait(&["› Outcome", "Execution succeeded"], &[]);
+        cockpit.key("\r");
+        assert_eq!(
+            cockpit.wait(&outcome_fields, &["Tool call denied"]),
+            outcome
+        );
+        cockpit.key("\x1b");
+        cockpit.wait(
+            &["Permission history", "› Outcome"],
+            &["Permission event · pinned"],
+        );
+        cockpit.key("\x1b");
+        cockpit.wait(
+            &["Invoice rounding", "Enter evidence"],
+            &["Permission history"],
+        );
+        cockpit.key("\x1b");
+        cockpit.wait(&["Selected review", "Needs you", "Input requested"], &[]);
+
+        // The verified-empty state must not be inferred merely from closing one request.
+        commit(
+            &mut store,
+            &demo.changelog,
+            2020,
+            &[demo
+                .changelog
+                .lifecycle(2021, demo.at + 5, "completed", None)],
+        );
+        cockpit.wait(
+            &["No open requests", "For review", "Install guide"],
+            &["Needs you", "Input requested", "Request history incomplete"],
+        );
+        exact_attention(&database, &[]);
+        cockpit.key("q");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "real cockpit PTY; set AGENTURM_TEST_PYTHON to a Python 3 interpreter with pyte"]
+    fn attention_demo_degraded_story_through_cockpit() {
+        let (scratch, database, store, demo) = setup(Scenario::MetadataOnly);
+        // An unreadable live configuration must not hide saved requests or
+        // create a handoff merely because a recorded source is recognizable.
+        std::fs::write(database.with_file_name("live-sources.json"), b"not JSON").unwrap();
+        let input = worker_request(&demo, &store);
+        let worker = (&input, "native_user_input_request");
+        let mut cockpit = open_cockpit_home(&scratch);
+        cockpit.wait(
+            &[
+                "Needs you",
+                "Invoice rounding",
+                "Changelog",
+                "Collection unavailable",
+            ],
+            &[COMMAND, "No open requests"],
+        );
+        exact_attention(
+            &database,
+            &[(&demo.approval, "native_approval_request"), worker],
+        );
+        cockpit.key("\r");
+        cockpit.wait(
+            &[
+                "Agenturm / Request",
+                "Invoice rounding",
+                "Awaiting response",
+            ],
+            &[COMMAND],
+        );
+        cockpit.key("g");
+        cockpit.wait(
+            &[
+                "Permission history",
+                "Request observed",
+                "Allowed now: unknown",
+            ],
+            &["Decision", "Outcome", COMMAND],
+        );
+        cockpit.key("\r");
+        cockpit.wait(
+            &[
+                "Permission event · pinned",
+                "Recorded metadata only",
+                "Request · Approval",
+            ],
+            &["Exact decision link recorded", COMMAND],
+        );
+        cockpit.key("\x1b");
+        cockpit.wait(
+            &["Permission history", "› Request"],
+            &["Permission event · pinned"],
+        );
+        cockpit.key("\x1b");
+        cockpit.wait(&["Agenturm / Request", "Awaiting response"], &[]);
+        cockpit.key("\x1b");
+        cockpit.wait(&["Needs you", "› Approval requested"], &[]);
+        cockpit.key("j");
+        cockpit.wait(&["› Input requested"], &[]);
+        cockpit.key("\r");
+        cockpit.wait(
+            &[
+                "Agenturm / Request",
+                "Release notes › Changelog",
+                "Input requested",
+                "Awaiting response",
+            ],
+            HANDOFF,
+        );
+        cockpit.key("l");
+        cockpit.wait(&["Release notes › Changelog", "Awaiting response"], HANDOFF);
+        cockpit.key("g");
+        cockpit.wait(
+            &[
+                "Permission history",
+                "Release notes › Changelog",
+                "Request observed",
+            ],
+            &["Decision", "Outcome"],
+        );
+        cockpit.key("\r");
+        cockpit.wait(&["Permission event · pinned", "Request · User input"], &[]);
+        cockpit.key("q");
+        drop(cockpit);
+
+        // A later retry in the *same* turn must not borrow the first attempt's
+        // successful outcome or decision, even though the command is identical.
+        let (scratch, database, mut store, mut demo) = setup(Scenario::Full);
+        let input = worker_request(&demo, &store);
+        let worker = (&input, "native_user_input_request");
+        demo.allow_once_and_resume(&mut store);
+        demo.exit_zero_and_end(&mut store);
+        let retry = demo.retry(&mut store);
+        exact_attention(&database, &[(&retry, "native_approval_request"), worker]);
+        let mut cockpit = open_cockpit_home(&scratch);
+        cockpit.wait(&["Needs you", "Invoice rounding", "Changelog"], &[]);
+        // The older Kiro request is first now; select the invoice retry.
+        cockpit.key("j");
+        let home = cockpit.wait(&["› Approval requested"], &[]);
+        assert!(
+            home.lines()
+                .skip_while(|line| !line.starts_with("› Approval requested"))
+                .nth(1)
+                .unwrap()
+                .contains("Invoice rounding"),
+            "{home}"
+        );
+        cockpit.key("\r");
+        cockpit.wait(
+            &[
+                "Agenturm / Request",
+                "Invoice rounding",
+                "Awaiting response",
+            ],
+            HANDOFF,
+        );
+        cockpit.key("g");
+        cockpit.wait(
+            &["Permission history", "Request observed"],
+            &["Decision", "Execution succeeded"],
+        );
+        demo.deny_retry(&mut store, &retry);
+        cockpit.wait(
+            &["Permission history", "Denied", "Allowed now: unknown"],
+            &["Execution succeeded"],
+        );
+        exact_attention(&database, &[worker]);
+        cockpit.key("j");
+        cockpit.wait(&["› Decision"], &[]);
+        cockpit.key("\r");
+        cockpit.wait(
+            &[
+                "Permission event · pinned",
+                "Denied",
+                "Scope · once",
+                "Origin · User",
+                "Exact request link recorded",
+            ],
+            &["Execution succeeded", "Exact decision link recorded"],
+        );
+        cockpit.key("q");
+    }
+
+    #[test]
+    fn attention_demo_keeps_metadata_only_and_hidden_variants_distinct() {
+        let (_scratch, _, store, demo) = setup(Scenario::MetadataOnly);
+        assert!(demo.invoice.turn(&store).contains(&demo.approval));
+        assert!(demo.detail(&demo.approval).is_none());
+
+        let (_scratch, _, store, demo) = setup(Scenario::ConcurrentRequests);
+        let events = demo.invoice.turn(&store);
+        let requests = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                ObservationKind::NativeRequest(request) => Some((event, request)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [(first, a), (second, b)] = requests.as_slice() else {
+            panic!("expected two requests in one turn")
+        };
+        assert_eq!(first.harness_id, second.harness_id);
+        assert_eq!(first.identity.session_id, second.identity.session_id);
+        assert_eq!(first.identity.turn_id, second.identity.turn_id);
+        assert_eq!(first.identity.worker_id, second.identity.worker_id);
+        assert_ne!(first.identity.operation_id, second.identity.operation_id);
+        assert_ne!(first.event_id, second.event_id);
+        assert_ne!(a.request_id, b.request_id);
+        assert!(demo.detail(second).is_none());
+
+        let (_scratch, database, store, _) = setup(Scenario::DuplicateWorkers);
+        let ledger = WorkspaceLedger::open(&database).unwrap();
+        let names = ledger.session_task_titles(Some(&store)).unwrap();
+        let workers = [
+            Owner::new(KIRO, 210, true),
+            Owner::new(OTHER_KIRO, 230, true),
+        ];
+        let requests = workers.each_ref().map(|worker| {
+            assert!(names.iter().any(|(source, session, title)| {
+                source == &worker.source
+                    && Some(session) == worker.identity.session_id.as_ref()
+                    && title == "Changelog"
+            }));
+            let event = worker
+                .turn(&store)
+                .into_iter()
+                .find(|event| matches!(event.kind, ObservationKind::NativeRequest(_)))
+                .unwrap();
+            assert_eq!(event.harness_id, worker.source);
+            assert_eq!(event.identity.session_id, worker.identity.session_id);
+            assert_eq!(event.identity.worker_id, worker.identity.worker_id);
+            assert_eq!(event.identity.turn_id, worker.identity.turn_id);
+            event
+        });
+        let [first, second] = requests;
+        assert_ne!(first.harness_id, second.harness_id);
+        assert_ne!(first.identity.session_id, second.identity.session_id);
+        assert_ne!(first.identity.worker_id, second.identity.worker_id);
+        assert_ne!(first.identity.turn_id, second.identity.turn_id);
+        assert_ne!(first.event_id, second.event_id);
+    }
 }
 
 #[cfg(unix)]
@@ -414,9 +1472,11 @@ fn desktop_attention_claims_only_fresh_exact_requests_once_across_processes() {
     };
     let state = scratch.0.join("history.sqlite.desktop-attention.sqlite");
     commit(1, "initial-turn", now(), true, "paused");
-    assert_eq!(snapshot(&database, &["watch", "--once"])["partial"], true);
+    assert_eq!(snapshot(&database, &["watch", "--once"])["partial"], false);
     assert!(!state.exists());
-    assert!(poll("0")["desktop_delivery"].is_null());
+    let desktop = poll("0");
+    assert_eq!(desktop["partial"], false);
+    assert!(desktop["desktop_delivery"].is_null());
     assert!(state.exists());
     assert_eq!(
         std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,

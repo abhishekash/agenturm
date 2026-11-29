@@ -16,6 +16,7 @@ pub mod metric_history;
 mod operation_table;
 mod palette;
 mod pane_filter;
+mod permission_timeline;
 mod theme;
 pub mod usage_chart;
 mod workbench;
@@ -45,18 +46,24 @@ pub use workbench::investigation::{
 pub use workbench::workflow_resume::{ResumeRuntime, WorkflowResume};
 
 pub use agenturm_kernel::workflow_notifications::WorkflowDelivery;
+pub use permission_timeline::{
+    PermissionEvent, PermissionEventKind, PermissionEventRef, PermissionRoute, PermissionTimeline,
+};
 pub use workbench::{
     CurrentHostSample, HandoffEntry, OperationDetailEntry, OperationDetailKind, PinnedReviewQuery,
     PromptAvailability, PromptDelivery, PromptEntry, PromptHistoryCursor, PromptHistoryPage,
-    RequestEntry, RequestProof, ReviewDocumentRequest, ReviewEditSelection, ReviewExcerpt,
-    ReviewFormat, ReviewNoteEntry, TaskDecisionEntry, TaskEntry, TelemetryLogEntry,
-    TelemetrySpanEntry, WorkAnchor, WorkCommand, WorkResult, WorkflowAlertInbox,
+    RequestActions, RequestEntry, RequestLiveStatus, RequestProof, ReviewDocumentRequest,
+    ReviewEditSelection, ReviewExcerpt, ReviewFormat, ReviewNoteEntry, TaskDecisionEntry,
+    TaskEntry, TelemetryLogEntry, TelemetrySpanEntry, WorkAnchor, WorkCommand, WorkResult,
+    WorkflowAlertInbox,
 };
 
+pub use workspace::command_center::{HomeRow, HomeSections, RequestCoverage};
 pub use workspace::{
-    HistorySelection, McpSearchScope, NativeSessionContext, ProjectOrigin, RecordedSession,
-    ReviewVersion, RosterWakeSignal, SessionCatalog, SessionCursor, SessionView, WorkspaceRequest,
-    WorkspaceResponse, WorkspaceView, run_workspace, run_workspace_with_readers,
+    HistorySelection, HomeEvidence, HomeReview, McpSearchScope, NativeSessionContext,
+    ProjectOrigin, RecordedSession, RequestContinuation, ReviewVersion, RosterWakeSignal,
+    SessionCatalog, SessionCursor, SessionView, WorkspaceRequest, WorkspaceResponse,
+    WorkspaceSource, WorkspaceView, run_workspace, run_workspace_with_readers,
     run_workspace_with_roster_signal, run_workspace_with_stop,
 };
 
@@ -634,6 +641,13 @@ pub struct RecordedTurn {
     pub lifecycle: Option<(String, Option<String>)>,
 }
 
+#[derive(Debug)]
+pub struct TurnReviewTargets {
+    pub selected: Option<usize>,
+    /// Aligned to the exact turn's evidence table, not the visible filter.
+    pub events: Vec<(String, u32)>,
+}
+
 #[derive(Default)]
 pub struct HistoryFeatures {
     /// Exact inspector panes built from the same unprojected session page.
@@ -645,6 +659,8 @@ pub struct HistoryFeatures {
     pub findings: Option<(ExtensionId, FindingsPage)>,
     pub mcp_inventory: Option<McpInventory>,
     pub review_edit_preview: bool,
+    pub permission_timeline: Option<Box<PermissionTimeline>>,
+    pub turn_review_targets: Option<Box<TurnReviewTargets>>,
 }
 
 pub struct HistoryPage {
@@ -675,6 +691,7 @@ struct PageView {
     findings: Option<(ExtensionId, findings::Browser)>,
     operation_picker: Option<(OperationDetailKind, ListState)>,
     review_edit_preview: bool,
+    turn_review_targets: Option<Box<TurnReviewTargets>>,
     /// Tab-focus position across the Review control strip. The list is fixed
     /// so focus order is deterministic at every width.
     review_control: Option<usize>,
@@ -741,6 +758,15 @@ impl PageView {
         }
         ui.in_turn = in_turn;
         ui.turn_available = !in_turn && !page.turns.is_empty();
+        if let Some(index) = page
+            .features
+            .turn_review_targets
+            .as_ref()
+            .and_then(|targets| targets.selected)
+        {
+            ui.scroll = index;
+            ui.update_scroll_limit();
+        }
         Self {
             snapshot_id,
             inspector_panes: page.features.inspector_panes,
@@ -762,6 +788,7 @@ impl PageView {
                 .map(|(id, data)| (id, findings::Browser::new(data))),
             operation_picker: None,
             review_edit_preview: page.features.review_edit_preview,
+            turn_review_targets: page.features.turn_review_targets,
             review_control: None,
             telemetry_spans,
             evaluation_traces,

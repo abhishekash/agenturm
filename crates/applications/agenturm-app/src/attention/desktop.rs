@@ -3,7 +3,7 @@
 use super::{Snapshot, snapshot_report};
 use crate::{
     HistoryReader,
-    cockpit_workflows::{project_requests, request_key},
+    cockpit_workflows::{apply_seen, project_requests, request_key},
 };
 use agenturm_kernel::native_review::{NativeRequestKind, NativeRequestState};
 use agenturm_kernel::workflow_notifications::{
@@ -104,16 +104,7 @@ fn project_inventory(
         .is_some_and(|row| row.timestamp >= cutoff);
     let partial = requests.len() > MAX_WORKSPACE_PAGE_SIZE || page.has_more;
     requests.truncate(MAX_WORKSPACE_PAGE_SIZE);
-    let keys = requests
-        .iter()
-        .map(request_key)
-        .collect::<Result<Vec<_>, _>>()?;
-    let seen = ledger
-        .seen_requests(&keys)
-        .map_err(|error| error.to_string())?;
-    for (request, key) in requests.iter_mut().zip(keys) {
-        request.seen = seen.contains(&key);
-    }
+    apply_seen(ledger, &mut requests)?;
     // The Store selects the newest page and returns its rows chronologically.
     let complete = !fresh_overflow
         && covers_clock_window(

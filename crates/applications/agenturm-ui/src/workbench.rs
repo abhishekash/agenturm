@@ -1,7 +1,7 @@
 //! Keyboard-first lists and editors for actions owned by the application.
 
 use super::*;
-use crate::workspace::{RecordedSession, ReviewVersion};
+use crate::workspace::{RecordedSession, ReviewVersion, command_center};
 use agenturm_kernel::ReadSnapshot;
 use agenturm_kernel::workflow_alerts::WorkflowAlertPage;
 use agenturm_kernel::workflow_notifications::{
@@ -59,8 +59,30 @@ pub struct RequestEntry {
     pub revision: u32,
     pub timestamp: u64,
     pub reason: String,
+    pub kind: Option<agenturm_kernel::native_review::NativeRequestKind>,
+    /// Optional action text already permitted for display by the host.
+    pub command: Option<Box<str>>,
     pub seen: bool,
     pub proof: RequestProof,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RequestActions {
+    pub locate: bool,
+    pub copy_resume: bool,
+    pub launch_label: Option<String>,
+}
+
+/// A source-scoped read of a previously opened request, distinct from the
+/// original occurrence and from any terminal-control permission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestLiveStatus {
+    Pending,
+    Working,
+    ForReview,
+    Resolved,
+    ClosedUnobserved,
+    Incomplete,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -524,6 +546,8 @@ pub enum WorkCommand {
         expected_revision: u64,
         expected_attempt: u64,
     },
+    RequestActions(Box<RequestEntry>),
+    RequestStatus(Box<RequestEntry>),
     WorkflowResume(RequestEntry),
     SessionAttention(RecordedSession),
     Seen(RequestEntry),
@@ -674,6 +698,15 @@ pub enum WorkResult {
         policy: Box<WorkflowNotificationPolicy>,
         authority: WorkflowNotificationAuthority,
     },
+    RequestActions {
+        request: Box<RequestEntry>,
+        actions: RequestActions,
+    },
+    RequestStatus {
+        request: Box<RequestEntry>,
+        watermark: Option<ReadSnapshot>,
+        status: RequestLiveStatus,
+    },
     WorkflowResume(Box<WorkflowResume>),
     WorkflowDeliveryUpdated(WorkflowDelivery),
     AttentionRequests(Vec<RequestEntry>),
@@ -726,6 +759,7 @@ impl Draft {
 
 pub(super) enum WorkInput {
     Reveal(PromptEntry),
+    OpenRequest(Box<RequestEntry>),
     RevealTelemetry(TelemetrySpanEntry),
     RevealEvaluation(evaluation::EvaluationDetailEntry),
     Copy(String),
@@ -1245,6 +1279,23 @@ impl Workbench {
         }
     }
 
+    pub(super) fn can_open_request(&self) -> bool {
+        if self.help
+            || self.show_workflow_alerts
+            || self.workflow_settings.is_some()
+            || self.resume_preview.is_some()
+        {
+            return false;
+        }
+        match &self.data {
+            WorkResult::Workflow { items, .. } | WorkResult::AttentionRequests(items) => self
+                .cursor
+                .selected()
+                .is_some_and(|index| index < items.len()),
+            _ => false,
+        }
+    }
+
     pub(super) fn note_seen(&mut self, recorded: &RequestEntry) {
         if let WorkResult::Workflow { items, .. } | WorkResult::AttentionRequests(items) =
             &mut self.data
@@ -1295,6 +1346,8 @@ impl Workbench {
             | WorkResult::WorkflowDeliveryUpdated(_)
             | WorkResult::Seen(_)
             | WorkResult::PromptHistory(_)
+            | WorkResult::RequestActions { .. }
+            | WorkResult::RequestStatus { .. }
             | WorkResult::Status(_) => 0,
         }
     }
@@ -2041,7 +2094,13 @@ impl Workbench {
             (WorkResult::Handoffs { .. }, crate::keymap::NEWER | crate::keymap::LATEST) => {
                 return WorkInput::Command(WorkCommand::Handoffs(None));
             }
-            (WorkResult::AttentionRequests(items), KeyCode::Enter | KeyCode::Char('X'))
+            (
+                WorkResult::Workflow { items, .. } | WorkResult::AttentionRequests(items),
+                KeyCode::Enter,
+            ) if let Some(item) = items.get(selected) => {
+                return WorkInput::OpenRequest(Box::new(item.clone()));
+            }
+            (WorkResult::AttentionRequests(items), KeyCode::Char('r' | 'X'))
                 if let Some(item) = items.get(selected).filter(|item| !item.seen) =>
             {
                 return WorkInput::Command(WorkCommand::Seen(item.clone()));
@@ -2204,6 +2263,7 @@ impl Workbench {
         area: Rect,
         pending: bool,
         status: Option<&str>,
+        labels: &command_center::CatalogLabels,
     ) {
         if area.height < MIN_HEIGHT || area.width < MIN_WIDTH {
             frame.render_widget(
@@ -2220,7 +2280,7 @@ impl Workbench {
             && !self.help
             && let Some(alerts) = &mut self.workflow_alerts
         {
-            alerts.draw(frame, pending, status);
+            alerts.draw(frame, pending, status, labels);
             return;
         }
         if let Some((title, text, scope)) = &self.review_document {
@@ -2509,8 +2569,8 @@ impl Workbench {
             frame.render_widget(
                 Paragraph::new(vec![
                     Line::from(format!(
-                        "Source  {}",
-                        visible_text(&receipt.request.owner.source)
+                        "Owner  {}",
+                        labels.request_context(&receipt.request.owner)
                     )),
                     Line::from(""),
                     Line::styled(command.clone(), label_style()),
@@ -2535,7 +2595,7 @@ impl Workbench {
             return;
         }
         if let Some(draft) = &self.draft {
-            let (title, lines) = draft_text(draft);
+            let (title, lines) = draft_text(draft, labels);
             frame.render_widget(Paragraph::new(title), header);
             let paragraph = if matches!(draft, Draft::ReviewNote { .. }) {
                 let lines = wrap_review_note(lines, body);
@@ -2699,7 +2759,9 @@ impl Workbench {
                         )
                     })
                     .collect(),
-                self.task_at(selected).map(task_details).unwrap_or_default(),
+                self.task_at(selected)
+                    .map(|task| task_details(task, labels))
+                    .unwrap_or_default(),
                 if self.task_search.active() {
                     "No task on this page matches the search · Ctrl+A clears the draft, Esc clears the filter"
                 } else {
@@ -2712,10 +2774,18 @@ impl Workbench {
                 items
                     .iter()
                     .map(|item| {
-                        format!("#{}  {} → {}", item.id, item.from.session, item.to.session)
+                        format!(
+                            "#{}  {} → {}",
+                            item.id,
+                            labels.request_context(&item.from),
+                            labels.request_context(&item.to),
+                        )
                     })
                     .collect(),
-                items.get(selected).map(handoff_details).unwrap_or_default(),
+                items
+                    .get(selected)
+                    .map(|item| handoff_details(item, labels))
+                    .unwrap_or_default(),
                 "No saved handoffs",
             ),
             WorkResult::TaskLinks { items, .. } => (
@@ -2726,44 +2796,33 @@ impl Workbench {
                     .map(|item| {
                         format!(
                             "{} · {}",
-                            item.session,
-                            item.turn.as_deref().unwrap_or("Session")
+                            labels.request_context(item),
+                            if item.turn.is_some() {
+                                "Turn"
+                            } else {
+                                "Session"
+                            },
                         )
                     })
                     .collect(),
-                items.get(selected).map(anchor_details).unwrap_or_default(),
+                items
+                    .get(selected)
+                    .map(|item| anchor_details(item, labels))
+                    .unwrap_or_default(),
                 "No additional links",
             ),
             WorkResult::TaskWorkspace { .. } => return,
             WorkResult::AttentionRequests(items) => (
-                "Mark one pending request seen",
-                "Enter mark seen · ↑↓ select · Esc back",
+                "Pending requests",
+                "Enter inspect · r mark seen · ↑↓ select · Esc back",
                 items
                     .iter()
-                    .map(|item| {
-                        format!(
-                            "{} · worker {} · turn {}",
-                            if item.seen {
-                                "Pending · seen"
-                            } else {
-                                "Pending"
-                            },
-                            item.owner
-                                .worker
-                                .as_deref()
-                                .map(visible_text)
-                                .as_deref()
-                                .unwrap_or("session"),
-                            item.owner
-                                .turn
-                                .as_deref()
-                                .map(visible_text)
-                                .as_deref()
-                                .unwrap_or("unscoped"),
-                        )
-                    })
+                    .map(|item| request_summary(item, labels))
                     .collect(),
-                items.get(selected).map(request_details).unwrap_or_default(),
+                items
+                    .get(selected)
+                    .map(|item| request_details(item, labels))
+                    .unwrap_or_default(),
                 "No eligible pending requests",
             ),
             WorkResult::Workflow { items, partial, .. } => (
@@ -2776,25 +2835,18 @@ impl Workbench {
                     .workflow_delivery(selected)
                     .is_some_and(|delivery| delivery.state.retryable())
                 {
-                    "r seen · l locate · c copy resume · R refresh · Esc back\nTab incidents · S settings · T retry delivery"
+                    "Enter inspect · r seen · l locate · c copy resume · R refresh · Esc back\nTab incidents · S settings · T retry delivery"
                 } else {
-                    "r seen · l locate · c copy resume · R refresh · Esc back\nTab incidents · S settings"
+                    "Enter inspect · r seen · l locate · c copy resume · R refresh · Esc back\nTab incidents · S settings"
                 },
                 items
                     .iter()
-                    .map(|item| {
-                        format!(
-                            "{}  {}",
-                            if item.seen {
-                                "Pending · seen"
-                            } else {
-                                "Pending"
-                            },
-                            item.owner.session
-                        )
-                    })
+                    .map(|item| request_summary(item, labels))
                     .collect(),
-                items.get(selected).map(request_details).unwrap_or_default(),
+                items
+                    .get(selected)
+                    .map(|item| request_details(item, labels))
+                    .unwrap_or_default(),
                 "No pending requests in loaded history",
             ),
             WorkResult::Prompts(items) => (
@@ -2804,15 +2856,15 @@ impl Workbench {
                     .iter()
                     .map(|item| {
                         format!(
-                            "{} · {}",
-                            item.anchor.turn.as_deref().unwrap_or("User message"),
-                            workspace::age(item.timestamp)
+                            "User message · {} · {}",
+                            workspace::age(item.timestamp),
+                            labels.request_context(&item.anchor)
                         )
                     })
                     .collect(),
                 items
                     .get(selected)
-                    .map(|item| anchor_details(&item.anchor))
+                    .map(|item| anchor_details(&item.anchor, labels))
                     .unwrap_or_default(),
                 "No prompt references for this exact session. Collection must record a user turn before its text can be read.",
             ),
@@ -2860,6 +2912,8 @@ impl Workbench {
             | WorkResult::WorkflowDeliveryUpdated(_)
             | WorkResult::Seen(_)
             | WorkResult::PromptHistory(_)
+            | WorkResult::RequestActions { .. }
+            | WorkResult::RequestStatus { .. }
             | WorkResult::Status(_) => return,
         };
         frame.render_widget(
@@ -2958,19 +3012,22 @@ fn draw_footer(frame: &mut Frame, area: Rect, keys: &str, pending: bool, status:
     frame.render_widget(Paragraph::new(lines).style(theme::footer()), area);
 }
 
-fn task_details(task: &TaskEntry) -> Vec<Line<'static>> {
-    let mut details = task
-        .anchor
-        .as_ref()
-        .map_or_else(|| vec![Line::from("Unlinked task")], anchor_details);
+fn task_details(task: &TaskEntry, labels: &command_center::CatalogLabels) -> Vec<Line<'static>> {
+    let mut details = task.anchor.as_ref().map_or_else(
+        || vec![Line::from("Unlinked task")],
+        |anchor| anchor_details(anchor, labels),
+    );
     details.extend(task.note.lines().map(|line| Line::from(visible_text(line))));
     details
 }
 
-fn handoff_details(handoff: &HandoffEntry) -> Vec<Line<'static>> {
+fn handoff_details(
+    handoff: &HandoffEntry,
+    labels: &command_center::CatalogLabels,
+) -> Vec<Line<'static>> {
     let mut lines = vec![
-        Line::from(format!("From  {}", visible_text(&handoff.from.session))),
-        Line::from(format!("To  {}", visible_text(&handoff.to.session))),
+        Line::from(format!("From  {}", labels.request_context(&handoff.from))),
+        Line::from(format!("To  {}", labels.request_context(&handoff.to))),
     ];
     lines.extend(
         handoff
@@ -2981,14 +3038,24 @@ fn handoff_details(handoff: &HandoffEntry) -> Vec<Line<'static>> {
     lines
 }
 
-fn request_details(request: &RequestEntry) -> Vec<Line<'static>> {
+fn request_summary(request: &RequestEntry, labels: &command_center::CatalogLabels) -> String {
+    let action = command_center::request_label(request);
+    let owner = labels.request_context(&request.owner);
+    let seen = if request.seen { " · seen" } else { "" };
+    format!("{action} · {owner}{seen}")
+}
+
+fn request_details(
+    request: &RequestEntry,
+    labels: &command_center::CatalogLabels,
+) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from("Observed owner")];
-    lines.extend(anchor_details(&request.owner));
-    lines.push(Line::from(visible_text(&format!(
+    lines.extend(anchor_details(&request.owner, labels));
+    lines.push(Line::from(format!(
         "{} · {}",
-        request.reason,
+        command_center::request_label(request),
         workspace::age(request.timestamp)
-    ))));
+    )));
     lines.push(Line::from(format!(
         "Approval state · {} · Seen acknowledges locally only",
         if request.seen { "seen" } else { "pending" }
@@ -2997,26 +3064,22 @@ fn request_details(request: &RequestEntry) -> Vec<Line<'static>> {
     lines
 }
 
-fn anchor_details(anchor: &WorkAnchor) -> Vec<Line<'static>> {
-    let mut lines = vec![
-        Line::from(visible_text(&anchor.source)),
-        Line::from(visible_text(&anchor.session)),
-    ];
-    if let Some(worker) = &anchor.worker {
-        lines.push(Line::from(format!("Worker  {}", visible_text(worker))));
-    }
-    if let Some(turn) = &anchor.turn {
-        lines.push(Line::from(format!("Turn  {}", visible_text(turn))));
-    }
-    lines
+fn anchor_details(
+    anchor: &WorkAnchor,
+    labels: &command_center::CatalogLabels,
+) -> Vec<Line<'static>> {
+    vec![Line::from(visible_text(&labels.request_context(anchor)))]
 }
 
-fn draft_text(draft: &Draft) -> (&'static str, Vec<Line<'static>>) {
+fn draft_text(
+    draft: &Draft,
+    labels: &command_center::CatalogLabels,
+) -> (&'static str, Vec<Line<'static>>) {
     match draft {
         Draft::ReviewNote { session, note } => {
             let mut lines = vec![Line::from(format!(
                 "{} · evidence receipt {}",
-                visible_text(&session.session_id),
+                labels.request_context(&WorkAnchor::from(session)),
                 session.review_version.receipt_sequence,
             ))];
             lines.extend(note.lines().map(|line| Line::from(visible_text(line))));
@@ -3055,8 +3118,8 @@ fn draft_text(draft: &Draft) -> (&'static str, Vec<Line<'static>>) {
         }
         Draft::Handoff { from, to, note, .. } => {
             let mut lines = vec![
-                Line::from(format!("From  {}", visible_text(&from.session))),
-                Line::from(format!("To    {}", visible_text(&to.session))),
+                Line::from(format!("From  {}", labels.request_context(from))),
+                Line::from(format!("To    {}", labels.request_context(to))),
                 Line::from("› Handoff notes"),
             ];
             lines.extend(note.lines().map(|line| Line::from(visible_text(line))));
@@ -3238,9 +3301,101 @@ mod tests {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| work.draw(frame, frame.area(), false, status))
+            .draw(|frame| {
+                work.draw(
+                    frame,
+                    frame.area(),
+                    false,
+                    status,
+                    &command_center::CatalogLabels::default(),
+                )
+            })
             .unwrap();
         terminal.backend().to_string()
+    }
+
+    #[test]
+    fn request_and_prompt_frames_hide_identity_without_changing_the_selected_record() {
+        let owner = WorkAnchor {
+            source: "harness.codex".into(),
+            session: "f103bb8d-225e-42ca-a6fd-c46e60bafbd0".into(),
+            worker: None,
+            turn: Some("opaque-turn-4189".into()),
+        };
+        let request = RequestEntry {
+            owner: owner.clone(),
+            event_id: "b73e99065809aee865a75e8a9d87356c".into(),
+            revision: 2,
+            timestamp: 0,
+            reason: "approval".into(),
+            kind: None,
+            command: None,
+            seen: false,
+            proof: RequestProof {
+                snapshot_id: 23.into(),
+                history_identity: Some("opaque-history-885".into()),
+            },
+        };
+        let mut workflow = Workbench::new(
+            WorkResult::Workflow {
+                items: vec![request.clone()],
+                partial: false,
+                deliveries: vec![],
+            },
+            None,
+        );
+        let prompt = PromptEntry {
+            anchor: owner.clone(),
+            event_id: request.event_id.clone(),
+            revision: request.revision,
+            timestamp: request.timestamp,
+            snapshot_id: Some(request.proof.snapshot_id),
+            history_identity: request.proof.history_identity.clone(),
+        };
+        let mut prompts = Workbench::new(WorkResult::Prompts(vec![prompt.clone()]), None);
+        for (width, height) in [(120, 32), (80, 24), (60, 18)] {
+            let request_frame = render(&mut workflow, width, height, Some("Request changed"));
+            let prompt_frame = render(&mut prompts, width, height, None);
+            assert!(request_frame.contains("Approval requested"));
+            assert!(request_frame.contains("Request changed"));
+            assert!(prompt_frame.contains("User message"));
+            for text in [&request_frame, &prompt_frame] {
+                assert!(text.contains("Codex session"));
+                for identity in [
+                    owner.source.as_str(),
+                    owner.session.as_str(),
+                    owner.turn.as_deref().unwrap(),
+                    request.event_id.as_str(),
+                ] {
+                    assert!(!text.contains(identity), "leaked {identity}: {text}");
+                }
+            }
+        }
+        assert!(matches!(
+            workflow.key(key(KeyCode::Char('l'))),
+            WorkInput::Command(WorkCommand::Locate(selected)) if selected == request
+        ));
+        assert!(matches!(
+            prompts.key(key(KeyCode::Enter)),
+            WorkInput::Reveal(selected) if selected == prompt
+        ));
+
+        let mut task = Workbench::new(
+            WorkResult::Tasks {
+                items: vec![TaskEntry {
+                    id: 1,
+                    revision: 0,
+                    anchor: Some(owner.clone()),
+                    title: "Follow up".into(),
+                    note: owner.session.clone(),
+                    completed: false,
+                }],
+                older: None,
+            },
+            None,
+        );
+        let text = render(&mut task, 120, 32, None);
+        assert_eq!(text.matches(&owner.session).count(), 1, "{text}");
     }
 
     #[test]

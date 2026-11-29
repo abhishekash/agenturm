@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agenturm permission capture qualification</title>
+<style>
+:root { color-scheme: light dark; font: 1rem/1.6 system-ui, sans-serif; }
+body { margin: 0; background: Canvas; color: CanvasText; }
+main { max-width: 74ch; margin: 0 auto; padding: clamp(1rem, 4vw, 3rem); }
+h1, h2, h3 { line-height: 1.2; }
+a { color: LinkText; }
+pre { overflow-x: auto; padding: .8rem; border: 1px solid GrayText; border-radius: .4rem; }
+code { font-size: .92em; }
+table { border-collapse: collapse; display: block; overflow-x: auto; }
+th, td { border: 1px solid GrayText; padding: .35rem .7rem; text-align: left; }
+</style>
+<main>
+<h1>Permission capture qualification</h1>
+<h2>Kiro: native comparison not yet run</h2>
+<p>This checkout was checked for <code>kiro-cli</code>, <code>kiro</code>, <code>q</code>, and <code>qchat</code>. None was available in the execution environment. The repository has synthetic Kiro replay coverage, but no versioned capture pairing the actual consent prompt with retained events for allow-once, denial, and retry. No live Kiro account or personal transcript was used. This is not a qualification of any Kiro client version.</p>
+<table>
+<thead>
+<tr>
+<th>Evidence in the synthetic reader fixture</th>
+<th>What it establishes</th>
+<th>What it does not establish</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>pending_interaction</code> with <code>toolCallId</code> and an explicit integer <code>consentRound</code></td>
+<td>A waiting interaction and a distinguishable consent round within the recorded owner and turn</td>
+<td>Prompt text, actor, capability scope, or an answer</td>
+</tr>
+<tr>
+<td><code>interaction_resolved</code> matching that call and round across checkpoint restore</td>
+<td>The matching interaction closed</td>
+<td>Whether anyone chose Allow or Deny, and whether execution followed</td>
+</tr>
+<tr>
+<td><code>tool_call</code> reporting <code>status: denied</code> and a later tool result</td>
+<td>A reported denied operation; separately, the result of the matched operation</td>
+<td>A user decision, a rule identity, or permission for a later retry</td>
+</tr>
+<tr>
+<td>A missing <code>consentRound</code> handled by the legacy default</td>
+<td>Compatibility with the legacy lifecycle reader</td>
+<td>Proof that two retries are distinct rounds</td>
+</tr>
+</tbody>
+</table>
+<p>The synthetic expectation for an explicit matched closure without an answer is <strong>Request closed · decision unobserved</strong>. An unmatched resolution establishes no closure for the selected request. Request-only capture continues to show an open request or observed turn ending without guessing consent. No Kiro <code>PermissionDecision</code> should be synthesized from these fixtures.</p>
+<p>The independent adapter’s explicit user/once decision is a synthetic contract check, not native qualification of Kiro, Codex, or any other provider.</p>
+<h2>Reproduce the native comparison</h2>
+<p>Use a pinned Kiro version in a disposable profile and project. Perform a harmless operation against a dummy file. Record the displayed prompt and chosen action for allow-once and denial, then retry the denied operation. Retain only the minimized event fields that establish identity, actor, scope, answer and execution, independently. Compare the native prompt with the retained events after reopening the reader. Record the client version, platform and capture mode for each result; sanitize IDs and paths without changing their relationships. Run the translator tests without a live account after creating the minimized fixture.</p>
+<p>The <a href="local-agent-observability-roadmap.md#how-to-decide-whether-to-ship-it">roadmap’s five-second triage trial</a> is also a human acceptance gate, not a synthetic UI test. Home remains available from the palette; the default launch is not switched on the strength of fixture results.</p>
+</main>
+</html>

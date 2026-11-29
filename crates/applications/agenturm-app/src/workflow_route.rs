@@ -2,15 +2,107 @@
 //! the recorded owner's terminal on the receiver host through an explicitly
 //! configured authenticated route.
 
-pub(super) fn locate(source: &str, session: &str) -> Result<String, String> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::locate(source, session)
+use agenturm_ui::{RequestActions, ResumeRuntime, WorkAnchor};
+
+const INVALID_RESUME: &str =
+    "This request has no verifiable native resume command for its provider or session identifier.";
+
+pub(super) struct NativeRoute<'a> {
+    owner: &'a WorkAnchor,
+    runtime: NativeRuntime,
+}
+
+#[derive(Clone, Copy)]
+enum NativeRuntime {
+    Codex,
+    Claude,
+    Kiro,
+}
+
+impl NativeRuntime {
+    fn command(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::Codex => ("codex", &["resume"]),
+            Self::Claude => ("claude", &["--resume"]),
+            Self::Kiro => ("kiro-cli", &["chat", "--resume-id"]),
+        }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (source, session);
-        Err("Live terminal routing is available on Linux".into())
+
+    fn accepts(self, session: &str) -> bool {
+        session.len() <= 200
+            && session
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && session
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+            && (!matches!(self, Self::Kiro) || session.starts_with("sess_"))
+    }
+}
+
+impl<'a> NativeRoute<'a> {
+    pub(super) fn bind(
+        owner: &'a WorkAnchor,
+        authority: Option<&crate::discovery::SourceAuthority>,
+    ) -> Result<Self, String> {
+        if owner.worker.is_some() {
+            return Err(
+                "This request belongs to a worker. Its native terminal could not be verified."
+                    .into(),
+            );
+        }
+        let plugin = authority
+            .and_then(|authority| authority.handoff_plugin(&owner.source))
+            .ok_or("No unique configured native source was verified for this request")?;
+        let runtime = match plugin.as_str() {
+            agenturm_runtime::CODEX_PLUGIN_ID => NativeRuntime::Codex,
+            crate::discovery::CLAUDE_PLUGIN_ID => NativeRuntime::Claude,
+            crate::discovery::KIRO_PLUGIN_ID => NativeRuntime::Kiro,
+            _ => return Err(INVALID_RESUME.into()),
+        };
+        if !runtime.accepts(&owner.session) {
+            return Err(INVALID_RESUME.into());
+        }
+        Ok(Self { owner, runtime })
+    }
+
+    pub(super) fn resume_runtime(&self) -> Option<ResumeRuntime> {
+        match self.runtime {
+            NativeRuntime::Codex => Some(ResumeRuntime::Codex),
+            NativeRuntime::Claude => Some(ResumeRuntime::Claude),
+            NativeRuntime::Kiro => None,
+        }
+    }
+
+    pub(super) fn actions(&self) -> RequestActions {
+        let locate = self.locate_inner(false).is_ok();
+        RequestActions {
+            locate,
+            copy_resume: self.resume_runtime().is_some(),
+            launch_label: (!locate).then(|| match self.runtime {
+                NativeRuntime::Codex => "Codex".into(),
+                NativeRuntime::Claude => "Claude Code".into(),
+                NativeRuntime::Kiro => "Kiro".into(),
+            }),
+        }
+    }
+
+    pub(super) fn locate(&self) -> Result<String, String> {
+        self.locate_inner(true)
+    }
+
+    fn locate_inner(&self, focus: bool) -> Result<String, String> {
+        let (executable, fixed) = self.runtime.command();
+        #[cfg(target_os = "linux")]
+        {
+            linux::locate(executable, fixed, &self.owner.session, focus)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (executable, fixed, &self.owner.session, focus);
+            Err("Live terminal routing is available on Linux".into())
+        }
     }
 }
 
@@ -20,18 +112,18 @@ pub(super) fn locate(source: &str, session: &str) -> Result<String, String> {
 /// and `/proc` probes and joins arguments the way `ssh` does. The resolved
 /// unique target is presented for the operator to attach: routing never
 /// selects a remote pane, answers, or approves the request.
-pub(crate) fn remote_locate(
-    route: &[String],
-    source: &str,
-    session: &str,
-) -> Result<String, String> {
+// The read-only receiver does not yet supply a trusted source binding.
+#[allow(dead_code)]
+fn remote_locate(route: &[String], destination: &NativeRoute<'_>) -> Result<String, String> {
+    let (executable, fixed) = destination.runtime.command();
+    let session = &destination.owner.session;
     #[cfg(target_os = "linux")]
     {
-        linux::remote_locate(route, source, session)
+        linux::remote_probe_destination(route, executable, fixed, session)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (route, source, session);
+        let _ = (route, executable, fixed, session);
         Err("Live terminal routing is available on Linux".into())
     }
 }
@@ -117,7 +209,6 @@ mod linux {
     use std::time::{Duration, Instant};
 
     const NO_ROUTE: &str = "No unique live tmux pane was verified. Open this session in its native terminal. If the execution is on a receiver host, configure an authenticated host route with --route-file <path> --save-route and reopen the cockpit.";
-    const INVALID_RESUME: &str = "This request has no verifiable native resume command for its provider or session identifier.";
     const REMOTE_NO_ROUTE: &str = "No unique live tmux pane was verified on the receiver host through the configured route. Open this session in its native terminal there.";
     const REMOTE_UNAVAILABLE: &str = "The configured host route did not answer with the expected bounded output. Verify the route command and its authentication; this cockpit never guesses or selects a remote pane.";
     const MAX_PROCESS_ENTRIES: usize = 4096;
@@ -133,32 +224,6 @@ mod linux {
         pid: u32,
         parent: u32,
         start: u64,
-    }
-
-    /// The provider's native resume executable and its fixed arguments. The
-    /// recorded session is always the final argument.
-    fn expected_resume(
-        source: &str,
-        session: &str,
-    ) -> Result<(&'static str, &'static [&'static str]), String> {
-        let kind = source
-            .strip_prefix("harness.")
-            .and_then(|tail| tail.split('.').next())
-            .ok_or(INVALID_RESUME)?;
-        if session.is_empty()
-            || session.len() > 200
-            || !session
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
-        {
-            return Err(INVALID_RESUME.into());
-        }
-        match kind {
-            "codex" => Ok(("codex", &["resume"])),
-            "claude" => Ok(("claude", &["--resume"])),
-            "kiro" if session.starts_with("sess_") => Ok(("kiro-cli", &["chat", "--resume-id"])),
-            _ => Err(INVALID_RESUME.into()),
-        }
     }
 
     pub(super) fn load_route_file(path: &Path) -> Result<Vec<String>, String> {
@@ -399,12 +464,12 @@ mod linux {
         }
     }
 
-    pub(super) fn remote_locate(
+    pub(super) fn remote_probe_destination(
         route: &[String],
-        source: &str,
+        executable: &str,
+        fixed: &[&str],
         session: &str,
     ) -> Result<String, String> {
-        let (executable, fixed) = expected_resume(source, session)?;
         validate_route(route)?;
         // The compared bytes are everything after the executable word: one
         // NUL, each fixed argument followed by one NUL, then the session and
@@ -687,8 +752,12 @@ exit 0",
         encoded
     }
 
-    pub(super) fn locate(source: &str, session: &str) -> Result<String, String> {
-        let (executable, fixed) = expected_resume(source, session)?;
+    pub(super) fn locate(
+        executable: &str,
+        fixed: &[&str],
+        session: &str,
+        focus: bool,
+    ) -> Result<String, String> {
         let mut words: Vec<&str> = vec![executable];
         words.extend(fixed);
         words.push(session);
@@ -786,6 +855,9 @@ exit 0",
         {
             return Err(NO_ROUTE.into());
         }
+        if !focus {
+            return Ok(String::new());
+        }
         tmux(&["select-window", "-t", pane])?;
         tmux(&["select-pane", "-t", pane])?;
         Ok(format!(
@@ -869,6 +941,42 @@ exit 0",
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::discovery::{AuthorizedSource, SourceAuthority};
+        use crate::workflow_route::{
+            INVALID_RESUME, NativeRoute, NativeRuntime, WorkAnchor, remote_locate,
+        };
+
+        fn bound_command(
+            source: &str,
+            session: &str,
+        ) -> Result<(&'static str, &'static [&'static str]), String> {
+            let owner = WorkAnchor {
+                source: source.into(),
+                session: session.into(),
+                worker: None,
+                turn: None,
+            };
+            let authority = SourceAuthority {
+                follow: None,
+                sources: [
+                    ("harness.codex", agenturm_runtime::CODEX_PLUGIN_ID),
+                    ("harness.claude.local", crate::discovery::CLAUDE_PLUGIN_ID),
+                    ("harness.kiro", crate::discovery::KIRO_PLUGIN_ID),
+                ]
+                .into_iter()
+                .map(|(source_id, plugin_id)| AuthorizedSource {
+                    source_id: source_id.into(),
+                    plugin_id: plugin_id.into(),
+                    source_root: PathBuf::new(),
+                })
+                .collect(),
+                codex_home: None,
+                provider_display_names: Default::default(),
+            };
+            Ok(NativeRoute::bind(&owner, Some(&authority))?
+                .runtime
+                .command())
+        }
         use std::ffi::OsString;
         use std::sync::Mutex;
 
@@ -932,23 +1040,24 @@ exit 0",
         #[test]
         fn expected_resume_keeps_the_provider_table_and_session_fence() {
             assert_eq!(
-                expected_resume("harness.codex", "session-22").unwrap(),
+                bound_command("harness.codex", "session-22").unwrap(),
                 ("codex", &["resume"][..])
             );
             assert_eq!(
-                expected_resume("harness.claude.local", "session-22").unwrap(),
+                bound_command("harness.claude.local", "session-22").unwrap(),
                 ("claude", &["--resume"][..])
             );
             assert_eq!(
-                expected_resume("harness.kiro", "sess_abc-1").unwrap(),
+                bound_command("harness.kiro", "sess_abc-1").unwrap(),
                 ("kiro-cli", &["chat", "--resume-id"][..])
             );
-            assert!(expected_resume("harness.kiro", "session-22").is_err());
-            assert!(expected_resume("harness.other", "session-22").is_err());
-            assert!(expected_resume("source.codex", "session-22").is_err());
-            assert!(expected_resume("harness.codex", "").is_err());
-            assert!(expected_resume("harness.codex", "bad session").is_err());
-            assert!(expected_resume("harness.codex", &"x".repeat(201)).is_err());
+            assert!(bound_command("harness.kiro", "session-22").is_err());
+            assert!(bound_command("harness.other", "session-22").is_err());
+            assert!(bound_command("source.codex", "session-22").is_err());
+            assert!(bound_command("harness.codex", "").is_err());
+            assert!(bound_command("harness.codex", "--help").is_err());
+            assert!(bound_command("harness.codex", "bad session").is_err());
+            assert!(bound_command("harness.codex", &"x".repeat(201)).is_err());
         }
 
         #[test]
@@ -1002,7 +1111,7 @@ exit 0",
 
         #[test]
         fn remote_probe_script_carries_session_bytes_only_base64_encoded() {
-            let (_, fixed) = expected_resume("harness.codex", "session-22").unwrap();
+            let (_, fixed) = NativeRuntime::Codex.command();
             let mut tail = Vec::new();
             for argument in fixed.iter().copied().chain(std::iter::once("session-22")) {
                 tail.push(0);
@@ -1055,7 +1164,17 @@ esac
 ";
             let path = route_script_file(script);
             let route = vec![path.to_string_lossy().into_owned()];
-            let message = remote_locate(&route, "harness.codex", "session-22").unwrap();
+            let owner = WorkAnchor {
+                source: "opaque.configured-source".into(),
+                session: "session-22".into(),
+                worker: None,
+                turn: None,
+            };
+            let destination = NativeRoute {
+                owner: &owner,
+                runtime: NativeRuntime::Codex,
+            };
+            let message = remote_locate(&route, &destination).unwrap();
             assert!(message.contains("Verified unique remote tmux pane %3"));
             assert!(message.contains("tmux attach -t main"));
             assert!(message.contains("Seen only acknowledges locally"));
@@ -1063,12 +1182,12 @@ esac
             let ambiguous = script.replace("'%3:80:main'", "'%3:80:main' '%4:90:other'");
             let path = route_script_file(&ambiguous);
             let route = vec![path.to_string_lossy().into_owned()];
-            assert!(remote_locate(&route, "harness.codex", "session-22").is_err());
+            assert!(remote_locate(&route, &destination).is_err());
             // A pane whose process disappeared between probes is re-verified.
             let stale = script.replace("printf '%s\\n' '80'", "printf '%s\\n' '81'");
             let path = route_script_file(&stale);
             let route = vec![path.to_string_lossy().into_owned()];
-            assert!(remote_locate(&route, "harness.codex", "session-22").is_err());
+            assert!(remote_locate(&route, &destination).is_err());
             let _ = fs::remove_file(path);
         }
 

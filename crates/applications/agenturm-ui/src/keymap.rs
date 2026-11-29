@@ -8,6 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Destination {
+    Home,
     Agents,
     Activity,
     Mcp,
@@ -50,6 +51,7 @@ pub(crate) fn destination(code: KeyCode) -> Option<Destination> {
 
 /// Stable action identifiers shared by dispatch, footers, help and the palette.
 pub(crate) mod id {
+    pub(crate) const GO_HOME: &str = "go.home";
     pub(crate) const GO_AGENTS: &str = "go.agents";
     pub(crate) const GO_ACTIVITY: &str = "go.activity";
     pub(crate) const GO_MCP: &str = "go.mcp";
@@ -241,9 +243,17 @@ const GO_CONTEXTS: &[Context] = &[
 /// one dispatch arm.
 pub(crate) const ACTIONS: &[Action] = &[
     action(
+        id::GO_HOME,
+        "palette",
+        "Home",
+        "Open requests, recent results and recorded work",
+        Group::Navigate,
+        GO_CONTEXTS,
+    ),
+    action(
         id::GO_AGENTS,
         "1",
-        "Agents",
+        "All agents",
         "Return to the command center and the named session roster",
         Group::Navigate,
         GO_CONTEXTS,
@@ -1257,7 +1267,7 @@ mod tests {
     #[test]
     fn footer_hints_come_from_the_inventory() {
         let hint = hint(&[id::GO_AGENTS, id::THEMES, id::HELP]);
-        assert!(hint.contains("1 Agents"));
+        assert!(hint.contains("1 All agents"));
         assert!(hint.contains("F2 Themes"));
         assert!(hint.contains("F1 / ? Contextual help"));
     }

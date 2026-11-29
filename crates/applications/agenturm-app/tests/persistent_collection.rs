@@ -12,6 +12,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SOURCE: &str = "harness.service-fixture";
+// This source has no registered display name. The roster must show a human
+// fallback; the exact source and cursor are checked via the durable store.
+const NATIVE_ROSTER_ROW: &str = "›   Agent session";
 
 struct Fixture(PathBuf);
 
@@ -305,7 +308,7 @@ fn no_user_manager_falls_back_to_one_embedded_owner() {
     let port = listener.local_addr().unwrap().port();
     drop(listener);
     let mut first = start(port);
-    first.wait_for("service-fixture session");
+    first.wait_for(NATIVE_ROSTER_ROW);
     wait_until(|| TcpStream::connect(("127.0.0.1", port)).ok());
     wait_for_ack(&fixture.0, "1");
     assert!(
@@ -316,7 +319,7 @@ fn no_user_manager_falls_back_to_one_embedded_owner() {
     let other_port = other.local_addr().unwrap().port();
     drop(other);
     let mut second = start(other_port);
-    second.wait_for("service-fixture session");
+    second.wait_for(NATIVE_ROSTER_ROW);
     assert!(!fixture.0.join("systemctl.calls").exists());
     assert!(!fixture.0.join("xdg-config/systemd/user").exists());
     assert!(TcpStream::connect(("127.0.0.1", other_port)).is_err());
@@ -386,7 +389,7 @@ fn watch_collects_with_no_cockpit_and_retains_receipts_across_restart() {
     let mut first = Cockpit::launch(fixture.command());
     let mut second = Cockpit::launch(fixture.command());
     for reader in [&mut first, &mut second] {
-        reader.wait_for("service-fixture session");
+        reader.wait_for(NATIVE_ROSTER_ROW);
         // A cell diff can position the cursor across the space in this label.
         reader.wait_for("Recorded");
         reader.wait_for("trace");

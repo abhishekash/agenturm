@@ -6,17 +6,17 @@ use serde_json::{Value, json};
 use std::error::Error;
 use std::io::{self, BufReader};
 
+mod observability;
+
 const PLUGIN_ID: &str = "fixture.standalone-harness";
 const NEXT_CURSOR: &str = "standalone-record-1";
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let source = std::fs::read_to_string(
-        std::env::var_os("AGENTURM_PLUGIN_SOURCE_ROOT").ok_or("source root missing")?,
-    )?;
-    let source = source.trim();
+    let source_root =
+        std::env::var_os("AGENTURM_PLUGIN_SOURCE_ROOT").ok_or("source root missing")?;
     let mut input = BufReader::new(io::stdin().lock());
     let mut output = io::stdout().lock();
-    let mut pending = false;
+    let mut pending_cursor = None;
     while let Some(frame) = read_frame(&mut input, MAX_FRAME_BYTES)? {
         let request: Value = serde_json::from_str(&frame)?;
         let source_id = request["source_id"].as_str().unwrap_or_default();
@@ -27,34 +27,19 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "plugin_id": PLUGIN_ID,
                 "features": ["source-adapter/1", "configured-root/1"],
             }),
-            Some("poll") if !pending => {
+            Some("poll") if pending_cursor.is_none() => {
+                let source = std::fs::read_to_string(&source_root)?;
+                let source = source.trim();
                 if source == "crash" {
                     std::process::exit(17);
                 }
-                let records = match request["cursor"].as_str() {
-                    Some("") => {
-                        let tokens = match source {
-                            "malformed" => 1,
-                            input => input
-                                .strip_prefix("tokens=")
-                                .ok_or("missing native token count")?
-                                .parse()?,
-                        };
-                        vec![ObservationRecord {
-                            event_id: "standalone-event-1".into(),
-                            revision: 0,
-                            time_ns: "9007199254740993".into(),
-                            identity: Some(SessionIdentity::session("standalone-session")),
-                            fact: ObservationFact::Usage(Usage {
-                                input_tokens: Some(tokens),
-                                ..Usage::default()
-                            }),
-                        }]
-                    }
-                    Some(NEXT_CURSOR) => Vec::new(),
-                    _ => return Err("unexpected poll cursor".into()),
+                let cursor = request["cursor"].as_str();
+                let (next_cursor, records) = if source.starts_with("observability=") {
+                    observability::poll(source, cursor)?
+                } else {
+                    (NEXT_CURSOR, usage_records(source, cursor)?)
                 };
-                let batch = ObservationBatch::new(source_id, NEXT_CURSOR, records);
+                let batch = ObservationBatch::new(source_id, next_cursor, records);
                 let mut batch = serde_json::to_value(batch)?;
                 if source == "malformed" {
                     let records = batch["records"].as_array_mut().ok_or("records missing")?;
@@ -63,11 +48,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                     invalid["payload"]["input_tokens"] = json!(-1);
                     records.push(invalid);
                 }
-                pending = true;
+                pending_cursor = Some(next_cursor);
                 batch
             }
-            Some("ack") if pending && request["cursor"] == NEXT_CURSOR => {
-                pending = false;
+            Some("ack")
+                if pending_cursor.is_some() && request["cursor"].as_str() == pending_cursor =>
+            {
+                pending_cursor = None;
                 continue;
             }
             Some("stop") => return Ok(()),
@@ -80,6 +67,35 @@ fn run() -> Result<(), Box<dyn Error>> {
         )?;
     }
     Ok(())
+}
+
+fn usage_records(
+    source: &str,
+    cursor: Option<&str>,
+) -> Result<Vec<ObservationRecord>, Box<dyn Error>> {
+    match cursor {
+        Some("") => {
+            let tokens = match source {
+                "malformed" => 1,
+                input => input
+                    .strip_prefix("tokens=")
+                    .ok_or("missing native token count")?
+                    .parse()?,
+            };
+            Ok(vec![ObservationRecord {
+                event_id: "standalone-event-1".into(),
+                revision: 0,
+                time_ns: "9007199254740993".into(),
+                identity: Some(SessionIdentity::session("standalone-session")),
+                fact: ObservationFact::Usage(Usage {
+                    input_tokens: Some(tokens),
+                    ..Usage::default()
+                }),
+            }])
+        }
+        Some(NEXT_CURSOR) => Ok(Vec::new()),
+        _ => Err("unexpected poll cursor".into()),
+    }
 }
 
 fn main() {

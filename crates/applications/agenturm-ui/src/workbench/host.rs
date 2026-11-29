@@ -992,7 +992,15 @@ mod tests {
         for (width, height) in [(120, 32), (80, 24), (60, 18)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
-                .draw(|frame| work.draw(frame, frame.area(), false, None))
+                .draw(|frame| {
+                    work.draw(
+                        frame,
+                        frame.area(),
+                        false,
+                        None,
+                        &crate::workspace::command_center::CatalogLabels::default(),
+                    )
+                })
                 .unwrap();
             let screen = terminal
                 .backend()

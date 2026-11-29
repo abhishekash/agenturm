@@ -1,0 +1,180 @@
+use super::*;
+use agenturm_kernel::{ExtensionId, FileChange, FileEdit, ObservationIdentity};
+
+fn event(at: u64, kind: ObservationKind) -> Observation {
+    let mut identity = ObservationIdentity::session("session");
+    identity.turn_id = Some("turn".into());
+    Observation {
+        harness_id: ExtensionId::parse("harness.fixture").unwrap(),
+        event_id: format!("event-{at}"),
+        revision: 0,
+        identity,
+        observed_at_unix_ns: at * 1_000_000_000,
+        kind,
+    }
+}
+
+fn check(at: u64, category: &str, result: &str, operation: Option<&str>) -> Observation {
+    let mut row = event(
+        at,
+        ObservationKind::Check {
+            category: category.into(),
+            result: result.into(),
+        },
+    );
+    row.identity.operation_id = operation.map(str::to_owned);
+    row
+}
+
+fn completed(at: u64) -> Observation {
+    event(
+        at,
+        ObservationKind::Lifecycle {
+            state: "completed".into(),
+            reason_code: None,
+        },
+    )
+}
+
+fn selected(review: &Review) -> &ReviewEntry {
+    &review.entries[review.selected.unwrap()]
+}
+
+#[test]
+fn prioritizes_a_private_file_change_after_a_pass_without_exposing_the_commitment() {
+    let pass = check(1, "test", "passed", None);
+    let digest = "a".repeat(64);
+    let edit = event(
+        2,
+        ObservationKind::FileChange(FileChange {
+            files: 1,
+            digest: digest.clone(),
+        }),
+    );
+    let end = completed(3);
+    let review = project(&[&end, &edit, &pass], false);
+    assert_eq!(review.summary, "1 file edit recorded after the test passed");
+    assert_eq!(selected(&review).event_id, edit.event_id);
+    assert_eq!(
+        review
+            .entries
+            .iter()
+            .map(|entry| entry.kind)
+            .collect::<Vec<_>>(),
+        ["Check", "File change", "Lifecycle"]
+    );
+    for entry in review.entries {
+        assert!(!entry.label.contains(&digest));
+        assert!(
+            entry
+                .metadata
+                .iter()
+                .all(|row| !row.value.contains(&digest))
+        );
+    }
+}
+
+#[test]
+fn retry_keeps_both_events_but_only_unresolved_failures_affect_summary() {
+    for (category, operations) in [("test", [None, None]), ("test", [Some("op"), Some("op")])] {
+        let failure = check(1, category, "failed", operations[0]);
+        let pass = check(2, category, "passed", operations[1]);
+        let end = completed(3);
+        let review = project(&[&end, &pass, &failure], false);
+        assert_eq!(review.summary, format!("{category} passed"));
+        assert!(review.entries[0].label.contains("failed"));
+        assert_eq!(review.entries.len(), 3);
+        assert_eq!(selected(&review).event_id, pass.event_id);
+    }
+}
+
+#[test]
+fn separate_check_categories_and_ambiguous_operations_do_not_erase_failures() {
+    for (failed_category, passed_category, failed_op, passed_op) in [
+        ("test", "build", Some("op"), Some("op")),
+        ("test", "test", Some("op1"), Some("op2")),
+        ("test", "lint", None, None),
+    ] {
+        let failed = check(1, failed_category, "failed", failed_op);
+        let passed = check(2, passed_category, "passed", passed_op);
+        let review = project(&[&failed, &passed], false);
+        assert!(
+            review.summary.ends_with("1 failed check"),
+            "{}",
+            review.summary
+        );
+    }
+
+    let first = check(1, "test", "failed", None);
+    let second = check(2, "test", "failed", None);
+    let pass = check(3, "test", "passed", None);
+    assert_eq!(
+        project(&[&first, &second, &pass], false).summary,
+        "test passed · 2 failed checks"
+    );
+}
+
+#[test]
+fn correction_wins_before_ordering_and_a_later_pass_covers_the_edit() {
+    let stale_failure = check(4, "test", "failed", None);
+    let corrected_pass = Observation {
+        event_id: stale_failure.event_id.clone(),
+        revision: 1,
+        ..check(3, "test", "passed", None)
+    };
+    let earlier_pass = check(1, "test", "passed", None);
+    let edit = event(
+        2,
+        ObservationKind::FileEdit(FileEdit {
+            updated: 1,
+            ..FileEdit::default()
+        }),
+    );
+    let review = project(
+        &[
+            &corrected_pass,
+            &stale_failure,
+            &edit,
+            &earlier_pass,
+            &corrected_pass,
+        ],
+        false,
+    );
+    assert_eq!(review.summary, "test passed");
+    assert_eq!(review.entries.len(), 3);
+    assert_eq!(selected(&review).event_id, corrected_pass.event_id);
+    assert_eq!(selected(&review).revision, 1);
+}
+
+#[test]
+fn terminal_outcome_is_not_a_check_and_partial_coverage_is_visible() {
+    let end = completed(2);
+    let review = project(&[&end], true);
+    assert_eq!(
+        review.summary,
+        "Turn completed · No check recorded · partial evidence"
+    );
+    assert_eq!(selected(&review).label, "completed");
+    let review = project(&[], false);
+    assert_eq!(review.summary, "No check recorded");
+    assert!(review.entries.is_empty());
+    assert_eq!(review.selected, None);
+}
+
+#[test]
+fn an_edit_with_the_same_timestamp_does_not_prove_order() {
+    let pass = check(1, "test", "passed", None);
+    let edit = Observation {
+        event_id: "same-time-edit".into(),
+        ..event(
+            1,
+            ObservationKind::FileEdit(FileEdit {
+                updated: 1,
+                ..FileEdit::default()
+            }),
+        )
+    };
+    let review = project(&[&edit, &pass], false);
+    assert_eq!(review.summary, "test passed");
+    assert_eq!(selected(&review).event_id, edit.event_id);
+}
