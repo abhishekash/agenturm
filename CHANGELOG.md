@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Show the running version in the cockpit header and Help. In Agents, show the last reported lifecycle when request coverage is incomplete, and a dash rather than a repeated “Unknown” when there is no state to summarize. [Roster guide](docs/usability/session-names.html#reading-the-cockpit-header-and-last-state)
 - Discover Kiro sessions from `$KIRO_HOME/sessions` (default `~/.kiro`): prompts, replies, shell commands with their recorded exit codes, file edits, MCP calls, turn outcomes and errors. Kiro tool approvals become waiting requests until answered. Delegated workers link to the session or worker that spawned them and take their outcome from it. List Kiro MCP servers from user and workspace `mcp.json`, and offer `kiro-cli chat --resume-id` for top-level sessions. Show Kiro-reported credits for each run, each session and all stored history, where other runtimes show tokens. List the tool-approval answers recorded in each Kiro session in the inspector, with rule-blocked calls, the standing user, workspace and agent rules that apply, and the folders trusted in Kiro.
 
 ## Rust 0.3.18 — session names and recorded actions

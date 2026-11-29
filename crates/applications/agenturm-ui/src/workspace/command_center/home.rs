@@ -4,7 +4,7 @@ use crate::workspace::navigation::{Pointer, Target};
 use crate::workspace::{AgentList, Frame, RequestEntry, age};
 use crate::{selection_style, surface, theme, visible_text};
 use ratatui::{
-    layout::Rect,
+    layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Paragraph},
@@ -74,20 +74,17 @@ pub(in crate::workspace) fn draw(
     let palette = theme::palette();
     frame.render_widget(Block::default().style(surface(palette.canvas)), full);
     let header = line_at(full, 0);
-    let source = theme::clip_cells(source, usize::from(full.width - 18));
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                " Agenturm",
-                theme::foreground(palette.text).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  Agents", theme::muted()),
-        ])),
-        header,
-    );
+    let brand = super::brand_line("  Agents");
+    let [identity, source_area] = Layout::horizontal([
+        Constraint::Length(brand.width() as u16),
+        Constraint::Fill(1),
+    ])
+    .areas(header);
+    let source = theme::clip_cells(source, usize::from(source_area.width.saturating_sub(1)));
+    frame.render_widget(Paragraph::new(brand), identity);
     frame.render_widget(
         Paragraph::new(source).right_aligned().style(theme::muted()),
-        header,
+        source_area,
     );
 
     let footer = line_at(full, full.height - 1);

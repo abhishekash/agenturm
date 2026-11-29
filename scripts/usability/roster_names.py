@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import sqlite3
+import subprocess
 import tempfile
 from contextlib import closing
 from datetime import UTC, datetime
@@ -48,6 +49,9 @@ def register(binary, plugin, **fields):
 
 def story(root, binaries, fixture_adapter):
     f = Fixture(root, binaries)
+    version = subprocess.check_output(
+        [f.bin / "agenturm", "--version"], env=f.env, cwd=f.home, text=True, timeout=5
+    ).strip().removeprefix("agenturm ")
     pi = f.home / "first.jsonl"
     blank = f.home / "blank.jsonl"
     other = f.home / "independent.jsonl"
@@ -139,6 +143,8 @@ def story(root, binaries, fixture_adapter):
         # No saved tasks or content grants. The same session ID belongs to three sources.
         for size in SIZES:
             cells = screen(["Fix tax rounding", "Check refunds", "Review receipts", "Last: Tests failed"], size=size)
+            require(f"v{version}" in cells.splitlines()[0], "cockpit header must match the running CLI version")
+            require("Unknown" not in cells, "roster or selected task showed a placeholder status")
             require(any("Last: Tests failed" in line and "Pi" in line for line in cells.splitlines()),
                     "action and result must lead the unnamed Pi row, not appear only in details")
         # Also run the default cockpit, with no --db and no saved tasks. It must recover

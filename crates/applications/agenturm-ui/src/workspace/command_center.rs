@@ -875,7 +875,15 @@ fn control(label: &str, active: bool) -> Span<'static> {
     }
 }
 
-fn status(row: &RecordedSession) -> &'static str {
+enum RosterStatus {
+    Badge(&'static str),
+    /// A lifecycle was observed, but outstanding requests haven't been ruled out.
+    LastReported(&'static str),
+    NoSummary,
+}
+
+fn status(row: &RecordedSession) -> RosterStatus {
+    use RosterStatus::{Badge, LastReported, NoSummary};
     if !row.pending_requests.is_empty() {
         let approvals = row
             .pending_requests
@@ -887,26 +895,35 @@ fn status(row: &RecordedSession) -> &'static str {
             .iter()
             .filter(|request| request_kind(request) == Some(NativeRequestKind::UserInput))
             .count();
-        if approvals == row.pending_requests.len() {
-            return "Approval";
-        }
-        if inputs == row.pending_requests.len() {
-            return "Input";
-        }
-        return "Request";
+        return Badge(if approvals == row.pending_requests.len() {
+            "Approval"
+        } else if inputs == row.pending_requests.len() {
+            "Input"
+        } else {
+            "Request"
+        });
     }
-    match row.state.as_deref() {
-        Some("failed") => "Failed",
-        Some("interrupted") => "Interrupt",
-        Some("waiting") => "Waiting",
-        Some("blocked") => "Blocked",
-        _ if !row.pending_status_known => "Unknown",
-        Some("running" | "started" | "restored") => "Working",
-        Some("completed" | "ended") => "Ready",
-        Some("paused") => "Paused",
-        Some("cancelled" | "canceled") => "Cancelled",
-        Some("idle" | "stopped" | "closed") => "Inactive",
-        Some(_) | None => "Unknown",
+    let (badge, recorded) = match row.state.as_deref() {
+        Some("failed") => return Badge("Failed"),
+        Some("interrupted") => return Badge("Interrupt"),
+        Some("waiting") => return Badge("Waiting"),
+        Some("blocked") => return Badge("Blocked"),
+        Some("running") => ("Working", "Running"),
+        Some("started") => ("Working", "Started"),
+        Some("restored") => ("Working", "Restored"),
+        Some("completed") => ("Ready", "Completed"),
+        Some("ended") => ("Ready", "Ended"),
+        Some("paused") => ("Paused", "Paused"),
+        Some("cancelled" | "canceled") => ("Cancelled", "Cancelled"),
+        Some("idle") => ("Inactive", "Idle"),
+        Some("stopped") => ("Inactive", "Stopped"),
+        Some("closed") => ("Inactive", "Closed"),
+        _ => return NoSummary,
+    };
+    if row.pending_status_known {
+        Badge(badge)
+    } else {
+        LastReported(recorded)
     }
 }
 
@@ -1006,6 +1023,18 @@ fn display_reason(reason: &str) -> Option<&'static str> {
     })
 }
 
+fn brand_line(view: &'static str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            " Agenturm",
+            theme::foreground(theme::palette().text).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(view, theme::muted()),
+        Span::styled("  ·  ", theme::muted()),
+        Span::styled(crate::VERSION_BADGE, theme::muted()),
+    ])
+}
+
 pub(super) fn draw(
     frame: &mut Frame,
     agents: &mut AgentList,
@@ -1069,16 +1098,7 @@ fn draw_with_window(
             .style(theme::muted()),
         appearance,
     );
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                " Agenturm",
-                theme::foreground(theme::palette().text).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" command center", theme::muted()),
-        ])),
-        identity,
-    );
+    frame.render_widget(Paragraph::new(brand_line(" command center")), identity);
     let theme_link = Span::styled("F2 Themes", theme::muted());
     let help_link = Span::styled("? Help", theme::muted());
     pointer.span(
@@ -1228,7 +1248,7 @@ fn draw_with_window(
         headings.push("Agent");
     }
     widths.push(Constraint::Length(10));
-    headings.push("Status");
+    headings.push("Last state");
     if show_updated {
         widths.push(Constraint::Length(8));
         headings.push("Updated↓");
@@ -1451,15 +1471,13 @@ fn task_row(
     if show_provider {
         cells.push(Text::styled(roster_cell(provider(row), 10), theme::muted()));
     }
-    let status = status(row);
-    cells.push(Text::styled(
-        status,
-        if matches!(status, "Ready" | "Inactive" | "Unknown") {
-            theme::muted()
-        } else {
-            status_style(row)
-        },
-    ));
+    cells.push(match status(row) {
+        RosterStatus::Badge(label @ ("Ready" | "Inactive")) | RosterStatus::LastReported(label) => {
+            Text::styled(label, theme::muted())
+        }
+        RosterStatus::Badge(label) => Text::styled(label, status_style(row)),
+        RosterStatus::NoSummary => Text::styled("—", theme::muted()),
+    });
     if show_updated {
         cells.push(Text::styled(
             roster_cell(&age(row.updated_at_unix_ns), 8),
@@ -1550,14 +1568,35 @@ fn draw_task_detail(
         })
         .collect::<Vec<_>>();
     lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled(status(session).to_owned(), status_style(session)),
-        Span::styled(format!("  ·  {}", provider(session)), theme::muted()),
-    ]));
-    lines.push(Line::styled(
-        format!("Updated {}", age(session.updated_at_unix_ns)),
+    let provider = Span::styled(
+        roster_cell(provider(session), summary.width),
         theme::muted(),
-    ));
+    );
+    let state = match status(session) {
+        RosterStatus::Badge(label) => Some(Span::styled(label, status_style(session))),
+        RosterStatus::LastReported(label) => Some(Span::styled(
+            format!("Last reported: {label}"),
+            theme::muted(),
+        )),
+        RosterStatus::NoSummary => None,
+    };
+    let separator = Span::styled("  ·  ", theme::muted());
+    match state {
+        Some(state)
+            if state.width() + separator.width() + provider.width()
+                <= usize::from(summary.width) =>
+        {
+            lines.push(Line::from(vec![state, separator, provider]));
+        }
+        Some(state) => lines.extend([Line::from(state), Line::from(provider)]),
+        None => lines.push(Line::from(provider)),
+    }
+    if session.updated_at_unix_ns != 0 {
+        lines.push(Line::styled(
+            format!("Updated {}", age(session.updated_at_unix_ns)),
+            theme::muted(),
+        ));
+    }
     if let Some(reason) = attention_context(session).or_else(|| outcome_context(session)) {
         lines.push(Line::from(""));
         lines.push(Line::styled(reason, status_style(session)));
