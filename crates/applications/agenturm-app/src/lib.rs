@@ -2341,9 +2341,15 @@ fn enrich_session_catalog(
             session_id: session.session_id.clone(),
         })
         .collect::<Vec<_>>();
-    let reviewed = match ReviewLedger::open(db)
-        .and_then(|ledger| ledger.reviewed_in(&keys, page.snapshot_id.incarnation()))
-    {
+    let reviewed = match ReviewLedger::open(db).and_then(|ledger| {
+        // Pending requests can add pins after the regular 200-row page.
+        // Keep every sidecar query within its usual page-size bound.
+        let mut reviewed = std::collections::BTreeMap::new();
+        for chunk in keys.chunks(agenturm_store::MAX_SESSION_PAGE_SIZE) {
+            reviewed.extend(ledger.reviewed_in(chunk, page.snapshot_id.incarnation())?);
+        }
+        Ok(reviewed)
+    }) {
         Ok(reviewed) => Some(reviewed),
         Err(error) => {
             append_roster_notice(catalog, format!("Review status unavailable: {error}"));

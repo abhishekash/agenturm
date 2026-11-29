@@ -7,6 +7,7 @@ PTY output (which may contain prompt text) is never written to a file.
 """
 
 import argparse
+from contextlib import ExitStack, closing
 import errno
 import fcntl
 import json
@@ -16,6 +17,7 @@ from pathlib import Path
 import pty
 import select
 import socket
+import sqlite3
 import statistics
 import struct
 import subprocess
@@ -122,7 +124,9 @@ class Cockpit:
             os.close(self.master)
 
 
-def run(args, home, sandbox):
+def run(args, home, sandbox, reviews=None):
+    if reviews is not None:
+        reviews.execute("BEGIN EXCLUSIVE")
     cockpit = Cockpit(args, home, sandbox)
     try:
         result = {}
@@ -148,14 +152,25 @@ def run(args, home, sandbox):
                 "previous synthetic prompt", args.older_prompt, started
             )
             cockpit.drain()
+            started = cockpit.send(b"]")
+            result["return_to_latest_prompt_text_ms"], _ = cockpit.expect(
+                "latest synthetic prompt after ]", args.latest_prompt, started
+            )
+            cockpit.drain()
             started = cockpit.send(b"\x1b")
             if args.legacy_prompt_back:
-                cockpit.expect("prompt body closed", args.older_prompt, started, present=False)
+                cockpit.expect("prompt body closed", args.latest_prompt, started, present=False)
                 cockpit.drain()
                 cockpit.send(b"\x1b")
-            result["prompt_back_ms"], _ = cockpit.expect(
+            result["prompt_back_ms"], last_chunk = cockpit.expect(
                 "return from prompt reader", args.roster_token, started
             )
+            if reviews is not None:
+                cockpit.expect("roster still enriching on return", "Loading task details",
+                               started, last_chunk)
+                reviews.rollback()
+                cockpit.expect("completed roster enrichment", "Loading task details",
+                               time.monotonic_ns(), present=False)
             cockpit.drain()
         if not args.roster_only:
             started = cockpit.send(b"\r")
@@ -174,6 +189,8 @@ def run(args, home, sandbox):
         result["exit_ms"] = (time.monotonic_ns() - started) / 1_000_000
         return result
     finally:
+        if reviews is not None:
+            reviews.rollback()
         cockpit.close()
 
 
@@ -191,6 +208,8 @@ def main():
                         help="send the second Esc required by the baseline prompt reader")
     parser.add_argument("--latest-prompt", help="known synthetic text on the selected live session")
     parser.add_argument("--older-prompt", help="known synthetic text on its previous prompt")
+    parser.add_argument("--stall-review", action="store_true",
+                        help="hold a temporary synthetic review ledger until returning from Prompts")
     parser.add_argument("--roster-only", action="store_true", help="skip opening the inspector")
     parser.add_argument("--runs", type=int, default=12)
     parser.add_argument("--moves", type=int, default=15)
@@ -204,18 +223,31 @@ def main():
         parser.error("--fixture-home must not be your actual home directory")
     if bool(args.latest_prompt) != bool(args.older_prompt) or (args.latest_prompt and args.archive):
         parser.error("provide both synthetic prompt tokens, and only in live mode")
+    if args.stall_review and (not args.latest_prompt or args.legacy_prompt_back):
+        parser.error("--stall-review requires a live prompt fixture and the new reader")
     if args.runs < 1 or args.moves < 0 or args.width < 60 or args.height < 18 or args.timeout <= 0:
         parser.error("expected positive runs/timeout, nonnegative moves and at least 60×18")
     samples = {}
-    with tempfile.TemporaryDirectory(prefix="agenturm-cockpit-bench-") as directory:
-        sandbox = Path(directory)
+    with ExitStack() as stack:
+        sandbox = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="agenturm-cockpit-bench-")))
         (sandbox / "bin").mkdir()
         systemctl = sandbox / "bin" / "systemctl"
         systemctl.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         systemctl.chmod(0o700)
         home = args.fixture_home or sandbox
+        reviews = None
+        if args.stall_review:
+            sidecar = home / ".local/state/agenturm-rust/history.sqlite.reviews.sqlite"
+            try:
+                with sidecar.open("xb"):
+                    pass
+            except FileExistsError:
+                parser.error("--stall-review will not touch an existing review ledger")
+            stack.callback(sidecar.unlink)
+            reviews = stack.enter_context(closing(sqlite3.connect(sidecar)))
+            reviews.execute("VACUUM")  # Write an empty SQLite header before locking.
         for _ in range(args.runs):
-            for key, sample in run(args, home, sandbox).items():
+            for key, sample in run(args, home, sandbox, reviews).items():
                 samples.setdefault(key, []).extend(sample if isinstance(sample, list) else [sample])
     for key, values in samples.items():
         values.sort()
