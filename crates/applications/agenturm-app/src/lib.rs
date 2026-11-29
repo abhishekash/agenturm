@@ -3701,7 +3701,10 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
         if !self.defer_source_start {
             self.retry_pending_sources();
         }
-        let snapshot = self.kernel.refresh_with_store(&mut self.store);
+        // Collection reports consume admission statuses and failures only.
+        // Avoid reloading the full retained observation window and running
+        // extension evaluation on every collector tick.
+        let snapshot = self.kernel.admit_with_store(&mut self.store);
         let shutdown_requested = self
             .stop_flag
             .as_ref()

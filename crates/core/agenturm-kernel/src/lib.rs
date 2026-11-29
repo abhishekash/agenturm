@@ -933,6 +933,16 @@ impl Kernel {
         snapshot
     }
 
+    /// Admits supervised source batches without loading the retained history
+    /// or evaluating observation extensions. Collector reporting only needs
+    /// admission statuses and failures, so this keeps the periodic collector
+    /// path proportional to newly admitted work.
+    pub fn admit_with_store(&mut self, store: &mut impl ObservationStore) -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        self.admit_sources(&mut snapshot, store);
+        snapshot
+    }
+
     /// Rebuilds capability and pane state from one bounded query of durable
     /// observations. This path does not admit live sources.
     pub fn refresh_query_with_store(
