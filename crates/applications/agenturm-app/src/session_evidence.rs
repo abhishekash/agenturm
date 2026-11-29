@@ -499,18 +499,36 @@ fn edits_summary(evidence: &[&Observation]) -> String {
             _ => None,
         })
         .collect::<Vec<_>>();
-    if edits.is_empty() {
-        return "No file edits on this page".into();
+    let mut parts = Vec::new();
+    if !edits.is_empty() {
+        let added: u32 = edits.iter().map(|edit| u32::from(edit.added)).sum();
+        let updated: u32 = edits.iter().map(|edit| u32::from(edit.updated)).sum();
+        let deleted: u32 = edits.iter().map(|edit| u32::from(edit.deleted)).sum();
+        let moved: u32 = edits.iter().map(|edit| u32::from(edit.moved)).sum();
+        parts.push(format!(
+            "{} edit record{} · +{added} ~{updated} -{deleted} moved {moved}",
+            edits.len(),
+            if edits.len() == 1 { "" } else { "s" }
+        ));
     }
-    let added: u32 = edits.iter().map(|edit| u32::from(edit.added)).sum();
-    let updated: u32 = edits.iter().map(|edit| u32::from(edit.updated)).sum();
-    let deleted: u32 = edits.iter().map(|edit| u32::from(edit.deleted)).sum();
-    let moved: u32 = edits.iter().map(|edit| u32::from(edit.moved)).sum();
-    format!(
-        "{} edit record{} · +{added} ~{updated} -{deleted} moved {moved}",
-        edits.len(),
-        if edits.len() == 1 { "" } else { "s" }
-    )
+    // FileChange names targets in a recorded invocation, not verified disk writes.
+    let changes = evidence.iter().filter_map(|row| match &row.kind {
+        ObservationKind::FileChange(change) => Some(u32::from(change.files)),
+        _ => None,
+    });
+    let (records, targets) = changes.fold((0, 0), |(n, files), count| (n + 1, files + count));
+    if records != 0 {
+        parts.push(format!(
+            "{records} file-change record{} · {targets} reported target{}",
+            if records == 1 { "" } else { "s" },
+            if targets == 1 { "" } else { "s" }
+        ));
+    }
+    if parts.is_empty() {
+        "No file edits on this page".into()
+    } else {
+        parts.join(" · ")
+    }
 }
 
 fn failure_count(evidence: &[&Observation]) -> usize {
@@ -543,11 +561,17 @@ fn failures_summary(evidence: &[&Observation]) -> String {
 }
 
 fn usage_summary(evidence: &[&Observation]) -> String {
-    let mut input = 0u64;
-    let mut output = 0u64;
-    let mut cache_read = 0u64;
-    let mut cache_write = 0u64;
-    let mut total = 0u64;
+    // Track how many records supplied each counter. Missing is neither zero
+    // nor permission to infer the total from a different set of counters.
+    let mut counters = [(0u128, 0usize); 5];
+    let mut add = |values: [Option<u64>; 5]| {
+        for ((sum, reported), value) in counters.iter_mut().zip(values) {
+            if let Some(n) = value {
+                *sum += u128::from(n);
+                *reported += 1;
+            }
+        }
+    };
     let mut tokens = 0usize;
     let mut credits = 0u64;
     let mut costs = 0usize;
@@ -561,19 +585,23 @@ fn usage_summary(evidence: &[&Observation]) -> String {
                 total_tokens,
             } => {
                 tokens += 1;
-                input += input_tokens.unwrap_or(0);
-                output += output_tokens.unwrap_or(0);
-                cache_read += cache_read_tokens.unwrap_or(0);
-                cache_write += cache_write_tokens.unwrap_or(0);
-                total += total_tokens.unwrap_or(0);
+                add([
+                    *input_tokens,
+                    *output_tokens,
+                    *cache_read_tokens,
+                    *cache_write_tokens,
+                    *total_tokens,
+                ]);
             }
             ObservationKind::SpanTokenUsage(usage) => {
                 tokens += 1;
-                input += usage.input_tokens.unwrap_or(0);
-                output += usage.output_tokens.unwrap_or(0);
-                cache_read += usage.cache_read_input_tokens.unwrap_or(0);
-                cache_write += usage.cache_write_input_tokens.unwrap_or(0);
-                total += usage.total_tokens.unwrap_or(0);
+                add([
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_input_tokens,
+                    usage.cache_write_input_tokens,
+                    usage.total_tokens,
+                ]);
             }
             ObservationKind::CreditUsage { nanocredits } => credits += nanocredits,
             ObservationKind::ReportedCost(_) => costs += 1,
@@ -584,9 +612,22 @@ fn usage_summary(evidence: &[&Observation]) -> String {
         return "No usage recorded on this page".into();
     }
     let mut value = format!(
-        "{tokens} token record{} · in {input} · out {output} · cache read {cache_read} · write {cache_write} · total {total}",
+        "{tokens} token record{}",
         if tokens == 1 { "" } else { "s" }
     );
+    for (label, (sum, reported)) in ["in", "out", "cache read", "write", "total"]
+        .into_iter()
+        .zip(counters)
+    {
+        let count = if reported == 0 {
+            "unreported".into()
+        } else if reported < tokens {
+            format!("{sum} ({reported}/{tokens} records)")
+        } else {
+            sum.to_string()
+        };
+        value.push_str(&format!(" · {label} {count}"));
+    }
     if credits > 0 {
         value.push_str(&format!(" · {} credits", format_credits(credits)));
     }
@@ -616,7 +657,11 @@ fn session_details_rows(
         ),
         metric(
             "Task title",
-            session.task_title.as_deref().unwrap_or("Unreported"),
+            session
+                .task_title
+                .as_deref()
+                .map(agenturm_ui::human_task_title)
+                .unwrap_or("Unreported"),
         ),
         metric("Display name", session.display_name().into_owned()),
         metric("Provider", session.provider_label()),
@@ -1210,6 +1255,7 @@ fn operation_summary(
     let mut name = None;
     let mut server = None;
     let mut duration = None;
+    let mut activity = Vec::new();
     let mut details = vec![metric("Source", row.harness_id.as_str())];
     for (label, value) in [
         ("Session", &row.identity.session_id),
@@ -1251,13 +1297,30 @@ fn operation_summary(
                 category,
                 result: state,
             } => {
-                name.get_or_insert(category.as_str());
+                name.get_or_insert(match category.as_str() {
+                    "file" => "File operation",
+                    "shell" => "Shell command",
+                    "mcp" => "MCP call",
+                    _ => "Tool call",
+                });
                 result = Some(state.as_str());
             }
             _ => {}
         }
         let (label, description) = describe_observation(&observation.kind);
-        details.push(metric(label, with_time(observation, description)));
+        let entry = metric(label, with_time(observation, description));
+        if matches!(
+            &observation.kind,
+            ObservationKind::Tool { .. }
+                | ObservationKind::McpCall { .. }
+                | ObservationKind::FileChange(_)
+                | ObservationKind::FileEdit(_)
+                | ObservationKind::Check { .. }
+        ) {
+            activity.push(entry);
+        } else {
+            details.push(entry);
+        }
         if let ObservationKind::FileChange(change) = &observation.kind {
             details.push(metric("Digest", &change.digest));
         }
@@ -1270,6 +1333,7 @@ fn operation_summary(
         server: server.map(str::to_owned),
         result: result.map(str::to_owned),
         latency: duration,
+        activity,
         evidence: details,
         mcp_event,
         identity,
@@ -2003,6 +2067,16 @@ mod tests {
         assert_eq!(target.worker_id.as_deref(), Some(WORKER));
         assert_eq!(target.turn_id.as_deref(), Some(TURN));
         assert_eq!(target.operation_id, digest);
+        assert!(
+            snapshot.panes[&panes.overview]
+                .rows
+                .iter()
+                .any(|r| r.label == "File edits" && r.value.contains("2 reported target"))
+        );
+        let steps = &panes.tables[&panes.tools][0].activity;
+        assert_eq!(steps.len(), 1);
+        assert!(steps[0].value.contains("2 files"));
+        assert!(!steps[0].value.contains(&digest));
     }
 
     #[test]
@@ -2455,6 +2529,7 @@ mod tests {
         assert!(value("File edits").contains("+2 ~1 -0 moved 0"));
         assert!(value("Failures").starts_with("3 recorded failure signals"));
         assert!(value("Usage").contains("total 30"));
+        assert!(value("Usage").contains("cache read unreported"));
         assert!(value("Usage").contains("unreported fields stay unknown"));
         assert!(value("Evidence coverage").contains("earlier observations are available"));
         assert!(value("Open").contains("Prompts"));

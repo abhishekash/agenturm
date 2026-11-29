@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod display_title;
 mod evidence_view;
 mod findings;
 mod help;
@@ -21,6 +22,7 @@ mod theme;
 pub mod usage_chart;
 mod workbench;
 mod workspace;
+pub use display_title::human_task_title;
 pub use evidence_view::{EvidenceRow, EvidenceSpec, EvidenceTable, EvidenceTables};
 pub use findings::{
     FindingEvaluation, FindingGroup, FindingOccurrence, FindingSource, FindingsPage,

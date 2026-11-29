@@ -78,7 +78,7 @@ fn usable_name(row: &RecordedSession, text: &str) -> bool {
     !text.is_empty()
         && !text.chars().any(char::is_control)
         && !(matches!(text.len(), 32 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit()))
-        && !looks_like_uuid(text)
+        && !crate::display_title::uuid(text.as_bytes())
         && ![
             Some(row.harness_id.as_str()),
             Some(row.session_id.as_str()),
@@ -89,18 +89,6 @@ fn usable_name(row: &RecordedSession, text: &str) -> bool {
         .into_iter()
         .flatten()
         .any(|key| text == key)
-}
-
-fn looks_like_uuid(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.len() == 36
-        && bytes.iter().enumerate().all(|(position, byte)| {
-            if matches!(position, 8 | 13 | 18 | 23) {
-                *byte == b'-'
-            } else {
-                byte.is_ascii_hexdigit()
-            }
-        })
 }
 
 fn fallback_name(provider: &str, worker: bool) -> String {
@@ -121,7 +109,7 @@ pub(super) fn name(row: &RecordedSession) -> std::borrow::Cow<'_, str> {
         .flatten()
         .find(|text| usable_name(row, text))
     {
-        return title.trim().into();
+        return crate::human_task_title(title.trim()).into();
     }
     let provider = provider(row);
     let mut label = fallback_name(provider, row.worker_id.is_some());
@@ -299,6 +287,7 @@ impl CatalogLabels {
             row.project_origin
                 .and_then(|_| self.projects.get(project(row)).cloned())
         });
+        add_distinguishing_labels(&mut self.names, |key| Some(provider(rows[key]).to_owned()));
         add_distinguishing_labels(&mut self.names, |key| {
             recorded_time(rows[key].updated_at_unix_ns)
         });

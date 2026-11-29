@@ -7174,6 +7174,7 @@ mod tests {
             time: "Recorded".into(),
             server: None,
             tool: operation.into(),
+            activity: vec![],
             result: Some("succeeded".into()),
             latency: None,
             evidence: vec![MetricRow {
@@ -7655,6 +7656,7 @@ mod tests {
                     time: "Recorded".into(),
                     server: Some("fixture".into()),
                     tool: "call".into(),
+                    activity: vec![],
                     result: None,
                     latency: None,
                     evidence: Vec::new(),

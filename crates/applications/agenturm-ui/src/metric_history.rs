@@ -694,7 +694,12 @@ impl MetricBrowser {
                     if pending || self.pending.is_some() {
                         "Reading pinned metric history…".into()
                     } else {
-                        format!("Snapshot {}", self.snapshot_id)
+                        match (&self.history, &self.source_id) {
+                            (Some(_), _) => "Selected series · pinned history",
+                            (None, Some(_)) => "Selected metric source · pinned history",
+                            (None, None) => "All authorized metric sources · pinned history",
+                        }
+                        .into()
                     }
                 })),
                 Line::from("B evidence · c copy · x export · q quit").style(label_style()),
@@ -930,10 +935,17 @@ fn render_lines(
 }
 
 fn timestamp(nanos: u64) -> String {
+    let Ok(at) = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos)) else {
+        return "Time unavailable".into();
+    };
+    let fraction = format!(".{:09}", at.nanosecond());
     format!(
-        "Unix {}.{:09}",
-        nanos / 1_000_000_000,
-        nanos % 1_000_000_000
+        "{} {:02}:{:02}:{:02}{} UTC",
+        at.date(),
+        at.hour(),
+        at.minute(),
+        at.second(),
+        fraction.trim_end_matches('0').trim_end_matches('.')
     )
 }
 
@@ -964,7 +976,6 @@ fn series_descriptor(series: &MetricSeries, source: &agenturm_kernel::ExtensionI
         ),
         format!("Temporality {}", series.temporality.label()),
         format!("Monotonic {}", present(series.monotonic)),
-        format!("Series {}", series.id),
     ]
 }
 
@@ -981,9 +992,18 @@ fn series_lines(row: &MetricSeriesEntry) -> Vec<String> {
     lines
 }
 
+fn measured(value: Option<impl Display>, unit: &str) -> String {
+    match value {
+        Some(n) if !unit.is_empty() => format!("{n} {}", visible_text(unit)),
+        _ => present(value),
+    }
+}
+
 fn point_summary(point: &MetricPoint) -> String {
     let value = match &point.data {
-        MetricData::Gauge { value } | MetricData::Sum { value } => present(*value),
+        MetricData::Gauge { value } | MetricData::Sum { value } => {
+            measured(*value, &point.series.unit)
+        }
         MetricData::Histogram { count, sum, .. }
         | MetricData::ExponentialHistogram { count, sum, .. }
         | MetricData::Summary { count, sum, .. } => {
@@ -1027,7 +1047,7 @@ fn point_lines(row: &MetricPointEntry, exemplar: usize, full: bool) -> Vec<Strin
     }
     match &point.data {
         MetricData::Gauge { value } | MetricData::Sum { value } => {
-            lines.push(format!("Value {}", present(*value)));
+            lines.push(format!("Value {}", measured(*value, &point.series.unit)));
         }
         MetricData::Histogram {
             count,
@@ -1134,6 +1154,15 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    #[test]
+    fn operator_metric_times_are_utc_and_preserve_subsecond_order() {
+        assert_eq!(timestamp(1_000_000_000), "1970-01-01 00:00:01 UTC");
+        assert_eq!(
+            timestamp(1_000_000_007),
+            "1970-01-01 00:00:01.000000007 UTC"
+        );
     }
 
     #[test]
