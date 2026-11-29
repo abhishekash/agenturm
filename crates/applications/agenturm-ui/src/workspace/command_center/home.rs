@@ -424,12 +424,7 @@ fn draw_preview(frame: &mut Frame, area: Rect, entry: &Entry<'_>) {
         if let Some(command) = command(request) {
             preview_fact(&mut lines, width, "Command", &visible_text(command));
         }
-        preview_fact(
-            &mut lines,
-            width,
-            "Request",
-            &request_label(request),
-        );
+        preview_fact(&mut lines, width, "Request", &request_label(request));
         preview_fact(&mut lines, width, "Status", "Awaiting response");
     } else {
         preview_fact(&mut lines, width, "Activity", &entry.action);

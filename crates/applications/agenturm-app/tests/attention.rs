@@ -339,7 +339,7 @@ mod observability_demo {
                 NativeRequestKind::Approval,
             );
             let mut codex = vec![
-                invoice.lifecycle(1002, approval_at, "paused", Some("codex_approval_request")),
+                invoice.lifecycle(1002, approval_at, "paused", None),
                 approval.clone(),
             ];
             if matches!(scenario, Scenario::ConcurrentRequests) {
@@ -465,7 +465,7 @@ mod observability_demo {
                 &[
                     started,
                     relation,
-                    worker.lifecycle(key + 2, at, "paused", Some("kiro_interaction_pending")),
+                    worker.lifecycle(key + 2, at, "paused", None),
                     request(worker, key + 3, key + 4, at, NativeRequestKind::UserInput),
                 ],
             );

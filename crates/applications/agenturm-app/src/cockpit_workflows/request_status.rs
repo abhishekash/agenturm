@@ -1,15 +1,15 @@
 //! Refresh only the open request. This is not a pending-list reconciliation:
 //! disappearance, including from the native bridge, does not prove an answer.
 
-use super::{MAX_REQUESTS, event_position, project_requests, same_request};
+use super::{MAX_REQUESTS, event_position};
 use crate::HistoryReader;
 use agenturm_kernel::native_attention::{NativeAttentionKind, is_attention_event_id};
 use agenturm_kernel::retained_history::HistoryProjection;
 use agenturm_kernel::{
     ExtensionId, Observation, ObservationKind, ObservationPage, ObservationQuery, ReadSnapshot,
 };
-use agenturm_store::Store;
 use agenturm_store::native_attention::{NativeAttentionPending, NativeAttentionQuery};
+use agenturm_store::{Store, request_projection};
 use agenturm_ui::{RequestEntry, RequestLiveStatus, WorkResult};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,7 +67,7 @@ fn status_at_head(
         let page = store
             .query_projected_history(
                 query,
-                &HistoryProjection::WorkflowAlerts,
+                &HistoryProjection::RequestTransitions,
                 Some(turn),
                 Some(request.owner.worker.as_deref()),
             )
@@ -129,55 +129,93 @@ fn status_at_head(
                 && row.scope.turn_id == turn
         })
     };
-    let occurrence = |row: &Observation| {
-        row.event_id == request.event_id
-            && row.revision == request.revision
-            && row.observed_at_unix_ns == request.timestamp
-            && project_requests(std::slice::from_ref(row), &request.proof)
-                .first()
-                .is_some_and(|candidate| {
-                    same_request(request, candidate) && request.reason == candidate.reason
-                })
-    };
+    let mut native_id = None;
     let source_time = if let Some(kind) = bridge {
         native_occurrence(opening, kind)?.source_time_unix_ns
     } else {
         query.snapshot_id = Some(opening);
-        let original = if opening == head {
+        let original_page = if opening == head {
             current.clone()
         } else {
             scoped_page(&query)?
         };
-        if !scan(
-            original,
+        let mut original = Vec::new();
+        scan(
+            original_page,
             query.clone(),
             request.timestamp,
             &scoped_page,
-            occurrence,
-        )? {
-            return None;
-        }
+            |row| {
+                original.push(row.clone());
+                false
+            },
+        )?;
+        let exact = request_projection::pending_requests(&original)
+            .into_iter()
+            .find(|candidate| {
+                candidate.event_id == request.event_id
+                    && candidate.revision == request.revision
+                    && candidate.timestamp == request.timestamp
+                    && candidate.reason == request.reason
+                    && candidate.owner.harness_id.as_str() == request.owner.source
+                    && candidate.owner.session_id == request.owner.session
+                    && candidate.owner.worker_id == request.owner.worker
+                    && candidate.owner.turn_id == request.owner.turn
+            })?;
+        native_id = exact.request_id;
         Some(request.timestamp)
     };
 
-    let mut resume = false;
+    let mut resume: Option<(u64, String)> = None;
+    let mut answer: Option<(u64, String)> = None;
     let mut terminal: Option<(u64, String, RequestLiveStatus)> = None;
-    let mut present = false;
     if let Some(at) = source_time {
         query.snapshot_id = Some(head);
+        let mut events = Vec::new();
         scan(current, query, at, &scoped_page, |row| {
-            if bridge.is_none() && occurrence(row) {
-                present = true;
-            }
+            events.push(row.clone());
+            false
+        })?;
+        if bridge.is_none()
+            && request_projection::pending_requests(&events)
+                .iter()
+                .any(|candidate| {
+                    (candidate.event_id == request.event_id
+                        && candidate.revision == request.revision)
+                        || native_id
+                            .as_ref()
+                            .is_some_and(|id| candidate.request_id.as_ref() == Some(id))
+                })
+        {
+            return Some(RequestLiveStatus::Pending);
+        }
+        for row in &events {
             let position = (row.observed_at_unix_ns, event_position(&row.event_id));
-            if row.event_id != request.event_id
-                && (row.observed_at_unix_ns > at
+            if row.event_id == request.event_id
+                || !(row.observed_at_unix_ns > at
                     || (bridge.is_none() && position > (at, event_position(&request.event_id))))
-                && let ObservationKind::Lifecycle { state, .. } = &row.kind
             {
+                continue;
+            }
+            if let ObservationKind::PermissionDecision(decision) = &row.kind
+                && native_id
+                    .as_ref()
+                    .is_some_and(|id| decision.request_id.as_ref() == Some(id))
+                && answer
+                    .as_ref()
+                    .is_none_or(|(at, id)| position > (*at, event_position(id)))
+            {
+                answer = Some((position.0, row.event_id.clone()));
+            }
+            if let ObservationKind::Lifecycle { state, .. } = &row.kind {
                 let end = match state.as_str() {
                     "running" | "started" | "restored" => {
-                        resume = true;
+                        if resume
+                            .as_ref()
+                            .is_none_or(|(at, id)| position > (*at, event_position(id)))
+                        {
+                            resume = Some((position.0, row.event_id.clone()));
+                        }
                         None
                     }
                     "completed" | "ended" | "failed" | "interrupted" => {
@@ -194,21 +232,25 @@ fn status_at_head(
                     terminal = Some((position.0, row.event_id.clone(), end));
                 }
             }
-            false
-        })?;
+        }
     }
     if let Some((_, _, end)) = terminal {
         return Some(end);
     }
     if let Some(kind) = bridge {
-        // Session running is not a matched answer for an identified bridge
-        // request. Keep positive evidence until its own closure or turn end.
+        // Session running is not a matched answer for an identified bridge request.
         return native_occurrence(head, kind).map(|_| RequestLiveStatus::Pending);
     }
-    if resume {
+    if resume.as_ref().is_some_and(|(resumed_at, resumed_id)| {
+        native_id.is_none()
+            || answer.as_ref().is_some_and(|(answered_at, answered_id)| {
+                (*resumed_at, event_position(resumed_id))
+                    > (*answered_at, event_position(answered_id))
+            })
+    }) {
         return Some(RequestLiveStatus::Working);
     }
-    present.then_some(RequestLiveStatus::Pending)
+    answer.is_some().then_some(RequestLiveStatus::Resolved)
 }
 
 fn exact_owner(row: &Observation, request: &RequestEntry) -> bool {

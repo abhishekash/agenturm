@@ -281,6 +281,31 @@ fn standalone_harness_admits_observability_story_with_or_without_decision() {
 
     let waiting = collect("c-6e1b", 8, 8);
     assert_eq!(waiting.len(), 16);
+    let pending = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_agenturm"))
+            .args(["attention", "status", "--db"])
+            .arg(&database)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let snapshot: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(snapshot["partial"], false);
+        snapshot["pending"].as_array().unwrap().clone()
+    };
+    let requests = pending();
+    assert_eq!(requests.len(), 4);
+    for source in [FULL, OMITTED] {
+        assert!(requests.iter().any(|row| row["source_id"] == source
+            && row["event_id"] == "e-f7e8"
+            && row["reason_code"] == "native_approval_request"));
+        assert!(requests.iter().any(|row| row["source_id"] == source
+            && row["event_id"] == "e-c073"
+            && row["reason_code"] == "native_user_input_request"));
+    }
     for source in [FULL, OMITTED] {
         let event = |id| event(&waiting, source, id);
         let approval = event("e-f7e8");
@@ -349,6 +374,18 @@ fn standalone_harness_admits_observability_story_with_or_without_decision() {
     );
     let resumed = collect("c-77f3", 2, 1);
     assert_eq!(resumed.len(), 19);
+    let requests = pending();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests
+            .iter()
+            .any(|row| row["source_id"] == OMITTED && row["event_id"] == "e-f7e8")
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|row| row["source_id"] == FULL && row["event_id"] == "e-f7e8")
+    );
     assert!(waiting.iter().all(|row| resumed.contains(row)));
     let decisions: Vec<_> = resumed
         .iter()
@@ -386,6 +423,9 @@ fn standalone_harness_admits_observability_story_with_or_without_decision() {
     );
     let completed = collect("c-139a", 2, 2);
     assert_eq!(completed.len(), 23);
+    let requests = pending();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|row| row["event_id"] == "e-c073"));
     assert!(resumed.iter().all(|row| completed.contains(row)));
     for source in [FULL, OMITTED] {
         let event = |id| event(&completed, source, id);

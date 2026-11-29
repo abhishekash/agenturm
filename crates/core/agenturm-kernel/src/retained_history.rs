@@ -29,6 +29,8 @@ pub enum HistoryProjection {
     Relationships,
     /// Current exact-session native lifecycle and threshold evidence.
     WorkflowAlerts,
+    /// Latest admitted request, resolution, and lifecycle facts in the exact scope.
+    RequestTransitions,
 }
 
 impl HistoryProjection {

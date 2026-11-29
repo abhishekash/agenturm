@@ -901,8 +901,14 @@ fn status_style(row: &RecordedSession) -> Style {
 
 fn request_kind(request: &RequestEntry) -> Option<NativeRequestKind> {
     request.kind.or(match request.reason.as_str() {
-        "native_approval_request" | "codex_approval_request" | "approval" => Some(NativeRequestKind::Approval),
-        "native_user_input_request" | "codex_user_input_request" | "kiro_interaction_pending" | "input" | "user_input" => Some(NativeRequestKind::UserInput),
+        "native_approval_request" | "codex_approval_request" | "approval" => {
+            Some(NativeRequestKind::Approval)
+        }
+        "native_user_input_request"
+        | "codex_user_input_request"
+        | "kiro_interaction_pending"
+        | "input"
+        | "user_input" => Some(NativeRequestKind::UserInput),
         _ => None,
     })
 }

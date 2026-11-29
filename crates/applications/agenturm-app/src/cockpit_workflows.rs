@@ -1,4 +1,6 @@
-use agenturm_kernel::{ExtensionId, Observation, ObservationKind, ObservationQuery, ReadSnapshot};
+use agenturm_kernel::native_review::NativeRequestKind;
+use agenturm_kernel::{ExtensionId, Observation, ObservationQuery, ReadSnapshot};
+use agenturm_store::request_projection::{self, event_position};
 use agenturm_store::{
     ReviewKey, ReviewVersion as StoredReviewVersion, Store, TaskBriefUpdate, TaskDecisionInput,
     TaskDecisionKind, WorkspaceAnchor, WorkspaceLedger,
@@ -8,7 +10,6 @@ use agenturm_ui::{
     ReviewNoteEntry, ReviewVersion, TaskDecisionEntry, TaskEntry, WorkAnchor, WorkCommand,
     WorkResult,
 };
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 mod request_status;
@@ -941,14 +942,26 @@ fn pending_requests(
     owner: Option<&WorkAnchor>,
     snapshot_id: Option<ReadSnapshot>,
 ) -> Result<(Vec<RequestEntry>, bool), String> {
-    let page = store
-        .query_observations(&ObservationQuery {
-            harness_id: owner.map(|owner| owner.source.clone()),
-            session_id: owner.map(|owner| owner.session.clone()),
-            snapshot_id,
-            ..ObservationQuery::latest(WORKFLOW_EVIDENCE_LIMIT)
-        })
-        .map_err(string)?;
+    let query = ObservationQuery {
+        harness_id: owner.map(|owner| owner.source.clone()),
+        session_id: owner.map(|owner| owner.session.clone()),
+        snapshot_id,
+        ..ObservationQuery::latest(WORKFLOW_EVIDENCE_LIMIT)
+    };
+    let page = if owner.is_some() {
+        store
+            .query_projected_history(
+                &query,
+                &agenturm_kernel::retained_history::HistoryProjection::RequestTransitions,
+                None,
+                None,
+            )
+            .or_else(|_| store.query_observations(&query).map_err(string))?
+    } else {
+        // Keep the compatibility window and its coverage semantics until the
+        // ready request index can supply complete paged results.
+        store.query_observations(&query).map_err(string)?
+    };
     if snapshot_id.is_some_and(|snapshot| snapshot != page.snapshot_id) {
         return Err("The selected request history snapshot changed".into());
     }
@@ -972,6 +985,15 @@ fn pending_requests(
         return Err("Native attention history changed; refresh Workflow".into());
     }
     for request in native.pending {
+        let (kind, reason) = match request.kind {
+            agenturm_kernel::native_attention::NativeAttentionKind::ApprovalRequested => {
+                (NativeRequestKind::Approval, "native_approval_request")
+            }
+            agenturm_kernel::native_attention::NativeAttentionKind::ReplyRequested => {
+                (NativeRequestKind::UserInput, "native_user_input_request")
+            }
+            _ => continue,
+        };
         results.push(RequestEntry {
             owner: WorkAnchor {
                 source: request.scope.source_id,
@@ -983,14 +1005,8 @@ fn pending_requests(
             revision: 0,
             timestamp: request.receipt_time_unix_ns,
             command: None,
-            reason: if request.kind
-                == agenturm_kernel::native_attention::NativeAttentionKind::ApprovalRequested
-            {
-                "native_approval_request"
-            } else {
-                "native_user_input_request"
-            }
-            .into(),
+            reason: reason.into(),
+            kind: Some(kind),
             seen: false,
             proof: proof.clone(),
         });
@@ -1002,6 +1018,7 @@ fn pending_requests(
             &a.event_id,
         ))
     });
+    results.dedup_by(|left, right| same_request(left, right) && left.timestamp == right.timestamp);
     let partial = page.has_more || native.truncated || results.len() > MAX_REQUESTS;
     results.truncate(MAX_REQUESTS);
     Ok((results, partial))
@@ -1161,101 +1178,27 @@ fn mark_seen(
 }
 
 pub(super) fn project_requests(rows: &[Observation], proof: &RequestProof) -> Vec<RequestEntry> {
-    let mut latest_revisions = HashMap::new();
-    for row in rows
-        .iter()
-        .filter(|row| matches!(row.kind, ObservationKind::Lifecycle { .. }))
-    {
-        let stored = latest_revisions
-            .entry((row.harness_id.as_str(), row.event_id.as_str()))
-            .or_insert(row);
-        if row.revision > stored.revision {
-            *stored = row;
-        }
-    }
-    let mut latest_states = HashMap::new();
-    for row in latest_revisions.into_values() {
-        let Some(session) = row.identity.session_id.as_deref() else {
-            continue;
-        };
-        let key = (
-            row.harness_id.as_str(),
-            session,
-            row.identity.worker_id.as_deref(),
-            row.identity.turn_id.as_deref(),
-        );
-        let stored = latest_states.entry(key).or_insert(row);
-        if (row.observed_at_unix_ns, event_position(&row.event_id))
-            > (stored.observed_at_unix_ns, event_position(&stored.event_id))
-        {
-            *stored = row;
-        }
-    }
-    let mut results = latest_states
+    request_projection::pending_requests(rows)
         .into_iter()
-        .filter_map(|((source, session, worker, turn), row)| {
-            let ObservationKind::Lifecycle {
-                state,
-                reason_code: Some(reason),
-            } = &row.kind
-            else {
-                return None;
-            };
-            if state != "paused"
-                || !matches!(
-                    reason.as_str(),
-                    "codex_approval_request"
-                        | "codex_user_input_request"
-                        | "kiro_interaction_pending"
-                )
-            {
-                return None;
-            }
-            Some(RequestEntry {
-                owner: WorkAnchor {
-                    source: source.into(),
-                    session: session.into(),
-                    worker: worker.map(str::to_owned),
-                    turn: turn.map(str::to_owned),
-                },
-                event_id: row.event_id.clone(),
-                revision: row.revision,
-                timestamp: row.observed_at_unix_ns,
-                command: None,
-                reason: reason.clone(),
-                seen: false,
-                proof: proof.clone(),
-            })
+        .map(|row| RequestEntry {
+            owner: from_store(row.owner),
+            event_id: row.event_id,
+            revision: row.revision,
+            timestamp: row.timestamp,
+            reason: row.reason.to_owned(),
+            kind: Some(row.kind),
+            command: None,
+            seen: false,
+            proof: proof.clone(),
         })
-        .collect::<Vec<_>>();
-    results.sort_unstable_by(|a, b| {
-        (b.timestamp, &b.owner.source, &b.event_id).cmp(&(
-            a.timestamp,
-            &a.owner.source,
-            &a.event_id,
-        ))
-    });
-    results
-}
-
-fn event_position(event_id: &str) -> (&str, u64, &str) {
-    // Codex emits the rollout offset as a decimal event ID component. Use
-    // numeric order within that rollout when native timestamps are equal.
-    if event_id.starts_with("codex:")
-        && let Some((position, _)) = event_id.rsplit_once(':')
-        && let Some((rollout, offset)) = position.rsplit_once(':')
-        && let Ok(offset) = offset.parse()
-    {
-        return (rollout, offset, event_id);
-    }
-    (event_id, 0, event_id)
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::HistoryReader;
-    use agenturm_kernel::ObservationIdentity;
+    use agenturm_kernel::{ObservationIdentity, ObservationKind};
 
     fn execute(
         store: &impl crate::HistoryReader,

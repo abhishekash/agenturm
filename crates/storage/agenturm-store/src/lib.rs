@@ -28,6 +28,7 @@ mod native_codex_metadata;
 #[cfg(target_os = "linux")]
 pub mod native_outbox;
 mod private_text;
+pub mod request_projection;
 mod retention;
 mod review_ledger;
 mod session_catalog;
@@ -2230,10 +2231,10 @@ impl Store {
                 receipt_watermark,
             )?;
         }
-        let workflow_filter = if projection == Some("workflow_alerts") {
-            history_projection::WORKFLOW_ALERTS_FILTER
-        } else {
-            "1"
+        let exact_projection_filter = match projection {
+            Some("workflow_alerts") => history_projection::WORKFLOW_ALERTS_FILTER,
+            Some("request_transitions") => history_projection::REQUEST_TRANSITIONS_FILTER,
+            _ => "1",
         };
         // Keep exact scopes and keyset boundaries visible to SQLite's planner.
         // Nullable-parameter ORs prevent an indexed session seek and make an
@@ -2322,7 +2323,8 @@ impl Store {
                    WHEN 'usage' THEN json_extract(observation.kind_json,'$.kind') IN (
                        'usage','credit_usage','reported_cost','span_token_usage')
                    WHEN 'relationships' THEN json_extract(observation.kind_json,'$.kind') IN ('relationship','worker_spawn','worker_launch')
-                   WHEN 'workflow_alerts' THEN ({workflow_filter})
+                   WHEN 'workflow_alerts' THEN ({exact_projection_filter})
+                   WHEN 'request_transitions' THEN ({exact_projection_filter})
                    ELSE ?16 IS NULL
                END
                AND {cursor_filter}
