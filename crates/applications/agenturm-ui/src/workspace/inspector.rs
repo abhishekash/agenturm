@@ -181,7 +181,7 @@ pub(super) fn draw(
     let ui = &page.ui;
     let content_hint = if state.tab == Tab::Prompts {
         frame.render_widget(
-            Paragraph::new("Press Enter to open recorded prompts for this session.")
+            Paragraph::new("Prompt reader closed · Enter or P to reopen.")
                 .wrap(Wrap { trim: true }),
             body,
         );

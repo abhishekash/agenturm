@@ -23,6 +23,9 @@ mod command_center;
 mod command_center_visual_tests;
 mod inspector;
 pub(crate) mod prompt;
+mod reader;
+#[cfg(test)]
+mod reader_interaction_tests;
 mod review_visibility;
 mod view_io;
 
@@ -1024,6 +1027,7 @@ enum Change {
     ReviewCopy,
     ReviewExport(String),
     PromptPage(u64),
+    PromptText(Box<(PromptEntry, u64, PromptReceiver)>),
     WorkflowResume(Box<RequestEntry>),
     WorkflowRetry {
         authority: WorkflowNotificationAuthority,
@@ -1038,6 +1042,21 @@ enum Change {
 }
 
 impl Change {
+    fn replaceable(&self) -> bool {
+        matches!(
+            self,
+            Self::OlderSessions
+                | Self::Open(_)
+                | Self::Navigate(_)
+                | Self::SessionMode(_)
+                | Self::OlderHistory
+                | Self::LatestHistory
+                | Self::MetricHistory { .. }
+                | Self::PromptPage(_)
+                | Self::PromptText(_)
+        )
+    }
+
     fn is_work(&self) -> bool {
         matches!(
             self,
@@ -1045,13 +1064,30 @@ impl Change {
                 | Self::ReviewCopy
                 | Self::ReviewExport(_)
                 | Self::PromptPage(_)
+                | Self::PromptText(_)
                 | Self::WorkflowResume(_)
                 | Self::WorkflowRetry { .. }
         )
     }
 }
 
+#[derive(PartialEq)]
+struct RosterStamp {
+    generation: u64,
+    selected: Option<(String, String, ReadSnapshot)>,
+    show_more: bool,
+    browsing_older: bool,
+}
+
+struct WorkspaceReaders {
+    foreground: reader::Reader,
+    refresh: reader::Reader,
+}
+
 struct Workspace {
+    readers: Option<WorkspaceReaders>,
+    foreground_read: Option<(reader::Ticket, RosterStamp)>,
+    roster_refresh: Option<(reader::Ticket, RosterStamp)>,
     view_io: view_io::ViewIo,
     agents: AgentList,
     newer_sessions: VecDeque<SessionCatalog>,
@@ -1067,8 +1103,7 @@ struct Workspace {
     prompt_nav: Option<prompt::PromptNavigator>,
     prompt_cursor: Option<crate::workbench::PromptHistoryCursor>,
     prompt_retry_cursor: Option<crate::workbench::PromptHistoryCursor>,
-    prompt_read_epoch: Option<u64>,
-    prompt_read_key: Option<(String, u32)>,
+    prompt_return_inspector: Option<inspector::State>,
     deferred_prompt_read: Option<(PromptEntry, u64)>,
     redact_then_acknowledge: Option<mpsc::Sender<()>>,
     pending: Option<Change>,
@@ -1088,6 +1123,9 @@ struct Workspace {
 impl Workspace {
     fn new() -> Self {
         Self {
+            readers: None,
+            foreground_read: None,
+            roster_refresh: None,
             view_io: view_io::ViewIo::default(),
             agents: AgentList::default(),
             newer_sessions: VecDeque::new(),
@@ -1103,8 +1141,7 @@ impl Workspace {
             prompt_nav: None,
             prompt_cursor: None,
             prompt_retry_cursor: None,
-            prompt_read_epoch: None,
-            prompt_read_key: None,
+            prompt_return_inspector: None,
             deferred_prompt_read: None,
             redact_then_acknowledge: None,
             pending: None,
@@ -1128,20 +1165,154 @@ impl Workspace {
         request: WorkspaceRequest,
         change: Change,
     ) {
-        if self.pending.is_some() {
-            if matches!(self.pending, Some(Change::RefreshSessions))
-                && !matches!(change, Change::RefreshSessions)
-            {
+        if matches!(change, Change::RefreshSessions) && self.readers.is_some() {
+            self.refresh_after = Instant::now() + REFRESH_INTERVAL;
+            self.roster_refresh = self.roster_active().then(|| {
+                let stamp = self.roster_stamp();
+                let ticket = self.readers.as_ref().unwrap().refresh.submit(request);
+                (ticket, stamp)
+            });
+            return;
+        }
+        if self.pending.is_some() && !self.cancel_foreground_read() {
+            if matches!(self.pending, Some(Change::RefreshSessions)) {
                 self.deferred_request = Some((request, change));
             }
             return;
         }
-        if sender.send(request).is_ok() {
-            self.pending = Some(change);
-            self.pending_generation = Some(self.generation);
-            self.message = None;
-        } else {
+        self.roster_refresh = None;
+        if let Some(readers) = &self.readers
+            && change.replaceable()
+        {
+            self.foreground_read = Some((readers.foreground.submit(request), self.roster_stamp()));
+        } else if sender.send(request).is_err() {
             self.message = Some("History reader stopped".into());
+            return;
+        }
+        self.pending = Some(change);
+        self.pending_generation = Some(self.generation);
+        self.message = None;
+    }
+
+    fn roster_stamp(&self) -> RosterStamp {
+        RosterStamp {
+            generation: self.generation,
+            selected: self.agents.current().map(|row| {
+                (
+                    row.harness_id.clone(),
+                    row.session_id.clone(),
+                    row.snapshot_id,
+                )
+            }),
+            show_more: self.agents.show_more_selected,
+            browsing_older: self.browsing_older,
+        }
+    }
+
+    fn roster_active(&self) -> bool {
+        self.history.is_empty()
+            && self.work.is_none()
+            && self.investigation.is_none()
+            && self.prompt.is_none()
+            && self.prompt_nav.is_none()
+            && self.pending.is_none()
+            && !self.palette.is_open()
+            && !self.help.is_open()
+    }
+
+    fn cancel_foreground_read(&mut self) -> bool {
+        if self.foreground_read.take().is_none() {
+            return false;
+        }
+        self.pending = None;
+        self.pending_generation = None;
+        true
+    }
+
+    fn reconcile_reads(&mut self) {
+        if self.readers.is_none() {
+            return;
+        }
+        let stamp = self.roster_stamp();
+        if self
+            .roster_refresh
+            .as_ref()
+            .is_some_and(|(_, expected)| *expected != stamp || !self.roster_active())
+        {
+            self.roster_refresh = None;
+        }
+        if self
+            .foreground_read
+            .as_ref()
+            .is_some_and(|(_, expected)| *expected != stamp)
+        {
+            self.cancel_foreground_read();
+        }
+    }
+
+    fn poll_readers(&mut self) -> bool {
+        let Some(readers) = &self.readers else {
+            return false;
+        };
+        let foreground = readers.foreground.completed();
+        let refresh = readers.refresh.completed();
+        self.reconcile_reads();
+        let foreground = foreground.is_some_and(|result| self.accept_read(result));
+        let refresh = refresh.is_some_and(|result| self.accept_refresh(result));
+        foreground || refresh
+    }
+
+    fn accept_read(&mut self, completion: reader::Completion) -> bool {
+        if !self
+            .foreground_read
+            .as_ref()
+            .is_some_and(|(ticket, expected)| {
+                Arc::ptr_eq(&ticket.0, &completion.cancelled) && *expected == self.roster_stamp()
+            })
+        {
+            return false;
+        }
+        self.foreground_read = None;
+        self.finish(completion.result);
+        true
+    }
+
+    fn accept_refresh(&mut self, completion: reader::Completion) -> bool {
+        if !self.roster_active()
+            || !self
+                .roster_refresh
+                .as_ref()
+                .is_some_and(|(ticket, expected)| {
+                    Arc::ptr_eq(&ticket.0, &completion.cancelled)
+                        && *expected == self.roster_stamp()
+                })
+        {
+            return false;
+        }
+        self.roster_refresh = None;
+        self.finish_refresh(completion.result);
+        true
+    }
+
+    fn finish_refresh(&mut self, result: Result<WorkspaceResponse, String>) {
+        self.refresh_after = Instant::now() + REFRESH_INTERVAL;
+        match result {
+            Ok(WorkspaceResponse::Sessions(catalog)) => {
+                self.refresh_after = Instant::now()
+                    + self
+                        .initial_sessions_refresh
+                        .interval_after_response(catalog.sessions.is_empty());
+                if self.agents.update(catalog) {
+                    self.message = Some(
+                        "The selected session left this page · kept the nearest recorded row"
+                            .into(),
+                    );
+                }
+                self.browsing_older = false;
+                self.newer_sessions.clear();
+            }
+            Err(error) => self.message = Some(error),
+            _ => self.message = Some("History reader returned an unexpected response".into()),
         }
     }
 
@@ -1172,11 +1343,15 @@ impl Workspace {
             return;
         }
         match (change, result) {
+            (Change::RefreshSessions, result) => self.finish_refresh(result),
+            (Change::PromptText(read), result) => self.finish_prompt_text(*read, result),
+            (Change::PromptPage(_), Err(error)) => {
+                if let Some(nav) = &mut self.prompt_nav {
+                    nav.fail(error);
+                }
+            }
             (_, Err(error)) => {
                 self.prompt_receiver = None;
-                if let Some(nav) = &mut self.prompt_nav {
-                    nav.fail(error.clone());
-                }
                 if let Some(form) = &mut self.view_io.review_form {
                     form.message = Some(error.clone());
                 }
@@ -1199,20 +1374,6 @@ impl Workspace {
                 } else {
                     "Internal review metadata hidden".into()
                 });
-            }
-            (Change::RefreshSessions, Ok(WorkspaceResponse::Sessions(catalog))) => {
-                self.refresh_after = Instant::now()
-                    + self
-                        .initial_sessions_refresh
-                        .interval_after_response(catalog.sessions.is_empty());
-                if self.agents.update(catalog) {
-                    self.message = Some(
-                        "The selected session left this page · kept the nearest recorded row"
-                            .into(),
-                    );
-                }
-                self.browsing_older = false;
-                self.newer_sessions.clear();
             }
             (Change::OlderSessions, Ok(WorkspaceResponse::Sessions(catalog))) => {
                 if let Some(previous) = self.agents.catalog.take() {
@@ -1456,7 +1617,6 @@ impl Workspace {
                     "This reader did not supply prompt capability or retained-page facts",
                 );
                 self.prompt_nav = Some(nav);
-                self.prompt_read_epoch = None;
                 self.work = None;
                 self.message = None;
             }
@@ -1476,8 +1636,27 @@ impl Workspace {
             (
                 Change::PromptPage(token),
                 Ok(WorkspaceResponse::Work(WorkResult::PromptHistory(page))),
+            ) => self.accept_prompt_page(token, page),
+            (
+                Change::PromptPage(token),
+                Ok(WorkspaceResponse::Work(WorkResult::Prompts(entries))),
             ) => {
-                self.accept_prompt_page(token, page);
+                if let Some(nav) = &mut self.prompt_nav {
+                    nav.set_capture(prompt::PromptCapture::MetadataOnly);
+                    nav.accept_page(
+                        token,
+                        entries.iter().map(prompt::PromptRequest::from).collect(),
+                        prompt::PromptPageMeta::default(),
+                    );
+                    nav.unavailable(
+                        "This reader did not supply prompt capability or retained-page facts",
+                    );
+                }
+            }
+            (Change::PromptPage(_), Ok(_)) => {
+                if let Some(nav) = &mut self.prompt_nav {
+                    nav.fail("Prompt reader returned an unexpected page");
+                }
             }
             (Change::Work(target), Ok(WorkspaceResponse::Work(data))) => {
                 if let Some(work) = &mut self.work {
@@ -1516,11 +1695,7 @@ impl Workspace {
     }
 
     fn open(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, selection: HistorySelection) {
-        if self.prompt_nav.is_some() {
-            self.prompt_nav = None;
-            self.prompt_read_epoch = None;
-            self.prompt_read_key = None;
-        }
+        self.close_prompts();
         if let HistorySelection::Session(_, view) = &selection
             && inspector::Tab::from_view(*view).is_some()
         {
@@ -1536,9 +1711,7 @@ impl Workspace {
     }
 
     fn navigate(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, destination: Destination) {
-        self.prompt_nav = None;
-        self.prompt_read_epoch = None;
-        self.prompt_read_key = None;
+        self.close_prompts();
         let selected_agent = match self.history.last().map(|view| &view.selection) {
             Some(HistorySelection::Session(session, _)) => Some(session.clone()),
             Some(HistorySelection::ReviewEdits(session)) => Some(session.as_ref().clone()),
@@ -1627,23 +1800,53 @@ impl Workspace {
         }
     }
 
-    /// Enters the prompt navigator for the exact inspector session. This is the
-    /// hook UI-04 owns: the shell supplies the exact anchor and does not read
-    /// captured text itself.
-    fn open_inspector_prompts(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
-        if self.pending.is_some() {
+    fn open_prompts(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, anchor: WorkAnchor) {
+        if self.pending.is_some() && self.foreground_read.is_none() {
             return;
         }
-        let Some((session, _)) = self.inspector_session() else {
-            return;
-        };
-        let anchor = WorkAnchor::from(&session);
+        if self.prompt_nav.is_none() {
+            self.prompt_return_inspector = Some(self.inspector);
+        }
         self.inspector.tab = inspector::Tab::Prompts;
+        self.deferred_prompt_read = None;
+        self.prompt_cursor = None;
+        self.prompt_retry_cursor = None;
+        let mut nav = prompt::PromptNavigator::new(prompt::PromptScope::session(
+            &anchor,
+            prompt::PromptCapture::Unknown,
+        ));
+        nav.open_direct();
+        let token = nav.begin_load();
+        self.prompt_nav = Some(nav);
         self.request(
             sender,
-            WorkspaceRequest::Work(WorkCommand::Prompts(anchor.clone())),
-            Change::Work(Some(anchor)),
+            WorkspaceRequest::Work(WorkCommand::Prompts(anchor)),
+            Change::PromptPage(token),
         );
+    }
+
+    fn close_prompts(&mut self) {
+        if self.prompt_nav.take().is_none() {
+            return;
+        }
+        if matches!(
+            self.pending,
+            Some(Change::PromptPage(_) | Change::PromptText(_))
+        ) {
+            self.cancel_foreground_read();
+        }
+        if let Some(previous) = self.prompt_return_inspector.take() {
+            self.inspector = previous;
+        }
+        self.deferred_prompt_read = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.message = None;
+    }
+
+    fn open_inspector_prompts(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
+        if let Some((session, _)) = self.inspector_session() {
+            self.open_prompts(sender, WorkAnchor::from(&session));
+        }
     }
 
     fn enter_inspector(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
@@ -1662,7 +1865,7 @@ impl Workspace {
         let Some((session, current)) = self.inspector_session() else {
             return;
         };
-        if self.pending.is_some() {
+        if self.pending.is_some() && self.foreground_read.is_none() {
             return;
         }
         let next = if forward {
@@ -1670,8 +1873,15 @@ impl Workspace {
         } else {
             self.inspector.tab.previous()
         };
+        if next == inspector::Tab::Prompts {
+            self.inspector.tab = next;
+            self.inspector.tabs_focused = true;
+            self.open_prompts(sender, WorkAnchor::from(&session));
+            return;
+        }
+        self.cancel_foreground_read();
         self.inspector.tab = next;
-        self.inspector.tabs_focused = focus_tabs || next == inspector::Tab::Prompts;
+        self.inspector.tabs_focused = focus_tabs;
         self.message = None;
         match next.view() {
             Some(view) if view != current => {
@@ -1703,11 +1913,7 @@ impl Workspace {
                 }
                 self.select_session_mode(sender, session, view);
             }
-            Some(_) => {}
-            None => {
-                self.message =
-                    Some("Prompts · Enter or Down opens the recorded request navigator".into());
-            }
+            _ => {}
         }
     }
 
@@ -1821,6 +2027,9 @@ impl Workspace {
 
     fn toggle_pause(&mut self) {
         self.agents.paused = !self.agents.paused;
+        if self.agents.paused {
+            self.roster_refresh = None;
+        }
         self.message = Some(
             if self.agents.paused {
                 "Auto-refresh paused"
@@ -1849,18 +2058,6 @@ impl Workspace {
         key: event::KeyEvent,
     ) -> bool {
         let code = keymap::plain(key).unwrap_or(KeyCode::Null);
-        // Clear the previous body before replacing it or leaving the reader.
-        let main_navigation = code == KeyCode::Char('m')
-            && self.prompt_nav.as_ref().is_some_and(|nav| {
-                nav.scope().worker.is_some() && nav.scope().main_session.is_some()
-            });
-        if matches!(
-            code,
-            KeyCode::Left | KeyCode::Esc | KeyCode::Char('[' | ']' | 'l')
-        ) || main_navigation
-        {
-            self.redact_prompt_nav(false);
-        }
         let Some(nav) = &mut self.prompt_nav else {
             return false;
         };
@@ -1872,19 +2069,13 @@ impl Workspace {
             }
             prompt::PromptInput::ReaderClosed => {
                 self.deferred_prompt_read = None;
-                self.prompt_read_epoch = None;
-                self.prompt_read_key = None;
-                self.prompt_receiver = None;
+                if matches!(self.pending, Some(Change::PromptText(_))) {
+                    self.cancel_foreground_read();
+                }
                 true
             }
             prompt::PromptInput::Back => {
-                self.deferred_prompt_read = None;
-                self.prompt_nav = None;
-                self.prompt_read_epoch = None;
-                self.prompt_read_key = None;
-                self.prompt_receiver = None;
-                self.generation = self.generation.wrapping_add(1);
-                self.message = Some("Prompts section · Esc returns to the roster".into());
+                self.close_prompts();
                 true
             }
             prompt::PromptInput::LoadEarlier => {
@@ -1909,34 +2100,12 @@ impl Workspace {
                     }
                     return true;
                 }
-                self.prompt_nav = None;
-                self.request(
-                    sender,
-                    WorkspaceRequest::Work(WorkCommand::Prompts(anchor.clone())),
-                    Change::Work(Some(anchor)),
-                );
+                self.open_prompts(sender, anchor);
                 true
             }
-            prompt::PromptInput::Read {
-                entry,
-                original,
-                epoch,
-            } => {
-                if self.pending.is_some() {
-                    self.deferred_prompt_read = Some((entry, epoch));
-                    return true;
-                }
-                let key = (entry.event_id.clone(), entry.revision);
-                let (delivery, receiver) = prompt_channel(PromptKind::User);
-                self.request(
-                    sender,
-                    WorkspaceRequest::Work(WorkCommand::RevealPrompt(Box::new(entry), delivery)),
-                    Change::Work(None),
-                );
-                self.prompt_receiver = Some(receiver);
-                self.prompt_read_epoch = Some(epoch);
-                self.prompt_read_key = Some(key);
-                let _ = original;
+            prompt::PromptInput::Read { entry, epoch, .. } => {
+                self.deferred_prompt_read = Some((entry, epoch));
+                self.start_deferred_prompt_read(sender);
                 true
             }
         }
@@ -1989,26 +2158,61 @@ impl Workspace {
     }
 
     fn start_deferred_prompt_read(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
+        if self.pending.is_some() && self.foreground_read.is_none() {
+            return;
+        }
         let Some((entry, epoch)) = self.deferred_prompt_read.take() else {
             return;
         };
-        let key = (entry.event_id.clone(), entry.revision);
         if !self
             .prompt_nav
             .as_ref()
-            .is_some_and(|nav| nav.pending_identity(epoch, &key))
+            .is_some_and(|nav| nav.pending_entry(epoch, &entry))
         {
             return;
         }
         let (delivery, receiver) = prompt_channel(PromptKind::User);
         self.request(
             sender,
-            WorkspaceRequest::Work(WorkCommand::RevealPrompt(Box::new(entry), delivery)),
-            Change::Work(None),
+            WorkspaceRequest::Work(WorkCommand::RevealPrompt(Box::new(entry.clone()), delivery)),
+            Change::PromptText(Box::new((entry, epoch, receiver))),
         );
-        self.prompt_receiver = Some(receiver);
-        self.prompt_read_epoch = Some(epoch);
-        self.prompt_read_key = Some(key);
+    }
+
+    fn finish_prompt_text(
+        &mut self,
+        (entry, epoch, receiver): (PromptEntry, u64, PromptReceiver),
+        result: Result<WorkspaceResponse, String>,
+    ) {
+        let Some(nav) = &mut self.prompt_nav else {
+            return;
+        };
+        if !nav.pending_entry(epoch, &entry) {
+            return;
+        }
+        let text = result.and_then(|response| {
+            if !matches!(response, WorkspaceResponse::Work(WorkResult::Status(_))) {
+                return Err("Prompt reader returned an unexpected response".into());
+            }
+            let bytes = receiver
+                .frames
+                .try_recv()
+                .map_err(|_| "Prompt text is unavailable")?;
+            serde_json::from_slice::<String>(&bytes)
+                .map_err(|_| "Invalid prompt text delivery".into())
+        });
+        match text {
+            Ok(text) => {
+                nav.accept_reader(
+                    epoch,
+                    (entry.event_id, entry.revision),
+                    text,
+                    receiver,
+                    Instant::now(),
+                );
+            }
+            Err(reason) => nav.fail_read(reason),
+        }
     }
 
     fn load_prompt_page(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, older: bool) {
@@ -2199,6 +2403,16 @@ impl Workspace {
     }
 
     fn key(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, key: event::KeyEvent) -> bool {
+        let quit = self.dispatch_key(sender, key);
+        self.reconcile_reads();
+        quit
+    }
+
+    fn dispatch_key(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        key: event::KeyEvent,
+    ) -> bool {
         if keymap::interrupt(key) {
             if self.focus().prompt_reader() || self.help.is_open() || self.palette.is_open() {
                 return true;
@@ -2929,11 +3143,7 @@ impl Workspace {
         {
             if matches!(mode, SessionView::Overview) {
                 let anchor = WorkAnchor::from(session);
-                self.request(
-                    sender,
-                    WorkspaceRequest::Work(WorkCommand::Prompts(anchor.clone())),
-                    Change::Work(Some(anchor)),
-                );
+                self.open_prompts(sender, anchor);
             } else {
                 let session = session.clone();
                 self.select_session_mode(sender, session, SessionView::Overview);
@@ -2998,9 +3208,6 @@ impl Workspace {
             }
             KeyCode::Char('p') => self.toggle_pause(),
             KeyCode::Char('b' | 'P') => {
-                if code == KeyCode::Char('P') {
-                    self.inspector.tab = inspector::Tab::Prompts;
-                }
                 let target = match &view.selection {
                     HistorySelection::Session(session, _) => Some(WorkAnchor::from(session)),
                     HistorySelection::Turn(turn) => Some(WorkAnchor {
@@ -3020,17 +3227,14 @@ impl Workspace {
                     | HistorySelection::McpTraces { .. }
                     | HistorySelection::ReviewEdits(_) => None,
                 };
-                let command = if code == KeyCode::Char('b') {
-                    Some(WorkCommand::Tasks(None))
-                } else {
-                    target.clone().map(WorkCommand::Prompts)
-                };
-                if let Some(command) = command {
+                if code == KeyCode::Char('b') {
                     self.request(
                         sender,
-                        WorkspaceRequest::Work(command),
+                        WorkspaceRequest::Work(WorkCommand::Tasks(None)),
                         Change::Work(target),
                     );
+                } else if let Some(anchor) = target {
+                    self.open_prompts(sender, anchor);
                 }
             }
             KeyCode::Char('y') if view.page.reviewing() => {
@@ -3495,9 +3699,7 @@ impl Workspace {
                     scope.turn.as_deref().unwrap_or("all recorded turns"),
                 ));
                 current.push(format!("Prompt status · {}", nav.status_line()));
-                current.push(
-                    "Prompt Escape order: chooser → reader → Prompts section → roster".into(),
-                );
+                current.push("Esc returns to the previous view · ← opens the request list".into());
             }
             if view.page.ui.in_turn {
                 current.push("Recorded turn scope · Esc returns to the containing page".into());
@@ -4246,6 +4448,9 @@ impl Workspace {
         }
         match key {
             KeyCode::Char('q') => return true,
+            KeyCode::Esc if self.cancel_foreground_read() => {
+                self.message = None;
+            }
             KeyCode::Down | KeyCode::Char('j') => self.agents.move_selection(true),
             KeyCode::Up | KeyCode::Char('k') => self.agents.move_selection(false),
             KeyCode::Char('/') => self.agents.editing = true,
@@ -4315,11 +4520,7 @@ impl Workspace {
             KeyCode::Char('P') => {
                 if let Some(session) = self.agents.current() {
                     let anchor = WorkAnchor::from(session);
-                    self.request(
-                        sender,
-                        WorkspaceRequest::Work(WorkCommand::Prompts(anchor.clone())),
-                        Change::Work(Some(anchor)),
-                    );
+                    self.open_prompts(sender, anchor);
                 }
             }
             KeyCode::Char('H') => self.request(
@@ -4424,7 +4625,32 @@ fn load_workspace_requests(
 /// Signal cancellation on terminal exit before waiting for the loader.
 /// Long-running readers can observe the shared flag during a request.
 pub fn run_workspace_with_stop(
+    load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
+    stop: Arc<AtomicBool>,
+) -> io::Result<()> {
+    run_workspace_internal(load, None, stop)
+}
+
+type ReadLoader<'a> = Box<
+    dyn FnMut(WorkspaceRequest, Arc<AtomicBool>) -> Result<WorkspaceResponse, String> + Send + 'a,
+>;
+
+/// Run with independent connections for foreground reads and background roster
+/// refresh. The read callbacks receive a request-local cancellation flag that
+/// is set on replacement, navigation away or terminal exit. All other
+/// commands stay on the ordered `load` path.
+pub fn run_workspace_with_readers(
+    load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
+    read: impl FnMut(WorkspaceRequest, Arc<AtomicBool>) -> Result<WorkspaceResponse, String> + Send,
+    refresh: impl FnMut(WorkspaceRequest, Arc<AtomicBool>) -> Result<WorkspaceResponse, String> + Send,
+    stop: Arc<AtomicBool>,
+) -> io::Result<()> {
+    run_workspace_internal(load, Some((Box::new(read), Box::new(refresh))), stop)
+}
+
+fn run_workspace_internal(
     mut load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
+    readers: Option<(ReadLoader<'_>, ReadLoader<'_>)>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
     let review_preferences = review_visibility::path();
@@ -4444,9 +4670,14 @@ pub fn run_workspace_with_stop(
                 request => load(request),
             });
         });
+        let readers = readers.map(|(read, refresh)| WorkspaceReaders {
+            foreground: reader::Reader::spawn(scope, read),
+            refresh: reader::Reader::spawn(scope, refresh),
+        });
         let stop_on_exit = StopWorkspaceLoader(&stop);
         let terminal_result = ratatui::run(|terminal| {
             let mut workspace = Workspace::new();
+            workspace.readers = readers;
             workspace.include_reviews = include_reviews;
             let mut appearance = theme::Picker::new();
             let mut dirty = true;
@@ -4461,40 +4692,15 @@ pub fn run_workspace_with_stop(
                         .take()
                         .expect("prompt delivery arrived");
                     if let Ok(text) = serde_json::from_slice::<String>(&bytes) {
-                        if let (Some(navigator), Some(epoch), Some(key)) = (
-                            &mut workspace.prompt_nav,
-                            workspace.prompt_read_epoch,
-                            workspace.prompt_read_key.clone(),
-                        ) {
-                            match navigator.accept_reader(
-                                epoch,
-                                key,
-                                text,
-                                receiver,
-                                Instant::now(),
-                            ) {
-                                prompt::PromptAccepted::Accepted => {}
-                                prompt::PromptAccepted::Late(_) => {
-                                    workspace.message =
-                                        Some("Discarded a late prompt delivery".into());
-                                }
-                            }
-                            workspace.prompt_read_epoch = None;
-                            workspace.prompt_read_key = None;
-                        } else {
-                            workspace.prompt =
-                                Some(PromptScreen::new(text, receiver, Instant::now()));
-                        }
+                        workspace.prompt = Some(PromptScreen::new(text, receiver, Instant::now()));
                     } else {
                         workspace.message = Some("Invalid private content delivery".into());
                     }
                     dirty = true;
                 }
+                dirty |= workspace.poll_readers();
                 if let Ok(result) = results.try_recv() {
                     workspace.finish(result);
-                    if workspace.pending.is_none() {
-                        workspace.start_deferred_prompt_read(&request);
-                    }
                     if let Some((next, change)) = workspace.deferred_request.take() {
                         workspace.request(&request, next, change);
                     }
@@ -4505,6 +4711,7 @@ pub fn run_workspace_with_stop(
                     }
                     dirty = true;
                 }
+                workspace.start_deferred_prompt_read(&request);
                 if workspace.pending.is_none()
                     && !workspace.agents.paused
                     && Instant::now() >= workspace.refresh_after
@@ -4521,10 +4728,8 @@ pub fn run_workspace_with_stop(
                     );
                     dirty = true;
                 }
-                if workspace.history.is_empty()
-                    && workspace.work.is_none()
-                    && workspace.investigation.is_none()
-                    && workspace.pending.is_none()
+                if workspace.roster_active()
+                    && workspace.roster_refresh.is_none()
                     && !workspace.browsing_older
                     && !workspace.agents.paused
                     && Instant::now() >= workspace.refresh_after
@@ -4580,7 +4785,16 @@ pub fn run_workspace_with_stop(
                 }
                 // A completed loader request cannot wake crossterm. Check soon
                 // after dispatch, then back off while a slow read is running.
-                let wait = if workspace.pending.is_some() || workspace.prompt_receiver.is_some() {
+                let wait = if workspace
+                    .prompt_nav
+                    .as_ref()
+                    .is_some_and(|nav| nav.read_pending())
+                {
+                    Duration::from_millis(8)
+                } else if workspace.pending.is_some()
+                    || workspace.prompt_receiver.is_some()
+                    || workspace.roster_refresh.is_some()
+                {
                     result_poll
                 } else {
                     idle_poll
@@ -4607,6 +4821,8 @@ pub fn run_workspace_with_stop(
                             }
                             if quit {
                                 stop.store(true, Ordering::Release);
+                                workspace.roster_refresh = None;
+                                workspace.cancel_foreground_read();
                                 // Keep the proof fence until a flushed non-private
                                 // frame replaces the modal, including q and Ctrl-C.
                                 let redacted = workspace.dismiss_prompt();
@@ -5270,7 +5486,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
     draw_agents(
         frame,
         &mut workspace.agents,
-        workspace.pending.is_some(),
+        workspace.pending.is_some() || workspace.roster_refresh.is_some(),
         message.as_deref(),
     );
 }
@@ -5354,7 +5570,12 @@ mod tests {
         assert_eq!(refresh.interval_after_response(true), REFRESH_INTERVAL);
     }
 
-    fn session(source: &str, id: &str, state: &str, parent: Option<&str>) -> RecordedSession {
+    pub(super) fn session(
+        source: &str,
+        id: &str,
+        state: &str,
+        parent: Option<&str>,
+    ) -> RecordedSession {
         RecordedSession {
             harness_id: source.into(),
             session_id: id.into(),
@@ -5382,7 +5603,7 @@ mod tests {
         }
     }
 
-    fn catalog(sessions: Vec<RecordedSession>) -> SessionCatalog {
+    pub(super) fn catalog(sessions: Vec<RecordedSession>) -> SessionCatalog {
         SessionCatalog {
             sessions,
             older: None,
@@ -5402,7 +5623,7 @@ mod tests {
         }
     }
 
-    fn session_history_page(titles: &[&str]) -> HistoryPage {
+    pub(super) fn session_history_page(titles: &[&str]) -> HistoryPage {
         let panes = titles
             .iter()
             .enumerate()
@@ -5452,7 +5673,7 @@ mod tests {
         }
     }
 
-    fn press(
+    pub(super) fn press(
         workspace: &mut Workspace,
         sender: &mpsc::Sender<WorkspaceRequest>,
         code: KeyCode,
@@ -6930,13 +7151,11 @@ mod tests {
             })
         ));
         workspace.finish(Ok(WorkspaceResponse::History(empty_history_page())));
-        // `m` cycles sections while keeping the tab strip focused; Prompts is
-        // an entry point, so Enter/Down opens the UI-04 navigator.
+        // Choosing Prompts starts its read without an extra Enter.
         assert_eq!(workspace.inspector.tab, inspector::Tab::Overview);
         assert!(!press(&mut workspace, &sender, KeyCode::Char('m')));
         assert_eq!(workspace.inspector.tab, inspector::Tab::Prompts);
-        assert!(requests.try_recv().is_err());
-        assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+        assert_eq!(workspace.focus(), keymap::Focus::PromptReader);
         assert!(
             matches!(requests.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::Prompts(owner))) if owner.source == "harness.pi" && owner.session == "selected")
         );
@@ -7010,7 +7229,18 @@ mod tests {
         ] {
             press(&mut workspace, &sender, KeyCode::Right);
             assert_eq!(workspace.inspector.tab, tab);
-            assert!(requests.try_recv().is_err());
+            if tab == inspector::Tab::Prompts {
+                assert!(matches!(
+                    requests.try_recv(),
+                    Ok(WorkspaceRequest::Work(WorkCommand::Prompts(_)))
+                ));
+                workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::PromptHistory(
+                    prompt_page(WorkAnchor::from(&row)),
+                ))));
+                press(&mut workspace, &sender, KeyCode::Esc);
+            } else {
+                assert!(requests.try_recv().is_err());
+            }
             if let Some(mode) = tab.view() {
                 assert!(matches!(&workspace.history[0].selection,
                     HistorySelection::Session(selected, view) if selected == &row && *view == mode));
@@ -8909,12 +9139,10 @@ mod tests {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
 
-        // Right selects Prompts without loading; Down enters the UI-04
-        // navigator; Esc returns to the same tab strip.
+        // Choosing Prompts opens the reader; Esc returns to the tab strip.
         assert!(!press(&mut workspace, &sender, KeyCode::Right));
         assert_eq!(workspace.inspector.tab, inspector::Tab::Prompts);
-        assert!(requests.try_recv().is_err());
-        assert!(!press(&mut workspace, &sender, KeyCode::Down));
+        assert_eq!(workspace.focus(), keymap::Focus::PromptReader);
         assert!(
             matches!(requests.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::Prompts(owner))) if owner.session == "selected")
         );
@@ -9269,7 +9497,7 @@ mod tests {
             Ok(WorkspaceRequest::Work(WorkCommand::RevealPrompt(entry, _)))
                 if entry.event_id == "prompt-event"
         ));
-        assert!(workspace.prompt_read_epoch.is_some());
+        assert!(matches!(workspace.pending, Some(Change::PromptText(_))));
     }
 
     #[test]
@@ -9355,15 +9583,12 @@ mod tests {
             Ok(WorkspaceRequest::Work(WorkCommand::RevealPrompt(entry, _)))
                 if entry.event_id == "event-1"
         ));
-        assert!(workspace.prompt_read_epoch.is_some());
+        assert!(matches!(workspace.pending, Some(Change::PromptText(_))));
         let rendered = workspace_text(&mut workspace, 120, 32);
         assert!(rendered.contains("Loading prompt"), "{rendered}");
         assert!(!rendered.contains("Source  harness.codex"), "{rendered}");
         assert!(!rendered.contains("turn-1"), "{rendered}");
-        // Reader focus owns the first Escape (closing the pending read); the
-        // navigator owns the next one and leaves the Prompts section.
-        assert!(!press(&mut workspace, &sender, KeyCode::Esc));
-        assert!(workspace.prompt_nav.is_some());
+        // A single Escape closes the direct reader, even while it is pending.
         assert!(!press(&mut workspace, &sender, KeyCode::Esc));
         assert!(workspace.prompt_nav.is_none());
         assert!(matches!(
@@ -9500,7 +9725,7 @@ mod tests {
         }
     }
 
-    fn prompt_page(anchor: WorkAnchor) -> crate::workbench::PromptHistoryPage {
+    pub(super) fn prompt_page(anchor: WorkAnchor) -> crate::workbench::PromptHistoryPage {
         crate::workbench::PromptHistoryPage {
             entries: vec![PromptEntry {
                 anchor: WorkAnchor {
@@ -9522,7 +9747,7 @@ mod tests {
         }
     }
 
-    fn workspace_text(workspace: &mut Workspace, width: u16, height: u16) -> String {
+    pub(super) fn workspace_text(workspace: &mut Workspace, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| draw_workspace(frame, workspace))
@@ -9537,7 +9762,11 @@ mod tests {
             worker: None,
             turn: None,
         };
-        let page = prompt_page(anchor.clone());
+        let mut page = prompt_page(anchor.clone());
+        let mut older = page.entries[0].clone();
+        older.event_id = "older-prompt".into();
+        older.timestamp = 0;
+        page.entries.push(older);
         let mut nav = prompt::PromptNavigator::new(prompt::PromptScope::session(
             &anchor,
             prompt::PromptCapture::Enabled,
@@ -9744,9 +9973,6 @@ mod tests {
             for (width, height) in [(120, 32), (80, 24), (60, 18)] {
                 assert!(workspace_text(&mut workspace, width, height).contains("Request"));
             }
-            // The first Escape returns from the automatically opened prompt;
-            // the second leaves Prompts.
-            press(&mut workspace, &sender, KeyCode::Esc);
             press(&mut workspace, &sender, KeyCode::Esc);
             assert!(workspace.prompt_nav.is_none());
             assert_eq!(workspace.history.len(), usize::from(from_turn));

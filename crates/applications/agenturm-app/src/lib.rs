@@ -1801,16 +1801,8 @@ pub fn execute_cockpit_with_extensions(
     db: Option<&std::path::Path>,
     extensions: ResolvedExtensionCatalog,
 ) -> Result<(), String> {
-    if let Some(db) = db {
-        return execute_inspect_ui(&InspectOptions {
-            db: db.to_path_buf(),
-            extensions,
-        });
-    }
-    let mut startup = None;
-    let mut app = AgenturmApp::default_composition();
     #[cfg(target_os = "linux")]
-    let extensions = if extensions.extensions.is_empty() {
+    let extensions = if db.is_none() && extensions.extensions.is_empty() {
         default_cockpit_extensions(
             std::env::var_os("XDG_CONFIG_HOME").as_deref(),
             std::env::var_os("HOME").as_deref(),
@@ -1818,53 +1810,72 @@ pub fn execute_cockpit_with_extensions(
     } else {
         extensions
     };
+    let mut app = AgenturmApp::default_composition();
     install_process_extensions(&mut app, &extensions)?;
-    let mut store = None;
-    let ui_stop = Arc::new(AtomicBool::new(false));
-    let loader_stop = Arc::clone(&ui_stop);
-    agenturm_ui::run_workspace_with_stop(
-        move |request| {
-            if startup.is_none() {
-                startup = Some(cockpit_startup::prepare_cockpit_store(None)?);
+    // Report an invalid explicit archive before entering the terminal, and
+    // let the refresh worker reuse that read-only connection.
+    let archive = db
+        .map(Store::open_read_only)
+        .transpose()
+        .map_err(|error| format!("open store failed: {error}"))?;
+    // Share startup and source authority, not a connection or a loader queue.
+    let startup = std::sync::OnceLock::new();
+    let open = || {
+        startup
+            .get_or_init(|| cockpit_startup::prepare_cockpit_store(db))
+            .as_ref()
+            .map_err(Clone::clone)
+    };
+    let lane = |mut app: AgenturmApp, mut store: Option<Store>| {
+        move |request: WorkspaceRequest, cancel: Arc<AtomicBool>| {
+            let startup = open()?;
+            if cancel.load(Ordering::Acquire) {
+                return Err("History read cancelled".into());
             }
-            let startup = startup.as_ref().expect("cockpit store prepared");
+            let request = match request {
+                WorkspaceRequest::Work(command)
+                    if cockpit_workflows::is_prompt_command(&command) =>
+                {
+                    return startup.prompt(command).map(WorkspaceResponse::Work);
+                }
+                request => request,
+            };
             if store.is_none() {
                 store = Some(
                     Store::open_read_only(&startup.db)
                         .map_err(|error| format!("Open history failed: {error}"))?,
                 );
             }
-            let store = store.as_ref().expect("history opened");
-            match request {
-                WorkspaceRequest::Work(command)
-                    if cockpit_workflows::is_prompt_command(&command) =>
-                {
-                    startup.prompt(command).map(WorkspaceResponse::Work)
-                }
-                request => {
-                    let native_sources = matches!(
-                        request,
-                        WorkspaceRequest::Sessions(_) | WorkspaceRequest::History { .. }
-                    )
-                    .then(|| {
-                        startup
-                            .source_authority()
-                            .or_else(|| native_session_context::configured_sources(&startup.db))
-                    })
-                    .flatten();
-                    workspace_response_with_sources(
-                        &mut app,
-                        store,
-                        &startup.db,
-                        request,
-                        || startup.notice(),
-                        native_sources.as_ref(),
-                        &loader_stop,
-                    )
-                }
-            }
-        },
-        ui_stop,
+            let native_sources = matches!(
+                request,
+                WorkspaceRequest::Sessions(_) | WorkspaceRequest::History { .. }
+            )
+            .then(|| {
+                startup
+                    .source_authority()
+                    .or_else(|| native_session_context::configured_sources(&startup.db))
+            })
+            .flatten();
+            workspace_response_with_sources(
+                &mut app,
+                store.as_ref().expect("history opened"),
+                &startup.db,
+                request,
+                || startup.notice(),
+                native_sources.as_ref(),
+                &cancel,
+            )
+        }
+    };
+    let ui_stop = Arc::new(AtomicBool::new(false));
+    let mut commands = lane(AgenturmApp::default_composition(), None);
+    let foreground = lane(app, None);
+    let refresh = lane(AgenturmApp::default_composition(), archive);
+    agenturm_ui::run_workspace_with_readers(
+        |request| commands(request, Arc::clone(&ui_stop)),
+        foreground,
+        refresh,
+        Arc::clone(&ui_stop),
     )
     .map_err(|error| error.to_string())
 }
