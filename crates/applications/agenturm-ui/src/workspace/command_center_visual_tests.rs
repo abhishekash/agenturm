@@ -33,6 +33,8 @@ fn task(id: &str, title: &str, state: &str, project: &str, minutes: u64) -> Reco
             retained_observations: 1,
         },
         reviewed: false,
+        review_status_known: true,
+        pending_status_known: true,
         history_identity: None,
         pending_requests: Vec::new(),
     }
@@ -164,6 +166,284 @@ fn fixture() -> AgentList {
     agents
 }
 
+fn long_catalog(len: usize) -> SessionCatalog {
+    let sessions = (0..len)
+        .map(|i| {
+            let mut row = task(
+                &format!("session-{i:04}"),
+                &format!("任务 {i:04} · Cafe\u{301} 👩‍💻"),
+                "completed",
+                &format!("/work/team-{:03}/项目", i % (len / 5)),
+                0,
+            );
+            row.updated_at_unix_ns = 0;
+            if i % 3 == 0 {
+                row.native_context = Some(Box::new(NativeSessionContext {
+                    agent_role: Some("Réviseur · 修复".into()),
+                    ..NativeSessionContext::default()
+                }));
+            }
+            row
+        })
+        .collect();
+    SessionCatalog {
+        sessions,
+        older: Some(SessionCursor {
+            harness_id: "harness.codex".into(),
+            session_id: "long-catalog-cursor".into(),
+            updated_at_unix_ns: 0,
+            snapshot_id: 42.into(),
+        }),
+        notice: None,
+        day_start_unix_ns: 1,
+    }
+}
+
+fn long_evidence(len: usize) -> crate::UiModel {
+    let id = ExtensionId::parse("fixture.activity").unwrap();
+    let mut ui = crate::UiModel::default();
+    ui.panes.push(crate::Pane {
+        id: Some(id.clone()),
+        title: "Activity".into(),
+        rows: Vec::new(),
+    });
+    let spec = crate::EvidenceSpec {
+        title: "Activity",
+        inspector: "Event detail",
+        columns: &[("Event", 2), ("Type", 2), ("Text", 3)],
+        empty: "No events",
+    };
+    ui.evidence.insert(
+        id,
+        spec.table(
+            (0..len)
+                .map(|i| crate::EvidenceRow {
+                    cells: vec![
+                        format!("event-{i:04}"),
+                        if i % 3 == 0 { "Native request" } else { "Tool" }.into(),
+                        format!("任务 {i:04}"),
+                    ],
+                    details: vec![agenturm_kernel::MetricRow {
+                        label: "Recorded context".into(),
+                        value: "CAFÉ · 修复 👩‍💻 · Cafe\u{301}".into(),
+                    }],
+                })
+                .collect(),
+        ),
+    );
+    ui
+}
+
+#[test]
+#[ignore = "release-mode render microbenchmark; no timing assertions"]
+fn profile_long_roster_and_evidence() {
+    const FRAMES: usize = 300;
+    fn report(name: &str, len: usize, mut draw: impl FnMut(usize)) {
+        for frame in 0..20 {
+            draw(frame);
+        }
+        let mut samples = (0..FRAMES)
+            .map(|frame| {
+                let start = Instant::now();
+                draw(frame);
+                start.elapsed().as_micros()
+            })
+            .collect::<Vec<_>>();
+        samples.sort_unstable();
+        eprintln!(
+            "{name} ({len} rows) at 120×32: p50={}µs p95={}µs",
+            samples[FRAMES / 2],
+            samples[FRAMES * 95 / 100 - 1],
+        );
+    }
+
+    for len in [200, 1_000] {
+        let mut agents = AgentList::default();
+        agents.update(long_catalog(len));
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        report("roster", len, |frame| {
+            agents.selection.select(Some(len / 2 + frame % (len / 3)));
+            terminal
+                .draw(|frame| draw_agents(frame, &mut agents, false, None))
+                .unwrap();
+        });
+        let mut ui = long_evidence(len);
+        ui.evidence_filter_key(KeyCode::Char('/'));
+        for ch in "café 修复".chars() {
+            ui.evidence_filter_key(KeyCode::Char(ch));
+        }
+        ui.evidence_filter_key(KeyCode::Enter);
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        report("filtered evidence", len, |frame| {
+            ui.scroll = len / 2 + frame % (len / 3);
+            terminal
+                .draw(|frame| {
+                    ui.set_viewport(frame.area().width, frame.area().height);
+                    crate::draw(frame, &ui, false, None);
+                })
+                .unwrap();
+        });
+    }
+}
+
+#[test]
+fn long_roster_window_matches_full_table_through_scroll_and_resize() {
+    let mut agents = AgentList::default();
+    let mut full = AgentList::default();
+    let mut catalog = long_catalog(500);
+    for (index, row) in catalog.sessions.iter_mut().enumerate() {
+        if index % 7 == 0 {
+            record_request(row, "codex_approval_request", "long-catalog-approval", true);
+        } else if index % 11 == 0 {
+            row.state = Some("interrupted".into());
+            row.reason = Some("transport_timeout".into());
+        }
+    }
+    agents.update(catalog.clone());
+    full.update(catalog);
+    let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+    let mut reference = Terminal::new(TestBackend::new(60, 18)).unwrap();
+    for (width, height, positions) in [
+        (60, 18, [0, 1, 280, 281, 282]),
+        (80, 24, [282, 283, 284, 279, 278]),
+        (120, 32, [278, 279, 498, 499, 500]),
+        (60, 18, [500, 499, 498, 238, 0]),
+    ] {
+        terminal.backend_mut().resize(width, height);
+        reference.backend_mut().resize(width, height);
+        for position in positions {
+            for agents in [&mut agents, &mut full] {
+                agents.show_more_selected = position == 500;
+                agents.selection.select(Some(position.min(499)));
+            }
+            terminal
+                .draw(|frame| draw_agents(frame, &mut agents, false, None))
+                .unwrap();
+            reference
+                .draw(|frame| {
+                    command_center::draw_full_table(frame, &mut full);
+                })
+                .unwrap();
+            let actual = terminal.backend().buffer();
+            assert_eq!(
+                actual,
+                reference.backend().buffer(),
+                "{width}×{height} position {position}"
+            );
+            assert_eq!(agents.display_offset, full.display_offset);
+            let focused = glyph_lines(actual)
+                .into_iter()
+                .find(|line| line.contains('›'))
+                .unwrap();
+            if let Some(row) = agents.current() {
+                assert!(
+                    focused.contains(row.task_title.as_deref().unwrap()),
+                    "{focused}"
+                );
+            } else {
+                assert!(focused.contains("Show more"), "{focused}");
+            }
+        }
+    }
+}
+
+#[test]
+fn roster_render_facts_refresh_with_visibility_and_catalog() {
+    let mut catalog = long_catalog(5);
+    catalog.sessions.truncate(2);
+    catalog.sessions[0].task_title = Some("修复 retained task".into());
+    catalog.sessions[0].project_path = Some("/work/primary/项目".into());
+    catalog.sessions[1].task_title = catalog.sessions[0].task_title.clone();
+    catalog.sessions[1].project_path = Some("/work/other/项目".into());
+    catalog.sessions[1].state = Some("failed".into());
+    let mut agents = AgentList::default();
+    agents.update(catalog);
+    let text = glyph_lines(&render(&mut agents, 80, 24, false, None)).join("\n");
+    assert!(
+        text.contains("primary/项目 · 1") && text.contains("other/项目 · 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Same name") && text.contains("Errors 1"),
+        "{text}"
+    );
+
+    agents.filter = Filter::Finished;
+    agents.apply_filters(None);
+    let text = glyph_lines(&render(&mut agents, 80, 24, false, None)).join("\n");
+    assert!(
+        text.contains("primary/项目 · 1") && text.contains("[Ready 1]"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Same name") && text.contains("Errors 1"),
+        "{text}"
+    );
+    let identity = agents.current().map(session_key).unwrap();
+    let mut row = agents.current().unwrap().clone();
+    row.task_title = Some("修复 enriched task".into());
+    agents.update(SessionCatalog {
+        sessions: vec![row],
+        older: None,
+        notice: None,
+        day_start_unix_ns: 1,
+    });
+    let text = glyph_lines(&render(&mut agents, 80, 24, false, None)).join("\n");
+    assert_eq!(agents.current().map(session_key), Some(identity));
+    assert!(
+        text.contains("项目 · 1") && !text.contains("primary/项目") && !text.contains("Errors 1"),
+        "{text}"
+    );
+    assert!(text.contains("›   修复 enriched task"), "{text}");
+}
+
+#[test]
+fn evidence_projection_keeps_exact_unicode_row_focused_through_resize() {
+    let mut ui = long_evidence(200);
+    ui.scroll = 93;
+    assert_eq!(ui.toggle_activity_prompts(), Some(true));
+    let before = ui.evidence_visible().unwrap().as_ptr();
+    assert!(ui.evidence_filter_key(KeyCode::Char('/')));
+    for ch in "café -009".chars() {
+        assert!(ui.evidence_filter_key(KeyCode::Char(ch)));
+    }
+    assert_eq!(
+        ui.evidence_visible().unwrap().as_ptr(),
+        before,
+        "a draft does not filter rows"
+    );
+    assert!(ui.evidence_filter_key(KeyCode::Enter));
+    assert_eq!(ui.evidence_visible(), Some(&[90, 93, 96, 99][..]));
+    assert_eq!(ui.evidence_actual_row(), Some(93));
+    let projection = ui.evidence_visible().unwrap().as_ptr();
+    let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+    for (width, height, index) in [(60, 18, 93), (80, 24, 96), (120, 32, 96), (60, 18, 96)] {
+        terminal.backend_mut().resize(width, height);
+        ui.set_viewport(width, height);
+        terminal
+            .draw(|frame| crate::draw(frame, &ui, false, None))
+            .unwrap();
+        let text = glyph_lines(terminal.backend().buffer());
+        let focused = text.iter().find(|line| line.contains('›')).unwrap();
+        assert!(focused.contains(&format!("event-{index:04}")), "{focused}");
+        assert!(
+            text.iter()
+                .any(|line| line.contains("CAFÉ · 修复 👩‍💻 · Cafe\u{301}")),
+            "{text:?}"
+        );
+        assert_eq!(ui.evidence_actual_row(), Some(index));
+        assert_eq!(ui.evidence_visible().unwrap().as_ptr(), projection);
+        if index == 93 {
+            ui.handle_key(KeyCode::Down);
+        }
+    }
+    assert!(ui.evidence_filter_key(KeyCode::Esc));
+    assert_eq!(ui.evidence_actual_row(), Some(96));
+    assert_eq!(ui.toggle_activity_prompts(), Some(false));
+    assert_eq!(ui.evidence_visible(), None);
+    assert_eq!(ui.evidence_actual_row(), Some(96));
+}
+
 fn render(
     agents: &mut AgentList,
     width: u16,
@@ -194,6 +474,22 @@ fn lines(buffer: &Buffer) -> Vec<String> {
             (0..buffer.area.width)
                 .map(|x| buffer[(x, y)].symbol())
                 .collect()
+        })
+        .collect()
+}
+
+// Read terminal glyphs without the continuation cells of wide graphemes.
+fn glyph_lines(buffer: &Buffer) -> Vec<String> {
+    (buffer.area.top()..buffer.area.bottom())
+        .map(|y| {
+            let mut line = String::new();
+            let mut x = buffer.area.left();
+            while x < buffer.area.right() {
+                let symbol = buffer[(x, y)].symbol();
+                line.push_str(symbol);
+                x += symbol.cell_width().max(1);
+            }
+            line
         })
         .collect()
 }
@@ -335,6 +631,21 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
     }
 }
 
+fn record_request(owner: &mut RecordedSession, reason: &str, event: &str, seen: bool) {
+    owner.pending_requests.push(RequestEntry {
+        owner: WorkAnchor::from(&*owner),
+        event_id: event.into(),
+        revision: 0,
+        timestamp: owner.updated_at_unix_ns,
+        reason: reason.into(),
+        seen,
+        proof: RequestProof {
+            snapshot_id: owner.snapshot_id,
+            history_identity: None,
+        },
+    });
+}
+
 #[test]
 fn attention_demo_rows_name_codex_approval_kiro_input_and_quiet_activity() {
     let project = "/work/agenturm-demo";
@@ -342,23 +653,8 @@ fn attention_demo_rows_name_codex_approval_kiro_input_and_quiet_activity() {
     let mut kiro = task("fixture-kiro-input", "Checkout", "waiting", project, 0);
     kiro.harness_id = "harness.kiro".into();
     let quiet = task("fixture-quiet-build", "Build docs", "running", project, 8);
-    for (owner, reason, event) in [
-        (&mut codex, "codex_approval_request", "codex-approval"),
-        (&mut kiro, "kiro_interaction_pending", "kiro-input"),
-    ] {
-        owner.pending_requests.push(RequestEntry {
-            owner: WorkAnchor::from(&*owner),
-            event_id: event.into(),
-            revision: 0,
-            timestamp: owner.updated_at_unix_ns,
-            reason: reason.into(),
-            seen: false,
-            proof: RequestProof {
-                snapshot_id: owner.snapshot_id,
-                history_identity: None,
-            },
-        });
-    }
+    record_request(&mut codex, "codex_approval_request", "codex-approval", true);
+    record_request(&mut kiro, "kiro_interaction_pending", "kiro-input", false);
     let mut agents = AgentList::default();
     agents.update(SessionCatalog {
         sessions: vec![quiet, codex, kiro],
@@ -376,6 +672,7 @@ fn attention_demo_rows_name_codex_approval_kiro_input_and_quiet_activity() {
         "Input requested",
         "Build docs",
         "Working",
+        "Attention 2",
     ] {
         assert!(text.contains(expected), "missing {expected}:\n{text}");
     }

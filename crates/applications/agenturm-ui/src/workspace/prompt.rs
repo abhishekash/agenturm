@@ -679,6 +679,8 @@ pub(crate) struct PromptNavigator {
     reader: Option<PromptScreen>,
     reader_key: Option<(String, u32)>,
     reading: bool,
+    read_error: Option<String>,
+    direct: bool,
     original: BTreeSet<(String, u32)>,
     status: PromptStatus,
     notice: Option<String>,
@@ -710,6 +712,8 @@ impl PromptNavigator {
             reader: None,
             reader_key: None,
             reading: false,
+            read_error: None,
+            direct: false,
             original: BTreeSet::new(),
             status,
             notice: None,
@@ -769,6 +773,11 @@ impl PromptNavigator {
         self.page_size
     }
 
+    pub(crate) fn open_direct(&mut self) {
+        self.direct = true;
+        self.focus = PromptFocus::Reader;
+    }
+
     pub(crate) fn begin_load(&mut self) -> u64 {
         self.load_generation = self.load_generation.wrapping_add(1);
         self.loading_older = false;
@@ -796,13 +805,14 @@ impl PromptNavigator {
     }
 
     pub(crate) fn retry_available(&self) -> bool {
-        matches!(
-            self.status,
-            PromptStatus::Denied(_)
-                | PromptStatus::Unavailable(_)
-                | PromptStatus::Error(_)
-                | PromptStatus::MissingIdentity
-        )
+        self.read_error.is_some()
+            || matches!(
+                self.status,
+                PromptStatus::Denied(_)
+                    | PromptStatus::Unavailable(_)
+                    | PromptStatus::Error(_)
+                    | PromptStatus::MissingIdentity
+            )
     }
 
     fn in_scope(&self, request: &PromptRequest) -> bool {
@@ -996,9 +1006,9 @@ impl PromptNavigator {
             return PromptInput::NoRequests;
         };
         let entry = request.entry();
-        // A new request must not keep the previous body.
-        self.reader = None;
-        self.reader_key = None;
+        // A new request must not keep the previous body (or its identity).
+        self.take_reader();
+        self.read_error = None;
         self.reading = true;
         self.focus = PromptFocus::Reader;
         PromptInput::Read {
@@ -1096,25 +1106,28 @@ impl PromptNavigator {
         }
         match self.focus {
             PromptFocus::Reader => match code {
+                KeyCode::Esc if self.direct => self.back(),
+                KeyCode::Left if self.direct && self.requests.is_empty() => self.back(),
                 KeyCode::Left | KeyCode::Esc => {
                     self.close_reader();
                     PromptInput::ReaderClosed
                 }
+                KeyCode::Char('R') if self.read_error.is_some() => self.reopen(),
+                KeyCode::Char('R') if self.retry_available() => PromptInput::Retry,
                 KeyCode::Char('z') => {
                     self.toggle_original();
                     PromptInput::Handled
                 }
-                KeyCode::Char('[') => {
-                    self.step(true);
-                    self.reopen()
-                }
-                KeyCode::Char(']') => {
-                    self.step(false);
-                    self.reopen()
-                }
+                KeyCode::Char('[') if self.step(true) => self.reopen(),
+                KeyCode::Char(']') if self.step(false) => self.reopen(),
                 KeyCode::Char('l') => {
+                    let previous = self.selected;
                     self.select_edge(false);
-                    self.reopen()
+                    if self.selected != previous {
+                        self.reopen()
+                    } else {
+                        PromptInput::Handled
+                    }
                 }
                 _ => {
                     if let Some(reader) = &mut self.reader {
@@ -1290,8 +1303,17 @@ impl PromptNavigator {
         self.reading
     }
 
-    pub(crate) fn pending_identity(&self, epoch: u64, key: &(String, u32)) -> bool {
-        self.reading && self.reader_epoch == epoch && self.current_key().as_ref() == Some(key)
+    pub(crate) fn pending_entry(&self, epoch: u64, entry: &PromptEntry) -> bool {
+        self.reading
+            && self.reader_epoch == epoch
+            && self
+                .selected_request()
+                .is_some_and(|selected| selected.entry() == *entry)
+    }
+
+    pub(crate) fn fail_read(&mut self, reason: String) {
+        self.reading = false;
+        self.read_error = Some(reason);
     }
 
     pub(crate) fn reader(&mut self) -> Option<&mut PromptScreen> {
@@ -1344,12 +1366,10 @@ impl PromptNavigator {
         now: Instant,
     ) -> PromptAccepted {
         if epoch != self.reader_epoch {
-            self.reading = false;
             self.notice = Some("Discarded a late prompt delivery for a closed reader.".into());
             return PromptAccepted::Late(PromptLate::Superseded);
         }
         if self.current_key().as_ref() != Some(&key) {
-            self.reading = false;
             self.notice =
                 Some("Discarded a prompt delivery that is outside the selected request.".into());
             return PromptAccepted::Late(PromptLate::OutOfScope);
@@ -1418,7 +1438,7 @@ impl PromptNavigator {
     }
 
     fn append_retry_hint(&self, hints: &mut String) {
-        if self.retry_available() && self.focus != PromptFocus::Reader && !self.chooser.open {
+        if self.retry_available() && !self.chooser.open {
             hints.push_str(" · R Retry");
         }
     }
@@ -1462,9 +1482,7 @@ impl PromptNavigator {
         let mut lines = vec![Line::styled(self.empty_label(), heading_style())];
         match &self.status {
             PromptStatus::Loading { .. } => {
-                lines.push(Line::from(
-                    "Requests will appear here when they are captured.",
-                ));
+                lines.push(Line::from("Reading prompt history from the local source…"));
             }
             PromptStatus::CaptureDisabled => {
                 lines.push(Line::from("Content capture is disabled for this source."));
@@ -1597,6 +1615,12 @@ impl PromptNavigator {
     fn reader_placeholder_lines(&self) -> Vec<Line<'static>> {
         if self.reading {
             return vec![Line::from("Loading prompt…")];
+        }
+        if let Some(reason) = &self.read_error {
+            return vec![
+                Line::from(visible_text(reason)),
+                Line::styled("[ ] Previous/next · R Retry · Esc Back", theme::muted()),
+            ];
         }
         if self.scope.capture == PromptCapture::Disabled {
             return vec![Line::from("Content capture is disabled for this source.")];

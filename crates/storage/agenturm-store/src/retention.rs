@@ -198,6 +198,14 @@ pub(super) fn resolve_read_snapshot(
     connection: &Connection,
     requested: Option<ReadSnapshot>,
 ) -> Result<(ReadSnapshot, i64)> {
+    let (snapshot, sequence, _) = resolve_read_snapshot_with_currentness(connection, requested)?;
+    Ok((snapshot, sequence))
+}
+
+pub(super) fn resolve_read_snapshot_with_currentness(
+    connection: &Connection,
+    requested: Option<ReadSnapshot>,
+) -> Result<(ReadSnapshot, i64, bool)> {
     let incarnation = read_incarnation(connection)?;
     if requested.is_some_and(|id| id.incarnation() != incarnation) {
         return Err(StoreError::SnapshotReplaced);
@@ -220,6 +228,7 @@ pub(super) fn resolve_read_snapshot(
     Ok((
         ReadSnapshot::new(selected as u64, incarnation),
         selected - state.snapshot_offset,
+        selected == newest,
     ))
 }
 
@@ -298,6 +307,13 @@ pub(super) fn prune_in(
 
     let offset = snapshot_id(state.snapshot_offset, 1)?;
     let barrier = snapshot_id(receipt_head(transaction)?, offset)?;
+    let affected_sessions = transaction
+        .prepare(&format!(
+            "SELECT DISTINCT source_id, session_id FROM agenturm_observations
+             WHERE {PRUNABLE_OBSERVATION} AND session_id IS NOT NULL",
+        ))?
+        .query_map([cutoff], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     transaction.execute(
         &format!("INSERT INTO agenturm_retired_observations (source_id, event_id, revision, event_digest)
          SELECT source_id, event_id, revision, event_digest FROM agenturm_observations
@@ -311,6 +327,7 @@ pub(super) fn prune_in(
         [cutoff],
     )?;
     if removed_observations > 0 {
+        crate::session_catalog::backfill::recompute_removed_keys(transaction, &affected_sessions)?;
         crate::eval_outcome::purge_unretained(transaction)?;
         crate::eval_detail::purge_unretained(transaction)?;
         transaction.execute(

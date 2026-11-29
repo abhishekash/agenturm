@@ -19,7 +19,9 @@ use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
+    mpsc,
 };
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "agenturm serve-traces --listen <loopback-IP:port> --db <path> --source-id otlp.<id> [--payload-scope <standalone|harness-id> --token-file <path> [--capture-log-text]]";
@@ -415,17 +417,7 @@ impl TraceReceiver {
         )
     }
 
-    pub(super) fn bind_cockpit() -> Result<Self, String> {
-        let port = std::env::var_os("AGENTURM_OTLP_PORT")
-            .map(|value| {
-                value
-                    .to_str()
-                    .and_then(|text| text.parse::<u16>().ok())
-                    .filter(|port| *port > 0)
-                    .ok_or("AGENTURM_OTLP_PORT must name a valid port")
-            })
-            .transpose()?
-            .unwrap_or(14318);
+    fn bind_collector(port: u16) -> Result<Self, String> {
         Self::bind(
             TraceReceiverSettings {
                 listen: SocketAddr::from(([127, 0, 0, 1], port)),
@@ -494,6 +486,87 @@ impl TraceReceiver {
             }
         }
         Ok(())
+    }
+}
+
+pub(super) fn collector_port() -> Result<u16, String> {
+    match std::env::var_os("AGENTURM_OTLP_PORT") {
+        None => Ok(14318),
+        Some(value) => value
+            .to_str()
+            .and_then(|text| text.parse::<u16>().ok())
+            .filter(|port| *port > 0)
+            .ok_or_else(|| "AGENTURM_OTLP_PORT must name a valid port".into()),
+    }
+}
+
+/// An admitted export is acknowledged only after the lease owner responds.
+/// A full queue or a slow writer is retryable; a timed-out commit may have
+/// succeeded, so producers can replay the same export.
+pub(super) struct CollectorExport {
+    source: ExtensionId,
+    rows: Vec<Observation>,
+    reply: mpsc::SyncSender<Result<(), String>>,
+}
+
+impl CollectorExport {
+    pub(super) fn commit(self, store: &mut agenturm_store::Store) {
+        let result = crate::trace_import::commit_collector_export(store, &self.source, &self.rows);
+        let _ = self.reply.send(result);
+    }
+}
+
+pub(super) struct CollectorReceiver {
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl CollectorReceiver {
+    /// Called only after opening the retained writer lease. The caller must
+    /// drain or close the inbox and join the listener before releasing it.
+    pub(super) fn start(
+        stop: Arc<AtomicBool>,
+        runtime_error: impl FnOnce(String) + Send + 'static,
+    ) -> Result<(Self, mpsc::Receiver<CollectorExport>), String> {
+        let bound = TraceReceiver::bind_collector(collector_port()?)?;
+        let (requests, inbox) = mpsc::sync_channel(2);
+        let trace_stop = Arc::clone(&stop);
+        let worker = thread::Builder::new()
+            .name("agenturm-collector-otlp".into())
+            .spawn(move || {
+                if let Err(error) = bound.serve_with(&trace_stop, |source, rows| {
+                    let (reply, result) = mpsc::sync_channel(1);
+                    requests
+                        .try_send(CollectorExport {
+                            source: source.clone(),
+                            rows,
+                            reply,
+                        })
+                        .map_err(|_| "Collector is busy or stopping")?;
+                    result
+                        .recv_timeout(Duration::from_secs(3))
+                        .map_err(|_| "Collector is busy or stopping")?
+                }) {
+                    runtime_error(error);
+                }
+            })
+            .map_err(|error| format!("start collector OTLP receiver failed: {error}"))?;
+        Ok((
+            Self {
+                stop,
+                worker: Some(worker),
+            },
+            inbox,
+        ))
+    }
+}
+
+impl Drop for CollectorReceiver {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 

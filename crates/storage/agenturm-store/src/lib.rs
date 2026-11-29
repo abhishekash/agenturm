@@ -68,8 +68,8 @@ pub use private_text::{bounded_local_prompt, bounded_text_preview};
 pub use retention::RetentionOutcome;
 pub use review_ledger::{ReviewDecisionNote, ReviewError, ReviewKey, ReviewLedger, ReviewVersion};
 pub use session_catalog::{
-    MAX_PINNED_SESSION_KEYS, MAX_SESSION_PAGE_SIZE, SessionKey, SessionLifecycle, SessionPage,
-    SessionPosition, SessionQuery, SessionSummary,
+    MAX_PINNED_SESSION_KEYS, MAX_SESSION_PAGE_SIZE, SessionCatalogBackfill, SessionKey,
+    SessionLifecycle, SessionPage, SessionPosition, SessionQuery, SessionSummary,
 };
 pub use telemetry_log_text::{
     TelemetryLogText, TelemetryLogTextBinding, TelemetryLogTextSelection,
@@ -103,7 +103,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 28;
+const SCHEMA_VERSION: i64 = 30;
 pub const MAX_HOST_HISTORY_PAGE: usize = 64;
 const MAX_BATCH_EVENTS: usize = 2_048;
 pub const MAX_OTLP_BATCH_SPANS: usize = 1_024;
@@ -131,7 +131,9 @@ const STORE_MARKER_V24: &str = "agenturm.observation-store.v24";
 const STORE_MARKER_V25: &str = "agenturm.observation-store.v25";
 const STORE_MARKER_V26: &str = "agenturm.observation-store.v26";
 const STORE_MARKER_V27: &str = "agenturm.observation-store.v27";
-const STORE_MARKER: &str = "agenturm.observation-store.v28";
+const STORE_MARKER_V28: &str = "agenturm.observation-store.v28";
+const STORE_MARKER_V29: &str = "agenturm.observation-store.v29";
+const STORE_MARKER: &str = "agenturm.observation-store.v30";
 const STORE_MARKER_V9: &str = "agenturm.observation-store.v9";
 const STORE_MARKER_V8: &str = "agenturm.observation-store.v8";
 const STORE_MARKER_V7: &str = "agenturm.observation-store.v7";
@@ -658,6 +660,17 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
         }
         history_read::validate_indexes(connection)?;
     }
+    if version >= 29 {
+        expected.push(("table".into(), "agenturm_session_summaries".into()));
+        expected.push((
+            "index".into(),
+            "agenturm_session_summaries_by_activity".into(),
+        ));
+    }
+    if version >= session_catalog::SCHEMA_WITH_READINESS {
+        expected.push(("table".into(), "agenturm_session_catalog_state".into()));
+        session_catalog::backfill::validate_schema(connection)?;
+    }
     expected.sort();
     if objects != expected {
         return Err(StoreError::UnrecognizedDatabase);
@@ -696,7 +709,9 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
         25 => STORE_MARKER_V25,
         26 => STORE_MARKER_V26,
         27 => STORE_MARKER_V27,
-        28..=SCHEMA_VERSION => STORE_MARKER,
+        28 => STORE_MARKER_V28,
+        29 => STORE_MARKER_V29,
+        SCHEMA_VERSION => STORE_MARKER,
         _ => return Err(StoreError::UnrecognizedDatabase),
     };
     if marker.as_deref() != Some(expected_marker) {
@@ -979,6 +994,7 @@ fn migrate_v7_to_v8(connection: &mut Connection) -> Result<()> {
 /// transactions. Read-only connections do not take the lease.
 pub struct Store {
     connection: Connection,
+    latest_session_page: std::cell::RefCell<Option<session_catalog::CachedSessionPage>>,
     created_new: bool,
     #[cfg(target_os = "linux")]
     writer_lease: Option<agenturm_storage_lease::WriterLease>,
@@ -1016,6 +1032,7 @@ impl Store {
             let connection = Self::initialize_writable_connection(connection)?;
             lease.verify_admission().map_err(StoreError::WriterLease)?;
             return Ok(Self {
+                latest_session_page: Default::default(),
                 connection,
                 created_new,
                 writer_lease: Some(lease),
@@ -1026,6 +1043,7 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
         Ok(Self {
+            latest_session_page: Default::default(),
             connection: Self::initialize_writable_connection(connection)?,
             created_new: false,
             #[cfg(target_os = "linux")]
@@ -1084,11 +1102,34 @@ impl Store {
         validate_marked_shape(&transaction, schema_version)?;
         transaction.commit()?;
         Ok(Self {
+            latest_session_page: Default::default(),
             connection,
             created_new: false,
             #[cfg(target_os = "linux")]
             writer_lease: None,
         })
+    }
+
+    /// Install cancellation for the duration of one caller-owned read. A
+    /// connection is not shared by workspace lanes; this hook must not nest.
+    pub fn with_read_cancellation<T>(
+        &self,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        read: impl FnOnce(&Self) -> T,
+    ) -> T {
+        struct ClearProgress<'a>(&'a Connection);
+        impl Drop for ClearProgress<'_> {
+            fn drop(&mut self) {
+                self.0.progress_handler(0, None::<fn() -> bool>);
+            }
+        }
+
+        self.connection.progress_handler(
+            1024,
+            Some(move || cancel.load(std::sync::atomic::Ordering::Acquire)),
+        );
+        let _clear = ClearProgress(&self.connection);
+        read(self)
     }
 
     #[cfg(target_os = "linux")]
@@ -1106,8 +1147,17 @@ impl Store {
     }
 
     fn initialize_writable_connection(mut connection: Connection) -> Result<Connection> {
-        let schema_version: i64 =
-            connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let schema_version: i64 = {
+            // Validate the marked shape at the same schema snapshot as the
+            // version read, including when another leased connection upgrades.
+            let transaction = connection.transaction()?;
+            let version = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if (8..=SCHEMA_VERSION).contains(&version) {
+                validate_marked_shape(&transaction, version)?;
+            }
+            transaction.commit()?;
+            version
+        };
         if schema_version == 0 {
             let user_objects: i64 = connection.query_row(
                 "SELECT COUNT(*) FROM sqlite_schema
@@ -1181,6 +1231,7 @@ impl Store {
             usage_history::create_index(&transaction)?;
             native_attention::create_schema(&transaction)?;
             history_read::create_indexes(&transaction)?;
+            session_catalog::backfill::install(&transaction)?;
             initialize_history_identity(&transaction)?;
             transaction.commit()?;
         } else if schema_version == 2 {
@@ -1337,12 +1388,8 @@ impl Store {
             validate_marked_shape(&connection, 7)?;
         } else if schema_version == 7 {
             validate_marked_shape(&connection, 7)?;
-        } else if (8..SCHEMA_VERSION).contains(&schema_version) {
-            validate_marked_shape(&connection, schema_version)?;
-        } else if schema_version != SCHEMA_VERSION {
+        } else if !(8..=SCHEMA_VERSION).contains(&schema_version) {
             return Err(StoreError::UnsupportedSchema(schema_version));
-        } else {
-            validate_marked_shape(&connection, SCHEMA_VERSION)?;
         }
         if (2..8).contains(&schema_version) {
             migrate_v7_to_v8(&mut connection)?;
@@ -1565,9 +1612,30 @@ impl Store {
             history_read::create_indexes(&transaction)?;
             transaction.execute(
                 "UPDATE agenturm_store_meta SET value=?1 WHERE key='format'",
-                [STORE_MARKER],
+                [STORE_MARKER_V28],
             )?;
-            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            transaction.pragma_update(None, "user_version", 28)?;
+            validate_marked_shape(&transaction, 28)?;
+            transaction.commit()?;
+        }
+        if (2..session_catalog::SCHEMA_WITH_READINESS).contains(&schema_version) {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let version: i64 =
+                transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if version < session_catalog::SCHEMA_WITH_READINESS {
+                if version == 29 {
+                    // Prototype summaries have no readiness/progress contract.
+                    // Discard only the derived catalog, never scan observations here.
+                    transaction.execute_batch("DROP TABLE agenturm_session_summaries")?;
+                }
+                session_catalog::backfill::install(&transaction)?;
+                transaction.execute(
+                    "UPDATE agenturm_store_meta SET value=?1 WHERE key='format'",
+                    [STORE_MARKER],
+                )?;
+                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
             validate_marked_shape(&transaction, SCHEMA_VERSION)?;
             transaction.commit()?;
         }
@@ -1593,6 +1661,21 @@ impl Store {
         self.commit_batch_inner(
             batch,
             None,
+            false,
+            None,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    /// Push producers don't advance through a native source cursor. If every
+    /// event was already admitted, keep the latest cursor and receipt instead
+    /// of moving them back when an older export is retried.
+    pub fn commit_push_export(&mut self, batch: &ObservationBatch) -> Result<CommitOutcome> {
+        self.commit_batch_inner(
+            batch,
+            None,
+            true,
             None,
             #[cfg(test)]
             None,
@@ -1609,6 +1692,7 @@ impl Store {
         self.commit_batch_inner(
             batch,
             Some(telemetry_payload::Admission::Spans(binding, payloads)),
+            false,
             None,
             #[cfg(test)]
             None,
@@ -1625,6 +1709,7 @@ impl Store {
         self.commit_batch_inner(
             batch,
             Some(telemetry_payload::Admission::Logs(binding, records)),
+            false,
             None,
             #[cfg(test)]
             None,
@@ -1635,6 +1720,7 @@ impl Store {
         &mut self,
         batch: &ObservationBatch,
         telemetry: Option<telemetry_payload::Admission<'_>>,
+        skip_duplicate_push: bool,
         fail_after_insert: Option<usize>,
         #[cfg(test)] before_commit: Option<fn()>,
     ) -> Result<CommitOutcome> {
@@ -1698,6 +1784,12 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?;
         let mut inserted = 0;
+        let mut admitted_new_event = false;
+        let mut session_deltas = BTreeMap::<&str, session_catalog::backfill::Delta>::new();
+        #[cfg(test)]
+        let maintain_catalog = !session_catalog::tests::legacy_catalog();
+        #[cfg(not(test))]
+        let maintain_catalog = true;
         for observation in &batch.observations {
             let payload = payloads.get(observation.event_id.as_str());
             let event_hash = event_digest(&batch.source_id, observation)?;
@@ -1723,6 +1815,7 @@ impl Store {
             if validating_telemetry_replay {
                 return Err(StoreError::RequestConflict);
             }
+            admitted_new_event = true;
             let timestamp = i64::try_from(observation.observed_at_unix_ns)
                 .map_err(|_| StoreError::Invalid("timestamp exceeds SQLite INTEGER"))?;
             let retained = retention::observation_age_time(observation, timestamp, admitted_at)
@@ -1753,12 +1846,22 @@ impl Store {
                 timestamp,
                 serde_json::to_string(&observation.kind)?,
             ])?;
+            // Corrections are retained as new revisions, not replacements.
+            // Only the revision actually inserted affects the catalog; the
+            // older revision (possibly under another session) still counts.
+            if maintain_catalog && let Some(session_id) = observation.identity.session_id.as_deref()
+            {
+                session_deltas
+                    .entry(session_id)
+                    .or_default()
+                    .observe(timestamp);
+            }
             inserted += 1;
             if fail_after_insert == Some(inserted) {
                 return Err(StoreError::InjectedFailure);
             }
         }
-        if validating_telemetry_replay {
+        if validating_telemetry_replay || (skip_duplicate_push && !admitted_new_event) {
             return Ok(CommitOutcome::Replay);
         }
         drop((prior_event_digest, insert_retired, insert_observation));
@@ -1789,14 +1892,17 @@ impl Store {
                 &batch.next_cursor,
             )?;
         }
+        let sequence = retention::next_receipt_sequence(&transaction)?;
         transaction.execute(
             "INSERT INTO agenturm_history_batches(sequence, request_id, admitted_at_unix_ns)
              VALUES (?1, ?2, ?3)",
-            params![
-                retention::next_receipt_sequence(&transaction)?,
-                batch.request_id,
-                admitted_at
-            ],
+            params![sequence, batch.request_id, admitted_at],
+        )?;
+        session_catalog::backfill::add_deltas(
+            &transaction,
+            session_deltas
+                .into_iter()
+                .map(|(session, delta)| (&batch.source_id, session, delta.with_sequence(sequence))),
         )?;
         transaction.execute(
             "INSERT INTO agenturm_source_state (source_id, cursor) VALUES (?1, ?2)
@@ -3786,10 +3892,8 @@ mod tests {
         let query = ObservationQuery::latest(1);
         let snapshot = store.query_observations(&query).unwrap().snapshot_id;
         let identity = store.history_identity().unwrap();
+        history_read::drop_indexes(&store.connection);
         store.connection.execute_batch("DROP TABLE agenturm_native_attention_events; DROP TABLE agenturm_native_attention_senders;
-             DROP INDEX agenturm_observations_by_time;
-             DROP INDEX agenturm_observations_by_source_time;
-             DROP INDEX agenturm_session_facts_by_kind;
              DROP INDEX agenturm_metric_descriptions_by_series;
              ALTER TABLE agenturm_history_batches DROP COLUMN admitted_at_unix_ns;
              DROP INDEX agenturm_metric_series_points; DROP INDEX agenturm_usage_history_by_time;").unwrap();
@@ -5133,6 +5237,27 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_statement_releases_the_connection_for_the_next_request() {
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let store = Store::open(":memory:").unwrap();
+        let count = |store: &Store| -> rusqlite::Result<i64> {
+            store.connection.query_row(
+                "WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<10000)
+                 SELECT count(*) FROM rows",
+                [],
+                |row| row.get(0),
+            )
+        };
+        assert!(matches!(
+            store.with_read_cancellation(Arc::new(AtomicBool::new(true)), count),
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::OperationInterrupted
+        ));
+        assert_eq!(count(&store).unwrap(), 10000);
+    }
+
+    #[test]
     fn read_only_store_can_query_live_wal_without_admitting_writes() {
         let db = TempDb::new();
         let mut writer = Store::open(&db.0).unwrap();
@@ -5444,6 +5569,22 @@ mod tests {
         let first = reader.query_sessions(&SessionQuery::latest(1)).unwrap();
         assert_eq!(first.sessions[0].session_id, "recent-session");
         assert_eq!(first.sessions[0].observed_at_unix_ns, 30);
+        assert_eq!(
+            reader.query_sessions(&SessionQuery::latest(1)).unwrap(),
+            first
+        );
+        let restricted = reader
+            .query_sessions_from_sources(&SessionQuery::latest(1), &BTreeSet::new())
+            .unwrap();
+        assert!(restricted.sessions.is_empty());
+        assert_eq!(
+            reader
+                .query_sessions(&SessionQuery::latest(2))
+                .unwrap()
+                .sessions
+                .len(),
+            2
+        );
 
         writer
             .commit_batch(&batch_after(
@@ -5525,6 +5666,10 @@ mod tests {
 
     #[test]
     fn session_catalog_reads_explicit_pins_at_the_same_snapshot_and_with_source_scope() {
+        use agenturm_kernel::permission::{
+            PermissionDecision, PermissionDecisionKind, PermissionOrigin, PermissionScope,
+        };
+
         let db = TempDb::new();
         let mut writer = Store::open_collector(&db.0).unwrap();
         writer
@@ -5548,51 +5693,90 @@ mod tests {
         assert_eq!(latest.sessions[0].session_id, "newest");
         assert!(latest.next_before.is_some());
 
-        let pinned = reader
-            .query_sessions(&SessionQuery {
-                limit: 1,
-                snapshot_id: Some(latest.snapshot_id),
-                session_keys: Some(vec![SessionKey {
-                    harness_id: "harness.codex".into(),
-                    session_id: "old-session".into(),
-                }]),
-                ..SessionQuery::latest(1)
-            })
-            .unwrap();
+        let pin_query = SessionQuery {
+            session_keys: Some(vec![SessionKey {
+                harness_id: "harness.codex".into(),
+                session_id: "old-session".into(),
+            }]),
+            ..SessionQuery::latest(1)
+        };
+        let pinned = reader.query_sessions(&pin_query).unwrap();
         assert_eq!(pinned.snapshot_id, latest.snapshot_id);
         assert_eq!(pinned.sessions.len(), 1);
         assert_eq!(pinned.sessions[0].harness_id.as_str(), "harness.codex");
         assert_eq!(pinned.sessions[0].observed_at_unix_ns, 10);
         assert!(pinned.next_before.is_none());
+        assert_eq!(
+            reader.query_sessions(&SessionQuery::latest(1)).unwrap(),
+            latest
+        );
 
-        let allowed = BTreeSet::from([ExtensionId::parse("harness.pi").unwrap()]);
+        let allowed = BTreeSet::from([ExtensionId::parse("harness.codex").unwrap()]);
+        let denied = BTreeSet::from([ExtensionId::parse("harness.pi").unwrap()]);
         assert!(
             reader
-                .query_sessions_from_sources(
-                    &SessionQuery {
-                        limit: 1,
-                        snapshot_id: Some(latest.snapshot_id),
-                        session_keys: Some(vec![SessionKey {
-                            harness_id: "harness.codex".into(),
-                            session_id: "old-session".into(),
-                        }]),
-                        ..SessionQuery::latest(1)
-                    },
-                    &allowed,
-                )
+                .query_sessions_from_sources(&pin_query, &denied)
                 .is_err()
         );
+        assert_eq!(
+            reader
+                .query_sessions_from_sources(&pin_query, &allowed)
+                .unwrap(),
+            pinned
+        );
+
+        let decision = PermissionDecision {
+            request_id: None,
+            decision: PermissionDecisionKind::Denied,
+            capability: "write_files".into(),
+            target: "./generated/".into(),
+            scope: PermissionScope::Worker,
+            origin: PermissionOrigin::User,
+        };
+        let mut late = event("permission-decision", "old-session", 40);
+        late.kind = ObservationKind::PermissionDecision(decision.clone());
+        writer
+            .commit_batch(&batch_after(
+                "pinned-later",
+                "cursor-1",
+                "cursor-2",
+                vec![late],
+            ))
+            .unwrap();
+
+        let historical_query = SessionQuery {
+            snapshot_id: Some(latest.snapshot_id),
+            ..pin_query.clone()
+        };
         assert!(
             reader
-                .query_sessions(&SessionQuery {
-                    limit: 1,
-                    session_keys: Some(vec![SessionKey {
-                        harness_id: "harness.codex".into(),
-                        session_id: "old-session".into(),
-                    }]),
-                    ..SessionQuery::latest(1)
-                })
-                .is_ok()
+                .query_sessions_from_sources(&historical_query, &denied)
+                .is_err()
+        );
+        assert_eq!(
+            reader
+                .query_sessions_from_sources(&historical_query, &allowed)
+                .unwrap(),
+            pinned
+        );
+        let fresh = reader
+            .query_sessions_from_sources(&pin_query, &allowed)
+            .unwrap();
+        assert_eq!(fresh.sessions[0].observed_at_unix_ns, 40);
+        assert_eq!(fresh.sessions[0].review_version.retained_observations, 2);
+        let history = reader
+            .query_observations_from_sources(
+                &ObservationQuery {
+                    session_id: Some("old-session".into()),
+                    snapshot_id: Some(fresh.snapshot_id),
+                    ..ObservationQuery::latest(1)
+                },
+                &allowed,
+            )
+            .unwrap();
+        assert_eq!(
+            history.observations[0].kind,
+            KernelObservationKind::PermissionDecision(decision)
         );
     }
 
@@ -6004,7 +6188,7 @@ mod tests {
             ],
         );
         assert!(matches!(
-            store.commit_batch_inner(&input, None, Some(1), None),
+            store.commit_batch_inner(&input, None, false, Some(1), None),
             Err(StoreError::InjectedFailure)
         ));
         assert!(store.observations().unwrap().is_empty());
@@ -6051,6 +6235,7 @@ mod tests {
                 .commit_batch_inner(
                     &input,
                     None,
+                    false,
                     None,
                     Some(|| {
                         fs::write(std::env::var_os(CHILD_MARKER).unwrap(), b"ready").unwrap();

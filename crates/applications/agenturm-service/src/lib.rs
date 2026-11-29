@@ -1,4 +1,4 @@
-//! User-scoped OS service lifecycle for the foreground Agenturm collector.
+//! User-scoped OS service lifecycle for the persistent Agenturm collector.
 //!
 //! The service manager is kept outside the collection kernel so other service
 //! backends can be added without changing harness or storage code.
@@ -17,6 +17,7 @@ pub struct ServiceSpec {
     pub collection_config: PathBuf,
     pub database: PathBuf,
     pub interval_ms: u64,
+    pub otlp_port: u16,
 }
 
 pub trait ServiceManager {
@@ -69,14 +70,15 @@ pub fn render_systemd_unit(spec: &ServiceSpec) -> Result<String, String> {
     let writable_directory = systemd_word(database_directory)?;
     Ok(format!(
         "[Unit]\n\
-Description=Agenturm Rust harness collector\n\
-After=default.target\n\
+Description=Agenturm Rust history collector\n\
 StartLimitIntervalSec=60\n\
 StartLimitBurst=5\n\
 \n\
 [Service]\n\
-Type=simple\n\
+Type=exec\n\
 ExecStart={executable} collect --config {config} --db {database} --watch --interval-ms {}\n\
+Environment=AGENTURM_OTLP_PORT={}\n\
+Environment=AGENTURM_COLLECTOR_OTLP=1\n\
 Restart=on-failure\n\
 RestartSec=5s\n\
 TimeoutStopSec=20s\n\
@@ -91,7 +93,7 @@ LockPersonality=true\n\
 \n\
 [Install]\n\
 WantedBy=default.target\n",
-        spec.interval_ms
+        spec.interval_ms, spec.otlp_port
     ))
 }
 
@@ -101,11 +103,43 @@ pub fn install_user_service(
     manager: &mut impl ServiceManager,
 ) -> Result<PathBuf, String> {
     let contents = render_systemd_unit(spec)?;
-    if !unit_directory.is_absolute() {
-        return Err("systemd user unit directory must be absolute".into());
+    let _lock = lock_unit_directory(unit_directory)?;
+    install_unit(contents, unit_directory, manager)
+}
+
+/// Start a matching installed collector without restarting it. An ordinary
+/// launch must not silently move writer-fenced private operations out of its
+/// process or replace an operator's unit for a different history.
+pub fn start_cockpit_user_service(
+    database: &Path,
+    unit_directory: &Path,
+    manager: &mut impl ServiceManager,
+) -> Result<PathBuf, String> {
+    let unit = unit_directory.join(UNIT_NAME);
+    if !unit.is_file() {
+        return Err("No managed collector is installed for this history".into());
     }
-    fs::create_dir_all(unit_directory)
-        .map_err(|error| format!("create systemd user unit directory failed: {error}"))?;
+    let _lock = lock_unit_directory(unit_directory)?;
+    let contents = fs::read_to_string(unit)
+        .map_err(|error| format!("read installed collector unit failed: {error}"))?;
+    let config = installed_config(&contents, database)
+        .ok_or("The installed collector unit does not target this live history")?;
+    manager.run(&["--user", "start", UNIT_NAME])?;
+    Ok(config)
+}
+
+/// Return the binding of a matching generated unit even if the manager is
+/// unavailable. The embedded fallback should use the same native sources.
+pub fn cockpit_service_config(database: &Path, unit_directory: &Path) -> Option<PathBuf> {
+    let contents = fs::read_to_string(unit_directory.join(UNIT_NAME)).ok()?;
+    installed_config(&contents, database)
+}
+
+fn install_unit(
+    contents: String,
+    unit_directory: &Path,
+    manager: &mut impl ServiceManager,
+) -> Result<PathBuf, String> {
     let unit_path = unit_directory.join(UNIT_NAME);
     let existed = unit_path.exists();
     atomic_write_private(&unit_path, contents.as_bytes())?;
@@ -149,9 +183,7 @@ pub fn uninstall_user_service(
     unit_directory: &Path,
     manager: &mut impl ServiceManager,
 ) -> Result<(), String> {
-    if !unit_directory.is_absolute() {
-        return Err("systemd user unit directory must be absolute".into());
-    }
+    let _lock = lock_unit_directory(unit_directory)?;
     let unit_path = unit_directory.join(UNIT_NAME);
     if unit_path.is_file() {
         manager.run(&["--user", "disable", "--now", UNIT_NAME])?;
@@ -172,7 +204,70 @@ pub fn status_user_service(manager: &mut impl ServiceManager) -> Result<String, 
     Ok(format!("{output}\n"))
 }
 
+fn lock_unit_directory(unit_directory: &Path) -> Result<fs::File, String> {
+    if !unit_directory.is_absolute() {
+        return Err("systemd user unit directory must be absolute".into());
+    }
+    fs::create_dir_all(unit_directory)
+        .map_err(|error| format!("create systemd user unit directory failed: {error}"))?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(unit_directory.join(".agenturm-collector.lock"))
+        .map_err(|error| format!("open collector unit lock failed: {error}"))?;
+    lock.lock()
+        .map_err(|error| format!("lock collector unit directory failed: {error}"))?;
+    Ok(lock)
+}
+
+fn installed_config(contents: &str, database: &Path) -> Option<PathBuf> {
+    let mut commands = contents
+        .lines()
+        .filter_map(|line| line.strip_prefix("ExecStart="));
+    let (_, rest) = read_systemd_word(commands.next()?)?;
+    let (config, rest) = read_systemd_word(rest.strip_prefix(" collect --config ")?)?;
+    let (actual, rest) = read_systemd_word(rest.strip_prefix(" --db ")?)?;
+    let interval = rest
+        .strip_prefix(" --watch --interval-ms ")?
+        .parse::<u64>()
+        .ok()?;
+    (commands.next().is_none()
+        && (100..=60_000).contains(&interval)
+        && actual == database
+        && config.is_absolute())
+    .then_some(config)
+}
+
+// Read only our generated, quoted ExecStart paths (including older units).
+fn read_systemd_word(word: &str) -> Option<(PathBuf, &str)> {
+    let mut characters = word.strip_prefix('"')?.chars();
+    let mut path = String::new();
+    while let Some(character) = characters.next() {
+        match character {
+            '"' => return Some((PathBuf::from(path), characters.as_str())),
+            '\\' => {
+                let escaped = characters.next()?;
+                if !matches!(escaped, '\\' | '"') {
+                    return None;
+                }
+                path.push(escaped);
+            }
+            '%' | '$' if characters.next() != Some(character) => return None,
+            other => path.push(other),
+        }
+    }
+    None
+}
+
 fn validate_spec(spec: &ServiceSpec) -> Result<(), String> {
+    if spec.otlp_port == 0 {
+        return Err("the collector OTLP port must be nonzero".into());
+    }
     if !(100..=60_000).contains(&spec.interval_ms) {
         return Err("service interval must be between 100 and 60000 milliseconds".into());
     }
@@ -285,6 +380,7 @@ mod tests {
             collection_config: root.join("config/agenturm-sources.json"),
             database: root.join("data/agenturm state.sqlite"),
             interval_ms: 2_000,
+            otlp_port: 14318,
         }
     }
 
@@ -341,6 +437,44 @@ mod tests {
             );
         }
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cockpit_attaches_without_restarting_or_rewriting_an_installed_unit() {
+        let directory = root().join("with \"quotes\" %$ and \\slashes");
+        let units = directory.join("systemd/user");
+        let spec = spec(&directory);
+        let mut manager = FakeManager::new([]);
+        let unit = install_user_service(&spec, &units, &mut manager).unwrap();
+        let contents = fs::read_to_string(&unit).unwrap();
+        assert!(contents.contains("Environment=AGENTURM_OTLP_PORT=14318"));
+        assert!(contents.contains("Environment=AGENTURM_COLLECTOR_OTLP=1"));
+        let attached = start_cockpit_user_service(&spec.database, &units, &mut manager).unwrap();
+        assert_eq!(attached, spec.collection_config);
+        assert!(
+            start_cockpit_user_service(&directory.join("other.sqlite"), &units, &mut manager)
+                .is_err()
+        );
+        assert_eq!(
+            manager.calls.borrow().as_slice(),
+            [
+                vec!["--user", "daemon-reload"],
+                vec!["--user", "enable", "--now", UNIT_NAME],
+                vec!["--user", "start", UNIT_NAME],
+            ]
+        );
+        assert_eq!(fs::read_to_string(unit).unwrap(), contents);
+        fs::remove_dir_all(directory.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn no_installed_unit_does_not_create_or_start_one() {
+        let directory = root();
+        let spec = spec(&directory);
+        let mut manager = FakeManager::new([]);
+        assert!(start_cockpit_user_service(&spec.database, &directory, &mut manager).is_err());
+        assert!(!directory.exists());
+        assert!(manager.calls.borrow().is_empty());
     }
 
     #[test]
@@ -466,6 +600,7 @@ mod tests {
             collection_config: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
             database: unusual_path.join("agenturm state.sqlite"),
             interval_ms: 2_000,
+            otlp_port: 24318,
         };
         let unit_path = directory.join(UNIT_NAME);
         fs::write(&unit_path, render_systemd_unit(&spec).unwrap()).unwrap();

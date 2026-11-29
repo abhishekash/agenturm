@@ -184,15 +184,26 @@ pub(super) fn draw(
     draw_tabs(frame, tabs, state);
 
     let ui = &page.ui;
-    let content_hint = if let Some(table) = page.operation_table.active(ui) {
+    let content_hint = if state.tab == Tab::Prompts {
+        frame.render_widget(
+            Paragraph::new("Prompt reader closed · Enter or P to reopen.")
+                .wrap(Wrap { trim: true }),
+            body,
+        );
+        None
+    } else if let Some(table) = page.operation_table.active(ui) {
         table.draw(frame, body, ui.selected_title().unwrap_or("Tools"));
         Some(table.key_hint().to_owned())
     } else if let Some(table) = ui.selected_evidence() {
-        let visible = ui.evidence_visible();
+        // The session inspector uses the page-filter empty state even when
+        // its evidence table has no rows before filtering.
+        let visible = ui
+            .evidence_visible()
+            .or_else(|| table.rows.is_empty().then_some(&[]));
         if let Some(inspection) = &ui.evidence_inspection {
-            table.draw_expanded_filtered(frame, body, Some(&visible), ui.scroll, inspection);
+            table.draw_expanded_filtered(frame, body, visible, ui.scroll, inspection);
         } else {
-            table.draw_with_inspector_filtered(frame, body, Some(&visible), ui.scroll, true);
+            table.draw_with_inspector_filtered(frame, body, visible, ui.scroll, true);
         }
         Some("↑↓ select · Enter inspect · / filter · Esc back".to_owned())
     } else {
@@ -201,15 +212,7 @@ pub(super) fn draw(
     };
 
     let hints = if state.tabs_focused {
-        format!(
-            "↑↓ scroll · {}",
-            keymap::hint(&[
-                keymap::id::INSPECTOR_SECTIONS,
-                keymap::id::INSPECT,
-                keymap::id::BACK,
-                keymap::id::HELP,
-            ])
-        )
+        "←/→ section · Enter/↓ open · Esc back · ? help".to_owned()
     } else {
         format!(
             "↑↓ scroll · {}",

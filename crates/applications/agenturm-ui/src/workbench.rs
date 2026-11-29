@@ -69,7 +69,7 @@ pub struct RequestProof {
     pub history_identity: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PromptEntry {
     pub anchor: WorkAnchor,
     pub event_id: String,

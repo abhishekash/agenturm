@@ -262,6 +262,103 @@ fn failure_candidates_page_retained_metadata_at_one_snapshot() {
     assert!(!scratch.0.join("history.sqlite.workspace.sqlite").exists());
 }
 
+fn cockpit_reads_revoked_prompt_without_an_extra_key(db: &str, config: &str) {
+    use std::io::{self, Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    let size = libc::winsize {
+        ws_row: 24,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let (mut parent, mut child) = (-1, -1);
+    // SAFETY: valid output pointers for the descriptors and input for the size.
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut parent,
+                &mut child,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &size,
+            )
+        },
+        0
+    );
+    // SAFETY: openpty transferred ownership of both descriptors.
+    let (mut parent, child) =
+        unsafe { (fs::File::from_raw_fd(parent), fs::File::from_raw_fd(child)) };
+    // SAFETY: these are live descriptors owned by the test.
+    for fd in [parent.as_raw_fd(), child.as_raw_fd()] {
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
+    let mut cockpit = Command::new(env!("CARGO_BIN_EXE_agenturm"));
+    cockpit
+        .args(["cockpit", "--db", db])
+        .env("AGENTURM_CONTENT_CONFIG", config)
+        .env("TERM", "xterm-256color")
+        .stdin(child.try_clone().unwrap())
+        .stdout(child.try_clone().unwrap())
+        .stderr(child);
+    // SAFETY: the post-fork callback calls only async-signal-safe libc APIs.
+    unsafe {
+        cockpit.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut cockpit = cockpit.spawn().unwrap();
+    let mut output = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut pressed = false;
+    let read = (|| -> io::Result<bool> {
+        while Instant::now() < deadline {
+            let mut poll = libc::pollfd {
+                fd: parent.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: a single initialized pollfd is passed for the live terminal.
+            if unsafe { libc::poll(&mut poll, 1, 100) } <= 0 {
+                continue;
+            }
+            let mut buf = [0; 4096];
+            let n = parent.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            output.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&output);
+            if !pressed && text.contains("Pi session") {
+                parent.write_all(b"P")?;
+                pressed = true;
+            }
+            if text.contains("second private prompt") {
+                parent.write_all(b"q")?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })();
+    while Instant::now() < deadline && matches!(cockpit.try_wait(), Ok(None)) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = cockpit.kill();
+    assert!(
+        cockpit.wait().unwrap().success() && matches!(read, Ok(true)),
+        "P did not immediately display the prompt after revocation: {read:?}; {}",
+        String::from_utf8_lossy(&output)
+    );
+}
+
 #[test]
 fn prompts_are_grant_free_and_require_exact_committed_pi_bytes() {
     let (Some(plugin_host), Some(adapter)) = (
@@ -446,7 +543,9 @@ fn prompts_are_grant_free_and_require_exact_committed_pi_bytes() {
         result[0]["source_reference"].as_str().unwrap().to_owned()
     };
 
+    checked(content("grant", &["--config", config_arg]));
     checked(content("revoke", &[]));
+    cockpit_reads_revoked_prompt_without_an_extra_key(db_arg, config_arg);
     let local_prompts: Value = serde_json::from_str(&checked(list("pi-fixture"))).unwrap();
     assert_eq!(local_prompts.as_array().unwrap().len(), 3);
     assert_eq!(checked(preview(event("turn-1"))), "\"review message\"\n");

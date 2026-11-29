@@ -189,7 +189,7 @@ fn local_prompt_access_proves_exact_committed_bytes_and_scope() {
         .find(|item| item.turn_id == "turn-safe")
         .unwrap();
     let mut output = Vec::new();
-    let reveal = |output: &mut Vec<u8>, store: &Store| {
+    let reveal = |output: &mut Vec<u8>, store: Option<&Store>| {
         reveal_user_prompt(
             &db,
             &fixture,
@@ -203,10 +203,10 @@ fn local_prompt_access_proves_exact_committed_bytes_and_scope() {
                 history_identity: reference.history_identity.as_deref(),
             },
             output,
-            Some(store),
+            store,
         )
     };
-    reveal(&mut output, &store).unwrap();
+    reveal(&mut output, Some(&store)).unwrap();
     assert!(
         String::from_utf8(output)
             .unwrap()
@@ -238,12 +238,19 @@ fn local_prompt_access_proves_exact_committed_bytes_and_scope() {
             .unwrap()
             .contains("API_KEY=fixture-private-value")
     );
+    store.grant_content(&scope).unwrap();
     store
         .revoke_content(scope.source_id(), scope.kind())
         .unwrap();
-    assert_eq!(fixture.list(Some(&store), "fixture", None).len(), 2);
     let mut after_revoke = Vec::new();
-    reveal(&mut after_revoke, &store).unwrap();
+    store
+        .with_user_content_fence(|_| {
+            // A write transaction (as well as the process lease) is already held.
+            // The local prompt path must still list and read on its own connection.
+            assert_eq!(fixture.list(None, "fixture", None).len(), 2);
+            reveal(&mut after_revoke, None).unwrap();
+        })
+        .unwrap();
     assert!(
         String::from_utf8(after_revoke)
             .unwrap()
@@ -256,7 +263,7 @@ fn local_prompt_access_proves_exact_committed_bytes_and_scope() {
     )
     .unwrap();
     let mut changed_output = Vec::new();
-    assert!(reveal(&mut changed_output, &store).is_err());
+    assert!(reveal(&mut changed_output, None).is_err());
     assert!(
         changed_output.is_empty(),
         "a prompt read still requires the exact committed-byte proof"

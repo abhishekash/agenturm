@@ -56,8 +56,8 @@ pub use workbench::{
 pub use workspace::{
     HistorySelection, McpSearchScope, NativeSessionContext, ProjectOrigin, RecordedSession,
     ReviewVersion, RosterWakeSignal, SessionCatalog, SessionCursor, SessionView, WorkspaceRequest,
-    WorkspaceResponse, WorkspaceView, run_workspace, run_workspace_with_roster_signal,
-    run_workspace_with_stop,
+    WorkspaceResponse, WorkspaceView, run_workspace, run_workspace_with_readers,
+    run_workspace_with_roster_signal, run_workspace_with_stop,
 };
 
 use agenturm_kernel::ReadSnapshot;
@@ -82,6 +82,21 @@ struct Pane {
     rows: Vec<MetricRow>,
 }
 
+/// Width-specific wrapping for the active generic pane. Styles are resolved
+/// when drawing so changing themes does not invalidate the text layout.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct WrappedPane {
+    pane: usize,
+    width: u16,
+    lines: Vec<WrappedLine>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct WrappedLine {
+    text: String,
+    label_end: Option<usize>,
+}
+
 /// Keyboard and selection state for a rendered kernel snapshot.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UiModel {
@@ -90,6 +105,9 @@ pub struct UiModel {
     /// Page-local filter per selected evidence pane. The committed query moves
     /// with the pane across older/newer pages; the draft only lives here.
     evidence_filter: BTreeMap<ExtensionId, pane_filter::Filter>,
+    /// Row indices for committed filters only; unfiltered tables use identity
+    /// indexing. Draft edits, scrolling and resize do not rebuild these.
+    evidence_projection: BTreeMap<ExtensionId, Vec<usize>>,
     /// Python's Activity Prompts control, projected from typed NativeRequest
     /// rows and retained while moving among evidence panes.
     activity_prompts_only: bool,
@@ -99,6 +117,7 @@ pub struct UiModel {
     scroll_limit: usize,
     viewport_width: u16,
     viewport_height: u16,
+    wrapped_pane: Option<WrappedPane>,
     observations: usize,
     truncated: bool,
     older_cursor: Option<ObservationPosition>,
@@ -166,6 +185,7 @@ impl UiModel {
             panes,
             evidence: EvidenceTables::new(),
             evidence_filter: BTreeMap::new(),
+            evidence_projection: BTreeMap::new(),
             activity_prompts_only: false,
             evidence_inspection: None,
             selected: 0,
@@ -173,6 +193,7 @@ impl UiModel {
             scroll_limit: 0,
             viewport_width: 0,
             viewport_height: 0,
+            wrapped_pane: None,
             observations: snapshot.observations.len(),
             truncated: snapshot.observations_truncated,
             older_cursor,
@@ -255,49 +276,66 @@ impl UiModel {
         self.panes.get(self.selected)?.id.clone()
     }
 
-    fn evidence_matches(table: &EvidenceTable, filter: &pane_filter::Filter, index: usize) -> bool {
-        let Some(row) = table.rows.get(index) else {
-            return false;
-        };
-        filter.matches(
-            row.cells
+    fn refresh_evidence_projection(&mut self, id: &ExtensionId) {
+        let prompts_only = self.activity_prompts_only
+            && self
+                .panes
                 .iter()
-                .map(String::as_str)
-                .chain(
-                    row.details
-                        .iter()
-                        .flat_map(|detail| [detail.label.as_str(), detail.value.as_str()]),
-                )
-                .chain(
-                    table
-                        .context
-                        .iter()
-                        .flat_map(|detail| [detail.label.as_str(), detail.value.as_str()]),
-                ),
-        )
-    }
-
-    /// Actual row indices in the selected evidence table after its page-local
-    /// filter. The returned order is the rendered order.
-    fn evidence_visible(&self) -> Vec<usize> {
-        let Some(table) = self.selected_evidence() else {
-            return Vec::new();
+                .any(|pane| pane.id.as_ref() == Some(id) && pane.title == "Activity");
+        let matcher = self
+            .evidence_filter
+            .get(id)
+            .and_then(pane_filter::Filter::matcher);
+        if !prompts_only && matcher.is_none() {
+            self.evidence_projection.remove(id);
+            return;
+        }
+        let Some(table) = self.evidence.get(id) else {
+            return;
         };
-        let prompts_only = self.activity_prompts_only && self.selected_title() == Some("Activity");
-        let filter = self
-            .selected_evidence_id()
-            .and_then(|id| self.evidence_filter.get(&id));
-        (0..table.rows.len())
-            .filter(|index| {
-                let row = &table.rows[*index];
-                (!prompts_only
-                    || row
+        let rows = table
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                if prompts_only
+                    && !row
                         .cells
                         .get(1)
-                        .is_some_and(|kind| kind == "Native request"))
-                    && filter.is_none_or(|filter| Self::evidence_matches(table, filter, *index))
+                        .is_some_and(|kind| kind == "Native request")
+                {
+                    return None;
+                }
+                matcher
+                    .as_ref()
+                    .is_none_or(|matcher| {
+                        matcher.matches(
+                            row.cells
+                                .iter()
+                                .map(String::as_str)
+                                .chain(
+                                    row.details
+                                        .iter()
+                                        .flat_map(|row| [row.label.as_str(), row.value.as_str()]),
+                                )
+                                .chain(
+                                    table
+                                        .context
+                                        .iter()
+                                        .flat_map(|row| [row.label.as_str(), row.value.as_str()]),
+                                ),
+                        )
+                    })
+                    .then_some(index)
             })
-            .collect()
+            .collect();
+        self.evidence_projection.insert(id.clone(), rows);
+    }
+
+    /// Actual row indices, in render order, or `None` for identity indexing.
+    fn evidence_visible(&self) -> Option<&[usize]> {
+        let id = self.panes.get(self.selected)?.id.as_ref()?;
+        self.evidence_projection.get(id).map(Vec::as_slice)
     }
 
     pub(crate) fn activity_prompts_only(&self) -> bool {
@@ -317,19 +355,29 @@ impl UiModel {
         if !self.activity_prompts_available() {
             return None;
         }
+        let id = self.selected_evidence_id()?;
         let previous = self.evidence_actual_row();
         self.activity_prompts_only = !self.activity_prompts_only;
-        let visible = self.evidence_visible();
+        self.refresh_evidence_projection(&id);
         self.scroll = previous
-            .and_then(|actual| visible.iter().position(|index| *index == actual))
+            .and_then(|actual| match self.evidence_visible() {
+                Some(visible) => visible.binary_search(&actual).ok(),
+                None => Some(actual),
+            })
             .unwrap_or(0);
         self.update_scroll_limit();
         Some(self.activity_prompts_only)
     }
 
     fn evidence_actual_row(&self) -> Option<usize> {
-        let visible = self.evidence_visible();
-        visible.get(self.scroll).copied()
+        match self.evidence_visible() {
+            Some(visible) => visible.get(self.scroll).copied(),
+            None => self
+                .selected_evidence()?
+                .rows
+                .get(self.scroll)
+                .map(|_| self.scroll),
+        }
     }
 
     pub(crate) fn evidence_filter_editing(&self) -> bool {
@@ -350,38 +398,25 @@ impl UiModel {
         }
     }
 
-    fn evidence_filter_active(&self) -> bool {
-        self.activity_prompts_only()
-            || self
-                .selected_evidence_id()
-                .and_then(|id| self.evidence_filter.get(&id))
-                .is_some_and(pane_filter::Filter::active)
-    }
-
     /// Applies `/`, editing keys and Esc-clear to the selected evidence pane.
     pub(crate) fn evidence_filter_key(&mut self, key: KeyCode) -> bool {
         let Some(id) = self.selected_evidence_id() else {
             return false;
         };
-        let table = match self.evidence.get(&id) {
-            Some(table) => table,
-            None => return false,
-        };
+        if !self.evidence.contains_key(&id) {
+            return false;
+        }
         let previous_actual = self.evidence_actual_row();
         let filter = self.evidence_filter.entry(id.clone()).or_default();
         match filter.key(key) {
             pane_filter::FilterKey::Ignored => false,
             pane_filter::FilterKey::Handled => true,
             pane_filter::FilterKey::Changed => {
-                let visible = (0..table.rows.len())
-                    .filter(|index| Self::evidence_matches(table, filter, *index))
-                    .collect::<Vec<_>>();
-                let position = previous_actual
-                    .and_then(|actual| visible.iter().position(|index| *index == actual))
-                    .unwrap_or_else(|| {
-                        pane_filter::selection(&visible, previous_actual).unwrap_or(0)
-                    });
-                self.scroll = position;
+                self.refresh_evidence_projection(&id);
+                self.scroll = match self.evidence_visible() {
+                    Some(visible) => pane_filter::selection(visible, previous_actual).unwrap_or(0),
+                    None => previous_actual.unwrap_or(0),
+                };
                 self.update_scroll_limit();
                 self.evidence_inspection = None;
                 true
@@ -399,10 +434,8 @@ impl UiModel {
                 self.evidence_filter.insert(id.clone(), filter.committed());
             }
         }
-        if let Some(table) = self.selected_evidence() {
-            let visible = self.evidence_visible();
-            let _ = table;
-            self.scroll = self.scroll.min(visible.len().saturating_sub(1));
+        for id in self.evidence.keys().cloned().collect::<Vec<_>>() {
+            self.refresh_evidence_projection(&id);
         }
         self.update_scroll_limit();
     }
@@ -412,13 +445,13 @@ impl UiModel {
     pub(crate) fn selected_evidence_export(&self) -> Option<(&str, &EvidenceRow, usize, usize)> {
         let table = self.selected_evidence()?;
         let pane = self.panes.get(self.selected)?;
-        let visible = self.evidence_visible();
-        let actual = *visible.get(self.scroll)?;
+        let actual = self.evidence_actual_row()?;
         Some((
             pane.title.as_str(),
             table.rows.get(actual)?,
             self.scroll,
-            visible.len(),
+            self.evidence_visible()
+                .map_or(table.rows.len(), <[usize]>::len),
         ))
     }
 
@@ -427,7 +460,7 @@ impl UiModel {
         if table.spec.title != "Traces" {
             return None;
         }
-        let actual = *self.evidence_visible().get(self.scroll)?;
+        let actual = self.evidence_actual_row()?;
         table.operation_targets.get(actual).map(Vec::as_slice)
     }
 
@@ -480,19 +513,38 @@ impl UiModel {
     }
 
     fn update_scroll_limit(&mut self) {
-        if self.selected_evidence().is_some() {
-            let visible = self.evidence_visible().len();
+        if let Some(table) = self.selected_evidence() {
+            let visible = self
+                .evidence_visible()
+                .map_or(table.rows.len(), <[usize]>::len);
+            self.wrapped_pane = None;
             self.scroll_limit = visible.saturating_sub(1);
             self.scroll = self.scroll.min(self.scroll_limit);
             return;
         }
         let Some(pane) = self.panes.get(self.selected) else {
+            self.wrapped_pane = None;
             self.scroll = 0;
             self.scroll_limit = 0;
             return;
         };
+        let width = self.viewport_width.saturating_sub(2).max(1);
+        let wrapped = &mut self.wrapped_pane;
+        if wrapped
+            .as_ref()
+            .is_none_or(|cache| (cache.pane, cache.width) != (self.selected, width))
+        {
+            *wrapped = Some(WrappedPane {
+                pane: self.selected,
+                width,
+                lines: pane_lines(pane, width),
+            });
+        }
         let visible_lines = usize::from(self.viewport_height.saturating_sub(8).max(1));
-        self.scroll_limit = pane_lines(pane, self.viewport_width.saturating_sub(2))
+        self.scroll_limit = wrapped
+            .as_ref()
+            .unwrap()
+            .lines
             .len()
             .saturating_sub(visible_lines)
             .min(usize::from(u16::MAX));
@@ -583,6 +635,8 @@ pub struct RecordedTurn {
 
 #[derive(Default)]
 pub struct HistoryFeatures {
+    /// Exact inspector panes built from the same unprojected session page.
+    pub inspector_panes: Box<[(SessionView, ExtensionId)]>,
     /// Ordered continuation of the unfiltered history page.
     pub continuation: Option<Box<ObservationPosition>>,
     pub metric_history: Option<Box<agenturm_kernel::retained_history::MetricHistoryPage>>,
@@ -606,6 +660,7 @@ pub struct HistoryPage {
 }
 
 struct PageView {
+    inspector_panes: Box<[(SessionView, ExtensionId)]>,
     snapshot_id: ReadSnapshot,
     review_before: Option<ObservationPosition>,
     review_events: Vec<ObservationPosition>,
@@ -687,6 +742,7 @@ impl PageView {
         ui.turn_available = !in_turn && !page.turns.is_empty();
         Self {
             snapshot_id,
+            inspector_panes: page.features.inspector_panes,
             review_before: None,
             review_events,
             history_identity: page.history_identity,
@@ -964,9 +1020,7 @@ fn draw(
             area,
         );
         evidence_view::header(frame, model, head);
-        let visible = model.evidence_visible();
-        let filtered = model.evidence_filter_active();
-        let rows = filtered.then_some(visible.as_slice());
+        let rows = model.evidence_visible();
         let keys = if let Some(inspection) = &model.evidence_inspection {
             table.draw_expanded_filtered(frame, body, rows, model.scroll, inspection);
             "↑↓ scroll · PgUp/PgDn page · Esc back"
@@ -1140,38 +1194,51 @@ pub(crate) fn render_selected_pane(frame: &mut Frame, model: &UiModel, area: Rec
         );
         return;
     };
-    let content_width = area.width.saturating_sub(2);
-    frame.render_widget(
-        Paragraph::new(pane_lines(pane, content_width))
-            .block(panel(pane.title.as_str()))
-            .scroll((model.scroll as u16, 0)),
-        area,
-    );
+    let block = panel(pane.title.as_str());
+    let inner = block.inner(area);
+    let width = inner.width.max(1);
+    let uncached;
+    let lines = if let Some(cache) = &model.wrapped_pane
+        && (cache.pane, cache.width) == (model.selected, width)
+    {
+        &cache.lines
+    } else {
+        uncached = pane_lines(pane, width);
+        &uncached
+    };
+    let lines = lines
+        .iter()
+        .skip(usize::from(model.scroll as u16))
+        .take(usize::from(inner.height))
+        .map(|line| {
+            if pane.rows.is_empty() {
+                Line::styled(line.text.as_str(), theme::muted())
+            } else if let Some(end) = line.label_end {
+                let (label, value) = line.text.split_at(end);
+                Line::from(vec![Span::styled(label, label_style()), Span::raw(value)])
+            } else {
+                Line::from(line.text.as_str())
+            }
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn pane_lines(pane: &Pane, width: u16) -> Vec<Line<'static>> {
+fn pane_lines(pane: &Pane, width: u16) -> Vec<WrappedLine> {
     if pane.rows.is_empty() {
-        return vec![Line::from(Span::styled(
-            "No data in this view yet",
-            theme::muted(),
-        ))];
+        return vec![WrappedLine {
+            text: "No data in this view yet".into(),
+            label_end: None,
+        }];
     }
-    let width = usize::from(width.max(1));
+    let width = usize::from(width);
     let mut output = Vec::new();
     for row in &pane.rows {
         let label = visible_text(&row.label);
         let text = format!("{label}  {}", visible_text(&row.value));
-        for (index, chunk) in wrap_display_width(&text, width).into_iter().enumerate() {
-            if index == 0
-                && let Some(value) = chunk.strip_prefix(&label)
-            {
-                output.push(Line::from(vec![
-                    Span::styled(label.clone(), label_style()),
-                    Span::raw(value.to_owned()),
-                ]));
-            } else {
-                output.push(Line::from(chunk));
-            }
+        for (index, text) in wrap_display_width(&text, width).into_iter().enumerate() {
+            let label_end = (index == 0 && text.starts_with(&label)).then_some(label.len());
+            output.push(WrappedLine { text, label_end });
         }
     }
     output
@@ -1404,6 +1471,84 @@ mod tests {
             model.scroll, limit,
             "scroll stops at the final visible page"
         );
+    }
+
+    #[test]
+    fn wrapped_pane_matches_full_paragraph_at_each_width() {
+        let mut snapshot = snapshot_with_panes();
+        snapshot
+            .panes
+            .get_mut(&ExtensionId::parse("pane.activity").unwrap())
+            .unwrap()
+            .rows = (0..50)
+            .map(|i| MetricRow {
+                label: format!("任务 {i:02} · Cafe\u{301}"),
+                value: "修复 👩‍💻 café\t ".repeat(12),
+            })
+            .collect();
+        let mut model = UiModel::from_snapshot(snapshot);
+        let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+        let mut reference = Terminal::new(TestBackend::new(60, 18)).unwrap();
+        for (width, height) in [(60, 18), (80, 24), (120, 32), (60, 18)] {
+            terminal.backend_mut().resize(width, height);
+            reference.backend_mut().resize(width, height);
+            model.set_viewport(width, height);
+            assert_eq!(model.wrapped_pane.as_ref().unwrap().width, width - 2);
+            let cached = model.wrapped_pane.as_ref().unwrap().lines.as_ptr();
+            for _ in 0..5 {
+                model.scroll_down();
+                model.set_viewport(width, height);
+                assert_eq!(model.wrapped_pane.as_ref().unwrap().lines.as_ptr(), cached);
+            }
+            terminal
+                .draw(|frame| render_selected_pane(frame, &model, frame.area()))
+                .unwrap();
+            reference
+                .draw(|frame| {
+                    let pane = &model.panes[model.selected];
+                    let lines = pane
+                        .rows
+                        .iter()
+                        .flat_map(|row| {
+                            let label = visible_text(&row.label);
+                            wrap_display_width(
+                                &format!("{label}  {}", visible_text(&row.value)),
+                                usize::from(width - 2),
+                            )
+                            .into_iter()
+                            .enumerate()
+                            .map(move |(i, text)| {
+                                if i == 0
+                                    && let Some(value) = text.strip_prefix(&label)
+                                {
+                                    Line::from(vec![
+                                        Span::styled(label.clone(), label_style()),
+                                        Span::raw(value.to_owned()),
+                                    ])
+                                } else {
+                                    Line::from(text)
+                                }
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    frame.render_widget(
+                        Paragraph::new(lines)
+                            .block(panel(pane.title.as_str()))
+                            .scroll((model.scroll as u16, 0)),
+                        frame.area(),
+                    );
+                })
+                .unwrap();
+            assert_eq!(
+                terminal.backend().buffer(),
+                reference.backend().buffer(),
+                "{width}×{height}"
+            );
+        }
+        model.select_next();
+        assert_eq!(model.wrapped_pane.as_ref().unwrap().pane, model.selected);
+        assert_eq!(model.selected_title(), Some("Usage"));
+        assert_eq!(model.scroll, 0);
     }
 
     #[test]

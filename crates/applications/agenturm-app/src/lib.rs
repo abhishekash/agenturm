@@ -26,6 +26,7 @@ mod history_change_watch;
 mod host_cli;
 mod inspector_activity;
 mod investigate_cli;
+mod local_collector;
 mod mcp_inventory;
 mod metric_history;
 mod native_session_context;
@@ -1035,6 +1036,7 @@ fn execute_systemd_service(action: &ServiceCommand) -> Result<String, String> {
                 collection_config: config,
                 database,
                 interval_ms: *interval_ms,
+                otlp_port: trace_receiver::collector_port()?,
             };
             let path = install_user_service(&spec, &unit_directory, &mut manager)?;
             Ok(format!(
@@ -1802,16 +1804,8 @@ pub fn execute_cockpit_with_extensions(
     db: Option<&std::path::Path>,
     extensions: ResolvedExtensionCatalog,
 ) -> Result<(), String> {
-    if let Some(db) = db {
-        return execute_inspect_ui(&InspectOptions {
-            db: db.to_path_buf(),
-            extensions,
-        });
-    }
-    let mut startup = None;
-    let mut app = AgenturmApp::default_composition();
     #[cfg(target_os = "linux")]
-    let extensions = if extensions.extensions.is_empty() {
+    let extensions = if db.is_none() && extensions.extensions.is_empty() {
         default_cockpit_extensions(
             std::env::var_os("XDG_CONFIG_HOME").as_deref(),
             std::env::var_os("HOME").as_deref(),
@@ -1819,56 +1813,69 @@ pub fn execute_cockpit_with_extensions(
     } else {
         extensions
     };
+    let mut app = AgenturmApp::default_composition();
     install_process_extensions(&mut app, &extensions)?;
-    let mut store = None;
-    let ui_stop = Arc::new(AtomicBool::new(false));
-    let loader_stop = Arc::clone(&ui_stop);
+    // Report an invalid explicit archive before entering the terminal, and
+    // let the refresh worker reuse that read-only connection.
+    let archive = db
+        .map(Store::open_read_only)
+        .transpose()
+        .map_err(|error| format!("open store failed: {error}"))?;
     let roster_changed = Arc::new(agenturm_ui::RosterWakeSignal::default());
-    let loader_roster_changed = Arc::clone(&roster_changed);
-    let mut shared_history_watch = None;
-    agenturm_ui::run_workspace_with_roster_signal(
-        move |request| {
-            if startup.is_none() {
-                startup = Some(cockpit_startup::prepare_cockpit_store_with_roster_signal(
-                    None,
-                    Arc::clone(&loader_roster_changed),
-                )?);
+    // Share startup and the watcher, not a history connection or loader queue.
+    let startup = std::sync::OnceLock::new();
+    let history_watch = std::sync::OnceLock::new();
+    let open = || {
+        let startup = startup
+            .get_or_init(|| cockpit_startup::prepare_cockpit_store(db))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        // A separate SQLite connection sees commits from either collector.
+        // Periodic roster refresh still works if the watcher cannot start.
+        history_watch.get_or_init(|| {
+            let signal = Arc::clone(&roster_changed);
+            history_change_watch::HistoryChangeWatch::start(&startup.db, move || signal.raise())
+        });
+        Ok::<_, String>(startup)
+    };
+    let lane = |mut app: AgenturmApp, mut store: Option<Store>| {
+        move |request: WorkspaceRequest, cancel: Arc<AtomicBool>| {
+            let startup = open()?;
+            if cancel.load(Ordering::Acquire) {
+                return Err("History read cancelled".into());
             }
-            let startup = startup.as_ref().expect("cockpit store prepared");
+            let request = match request {
+                WorkspaceRequest::Work(command)
+                    if cockpit_workflows::is_prompt_command(&command) =>
+                {
+                    return startup.prompt(command).map(WorkspaceResponse::Work);
+                }
+                request => request,
+            };
             if store.is_none() {
                 store = Some(
                     Store::open_read_only(&startup.db)
                         .map_err(|error| format!("Open history failed: {error}"))?,
                 );
-                if !startup.has_collector() {
-                    let wake = Arc::clone(&loader_roster_changed);
-                    if let Some(watch) =
-                        history_change_watch::HistoryChangeWatch::start(&startup.db, move || {
-                            wake.raise();
-                        })
-                    {
-                        let _ = shared_history_watch.insert(watch);
-                    }
-                }
             }
-            let store = store.as_ref().expect("history opened");
-            match request {
-                WorkspaceRequest::Work(command)
-                    if cockpit_workflows::is_prompt_command(&command) =>
-                {
-                    startup.prompt(command).map(WorkspaceResponse::Work)
-                }
-                request => {
-                    let native_sources = matches!(
-                        request,
-                        WorkspaceRequest::Sessions(_) | WorkspaceRequest::History { .. }
-                    )
-                    .then(|| {
-                        startup
-                            .source_authority()
-                            .or_else(|| native_session_context::configured_sources(&startup.db))
-                    })
-                    .flatten();
+            let native_sources = matches!(
+                request,
+                WorkspaceRequest::Sessions(_)
+                    | WorkspaceRequest::History {
+                        selection: HistorySelection::All(_),
+                        ..
+                    }
+            )
+            .then(|| {
+                startup
+                    .source_authority()
+                    .or_else(|| native_session_context::configured_sources(&startup.db))
+            })
+            .flatten();
+            store
+                .as_ref()
+                .expect("history opened")
+                .with_read_cancellation(Arc::clone(&cancel), |store| {
                     workspace_response_with_sources(
                         &mut app,
                         store,
@@ -1876,48 +1883,58 @@ pub fn execute_cockpit_with_extensions(
                         request,
                         || startup.notice(),
                         native_sources.as_ref(),
-                        &loader_stop,
+                        &cancel,
                     )
-                }
+                })
+        }
+    };
+    let ui_stop = Arc::new(AtomicBool::new(false));
+    let mut commands = lane(AgenturmApp::default_composition(), None);
+    let foreground = lane(app, None);
+    let mut roster_store = archive;
+    agenturm_ui::run_workspace_with_readers(
+        |request| commands(request, Arc::clone(&ui_stop)),
+        foreground,
+        |request, cancel, publish| {
+            if !matches!(request, WorkspaceRequest::Sessions(None)) {
+                return Err("Roster worker received an unexpected request".into());
             }
+            let startup = open()?;
+            if cancel.load(Ordering::Acquire) {
+                return Err("Roster read cancelled".into());
+            }
+            if roster_store.is_none() {
+                roster_store = Some(
+                    Store::open_read_only(&startup.db)
+                        .map_err(|error| format!("Open roster history failed: {error}"))?,
+                );
+            }
+            roster_store
+                .as_ref()
+                .expect("roster history opened")
+                .with_read_cancellation(Arc::clone(&cancel), |store| {
+                    load_progressive_roster(
+                        store,
+                        &startup.db,
+                        || startup.notice(),
+                        || {
+                            startup
+                                .source_authority()
+                                .or_else(|| native_session_context::configured_sources(&startup.db))
+                        },
+                        &cancel,
+                        publish,
+                    )
+                })
         },
-        ui_stop,
-        Some(roster_changed),
+        Arc::clone(&ui_stop),
+        Some(Arc::clone(&roster_changed)),
     )
     .map_err(|error| error.to_string())
 }
 
 pub fn execute_inspect_ui(options: &InspectOptions) -> Result<(), String> {
-    let mut app = AgenturmApp::default_composition();
-    install_process_extensions(&mut app, &options.extensions)?;
-    let store = Store::open_read_only(&options.db)
-        .map_err(|error| format!("open store failed: {error}"))?;
-    let db = options.db.clone();
-    let ui_stop = Arc::new(AtomicBool::new(false));
-    let loader_stop = Arc::clone(&ui_stop);
-    let roster_changed = Arc::new(agenturm_ui::RosterWakeSignal::default());
-    let wake = Arc::clone(&roster_changed);
-    let _shared_history_watch =
-        history_change_watch::HistoryChangeWatch::start(&db, move || wake.raise());
-    agenturm_ui::run_workspace_with_roster_signal(
-        move |request| {
-            let native_sources = matches!(request, WorkspaceRequest::Sessions(_))
-                .then(|| native_session_context::configured_sources(&db))
-                .flatten();
-            workspace_response_with_sources(
-                &mut app,
-                &store,
-                &db,
-                request,
-                || None,
-                native_sources.as_ref(),
-                &loader_stop,
-            )
-        },
-        ui_stop,
-        Some(roster_changed),
-    )
-    .map_err(|error| error.to_string())
+    execute_cockpit_with_extensions(Some(&options.db), options.extensions.clone())
 }
 
 fn install_process_extensions(
@@ -1980,7 +1997,11 @@ fn workspace_response_with_sources(
     let notification_unavailable = if matches!(
         &request,
         WorkspaceRequest::Sessions(None)
-            | WorkspaceRequest::History { before: None, .. }
+            | WorkspaceRequest::History {
+                selection: HistorySelection::All(_),
+                before: None,
+                ..
+            }
             | WorkspaceRequest::MetricHistory(_)
             | WorkspaceRequest::Work(
                 agenturm_ui::WorkCommand::Workflow | agenturm_ui::WorkCommand::WorkflowAlerts
@@ -2087,12 +2108,54 @@ fn load_session_catalog(
     load_session_catalog_with_sources(store, db, before, None)
 }
 
-fn load_session_catalog_with_sources(
+/// Publish actionable rows before reading the slower, optional metadata. Both
+/// stages use the same retained page: enrichment never reissues a latest query.
+fn load_progressive_roster(
     store: &impl HistoryReader,
     db: &std::path::Path,
+    notice: impl Fn() -> Option<String>,
+    sources: impl FnOnce() -> Option<discovery::SourceAuthority>,
+    stop: &AtomicBool,
+    publish: &mut dyn FnMut(WorkspaceResponse) -> bool,
+) -> Result<WorkspaceResponse, String> {
+    let mut page = query_roster_page(store, None)?;
+    let mut catalog = basic_session_catalog(store, &page);
+    if page.sessions.is_empty() {
+        catalog.notice = notice();
+        return Ok(WorkspaceResponse::Sessions(catalog));
+    }
+    let mut initial = catalog.clone();
+    initial.notice = Some("Loading task details and attention status…".into());
+    if !publish(WorkspaceResponse::Sessions(initial)) || stop.load(Ordering::Acquire) {
+        return Ok(WorkspaceResponse::Sessions(catalog));
+    }
+    let sources = sources();
+    enrich_session_catalog(store, db, &mut page, &mut catalog, true, sources.as_ref());
+    #[cfg(target_os = "linux")]
+    if !stop.load(Ordering::Acquire) && attention::poll_workflow_delivery(store, db, stop).is_err()
+    {
+        append_roster_notice(
+            &mut catalog,
+            "Workflow notification check unavailable".into(),
+        );
+    }
+    if let Some(status) = notice() {
+        append_roster_notice(&mut catalog, status);
+    }
+    Ok(WorkspaceResponse::Sessions(catalog))
+}
+
+fn append_roster_notice(catalog: &mut SessionCatalog, status: String) {
+    catalog.notice = Some(match catalog.notice.take() {
+        Some(previous) if previous != status => format!("{previous} · {status}"),
+        _ => status,
+    });
+}
+
+fn query_roster_page(
+    store: &impl HistoryReader,
     before: Option<SessionCursor>,
-    source_authority: Option<&discovery::SourceAuthority>,
-) -> Result<SessionCatalog, String> {
+) -> Result<agenturm_store::SessionPage, String> {
     let mut query = SessionQuery::latest(200);
     query.before = before.map(|cursor| SessionPosition {
         observed_at_unix_ns: cursor.updated_at_unix_ns,
@@ -2101,68 +2164,175 @@ fn load_session_catalog_with_sources(
         snapshot_id: cursor.snapshot_id,
     });
     query.snapshot_id = query.before.as_ref().map(|cursor| cursor.snapshot_id);
-    let mut page = store
+    store
         .query_sessions(&query)
-        .map_err(|error| format!("Read sessions failed: {error}"))?;
-    let mut notice = None;
+        .map_err(|error| format!("Read sessions failed: {error}"))
+}
+
+fn load_session_catalog_with_sources(
+    store: &impl HistoryReader,
+    db: &std::path::Path,
+    before: Option<SessionCursor>,
+    source_authority: Option<&discovery::SourceAuthority>,
+) -> Result<SessionCatalog, String> {
+    let pin_pending = before.is_none();
+    let mut page = query_roster_page(store, before)?;
+    let mut catalog = basic_session_catalog(store, &page);
+    enrich_session_catalog(
+        store,
+        db,
+        &mut page,
+        &mut catalog,
+        pin_pending,
+        source_authority,
+    );
+    Ok(catalog)
+}
+
+fn basic_recorded_session(
+    session: &agenturm_store::SessionSummary,
+    snapshot_id: agenturm_kernel::ReadSnapshot,
+    history_identity: Option<&str>,
+) -> RecordedSession {
+    let life = session.lifecycle.as_ref();
+    RecordedSession {
+        harness_id: session.harness_id.as_str().to_owned(),
+        session_id: session.session_id.clone(),
+        project_origin: None,
+        project_path: None,
+        task_title: None,
+        native_context: None,
+        worker_id: life.and_then(|life| life.worker_id.clone()),
+        pending_requests: Vec::new(),
+        history_identity: history_identity.map(str::to_owned),
+        updated_at_unix_ns: session.observed_at_unix_ns,
+        snapshot_id,
+        state: life.map(|life| life.state.clone()),
+        reason: life.and_then(|life| life.reason_code.clone()),
+        turn_id: life.and_then(|life| life.turn_id.clone()),
+        parent_session_id: session.parent_session_id.clone(),
+        relationship_kind: session.relationship_kind,
+        review_version: ReviewVersion {
+            receipt_sequence: session.review_version.receipt_sequence,
+            retained_observations: session.review_version.retained_observations,
+        },
+        reviewed: false,
+        review_status_known: false,
+        pending_status_known: false,
+    }
+}
+
+fn basic_session_catalog(
+    store: &impl HistoryReader,
+    page: &agenturm_store::SessionPage,
+) -> SessionCatalog {
     let history_identity = store.workspace_history_identity();
+    let sessions = page
+        .sessions
+        .iter()
+        .map(|session| {
+            basic_recorded_session(session, page.snapshot_id, history_identity.as_deref())
+        })
+        .collect();
+    let older = page.next_before.as_ref().map(|cursor| SessionCursor {
+        harness_id: cursor.harness_id.clone(),
+        session_id: cursor.session_id.clone(),
+        updated_at_unix_ns: cursor.observed_at_unix_ns,
+        snapshot_id: cursor.snapshot_id,
+    });
+    SessionCatalog {
+        sessions,
+        older,
+        notice: None,
+        day_start_unix_ns: local_day_start_unix_ns(),
+    }
+}
+
+fn enrich_session_catalog(
+    store: &impl HistoryReader,
+    db: &std::path::Path,
+    page: &mut agenturm_store::SessionPage,
+    catalog: &mut SessionCatalog,
+    pin_pending: bool,
+    source_authority: Option<&discovery::SourceAuthority>,
+) {
+    if page.sessions.is_empty() {
+        return;
+    }
     let mut pending = std::collections::HashMap::<_, Vec<_>>::new();
-    if !page.sessions.is_empty() {
-        match cockpit_workflows::roster_pending(store, db, page.snapshot_id) {
-            Ok((requests, partial)) => {
-                let mut pinned_keys = Vec::new();
-                let mut included = page
+    let mut pending_status_known = false;
+    match cockpit_workflows::roster_pending(store, db, page.snapshot_id) {
+        Ok((requests, partial)) => {
+            pending_status_known = !partial;
+            if partial {
+                append_roster_notice(catalog, "Pending request coverage is partial".into());
+            }
+            for item in requests {
+                pending
+                    .entry((item.owner.source.clone(), item.owner.session.clone()))
+                    .or_default()
+                    .push(item);
+            }
+            if pin_pending {
+                // Resolve exact source/session facts at the initial watermark.
+                // The extra rows must not move the regular pagination cursor.
+                let included = page
                     .sessions
                     .iter()
-                    .map(|session| {
-                        (
-                            session.harness_id.as_str().to_owned(),
-                            session.session_id.clone(),
-                        )
-                    })
+                    .map(|row| (row.harness_id.as_str(), row.session_id.as_str()))
                     .collect::<std::collections::HashSet<_>>();
-                for item in requests {
-                    if query.before.is_none()
-                        && included.insert((item.owner.source.clone(), item.owner.session.clone()))
-                    {
-                        pinned_keys.push(agenturm_store::SessionKey {
-                            harness_id: item.owner.source.clone(),
-                            session_id: item.owner.session.clone(),
-                        });
-                    }
-                    pending
-                        .entry((item.owner.source.clone(), item.owner.session.clone()))
-                        .or_default()
-                        .push(item);
-                }
-                if !pinned_keys.is_empty() {
+                let keys = pending
+                    .keys()
+                    .filter(|(source, session)| {
+                        !included.contains(&(source.as_str(), session.as_str()))
+                    })
+                    .map(|(source, session)| agenturm_store::SessionKey {
+                        harness_id: source.clone(),
+                        session_id: session.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                let count = keys.len();
+                if count > 0 {
                     match store.query_sessions(&SessionQuery {
-                        limit: pinned_keys.len(),
+                        session_keys: Some(keys),
                         snapshot_id: Some(page.snapshot_id),
-                        session_keys: Some(pinned_keys),
-                        ..SessionQuery::latest(1)
+                        ..SessionQuery::latest(count)
                     }) {
                         Ok(pinned) if pinned.snapshot_id == page.snapshot_id => {
+                            let history_identity = catalog
+                                .sessions
+                                .first()
+                                .and_then(|row| row.history_identity.clone());
+                            catalog.sessions.extend(pinned.sessions.iter().map(|row| {
+                                basic_recorded_session(
+                                    row,
+                                    page.snapshot_id,
+                                    history_identity.as_deref(),
+                                )
+                            }));
+                            if pinned.sessions.len() != count {
+                                append_roster_notice(
+                                    catalog,
+                                    "Pending session pinning is partial".into(),
+                                );
+                            }
                             page.sessions.extend(pinned.sessions);
                         }
-                        _ => notice = Some("Pending session pinning is unavailable".into()),
+                        _ => append_roster_notice(
+                            catalog,
+                            "Pending session pinning is unavailable".into(),
+                        ),
                     }
                 }
-                if partial && notice.is_none() {
-                    notice = Some("Pending request coverage is partial".into());
-                }
             }
-            Err(_) if notice.is_none() => {
-                notice = Some("Pending request status unavailable".into())
-            }
-            Err(_) => {}
         }
+        Err(_) => append_roster_notice(catalog, "Pending request status unavailable".into()),
     }
-    let mut titles = session_titles::load(store, db, &page);
-    let mut activity = session_titles::last_activity(store, &page);
-    let mut projects = session_projects::load(store.session_title_store(), db, &page);
+    let mut titles = session_titles::load(store, db, page);
+    let mut activity = session_titles::last_activity(store, page);
+    let mut projects = session_projects::load(store.session_title_store(), db, page);
     let mut native =
-        native_session_context::load(store.session_title_store(), db, &page, source_authority);
+        native_session_context::load(store.session_title_store(), db, page, source_authority);
     let keys = page
         .sessions
         .iter()
@@ -2171,115 +2341,74 @@ fn load_session_catalog_with_sources(
             session_id: session.session_id.clone(),
         })
         .collect::<Vec<_>>();
-    let (reviewed, review_notice) = match ReviewLedger::open(db)
-        .and_then(|ledger| ledger.reviewed_in(&keys, page.snapshot_id.incarnation()))
-    {
-        Ok(reviewed) => (reviewed, None),
-        Err(error) => (
-            BTreeMap::new(),
-            Some(format!("Review status unavailable: {error}")),
-        ),
+    let reviewed = match ReviewLedger::open(db).and_then(|ledger| {
+        // Pending requests can add pins after the regular 200-row page.
+        // Keep every sidecar query within its usual page-size bound.
+        let mut reviewed = std::collections::BTreeMap::new();
+        for chunk in keys.chunks(agenturm_store::MAX_SESSION_PAGE_SIZE) {
+            reviewed.extend(ledger.reviewed_in(chunk, page.snapshot_id.incarnation())?);
+        }
+        Ok(reviewed)
+    }) {
+        Ok(reviewed) => Some(reviewed),
+        Err(error) => {
+            append_roster_notice(catalog, format!("Review status unavailable: {error}"));
+            None
+        }
     };
-    notice = review_notice.or(notice);
     let incomplete_names = native.values().filter(|row| row.partial_title).count();
     if incomplete_names > 0 {
-        let partial = format!(
-            "Native title coverage is partial · {incomplete_names} Claude transcript(s) have only verified header metadata within the scan budget"
+        append_roster_notice(
+            catalog,
+            format!(
+                "Native title coverage is partial · {incomplete_names} Claude transcript(s) have only verified header metadata within the scan budget"
+            ),
         );
-        if let Some(current) = &mut notice {
-            current.push_str(" · ");
-            current.push_str(&partial);
-        } else {
-            notice = Some(partial);
-        }
     }
-    let sessions = page
-        .sessions
-        .into_iter()
-        .zip(keys)
-        .map(|(session, key)| {
-            let (state, reason, turn_id, worker_id) =
-                session.lifecycle.map_or((None, None, None, None), |life| {
-                    (
-                        Some(life.state),
-                        life.reason_code,
-                        life.turn_id,
-                        life.worker_id,
-                    )
-                });
-            let session_key = (session.harness_id.clone(), session.session_id.clone());
-            let metadata = native.remove(&session_key);
-            let task_title = titles
-                .remove(&session_key)
-                .or_else(|| metadata.as_ref().and_then(|row| row.title.clone()))
-                .map(String::into_boxed_str);
-            let project = projects
-                .remove(&session_key)
-                .map(|path| (path, ProjectOrigin::OperatorTaskWorkspace))
-                .or_else(|| {
-                    metadata
-                        .as_ref()
-                        .and_then(|row| row.workspace.clone())
-                        .map(|path| (path, ProjectOrigin::NativeRecordedWorkspace))
-                });
-            let (project_path, project_origin) = project.map_or((None, None), |(path, origin)| {
-                (Some(path.into_boxed_str()), Some(origin))
+    for ((row, session), key) in catalog.sessions.iter_mut().zip(&page.sessions).zip(keys) {
+        let session_key = (session.harness_id.clone(), session.session_id.clone());
+        let metadata = native.remove(&session_key);
+        let task_title = titles
+            .remove(&session_key)
+            .or_else(|| metadata.as_ref().and_then(|row| row.title.clone()))
+            .map(String::into_boxed_str);
+        let project = projects
+            .remove(&session_key)
+            .map(|path| (path, ProjectOrigin::OperatorTaskWorkspace))
+            .or_else(|| {
+                metadata
+                    .as_ref()
+                    .and_then(|row| row.workspace.clone())
+                    .map(|path| (path, ProjectOrigin::NativeRecordedWorkspace))
             });
-            let last_activity = activity.remove(&session_key).map(String::into_boxed_str);
-            let native_context = if metadata.is_some() || last_activity.is_some() {
-                let metadata = metadata.unwrap_or_default();
-                Some(Box::new(NativeSessionContext {
-                    agent_name: metadata.agent_name.map(String::into_boxed_str),
-                    agent_role: metadata.agent_role.map(String::into_boxed_str),
-                    agent_path: metadata.agent_path.map(String::into_boxed_str),
-                    model_provider: metadata.model_provider.map(String::into_boxed_str),
-                    last_activity,
-                }))
-            } else {
-                None
-            };
-            RecordedSession {
-                harness_id: session.harness_id.as_str().to_owned(),
-                project_origin,
-                project_path,
-                task_title,
-                native_context,
-                worker_id,
-                pending_requests: pending
-                    .remove(&(
-                        session.harness_id.as_str().to_owned(),
-                        session.session_id.clone(),
-                    ))
-                    .unwrap_or_default(),
-                history_identity: history_identity.clone(),
-                session_id: session.session_id,
-                updated_at_unix_ns: session.observed_at_unix_ns,
-                snapshot_id: page.snapshot_id,
-                state,
-                reason,
-                turn_id,
-                parent_session_id: session.parent_session_id,
-                relationship_kind: session.relationship_kind,
-                review_version: ReviewVersion {
-                    receipt_sequence: session.review_version.receipt_sequence,
-                    retained_observations: session.review_version.retained_observations,
-                },
-                reviewed: reviewed.get(&key) == Some(&session.review_version),
-            }
-        })
-        .collect();
-    let older = page.next_before.map(|cursor| SessionCursor {
-        harness_id: cursor.harness_id,
-        session_id: cursor.session_id,
-        updated_at_unix_ns: cursor.observed_at_unix_ns,
-        snapshot_id: cursor.snapshot_id,
-    });
-    Ok(SessionCatalog {
-        sessions,
-        older,
-        notice,
-        day_start_unix_ns: local_day_start_unix_ns(),
-    })
+        let (project_path, project_origin) = project.map_or((None, None), |(path, origin)| {
+            (Some(path.into_boxed_str()), Some(origin))
+        });
+        let last_activity = activity.remove(&session_key).map(String::into_boxed_str);
+        let native_context = if metadata.is_some() || last_activity.is_some() {
+            let metadata = metadata.unwrap_or_default();
+            Some(Box::new(NativeSessionContext {
+                agent_name: metadata.agent_name.map(String::into_boxed_str),
+                agent_role: metadata.agent_role.map(String::into_boxed_str),
+                agent_path: metadata.agent_path.map(String::into_boxed_str),
+                model_provider: metadata.model_provider.map(String::into_boxed_str),
+                last_activity,
+            }))
+        } else {
+            None
+        };
+        row.project_origin = project_origin;
+        row.project_path = project_path;
+        row.task_title = task_title;
+        row.native_context = native_context;
+        row.pending_requests = pending
+            .remove(&(row.harness_id.clone(), row.session_id.clone()))
+            .unwrap_or_default();
+        row.pending_status_known = pending_status_known;
+        row.review_status_known = reviewed.is_some();
+        row.reviewed =
+            reviewed.as_ref().and_then(|rows| rows.get(&key)) == Some(&session.review_version);
+    }
 }
 
 /// The host resolves the local calendar boundary once per catalog read. The
@@ -2784,40 +2913,29 @@ fn load_workspace_history(
             Ok(inspector_activity::turn_review_page(snapshot, &turn))
         }
         HistorySelection::Session(session, view) => {
-            let select_pane: fn(session_evidence::SessionPaneIds) -> ExtensionId = match view {
-                SessionView::Overview => |ids| ids.overview,
-                SessionView::Details => |ids| ids.details,
-                SessionView::Activity => |ids| ids.activity,
-                SessionView::Mcp => |ids| ids.mcp,
-                SessionView::Tools => |ids| ids.tools,
-                SessionView::Review => |ids| ids.review,
-                SessionView::Permissions => |ids| ids.permissions,
-                SessionView::Metrics => |ids| ids.overview,
-                SessionView::Usage => |ids| ids.usage,
-                SessionView::Traces => {
-                    let page = if session.harness_id.starts_with("otlp.") {
-                        store.query_observations(&query)
-                    } else {
-                        store.query_linked_traces(&query)
-                    }
-                    .map_err(|error| format!("Read session traces failed: {error}"))?;
-                    let mut snapshot = Snapshot {
-                        observations: page.observations,
-                        observations_truncated: page.has_more,
-                        history_snapshot_id: page.snapshot_id,
-                        ..Snapshot::default()
-                    };
-                    let (pane, evidence) = session_evidence::add_session_trace_pane(
-                        &mut snapshot,
-                        &session.harness_id,
-                        &session.session_id,
-                    );
-                    let mut page = inspector_activity::overview_page(snapshot);
-                    page.evidence_tables.insert(pane.clone(), evidence);
-                    page.initial_pane = Some(pane);
-                    return Ok(page);
+            if view == SessionView::Traces {
+                let page = if session.harness_id.starts_with("otlp.") {
+                    store.query_observations(&query)
+                } else {
+                    store.query_linked_traces(&query)
                 }
-            };
+                .map_err(|error| format!("Read session traces failed: {error}"))?;
+                let mut snapshot = Snapshot {
+                    observations: page.observations,
+                    observations_truncated: page.has_more,
+                    history_snapshot_id: page.snapshot_id,
+                    ..Snapshot::default()
+                };
+                let (pane, evidence) = session_evidence::add_session_trace_pane(
+                    &mut snapshot,
+                    &session.harness_id,
+                    &session.session_id,
+                );
+                let mut page = inspector_activity::overview_page(snapshot);
+                page.evidence_tables.insert(pane.clone(), evidence);
+                page.initial_pane = Some(pane);
+                return Ok(page);
+            }
             let history = if view == SessionView::Mcp {
                 // Apply the call projection before the page limit, otherwise a
                 // busy session can hide every MCP call behind newer events.
@@ -2843,12 +2961,13 @@ fn load_workspace_history(
                 }
             };
             let (mut snapshot, continuation) = visible_workspace_history(history, include_reviews)?;
-            let mut panes = session_evidence::add_session_panes(&mut snapshot, &session);
+            let mut panes =
+                session_evidence::add_session_panes_for_view(&mut snapshot, &session, Some(view));
             session_display::add_context(&mut snapshot, &panes.overview, &session);
             let mut page = inspector_activity::overview_page(snapshot);
             page.features.continuation = continuation.map(Box::new);
             if !page.snapshot.observations.is_empty() {
-                page.review_pane = Some(panes.review.clone());
+                page.review_pane = panes.review.clone();
             }
             page.operation_tables = std::mem::take(&mut panes.tables);
             page.evidence_tables = std::mem::take(&mut panes.evidence);
@@ -2869,7 +2988,31 @@ fn load_workspace_history(
                     page.snapshot.history_snapshot_id,
                 )?));
             }
-            page.initial_pane = Some(select_pane(panes));
+            if matches!(
+                view,
+                SessionView::Overview
+                    | SessionView::Details
+                    | SessionView::Activity
+                    | SessionView::Tools
+            ) {
+                page.features.inspector_panes = Box::new([
+                    (SessionView::Overview, panes.overview.clone()),
+                    (SessionView::Details, panes.details.clone()),
+                    (SessionView::Activity, panes.activity.clone()),
+                    (SessionView::Tools, panes.tools.clone()),
+                ]);
+            }
+            page.initial_pane = match view {
+                SessionView::Overview | SessionView::Metrics => Some(panes.overview),
+                SessionView::Details => Some(panes.details),
+                SessionView::Activity => Some(panes.activity),
+                SessionView::Mcp => panes.mcp,
+                SessionView::Tools => Some(panes.tools),
+                SessionView::Review => panes.review,
+                SessionView::Permissions => panes.permissions,
+                SessionView::Usage => panes.usage,
+                SessionView::Traces => unreachable!("traces have their own projection"),
+            };
             Ok(page)
         }
         HistorySelection::All(view) => {
@@ -3420,7 +3563,27 @@ pub fn execute_watch(
     let stop = Arc::new(AtomicBool::new(false));
     let _signals = WatchSignalRegistrations::new(Arc::clone(&stop))?;
     let collector = ConfiguredCollector::open_with_stop(options, Some(&stop))?;
-    watch_collector(collector, interval, &stop)
+    // Only the generated service enables this endpoint. Standalone watches
+    // keep their existing listener-free behavior and retention configuration.
+    if std::env::var_os("AGENTURM_COLLECTOR_OTLP").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return watch_collector(collector, interval, &stop);
+    }
+    collector.check_telemetry_source_available()?;
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+    local_collector::run(
+        collector,
+        interval,
+        false,
+        &stop,
+        |error| eprintln!("Local OTLP receiver unavailable: {error}"),
+        |_| {},
+        |report| {
+            writeln!(output, "{}", report.summary.trim_end())
+                .and_then(|()| output.flush())
+                .map_err(|error| format!("write collection report failed: {error}"))
+        },
+    )
 }
 
 fn watch_collector<S: ObservationStore>(
@@ -3491,6 +3654,25 @@ impl Drop for WatchSignalRegistrations {
 }
 
 type CollectorMaintenance<S> = fn(&mut S) -> Result<(), String>;
+type CatalogMaintenance<S> = fn(&mut S) -> Result<bool, String>;
+
+fn advance_local_session_catalog(store: &mut Store) -> Result<bool, String> {
+    let start = Instant::now();
+    // Commit each step independently. Share the writer with collection and
+    // keep per-tick maintenance bounded, even for a single very large session.
+    for _ in 0..4 {
+        let step = store
+            .backfill_session_catalog(4096)
+            .map_err(|error| format!("Session catalog backfill could not advance: {error}"))?;
+        if step.ready {
+            return Ok(true);
+        }
+        if start.elapsed() >= Duration::from_millis(50) {
+            break;
+        }
+    }
+    Ok(false)
+}
 
 pub struct ConfiguredCollector<S = Store> {
     kernel: Kernel,
@@ -3503,15 +3685,13 @@ pub struct ConfiguredCollector<S = Store> {
     defer_source_start: bool,
     plugin_host: PathBuf,
     follow: Option<FollowSources>,
-    authorized_sources: Vec<discovery::AuthorizedSource>,
     database: PathBuf,
     #[cfg(target_os = "linux")]
     validate_local_database: bool,
     next_scan: Instant,
-    last_history_snapshot_id: Option<agenturm_kernel::ReadSnapshot>,
-    history_changed: bool,
     local_maintenance: Option<CollectorMaintenance<S>>,
     next_maintenance: Instant,
+    catalog_maintenance: Option<CatalogMaintenance<S>>,
     host_capture: Option<host_cli::HostCaptureSchedule>,
 }
 
@@ -3529,6 +3709,13 @@ impl content_preview::ContentSourceConfig for ConfiguredCollector {
 }
 
 impl ConfiguredCollector {
+    fn check_telemetry_source_available(&self) -> Result<(), String> {
+        if self.source_ids.iter().any(|id| id.as_str() == "otlp.local") {
+            return Err("The collector reserves the otlp.local source ID for telemetry".into());
+        }
+        Ok(())
+    }
+
     pub fn open(options: &ConfiguredCollectOptions) -> Result<Self, String> {
         Self::open_with_stop(options, None)
     }
@@ -3556,6 +3743,7 @@ impl ConfiguredCollector {
         stop: Option<&Arc<AtomicBool>>,
     ) -> Result<Self, String> {
         let mut collector = Self::with_store(config, database, store, stop)?;
+        collector.catalog_maintenance = Some(advance_local_session_catalog);
         collector.local_maintenance = Some(|store| {
             store
                 .apply_current_automatic_retention()
@@ -3574,6 +3762,7 @@ impl ConfiguredCollector {
         stop: Option<&Arc<AtomicBool>>,
     ) -> Result<Self, String> {
         let mut collector = Self::with_store_mode(config, database, store, stop, true)?;
+        collector.catalog_maintenance = Some(advance_local_session_catalog);
         collector.local_maintenance = Some(|store| {
             store
                 .apply_current_automatic_retention()
@@ -3614,15 +3803,13 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             defer_source_start,
             plugin_host: config.plugin_host,
             follow: config.follow,
-            authorized_sources: Vec::new(),
             database,
             #[cfg(target_os = "linux")]
             validate_local_database: true,
             next_scan: Instant::now() + FOLLOW_INTERVAL,
-            last_history_snapshot_id: None,
-            history_changed: false,
             local_maintenance: None,
             next_maintenance: Instant::now(),
+            catalog_maintenance: None,
             host_capture: config.host_capture,
         };
         for source in config.sources {
@@ -3635,7 +3822,6 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
         let source_id = ExtensionId::parse(source.source_id.clone())
             .map_err(|error| format!("invalid source ID: {error}"))?;
         self.source_ids.push(source_id.clone());
-        self.authorized_sources.push(authorized_source(&source));
         if self
             .stop_flag
             .as_ref()
@@ -3699,7 +3885,6 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             validate_source_root_isolation(&self.database, follow.selection.roots())?;
         }
         let selected = follow.resolve()?;
-        let authorized = selected.iter().map(authorized_source).collect();
         let selected_ids = selected
             .iter()
             .map(|source| source.source_id.as_str())
@@ -3723,19 +3908,7 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
                 self.add_source(source, self.defer_source_start)?;
             }
         }
-        self.authorized_sources = authorized;
         Ok(())
-    }
-
-    fn source_authority(&self) -> discovery::SourceAuthority {
-        discovery::SourceAuthority {
-            follow: self.follow.as_ref().map(|follow| follow.selection.clone()),
-            sources: self.authorized_sources.clone(),
-            codex_home: self
-                .follow
-                .as_ref()
-                .and_then(|follow| follow.selection.codex_home()),
-        }
     }
 
     pub fn refresh(&mut self) -> CollectionReport {
@@ -3749,11 +3922,10 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
         if !self.defer_source_start {
             self.retry_pending_sources();
         }
-        let snapshot = self.kernel.refresh_with_store(&mut self.store);
-        self.history_changed = self
-            .last_history_snapshot_id
-            .is_none_or(|previous| previous != snapshot.history_snapshot_id);
-        self.last_history_snapshot_id = Some(snapshot.history_snapshot_id);
+        // Collection reports consume admission statuses and failures only.
+        // Avoid reloading the full retained observation window and running
+        // extension evaluation on every collector tick.
+        let snapshot = self.kernel.admit_with_store(&mut self.store);
         let shutdown_requested = self
             .stop_flag
             .as_ref()
@@ -3798,16 +3970,22 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             report.summary.push_str(&format!("{message}\n"));
             report.global_failures.push(message);
         }
+        if !shutdown_requested && let Some(advance) = self.catalog_maintenance {
+            match advance(&mut self.store) {
+                Ok(true) => self.catalog_maintenance = None,
+                Ok(false) => {}
+                Err(message) => {
+                    report.summary.push_str(&format!("{message}\n"));
+                    report.global_failures.push(message);
+                }
+            }
+        }
         if let Some(follow) = &self.follow {
             report.discovery = Some(follow.coverage);
             report.summary.push_str(&follow.coverage.notice());
             report.summary.push('\n');
         }
         report
-    }
-
-    pub(crate) fn take_history_changed(&mut self) -> bool {
-        std::mem::take(&mut self.history_changed)
     }
 
     fn retry_pending_sources(&mut self) {
@@ -3877,7 +4055,8 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             .collect()
     }
 
-    pub(crate) fn source_start_in_flight(&self) -> bool {
+    #[cfg(test)]
+    fn source_start_in_flight(&self) -> bool {
         !self.starting_sources.is_empty()
     }
 
@@ -4073,6 +4252,13 @@ fn build_collection_report_with_discovery(
 }
 
 fn load_collection_config(path: &std::path::Path) -> Result<ValidatedCollectionConfig, String> {
+    load_collection_config_mode(path, true)
+}
+
+fn load_collection_config_mode(
+    path: &std::path::Path,
+    select_follow_members: bool,
+) -> Result<ValidatedCollectionConfig, String> {
     let file =
         File::open(path).map_err(|error| format!("open collection config failed: {error}"))?;
     let mut bytes = Vec::new();
@@ -4090,12 +4276,13 @@ fn load_collection_config(path: &std::path::Path) -> Result<ValidatedCollectionC
         .unwrap_or(std::path::Path::new("."));
     let base = std::path::absolute(base)
         .map_err(|error| format!("resolve collection config directory failed: {error}"))?;
-    validate_collection_config(config, base)
+    validate_collection_config(config, base, select_follow_members)
 }
 
 fn validate_collection_config(
     mut config: CollectionConfigFile,
     base: PathBuf,
+    select_follow_members: bool,
 ) -> Result<ValidatedCollectionConfig, String> {
     if !matches!(config.version, 1 | 2) {
         return Err("unsupported collection config version".into());
@@ -4191,7 +4378,12 @@ fn validate_collection_config(
                 capacity: MAX_CONFIGURED_SOURCES - usize::from(host_capture.is_some()),
                 coverage: discovery::DiscoveryCoverage::default(),
             };
-            (follow.resolve()?, Some(follow))
+            let sources = if select_follow_members {
+                follow.resolve()?
+            } else {
+                Vec::new()
+            };
+            (sources, Some(follow))
         }
         None => (
             resolve_collection_sources(config.sources, config.version, &catalog, &base)?,
@@ -4619,14 +4811,6 @@ impl FollowSources {
     }
 }
 
-fn authorized_source(source: &ConfiguredSource) -> discovery::AuthorizedSource {
-    discovery::AuthorizedSource {
-        source_id: source.source_id.clone(),
-        plugin_id: source.plugin_id.clone(),
-        source_root: source.source_root.clone(),
-    }
-}
-
 pub fn execute_ingest(options: &IngestOptions) -> Result<String, String> {
     let source_id = ExtensionId::parse(options.source_id.clone())
         .map_err(|error| format!("invalid source ID: {error}"))?;
@@ -4791,6 +4975,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn roster_is_selectable_before_optional_source_metadata_is_resolved() {
+        let mut store = Store::open(":memory:").unwrap();
+        let source = ExtensionId::parse("harness.fixture").unwrap();
+        ObservationStore::commit(
+            &mut store,
+            source.as_str(),
+            None,
+            "roster-fixture",
+            &[Observation {
+                harness_id: source.clone(),
+                event_id: "session-start".into(),
+                revision: 0,
+                identity: agenturm_kernel::ObservationIdentity::session("selected"),
+                observed_at_unix_ns: 10,
+                kind: ObservationKind::Lifecycle {
+                    state: "running".into(),
+                    reason_code: None,
+                },
+            }],
+        )
+        .unwrap();
+        let mut delivered = false;
+        load_progressive_roster(
+            &store,
+            std::path::Path::new("unused.sqlite"),
+            || None,
+            || panic!("enrichment must not run after a reader cancels delivery"),
+            &AtomicBool::new(false),
+            &mut |response| {
+                let WorkspaceResponse::Sessions(catalog) = response else {
+                    panic!("expected selectable roster");
+                };
+                let [row] = catalog.sessions.as_slice() else {
+                    panic!("expected one row");
+                };
+                assert_eq!(row.harness_id, source.as_str());
+                assert_eq!(row.session_id, "selected");
+                assert_eq!(row.state.as_deref(), Some("running"));
+                assert_eq!(row.review_version.retained_observations, 1);
+                assert!(!row.pending_status_known && !row.review_status_known);
+                delivered = true;
+                false
+            },
+        )
+        .unwrap();
+        assert!(delivered);
+    }
+
+    #[test]
     fn catalog_pins_native_pending_session_outside_newest_page_without_moving_cursor() {
         use agenturm_kernel::native_attention::{
             NativeAttentionCapture, NativeAttentionKind, NativeAttentionScope,
@@ -4815,13 +5048,14 @@ mod tests {
             revision: 0,
             identity: ObservationIdentity::session("old-native-session"),
             observed_at_unix_ns: 1,
-            kind: ObservationKind::Activity {
-                category: "tool".into(),
+            kind: ObservationKind::Lifecycle {
+                state: "paused".into(),
+                reason_code: None,
             },
         };
         older.identity.turn_id = Some("native-turn".into());
         older.identity.worker_id = Some("native-worker".into());
-        let mut newer = (0..200)
+        let mut newer = (0..199)
             .map(|index| Observation {
                 harness_id: source.clone(),
                 event_id: format!("new-session-{index}"),
@@ -4835,6 +5069,25 @@ mod tests {
             .collect::<Vec<_>>();
         newer.push(older);
         ObservationStore::commit(&mut store, source.as_str(), None, "sessions", &newer).unwrap();
+        let other_source = ExtensionId::parse("harness.other").unwrap();
+        ObservationStore::commit(
+            &mut store,
+            other_source.as_str(),
+            None,
+            "same-session-id",
+            &[Observation {
+                harness_id: other_source.clone(),
+                event_id: "different-native-owner".into(),
+                revision: 0,
+                identity: ObservationIdentity::session("old-native-session"),
+                observed_at_unix_ns: 1000,
+                kind: ObservationKind::Lifecycle {
+                    state: "running".into(),
+                    reason_code: None,
+                },
+            }],
+        )
+        .unwrap();
 
         let capture = NativeAttentionCapture {
             history_binding: store.history_identity().unwrap(),
@@ -4860,17 +5113,56 @@ mod tests {
             regular_page
                 .sessions
                 .iter()
-                .all(|row| row.session_id != "old-native-session")
+                .all(|row| row.harness_id != source || row.session_id != "old-native-session")
         );
         let expected_cursor = regular_page.next_before.unwrap();
-        let catalog = load_session_catalog(&store, &db, None).unwrap();
+        let mut basic_published = false;
+        let final_response = load_progressive_roster(
+            &store,
+            &db,
+            || None,
+            || None,
+            &AtomicBool::new(false),
+            &mut |response| {
+                let WorkspaceResponse::Sessions(basic) = response else {
+                    panic!("expected a basic roster");
+                };
+                assert_eq!(basic.sessions.len(), 200);
+                assert!(
+                    basic
+                        .sessions
+                        .iter()
+                        .all(|row| !row.pending_status_known && !row.review_status_known)
+                );
+                basic_published = true;
+                true
+            },
+        )
+        .unwrap();
+        assert!(basic_published);
+        let WorkspaceResponse::Sessions(catalog) = final_response else {
+            panic!("expected an enriched roster");
+        };
         assert_eq!(catalog.sessions.len(), 201);
         let pinned = catalog
             .sessions
             .iter()
-            .find(|row| row.session_id == "old-native-session")
+            .find(|row| row.harness_id == source.as_str() && row.session_id == "old-native-session")
             .expect("native pending owner is pinned");
         assert_eq!(pinned.pending_requests.len(), 1);
+        assert!(pinned.pending_status_known);
+        assert_eq!(pinned.snapshot_id, regular_page.snapshot_id);
+        assert_eq!(pinned.state.as_deref(), Some("paused"));
+        assert_eq!(pinned.worker_id.as_deref(), Some("native-worker"));
+        let other = catalog
+            .sessions
+            .iter()
+            .find(|row| {
+                row.harness_id == other_source.as_str() && row.session_id == pinned.session_id
+            })
+            .unwrap();
+        assert_eq!(other.state.as_deref(), Some("running"));
+        assert!(other.pending_status_known && other.pending_requests.is_empty());
         assert!(
             catalog.older.is_some(),
             "the regular page cursor remains available"
@@ -6313,7 +6605,7 @@ mod tests {
     fn host_only_collection_validates_explicit_v2_capture_and_interval() {
         let parse = |config: &str| {
             let config = serde_json::from_str(config).unwrap();
-            validate_collection_config(config, std::env::current_dir().unwrap())
+            validate_collection_config(config, std::env::current_dir().unwrap(), true)
         };
         let config =
             parse(r#"{"version":2,"host":{"source_id":"host.workstation","interval_ms":1000}}"#)

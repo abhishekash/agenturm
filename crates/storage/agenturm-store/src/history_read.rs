@@ -42,6 +42,12 @@ pub(super) fn validate_indexes(connection: &Connection) -> Result<()> {
 
 #[cfg(test)]
 pub(super) fn drop_indexes(connection: &Connection) {
+    // Our synthetic pre-v28 fixtures must also omit later catalog objects.
+    connection
+        .execute_batch(
+            "DROP TABLE agenturm_session_catalog_state; DROP TABLE agenturm_session_summaries;",
+        )
+        .unwrap();
     for name in INDEX_NAMES {
         connection
             .execute_batch(&format!("DROP INDEX {name}"))

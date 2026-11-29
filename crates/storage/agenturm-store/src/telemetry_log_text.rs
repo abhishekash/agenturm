@@ -655,9 +655,13 @@ mod tests {
     }
 
     fn scratch(case: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the Unix epoch")
+            .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "agenturm-telemetry-log-text-{}-{case}",
-            std::process::id()
+            "agenturm-telemetry-log-text-{}-{case}-{nonce}",
+            std::process::id(),
         ));
         std::fs::create_dir(&root).unwrap();
         root
