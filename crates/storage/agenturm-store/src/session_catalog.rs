@@ -1,5 +1,11 @@
 //! Source-scoped session summaries over the durable observation history.
 
+pub(crate) mod backfill;
+#[cfg(test)]
+pub(crate) mod tests;
+
+pub use backfill::SessionCatalogBackfill;
+
 use crate::{
     MAX_SESSION_KEY_BYTES, MAX_SOURCE_ID_BYTES, ObservationKind, Result, ReviewVersion, Store,
     StoreError, retention, validate_identifier,
@@ -11,16 +17,63 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub const MAX_SESSION_PAGE_SIZE: usize = 256;
+pub(super) const SCHEMA_WITH_READINESS: i64 = 30;
 
-pub(super) const LATEST_FACT_SQL: &str =
-    "SELECT o.kind_json, o.observed_at_unix_ns, o.worker_id, o.turn_id
+pub(super) struct CachedSessionPage {
+    limit: usize,
+    used_catalog: bool,
+    page: SessionPage,
+}
+
+fn current_sql(before: bool) -> String {
+    let cursor = if before {
+        "AND (last_activity_unix_ns, source_id, session_id) < (?3, ?4, ?5)"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT source_id, session_id, last_activity_unix_ns, latest_sequence, observation_count
+         FROM agenturm_session_summaries INDEXED BY agenturm_session_summaries_by_activity
+         WHERE (?2 IS NULL OR source_id = ?2)
+           AND (?7 IS NULL OR source_id IN (SELECT value FROM json_each(?7)))
+           {cursor}
+         ORDER BY last_activity_unix_ns DESC, source_id DESC, session_id DESC
+         LIMIT ?6"
+    )
+}
+
+const HISTORICAL_SQL: &str =
+    "SELECT o.source_id, o.session_id, MAX(o.observed_at_unix_ns) AS latest,
+            MAX(h.sequence), COUNT(*)
      FROM agenturm_observations AS o
      JOIN agenturm_history_batches AS h ON h.request_id = o.request_id
-     WHERE o.session_id = ?1 AND o.source_id = ?2 AND h.sequence <= ?3
-       AND json_extract(o.kind_json, '$.kind') IN ('lifecycle', 'relationship')
-       AND json_extract(o.kind_json, '$.kind') = ?4
-     ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
-     LIMIT 1";
+     WHERE o.session_id IS NOT NULL AND h.sequence <= ?1
+       AND (?2 IS NULL OR o.source_id = ?2)
+       AND (?7 IS NULL OR o.source_id IN (SELECT value FROM json_each(?7)))
+     GROUP BY o.session_id, o.source_id
+     HAVING ?3 IS NULL OR (latest, o.source_id, o.session_id) < (?3, ?4, ?5)
+     ORDER BY latest DESC, o.source_id DESC, o.session_id DESC
+     LIMIT ?6";
+
+macro_rules! fact_sql {
+    ($index:literal) => {
+        concat!(
+            "SELECT o.kind_json, o.observed_at_unix_ns, o.worker_id, o.turn_id
+             FROM agenturm_observations AS o ",
+            $index,
+            "
+             CROSS JOIN agenturm_history_batches AS h ON h.request_id = o.request_id
+             WHERE o.session_id = ?1 AND o.source_id = ?2 AND h.sequence <= ?3
+               AND json_extract(o.kind_json, '$.kind') IN ('lifecycle', 'relationship')
+               AND json_extract(o.kind_json, '$.kind') = ?4
+             ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
+             LIMIT 1"
+        )
+    };
+}
+
+pub(super) const LATEST_FACT_SQL: &str = fact_sql!("INDEXED BY agenturm_session_facts_by_kind");
+const LEGACY_FACT_SQL: &str = fact_sql!("");
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -135,9 +188,17 @@ impl Store {
             }
         }
 
+        #[cfg(test)]
+        tests::reset_work();
         let transaction = self.connection.unchecked_transaction()?;
-        let (snapshot_id, receipt_watermark) =
-            retention::resolve_read_snapshot(&transaction, query.snapshot_id)?;
+        let (snapshot_id, receipt_watermark, current) =
+            retention::resolve_read_snapshot_with_currentness(&transaction, query.snapshot_id)?;
+        let version: i64 =
+            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let used_catalog =
+            current && version >= SCHEMA_WITH_READINESS && backfill::is_ready(&transaction)?;
+        #[cfg(test)]
+        let used_catalog = used_catalog && !tests::legacy_catalog();
         // Only reuse the unrestricted first page. Resolve its watermark and
         // retention incarnation in this transaction before consulting the cache.
         let cacheable = allowed_sources.is_none()
@@ -145,36 +206,18 @@ impl Store {
             && query.before.is_none()
             && query.snapshot_id.is_none();
         if cacheable
-            && let Some((limit, page)) = &*self.latest_session_page.borrow()
-            && *limit == query.limit
-            && page.snapshot_id == snapshot_id
+            && let Some(cached) = &*self.latest_session_page.borrow()
+            && cached.limit == query.limit
+            && cached.page.snapshot_id == snapshot_id
+            && cached.used_catalog == used_catalog
         {
-            return Ok(page.clone());
+            return Ok(cached.page.clone());
         }
-        let current_roster = query.before.is_none() && query.snapshot_id.is_none();
-        let current_sql = "SELECT source_id, session_id, last_activity_unix_ns, latest_sequence, observation_count
-             FROM agenturm_session_summaries
-             WHERE (?2 IS NULL OR source_id = ?2)
-               AND (?7 IS NULL OR source_id IN (SELECT value FROM json_each(?7)))
-             ORDER BY last_activity_unix_ns DESC, source_id DESC, session_id DESC
-             LIMIT ?6";
-        let historical_sql =
-            "SELECT o.source_id, o.session_id, MAX(o.observed_at_unix_ns) AS latest,
-                    MAX(h.sequence), COUNT(*)
-             FROM agenturm_observations AS o
-             JOIN agenturm_history_batches AS h ON h.request_id = o.request_id
-             WHERE o.session_id IS NOT NULL AND h.sequence <= ?1
-               AND (?2 IS NULL OR o.source_id = ?2)
-               AND (?7 IS NULL OR o.source_id IN (SELECT value FROM json_each(?7)))
-             GROUP BY o.session_id, o.source_id
-             HAVING ?3 IS NULL OR (latest, o.source_id, o.session_id) < (?3, ?4, ?5)
-             ORDER BY latest DESC, o.source_id DESC, o.session_id DESC
-             LIMIT ?6";
-        let mut list = transaction.prepare_cached(if current_roster {
-            current_sql
-        } else {
-            historical_sql
-        })?;
+        let current_sql = used_catalog.then(|| current_sql(query.before.is_some()));
+        let mut list =
+            transaction.prepare_cached(current_sql.as_deref().unwrap_or(HISTORICAL_SQL))?;
+        #[cfg(test)]
+        tests::clear_status(&list);
         let before = query.before.as_ref();
         let mut rows = list.query_map(
             params![
@@ -201,8 +244,14 @@ impl Store {
         )?;
 
         // Load lifecycle and relationship facts only for these summaries.
-        // The session/time index can walk backward to a matching occurrence.
-        let mut latest_fact = transaction.prepare_cached(LATEST_FACT_SQL)?;
+        // Modern stores have a sparse index for these two fact kinds.
+        let mut latest_fact = transaction.prepare_cached(if version >= 28 {
+            LATEST_FACT_SQL
+        } else {
+            LEGACY_FACT_SQL
+        })?;
+        #[cfg(test)]
+        tests::clear_status(&latest_fact);
         let mut sessions = Vec::<SessionSummary>::with_capacity(query.limit);
         for packed in rows.by_ref().take(query.limit) {
             let (harness_id, session_id, observed_at_unix_ns, review_version) = packed?;
@@ -274,14 +323,22 @@ impl Store {
         } else {
             None
         };
+        #[cfg(test)]
+        {
+            drop(rows);
+            tests::record_work(used_catalog, &list, &latest_fact);
+        }
         let page = SessionPage {
             sessions,
             snapshot_id,
             next_before,
         };
         if cacheable {
-            self.latest_session_page
-                .replace(Some((query.limit, page.clone())));
+            self.latest_session_page.replace(Some(CachedSessionPage {
+                limit: query.limit,
+                used_catalog,
+                page: page.clone(),
+            }));
         }
         Ok(page)
     }

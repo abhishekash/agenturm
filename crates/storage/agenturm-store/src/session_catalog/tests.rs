@@ -1,0 +1,882 @@
+use super::*;
+use crate::{CommitOutcome, ObservationBatch, ObservationIdentity, StoredObservation, StoredScope};
+use rusqlite::{Connection, Params, Statement, StatementStatus, params};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Work {
+    fullscan: i32,
+    sorts: i32,
+    vm: i32,
+}
+
+const WORK_COUNTERS: [StatementStatus; 3] = [
+    StatementStatus::FullscanStep,
+    StatementStatus::Sort,
+    StatementStatus::VmStep,
+];
+
+thread_local! {
+    static ROSTER_WORK: Cell<(bool, Work, Work)> = Cell::new((false, Work::default(), Work::default()));
+    static SCAN_WORK: Cell<Work> = Cell::new(Work::default());
+    // Both benchmark arms exercise the same receipt/cursor and row admission.
+    static LEGACY: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn legacy_catalog() -> bool {
+    LEGACY.get()
+}
+
+fn as_legacy<T>(operation: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LEGACY.set(self.0);
+        }
+    }
+    let _reset = Reset(LEGACY.replace(true));
+    operation()
+}
+
+pub(super) fn reset_work() {
+    ROSTER_WORK.set((false, Work::default(), Work::default()));
+}
+
+pub(super) fn reset_backfill_work() {
+    SCAN_WORK.set(Work::default());
+}
+
+pub(super) fn clear_status(statement: &Statement<'_>) {
+    for counter in WORK_COUNTERS {
+        statement.reset_status(counter);
+    }
+}
+
+fn work(statement: &Statement<'_>) -> Work {
+    let [fullscan, sorts, vm] = WORK_COUNTERS.map(|counter| statement.get_status(counter));
+    Work {
+        fullscan,
+        sorts,
+        vm,
+    }
+}
+
+pub(super) fn record_work(used_catalog: bool, list: &Statement<'_>, fact: &Statement<'_>) {
+    ROSTER_WORK.set((used_catalog, work(list), work(fact)));
+}
+
+pub(super) fn record_backfill_work(statement: &Statement<'_>) {
+    let previous = SCAN_WORK.get();
+    let step = work(statement);
+    SCAN_WORK.set(Work {
+        fullscan: previous.fullscan + step.fullscan,
+        sorts: previous.sorts + step.sorts,
+        vm: previous.vm + step.vm,
+    });
+}
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "agenturm-session-catalog-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+
+    fn db(&self) -> PathBuf {
+        self.0.join("history.sqlite")
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn version(connection: &Connection) -> i64 {
+    connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap()
+}
+
+fn downgrade(connection: &Connection, version: i64) {
+    connection
+        .execute_batch("DROP TABLE agenturm_session_catalog_state")
+        .unwrap();
+    if version < 29 {
+        connection
+            .execute_batch("DROP TABLE agenturm_session_summaries")
+            .unwrap();
+    }
+    connection
+        .execute(
+            "UPDATE agenturm_store_meta SET value=?1 WHERE key='format'",
+            [format!("agenturm.observation-store.v{version}")],
+        )
+        .unwrap();
+    connection
+        .pragma_update(None, "user_version", version)
+        .unwrap();
+}
+
+fn event(id: &str, session: &str, time: u64) -> StoredObservation {
+    StoredObservation {
+        event_id: id.into(),
+        revision: 0,
+        observed_at_unix_ns: time,
+        identity: ObservationIdentity {
+            scope: StoredScope::Session,
+            session_id: Some(session.into()),
+            worker_id: None,
+            turn_id: None,
+            operation_id: None,
+        },
+        kind: ObservationKind::Activity {
+            category: "work".into(),
+        },
+    }
+}
+
+fn batch(
+    source: &str,
+    previous: Option<&str>,
+    next: &str,
+    events: Vec<StoredObservation>,
+) -> ObservationBatch {
+    ObservationBatch::new_deterministic(source, previous.map(str::to_owned), next, events).unwrap()
+}
+
+// Metadata only. Prepare exactly `count` retained rows independently of
+// summary maintenance, simulating a legacy history. Session names and times
+// collide across sources; session 000 is much larger than the others.
+fn seed(path: &Path, count: usize) {
+    let mut store = Store::open(path).unwrap();
+    let tx = store.connection.transaction().unwrap();
+    for source in 0..4 {
+        tx.execute(
+            "INSERT INTO agenturm_ingest_receipts
+             SELECT 'seed-' || ?1, 'harness.fixture' || ?1, 'synthetic', (?2+3-?1)/4",
+            params![source, count],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO agenturm_history_batches(request_id, admitted_at_unix_ns)
+             VALUES ('seed-' || ?1, 1)",
+            [source],
+        )
+        .unwrap();
+    }
+    tx.execute(
+        r#"WITH RECURSIVE numbers(n) AS (
+             SELECT 0 UNION ALL SELECT n+1 FROM numbers WHERE n+1 < ?1
+         ), sessions AS (
+             SELECT n, CASE WHEN n < 768 OR n % 5 = 0 THEN (n/4) % 96 ELSE 0 END AS session
+             FROM numbers
+         )
+         INSERT INTO agenturm_observations
+            (source_id, event_id, revision, request_id, event_digest, scope,
+             session_id, observed_at_unix_ns, kind_json)
+         SELECT 'harness.fixture' || (n % 4), printf('event-%09d', n/4), 0,
+                'seed-' || (n % 4), 'synthetic', 'session', printf('session-%03d', session),
+                session * 100 + (n/4) % 10,
+                CASE WHEN n < 384 THEN '{"kind":"lifecycle","state":"working","reason_code":null}'
+                     WHEN n < 768 AND session % 2 = 0 THEN '{"kind":"relationship","relationship_kind":"delegated","parent_session_id":"parent"}'
+                     ELSE '{"kind":"activity","category":"work"}' END
+         FROM sessions"#,
+        [count],
+    ).unwrap();
+    downgrade(&tx, 28);
+    tx.commit().unwrap();
+    checkpoint(&store);
+}
+
+fn checkpoint(store: &Store) {
+    store
+        .connection
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+}
+
+fn finish_build(store: &mut Store, budget: usize) -> (usize, Duration) {
+    let mut rows = 0;
+    let mut longest = Duration::ZERO;
+    loop {
+        let start = Instant::now();
+        let step = store.backfill_session_catalog(budget).unwrap();
+        longest = longest.max(start.elapsed());
+        rows += step.visited_observations;
+        assert!(step.visited_observations <= budget);
+        if step.ready {
+            return (rows, longest);
+        }
+        assert!(step.visited_observations > 0);
+    }
+}
+
+type Summaries = BTreeMap<(String, String), (u64, u64, u64)>;
+
+fn summaries(store: &Store) -> Summaries {
+    store.connection.prepare(
+        "SELECT source_id, session_id, last_activity_unix_ns, observation_count, latest_sequence
+         FROM agenturm_session_summaries",
+    ).unwrap().query_map([], |row| Ok(((row.get(0)?, row.get(1)?), (row.get(2)?, row.get(3)?, row.get(4)?))))
+        .unwrap().collect::<rusqlite::Result<_>>().unwrap()
+}
+
+fn explain(reader: &Store, sql: &str, args: impl Params) -> String {
+    reader
+        .connection
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map(args, |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join("\n")
+}
+
+fn append() -> ObservationBatch {
+    batch(
+        "harness.fixture1",
+        None,
+        "appended",
+        vec![event("rerank", "session-000", 100_000)],
+    )
+}
+
+fn check_append(writer: &mut Store, reader: &Store, print_work: bool) {
+    let query = SessionQuery::latest(200);
+    let first = reader.query_sessions(&query).unwrap();
+    assert!(
+        first
+            .sessions
+            .iter()
+            .all(|row| row.session_id != "session-000")
+    );
+    let continuation = SessionQuery {
+        snapshot_id: Some(first.snapshot_id),
+        before: first.next_before.clone(),
+        ..query.clone()
+    };
+    assert!(continuation.before.is_some());
+    let expected_original = as_legacy(|| reader.query_sessions(&continuation)).unwrap();
+    assert_eq!(
+        reader.query_sessions(&continuation).unwrap(),
+        expected_original
+    );
+    assert!(
+        ROSTER_WORK.get().0,
+        "a cursor at the head can use the summary index"
+    );
+
+    let mut expected = summaries(writer);
+    let key = ("harness.fixture1".to_owned(), "session-000".to_owned());
+    let old = expected[&key];
+    assert_eq!(
+        writer.commit_batch(&append()).unwrap(),
+        CommitOutcome::Committed { inserted: 1 }
+    );
+    let refreshed = reader.query_sessions(&query).unwrap();
+    let (indexed, list, facts) = ROSTER_WORK.get();
+    assert!(
+        indexed,
+        "refresh did not execute the index path (including cache hits)"
+    );
+    assert_eq!(list.sorts + facts.sorts, 0, "{list:?} {facts:?}");
+    assert!(
+        list.fullscan <= 201 && facts.fullscan == 0,
+        "{list:?} {facts:?}"
+    );
+    assert!(
+        (1..10_000).contains(&list.vm) && (1..20_000).contains(&facts.vm),
+        "{list:?} {facts:?}"
+    );
+
+    let top = &refreshed.sessions[0];
+    let sequence = refreshed.snapshot_id.watermark();
+    assert_eq!(
+        (top.harness_id.as_str(), top.session_id.as_str()),
+        (key.0.as_str(), key.1.as_str())
+    );
+    assert_eq!(
+        (
+            top.observed_at_unix_ns,
+            top.review_version.receipt_sequence,
+            top.review_version.retained_observations
+        ),
+        (100_000, sequence, old.1 + 1)
+    );
+    expected.insert(key, (100_000, old.1 + 1, sequence));
+    assert_eq!(
+        summaries(writer),
+        expected,
+        "only the appended key may change"
+    );
+    assert_eq!(
+        writer.commit_batch(&append()).unwrap(),
+        CommitOutcome::Replay
+    );
+    assert_eq!(summaries(writer), expected);
+
+    let order = explain(
+        reader,
+        &current_sql(false),
+        params![
+            sequence,
+            None::<String>,
+            None::<i64>,
+            None::<String>,
+            None::<String>,
+            201,
+            None::<String>
+        ],
+    );
+    let cursor_plan = explain(
+        reader,
+        &current_sql(true),
+        params![
+            sequence,
+            None::<String>,
+            1000,
+            "harness.fixture0",
+            "session-010",
+            201,
+            None::<String>
+        ],
+    );
+    let fact_plan = explain(
+        reader,
+        LATEST_FACT_SQL,
+        params!["session-000", "harness.fixture1", sequence, "lifecycle"],
+    );
+    assert!(
+        order.contains(
+            "SCAN agenturm_session_summaries USING INDEX agenturm_session_summaries_by_activity"
+        ),
+        "{order}"
+    );
+    assert!(
+        cursor_plan.contains(
+            "SEARCH agenturm_session_summaries USING INDEX agenturm_session_summaries_by_activity"
+        ),
+        "{cursor_plan}"
+    );
+    assert!(
+        fact_plan.contains("SEARCH o USING INDEX agenturm_session_facts_by_kind"),
+        "{fact_plan}"
+    );
+    assert!(fact_plan.contains("SEARCH h USING"), "{fact_plan}");
+    for plan in [&order, &cursor_plan, &fact_plan] {
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+    if print_work {
+        eprintln!(
+            "current roster work: list={list:?} facts={facts:?}\n{order}\n{cursor_plan}\n{fact_plan}"
+        );
+    }
+
+    assert_eq!(
+        as_legacy(|| reader.query_sessions(&query)).unwrap(),
+        refreshed
+    );
+    // A source-restricted page must fill after filtering, and its cursor must
+    // lead to the same next page with either implementation.
+    let sources = BTreeSet::from([ExtensionId::parse("harness.fixture2").unwrap()]);
+    let scoped = SessionQuery::latest(50);
+    let restricted = reader
+        .query_sessions_from_sources(&scoped, &sources)
+        .unwrap();
+    assert_eq!(restricted.sessions.len(), 50);
+    assert_eq!(
+        as_legacy(|| reader.query_sessions_from_sources(&scoped, &sources)).unwrap(),
+        restricted
+    );
+    let scoped_cursor = SessionQuery {
+        snapshot_id: Some(restricted.snapshot_id),
+        before: restricted.next_before,
+        ..scoped
+    };
+    assert_eq!(
+        reader
+            .query_sessions_from_sources(&scoped_cursor, &sources)
+            .unwrap(),
+        as_legacy(|| reader.query_sessions_from_sources(&scoped_cursor, &sources)).unwrap()
+    );
+    let single = SessionQuery {
+        harness_id: Some("harness.fixture3".into()),
+        ..SessionQuery::latest(50)
+    };
+    assert_eq!(
+        reader.query_sessions(&single).unwrap(),
+        as_legacy(|| reader.query_sessions(&single)).unwrap()
+    );
+
+    assert_eq!(
+        reader.query_sessions(&continuation).unwrap(),
+        expected_original
+    );
+    assert!(
+        !ROSTER_WORK.get().0,
+        "cursor after append must use historical aggregates"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn post_append_catalog_matches_aggregate_with_bounded_work() {
+    let fixture = Fixture::new();
+    seed(&fixture.db(), 24_000);
+    let reader = Store::open_read_only(fixture.db()).unwrap();
+    let archive = reader.query_sessions(&SessionQuery::latest(200)).unwrap();
+    assert_eq!(version(&reader.connection), 28);
+    assert_eq!(archive.sessions.len(), 200);
+    let mut writer = Store::open(fixture.db()).unwrap();
+    assert!(!backfill::is_ready(&writer.connection).unwrap());
+    assert!(
+        summaries(&writer).is_empty(),
+        "open must not scan and populate summaries"
+    );
+    assert_eq!(
+        reader.query_sessions(&SessionQuery::latest(200)).unwrap(),
+        archive
+    );
+    assert!(!ROSTER_WORK.get().0);
+    assert_eq!(finish_build(&mut writer, 137).0, 24_000);
+    assert_eq!(
+        reader.query_sessions(&SessionQuery::latest(200)).unwrap(),
+        archive
+    );
+    assert!(
+        ROSTER_WORK.get().0,
+        "readiness must supersede the fallback cache"
+    );
+    check_append(&mut writer, &reader, false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn upgrades_archives_resumes_after_restart_and_restores_a_partial_catalog() {
+    let fixture = Fixture::new();
+    let backup = fixture.0.join("restored.sqlite");
+    let mut writer = Store::open(fixture.db()).unwrap();
+    let source = "harness.fixture";
+    writer
+        .commit_batch(&batch(
+            source,
+            None,
+            "initial",
+            vec![
+                event("a-low", "a", 10),
+                event("a-high", "a", 100),
+                event("b", "b", 20),
+                event("z", "z", 200),
+            ],
+        ))
+        .unwrap();
+    downgrade(&writer.connection, 29);
+    writer
+        .connection
+        .execute(
+            "UPDATE agenturm_session_summaries SET observation_count=99",
+            [],
+        )
+        .unwrap();
+    drop(writer);
+    let mut reader = Store::open_read_only(fixture.db()).unwrap();
+    let query = SessionQuery::latest(2);
+    let old = reader.query_sessions(&query).unwrap();
+    assert_eq!(old.sessions[0].review_version.retained_observations, 1);
+    assert_eq!(version(&reader.connection), 29);
+    assert!(reader.backfill_session_catalog(1).is_err());
+    let mut writer = Store::open(fixture.db()).unwrap();
+    assert_eq!(reader.query_sessions(&query).unwrap(), old);
+    assert!(matches!(
+        writer.backfill_session_catalog(0),
+        Err(StoreError::Invalid(_))
+    ));
+    writer
+        .connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER abort_progress BEFORE UPDATE ON agenturm_session_catalog_state
+         BEGIN SELECT raise(ABORT, 'interrupted step'); END;",
+        )
+        .unwrap();
+    assert!(writer.backfill_session_catalog(1).is_err());
+    assert!(
+        summaries(&writer).is_empty(),
+        "a failed step cannot publish its deltas"
+    );
+    writer
+        .connection
+        .execute_batch("DROP TRIGGER abort_progress")
+        .unwrap();
+    assert_eq!(
+        writer.backfill_session_catalog(1).unwrap(),
+        SessionCatalogBackfill {
+            visited_observations: 1,
+            ready: false
+        }
+    );
+    assert_eq!(summaries(&writer).len(), 1);
+    drop(writer);
+
+    let mut writer = Store::open(fixture.db()).unwrap();
+    writer
+        .commit_batch(&batch(
+            source,
+            Some("initial"),
+            "live",
+            vec![
+                event("a-late", "a", 75),
+                event("new-before", "0-new", 150),
+                event("new-after", "zz-new", 175),
+            ],
+        ))
+        .unwrap();
+    // Removes a covered legacy row and an unvisited legacy row, but leaves
+    // another legacy row and a live row in the same partially covered key.
+    assert_eq!(
+        writer
+            .prune_observations_before(50)
+            .unwrap()
+            .removed_observations,
+        2
+    );
+    assert!(!backfill::is_ready(&writer.connection).unwrap());
+    let current = reader.query_sessions(&SessionQuery::latest(20)).unwrap();
+    assert_eq!(
+        current
+            .sessions
+            .iter()
+            .find(|r| r.session_id == "a")
+            .unwrap()
+            .review_version
+            .retained_observations,
+        2
+    );
+    reader.backup_to(&backup).unwrap();
+    let backup_reader = Store::open_read_only(&backup).unwrap();
+    let fallback = backup_reader
+        .query_sessions(&SessionQuery::latest(20))
+        .unwrap();
+    assert_eq!(fallback.sessions.len(), current.sessions.len());
+    assert!(!ROSTER_WORK.get().0);
+    let mut restored = Store::open_collector(&backup).unwrap();
+    assert!(!backfill::is_ready(&restored.connection).unwrap());
+    assert_eq!(summaries(&restored), summaries(&writer));
+    assert_eq!(finish_build(&mut restored, 1).0, 3);
+    assert_eq!(finish_build(&mut writer, 2).0, 4); // includes one visit past the fixed end
+    assert_eq!(summaries(&restored), summaries(&writer));
+    assert_eq!(
+        backup_reader
+            .query_sessions(&SessionQuery::latest(20))
+            .unwrap(),
+        fallback
+    );
+    assert!(ROSTER_WORK.get().0);
+    assert_eq!(
+        reader.query_sessions(&SessionQuery::latest(20)).unwrap(),
+        current
+    );
+    assert_eq!(
+        restored
+            .backfill_session_catalog(1)
+            .unwrap()
+            .visited_observations,
+        0
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn corrections_and_pruning_use_retained_rows_and_only_affected_keys() {
+    let fixture = Fixture::new();
+    let mut store = Store::open(fixture.db()).unwrap();
+    let mut discovery = event("discovery", "a", 0);
+    discovery.kind = ObservationKind::Activity {
+        category: "session_discovered".into(),
+    };
+    let mut source_row = event("source", "unused", 450);
+    source_row.identity.session_id = None;
+    source_row.identity.scope = StoredScope::Source;
+    source_row.kind = ObservationKind::Diagnostic {
+        code: "possible_source_gap".into(),
+        severity: "warning".into(),
+    };
+    let source = "harness.fixture";
+    let initial = batch(
+        source,
+        None,
+        "first",
+        vec![
+            discovery,
+            event("moved", "a", 90),
+            event("only", "b", 20),
+            event("unrelated", "c", 300),
+            source_row,
+        ],
+    );
+    store.commit_batch(&initial).unwrap();
+    let mut revision = event("moved", "b", 15);
+    revision.revision = 1;
+    let correction = batch(source, Some("first"), "second", vec![revision]);
+    store.commit_batch(&correction).unwrap();
+    let with_correction = summaries(&store);
+    assert_eq!(with_correction.len(), 3);
+    assert_eq!(with_correction[&(source.into(), "a".into())], (90, 2, 1));
+    assert_eq!(with_correction[&(source.into(), "b".into())], (20, 2, 2));
+    store
+        .connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER keep_other_session BEFORE UPDATE ON agenturm_session_summaries
+         WHEN OLD.session_id='c' BEGIN SELECT raise(ABORT, 'rewrote unrelated summary'); END;
+         CREATE TEMP TRIGGER keep_other_session_delete BEFORE DELETE ON agenturm_session_summaries
+         WHEN OLD.session_id='c' BEGIN SELECT raise(ABORT, 'deleted unrelated summary'); END;
+         CREATE TEMP TRIGGER fail_checkpoint BEFORE UPDATE ON agenturm_source_state
+         WHEN NEW.cursor='fail' BEGIN SELECT raise(ABORT, 'commit failure'); END;",
+        )
+        .unwrap();
+    assert!(
+        store
+            .commit_batch(&batch(
+                source,
+                Some("second"),
+                "fail",
+                vec![event("failure", "a", 600)]
+            ))
+            .is_err()
+    );
+    assert_eq!(summaries(&store), with_correction);
+    assert_eq!(
+        store
+            .prune_observations_before(100)
+            .unwrap()
+            .removed_observations,
+        3
+    );
+    let pruned = summaries(&store);
+    assert_eq!(pruned[&(source.into(), "a".into())], (0, 1, 1)); // maximum timestamp removed
+    assert!(!pruned.contains_key(&(source.into(), "b".into()))); // last row removed
+    assert_eq!(
+        pruned[&(source.into(), "c".into())],
+        with_correction[&(source.into(), "c".into())]
+    );
+    assert_eq!(
+        store.commit_batch(&correction).unwrap(),
+        CommitOutcome::Replay
+    );
+    assert_eq!(
+        store
+            .commit_batch(&batch(
+                source,
+                Some("second"),
+                "third",
+                vec![event("too-old", "d", 2)]
+            ))
+            .unwrap(),
+        CommitOutcome::Committed { inserted: 0 }
+    );
+    assert_eq!(summaries(&store), pruned);
+    assert_eq!(
+        store.query_sessions(&SessionQuery::latest(10)).unwrap(),
+        as_legacy(|| store.query_sessions(&SessionQuery::latest(10))).unwrap()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn writer_steps_stay_bounded_inside_wide_ties_and_allow_concurrent_admissions() {
+    let fixture = Fixture::new();
+    let writer = Store::open(fixture.db()).unwrap();
+    writer.connection.execute_batch(
+        "INSERT INTO agenturm_ingest_receipts VALUES ('fixture','harness.fixture','synthetic',6000);
+         INSERT INTO agenturm_history_batches(request_id) VALUES ('fixture');
+         WITH RECURSIVE number(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM number WHERE n < 6000)
+         INSERT INTO agenturm_observations
+            (source_id, event_id, revision, request_id, event_digest, scope, session_id, observed_at_unix_ns, kind_json)
+         SELECT 'harness.fixture' || n, 'event', 0, 'fixture', 'synthetic', 'session', 'shared', 100,
+                '{\"kind\":\"activity\",\"category\":\"work\"}'
+         FROM number;",
+    ).unwrap();
+    downgrade(&writer.connection, 28);
+    drop(writer);
+    let mut writer = Store::open_collector(fixture.db()).unwrap();
+    let reader = Store::open_read_only(fixture.db()).unwrap();
+    assert_eq!(
+        writer
+            .backfill_session_catalog(37)
+            .unwrap()
+            .visited_observations,
+        37
+    );
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let sync = &barrier;
+        let disk = fixture.db();
+        let admissions = scope.spawn(move || {
+            let mut producer = Store::open_collector(disk).unwrap();
+            let mut cursor = None;
+            sync.wait();
+            for i in 0..20 {
+                let next = i.to_string();
+                producer
+                    .commit_batch(&batch(
+                        "harness.fixture1",
+                        cursor.as_deref(),
+                        &next,
+                        vec![event(&next, "shared", 90 + i)],
+                    ))
+                    .unwrap();
+                cursor = Some(next);
+                std::thread::yield_now();
+            }
+        });
+        barrier.wait();
+        let mut visited = 37;
+        loop {
+            let step = writer.backfill_session_catalog(37).unwrap();
+            let work = SCAN_WORK.get();
+            assert_eq!(work.sorts, 0, "{work:?}");
+            assert!(work.fullscan <= 37 && work.vm < 1800, "{work:?}");
+            visited += step.visited_observations;
+            if step.ready {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!((6000..=6021).contains(&visited));
+        admissions.join().unwrap();
+    });
+    let state = summaries(&writer);
+    assert_eq!(state.len(), 6000);
+    assert_eq!(
+        state[&("harness.fixture1".into(), "shared".into())],
+        (109, 21, 21)
+    );
+    let query = SessionQuery::latest(200);
+    assert_eq!(
+        reader.query_sessions(&query).unwrap(),
+        as_legacy(|| reader.query_sessions(&query)).unwrap()
+    );
+}
+
+// cargo test --release -p agenturm-store benchmark_million_observation_roster -- --ignored --nocapture
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "release-only benchmark for the million-observation acceptance workload"]
+fn benchmark_million_observation_roster() {
+    let fixture = Fixture::new();
+    let baseline = fixture.db();
+    let indexed = fixture.0.join("indexed.sqlite");
+    let trial = fixture.0.join("trial.sqlite");
+    seed(&baseline, 1_000_000);
+    std::fs::copy(&baseline, &indexed).unwrap();
+    let setup = Instant::now();
+    let mut writer = Store::open(&indexed).unwrap();
+    let migration = setup.elapsed();
+    let start = Instant::now();
+    let (visited, longest) = finish_build(&mut writer, 4096);
+    let backfill = start.elapsed();
+    assert_eq!(visited, 1_000_000);
+    checkpoint(&writer);
+    drop(writer);
+    let growth =
+        std::fs::metadata(&indexed).unwrap().len() - std::fs::metadata(&baseline).unwrap().len();
+    eprintln!(
+        "schema_ms={:.3} backfill_ms={:.3} longest_writer_step_ms={:.3} checkpointed_growth_bytes={growth}",
+        ms(migration),
+        ms(backfill),
+        ms(longest)
+    );
+
+    // Use another copy for comparison: no aggregate query is inside the timed
+    // intervals, and all repetitions begin with the same source cursor/head.
+    std::fs::copy(&indexed, &trial).unwrap();
+    let mut writer = Store::open(&trial).unwrap();
+    let reader = Store::open_read_only(&trial).unwrap();
+    check_append(&mut writer, &reader, true);
+    drop(reader);
+    checkpoint(&writer);
+    drop(writer);
+    std::fs::remove_file(&trial).unwrap();
+
+    let repeats = std::env::var("AGENTURM_CATALOG_BENCH_REPEATS")
+        .map(|n| n.parse::<usize>().unwrap())
+        .unwrap_or(12);
+    assert!(repeats >= 2);
+    let mut result = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+    let query = SessionQuery::latest(200);
+    let event = append();
+    for round in 0..repeats {
+        for arm in [round % 2, 1 - round % 2] {
+            std::fs::copy(if arm == 0 { &baseline } else { &indexed }, &trial).unwrap();
+            let mut writer = Store::open(&trial).unwrap();
+            if arm == 0 {
+                downgrade(&writer.connection, 28);
+            }
+            checkpoint(&writer);
+            let reader = Store::open_read_only(&trial).unwrap();
+            // Same warm-up: one initial 200-row page on the same connection.
+            assert_eq!(reader.query_sessions(&query).unwrap().sessions.len(), 200);
+            let start = Instant::now();
+            let outcome = if arm == 0 {
+                as_legacy(|| writer.commit_batch(&event))
+            } else {
+                writer.commit_batch(&event)
+            };
+            let commit = start.elapsed();
+            let start = Instant::now();
+            let page = reader.query_sessions(&query).unwrap();
+            let refresh = start.elapsed();
+            assert_eq!(outcome.unwrap(), CommitOutcome::Committed { inserted: 1 });
+            assert_eq!(page.sessions[0].observed_at_unix_ns, 100_000);
+            result[arm].0.push(ms(commit));
+            result[arm].1.push(ms(refresh));
+            // Close the reader first so a writable connection can remove the
+            // WAL before this filename is reused for the next seeded copy.
+            drop(reader);
+            checkpoint(&writer);
+            drop(writer);
+            std::fs::remove_file(&trial).unwrap();
+        }
+    }
+    for (arm, (commits, refreshes)) in result.iter_mut().enumerate() {
+        commits.sort_by(f64::total_cmp);
+        refreshes.sort_by(f64::total_cmp);
+        let p95 = (repeats * 95).div_ceil(100) - 1;
+        eprintln!(
+            "arm={} repeats={repeats} commit_p50_ms={:.4} commit_p95_ms={:.4} refresh_p50_ms={:.4} refresh_p95_ms={:.4}",
+            ["aggregate", "indexed"][arm],
+            median(commits),
+            commits[p95],
+            median(refreshes),
+            refreshes[p95]
+        );
+    }
+    let prior = median(&result[0].0);
+    let added = median(&result[1].0) - prior;
+    eprintln!(
+        "added_commit_p50_ms={added:.4} added_commit_p50_percent={:.2}",
+        100.0 * added / prior
+    );
+}
+
+fn ms(duration: Duration) -> f64 {
+    1000.0 * duration.as_secs_f64()
+}
+
+fn median(sorted: &[f64]) -> f64 {
+    (sorted[sorted.len() / 2] + sorted[(sorted.len() - 1) / 2]) / 2.0
+}
