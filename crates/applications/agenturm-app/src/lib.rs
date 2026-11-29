@@ -1822,10 +1822,15 @@ pub fn execute_cockpit_with_extensions(
     let mut store = None;
     let ui_stop = Arc::new(AtomicBool::new(false));
     let loader_stop = Arc::clone(&ui_stop);
-    agenturm_ui::run_workspace_with_stop(
+    let roster_changed = Arc::new(AtomicBool::new(false));
+    let loader_roster_changed = Arc::clone(&roster_changed);
+    agenturm_ui::run_workspace_with_roster_signal(
         move |request| {
             if startup.is_none() {
-                startup = Some(cockpit_startup::prepare_cockpit_store(None)?);
+                startup = Some(cockpit_startup::prepare_cockpit_store_with_roster_signal(
+                    None,
+                    Arc::clone(&loader_roster_changed),
+                )?);
             }
             let startup = startup.as_ref().expect("cockpit store prepared");
             if store.is_none() {
@@ -1865,6 +1870,7 @@ pub fn execute_cockpit_with_extensions(
             }
         },
         ui_stop,
+        Some(roster_changed),
     )
     .map_err(|error| error.to_string())
 }
@@ -3450,6 +3456,8 @@ pub struct ConfiguredCollector<S = Store> {
     #[cfg(target_os = "linux")]
     validate_local_database: bool,
     next_scan: Instant,
+    last_history_snapshot_id: Option<agenturm_kernel::ReadSnapshot>,
+    history_changed: bool,
     local_maintenance: Option<CollectorMaintenance<S>>,
     next_maintenance: Instant,
     host_capture: Option<host_cli::HostCaptureSchedule>,
@@ -3559,6 +3567,8 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             #[cfg(target_os = "linux")]
             validate_local_database: true,
             next_scan: Instant::now() + FOLLOW_INTERVAL,
+            last_history_snapshot_id: None,
+            history_changed: false,
             local_maintenance: None,
             next_maintenance: Instant::now(),
             host_capture: config.host_capture,
@@ -3688,6 +3698,10 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             self.retry_pending_sources();
         }
         let snapshot = self.kernel.refresh_with_store(&mut self.store);
+        self.history_changed = self
+            .last_history_snapshot_id
+            .is_none_or(|previous| previous != snapshot.history_snapshot_id);
+        self.last_history_snapshot_id = Some(snapshot.history_snapshot_id);
         let shutdown_requested = self
             .stop_flag
             .as_ref()
@@ -3738,6 +3752,10 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             report.summary.push('\n');
         }
         report
+    }
+
+    pub(crate) fn take_history_changed(&mut self) -> bool {
+        std::mem::take(&mut self.history_changed)
     }
 
     fn retry_pending_sources(&mut self) {

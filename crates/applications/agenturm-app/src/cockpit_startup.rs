@@ -104,10 +104,12 @@ impl ActiveCollector {
         stop: Arc<AtomicBool>,
         initial_report: CollectionReport,
         timings: StartupTimings,
+        roster_changed: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let worker_stop = Arc::clone(&stop);
         let first_refresh_ms = Arc::new(AtomicU64::new(u64::MAX));
         let worker_first_refresh_ms = Arc::clone(&first_refresh_ms);
+        let worker_roster_changed = Arc::clone(&roster_changed);
         let notice = Arc::new(Mutex::new(collection_notice(&initial_report)));
         let worker_notice = Arc::clone(&notice);
         let mut native_members = super::native_session_context::StartupMembers::default();
@@ -214,6 +216,11 @@ impl ActiveCollector {
                     refresh = Instant::now() + interval;
                     let refresh_started = Instant::now();
                     let report = collector.refresh();
+                    if collector.take_history_changed() {
+                        // One pending bit coalesces every commit until the
+                        // active roster has started its next bounded read.
+                        worker_roster_changed.store(true, Ordering::Release);
+                    }
                     if first_refresh {
                         worker_first_refresh_ms.store(
                             refresh_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
@@ -353,6 +360,13 @@ impl Drop for ActiveCollector {
 }
 
 pub(super) fn prepare_cockpit_store(db: Option<&Path>) -> Result<CockpitStartup, String> {
+    prepare_cockpit_store_with_roster_signal(db, Arc::new(AtomicBool::new(false)))
+}
+
+pub(super) fn prepare_cockpit_store_with_roster_signal(
+    db: Option<&Path>,
+    roster_changed: Arc<AtomicBool>,
+) -> Result<CockpitStartup, String> {
     if let Some(db) = db {
         return Ok(CockpitStartup {
             db: db.to_owned(),
@@ -436,7 +450,7 @@ pub(super) fn prepare_cockpit_store(db: Option<&Path>) -> Result<CockpitStartup,
         discovery: None,
     };
     timings.source_queue = source_start_started.elapsed();
-    let collection = ActiveCollector::start(collector, stop, report, timings)?;
+    let collection = ActiveCollector::start(collector, stop, report, timings, roster_changed)?;
     Ok(CockpitStartup {
         db,
         notice: None,

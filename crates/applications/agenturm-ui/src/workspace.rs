@@ -4344,8 +4344,19 @@ fn load_workspace_requests(
 /// Signal cancellation on terminal exit before waiting for the loader.
 /// Long-running readers can observe the shared flag during a request.
 pub fn run_workspace_with_stop(
+    load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
+    stop: Arc<AtomicBool>,
+) -> io::Result<()> {
+    run_workspace_with_roster_signal(load, stop, None)
+}
+
+/// Run the workspace with an optional coalescing signal for durable history
+/// changes. The signal is consumed only while the session roster is active;
+/// periodic refresh remains the recovery path for missed notifications.
+pub fn run_workspace_with_roster_signal(
     mut load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
     stop: Arc<AtomicBool>,
+    roster_changed: Option<Arc<AtomicBool>>,
 ) -> io::Result<()> {
     let review_preferences = review_visibility::path();
     let include_reviews = review_preferences
@@ -4421,6 +4432,25 @@ pub fn run_workspace_with_stop(
                     {
                         workspace.reveal(&request, queued);
                     }
+                    dirty = true;
+                }
+                let roster_active = workspace.history.is_empty()
+                    && workspace.work.is_none()
+                    && workspace.investigation.is_none()
+                    && workspace.pending.is_none()
+                    && !workspace.browsing_older
+                    && !workspace.agents.paused;
+                if roster_active
+                    && roster_changed
+                        .as_ref()
+                        .is_some_and(|changed| changed.swap(false, Ordering::AcqRel))
+                {
+                    workspace.refresh_after = Instant::now() + REFRESH_INTERVAL;
+                    workspace.request(
+                        &request,
+                        WorkspaceRequest::Sessions(None),
+                        Change::RefreshSessions,
+                    );
                     dirty = true;
                 }
                 if workspace.pending.is_none()
@@ -8485,8 +8515,7 @@ mod tests {
         // and the reviewed failure returns only in History.
         let selected = outcome_today.clone();
         let outcome_position = agents.visible.iter().position(|item| {
-            agents.catalog.as_ref().unwrap().sessions[item.index].session_id
-                == selected.session_id
+            agents.catalog.as_ref().unwrap().sessions[item.index].session_id == selected.session_id
         });
         agents.selection.select(outcome_position);
         agents.time_scope = TimeScope::All;
