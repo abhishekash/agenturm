@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agenturm compact cockpit navigation</title>
+<style>
+:root { color-scheme: light dark; font: 1rem/1.6 system-ui, sans-serif; }
+body { margin: 0; background: Canvas; color: CanvasText; }
+main { max-width: 74ch; margin: 0 auto; padding: clamp(1rem, 4vw, 3rem); }
+h1, h2, h3 { line-height: 1.2; }
+a { color: LinkText; }
+pre { overflow-x: auto; padding: .8rem; border: 1px solid GrayText; border-radius: .4rem; }
+code { font-size: .92em; }
+table { border-collapse: collapse; display: block; overflow-x: auto; }
+th, td { border: 1px solid GrayText; padding: .35rem .7rem; text-align: left; }
+</style>
+<main>
+<h1>Rust cockpit compact-navigation contract</h1>
+<h2>Goal</h2>
+<p>Keep the command center task-first. The view switcher is navigation, not a
+workspace panel, and should not take more vertical space than its labels need.</p>
+<h2>Home</h2>
+<p><strong>Home</strong> is the attention-first destination in the command palette. <strong>All
+agents</strong> keeps the full roster, including quiet or inactive sessions and its
+existing filters, groups, numeric destinations, and pointer shortcuts.</p>
+<ul>
+<li>Row 1 names <code>Agenturm  Agents</code> and shows live or archive status. With a
+pending request, row 2 is <code>Needs you</code> and the first action starts on row 3.
+The remaining sections are <code>For review</code> and <code>Working</code>, in that order.</li>
+<li>Each selectable entry uses two lines: the action and right-aligned age,
+then project, provider, and task title. The selected entry has one leading
+marker and a contrasting surface, including reverse video with <code>NO_COLOR</code>.
+With limited space, shorten project metadata before sacrificing title space.</li>
+<li>At 120 columns and 32 rows or larger, show one adjacent preview and a single
+divider. At 120×32 the list is 65 columns and the preview is 55 columns
+including its divider. At 80×24 and 60×18 the list gets the full width and
+Enter opens inspection. Below 60×18, show the standard resize notice.</li>
+<li>Use one contextual footer, with no tab strip or separate count bars. The
+entire two-line entry is a pointer target, using the same combined index as
+keyboard selection. Headers, gaps, and the preview are not entry targets.</li>
+<li>A command appears only when available for display. Otherwise show the request
+kind, such as <code>Approval requested</code> or <code>Input requested</code>. An empty request
+list distinguishes <code>Checking requests</code>, <code>Request history incomplete</code>, and
+<code>No open requests</code>; an empty catalog says <code>No sessions discovered</code>.</li>
+</ul>
+<h2>All agents contract</h2>
+<ul>
+<li>The command-center view switcher occupies exactly one terminal row and has no
+enclosing box.</li>
+<li>At widths below 100 cells, show <code>1 Agents</code>, <code>2 Activity</code>, <code>3 MCP</code>, and the
+<code>: More views</code> affordance. At wider sizes, show the existing <code>1</code>–<code>7</code> root
+destinations as well. Existing extra destinations remain reachable as before.</li>
+<li>Preserve the established numeric view mapping, selection identity, sorting,
+evidence/status truth, prompt-history default, and all permission checks.</li>
+<li>At 120×32, 80×24, and 60×18, the task panel starts on row 5 (zero-based row
+4); the compact list remains readable and selected-task inspection continues
+through the existing Enter/Escape flow.</li>
+<li>At 80×24, the core tasks remain visible without scrolling. No status,
+relationship, permission, or prompt evidence is inferred to improve the
+layout.</li>
+</ul>
+<p>This is a focused usability slice, not a redesign of the history/evidence
+screens or the command-center row model. The task panel and its existing
+responsive inspector behavior remain unchanged.</p>
+<h2>Regression coverage</h2>
+<p><code>command_center_pinned_frames_keep_home_*</code> renders the actual Home renderer
+into Ratatui <code>TestBackend</code> buffers at 120×32, 80×24, and 60×18. It checks the
+first action, section order, 65/55 split, footer, focus styles, a metadata-only
+request, and a clipped command containing CJK and a combining mark. Use
+<code>AGENTURM_UI_CAPTURE_DIR</code> to export terminal cells and run in a fresh process
+with <code>NO_COLOR=1</code> for the monochrome variant:</p>
+<pre><code class="language-sh">AGENTURM_UI_CAPTURE_DIR=/tmp/agenturm-home-frames \
+  cargo test --locked -p agenturm-ui command_center_pinned_frames_keep_home
+AGENTURM_UI_CAPTURE_DIR=/tmp/agenturm-home-frames NO_COLOR=1 \
+  cargo test --locked -p agenturm-ui command_center_pinned_frames_keep_home
+</code></pre>
+<p><code>command_center_navigation_is_one_row_and_preserves_task_screen_budget</code> renders
+the real command center into Ratatui <code>TestBackend</code> buffers at the three target
+sizes. It asserts the visible navigation contract, single-row geometry, task
+panel start, and compact task visibility. Existing command-center and workspace
+tests continue to cover stable selection and keyboard navigation.</p>
+</main>
+</html>

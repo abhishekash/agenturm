@@ -11,6 +11,8 @@ pub(super) enum Target {
     Pane(usize),
     Filter(Filter),
     Task(usize),
+    HomeRequest(usize),
+    HomeTask(usize),
     ToggleChildren(usize),
     Key(KeyCode),
 }
@@ -190,6 +192,15 @@ impl Workspace {
                             .current()
                             .is_some_and(|row| self.agents.collapsed.contains(&session_key(row)));
                         self.agents.expand(expand);
+                    }
+                    Target::HomeRequest(index) | Target::HomeTask(index) => {
+                        if self.home.active
+                            && self.history.is_empty()
+                            && self.request_detail.is_none()
+                            && self.home.frame_revision == Some(self.agents.home_revision)
+                        {
+                            self.home_open(sender, index);
+                        }
                     }
                     Target::Task(position) => {
                         self.agents.wheel_scrolling = false;

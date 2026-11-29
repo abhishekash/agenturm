@@ -4,6 +4,8 @@ use super::*;
 use ratatui::widgets::HighlightSpacing;
 use std::{collections::BTreeMap, ops::Range};
 
+pub(in crate::workspace) mod home;
+
 const FILTERS: [Filter; 6] = [
     Filter::All,
     Filter::Attention,
@@ -425,6 +427,12 @@ pub struct HomeSections {
     pub request_coverage: RequestCoverage,
 }
 
+impl Default for HomeSections {
+    fn default() -> Self {
+        Self::from_catalog(None)
+    }
+}
+
 impl HomeSections {
     pub fn from_catalog(catalog: Option<&SessionCatalog>) -> Self {
         let mut home = Self {
@@ -538,7 +546,7 @@ impl HomeSections {
         home
     }
 
-    pub fn rows(&self) -> impl Iterator<Item = HomeRow> + '_ {
+    pub fn rows(&self) -> impl Iterator<Item = HomeRow> + Clone + '_ {
         self.needs_you
             .iter()
             .chain(&self.for_review)

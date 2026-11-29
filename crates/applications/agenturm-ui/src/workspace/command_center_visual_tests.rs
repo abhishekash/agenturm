@@ -454,6 +454,12 @@ fn render(
     pending: bool,
     message: Option<&str>,
 ) -> Buffer {
+    render_frame(width, height, |frame| {
+        draw_agents(frame, agents, pending, message)
+    })
+}
+
+fn render_frame(width: u16, height: u16, draw: impl FnOnce(&mut Frame)) -> Buffer {
     // Optional visual-review runs load a real theme preference from the
     // caller's isolated XDG_CONFIG_HOME. The picker reads it through the same
     // API as the application; no test mutates environment or user settings.
@@ -465,7 +471,7 @@ fn render(
                 Block::default().style(surface(theme::palette().canvas)),
                 frame.area(),
             );
-            draw_agents(frame, agents, pending, message);
+            draw(frame);
         })
         .unwrap();
     terminal.backend().buffer().clone()
@@ -642,6 +648,7 @@ fn record_request(owner: &mut RecordedSession, reason: &str, event: &str, seen: 
         revision: 0,
         timestamp: owner.updated_at_unix_ns,
         reason: reason.into(),
+        command: None,
         seen,
         proof: RequestProof {
             snapshot_id: owner.snapshot_id,
@@ -667,8 +674,6 @@ enum AttentionVariant {
 struct AttentionFixture {
     catalog: SessionCatalog,
     evidence: [Observation; 4],
-    // Synthetic reveal text for APPROVAL_EVENT; RequestEntry carries no command.
-    approval_command: Option<&'static str>,
 }
 
 fn attention_fixture(variant: AttentionVariant) -> AttentionFixture {
@@ -689,6 +694,7 @@ fn attention_fixture(variant: AttentionVariant) -> AttentionFixture {
         4,
     );
     record_request(&mut billing, "codex_approval_request", APPROVAL_EVENT, true);
+    billing.pending_requests[0].command = Some("cargo test -p billing".into());
     if matches!(variant, AttentionVariant::TwoRequestsInTurn) {
         record_request(&mut billing, "codex_approval_request", "e-857d82", false);
     }
@@ -852,13 +858,12 @@ fn attention_fixture(variant: AttentionVariant) -> AttentionFixture {
             day_start_unix_ns: 1,
         },
         evidence,
-        approval_command: Some("cargo test -p billing"),
     }
 }
 
 impl AttentionFixture {
     fn metadata_only(mut self) -> Self {
-        self.approval_command = None;
+        self.catalog.sessions[0].pending_requests[0].command = None;
         self
     }
 }
@@ -866,10 +871,12 @@ impl AttentionFixture {
 #[test]
 fn command_center_attention_fixture_keeps_exact_request_and_evidence_identities() {
     let full = attention_fixture(AttentionVariant::Base);
-    assert_eq!(full.approval_command, Some("cargo test -p billing"));
-    let expected_approval = full.catalog.sessions[0].pending_requests[0].clone();
+    let mut expected_approval = full.catalog.sessions[0].pending_requests[0].clone();
+    assert_eq!(
+        expected_approval.command.take().as_deref(),
+        Some("cargo test -p billing")
+    );
     let metadata_only = full.metadata_only();
-    assert_eq!(metadata_only.approval_command, None);
     let [billing, parent, cli, web, docs] = metadata_only.catalog.sessions.as_slice() else {
         panic!("expected four tasks and the recorded Kiro parent");
     };
@@ -1130,6 +1137,197 @@ fn command_center_home_projects_exact_waits_independently_of_roster_filtering() 
     assert_eq!(home.for_review, [HomeRow::Review { session: 3 }]);
     assert_eq!(home.working, [HomeRow::Working { session: 4 }]);
     assert_eq!(home.rows().count(), 5);
+}
+
+fn render_home(
+    width: u16,
+    height: u16,
+    agents: &AgentList,
+    selected: usize,
+    offset: &mut usize,
+    source: &str,
+) -> Buffer {
+    let sections = command_center::HomeSections::from_catalog(agents.catalog.as_ref());
+    render_frame(width, height, |frame| {
+        command_center::home::draw(
+            frame,
+            command_center::home::Presentation {
+                agents,
+                sections: &sections,
+                selected,
+                offset,
+                source,
+                message: None,
+            },
+            &mut navigation::Pointer::default(),
+        );
+    })
+}
+
+#[test]
+fn command_center_pinned_frames_keep_home_readable() {
+    let mut agents = AgentList::default();
+    agents.update(attention_fixture(AttentionVariant::Base).catalog);
+    for (width, height, wide) in [
+        (120, 32, true),
+        (120, 31, false),
+        (119, 32, false),
+        (80, 24, false),
+        (60, 18, false),
+    ] {
+        let buffer = render_home(width, height, &agents, 0, &mut 0, "Live");
+        let rows = glyph_lines(&buffer);
+        let text = rows.join("\n");
+        assert_eq!(buffer.area, Rect::new(0, 0, width, height));
+        assert!(rows[0].contains("Agenturm  Agents") && rows[0].ends_with("Live"));
+        assert!(rows[1].starts_with("Needs you"));
+        assert!(rows[2].starts_with("› Approve cargo test -p billing"));
+        assert!(rows[3].starts_with("  billing · Codex · Invoice rounding"));
+        assert!(rows[4].starts_with("  Input requested"));
+        assert!(rows[5].starts_with("  cli · Kiro · Release notes › Changelog"));
+        assert!(rows[6].starts_with("      ") && rows[7].starts_with("For review"));
+        assert!(rows[9].contains("web · Pi · Route cleanup"));
+        assert!(rows[10].starts_with("      ") && rows[11].starts_with("Working"));
+        assert!(rows[12].contains("Reading README.md"));
+        assert!(rows[13].contains("docs · Claude Code · Install guide"));
+        assert_eq!(
+            text.matches('›').count(),
+            2,
+            "one marker and one breadcrumb"
+        );
+        assert_eq!(text.matches("Enter inspect").count(), 1);
+        assert!(rows.last().unwrap().contains("Enter inspect"));
+        for hidden in [
+            "1 Agents",
+            APPROVAL_EVENT,
+            INPUT_EVENT,
+            BILLING_SESSION,
+            BILLING_SOURCE,
+            "t-b7314f",
+        ] {
+            assert!(!text.contains(hidden), "unexpected text: {hidden}");
+        }
+        let right = if wide { 65 } else { width };
+        assert_eq!(buffer[(right - 1, 2)].symbol(), "m", "right-aligned age");
+        for y in 1..height - 1 {
+            assert_eq!(rows[y as usize].contains('│'), wide);
+            if wide {
+                assert_eq!(buffer[(65, y)].symbol(), "│");
+            }
+        }
+        assert_eq!(text.matches("Selected request").count(), usize::from(wide));
+        if wide {
+            assert!(rows[4].split_once('│').unwrap().1.trim().is_empty());
+            assert!(rows[5].contains("Command    cargo test -p billing"));
+        }
+        if colors() {
+            assert_eq!(buffer[(0, 2)].bg, theme::palette().cursor);
+            assert_eq!(buffer[(right - 1, 3)].bg, theme::palette().cursor);
+            assert_ne!(buffer[(0, 4)].bg, buffer[(0, 2)].bg);
+        } else {
+            assert!(
+                buffer
+                    .content()
+                    .iter()
+                    .all(|cell| cell.fg == Color::Reset && cell.bg == Color::Reset)
+            );
+            assert!(buffer[(0, 2)].modifier.contains(Modifier::REVERSED));
+            assert!(buffer[(right - 1, 3)].modifier.contains(Modifier::REVERSED));
+        }
+        capture("home", &buffer);
+    }
+}
+
+#[test]
+fn command_center_pinned_frames_keep_home_unicode_and_metadata_truthful() {
+    let command = format!(
+        "cargo test -p 請求 e\u{301} {} 終",
+        "--test integration ".repeat(6)
+    );
+    for (width, height) in [(120, 32), (80, 24), (60, 18)] {
+        let mut fixture = attention_fixture(AttentionVariant::Base);
+        fixture.catalog.sessions[0].pending_requests[0].command = Some(command.clone().into());
+        let mut agents = AgentList::default();
+        agents.update(fixture.catalog);
+        let buffer = render_home(width, height, &agents, 0, &mut 0, "Archive");
+        let rows = glyph_lines(&buffer);
+        assert!(rows[0].ends_with("Archive"));
+        assert!(rows[2].starts_with("› Approve cargo test -p 請求 e\u{301} "));
+        assert!(rows[2].contains('…'));
+        assert_eq!(buffer[(24, 2)].symbol(), "請");
+        assert_eq!(buffer[(26, 2)].symbol(), "求");
+        assert_eq!(buffer[(29, 2)].symbol(), "e\u{301}");
+        assert_eq!(rows.iter().any(|row| row.contains('終')), width == 120);
+        assert!(rows.last().unwrap().contains("Enter inspect"));
+        capture("home-long-command", &buffer);
+
+        agents.update(
+            attention_fixture(AttentionVariant::Base)
+                .metadata_only()
+                .catalog,
+        );
+        let buffer = render_home(width, height, &agents, 0, &mut 0, "Live");
+        let rows = glyph_lines(&buffer);
+        assert!(rows[2].starts_with("› Approval requested"));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("cargo test") || row.contains("Command"))
+        );
+        capture("home-metadata-only", &buffer);
+    }
+}
+
+#[test]
+fn command_center_home_frame_keeps_whole_rows_in_view_when_scrolling() {
+    let mut catalog = attention_fixture(AttentionVariant::Base).catalog;
+    for n in 0..8 {
+        record_request(
+            &mut catalog.sessions[0],
+            "approval",
+            &format!("extra-{n}"),
+            false,
+        );
+    }
+    let mut agents = AgentList::default();
+    agents.update(catalog);
+    let mut offset = 0;
+    let buffer = render_home(60, 18, &agents, 11, &mut offset, "Live");
+    assert!(offset > 0);
+    let rows = glyph_lines(&buffer);
+    let focused = rows.iter().position(|row| row.starts_with('›')).unwrap();
+    assert!(rows[focused].contains("Reading README.md"));
+    assert!(rows[focused + 1].contains("Install guide"));
+    assert!(focused + 1 < rows.len() - 1);
+    let buffer = render_home(60, 18, &agents, 0, &mut offset, "Live");
+    assert_eq!(offset, 0);
+    assert!(glyph_lines(&buffer)[2].starts_with("› Approve cargo test -p billing"));
+}
+
+#[test]
+fn command_center_home_frame_distinguishes_coverage_and_resize_notice() {
+    let mut agents = AgentList::default();
+    let render = |agents: &AgentList| glyph_lines(&render_home(60, 18, agents, 0, &mut 0, "Live"));
+    assert!(render(&agents)[1].starts_with("Checking requests"));
+    let mut catalog = attention_fixture(AttentionVariant::Base).catalog;
+    for session in &mut catalog.sessions {
+        session.pending_requests.clear();
+    }
+    agents.update(catalog.clone());
+    assert!(render(&agents)[1].starts_with("No open requests"));
+    assert!(render(&agents)[2].starts_with("For review"));
+    catalog.sessions[0].pending_status_known = false;
+    agents.update(catalog.clone());
+    assert!(render(&agents)[1].starts_with("Request history incomplete"));
+    catalog.sessions.clear();
+    agents.update(catalog);
+    assert!(render(&agents)[1].starts_with("No sessions discovered"));
+    let buffer = render_home(59, 18, &agents, 0, &mut 0, "Live");
+    assert!(
+        lines(&buffer)
+            .join("\n")
+            .contains("Terminal too small · need 60×18")
+    );
 }
 
 #[test]

@@ -81,6 +81,7 @@ mod tests {
                 revision: 0,
                 timestamp: 1,
                 reason: "approval".into(),
+                command: None,
                 seen: false,
                 proof: RequestProof {
                     history_identity: Some("fixture".into()),
@@ -123,6 +124,7 @@ mod tests {
                     revision: 0,
                     timestamp: 1,
                     reason: "approval".into(),
+                    command: None,
                     seen: false,
                     proof: RequestProof {
                         history_identity: Some("fixture".into()),

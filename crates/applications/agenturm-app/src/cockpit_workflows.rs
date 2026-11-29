@@ -979,6 +979,7 @@ fn pending_requests(
             event_id: request.event_id,
             revision: 0,
             timestamp: request.receipt_time_unix_ns,
+            command: None,
             reason: if request.kind
                 == agenturm_kernel::native_attention::NativeAttentionKind::ApprovalRequested
             {
@@ -1228,6 +1229,7 @@ pub(super) fn project_requests(rows: &[Observation], proof: &RequestProof) -> Ve
                 event_id: row.event_id.clone(),
                 revision: row.revision,
                 timestamp: row.observed_at_unix_ns,
+                command: None,
                 reason: reason.clone(),
                 seen: false,
                 proof: proof.clone(),

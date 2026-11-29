@@ -30,7 +30,25 @@ mod reader_interaction_tests;
 mod review_visibility;
 mod view_io;
 
+use command_center::{HomeRow, HomeSections};
 use prompt::PromptScreen;
+
+/// Presentation and refresh policy for the history opened by the host.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WorkspaceSource {
+    #[default]
+    Live,
+    Archive,
+}
+
+impl WorkspaceSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Live => "Live",
+            Self::Archive => "Archive",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordedSession {
@@ -372,6 +390,8 @@ struct AgentList {
     wheel_scrolling: bool,
     catalog_labels: command_center::CatalogLabels,
     roster: command_center::Roster,
+    home_sections: HomeSections,
+    home_revision: u64,
     paused: bool,
     collapsed: BTreeSet<(String, String)>,
     time_scope: TimeScope,
@@ -461,6 +481,8 @@ impl AgentList {
             }
         }
         self.catalog_labels.update(&catalog.sessions);
+        self.home_sections = HomeSections::from_catalog(Some(&catalog));
+        self.home_revision = self.home_revision.wrapping_add(1);
         self.catalog = Some(catalog);
         self.apply_filters(identity.as_ref());
         self.lost_selection
@@ -1233,6 +1255,27 @@ struct WorkspaceReaders {
     refresh: reader::Reader,
 }
 
+#[derive(PartialEq)]
+enum HomeSubject {
+    Request(WorkAnchor, String, u32),
+    Review(WorkAnchor),
+    Working(WorkAnchor),
+}
+
+#[derive(Default)]
+struct HomeCursor {
+    active: bool,
+    offset: usize,
+    last_position: usize,
+    subject: Option<HomeSubject>,
+    frame_revision: Option<u64>,
+}
+
+struct RequestDetail {
+    request: RequestEntry,
+    scroll: u16,
+}
+
 struct Workspace {
     readers: Option<WorkspaceReaders>,
     foreground_read: Option<(reader::Ticket, RosterStamp)>,
@@ -1240,6 +1283,9 @@ struct Workspace {
     enriching_roster: Option<usize>,
     view_io: view_io::ViewIo,
     agents: AgentList,
+    home: HomeCursor,
+    request_detail: Option<RequestDetail>,
+    source: WorkspaceSource,
     newer_sessions: VecDeque<SessionCatalog>,
     browsing_older: bool,
     include_reviews: bool,
@@ -1279,6 +1325,9 @@ impl Workspace {
             enriching_roster: None,
             view_io: view_io::ViewIo::default(),
             agents: AgentList::default(),
+            home: HomeCursor::default(),
+            request_detail: None,
+            source: WorkspaceSource::default(),
             newer_sessions: VecDeque::new(),
             browsing_older: false,
             include_reviews: false,
@@ -1978,8 +2027,11 @@ impl Workspace {
 
     fn navigate(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, destination: Destination) {
         self.close_prompts();
+        self.request_detail = None;
         let view = match destination {
-            Destination::Agents => {
+            Destination::Home | Destination::Agents => {
+                self.home.active = destination == Destination::Home;
+                self.home.frame_revision = None;
                 self.history.clear();
                 self.generation = self.generation.wrapping_add(1);
                 self.message = None;
@@ -2007,6 +2059,129 @@ impl Workspace {
             self.history_request(selection.clone(), None),
             Change::Navigate(selection),
         );
+    }
+
+    fn home_subject(&self, row: HomeRow) -> Option<HomeSubject> {
+        let session = self.agents.catalog.as_ref()?.sessions.get(row.session())?;
+        Some(match row {
+            HomeRow::Request { request, .. } => {
+                let request = session.pending_requests.get(request)?;
+                HomeSubject::Request(
+                    request.owner.clone(),
+                    request.event_id.clone(),
+                    request.revision,
+                )
+            }
+            HomeRow::Review { .. } => {
+                let turn = &session.home_evidence.review.as_ref()?.turn;
+                HomeSubject::Review(WorkAnchor {
+                    source: turn.harness_id.clone(),
+                    session: turn.session_id.clone(),
+                    worker: turn.worker_id.clone(),
+                    turn: Some(turn.turn_id.clone()),
+                })
+            }
+            HomeRow::Working { .. } => {
+                let mut owner = WorkAnchor::from(session);
+                owner.turn.clone_from(&session.turn_id);
+                HomeSubject::Working(owner)
+            }
+        })
+    }
+
+    fn home_position(&self) -> usize {
+        let rows = self.agents.home_sections.rows();
+        if let Some(selected) = &self.home.subject
+            && let Some(index) = rows
+                .clone()
+                .position(|row| self.home_subject(row).as_ref() == Some(selected))
+        {
+            return index;
+        }
+        self.home.last_position.min(rows.count().saturating_sub(1))
+    }
+
+    fn home_select(&mut self, index: usize) -> Option<HomeRow> {
+        let row = self.agents.home_sections.rows().nth(index)?;
+        self.home.last_position = index;
+        self.home.subject = self.home_subject(row);
+        self.message = None;
+        Some(row)
+    }
+
+    fn home_open(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, index: usize) {
+        if self.pending.is_some() {
+            return;
+        }
+        let Some(row) = self.home_select(index) else {
+            return;
+        };
+        let Some(session) = self
+            .agents
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.sessions.get(row.session()))
+        else {
+            return;
+        };
+        let selection = match row {
+            HomeRow::Request { request, .. } => {
+                self.request_detail = session
+                    .pending_requests
+                    .get(request)
+                    .cloned()
+                    .map(|request| RequestDetail { request, scroll: 0 });
+                return;
+            }
+            HomeRow::Review { .. } => {
+                let Some(review) = &session.home_evidence.review else {
+                    return;
+                };
+                HistorySelection::TurnReview(Box::new(review.turn.clone()))
+            }
+            HomeRow::Working { .. } => {
+                HistorySelection::Session(session.clone(), SessionView::Overview)
+            }
+        };
+        self.open(sender, selection);
+    }
+
+    fn home_key(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, code: KeyCode) -> bool {
+        let position = self.home_position();
+        let last = self.agents.home_sections.rows().count().saturating_sub(1);
+        match code {
+            KeyCode::Char('q') => return true,
+            KeyCode::Enter => self.home_open(sender, position),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.home_select(position.saturating_sub(1));
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.home_select((position + 1).min(last));
+            }
+            KeyCode::Home => {
+                self.home_select(0);
+            }
+            KeyCode::End => {
+                self.home_select(last);
+            }
+            KeyCode::Char('w') => self.request(
+                sender,
+                WorkspaceRequest::Work(WorkCommand::Workflow),
+                Change::Work(None),
+            ),
+            KeyCode::Char('R') => self.request(
+                sender,
+                WorkspaceRequest::Sessions(None),
+                Change::RefreshSessions,
+            ),
+            KeyCode::Esc => self.switch_view(sender, Destination::Agents),
+            _ => {
+                if let Some(destination) = keymap::destination(code) {
+                    self.switch_view(sender, destination);
+                }
+            }
+        }
+        false
     }
 
     fn select_session_mode(
@@ -2916,8 +3091,28 @@ impl Workspace {
             self.open_investigation();
             return false;
         }
+        if let Some(detail) = &mut self.request_detail {
+            match code {
+                KeyCode::Esc => self.request_detail = None,
+                KeyCode::Down | KeyCode::Char('j') => {
+                    detail.scroll = detail.scroll.saturating_add(1)
+                }
+                KeyCode::Up | KeyCode::Char('k') => detail.scroll = detail.scroll.saturating_sub(1),
+                KeyCode::Home => detail.scroll = 0,
+                _ => {
+                    if let Some(destination) = keymap::destination(code) {
+                        self.switch_view(sender, destination);
+                    }
+                }
+            }
+            return code == KeyCode::Char('q');
+        }
         if self.history.is_empty() {
-            return self.agent_key(sender, key);
+            return if self.home.active {
+                self.home_key(sender, code)
+            } else {
+                self.agent_key(sender, key)
+            };
         }
         let view = self.history.last_mut().expect("history exists");
         if view.page.ui.help {
@@ -4458,6 +4653,7 @@ impl Workspace {
             keymap::id::PALETTE => self.open_palette(),
             keymap::id::THEMES => self.theme_request = true,
             keymap::id::HELP => self.open_help(),
+            keymap::id::GO_HOME => self.switch_view(sender, Destination::Home),
             keymap::id::GO_AGENTS => self.switch_view(sender, Destination::Agents),
             keymap::id::GO_ACTIVITY => self.switch_view(sender, Destination::Activity),
             keymap::id::GO_MCP => self.switch_view(sender, Destination::Mcp),
@@ -4868,7 +5064,7 @@ pub fn run_workspace_with_roster_signal(
     stop: Arc<AtomicBool>,
     roster_changed: Option<Arc<RosterWakeSignal>>,
 ) -> io::Result<()> {
-    run_workspace_internal(load, None, stop, roster_changed)
+    run_workspace_internal(load, None, stop, roster_changed, WorkspaceSource::Live)
 }
 
 type ReadLoader<'a> = Box<
@@ -4901,12 +5097,14 @@ pub fn run_workspace_with_readers(
     + Send,
     stop: Arc<AtomicBool>,
     roster_changed: Option<Arc<RosterWakeSignal>>,
+    source: WorkspaceSource,
 ) -> io::Result<()> {
     run_workspace_internal(
         load,
         Some((Box::new(read), Box::new(progressive_refresh))),
         stop,
         roster_changed,
+        source,
     )
 }
 
@@ -4915,6 +5113,7 @@ fn run_workspace_internal(
     readers: Option<(ReadLoader<'_>, RefreshLoader<'_>)>,
     stop: Arc<AtomicBool>,
     roster_changed: Option<Arc<RosterWakeSignal>>,
+    source: WorkspaceSource,
 ) -> io::Result<()> {
     // Timing is opt-in and never writes over the terminal's alternate screen.
     let timings = std::env::var_os("AGENTURM_TIMINGS").is_some()
@@ -4944,6 +5143,7 @@ fn run_workspace_internal(
         let terminal_result = ratatui::run(|terminal| {
             let _mouse = navigation::MouseCapture::start()?;
             let mut workspace = Workspace::new();
+            workspace.source = source;
             workspace.readers = readers;
             workspace.include_reviews = include_reviews;
             let mut appearance = theme::Picker::new();
@@ -5838,18 +6038,98 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
         }
         return;
     }
+    if let Some(detail) = &mut workspace.request_detail {
+        draw_home_request(
+            frame,
+            detail,
+            &workspace.agents.catalog_labels,
+            workspace.source,
+        );
+        return;
+    }
     let notice = workspace
         .agents
         .catalog
         .as_ref()
         .and_then(|catalog| catalog.notice.as_deref());
     let message = workspace.message.as_deref().or(notice).map(str::to_owned);
+    if workspace.home.active {
+        workspace.home.frame_revision = Some(workspace.agents.home_revision);
+        command_center::home::draw(
+            frame,
+            command_center::home::Presentation {
+                agents: &workspace.agents,
+                sections: &workspace.agents.home_sections,
+                selected: workspace.home_position(),
+                offset: &mut workspace.home.offset,
+                source: workspace.source.label(),
+                message: message.as_deref(),
+            },
+            &mut workspace.pointer,
+        );
+        return;
+    }
     command_center::draw(
         frame,
         &mut workspace.agents,
         workspace.pending.is_some() || workspace.roster_refresh.is_some(),
         message.as_deref(),
         &mut workspace.pointer,
+    );
+}
+
+fn draw_home_request(
+    frame: &mut Frame,
+    detail: &mut RequestDetail,
+    labels: &command_center::CatalogLabels,
+    source: WorkspaceSource,
+) {
+    let area = frame.area();
+    if area.width < 60 || area.height < 18 {
+        theme::resize_notice(frame, "60×18 or larger");
+        return;
+    }
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    frame.render_widget(
+        Paragraph::new(format!(" Agenturm / Request · {}", source.label())).style(heading_style()),
+        header,
+    );
+    let request = &detail.request;
+    let context = labels.request_context(&request.owner);
+    let mut text = format!(
+        "{}\n{}\n{}",
+        context,
+        command_center::request_label(&request.reason),
+        age(request.timestamp)
+    );
+    if let Some(command) = request.command.as_deref() {
+        text.push_str("\n\nCommand\n");
+        text.push_str(command);
+    }
+    let width = usize::from(body.width.saturating_sub(2));
+    let lines = text
+        .lines()
+        .flat_map(|line| {
+            theme::wrap_cells(&visible_text(line), width)
+                .into_iter()
+                .map(|line| Line::from(format!(" {line}")))
+        })
+        .collect::<Vec<_>>();
+    detail.scroll = detail.scroll.min(
+        lines
+            .len()
+            .saturating_sub(usize::from(body.height))
+            .min(u16::MAX as usize) as u16,
+    );
+    frame.render_widget(Paragraph::new(lines).scroll((detail.scroll, 0)), body);
+    frame.render_widget(
+        Paragraph::new(" Esc back · ↑↓ scroll · : commands").style(label_style()),
+        footer,
     );
 }
 
@@ -6774,6 +7054,7 @@ mod tests {
             revision: 2,
             timestamp: 1,
             reason: "codex_approval_request".into(),
+            command: None,
             seen: false,
             proof: RequestProof {
                 snapshot_id: selected.snapshot_id,
@@ -6858,6 +7139,7 @@ mod tests {
                 snapshot_id: 99.into(),
                 history_identity: Some("fixture-history".into()),
             },
+            command: None,
         };
         let mut sibling = selected.clone();
         sibling.event_id = "sibling-approval".into();
@@ -6986,6 +7268,7 @@ mod tests {
                 snapshot_id: 99.into(),
                 history_identity: Some("fixture-history".into()),
             },
+            command: None,
         };
         let mut sibling = selected.clone();
         sibling.owner.source = "harness.codex.sibling".into();
@@ -8757,6 +9040,53 @@ mod tests {
     }
 
     #[test]
+    fn home_palette_and_pointer_open_the_exact_rendered_request() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (sender, receiver) = mpsc::channel();
+        let click = MouseEventKind::Down(MouseButton::Left);
+        let mut workspace = Workspace::new();
+        workspace.source = WorkspaceSource::Archive;
+        let mut row = session("harness.codex", "fixture-session", "paused", None);
+        row.task_title = Some("Round invoice".into());
+        let mut first = pending_request(&row);
+        first.command = Some("cargo test -p billing".into());
+        let mut second = first.clone();
+        second.event_id = "fixture-other".into();
+        second.timestamp += 1;
+        second.command = Some("cargo test -p settlements".into());
+        row.pending_requests = vec![first.clone(), second.clone()];
+        workspace.agents.update(catalog(vec![row]));
+        assert!(!workspace.run_action(&sender, keymap::id::GO_HOME));
+        let screen = workspace_text(&mut workspace, 60, 18);
+        assert!(screen.contains("Archive"));
+        assert!(!mouse_at(
+            &mut workspace,
+            &sender,
+            &screen,
+            "Needs you",
+            click
+        ));
+        assert!(mouse_at(
+            &mut workspace,
+            &sender,
+            &screen,
+            "Approve cargo test -p settlements",
+            click
+        ));
+        assert_eq!(workspace.request_detail.as_ref().unwrap().request, second);
+        assert!(receiver.try_recv().is_err());
+        assert!(workspace_text(&mut workspace, 60, 18).contains("cargo test -p settlements"));
+        assert!(!press(&mut workspace, &sender, KeyCode::Esc));
+        assert_eq!(workspace.home_position(), 1);
+        press(&mut workspace, &sender, KeyCode::Up);
+        press(&mut workspace, &sender, KeyCode::Enter);
+        assert_eq!(workspace.request_detail.as_ref().unwrap().request, first);
+        press(&mut workspace, &sender, KeyCode::Esc);
+        assert!(!workspace.run_action(&sender, keymap::id::GO_AGENTS));
+        assert!(!workspace.home.active);
+    }
+
+    #[test]
     fn cockpit_clicks_follow_rendered_tabs_filters_and_task_rows() {
         use crossterm::event::{MouseButton, MouseEventKind};
         let (sender, receiver) = mpsc::channel();
@@ -9514,8 +9844,9 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect();
         for expected in [
+            "Home",
             "1",
-            "Agents",
+            "All agents",
             "7",
             "Findings",
             "9",
@@ -9577,6 +9908,7 @@ mod tests {
     fn pending_request(owner: &RecordedSession) -> RequestEntry {
         RequestEntry {
             owner: WorkAnchor::from(owner),
+            command: None,
             event_id: "approval".into(),
             revision: 1,
             timestamp: 1,

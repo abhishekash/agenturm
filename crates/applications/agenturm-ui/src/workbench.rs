@@ -59,6 +59,8 @@ pub struct RequestEntry {
     pub revision: u32,
     pub timestamp: u64,
     pub reason: String,
+    /// Optional action text already permitted for display by the host.
+    pub command: Option<Box<str>>,
     pub seen: bool,
     pub proof: RequestProof,
 }
@@ -3267,6 +3269,7 @@ mod tests {
             revision: 2,
             timestamp: 0,
             reason: "approval".into(),
+            command: None,
             seen: false,
             proof: RequestProof {
                 snapshot_id: 23.into(),

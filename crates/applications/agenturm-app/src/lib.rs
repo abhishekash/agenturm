@@ -1975,6 +1975,11 @@ pub fn execute_cockpit_with_extensions(
         },
         Arc::clone(&ui_stop),
         Some(Arc::clone(&roster_changed)),
+        if db.is_some() {
+            agenturm_ui::WorkspaceSource::Archive
+        } else {
+            agenturm_ui::WorkspaceSource::Live
+        },
     )
     .map_err(|error| error.to_string())
 }
