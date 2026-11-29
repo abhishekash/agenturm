@@ -199,7 +199,7 @@ impl Picker {
         if self.page == Page::Offer
             && !matches!(
                 key.code,
-                KeyCode::Char('e' | 's')
+                KeyCode::Char('e' | 'E' | 's' | 'S')
                     | KeyCode::Left
                     | KeyCode::Right
                     | KeyCode::Tab
@@ -215,12 +215,12 @@ impl Picker {
     }
     pub(crate) fn key(&mut self, key: KeyEvent) {
         match (&self.page, key.code) {
-            (Page::Offer, KeyCode::Char('s') | KeyCode::Esc) => self.skip(),
+            (Page::Offer, KeyCode::Char('s' | 'S') | KeyCode::Esc) => self.skip(),
             (Page::Offer, KeyCode::Left | KeyCode::Right | KeyCode::Tab) => {
                 self.cursor = 1 - self.cursor
             }
             (Page::Offer, KeyCode::Enter) if self.cursor == 1 => self.skip(),
-            (Page::Offer, KeyCode::Char('e') | KeyCode::Enter) => self.open(),
+            (Page::Offer, KeyCode::Char('e' | 'E') | KeyCode::Enter) => self.open(),
             (Page::List | Page::Loading, KeyCode::Esc | KeyCode::Char('q')) => {
                 self.page = Page::Closed
             }
@@ -321,7 +321,10 @@ impl Picker {
         let mut lines = vec![];
         match self.page {
             Page::Offer => {
-                lines.push(Line::styled("Enable local tracing for your agents?", focus));
+                lines.push(Line::styled(
+                    "Enable local OpenTelemetry tracing for your agents?",
+                    focus,
+                ));
                 lines.push(Line::from(
                     "Choose which agents send traces to this computer.",
                 ));

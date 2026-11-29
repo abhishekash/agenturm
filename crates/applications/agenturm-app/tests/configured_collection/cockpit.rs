@@ -277,3 +277,38 @@ fn inspect_outcome(cockpit: &mut Cockpit, with_decision: bool) {
     }
     cockpit.wait(&facts, if with_decision { &[] } else { &[DECISION_LINK] });
 }
+
+#[test]
+#[ignore = "requires AGENTURM_TEST_PYTHON with pyte"]
+fn first_live_launch_offers_tracing_then_lists_detected_harnesses() {
+    runtime_path("AGENTURM_TEST_PYTHON");
+    let home = Scratch(temporary_directory());
+    let pi = home.0.join(".pi/agent");
+    fs::create_dir_all(&pi).unwrap();
+    fs::write(pi.join("settings.json"), "{}").unwrap();
+    let offer = "Enable local OpenTelemetry tracing";
+    let mut screen = Cockpit::launch(APP, &home.0, None, 100, 28);
+    screen.wait(&[offer], &[]);
+    screen.key("E");
+    screen.wait(&["Choose harnesses for local traces", "Pi"], &[offer]);
+    screen.key("\x1b");
+    drop(screen);
+
+    let mut screen = Cockpit::launch(APP, &home.0, None, 100, 28);
+    screen.wait(&[offer], &[]);
+    screen.key("S");
+    screen.wait(&["Agents"], &[offer]);
+    assert!(
+        home.0
+            .join(".local/state/agenturm-rust/tracing-onboarding-v1")
+            .exists()
+    );
+    drop(screen);
+    let mut screen = Cockpit::launch(APP, &home.0, None, 100, 28);
+    screen.wait(&["Agents"], &[offer]);
+    screen.key(":");
+    screen.key("Manage local tracing");
+    screen.key("\r");
+    screen.wait(&["Choose harnesses for local traces", "Pi"], &[offer]);
+    assert!(!pi.join("extensions/agenturm-tracing.ts").exists());
+}

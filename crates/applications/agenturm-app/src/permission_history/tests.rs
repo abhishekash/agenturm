@@ -389,3 +389,48 @@ fn permission_history_rejects_expired_unbound_and_cross_history_references() {
         assert_eq!(result.err().as_deref(), Some(UNAVAILABLE));
     }
 }
+
+#[test]
+fn session_permissions_find_an_older_decision_behind_execution_activity() {
+    let scratch = Scratch::new();
+    let db = scratch.0.join("history.sqlite");
+    let mut store = Store::open(&db).unwrap();
+    let (_, mut route) = initial(&mut store);
+    let mut cursor = "r2".to_owned();
+    for batch in 0..9 {
+        let rows = (0..128)
+            .map(|n| {
+                let at = 100 + batch * 128 + n;
+                let kind = if n == 0 {
+                    ObservationKind::NativeRequest(NativeRequest {
+                        request_kind: NativeRequestKind::UserInput,
+                        request_id: "c".repeat(64),
+                        state: NativeRequestState::Requested,
+                    })
+                } else {
+                    ObservationKind::Tool {
+                        category: "shell".into(),
+                        result: "succeeded".into(),
+                    }
+                };
+                fact(&owner(), &format!("noise-{at}"), at, kind)
+            })
+            .collect::<Vec<_>>();
+        let next = format!("page-{batch}");
+        store.commit(SOURCE, Some(&cursor), &next, &rows).unwrap();
+        cursor = next;
+    }
+    route.owner.turn = None;
+    route.live = true;
+    let page = read_timeline(&store, &db, &route).unwrap();
+    let history = shown(&page);
+    assert_eq!(
+        history.events.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        [PermissionEventKind::Decision, PermissionEventKind::Request]
+    );
+    assert!(!history.partial);
+    assert_eq!(
+        shown(&read_event(&store, &db, &history.events[0].reference).unwrap()).events[0].label,
+        "Allowed"
+    );
+}

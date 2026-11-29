@@ -328,7 +328,7 @@ pub(super) fn draw(frame: &mut Frame, workspace: &mut Workspace) -> bool {
             draw_event(frame, list, browser);
         } else if browser.data.events.is_empty() {
             frame.render_widget(
-                Paragraph::new(" No permission events recorded in this read"),
+                Paragraph::new(" No permission requests or decisions recorded in this read"),
                 list,
             );
         } else {
@@ -336,7 +336,10 @@ pub(super) fn draw(frame: &mut Frame, workspace: &mut Workspace) -> bool {
                 let mut label = visible_text(&event.label);
                 if event.kind == PermissionEventKind::Decision {
                     for field in &event.fields {
-                        if matches!(field.label.as_str(), "Capability" | "Target" | "Scope") {
+                        if matches!(
+                            field.label.as_str(),
+                            "Capability" | "Target" | "Scope" | "Origin"
+                        ) {
                             label.push_str(" · ");
                             label.push_str(&visible_text(&field.value));
                         }

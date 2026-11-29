@@ -2294,6 +2294,7 @@ impl Store {
         let exact_projection_filter = match projection {
             Some("workflow_alerts") => history_projection::WORKFLOW_ALERTS_FILTER,
             Some("request_transitions") => history_projection::REQUEST_TRANSITIONS_FILTER,
+            Some("permissions") => history_projection::PERMISSIONS_FILTER,
             _ => "1",
         };
         // Keep exact scopes and keyset boundaries visible to SQLite's planner.
@@ -2385,6 +2386,7 @@ impl Store {
                    WHEN 'relationships' THEN json_extract(observation.kind_json,'$.kind') IN ('relationship','worker_spawn','worker_launch')
                    WHEN 'workflow_alerts' THEN ({exact_projection_filter})
                    WHEN 'request_transitions' THEN ({exact_projection_filter})
+                   WHEN 'permissions' THEN ({exact_projection_filter})
                    ELSE ?16 IS NULL
                END
                AND {cursor_filter}
