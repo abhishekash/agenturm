@@ -1106,6 +1106,28 @@ impl Store {
         })
     }
 
+    /// Install cancellation for the duration of one caller-owned read. A
+    /// connection is not shared by workspace lanes; this hook must not nest.
+    pub fn with_read_cancellation<T>(
+        &self,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        read: impl FnOnce(&Self) -> T,
+    ) -> T {
+        struct ClearProgress<'a>(&'a Connection);
+        impl Drop for ClearProgress<'_> {
+            fn drop(&mut self) {
+                self.0.progress_handler(0, None::<fn() -> bool>);
+            }
+        }
+
+        self.connection.progress_handler(
+            1024,
+            Some(move || cancel.load(std::sync::atomic::Ordering::Acquire)),
+        );
+        let _clear = ClearProgress(&self.connection);
+        read(self)
+    }
+
     #[cfg(target_os = "linux")]
     fn open_leased_connection(lease: &agenturm_storage_lease::WriterLease) -> Result<Connection> {
         lease.verify_admission().map_err(StoreError::WriterLease)?;
@@ -5177,6 +5199,27 @@ mod tests {
                 .unwrap(),
             SCHEMA_VERSION
         );
+    }
+
+    #[test]
+    fn cancelled_statement_releases_the_connection_for_the_next_request() {
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let store = Store::open(":memory:").unwrap();
+        let count = |store: &Store| -> rusqlite::Result<i64> {
+            store.connection.query_row(
+                "WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<10000)
+                 SELECT count(*) FROM rows",
+                [],
+                |row| row.get(0),
+            )
+        };
+        assert!(matches!(
+            store.with_read_cancellation(Arc::new(AtomicBool::new(true)), count),
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::OperationInterrupted
+        ));
+        assert_eq!(count(&store).unwrap(), 10000);
     }
 
     #[test]
