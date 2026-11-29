@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agenturm Rust 0.3.18</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Agenturm Rust 0.3.18</h1>
+<h2 id="find-a-session-by-what-it-was-called-or-what-it-did">Find a session by what it was called or what it did</h2>
+<p>Open <strong>Agents → History</strong> with <strong>O</strong>. On Linux, a Pi session named <strong>Fix tax rounding</strong> or an OpenCode session titled <strong>Check refunds</strong> now appears under that name without a manually saved task. An existing saved task title still wins. OpenCode no longer drops a verified title just because its collector is rescanning messages. A replaced database or an uncollected change cannot supply that title.</p>
+<p>If a session has no name, the first line can instead show <strong>Last: Tests failed</strong>, with the session label underneath. Press <strong>/</strong> to filter by the displayed action or result. The caption is evidence about a recorded action, not an invented task name or a verdict on the whole run. If neither a name nor a recent action can be verified, the row keeps its session label. Agenturm does not turn prompts, commands or tool output into titles.</p>
+<h2 id="from-a-row-to-its-evidence">From a row to its evidence</h2>
+<ul>
+<li><strong>All agents</strong> remains the default. Press <strong>:</strong> and choose <strong>Home</strong> for the opt-in view of open requests, work and turns ready for review. From a request or exact-turn review, <strong>g</strong> opens permission history.</li>
+<li>Tool details put the recorded action, result and available target before technical IDs. Expanded operation details keep exact references behind <strong>#</strong>. Metric points show their recorded time in UTC, units and scope.</li>
+<li>The repository's <strong>agenturm-inspect</strong> skill can page through a chosen archive using public CLI JSON without confusing owners that share a native session ID.</li>
+</ul>
+<p>The native Pi/OpenCode title readers are qualified for local Linux use. The terminal replays are automated checks, not a human usability or accessibility study. See the <a href="https://github.com/abhishekash/agenturm/blob/rust-v0.3.18/docs/usability/session-names.md">session-name guide</a> and <a href="https://github.com/abhishekash/agenturm/blob/rust-v0.3.18/docs/usability/results.md">audit results</a>.</p>
+<h2 id="upgrade-from-0-3-17">Upgrade from 0.3.17</h2>
+<p>Quit older cockpits and stop older collectors. <strong>Back up before the first 0.3.18 writer opens your history.</strong> Using the old binary and a new destination:</p>
+<pre><code class="language-sh">agenturm backup --db /absolute/path/to/history.sqlite --bundle /absolute/path/to/new-backup
+</code></pre>
+<p>The stock 0.3.17 database uses schema 30; 0.3.18 upgrades it to 32. Saving the old executable alone is not a rollback: 0.3.17 cannot open the upgraded database. Keep the pre-upgrade bundle if you may need to restore it. Existing compatible collection checkpoints do not require reimport for the new labels.</p>
+<p>Choose the archive for <strong>Linux x86-64 or ARM64 (glibc 2.39+)</strong> or <strong>Apple Silicon (macOS 13+)</strong>. Each has a SHA-256 checksum file. Intel Macs and Rosetta are not supported. After upgrading, <code>agenturm --version</code> should report <code>agenturm 0.3.18</code>; relaunch any open cockpit to use it.</p>
+<footer><a href="rust-0.3.18.md">Markdown source</a></footer></main></body></html>
