@@ -351,6 +351,31 @@ struct AgentList {
     lost_selection: bool,
 }
 
+// The locator revalidates the request and process identity on demand. The
+// roster never probes /proc or claims to know a pane from metadata alone.
+fn locatable_request(session: &RecordedSession) -> Option<&RequestEntry> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    session
+        .pending_requests
+        .iter()
+        .filter(|request| {
+            let owner = &request.owner;
+            owner.worker.is_none()
+                && match owner
+                    .source
+                    .strip_prefix("harness.")
+                    .and_then(|s| s.split('.').next())
+                {
+                    Some("codex" | "claude") => true,
+                    Some("kiro") => owner.session.starts_with("sess_"),
+                    _ => false,
+                }
+        })
+        .max_by_key(|request| request.timestamp)
+}
+
 impl AgentList {
     fn current(&self) -> Option<&RecordedSession> {
         if self.show_more_selected {
@@ -540,11 +565,6 @@ impl AgentList {
                 right_rank
                     .cmp(&left_rank)
                     .then_with(|| {
-                        self.flat
-                            .then(|| session_status_rank(right).cmp(&session_status_rank(left)))
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .then_with(|| {
                         if self.grouping == command_center::Grouping::None {
                             right.updated_at_unix_ns.cmp(&left.updated_at_unix_ns)
                         } else {
@@ -552,6 +572,13 @@ impl AgentList {
                         }
                     })
                     .then_with(|| left_group.cmp(right_group))
+                    // Promote open requests within the owning group. Keep
+                    // workers subordinate in tree view rather than moving
+                    // them ahead of their parent.
+                    .then_with(|| {
+                        (b.depth == 0 && !right.pending_requests.is_empty())
+                            .cmp(&(a.depth == 0 && !left.pending_requests.is_empty()))
+                    })
                     .then_with(|| right.updated_at_unix_ns.cmp(&left.updated_at_unix_ns))
                     .then_with(|| a.depth.cmp(&b.depth))
                     .then_with(|| left.harness_id.cmp(&right.harness_id))
@@ -3621,6 +3648,12 @@ impl Workspace {
                 (!loaded).then_some("No loaded metadata view in this focus")
             }
             keymap::id::ATTENTION => (!catalog_ready).then_some("No session page is loaded"),
+            keymap::id::ROSTER_LOCATE => self
+                .agents
+                .current()
+                .and_then(locatable_request)
+                .is_none()
+                .then_some("No supported main-session request to locate"),
             keymap::id::MARK_SEEN => {
                 let pending = self
                     .agents
@@ -4054,7 +4087,9 @@ impl Workspace {
                 );
             }
             keymap::id::WORKFLOW_SEEN => return self.send_key(sender, plain_key('r')),
-            keymap::id::WORKFLOW_LOCATE => return self.send_key(sender, plain_key('l')),
+            keymap::id::ROSTER_LOCATE | keymap::id::WORKFLOW_LOCATE => {
+                return self.send_key(sender, plain_key('l'));
+            }
             keymap::id::WORKFLOW_RESUME => return self.send_key(sender, plain_key('c')),
             keymap::id::WORKFLOW_RETRY => return self.send_key(sender, plain_key('T')),
             keymap::id::WORKFLOW_SETTINGS => return self.send_key(sender, plain_key('S')),
@@ -4249,6 +4284,15 @@ impl Workspace {
                     self.request(
                         sender,
                         WorkspaceRequest::Work(WorkCommand::SessionAttention(session)),
+                        Change::Work(None),
+                    );
+                }
+            }
+            KeyCode::Char('l') => {
+                if let Some(request) = self.agents.current().and_then(locatable_request) {
+                    self.request(
+                        sender,
+                        WorkspaceRequest::Work(WorkCommand::Locate(request.clone())),
                         Change::Work(None),
                     );
                 }
@@ -7692,7 +7736,11 @@ mod tests {
         assert!(Filter::Attention.accepts(&failed));
         assert!(Filter::Attention.accepts(&interrupted));
         assert!(Filter::Attention.accepts(&blocked));
-        assert_eq!(command_center::status_color(&open), "Input requested");
+        assert!(
+            command_center::attention_context(&open)
+                .unwrap()
+                .starts_with("Input requested")
+        );
         let mut second = pending_request(&open);
         second.event_id = "second".into();
         second.reason = "native_user_input_request".into();
@@ -7712,6 +7760,32 @@ mod tests {
             command_center::outcome_context(&cancelled).as_deref(),
             Some("Run cancelled · User Cancelled")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn roster_locate_dispatches_only_the_selected_main_session_request() {
+        let mut row = session("harness.codex", "one", "waiting", None);
+        let request = pending_request(&row);
+        let mut worker = request.clone();
+        worker.owner.worker = Some("worker-a".into());
+        worker.timestamp += 1;
+        row.pending_requests.push(worker);
+        let (sender, receiver) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        workspace.agents.update(catalog(vec![row.clone()]));
+        press(&mut workspace, &sender, KeyCode::Char('l'));
+        assert!(
+            receiver.try_recv().is_err(),
+            "must not guess a worker terminal"
+        );
+        row.pending_requests.push(request.clone());
+        workspace.agents.update(catalog(vec![row]));
+        press(&mut workspace, &sender, KeyCode::Char('l'));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WorkspaceRequest::Work(WorkCommand::Locate(found))) if found == request
+        ));
     }
 
     #[test]

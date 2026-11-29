@@ -370,10 +370,10 @@ fn attention_demo_rows_name_codex_approval_kiro_input_and_quiet_activity() {
     for expected in [
         "Payments",
         "Approval",
-        "1 approval request",
+        "Approval requested",
         "Checkout",
         "Input",
-        "1 input request",
+        "Input requested",
         "Build docs",
         "Working",
     ] {

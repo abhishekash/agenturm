@@ -103,6 +103,7 @@ pub(crate) mod id {
     pub(crate) const WORKFLOW_INCIDENTS: &str = "workflow.incidents";
     pub(crate) const WORKFLOW_SEEN: &str = "workflow.seen";
     pub(crate) const WORKFLOW_LOCATE: &str = "workflow.locate";
+    pub(crate) const ROSTER_LOCATE: &str = "session.locate-request";
     pub(crate) const WORKFLOW_RESUME: &str = "workflow.resume";
     pub(crate) const WORKFLOW_RETRY: &str = "workflow.retry";
     pub(crate) const WORKFLOW_SETTINGS: &str = "workflow.settings";
@@ -773,6 +774,14 @@ pub(crate) const ACTIONS: &[Action] = &[
         "Acknowledge only this exact pending request; the recorded approval state is unchanged",
         Group::Workflow,
         &[Context::Workbench],
+    ),
+    action(
+        id::ROSTER_LOCATE,
+        "l",
+        "Locate terminal",
+        "Jump only if the selected pending request has a verified local tmux destination",
+        Group::Workflow,
+        &[Context::CommandCenter],
     ),
     action(
         id::WORKFLOW_LOCATE,

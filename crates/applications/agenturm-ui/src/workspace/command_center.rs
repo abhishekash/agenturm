@@ -131,8 +131,9 @@ fn supporting_context(row: &RecordedSession, grouping: Grouping, duplicate: bool
     let mut parts = Vec::new();
     if let Some(attention) = attention_context(row) {
         parts.push(attention);
-    }
-    if let Some(outcome) = outcome_context(row) {
+    } else if (row.reason.is_some() || row.state.as_deref() == Some("interrupted"))
+        && let Some(outcome) = outcome_context(row)
+    {
         parts.push(outcome);
     }
     if has_specific_name
@@ -338,26 +339,17 @@ fn status(row: &RecordedSession) -> &str {
         Some("running" | "started" | "restored") => "Working",
         Some("completed" | "ended") => "Ready",
         Some("paused") => "Paused",
-        Some("idle" | "stopped" | "cancelled" | "closed") => "Inactive",
+        Some("cancelled" | "canceled") => "Cancelled",
+        Some("idle" | "stopped" | "closed") => "Inactive",
         Some(_) | None => "Unknown",
     }
 }
 
-pub(super) fn status_color(row: &RecordedSession) -> String {
-    if let Some(request) = row
-        .pending_requests
-        .iter()
-        .max_by_key(|request| request.timestamp)
-    {
-        return request_label(&request.reason);
-    }
-    match row.state.as_deref() {
-        Some("failed") => "Run failed".into(),
-        Some("interrupted") => "Interrupted".into(),
-        Some("blocked") => "Blocked".into(),
-        Some("waiting") => "Waiting".into(),
-        Some("cancelled" | "canceled") => "Run cancelled".into(),
-        _ => status(row).into(),
+fn status_style(row: &RecordedSession) -> Style {
+    if !row.pending_requests.is_empty() {
+        theme::status("Needs you")
+    } else {
+        theme::status(row.state.as_deref().unwrap_or_default())
     }
 }
 
@@ -386,6 +378,9 @@ pub(super) fn attention_context(row: &RecordedSession) -> Option<String> {
         labels.push(format!("{} open", row.pending_requests.len()));
     }
     labels.push(age(latest.timestamp));
+    if let Some(worker) = latest.owner.worker.as_deref() {
+        labels.push(format!("worker {}", visible_text(worker)));
+    }
     Some(labels.join(" · "))
 }
 
@@ -676,7 +671,7 @@ pub(super) fn draw(
             if matches!(status(row), "Ready" | "Inactive" | "Unknown") {
                 theme::muted()
             } else {
-                theme::status(&status_color(row))
+                status_style(row)
             },
         ));
         if show_updated {
@@ -811,6 +806,12 @@ pub(super) fn draw(
     });
     let hints = if agents.editing {
         "Enter / Esc keep search   Backspace edit"
+    } else if agents
+        .current()
+        .and_then(super::locatable_request)
+        .is_some()
+    {
+        "Enter inspect   l locate terminal   / search   ? help"
     } else if !agents.search.is_empty() {
         "Enter inspect   / edit search   a reset   ? help"
     } else if area.width >= 80 {
@@ -945,23 +946,16 @@ fn draw_task_detail(
         .collect::<Vec<_>>();
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
-        Span::styled(
-            status(session).to_owned(),
-            theme::status(&status_color(session)),
-        ),
+        Span::styled(status(session).to_owned(), status_style(session)),
         Span::styled(format!("  ·  {}", provider(session)), theme::muted()),
     ]));
     lines.push(Line::styled(
         format!("Updated {}", age(session.updated_at_unix_ns)),
         theme::muted(),
     ));
-    let pending_requests = session.pending_requests.len();
-    if pending_requests > 0 {
+    if let Some(reason) = attention_context(session).or_else(|| outcome_context(session)) {
         lines.push(Line::from(""));
-        lines.push(Line::styled(
-            attention_context(session).unwrap_or_default(),
-            theme::status(&status_color(session)),
-        ));
+        lines.push(Line::styled(reason, status_style(session)));
     }
     lines.push(Line::from(""));
     lines.push(Line::styled("Project", theme::muted()));
@@ -993,7 +987,11 @@ fn draw_task_detail(
             Line::styled("Open this session", theme::muted()),
             action_hint("Enter", "Session details"),
             action_hint("P", "Prompt history"),
-            action_hint("s", "Session activity"),
+            if super::locatable_request(session).is_some() {
+                action_hint("l", "Locate terminal")
+            } else {
+                action_hint("s", "Session activity")
+            },
         ]),
         actions,
     );
