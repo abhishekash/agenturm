@@ -336,6 +336,56 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
 }
 
 #[test]
+fn attention_demo_rows_name_codex_approval_kiro_input_and_quiet_activity() {
+    let project = "/work/agenturm-demo";
+    let mut codex = task("fixture-codex-approval", "Payments", "waiting", project, 0);
+    let mut kiro = task("fixture-kiro-input", "Checkout", "waiting", project, 0);
+    kiro.harness_id = "harness.kiro".into();
+    let quiet = task("fixture-quiet-build", "Build docs", "running", project, 8);
+    for (owner, reason, event) in [
+        (&mut codex, "codex_approval_request", "codex-approval"),
+        (&mut kiro, "kiro_interaction_pending", "kiro-input"),
+    ] {
+        owner.pending_requests.push(RequestEntry {
+            owner: WorkAnchor::from(&*owner),
+            event_id: event.into(),
+            revision: 0,
+            timestamp: owner.updated_at_unix_ns,
+            reason: reason.into(),
+            seen: false,
+            proof: RequestProof {
+                snapshot_id: owner.snapshot_id,
+                history_identity: None,
+            },
+        });
+    }
+    let mut agents = AgentList::default();
+    agents.update(SessionCatalog {
+        sessions: vec![quiet, codex, kiro],
+        older: None,
+        notice: None,
+        day_start_unix_ns: 1,
+    });
+    let text = lines(&render(&mut agents, 120, 32, false, None)).join("\n");
+    for expected in [
+        "Payments",
+        "Approval",
+        "1 approval request",
+        "Checkout",
+        "Input",
+        "1 input request",
+        "Build docs",
+        "Working",
+    ] {
+        assert!(text.contains(expected), "missing {expected}:\n{text}");
+    }
+    assert!(
+        !text.contains("Needs you · Build docs"),
+        "quiet activity is not an attention request"
+    );
+}
+
+#[test]
 fn command_center_navigation_is_one_row_and_preserves_task_screen_budget() {
     for (width, height) in [(120, 32), (80, 24), (60, 18)] {
         let mut agents = fixture();
