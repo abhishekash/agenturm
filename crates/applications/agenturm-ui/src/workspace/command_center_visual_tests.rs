@@ -157,6 +157,7 @@ fn fixture() -> AgentList {
     let mut agents = AgentList::default();
     agents.update(SessionCatalog {
         sessions,
+        request_continuation: None,
         older: Some(SessionCursor {
             harness_id: "harness.codex".into(),
             session_id: "fixture-cursor-opaque".into(),
@@ -191,6 +192,7 @@ fn long_catalog(len: usize) -> SessionCatalog {
         .collect();
     SessionCatalog {
         sessions,
+        request_continuation: None,
         older: Some(SessionCursor {
             harness_id: "harness.codex".into(),
             session_id: "long-catalog-cursor".into(),
@@ -388,6 +390,7 @@ fn roster_render_facts_refresh_with_visibility_and_catalog() {
     agents.update(SessionCatalog {
         sessions: vec![row],
         older: None,
+        request_continuation: None,
         notice: None,
         day_start_unix_ns: 1,
     });
@@ -855,6 +858,7 @@ fn attention_fixture(variant: AttentionVariant) -> AttentionFixture {
         catalog: SessionCatalog {
             sessions,
             older: None,
+            request_continuation: None,
             notice: None,
             day_start_unix_ns: 1,
         },
@@ -1500,6 +1504,7 @@ fn command_center_pinned_frames_distinguish_loading_empty_and_failure() {
                 agents.update(SessionCatalog {
                     sessions: vec![],
                     older: None,
+                    request_continuation: None,
                     notice: None,
                     day_start_unix_ns: 1,
                 });

@@ -403,14 +403,16 @@ pub enum HomeRow {
     Request { session: usize, request: usize },
     Review { session: usize },
     Working { session: usize },
+    MoreRequests,
 }
 
 impl HomeRow {
-    pub(crate) fn session(self) -> usize {
+    pub(crate) fn session(self) -> Option<usize> {
         match self {
             Self::Request { session, .. }
             | Self::Review { session }
-            | Self::Working { session } => session,
+            | Self::Working { session } => Some(session),
+            Self::MoreRequests => None,
         }
     }
 }
@@ -489,6 +491,9 @@ impl HomeSections {
                 request_key(b),
             ))
         });
+        if catalog.request_continuation.is_some() {
+            home.needs_you.push(HomeRow::MoreRequests);
+        }
         for (session, row) in catalog.sessions.iter().enumerate() {
             let mut in_review = false;
             if row.review_status_known
@@ -528,8 +533,8 @@ impl HomeSections {
         let order_by = |rows: &mut [HomeRow], time: fn(&RecordedSession) -> Option<u64>| {
             rows.sort_by(|a, b| {
                 let (a, b) = (
-                    &catalog.sessions[a.session()],
-                    &catalog.sessions[b.session()],
+                    &catalog.sessions[a.session().expect("summary has owner")],
+                    &catalog.sessions[b.session().expect("summary has owner")],
                 );
                 time(b).cmp(&time(a)).then_with(|| {
                     (&a.harness_id, &a.session_id, &a.worker_id).cmp(&(

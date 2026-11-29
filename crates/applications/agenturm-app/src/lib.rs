@@ -1865,6 +1865,7 @@ pub fn execute_cockpit_with_extensions(
             let native_sources = matches!(
                 request,
                 WorkspaceRequest::Sessions(_)
+                    | WorkspaceRequest::MoreRequests(_)
                     | WorkspaceRequest::Work(
                         agenturm_ui::WorkCommand::RequestActions(_)
                             | agenturm_ui::WorkCommand::Locate(_)
@@ -2098,6 +2099,7 @@ fn workspace_response_with_sources(
             };
             Ok(WorkspaceResponse::Sessions(catalog))
         }
+        WorkspaceRequest::MoreRequests(from) => more_requests(store, db, from, native_sources),
         WorkspaceRequest::Work(command) => {
             cockpit_workflows::execute(store, db, command, native_sources, stop)
                 .map(WorkspaceResponse::Work)
@@ -2181,7 +2183,11 @@ fn load_progressive_roster(
 ) -> Result<WorkspaceResponse, String> {
     let mut catalog = basic_session_catalog(store, &page);
     if page.sessions.is_empty() {
-        catalog.notice = notice();
+        let sources = sources();
+        enrich_session_catalog(store, db, &mut page, &mut catalog, true, sources.as_ref());
+        if let Some(status) = notice() {
+            append_roster_notice(&mut catalog, status);
+        }
         return Ok(WorkspaceResponse::Sessions(catalog));
     }
     let mut initial = catalog.clone();
@@ -2305,9 +2311,88 @@ fn basic_session_catalog(
     SessionCatalog {
         sessions,
         older,
+        request_continuation: None,
         notice: None,
         day_start_unix_ns: local_day_start_unix_ns(),
     }
+}
+
+fn more_requests(
+    store: &impl HistoryReader,
+    db: &std::path::Path,
+    from: agenturm_ui::RequestContinuation,
+    source_authority: Option<&discovery::SourceAuthority>,
+) -> Result<WorkspaceResponse, String> {
+    let snapshot = from.proof.snapshot_id;
+    let identity = &from.proof.history_identity;
+    let page = cockpit_workflows::roster_pending_page(store, db, snapshot, Some(&from))?;
+    let mut pending = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for item in page.items {
+        pending
+            .entry((item.owner.source.clone(), item.owner.session.clone()))
+            .or_default()
+            .push(item);
+    }
+    let count = pending.len();
+    let mut rows = Vec::new();
+    if count != 0 {
+        let exact = store.query_sessions(&SessionQuery {
+            session_keys: Some(
+                pending
+                    .keys()
+                    .map(|(source, session)| agenturm_store::SessionKey {
+                        harness_id: source.clone(),
+                        session_id: session.clone(),
+                    })
+                    .collect(),
+            ),
+            snapshot_id: Some(snapshot),
+            ..SessionQuery::latest(count)
+        })?;
+        if exact.snapshot_id != snapshot || exact.next_before.is_some() {
+            return Err("Pending session history changed; refresh Home".into());
+        }
+        let mut titles = session_titles::load(store, db, &exact);
+        let mut projects = session_projects::load(store.session_title_store(), db, &exact);
+        for session in exact.sessions {
+            let key = (
+                session.harness_id.as_str().to_owned(),
+                session.session_id.clone(),
+            );
+            let Some(requests) = pending.remove(&key) else {
+                return Err("Pending session scope changed; refresh Home".into());
+            };
+            let mut row = basic_recorded_session(&session, snapshot, identity.as_deref());
+            let context_key = (session.harness_id.clone(), session.session_id.clone());
+            row.task_title = titles.remove(&context_key).map(String::into_boxed_str);
+            if let Some(project) = projects.remove(&context_key) {
+                row.project_path = Some(project.into_boxed_str());
+                row.project_origin = Some(ProjectOrigin::OperatorTaskWorkspace);
+            }
+            row.pending_requests = requests;
+            row.pending_status_known = !page.partial;
+            rows.push(row);
+        }
+    }
+    if store.workspace_history_identity() != *identity
+        || (store.session_title_store().is_some()
+            && !Store::open_read_only(db).ok().is_some_and(|current| {
+                current.workspace_history_identity() == *identity
+                    && current.read_incarnation().ok() == Some(snapshot.incarnation())
+            }))
+    {
+        return Err("Pending request history changed; refresh Home".into());
+    }
+    if let Some(authority) = source_authority {
+        authority.label_sessions(&mut rows);
+    }
+    let partial = page.partial || !pending.is_empty();
+    Ok(WorkspaceResponse::MoreRequests {
+        from,
+        rows,
+        next: page.next,
+        partial,
+    })
 }
 
 fn enrich_session_catalog(
@@ -2318,18 +2403,22 @@ fn enrich_session_catalog(
     pin_pending: bool,
     source_authority: Option<&discovery::SourceAuthority>,
 ) {
-    if page.sessions.is_empty() {
-        return;
-    }
     let mut pending = std::collections::HashMap::<_, Vec<_>>::new();
     let mut pending_status_known = false;
-    match cockpit_workflows::roster_pending(store, db, page.snapshot_id) {
-        Ok((requests, partial)) => {
+    match cockpit_workflows::roster_pending_page(store, db, page.snapshot_id, None) {
+        Ok(cockpit_workflows::PendingRequestPage {
+            items,
+            partial,
+            next,
+        }) => {
             pending_status_known = !partial;
+            if pin_pending {
+                catalog.request_continuation = next;
+            }
             if partial {
                 append_roster_notice(catalog, "Pending request coverage is partial".into());
             }
-            for item in requests {
+            for item in items {
                 pending
                     .entry((item.owner.source.clone(), item.owner.session.clone()))
                     .or_default()
@@ -2361,10 +2450,7 @@ fn enrich_session_catalog(
                         ..SessionQuery::latest(count)
                     }) {
                         Ok(pinned) if pinned.snapshot_id == page.snapshot_id => {
-                            let history_identity = catalog
-                                .sessions
-                                .first()
-                                .and_then(|row| row.history_identity.clone());
+                            let history_identity = store.workspace_history_identity();
                             catalog.sessions.extend(pinned.sessions.iter().map(|row| {
                                 basic_recorded_session(
                                     row,
@@ -2389,6 +2475,9 @@ fn enrich_session_catalog(
             }
         }
         Err(_) => append_roster_notice(catalog, "Pending request status unavailable".into()),
+    }
+    if page.sessions.is_empty() {
+        return;
     }
     if let Some(authority) = source_authority {
         authority.label_sessions(&mut catalog.sessions);
@@ -2525,6 +2614,12 @@ fn local_day_start_unix_ns() -> u64 {
 }
 
 trait HistoryReader: ObservationStore {
+    fn query_pending_requests(
+        &self,
+        _query: &agenturm_store::request_index_page::RequestQuery,
+    ) -> Result<Option<agenturm_store::request_index_page::RequestPage>, String> {
+        Ok(None)
+    }
     fn review_ledger(
         &self,
         marker: &std::path::Path,
@@ -2616,6 +2711,12 @@ trait HistoryReader: ObservationStore {
 }
 
 impl HistoryReader for Store {
+    fn query_pending_requests(
+        &self,
+        query: &agenturm_store::request_index_page::RequestQuery,
+    ) -> Result<Option<agenturm_store::request_index_page::RequestPage>, String> {
+        Store::query_pending_requests(self, query, None).map_err(|error| error.to_string())
+    }
     fn review_ledger(
         &self,
         path: &std::path::Path,
@@ -2732,6 +2833,21 @@ impl HistoryReader for Store {
 
 #[cfg(target_os = "linux")]
 impl HistoryReader for agenturm_storage_service::NativeStore {
+    fn query_pending_requests(
+        &self,
+        query: &agenturm_store::request_index_page::RequestQuery,
+    ) -> Result<Option<agenturm_store::request_index_page::RequestPage>, String> {
+        use agenturm_storage_service::{ReaderHistoryReply, ReaderHistoryRequest};
+        match self
+            .reader_history(ReaderHistoryRequest::PendingRequests {
+                query: query.clone(),
+            })
+            .map_err(|error| error.to_string())?
+        {
+            ReaderHistoryReply::PendingRequests(page) => Ok(page),
+            _ => Err("Native reader returned an unexpected request page".into()),
+        }
+    }
     fn private_telemetry_history(&self) -> Option<String> {
         self.read_binding()
             .and_then(agenturm_storage_service::logical_read_identity)
@@ -5434,6 +5550,164 @@ mod tests {
             .map(|row| (row.harness_id.clone(), row.session_id.clone()))
             .collect::<std::collections::HashSet<_>>();
         assert_eq!(catalog_keys.len(), catalog.sessions.len());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn home_request_continuation_pins_exact_owners_at_the_original_snapshot() {
+        use agenturm_kernel::ObservationIdentity;
+        let dir = std::env::temp_dir().join(format!(
+            "agenturm-request-continuation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("history.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let source = ExtensionId::parse("harness.codex").unwrap();
+        let rows = (1..=201)
+            .map(|i| {
+                let mut identity =
+                    ObservationIdentity::session(if i == 201 { "extra" } else { "first" });
+                identity.turn_id = Some(format!("turn-{i}"));
+                Observation {
+                    harness_id: source.clone(),
+                    event_id: format!("wait-{i}"),
+                    revision: 0,
+                    identity,
+                    observed_at_unix_ns: i,
+                    kind: ObservationKind::Lifecycle {
+                        state: "paused".into(),
+                        reason_code: Some("codex_approval_request".into()),
+                    },
+                }
+            })
+            .collect::<Vec<_>>();
+        ObservationStore::commit(&mut store, source.as_str(), None, "requests", &rows).unwrap();
+        let noise = ExtensionId::parse("harness.noise").unwrap();
+        let newer = (0..200)
+            .map(|i| Observation {
+                harness_id: noise.clone(),
+                event_id: format!("noise-{i}"),
+                revision: 0,
+                identity: ObservationIdentity::session(if i == 0 {
+                    "extra".into()
+                } else {
+                    format!("noise-{i}")
+                }),
+                observed_at_unix_ns: 300 + i,
+                kind: ObservationKind::SessionStarted,
+            })
+            .collect::<Vec<_>>();
+        ObservationStore::commit(&mut store, noise.as_str(), None, "noise", &newer).unwrap();
+        let ledger = agenturm_store::WorkspaceLedger::open(&db).unwrap();
+        ledger
+            .mark_request_seen(
+                &agenturm_store::WorkspaceAnchor {
+                    harness_id: source.clone(),
+                    session_id: "first".into(),
+                    turn_id: Some("turn-1".into()),
+                    worker_id: None,
+                },
+                "wait-1",
+                0,
+            )
+            .unwrap();
+        let regular = query_roster_page(&store, None).unwrap();
+        let catalog = load_session_catalog(&store, &db, None).unwrap();
+        let (inventory, partial) =
+            cockpit_workflows::pending_requests_with_seen(&store, &ledger).unwrap();
+        let first = catalog
+            .sessions
+            .iter()
+            .find(|row| row.harness_id == source.as_str() && row.session_id == "first")
+            .unwrap();
+        assert_eq!(inventory.len(), 201);
+        assert!(
+            first
+                .pending_requests
+                .iter()
+                .all(|item| inventory.contains(item))
+        );
+        assert!(
+            inventory
+                .iter()
+                .any(|item| item.event_id == "wait-1" && item.seen)
+                && !partial
+        );
+        let from = catalog
+            .request_continuation
+            .clone()
+            .expect("first request page has a continuation");
+        assert_eq!(from.proof.snapshot_id, regular.snapshot_id);
+        assert_eq!(
+            catalog.older.as_ref().unwrap().session_id,
+            regular.next_before.unwrap().session_id
+        );
+        assert_eq!(
+            catalog
+                .sessions
+                .iter()
+                .map(|row| row.pending_requests.len())
+                .sum::<usize>(),
+            200
+        );
+        assert!(
+            catalog
+                .notice
+                .as_deref()
+                .is_none_or(|notice| !notice.contains("Pending request coverage"))
+        );
+        assert!(
+            !catalog
+                .sessions
+                .iter()
+                .any(|row| row.harness_id == source.as_str() && row.session_id == "extra")
+        );
+        let mut replacement = rows.last().unwrap().clone();
+        replacement.revision = 1;
+        replacement.kind = ObservationKind::Lifecycle {
+            state: "completed".into(),
+            reason_code: None,
+        };
+        ObservationStore::commit(
+            &mut store,
+            source.as_str(),
+            Some("requests"),
+            "retired",
+            &[replacement],
+        )
+        .unwrap();
+        let mut invalid = from.clone();
+        invalid.proof.history_identity = Some("different-history".into());
+        assert!(more_requests(&store, &db, invalid, None).is_err());
+        let WorkspaceResponse::MoreRequests {
+            from: echoed,
+            rows,
+            next,
+            partial,
+        } = more_requests(&store, &db, from.clone(), None).unwrap()
+        else {
+            panic!("expected another request page")
+        };
+        assert_eq!(echoed, from);
+        assert!(next.is_none() && !partial);
+        let [row] = rows.as_slice() else {
+            panic!("expected one exact owner")
+        };
+        assert_eq!(row.harness_id, source.as_str());
+        assert_eq!(row.session_id, "extra");
+        assert_eq!(row.snapshot_id, regular.snapshot_id);
+        assert_eq!(row.pending_requests[0].event_id, "wait-201");
+        assert!(inventory.contains(&row.pending_requests[0]));
+        let (cli, partial) =
+            cockpit_workflows::roster_pending(&store, &db, regular.snapshot_id).unwrap();
+        assert_eq!(cli, inventory);
+        assert!(!partial);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

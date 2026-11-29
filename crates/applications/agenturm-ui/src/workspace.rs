@@ -136,10 +136,18 @@ pub struct SessionCursor {
     pub snapshot_id: ReadSnapshot,
 }
 
+/// Opaque host resume point for the open-request page, not the roster cursor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RequestContinuation {
+    pub proof: RequestProof,
+    pub token: String,
+}
+
 #[derive(Clone)]
 pub struct SessionCatalog {
     pub sessions: Vec<RecordedSession>,
     pub older: Option<SessionCursor>,
+    pub request_continuation: Option<RequestContinuation>,
     pub notice: Option<String>,
     /// Local calendar-day start in Unix nanoseconds, resolved by the host for
     /// the instant this page was read. It keeps the Today boundary off the UI
@@ -264,6 +272,7 @@ impl TimeScope {
 pub enum WorkspaceRequest {
     Sessions(Option<SessionCursor>),
     SessionsIfChanged,
+    MoreRequests(RequestContinuation),
     MarkReviewed(RecordedSession),
     Work(WorkCommand),
     MetricHistory(Box<agenturm_kernel::retained_history::MetricHistoryQuery>),
@@ -278,6 +287,12 @@ pub enum WorkspaceRequest {
 pub enum WorkspaceResponse {
     Sessions(SessionCatalog),
     SessionsUnchanged,
+    MoreRequests {
+        from: RequestContinuation,
+        rows: Vec<RecordedSession>,
+        next: Option<RequestContinuation>,
+        partial: bool,
+    },
     ReviewSaved,
     Work(WorkResult),
     MetricHistory(agenturm_kernel::retained_history::MetricHistoryPage),
@@ -1204,6 +1219,7 @@ enum Change {
         action: RequestHandoff,
     },
     RequestLive(Box<RequestEntry>),
+    MoreRequests(RequestContinuation),
     WorkflowRetry {
         authority: WorkflowNotificationAuthority,
         key: [u8; 32],
@@ -1231,6 +1247,7 @@ impl Change {
                 | Self::PromptPage(_)
                 | Self::PromptText(_)
                 | Self::RequestLive(_)
+                | Self::MoreRequests(_)
                 | Self::RequestHandoff {
                     action: RequestHandoff::Inspect,
                     ..
@@ -1270,14 +1287,16 @@ struct WorkspaceReaders {
 #[derive(Debug, PartialEq)]
 enum HomeSubject {
     Request(WorkAnchor, String, u32),
+    MoreRequests,
     Review(WorkAnchor),
     Working(WorkAnchor),
 }
 
 impl HomeSubject {
-    fn owner(&self) -> &WorkAnchor {
+    fn owner(&self) -> Option<&WorkAnchor> {
         match self {
-            Self::Request(owner, ..) | Self::Review(owner) | Self::Working(owner) => owner,
+            Self::Request(owner, ..) | Self::Review(owner) | Self::Working(owner) => Some(owner),
+            Self::MoreRequests => None,
         }
     }
 }
@@ -1290,6 +1309,7 @@ struct HomeCursor {
     subject: Option<HomeSubject>,
     frame_revision: Option<u64>,
     follow_resolution: bool,
+    browsing_requests: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1455,6 +1475,7 @@ impl Workspace {
         if !self.roster_active()
             || self.roster_refresh.is_some()
             || self.browsing_older
+            || (self.home.active && self.home.browsing_requests)
             || self.agents.paused
         {
             return false;
@@ -1629,6 +1650,104 @@ impl Workspace {
         false
     }
 
+    fn append_request_page(
+        &mut self,
+        from: &RequestContinuation,
+        rows: Vec<RecordedSession>,
+        next: Option<RequestContinuation>,
+        partial: bool,
+    ) {
+        let Some(mut catalog) = self.agents.catalog.clone() else {
+            return;
+        };
+        if !self.home.active
+            || catalog.request_continuation.as_ref() != Some(from)
+            || next
+                .as_ref()
+                .is_some_and(|next| next.proof != from.proof || next.token == from.token)
+            || rows.iter().any(|row| {
+                row.snapshot_id != from.proof.snapshot_id
+                    || row.history_identity != from.proof.history_identity
+                    || row.pending_requests.iter().any(|entry| {
+                        entry.proof != from.proof
+                            || entry.owner.source != row.harness_id
+                            || entry.owner.session != row.session_id
+                    })
+            })
+        {
+            return;
+        }
+        let selected_more = self.home.subject == Some(HomeSubject::MoreRequests);
+        let mut identities = catalog
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (session_key(row), index))
+            .collect::<HashMap<_, _>>();
+        let mut appended = Vec::new();
+        for mut row in rows {
+            let key = session_key(&row);
+            if let Some(index) = identities.get(&key).copied() {
+                let target = &mut catalog.sessions[index];
+                for entry in row.pending_requests.drain(..) {
+                    if !target.pending_requests.iter().any(|existing| {
+                        existing.owner == entry.owner
+                            && existing.event_id == entry.event_id
+                            && existing.revision == entry.revision
+                    }) {
+                        appended.push(HomeSubject::Request(
+                            entry.owner.clone(),
+                            entry.event_id.clone(),
+                            entry.revision,
+                        ));
+                        target.pending_requests.push(entry);
+                    }
+                }
+            } else {
+                appended.extend(row.pending_requests.iter().map(|entry| {
+                    HomeSubject::Request(
+                        entry.owner.clone(),
+                        entry.event_id.clone(),
+                        entry.revision,
+                    )
+                }));
+                identities.insert(key, catalog.sessions.len());
+                catalog.sessions.push(row);
+            }
+        }
+        catalog.request_continuation = next;
+        if partial {
+            for row in &mut catalog.sessions {
+                row.pending_status_known = false;
+            }
+            catalog.notice = Some(match catalog.notice.as_deref() {
+                Some(notice) => format!("{notice} · Request history incomplete"),
+                None => "Request history incomplete".into(),
+            });
+        }
+        self.agents.update(catalog);
+        self.home.browsing_requests = true;
+        self.message = Some(
+            if partial {
+                "Request history incomplete · R refresh"
+            } else {
+                "Paged snapshot · R refresh"
+            }
+            .into(),
+        );
+        if selected_more {
+            let position = self.agents.home_sections.rows().position(|row| {
+                self.home_subject(row)
+                    .is_some_and(|subject| appended.contains(&subject))
+            });
+            if let Some(position) = position {
+                let notice = self.message.take();
+                self.home_select(position);
+                self.message = notice;
+            }
+        }
+    }
+
     fn finish_refresh(&mut self, result: Result<WorkspaceResponse, String>) {
         self.refresh_after = Instant::now() + REFRESH_INTERVAL;
         match result {
@@ -1714,6 +1833,19 @@ impl Workspace {
         }
         match (change, result) {
             (Change::RefreshSessions, result) => self.finish_refresh(result),
+            (
+                Change::MoreRequests(expected),
+                Ok(WorkspaceResponse::MoreRequests {
+                    from,
+                    rows,
+                    next,
+                    partial,
+                }),
+            ) => {
+                if expected == from {
+                    self.append_request_page(&expected, rows, next, partial);
+                }
+            }
             (Change::PromptText(read), result) => self.finish_prompt_text(*read, result),
             (Change::PromptPage(_), Err(error)) => {
                 if let Some(nav) = &mut self.prompt_nav {
@@ -2110,6 +2242,7 @@ impl Workspace {
         let view = match destination {
             Destination::Home | Destination::Agents => {
                 self.home.active = destination == Destination::Home;
+                self.home.browsing_requests = false;
                 self.home.frame_revision = None;
                 self.history.clear();
                 self.generation = self.generation.wrapping_add(1);
@@ -2141,8 +2274,12 @@ impl Workspace {
     }
 
     fn home_subject(&self, row: HomeRow) -> Option<HomeSubject> {
-        let session = self.agents.catalog.as_ref()?.sessions.get(row.session())?;
+        if row == HomeRow::MoreRequests {
+            return Some(HomeSubject::MoreRequests);
+        }
+        let session = self.agents.catalog.as_ref()?.sessions.get(row.session()?)?;
         Some(match row {
+            HomeRow::MoreRequests => unreachable!(),
             HomeRow::Request { request, .. } => {
                 let request = session.pending_requests.get(request)?;
                 HomeSubject::Request(
@@ -2182,7 +2319,9 @@ impl Workspace {
                 exact = Some(position);
                 break;
             }
-            let other = subject.owner();
+            let Some((owner, other)) = owner.zip(subject.owner()) else {
+                continue;
+            };
             if owner == other {
                 same_turn.get_or_insert(position);
             } else if !matches!(subject, HomeSubject::Request(..))
@@ -2220,15 +2359,32 @@ impl Workspace {
         let Some(row) = self.home_select(index) else {
             return;
         };
-        let Some(session) = self
-            .agents
-            .catalog
-            .as_ref()
-            .and_then(|catalog| catalog.sessions.get(row.session()))
+        if row == HomeRow::MoreRequests {
+            if let Some(cursor) = self
+                .agents
+                .catalog
+                .as_ref()
+                .and_then(|catalog| catalog.request_continuation.clone())
+            {
+                self.request(
+                    sender,
+                    WorkspaceRequest::MoreRequests(cursor.clone()),
+                    Change::MoreRequests(cursor),
+                );
+                if self.pending.is_some() {
+                    self.message = Some("Loading more requests…".into());
+                }
+            }
+            return;
+        }
+        let Some(session) = row
+            .session()
+            .and_then(|index| self.agents.catalog.as_ref()?.sessions.get(index))
         else {
             return;
         };
         let selection = match row {
+            HomeRow::MoreRequests => unreachable!(),
             HomeRow::Request { request, .. } => {
                 if let Some(request) = session.pending_requests.get(request).cloned() {
                     self.open_request(sender, request, RequestCaller::Home);
@@ -2458,6 +2614,7 @@ impl Workspace {
                 self.work = Some(*work);
             } else if !detail.coverage_incomplete && detail.status != RequestLiveStatus::Pending {
                 self.home.follow_resolution = true;
+                self.home.browsing_requests = false;
             }
             self.message = detail.caller_message;
             self.refresh_after = Instant::now();
@@ -2488,11 +2645,14 @@ impl Workspace {
                 WorkspaceRequest::Work(WorkCommand::Workflow),
                 Change::Work(None),
             ),
-            KeyCode::Char('R') => self.request(
-                sender,
-                WorkspaceRequest::Sessions(None),
-                Change::RefreshSessions,
-            ),
+            KeyCode::Char('R') => {
+                self.home.browsing_requests = false;
+                self.request(
+                    sender,
+                    WorkspaceRequest::Sessions(None),
+                    Change::RefreshSessions,
+                );
+            }
             KeyCode::Esc => self.switch_view(sender, Destination::Agents),
             _ => {
                 if let Some(destination) = keymap::destination(code) {
@@ -6797,6 +6957,7 @@ mod tests {
         SessionCatalog {
             sessions,
             older: None,
+            request_continuation: None,
             notice: None,
             // Fixed far-future boundary: a page test opts into outcomes by
             // pinning its own day start.
@@ -6808,6 +6969,7 @@ mod tests {
         SessionCatalog {
             sessions,
             older: None,
+            request_continuation: None,
             notice: None,
             day_start_unix_ns,
         }
@@ -9462,6 +9624,83 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             },
         )
+    }
+
+    #[test]
+    fn home_more_requests_appends_and_selects_the_first_new_pinned_occurrence() {
+        let (sender, receiver) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        let mut row = session("fixture.reader", "first", "paused", None);
+        row.task_title = Some("Known title".into());
+        let first = pending_request(&row);
+        row.pending_requests = vec![first.clone()];
+        let cursor = RequestContinuation {
+            proof: first.proof.clone(),
+            token: "opaque-first".into(),
+        };
+        let mut catalog = catalog(vec![row.clone()]);
+        let older = SessionCursor {
+            harness_id: row.harness_id.clone(),
+            session_id: row.session_id.clone(),
+            updated_at_unix_ns: 1,
+            snapshot_id: row.snapshot_id,
+        };
+        catalog.older = Some(older.clone());
+        catalog.request_continuation = Some(cursor.clone());
+        workspace.agents.update(catalog);
+        workspace.home.active = true;
+        press(&mut workspace, &sender, KeyCode::End);
+        let frame = workspace_text(&mut workspace, 60, 18);
+        assert!(frame.contains("More requests"));
+        let click = event::MouseEventKind::Down(event::MouseButton::Left);
+        assert!(mouse_at(
+            &mut workspace,
+            &sender,
+            &frame,
+            "More requests",
+            click
+        ));
+        assert!(
+            matches!(receiver.try_recv(), Ok(WorkspaceRequest::MoreRequests(found)) if found == cursor)
+        );
+        let mut next_request = first.clone();
+        next_request.event_id = "next-page-event".into();
+        next_request.timestamp += 1;
+        row.task_title = None;
+        row.pending_requests.push(next_request.clone());
+        let mut stale = cursor.clone();
+        stale.proof.snapshot_id = 20.into();
+        workspace.finish(Ok(WorkspaceResponse::MoreRequests {
+            from: stale,
+            rows: vec![row.clone()],
+            next: None,
+            partial: false,
+        }));
+        assert_eq!(workspace.agents.home_sections.needs_you.len(), 2);
+        press(&mut workspace, &sender, KeyCode::Enter);
+        assert!(
+            matches!(receiver.try_recv(), Ok(WorkspaceRequest::MoreRequests(found)) if found == cursor)
+        );
+        workspace.finish(Ok(WorkspaceResponse::MoreRequests {
+            from: cursor,
+            rows: vec![row],
+            next: None,
+            partial: false,
+        }));
+        let loaded = workspace.agents.catalog.as_ref().unwrap();
+        assert_eq!(loaded.older.as_ref(), Some(&older));
+        assert!(loaded.request_continuation.is_none());
+        assert_eq!(
+            loaded.sessions[0].task_title.as_deref(),
+            Some("Known title")
+        );
+        assert_eq!(loaded.sessions[0].pending_requests.len(), 2);
+        assert_eq!(workspace.home_position(), 1);
+        press(&mut workspace, &sender, KeyCode::Enter);
+        assert_eq!(
+            workspace.request_detail.as_ref().unwrap().request,
+            next_request
+        );
     }
 
     #[test]

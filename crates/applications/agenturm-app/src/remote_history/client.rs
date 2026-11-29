@@ -16,6 +16,7 @@ use agenturm_storage_service::native_read::ReadFailure;
 use agenturm_storage_service::{
     NativeSelection, ReaderHistoryReply, ReaderHistoryRequest, logical_read_identity,
 };
+use agenturm_store::request_index_page::{RequestPage, RequestQuery};
 use agenturm_store::{
     McpTraceQuery, ResolvedTraceReview, SessionPage, SessionQuery, StandaloneTraceQuery,
     TraceReviewQuery, WorkspaceAnchor, WorkspaceHistory, WorkspaceLedger,
@@ -301,6 +302,19 @@ fn exchange(
     history_identity: Option<&str>,
     request: ReaderHistoryRequest,
 ) -> Result<Reply, String> {
+    exchange_inner(endpoint, token, history_identity, request)?
+        .ok_or_else(|| "History receiver rejected the read".into())
+}
+
+// Only the optional operation can encounter an old v1 receiver that cannot
+// decode it. Typed errors from receivers that recognize it are never fallback.
+fn exchange_inner(
+    endpoint: SocketAddr,
+    token: &ProducerToken,
+    history_identity: Option<&str>,
+    request: ReaderHistoryRequest,
+) -> Result<Option<Reply>, String> {
+    let optional = matches!(&request, ReaderHistoryRequest::PendingRequests { .. });
     let body = serde_json::to_vec(&Request {
         version: VERSION,
         history_identity: history_identity.map(str::to_owned),
@@ -325,6 +339,18 @@ fn exchange(
         .map_err(|_| "History receiver sent an invalid or slow response")?;
     match head.start.as_str() {
         "HTTP/1.1 200 OK" => {}
+        "HTTP/1.1 400 Bad Request" if optional => {
+            const LEGACY_REJECTION: &[u8] = br#"{"error":"400 Bad Request"}"#;
+            if head.length != LEGACY_REJECTION.len() {
+                return Err("History receiver rejected the read".into());
+            }
+            let bytes = http::read_body(&mut reader, deadline, head.length)
+                .map_err(|_| "History receiver response was incomplete")?;
+            if bytes.as_slice() == LEGACY_REJECTION {
+                return Ok(None);
+            }
+            return Err("History receiver rejected the read".into());
+        }
         "HTTP/1.1 401 Unauthorized" => {
             return Err("History receiver denied the bearer token".into());
         }
@@ -348,7 +374,7 @@ fn exchange(
             },
         ));
     }
-    Ok(reply)
+    Ok(Some(reply))
 }
 
 fn read_error(error: ReadFailure) -> String {
@@ -448,6 +474,31 @@ impl ObservationStore for RemoteStore {
 }
 
 impl HistoryReader for RemoteStore {
+    fn query_pending_requests(&self, query: &RequestQuery) -> Result<Option<RequestPage>, String> {
+        let reply = exchange_inner(
+            self.endpoint,
+            &self.token,
+            Some(&self.read_binding),
+            ReaderHistoryRequest::PendingRequests {
+                query: query.clone(),
+            },
+        )?;
+        match reply {
+            Some(reply) => match reply.result.map_err(read_error)? {
+                ReaderHistoryReply::PendingRequests(page) => Ok(page),
+                _ => Err("History receiver sent an unexpected request page".into()),
+            },
+            None => {
+                // Older v1 receivers reject unknown operations before checking the
+                // binding. Verify it with a known operation before enabling fallback.
+                match self.request(ReaderHistoryRequest::Identity)? {
+                    ReaderHistoryReply::Identity(identity) if identity == self.identity => Ok(None),
+                    _ => Err("History receiver sent an unexpected identity response".into()),
+                }
+            }
+        }
+    }
+
     fn workspace_history_identity(&self) -> Option<String> {
         Some(self.identity.clone())
     }
@@ -630,6 +681,138 @@ impl WorkspaceHistory for RemoteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pending_request_fallback_requires_a_verified_binding() {
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("agenturm-request-reader-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("token");
+        std::fs::write(&path, "1".repeat(64)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let token = ProducerToken::from_file(&path).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let identity = "a".repeat(32);
+        let binding = format!("{identity}:{}", "b".repeat(32));
+        let stale = format!("{identity}:{}", "c".repeat(32));
+        let json_reply = |history_identity: &str, result| {
+            serde_json::to_string(&Reply {
+                version: VERSION,
+                history_identity: history_identity.into(),
+                result,
+            })
+            .unwrap()
+        };
+        let query = RequestQuery {
+            source_id: None,
+            session_id: None,
+            snapshot_id: None,
+            after: None,
+            limit: 1,
+        };
+        let unsupported = (
+            "400 Bad Request",
+            r#"{"error":"400 Bad Request"}"#.to_owned(),
+        );
+        let page = RequestPage {
+            pending: Vec::new(),
+            snapshot_id: Default::default(),
+            next: None,
+            partial: true,
+        };
+        for (replies, expected) in [
+            (
+                vec![
+                    unsupported.clone(),
+                    (
+                        "200 OK",
+                        json_reply(&binding, Ok(ReaderHistoryReply::Identity(identity.clone()))),
+                    ),
+                ],
+                Ok(None),
+            ),
+            (
+                vec![
+                    unsupported,
+                    (
+                        "200 OK",
+                        json_reply(&stale, Err(ReadFailure::SnapshotReplaced)),
+                    ),
+                ],
+                Err(read_error(ReadFailure::SnapshotReplaced)),
+            ),
+            (
+                vec![(
+                    "200 OK",
+                    json_reply(&binding, Err(ReadFailure::Unauthorized)),
+                )],
+                Err(read_error(ReadFailure::Unauthorized)),
+            ),
+            (
+                vec![(
+                    "200 OK",
+                    json_reply(&binding, Err(ReadFailure::InvalidRequest)),
+                )],
+                Err(read_error(ReadFailure::InvalidRequest)),
+            ),
+            (
+                vec![(
+                    "200 OK",
+                    json_reply(&binding, Ok(ReaderHistoryReply::PendingRequests(None))),
+                )],
+                Ok(None),
+            ),
+            (
+                vec![(
+                    "200 OK",
+                    json_reply(
+                        &binding,
+                        Ok(ReaderHistoryReply::PendingRequests(Some(page.clone()))),
+                    ),
+                )],
+                Ok(Some(page)),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote = RemoteStore {
+                endpoint: listener.local_addr().unwrap(),
+                token: token.clone(),
+                identity: identity.clone(),
+                read_binding: binding.clone(),
+            };
+            let expected_binding = binding.clone();
+            let server = std::thread::spawn(move || {
+                for (index, (status, body)) in replies.into_iter().enumerate() {
+                    let (stream, _) = listener.accept().unwrap();
+                    let deadline = Instant::now() + http::IO_BUDGET;
+                    let mut reader = BufReader::new(&stream);
+                    let head = http::read_head(&mut reader, deadline, http::MAX_REQUEST).unwrap();
+                    let request = http::read_body(&mut reader, deadline, head.length).unwrap();
+                    let request: Request = serde_json::from_slice(&request).unwrap();
+                    assert_eq!(
+                        request.history_identity.as_deref(),
+                        Some(expected_binding.as_str()),
+                    );
+                    match (index, request.request) {
+                        (0, ReaderHistoryRequest::PendingRequests { .. })
+                        | (1, ReaderHistoryRequest::Identity) => {}
+                        _ => panic!("Unexpected request while checking fallback"),
+                    }
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    http::write(&stream, deadline, &head, body.as_bytes()).unwrap();
+                }
+            });
+            assert_eq!(remote.query_pending_requests(&query), expected);
+            server.join().unwrap();
+        }
+    }
 
     #[test]
     fn attach_options_parse_the_explicit_route_file() {

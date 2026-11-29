@@ -10,6 +10,7 @@ use agenturm_kernel::{
 use agenturm_store::native_attention::{
     ExecutionClockPage, ExecutionClockQuery, NativeAttentionPage, NativeAttentionQuery,
 };
+use agenturm_store::request_index_page::{RequestPage, RequestQuery};
 use agenturm_store::{
     EvalInventory, EvalInventoryQuery, McpTraceQuery, ResolvedTraceReview, SessionPage,
     SessionQuery, StandaloneTraceQuery, Store, StoreError, TraceReviewQuery,
@@ -264,6 +265,21 @@ pub fn query_native_attention(
     )?;
     store
         .query_native_attention(query, Some(allowed_sources))
+        .map_err(failure)
+}
+
+pub(crate) fn query_pending_requests(
+    store: &Store,
+    allowed_sources: &BTreeSet<ExtensionId>,
+    query: &RequestQuery,
+) -> Result<Option<RequestPage>, ReadFailure> {
+    authorize(
+        allowed_sources,
+        query.source_id.as_ref().map(ExtensionId::as_str),
+    )?;
+    // Pass the whole grant: bridge rows require both the collector and target.
+    store
+        .query_pending_requests(query, Some(allowed_sources))
         .map_err(failure)
 }
 

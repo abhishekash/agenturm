@@ -24,6 +24,36 @@ fn attention_cli_reopens_seen_state_and_watches_only_changes() {
     );
     ObservationStore::commit(&mut writer, source_id.as_str(), None, "first", &[pending]).unwrap();
 
+    // The old request is outside the bounded compatibility scan, but a ready
+    // index must still report it and follow its seen/retired transitions.
+    let noise = ExtensionId::parse("harness.noise").unwrap();
+    let mut previous = None;
+    for (batch, range) in [0..1000, 1000..2000, 2000..3000, 3000..4000, 4000..5001]
+        .into_iter()
+        .enumerate()
+    {
+        let rows = range
+            .map(|i| Observation {
+                harness_id: noise.clone(),
+                event_id: format!("noise-{i}"),
+                revision: 0,
+                identity: ObservationIdentity::session("unrelated"),
+                observed_at_unix_ns: 100 + i,
+                kind: ObservationKind::SessionStarted,
+            })
+            .collect::<Vec<_>>();
+        let cursor = batch.to_string();
+        ObservationStore::commit(
+            &mut writer,
+            noise.as_str(),
+            previous.as_deref(),
+            &cursor,
+            &rows,
+        )
+        .unwrap();
+        previous = Some(cursor);
+    }
+
     let status = snapshot(&database, &["status"]);
     assert_eq!(status["type"], "snapshot");
     assert_eq!(status["schema_version"], 1);
@@ -954,9 +984,11 @@ fn desktop_attention_claims_only_fresh_exact_requests_once_across_processes() {
     };
     let state = scratch.0.join("history.sqlite.desktop-attention.sqlite");
     commit(1, "initial-turn", now(), true, "paused");
-    assert_eq!(snapshot(&database, &["watch", "--once"])["partial"], true);
+    assert_eq!(snapshot(&database, &["watch", "--once"])["partial"], false);
     assert!(!state.exists());
-    assert!(poll("0")["desktop_delivery"].is_null());
+    let desktop = poll("0");
+    assert_eq!(desktop["partial"], false);
+    assert!(desktop["desktop_delivery"].is_null());
     assert!(state.exists());
     assert_eq!(
         std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,

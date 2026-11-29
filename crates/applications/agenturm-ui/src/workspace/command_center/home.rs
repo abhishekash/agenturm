@@ -222,6 +222,7 @@ pub(in crate::workspace) fn draw(
             let area = Rect::new(content.x, content.y + y, content.width, 2);
             let target = match row {
                 HomeRow::Request { .. } => Target::HomeRequest(index),
+                HomeRow::MoreRequests => Target::HomeMore(index),
                 _ => Target::HomeTask(index),
             };
             pointer.add(area, target);
@@ -262,9 +263,21 @@ struct Entry<'a> {
 
 impl<'a> Entry<'a> {
     fn new(agents: &'a AgentList, row: HomeRow) -> Option<Self> {
+        if row == HomeRow::MoreRequests {
+            return Some(Self {
+                kind: "page",
+                project: None,
+                provider: "",
+                title: "Load the next request page at this snapshot".into(),
+                action: "More requests".into(),
+                age: String::new(),
+                request: None,
+            });
+        }
         let sessions = &agents.catalog.as_ref()?.sessions;
-        let session = sessions.get(row.session())?;
+        let session = sessions.get(row.session()?)?;
         let (kind, request, timestamp, action) = match row {
+            HomeRow::MoreRequests => unreachable!(),
             HomeRow::Request { request, .. } => {
                 let request = session.pending_requests.get(request)?;
                 (
@@ -352,6 +365,9 @@ fn owner_line(project: Option<&str>, provider: &str) -> String {
 }
 
 fn metadata(entry: &Entry<'_>, width: usize) -> String {
+    if entry.kind == "page" {
+        return theme::clip_cells(&entry.title, width);
+    }
     let tail = format!("{} · {}", entry.provider, entry.title);
     let Some(project) = entry.project else {
         return theme::clip_cells(&tail, width);

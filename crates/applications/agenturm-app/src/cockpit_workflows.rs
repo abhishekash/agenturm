@@ -937,7 +937,116 @@ pub(super) fn request_key(row: &RequestEntry) -> Result<(WorkspaceAnchor, String
     ))
 }
 
+pub(super) struct PendingRequestPage {
+    pub items: Vec<RequestEntry>,
+    pub partial: bool,
+    pub next: Option<agenturm_ui::RequestContinuation>,
+}
+
+fn indexed_pending(
+    store: &impl super::HistoryReader,
+    query: &agenturm_store::request_index_page::RequestQuery,
+) -> Result<Option<PendingRequestPage>, String> {
+    let history_identity = store.workspace_history_identity();
+    let Some(page) = store.query_pending_requests(query)? else {
+        return Ok(None);
+    };
+    if query.snapshot_id.is_some_and(|id| id != page.snapshot_id)
+        || history_identity != store.workspace_history_identity()
+    {
+        return Err("The selected request history changed".into());
+    }
+    let proof = RequestProof {
+        snapshot_id: page.snapshot_id,
+        history_identity,
+    };
+    let next = page
+        .next
+        .map(|cursor| {
+            Ok::<_, String>(agenturm_ui::RequestContinuation {
+                proof: proof.clone(),
+                token: serde_json::to_string(&cursor).map_err(string)?,
+            })
+        })
+        .transpose()?;
+    let items = page
+        .pending
+        .into_iter()
+        .map(|row| RequestEntry {
+            owner: from_store(row.owner),
+            event_id: row.event_id,
+            revision: row.revision,
+            timestamp: row.timestamp,
+            reason: row.reason,
+            kind: Some(row.kind),
+            command: None,
+            seen: false,
+            proof: proof.clone(),
+        })
+        .collect();
+    Ok(Some(PendingRequestPage {
+        items,
+        partial: page.partial,
+        next,
+    }))
+}
+
+fn pending_query(
+    owner: Option<&WorkAnchor>,
+    snapshot_id: Option<ReadSnapshot>,
+) -> Result<agenturm_store::request_index_page::RequestQuery, String> {
+    Ok(agenturm_store::request_index_page::RequestQuery {
+        source_id: owner
+            .map(|owner| ExtensionId::parse(&owner.source))
+            .transpose()
+            .map_err(string)?,
+        session_id: owner.map(|owner| owner.session.clone()),
+        snapshot_id,
+        after: None,
+        limit: MAX_REQUESTS,
+    })
+}
+
 fn pending_requests(
+    store: &impl super::HistoryReader,
+    owner: Option<&WorkAnchor>,
+    snapshot_id: Option<ReadSnapshot>,
+) -> Result<(Vec<RequestEntry>, bool), String> {
+    let mut query = pending_query(owner, snapshot_id)?;
+    let Some(mut page) = indexed_pending(store, &query)? else {
+        return fallback_pending(store, owner, snapshot_id);
+    };
+    // Non-paged consumers share the predicate but can collect several pinned
+    // pages. A real scan cap is incomplete coverage; a Home continuation isn't.
+    let mut items = page.items;
+    let mut partial = page.partial;
+    for _ in 0..7 {
+        let Some(next) = page.next else {
+            break;
+        };
+        query.snapshot_id = Some(next.proof.snapshot_id);
+        query.after = Some(serde_json::from_str(&next.token).map_err(string)?);
+        page = indexed_pending(store, &query)?.ok_or("Pending request index became unavailable")?;
+        items.append(&mut page.items);
+        partial |= page.partial;
+    }
+    if page.next.is_some() {
+        if owner.is_some() {
+            return Err("Too many pending requests to verify this session".into());
+        }
+        partial = true;
+    }
+    items.sort_by(|a, b| {
+        (b.timestamp, &b.owner.source, &b.event_id).cmp(&(
+            a.timestamp,
+            &a.owner.source,
+            &a.event_id,
+        ))
+    });
+    Ok((items, partial))
+}
+
+fn fallback_pending(
     store: &impl super::HistoryReader,
     owner: Option<&WorkAnchor>,
     snapshot_id: Option<ReadSnapshot>,
@@ -958,8 +1067,8 @@ fn pending_requests(
             )
             .or_else(|_| store.query_observations(&query).map_err(string))?
     } else {
-        // Keep the compatibility window and its coverage semantics until the
-        // ready request index can supply complete paged results.
+        // Keep the compatibility window and its coverage semantics for readers
+        // or retained snapshots not covered by a ready request index.
         store.query_observations(&query).map_err(string)?
     };
     if snapshot_id.is_some_and(|snapshot| snapshot != page.snapshot_id) {
@@ -1039,6 +1148,54 @@ pub(super) fn roster_pending(
     requests_with_seen(store, &store.workspace_ledger(db)?, None, Some(snapshot_id))
 }
 
+pub(super) fn roster_pending_page(
+    store: &impl super::HistoryReader,
+    db: &Path,
+    snapshot_id: ReadSnapshot,
+    from: Option<&agenturm_ui::RequestContinuation>,
+) -> Result<PendingRequestPage, String> {
+    let ledger = store.workspace_ledger(db)?;
+    let mut query = pending_query(None, Some(snapshot_id))?;
+    if let Some(from) = from {
+        if from.proof.history_identity.is_none()
+            || from.proof.history_identity != store.workspace_history_identity()
+            || from.proof.snapshot_id != snapshot_id
+            || from.token.len() > 32 * 1024
+        {
+            return Err(
+                "The pending request continuation no longer belongs to this history".into(),
+            );
+        }
+        query.after = Some(serde_json::from_str(&from.token).map_err(string)?);
+    }
+    if let Some(mut page) = indexed_pending(store, &query)? {
+        apply_seen(&ledger, &mut page.items)?;
+        return Ok(page);
+    }
+    if from.is_some() {
+        return Err("Pending request index became unavailable; refresh Home".into());
+    }
+    let (mut items, partial) = fallback_pending(store, None, Some(snapshot_id))?;
+    apply_seen(&ledger, &mut items)?;
+    Ok(PendingRequestPage {
+        items,
+        partial,
+        next: None,
+    })
+}
+
+pub(super) fn indexed_pending_with_seen_at(
+    store: &impl super::HistoryReader,
+    ledger: &WorkspaceLedger,
+    snapshot_id: ReadSnapshot,
+) -> Result<Option<PendingRequestPage>, String> {
+    let mut page = indexed_pending(store, &pending_query(None, Some(snapshot_id))?)?;
+    if let Some(page) = &mut page {
+        apply_seen(ledger, &mut page.items)?;
+    }
+    Ok(page)
+}
+
 fn requests_with_seen(
     store: &impl super::HistoryReader,
     ledger: &WorkspaceLedger,
@@ -1046,15 +1203,25 @@ fn requests_with_seen(
     snapshot_id: Option<ReadSnapshot>,
 ) -> Result<(Vec<RequestEntry>, bool), String> {
     let (mut items, partial) = pending_requests(store, owner, snapshot_id)?;
-    let keys = items
-        .iter()
-        .map(request_key)
-        .collect::<Result<Vec<_>, _>>()?;
-    let seen = ledger.seen_requests(&keys).map_err(string)?;
-    for (item, key) in items.iter_mut().zip(keys) {
-        item.seen = seen.contains(&key);
-    }
+    apply_seen(ledger, &mut items)?;
     Ok((items, partial))
+}
+
+pub(super) fn apply_seen(
+    ledger: &WorkspaceLedger,
+    items: &mut [RequestEntry],
+) -> Result<(), String> {
+    for chunk in items.chunks_mut(agenturm_store::MAX_WORKSPACE_PAGE_SIZE) {
+        let keys = chunk
+            .iter()
+            .map(request_key)
+            .collect::<Result<Vec<_>, _>>()?;
+        let seen = ledger.seen_requests(&keys).map_err(string)?;
+        for (item, key) in chunk.iter_mut().zip(keys) {
+            item.seen = seen.contains(&key);
+        }
+    }
+    Ok(())
 }
 
 fn session_attention(

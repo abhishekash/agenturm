@@ -12,6 +12,7 @@ use agenturm_store::native_attention::{
     ExecutionClockPage, ExecutionClockQuery, NativeAttentionPage, NativeAttentionQuery,
     is_attention_event_id,
 };
+use agenturm_store::request_index_page::{RequestPage, RequestQuery};
 use agenturm_store::{
     EvalInventory, EvalInventoryQuery, McpTraceQuery, ResolvedTraceReview, SelectedEvalPage,
     SelectedEvalQuery, SessionPage, SessionQuery, StandaloneTraceQuery, Store, TraceReviewQuery,
@@ -55,6 +56,9 @@ pub enum ReaderHistoryRequest {
     },
     NativeAttention {
         query: NativeAttentionQuery,
+    },
+    PendingRequests {
+        query: RequestQuery,
     },
     ExecutionClocks {
         query: ExecutionClockQuery,
@@ -101,6 +105,7 @@ pub enum ReaderHistoryReply {
     MetricHistory(MetricHistoryPage),
     UsageHistory(Box<UsageHistoryPage>),
     NativeAttention(NativeAttentionPage),
+    PendingRequests(Option<RequestPage>),
     ExecutionClocks(ExecutionClockPage),
     SelectedEvals(Option<SelectedEvalPage>),
     EvalInventory(EvalInventory),
@@ -184,6 +189,10 @@ pub(crate) fn dispatch(
             native_read::query_native_attention(store, allowed, &query)
                 .map(ReaderHistoryReply::NativeAttention)
         }
+        ReaderHistoryRequest::PendingRequests { query } => {
+            native_read::query_pending_requests(store, allowed, &query)
+                .map(ReaderHistoryReply::PendingRequests)
+        }
         ReaderHistoryRequest::ExecutionClocks { query } => {
             native_read::query_execution_clocks(store, allowed, &query)
                 .map(ReaderHistoryReply::ExecutionClocks)
@@ -241,6 +250,113 @@ mod tests {
     use agenturm_kernel::retained_history::{
         HistoryProjection, MetricSeriesKey, MetricSeriesPosition,
     };
+
+    #[test]
+    fn pending_requests_require_reader_binding_and_both_bridge_sources() {
+        use agenturm_kernel::{Observation, ObservationIdentity, ObservationStore};
+        use agenturm_store::native_attention::{
+            NativeAttentionCapture, NativeAttentionKind, NativeAttentionScope,
+        };
+
+        let mut store = Store::open(":memory:").unwrap();
+        let identity = store.history_identity().unwrap();
+        let binding = match store.read_incarnation().unwrap() {
+            Some(marker) => format!("{identity}:{marker}"),
+            None => identity,
+        };
+        let collector = ExtensionId::parse("otlp.attention").unwrap();
+        let target = ExtensionId::parse("harness.native").unwrap();
+        let mut anchor = ObservationIdentity::session("session");
+        anchor.turn_id = Some("turn".into());
+        ObservationStore::commit(
+            &mut store,
+            target.as_str(),
+            None,
+            "checkpoint",
+            &[Observation {
+                harness_id: target.clone(),
+                event_id: "anchor".into(),
+                revision: 0,
+                identity: anchor,
+                observed_at_unix_ns: 3,
+                kind: ObservationKind::Activity {
+                    category: "tool".into(),
+                },
+            }],
+        )
+        .unwrap();
+        let receipt = store
+            .admit_native_attention(
+                &collector,
+                &NativeAttentionCapture {
+                    history_binding: binding.clone(),
+                    scope: NativeAttentionScope {
+                        source_id: target.as_str().into(),
+                        session_id: "session".into(),
+                        turn_id: "turn".into(),
+                        worker_id: None,
+                    },
+                    sender_id: "1".repeat(32),
+                    event_id: "native-event".into(),
+                    sequence: 1,
+                    kind: NativeAttentionKind::ApprovalRequested,
+                    request_id: Some("native-request".into()),
+                    source_time_unix_ns: Some(0),
+                },
+                None,
+            )
+            .unwrap();
+        let request = |source_id| ReaderHistoryRequest::PendingRequests {
+            query: RequestQuery {
+                source_id,
+                session_id: None,
+                snapshot_id: None,
+                after: None,
+                limit: 10,
+            },
+        };
+        let both = BTreeSet::from([target.clone(), collector.clone()]);
+        for (role, expected, error) in [
+            (
+                Role::Collector,
+                Some(binding.as_str()),
+                ReadFailure::Unauthorized,
+            ),
+            (Role::Reader, None, ReadFailure::InvalidRequest),
+            (
+                Role::Reader,
+                Some("bad-binding"),
+                ReadFailure::InvalidRequest,
+            ),
+        ] {
+            assert_eq!(
+                dispatch(&store, &both, role, expected, request(None)).unwrap_err(),
+                error
+            );
+        }
+        assert!(matches!(
+            dispatch(&store, &both, Role::Reader, Some(&binding), request(Some(target.clone()))),
+            Ok(ReaderHistoryReply::PendingRequests(Some(page)))
+                if page.pending.len() == 1 && page.pending[0].event_id == receipt.event_id
+        ));
+        for only in [collector.clone(), target.clone()] {
+            assert!(matches!(
+                dispatch(&store, &BTreeSet::from([only]), Role::Reader, Some(&binding), request(None)),
+                Ok(ReaderHistoryReply::PendingRequests(Some(page))) if page.pending.is_empty()
+            ));
+        }
+        assert_eq!(
+            dispatch(
+                &store,
+                &BTreeSet::from([collector]),
+                Role::Reader,
+                Some(&binding),
+                request(Some(target))
+            )
+            .unwrap_err(),
+            ReadFailure::Unauthorized,
+        );
+    }
 
     #[test]
     fn typed_history_reads_require_reader_role_current_binding_and_allowed_sources() {

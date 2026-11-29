@@ -532,6 +532,7 @@ mod tests {
         workspace.agents.catalog = Some(SessionCatalog {
             sessions: Vec::new(),
             older: None,
+            request_continuation: None,
             notice: None,
             day_start_unix_ns: 0,
         });

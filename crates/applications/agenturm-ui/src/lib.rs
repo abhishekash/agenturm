@@ -57,10 +57,10 @@ pub use workbench::{
 pub use workspace::command_center::{HomeRow, HomeSections, RequestCoverage};
 pub use workspace::{
     HistorySelection, HomeEvidence, HomeReview, McpSearchScope, NativeSessionContext,
-    ProjectOrigin, RecordedSession, ReviewVersion, RosterWakeSignal, SessionCatalog, SessionCursor,
-    SessionView, WorkspaceRequest, WorkspaceResponse, WorkspaceSource, WorkspaceView,
-    run_workspace, run_workspace_with_readers, run_workspace_with_roster_signal,
-    run_workspace_with_stop,
+    ProjectOrigin, RecordedSession, RequestContinuation, ReviewVersion, RosterWakeSignal,
+    SessionCatalog, SessionCursor, SessionView, WorkspaceRequest, WorkspaceResponse,
+    WorkspaceSource, WorkspaceView, run_workspace, run_workspace_with_readers,
+    run_workspace_with_roster_signal, run_workspace_with_stop,
 };
 
 use agenturm_kernel::ReadSnapshot;

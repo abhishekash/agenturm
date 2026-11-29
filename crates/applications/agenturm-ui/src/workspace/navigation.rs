@@ -13,6 +13,7 @@ pub(super) enum Target {
     Task(usize),
     HomeRequest(usize),
     HomeTask(usize),
+    HomeMore(usize),
     ToggleChildren(usize),
     Key(KeyCode),
 }
@@ -193,7 +194,9 @@ impl Workspace {
                             .is_some_and(|row| self.agents.collapsed.contains(&session_key(row)));
                         self.agents.expand(expand);
                     }
-                    Target::HomeRequest(index) | Target::HomeTask(index) => {
+                    Target::HomeRequest(index)
+                    | Target::HomeTask(index)
+                    | Target::HomeMore(index) => {
                         if self.home.active
                             && self.history.is_empty()
                             && self.request_detail.is_none()

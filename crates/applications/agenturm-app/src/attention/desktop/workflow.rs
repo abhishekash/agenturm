@@ -7,7 +7,7 @@ use super::{
 use crate::{
     HistoryReader,
     attention::Snapshot,
-    cockpit_workflows::request_key,
+    cockpit_workflows::{indexed_pending_with_seen_at, request_key},
     workflow_alerts::{self, WorkflowAlertSample, WorkflowAlertSamplePage},
 };
 use agenturm_kernel::ObservationQuery;
@@ -80,6 +80,26 @@ struct Sample {
 }
 
 impl Sample {
+    // Desktop delivery uses the raw freshness window and companion source-clock
+    // facts. The index replaces only the displayed inventory, not candidates.
+    fn refresh_report(
+        &mut self,
+        store: &impl HistoryReader,
+        ledger: &WorkspaceLedger,
+    ) -> Result<(), String> {
+        if let Some(page) = indexed_pending_with_seen_at(store, ledger, self.authority.snapshot_id)?
+        {
+            if store.workspace_history_identity().as_deref()
+                != Some(self.authority.history_identity.as_str())
+            {
+                return Err("Workflow history changed. Refresh Workflow.".into());
+            }
+            self.inventory.requests = page.items;
+            self.inventory.partial = page.partial;
+        }
+        Ok(())
+    }
+
     fn read(store: &impl HistoryReader, ledger: &WorkspaceLedger) -> Result<Self, String> {
         let (authority, now) = clock(store)?;
         let page = store.query_observations(&ObservationQuery {
@@ -233,7 +253,10 @@ pub(in crate::attention) fn observe(
     verify_location: impl Fn(&WorkflowNotificationAuthority) -> Result<(), String>,
 ) -> Result<Snapshot, String> {
     let policy = ledger.workflow_notification_policy().map_err(string)?;
-    let initial = Sample::read(store, ledger)?;
+    let mut initial = Sample::read(store, ledger)?;
+    if desktop_opt_in {
+        initial.refresh_report(store, ledger)?;
+    }
     if let Some(retry) = &retry {
         if !initial.authority.includes(retry.authority) {
             return Err("Workflow history changed. Refresh Workflow.".into());
@@ -257,7 +280,10 @@ pub(in crate::attention) fn observe(
     let verified = if candidates.is_empty() {
         initial
     } else {
-        let next = Sample::read(store, ledger)?;
+        let mut next = Sample::read(store, ledger)?;
+        if desktop_opt_in {
+            next.refresh_report(store, ledger)?;
+        }
         if let Err(deferred) = next.verify_current(&initial, candidates) {
             if retry.is_some() {
                 return Err("The selected request changed. Refresh Workflow.".into());
