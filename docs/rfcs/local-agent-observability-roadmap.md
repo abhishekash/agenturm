@@ -27,6 +27,10 @@ Three design choices from other terminals apply directly here.
 - **Claude Code** distinguishes an immediate permission request, a later prompt reminder and an idle notification. One request deserves one row. A quiet terminal alone supplies no reason to interrupt anyone. [Claude Code notification events](https://code.claude.com/docs/en/hooks#notification)
 - **OpenCode** distinguishes allowing a single operation from saving a rule for future operations. Show the scope the provider reports. An observed decision and a subsequent action each deserve their own timestamp and evidence. [OpenCode approval choices](https://opencode.ai/docs/permissions/#approvals)
 
+## First launch and local tracing
+
+On first interactive local launch, show Home while discovery runs and ask **Enable local tracing for your agents?** Explain that selected harnesses can send operation traces to Agenturm on this machine. **Enable** opens a checklist of detected harnesses. Each row shows its human name, current setting and whether its installed version supports local OpenTelemetry trace export. Space toggles a supported row and Enter applies the choices. **Skip** opens Home immediately. Remember the choice and expose **Manage local tracing** in the palette so users can turn individual harnesses on or off later. [Build ticket](local-agent-observability-build-guide.md#05a--offer-local-tracing-on-first-launch)
+
 ## One continuous operator flow
 
 The reference follows **Invoice rounding**, a Codex task in **billing**, from a waiting request through a recorded decision, execution and review. The title, owner and breadcrumbs stay recognizable across every screen. The reference includes synthetic future capture to illustrate the full flow. A live source that supplies only the request kind shows “Approval requested”.
