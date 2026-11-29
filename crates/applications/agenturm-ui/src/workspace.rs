@@ -8477,11 +8477,18 @@ mod tests {
                 row.session_id.as_str()
             })
             .collect::<Vec<_>>();
-        assert_eq!(visible, ["outcome-today", "pending", "active"]);
+        assert_eq!(
+            visible,
+            ["pending", "reviewed-input", "active", "outcome-today"]
+        );
         // Selecting the outcome and returning to History keeps exact identity,
         // and the reviewed failure returns only in History.
         let selected = outcome_today.clone();
-        agents.selection.select(Some(2));
+        let outcome_position = agents.visible.iter().position(|item| {
+            agents.catalog.as_ref().unwrap().sessions[item.index].session_id
+                == selected.session_id
+        });
+        agents.selection.select(outcome_position);
         agents.time_scope = TimeScope::All;
         agents.apply_filters(Some(&session_key(&selected)));
         assert_eq!(agents.current(), Some(&selected));
