@@ -40,6 +40,7 @@ mod remote_history;
 mod remote_review;
 mod retention_cli;
 mod review_receipt;
+mod roster_refresh;
 mod session_display;
 mod session_evidence;
 mod session_projects;
@@ -1892,13 +1893,16 @@ pub fn execute_cockpit_with_extensions(
     let mut commands = lane(AgenturmApp::default_composition(), None);
     let foreground = lane(app, None);
     let mut roster_store = archive;
+    let mut roster_revision = None;
     agenturm_ui::run_workspace_with_readers(
         |request| commands(request, Arc::clone(&ui_stop)),
         foreground,
         |request, cancel, publish| {
-            if !matches!(request, WorkspaceRequest::Sessions(None)) {
-                return Err("Roster worker received an unexpected request".into());
-            }
+            let conditional = match request {
+                WorkspaceRequest::Sessions(None) => false,
+                WorkspaceRequest::SessionsIfChanged => true,
+                _ => return Err("Roster worker received an unexpected request".into()),
+            };
             let startup = open()?;
             if cancel.load(Ordering::Acquire) {
                 return Err("Roster read cancelled".into());
@@ -1913,10 +1917,24 @@ pub fn execute_cockpit_with_extensions(
                 .as_ref()
                 .expect("roster history opened")
                 .with_read_cancellation(Arc::clone(&cancel), |store| {
-                    load_progressive_roster(
+                    let notice = startup.notice();
+                    let revision =
+                        roster_refresh::Revision::read(store, &startup.db, notice.clone());
+                    if conditional && roster_refresh::unchanged(&roster_revision, revision.as_ref())
+                    {
+                        #[cfg(target_os = "linux")]
+                        if attention::poll_workflow_delivery(store, &startup.db, &cancel).is_err() {
+                            roster_revision = None;
+                        } else {
+                            return Ok(WorkspaceResponse::SessionsUnchanged);
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        return Ok(WorkspaceResponse::SessionsUnchanged);
+                    }
+                    let result = load_progressive_roster(
                         store,
                         &startup.db,
-                        || startup.notice(),
+                        || notice,
                         || {
                             startup
                                 .source_authority()
@@ -1924,7 +1942,11 @@ pub fn execute_cockpit_with_extensions(
                         },
                         &cancel,
                         publish,
-                    )
+                    );
+                    if result.is_ok() && !cancel.load(Ordering::Acquire) {
+                        roster_revision = revision.map(|revision| (revision, Instant::now()));
+                    }
+                    result
                 })
         },
         Arc::clone(&ui_stop),
@@ -2017,6 +2039,9 @@ fn workspace_response_with_sources(
         false
     };
     match request {
+        WorkspaceRequest::SessionsIfChanged => {
+            Err("Roster probes require the roster reader".into())
+        }
         WorkspaceRequest::Sessions(before) => {
             let mut catalog = if let Some(native_sources) = native_sources {
                 load_session_catalog_with_sources(store, db, before, Some(native_sources))?
@@ -2113,7 +2138,7 @@ fn load_session_catalog(
 fn load_progressive_roster(
     store: &impl HistoryReader,
     db: &std::path::Path,
-    notice: impl Fn() -> Option<String>,
+    notice: impl FnOnce() -> Option<String>,
     sources: impl FnOnce() -> Option<discovery::SourceAuthority>,
     stop: &AtomicBool,
     publish: &mut dyn FnMut(WorkspaceResponse) -> bool,

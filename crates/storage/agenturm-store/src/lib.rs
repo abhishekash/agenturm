@@ -1001,6 +1001,13 @@ pub struct Store {
 }
 
 impl Store {
+    /// Connection-local SQLite change counter, comparable only on this reader.
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .connection
+            .pragma_query_value(None, "data_version", |row| row.get(0))?)
+    }
+
     /// Opens or creates a store at `path`. A new database receives the current
     /// schema; an unknown or unrelated database is rejected without changing
     /// its journal mode or schema. On Linux the lease is acquired before any
