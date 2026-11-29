@@ -1441,7 +1441,7 @@ impl Workspace {
             .agents
             .catalog
             .as_ref()
-            .is_some_and(|current| AgentsPane::matches_base(current, &catalog, base_len))
+            .is_some_and(|current| AgentList::matches_base(current, &catalog, base_len))
         {
             // Refresh metadata without flashing a basic page over existing labels.
             self.enriching_roster = Some(base_len);
@@ -5876,7 +5876,7 @@ mod tests {
 
     #[test]
     fn roster_enrichment_adds_pinned_attention_rows_without_replacing_the_page() {
-        let mut agents = AgentsPane::default();
+        let mut agents = AgentList::default();
         let row = session("harness.pi", "selected", "running", None);
         let mut base = catalog(vec![row.clone()]);
         base.older = Some(SessionCursor {
@@ -5900,7 +5900,7 @@ mod tests {
         let current = agents.catalog.as_ref().unwrap();
         assert_eq!(current.sessions.len(), 2);
         assert_eq!(current.older, base.older);
-        assert!(AgentsPane::matches_base(current, &base, 1));
+        assert!(AgentList::matches_base(current, &base, 1));
         assert!(agents.enrich(base, 1)); // An acknowledged request can lose its pin.
         assert_eq!(agents.catalog.as_ref().unwrap().sessions.len(), 1);
     }
