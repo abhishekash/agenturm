@@ -22,6 +22,7 @@ mod eval_detail_cli;
 mod eval_import;
 mod findings;
 mod handoff_export;
+mod history_change_watch;
 mod host_cli;
 mod inspector_activity;
 mod investigate_cli;
@@ -1824,6 +1825,7 @@ pub fn execute_cockpit_with_extensions(
     let loader_stop = Arc::clone(&ui_stop);
     let roster_changed = Arc::new(AtomicBool::new(false));
     let loader_roster_changed = Arc::clone(&roster_changed);
+    let mut shared_history_watch = None;
     agenturm_ui::run_workspace_with_roster_signal(
         move |request| {
             if startup.is_none() {
@@ -1838,6 +1840,16 @@ pub fn execute_cockpit_with_extensions(
                     Store::open_read_only(&startup.db)
                         .map_err(|error| format!("Open history failed: {error}"))?,
                 );
+                if !startup.has_collector() {
+                    let wake = Arc::clone(&loader_roster_changed);
+                    if let Some(watch) =
+                        history_change_watch::HistoryChangeWatch::start(&startup.db, move || {
+                            wake.store(true, Ordering::Release);
+                        })
+                    {
+                        shared_history_watch.insert(watch);
+                    }
+                }
             }
             let store = store.as_ref().expect("history opened");
             match request {
@@ -1883,7 +1895,12 @@ pub fn execute_inspect_ui(options: &InspectOptions) -> Result<(), String> {
     let db = options.db.clone();
     let ui_stop = Arc::new(AtomicBool::new(false));
     let loader_stop = Arc::clone(&ui_stop);
-    agenturm_ui::run_workspace_with_stop(
+    let roster_changed = Arc::new(AtomicBool::new(false));
+    let wake = Arc::clone(&roster_changed);
+    let _shared_history_watch = history_change_watch::HistoryChangeWatch::start(&db, move || {
+        wake.store(true, Ordering::Release);
+    });
+    agenturm_ui::run_workspace_with_roster_signal(
         move |request| {
             let native_sources = matches!(request, WorkspaceRequest::Sessions(_))
                 .then(|| native_session_context::configured_sources(&db))
@@ -1899,6 +1916,7 @@ pub fn execute_inspect_ui(options: &InspectOptions) -> Result<(), String> {
             )
         },
         ui_stop,
+        Some(roster_changed),
     )
     .map_err(|error| error.to_string())
 }

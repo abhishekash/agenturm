@@ -23,6 +23,10 @@ pub(super) struct CockpitStartup {
 }
 
 impl CockpitStartup {
+    pub(super) fn has_collector(&self) -> bool {
+        self.collection.is_some()
+    }
+
     pub(super) fn source_authority(&self) -> Option<discovery::SourceAuthority> {
         self.collection
             .as_ref()?
