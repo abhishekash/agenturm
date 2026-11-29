@@ -2,7 +2,15 @@
 
 use agenturm_kernel::MetricRow;
 
-use crate::{RequestProof, WorkAnchor};
+use crate::{RequestEntry, RequestProof, WorkAnchor};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermissionRoute {
+    pub owner: WorkAnchor,
+    pub request: Option<RequestEntry>,
+    pub proof: RequestProof,
+    pub live: bool,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PermissionEventKind {

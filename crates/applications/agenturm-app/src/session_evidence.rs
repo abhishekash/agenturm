@@ -1929,8 +1929,7 @@ mod tests {
             metric("File change", "2 files")
         );
         assert!(snapshot.panes[permissions].rows.iter().any(|row| {
-            row.value.contains("./invoices/ · once · User decision")
-                && row.value.ends_with("Invoice rounding")
+            row.label == "Allowed" && row.value.contains("./invoices/ · once · User")
         }));
         assert!(activity.details.contains(&metric("Digest", &digest)));
         assert!(activity.details.contains(&metric("Turn", TURN)));

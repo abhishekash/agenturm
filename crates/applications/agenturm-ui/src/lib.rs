@@ -47,7 +47,7 @@ pub use workbench::workflow_resume::{ResumeRuntime, WorkflowResume};
 
 pub use agenturm_kernel::workflow_notifications::WorkflowDelivery;
 pub use permission_timeline::{
-    PermissionEvent, PermissionEventKind, PermissionEventRef, PermissionTimeline,
+    PermissionEvent, PermissionEventKind, PermissionEventRef, PermissionRoute, PermissionTimeline,
 };
 pub use workbench::{
     CurrentHostSample, HandoffEntry, OperationDetailEntry, OperationDetailKind, PinnedReviewQuery,
@@ -652,6 +652,7 @@ pub struct HistoryFeatures {
     pub findings: Option<(ExtensionId, FindingsPage)>,
     pub mcp_inventory: Option<McpInventory>,
     pub review_edit_preview: bool,
+    pub permission_timeline: Option<Box<PermissionTimeline>>,
 }
 
 pub struct HistoryPage {

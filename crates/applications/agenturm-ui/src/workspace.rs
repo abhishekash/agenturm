@@ -23,6 +23,7 @@ pub(super) mod command_center;
 mod command_center_visual_tests;
 mod inspector;
 pub(super) mod navigation;
+mod permissions;
 pub(crate) mod prompt;
 mod reader;
 #[cfg(test)]
@@ -163,6 +164,8 @@ pub enum HistorySelection {
     Turn(RecordedTurn),
     /// A Review route pinned to one exact recorded turn and worker.
     TurnReview(Box<RecordedTurn>),
+    PermissionTimeline(Box<PermissionRoute>),
+    PermissionEvent(Box<PermissionEventRef>),
     McpSearch {
         scope: McpSearchScope,
         query: String,
@@ -1147,12 +1150,18 @@ struct HistoryView {
     page: PageView,
     newer: VecDeque<PageView>,
     analytics: Option<analytics::HistoryAnalytics>,
+    permissions: Option<permissions::Browser>,
     show_evidence: bool,
 }
 
 impl HistoryView {
     fn new(selection: HistorySelection, mut page: HistoryPage) -> Self {
         let analytics = analytics::HistoryAnalytics::take(&selection, &mut page);
+        let permissions = page
+            .features
+            .permission_timeline
+            .take()
+            .map(|page| permissions::Browser::new(*page));
         let mut page = Self::make_page(&selection, page);
         if matches!(
             selection,
@@ -1169,6 +1178,7 @@ impl HistoryView {
             page,
             newer: VecDeque::new(),
             analytics,
+            permissions,
             show_evidence: false,
         }
     }
@@ -1203,6 +1213,7 @@ enum Change {
     SessionMode(HistorySelection),
     OlderHistory,
     LatestHistory,
+    RefreshPermissions(Box<PermissionRoute>),
     MetricHistory {
         cancelled: bool,
     },
@@ -1243,6 +1254,7 @@ impl Change {
                 | Self::SessionMode(_)
                 | Self::OlderHistory
                 | Self::LatestHistory
+                | Self::RefreshPermissions(_)
                 | Self::MetricHistory { .. }
                 | Self::PromptPage(_)
                 | Self::PromptText(_)
@@ -1801,7 +1813,9 @@ impl Workspace {
             self.discard_work_result = false;
             if !matches!(
                 change,
-                Change::RequestLive(_) | Change::RequestHandoff { .. }
+                Change::RequestLive(_)
+                    | Change::RequestHandoff { .. }
+                    | Change::RefreshPermissions(_)
             ) {
                 self.message =
                     Some("Discarded a late response for a closed or superseded view".into());
@@ -1832,6 +1846,9 @@ impl Workspace {
             return;
         }
         match (change, result) {
+            (Change::RefreshPermissions(expected), result) => {
+                self.finish_permission_refresh(&expected, result)
+            }
             (Change::RefreshSessions, result) => self.finish_refresh(result),
             (
                 Change::MoreRequests(expected),
@@ -3226,7 +3243,10 @@ impl Workspace {
                 HistorySelection::Turn(row) => Some(McpSearchScope::Turn(Box::new(row.clone()))),
                 HistorySelection::TurnReview(row) => Some(McpSearchScope::Turn(row.clone())),
                 HistorySelection::McpSearch { scope, .. } => Some(scope.clone()),
-                HistorySelection::McpTraces { .. } | HistorySelection::ReviewEdits(_) => None,
+                HistorySelection::McpTraces { .. }
+                | HistorySelection::ReviewEdits(_)
+                | HistorySelection::PermissionTimeline(_)
+                | HistorySelection::PermissionEvent(_) => None,
             };
             let Some(scope) = scope else {
                 return table.key(key);
@@ -3336,6 +3356,9 @@ impl Workspace {
             return false;
         }
         let code = keymap::plain(key).unwrap_or(KeyCode::Null);
+        if let Some(quit) = self.permission_key(sender, code) {
+            return quit;
+        }
         if let Some(detail) = self
             .request_detail
             .as_mut()
@@ -4158,7 +4181,9 @@ impl Workspace {
                     HistorySelection::McpSearch { scope, .. } => scope.anchor(),
                     HistorySelection::All(_)
                     | HistorySelection::McpTraces { .. }
-                    | HistorySelection::ReviewEdits(_) => None,
+                    | HistorySelection::ReviewEdits(_)
+                    | HistorySelection::PermissionTimeline(_)
+                    | HistorySelection::PermissionEvent(_) => None,
                 };
                 if code == KeyCode::Char('b') {
                     self.request(
@@ -4249,7 +4274,9 @@ impl Workspace {
                     HistorySelection::McpSearch { scope, .. } => scope.anchor(),
                     HistorySelection::All(_)
                     | HistorySelection::McpTraces { .. }
-                    | HistorySelection::ReviewEdits(_) => None,
+                    | HistorySelection::ReviewEdits(_)
+                    | HistorySelection::PermissionTimeline(_)
+                    | HistorySelection::PermissionEvent(_) => None,
                     HistorySelection::Session(row, _) => Some(WorkAnchor::from(row)),
                     HistorySelection::Turn(row) => Some(WorkAnchor {
                         source: row.harness_id.clone(),
@@ -4412,6 +4439,8 @@ impl Workspace {
                 turn: Some(row.turn_id.clone()),
             }),
             Some(HistorySelection::McpSearch { scope, .. }) => scope.anchor(),
+            Some(HistorySelection::PermissionTimeline(route)) => Some(route.owner.clone()),
+            Some(HistorySelection::PermissionEvent(event)) => Some(event.owner.clone()),
             Some(
                 HistorySelection::All(_)
                 | HistorySelection::McpTraces { .. }
@@ -5722,6 +5751,7 @@ fn run_workspace_internal(
                     );
                     dirty = true;
                 }
+                dirty |= workspace.refresh_permissions_if_due(&request, roster_changed.as_deref());
                 dirty |= workspace.refresh_request_if_due(&request, roster_changed.as_deref());
                 dirty |=
                     workspace.refresh_roster_if_due(&request, roster_changed.as_deref(), timings);
@@ -6035,6 +6065,9 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             workspace.pending.is_some(),
             workspace.message.as_deref(),
         );
+        return;
+    }
+    if permissions::draw(frame, workspace) {
         return;
     }
     if let Some(request) = workspace
@@ -6566,6 +6599,14 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 back_pages
             };
             let footer = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
+            let status = if matches!(view.selection, HistorySelection::TurnReview(_))
+                && workspace.message.is_none()
+                && workspace.pending.is_none()
+            {
+                format!("g permissions · P prompts · {status}")
+            } else {
+                status
+            };
             let status = if let Some(index) = view.page.review_control {
                 format!(
                     "Review controls › {} · Tab/Shift+Tab · Enter · {status}",
@@ -6696,7 +6737,7 @@ fn draw_home_request(frame: &mut Frame, detail: &mut RequestDetail, view: Reques
             .min(u16::MAX as usize) as u16,
     );
     frame.render_widget(Paragraph::new(lines).scroll((detail.scroll, 0)), body);
-    let mut actions = vec!["Esc back"];
+    let mut actions = vec!["Esc back", "g permission history"];
     if detail.actions.locate {
         actions.push("l locate terminal");
     }
@@ -9702,6 +9743,100 @@ mod tests {
             workspace.request_detail.as_ref().unwrap().request,
             next_request
         );
+    }
+
+    #[test]
+    fn permission_timeline_keeps_the_decision_selected_and_pins_event_detail() {
+        let (sender, receiver) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        let mut owner = session("fixture.reader", "opaque-owner", "paused", None);
+        owner.task_title = Some("Invoice rounding".into());
+        let mut request = pending_request(&owner);
+        request.owner.turn = Some("opaque-turn".into());
+        owner.pending_requests = vec![request.clone()];
+        workspace.agents.update(catalog(vec![owner]));
+        workspace.home.active = true;
+        workspace.home_open(&sender, 0);
+        press(&mut workspace, &sender, KeyCode::Char('g'));
+        assert!(matches!(receiver.try_recv(), Ok(WorkspaceRequest::History {
+            selection: HistorySelection::PermissionTimeline(route), ..
+        }) if route.live && route.owner == request.owner && route.request == Some(request.clone())));
+
+        let proof = |n: u64| RequestProof {
+            snapshot_id: n.into(),
+            history_identity: request.proof.history_identity.clone(),
+        };
+        let event = |id: &str, kind, label: &str, n| PermissionEvent {
+            reference: PermissionEventRef {
+                owner: request.owner.clone(),
+                event_id: id.into(),
+                revision: 2,
+                proof: proof(n),
+            },
+            linked_request: None,
+            linked_decision: None,
+            kind,
+            timestamp: 1_000_000_000,
+            label: label.into(),
+            fields: Vec::new(),
+        };
+        let initial = event(
+            "opaque-decision",
+            PermissionEventKind::Decision,
+            "Allowed",
+            10,
+        );
+        let exit = event(
+            "opaque-exit",
+            PermissionEventKind::Outcome,
+            "Execution succeeded",
+            11,
+        );
+        let reply = |events, n| {
+            let mut page = empty_history_page();
+            page.features.permission_timeline = Some(Box::new(PermissionTimeline {
+                events,
+                proof: proof(n),
+                partial: false,
+            }));
+            Ok(WorkspaceResponse::History(page))
+        };
+        workspace.finish(reply(vec![initial.clone()], 10));
+        workspace.refresh_after = Instant::now();
+        assert!(workspace.refresh_permissions_if_due(&sender, None));
+        receiver.try_recv().unwrap();
+        let mut decision = initial.clone();
+        decision.reference.proof = proof(11);
+        workspace.finish(reply(vec![decision.clone(), exit.clone()], 11));
+
+        for (width, height) in [(120, 32), (80, 24), (60, 18)] {
+            let frame = workspace_text(&mut workspace, width, height);
+            assert!(frame.contains("Permission history"));
+            assert!(frame.contains("Execution succeeded"));
+            assert!(!frame.contains("opaque-"));
+        }
+        press(&mut workspace, &sender, KeyCode::Enter);
+        assert!(matches!(receiver.try_recv(), Ok(WorkspaceRequest::History {
+            selection: HistorySelection::PermissionEvent(reference), ..
+        }) if *reference == decision.reference));
+        workspace.finish(reply(vec![decision], 11));
+        assert!(!workspace.refresh_permissions_if_due(&sender, None));
+        assert!(workspace_text(&mut workspace, 60, 18).contains("Permission event · pinned"));
+        press(&mut workspace, &sender, KeyCode::Esc);
+        press(&mut workspace, &sender, KeyCode::Down);
+        press(&mut workspace, &sender, KeyCode::Enter);
+        assert!(matches!(receiver.try_recv(), Ok(WorkspaceRequest::History {
+            selection: HistorySelection::PermissionEvent(reference), ..
+        }) if *reference == exit.reference));
+        workspace.finish(Err(
+            "This exact permission event is unavailable at its saved snapshot.".into(),
+        ));
+        assert!(
+            workspace_text(&mut workspace, 80, 24).contains("unavailable at its saved snapshot")
+        );
+        press(&mut workspace, &sender, KeyCode::Esc);
+        assert_eq!(workspace.request_detail.as_ref().unwrap().request, request);
+        assert!(workspace.history.is_empty());
     }
 
     #[test]

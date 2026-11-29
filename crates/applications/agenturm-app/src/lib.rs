@@ -32,6 +32,7 @@ mod metric_history;
 mod native_session_context;
 #[cfg(target_os = "linux")]
 mod new_window;
+mod permission_history;
 mod private_output;
 mod prompt_history;
 #[cfg(target_os = "linux")]
@@ -1854,6 +1855,18 @@ pub fn execute_cockpit_with_extensions(
                 {
                     return startup.prompt(command).map(WorkspaceResponse::Work);
                 }
+                WorkspaceRequest::History {
+                    selection: HistorySelection::PermissionTimeline(mut route),
+                    before,
+                    include_reviews,
+                } if db.is_some() => {
+                    route.live = false;
+                    WorkspaceRequest::History {
+                        selection: HistorySelection::PermissionTimeline(route),
+                        before,
+                        include_reviews,
+                    }
+                }
                 request => request,
             };
             if store.is_none() {
@@ -2145,6 +2158,9 @@ fn workspace_response_with_sources(
             let selected_agent_scope = matches!(&selection, HistorySelection::Session(_, _));
             let mut page =
                 load_workspace_history(app, store, db, selection, before, include_reviews)?;
+            if page.features.permission_timeline.is_some() {
+                return Ok(WorkspaceResponse::History(page));
+            }
             page.history_identity = store.workspace_history_identity();
             page.private_telemetry_history = store.private_telemetry_history();
             if store.session_title_store().is_some() && !selected_agent_scope {
@@ -2973,7 +2989,9 @@ fn load_workspace_history(
     include_reviews: bool,
 ) -> Result<agenturm_ui::HistoryPage, String> {
     let (source, session, pinned) = match &selection {
-        HistorySelection::All(_) => (None, None, None),
+        HistorySelection::PermissionTimeline(_)
+        | HistorySelection::PermissionEvent(_)
+        | HistorySelection::All(_) => (None, None, None),
         HistorySelection::McpSearch {
             scope, snapshot_id, ..
         } => {
@@ -3020,6 +3038,29 @@ fn load_workspace_history(
         limit: INSPECT_PAGE_SIZE,
     };
     match selection {
+        // Permission routes own their watermark; a generic history cursor
+        // cannot override the opening proof or the exact event's snapshot.
+        HistorySelection::PermissionTimeline(route) => {
+            permission_history::timeline(store, db, &route)
+        }
+        HistorySelection::PermissionEvent(reference) => {
+            permission_history::event(store, db, &reference)
+        }
+        HistorySelection::Session(session, SessionView::Permissions) => {
+            permission_history::timeline(
+                store,
+                db,
+                &agenturm_ui::PermissionRoute {
+                    owner: agenturm_ui::WorkAnchor::from(&session),
+                    request: None,
+                    proof: agenturm_ui::RequestProof {
+                        snapshot_id: session.snapshot_id,
+                        history_identity: session.history_identity.clone(),
+                    },
+                    live: false,
+                },
+            )
+        }
         HistorySelection::ReviewEdits(session) => {
             inspector_activity::review_edits(store, &session, query)
         }
