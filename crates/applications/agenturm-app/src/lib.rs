@@ -2101,9 +2101,73 @@ fn load_session_catalog_with_sources(
         snapshot_id: cursor.snapshot_id,
     });
     query.snapshot_id = query.before.as_ref().map(|cursor| cursor.snapshot_id);
-    let page = store
+    let mut page = store
         .query_sessions(&query)
         .map_err(|error| format!("Read sessions failed: {error}"))?;
+    let mut notice = None;
+    let history_identity = store.workspace_history_identity();
+    let mut pending = std::collections::HashMap::<_, Vec<_>>::new();
+    if !page.sessions.is_empty() {
+        match cockpit_workflows::roster_pending(store, db, page.snapshot_id) {
+            Ok((requests, partial)) => {
+                let mut pinned_keys = Vec::new();
+                let mut seen_keys = std::collections::HashSet::new();
+                for item in requests {
+                    if item.reason.starts_with("native_")
+                        && seen_keys.insert((item.owner.source.clone(), item.owner.session.clone()))
+                    {
+                        pinned_keys.push(agenturm_store::SessionKey {
+                            harness_id: item.owner.source.clone(),
+                            session_id: item.owner.session.clone(),
+                        });
+                    }
+                    pending
+                        .entry((item.owner.source.clone(), item.owner.session.clone()))
+                        .or_default()
+                        .push(item);
+                }
+                if !pinned_keys.is_empty() {
+                    match store.query_sessions(&SessionQuery {
+                        limit: pinned_keys.len(),
+                        snapshot_id: Some(page.snapshot_id),
+                        session_keys: Some(pinned_keys),
+                        ..SessionQuery::latest(1)
+                    }) {
+                        Ok(pinned) => {
+                            let mut included = page
+                                .sessions
+                                .iter()
+                                .map(|session| {
+                                    (
+                                        session.harness_id.as_str().to_owned(),
+                                        session.session_id.clone(),
+                                    )
+                                })
+                                .collect::<std::collections::HashSet<_>>();
+                            page.sessions
+                                .extend(pinned.sessions.into_iter().filter(|session| {
+                                    included.insert((
+                                        session.harness_id.as_str().to_owned(),
+                                        session.session_id.clone(),
+                                    ))
+                                }));
+                        }
+                        Err(_) if notice.is_none() => {
+                            notice = Some("Pending session pinning is unavailable".into())
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if partial && notice.is_none() {
+                    notice = Some("Pending request coverage is partial".into());
+                }
+            }
+            Err(_) if notice.is_none() => {
+                notice = Some("Pending request status unavailable".into())
+            }
+            Err(_) => {}
+        }
+    }
     let mut titles = session_titles::load(store, db, &page);
     let mut activity = session_titles::last_activity(store, &page);
     let mut projects = session_projects::load(store.session_title_store(), db, &page);
@@ -2117,7 +2181,7 @@ fn load_session_catalog_with_sources(
             session_id: session.session_id.clone(),
         })
         .collect::<Vec<_>>();
-    let (reviewed, mut notice) = match ReviewLedger::open(db)
+    let (reviewed, review_notice) = match ReviewLedger::open(db)
         .and_then(|ledger| ledger.reviewed_in(&keys, page.snapshot_id.incarnation()))
     {
         Ok(reviewed) => (reviewed, None),
@@ -2126,27 +2190,7 @@ fn load_session_catalog_with_sources(
             Some(format!("Review status unavailable: {error}")),
         ),
     };
-    let history_identity = store.workspace_history_identity();
-    let mut pending = std::collections::HashMap::<_, Vec<_>>::new();
-    if !page.sessions.is_empty() {
-        match cockpit_workflows::roster_pending(store, db, page.snapshot_id) {
-            Ok((requests, partial)) => {
-                for item in requests {
-                    pending
-                        .entry((item.owner.source.clone(), item.owner.session.clone()))
-                        .or_default()
-                        .push(item);
-                }
-                if partial && notice.is_none() {
-                    notice = Some("Pending request coverage is partial".into());
-                }
-            }
-            Err(_) if notice.is_none() => {
-                notice = Some("Pending request status unavailable".into())
-            }
-            Err(_) => {}
-        }
-    }
+    notice = review_notice.or(notice);
     let incomplete_names = native.values().filter(|row| row.partial_title).count();
     if incomplete_names > 0 {
         let partial = format!(
@@ -4754,6 +4798,109 @@ pub fn render(command: Command) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_pins_native_pending_session_outside_newest_page_without_moving_cursor() {
+        use agenturm_kernel::native_attention::{
+            NativeAttentionCapture, NativeAttentionKind, NativeAttentionScope,
+        };
+        use agenturm_kernel::{ObservationIdentity, ObservationStore};
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "agenturm-catalog-native-pin-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("history.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let source = ExtensionId::parse("harness.codex").unwrap();
+        let mut older = Observation {
+            harness_id: source.clone(),
+            event_id: "old-native-owner".into(),
+            revision: 0,
+            identity: ObservationIdentity::session("old-native-session"),
+            observed_at_unix_ns: 1,
+            kind: ObservationKind::Activity {
+                category: "tool".into(),
+            },
+        };
+        older.identity.turn_id = Some("native-turn".into());
+        older.identity.worker_id = Some("native-worker".into());
+        let mut newer = (0..200)
+            .map(|index| Observation {
+                harness_id: source.clone(),
+                event_id: format!("new-session-{index}"),
+                revision: 0,
+                identity: ObservationIdentity::session(format!("new-session-{index}")),
+                observed_at_unix_ns: 10 + index,
+                kind: ObservationKind::Activity {
+                    category: "tool".into(),
+                },
+            })
+            .collect::<Vec<_>>();
+        newer.push(older);
+        ObservationStore::commit(&mut store, source.as_str(), None, "sessions", &newer).unwrap();
+
+        let capture = NativeAttentionCapture {
+            history_binding: store.history_identity().unwrap(),
+            scope: NativeAttentionScope {
+                source_id: source.as_str().into(),
+                session_id: "old-native-session".into(),
+                turn_id: "native-turn".into(),
+                worker_id: Some("native-worker".into()),
+            },
+            sender_id: "a".repeat(32),
+            event_id: "native-pending-event".into(),
+            sequence: 1,
+            kind: NativeAttentionKind::ApprovalRequested,
+            request_id: Some("native-pending-request".into()),
+            source_time_unix_ns: None,
+        };
+        store
+            .admit_native_attention(&ExtensionId::parse("otlp.capture").unwrap(), &capture, None)
+            .unwrap();
+
+        let regular_page = store.query_sessions(&SessionQuery::latest(200)).unwrap();
+        assert!(
+            regular_page
+                .sessions
+                .iter()
+                .all(|row| row.session_id != "old-native-session")
+        );
+        let expected_cursor = regular_page.next_before.unwrap();
+        let catalog = load_session_catalog(&store, &db, None).unwrap();
+        assert_eq!(catalog.sessions.len(), 201);
+        let pinned = catalog
+            .sessions
+            .iter()
+            .find(|row| row.session_id == "old-native-session")
+            .expect("native pending owner is pinned");
+        assert_eq!(pinned.pending_requests.len(), 1);
+        assert!(
+            catalog.older.is_some(),
+            "the regular page cursor remains available"
+        );
+        let cursor = catalog.older.as_ref().unwrap();
+        assert_eq!(cursor.harness_id, expected_cursor.harness_id);
+        assert_eq!(cursor.session_id, expected_cursor.session_id);
+        assert_eq!(
+            cursor.updated_at_unix_ns,
+            expected_cursor.observed_at_unix_ns
+        );
+        assert_eq!(cursor.snapshot_id, expected_cursor.snapshot_id);
+        let catalog_keys = catalog
+            .sessions
+            .iter()
+            .map(|row| (row.harness_id.clone(), row.session_id.clone()))
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(catalog_keys.len(), catalog.sessions.len());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn workspace_traces_loads_trace_evidence_before_the_general_history_page_limit() {

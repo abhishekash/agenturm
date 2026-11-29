@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub const MAX_SESSION_PAGE_SIZE: usize = 256;
+/// Maximum number of explicit session identities accepted by a pinned read.
+pub const MAX_PINNED_SESSION_KEYS: usize = 200;
 
 pub(super) const LATEST_FACT_SQL: &str =
     "SELECT o.kind_json, o.observed_at_unix_ns, o.worker_id, o.turn_id
@@ -29,6 +31,10 @@ pub struct SessionQuery {
     pub limit: usize,
     pub snapshot_id: Option<ReadSnapshot>,
     pub before: Option<SessionPosition>,
+    /// Explicit source/session identities to include in a bounded pinned read.
+    /// This cannot be combined with a pagination cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_keys: Option<Vec<SessionKey>>,
 }
 
 impl SessionQuery {
@@ -38,8 +44,16 @@ impl SessionQuery {
             limit,
             snapshot_id: None,
             before: None,
+            session_keys: None,
         }
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionKey {
+    pub harness_id: String,
+    pub session_id: String,
 }
 
 /// An exclusive position ordered by last observed time, source, then session.
@@ -115,6 +129,27 @@ impl Store {
         if let Some(harness_id) = &query.harness_id {
             parse_harness_id(harness_id)?;
         }
+        if let Some(keys) = &query.session_keys {
+            if keys.is_empty()
+                || keys.len() > MAX_PINNED_SESSION_KEYS
+                || query.before.is_some()
+                || query.limit < keys.len()
+            {
+                return Err(StoreError::Invalid("pinned session read is invalid"));
+            }
+            for key in keys {
+                let source = parse_harness_id(&key.harness_id)?;
+                validate_identifier(&key.session_id, MAX_SESSION_KEY_BYTES, "session ID")?;
+                if query
+                    .harness_id
+                    .as_ref()
+                    .is_some_and(|id| id != source.as_str())
+                    || allowed_sources.is_some_and(|sources| !sources.contains(&source))
+                {
+                    return Err(StoreError::Invalid("pinned session source is not allowed"));
+                }
+            }
+        }
         if let Some(before) = &query.before {
             parse_harness_id(&before.harness_id)?;
             validate_identifier(&before.session_id, MAX_SESSION_KEY_BYTES, "session ID")?;
@@ -146,6 +181,11 @@ impl Store {
              WHERE o.session_id IS NOT NULL AND h.sequence <= ?1
                AND (?2 IS NULL OR o.source_id = ?2)
                AND (?7 IS NULL OR o.source_id IN (SELECT value FROM json_each(?7)))
+               AND (?8 IS NULL OR EXISTS (
+                    SELECT 1 FROM json_each(?8) AS pinned
+                    WHERE json_extract(pinned.value, '$.harness_id') = o.source_id
+                      AND json_extract(pinned.value, '$.session_id') = o.session_id
+               ))
              GROUP BY o.session_id, o.source_id
              HAVING ?3 IS NULL OR (latest, o.source_id, o.session_id) < (?3, ?4, ?5)
              ORDER BY latest DESC, o.source_id DESC, o.session_id DESC
@@ -161,6 +201,11 @@ impl Store {
                 before.map(|position| position.session_id.as_str()),
                 (query.limit + 1) as i64,
                 allowed_sources.map(serde_json::to_string).transpose()?,
+                query
+                    .session_keys
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
             ],
             |row| {
                 Ok((
