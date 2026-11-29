@@ -17,7 +17,7 @@ These are engineering targets to test in release builds. They add no operator se
 
 ## 1. Capture the navigation baseline
 
-Extend the existing storage fixtures and PTY tests with two workloads. Keep the 200-session, 20,000-observation fixture for quick iteration. Add a generated history with several million observations, skewed session sizes, timestamp ties and an active writer for qualification. Use a synthetic native transcript for the live Linux prompt test. An archive-only run exercises a different read path.
+Use the 200-session, 20,000-observation fixture for quick iteration. Use the one-million-observation fixture in section 3 as the reference workload for both storage and end-to-end latency targets. Give it skewed session sizes, timestamp ties, and a synthetic native transcript for the selected session. For repeatable storage comparisons, control the writer and replay the specified append. For live cockpit qualification, enable active collection and exercise the same selection. Run archive navigation separately.
 
 Record first selectable roster, key-to-visible-selection, Enter-to-ready, P-to-text, adjacent-prompt latency, and exit during a refresh. Split timings into queue wait, SQLite work, native source read, model construction and terminal output. Record counts and durations only. Run the same keys with an idle collector, a busy collector and an intentionally stalled background read. Keep fixture setup outside timed intervals. Use deterministic query-work and interaction assertions in ordinary CI. Report p50 and p95 from repeated release runs on the same machine.
 
@@ -63,4 +63,8 @@ For inspectors, time extension evaluation and pane construction separately. Keep
 
 ## Delivery and release
 
-Land the PTY regression with the foreground fix. Deliver the catalog migration as a separate storage change so its compatibility and write-cost results are independently reviewable. Follow with progressive enrichment, then the collector and rendering changes justified by the measurements. For each delivery, rerun its affected interaction on the same fixture. For release qualification, run both the live cockpit and the archive path, record baseline and candidate latency distributions, and publish the first-upgrade cost alongside steady-state results.
+Capture the baseline first. The foreground loader and catalog migration can then land independently. The loader gives a user who already has a selectable session an immediate response during refresh. The indexed catalog shortens the wait before the user can make that first selection. Progressive enrichment connects the two by making the first summary rows actionable as soon as they arrive.
+
+Run one integrated release test on the reference fixture. Launch the live cockpit, append the event from section 3, and hold roster enrichment open. Select the updated session, press `P`, read the expected prompt, browse to its neighbor, and return to the same session while enrichment is still pending. Release enrichment and confirm that the selection survives the update. Record the startup, selection and key-to-text timings from this sequence against the targets above. Run the archive path separately for roster and snapshot correctness, and report first-upgrade costs separately from steady-state timings.
+
+Use those results to prioritize collector, rendering and maintenance work. Ship the foreground and catalog improvements as soon as their respective interaction and correctness tests pass.
