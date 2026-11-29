@@ -176,10 +176,8 @@ fn has_comparable_clock(
     row: &RequestEntry,
     native_requests: &HashMap<(&str, &str, u32), &Observation>,
 ) -> bool {
-    let expected = match row.reason.as_str() {
-        "codex_approval_request" => NativeRequestKind::Approval,
-        "codex_user_input_request" => NativeRequestKind::UserInput,
-        _ => return false,
+    let Some(expected) = notification_request_kind(&row.reason) else {
+        return false;
     };
     let Some(base) = row
         .event_id
@@ -264,24 +262,59 @@ impl Drop for Notifier {
     }
 }
 
+// Notification banners can appear on a locked or shared screen. Report the
+// verified request kind, never a command, question, path, or session title.
+fn notification_body(
+    claimed: usize,
+    alerts: usize,
+    requests: impl Iterator<Item = NativeRequestKind>,
+) -> String {
+    let (mut approvals, mut inputs) = (0, 0);
+    for kind in requests {
+        match kind {
+            NativeRequestKind::Approval => approvals += 1,
+            NativeRequestKind::UserInput => inputs += 1,
+        }
+    }
+    let generic = claimed.saturating_sub(alerts + approvals + inputs);
+    let parts = [
+        (approvals, "Approval requested", "approval requests"),
+        (inputs, "Input requested", "input requests"),
+        (generic, "Attention request", "attention requests"),
+        (alerts, "Workflow alert", "workflow alerts"),
+    ]
+    .into_iter()
+    .filter_map(|(count, single, many)| match count {
+        0 => None,
+        1 => Some(single.to_owned()),
+        _ => Some(format!("{count} {many}")),
+    })
+    .collect::<Vec<_>>()
+    .join(" · ");
+    if alerts > 0 {
+        format!("{parts}. Open Workflow to inspect.")
+    } else {
+        format!("{parts}. Open Agenturm to inspect and respond in the agent terminal.")
+    }
+}
+
+fn notification_request_kind(reason: &str) -> Option<NativeRequestKind> {
+    match reason {
+        "codex_approval_request" => Some(NativeRequestKind::Approval),
+        "codex_user_input_request" => Some(NativeRequestKind::UserInput),
+        _ => None,
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn start_notifier(claimed: usize, includes_alerts: bool) -> Notifier {
+fn start_notifier(body: &str) -> Notifier {
     use std::{
         io::ErrorKind,
         process::{Command, Stdio},
     };
 
-    let body = if includes_alerts {
-        let item = if claimed == 1 { "item" } else { "items" };
-        format!("Agenturm recorded {claimed} attention {item}. Open Workflow to inspect.")
-    } else {
-        let request = if claimed == 1 { "request" } else { "requests" };
-        format!(
-            "Agenturm recorded {claimed} attention {request}. Open Agenturm to inspect and respond in the agent terminal."
-        )
-    };
     match Command::new("notify-send")
-        .args(["--app-name=Agenturm", "--", "Agenturm attention", &body])
+        .args(["--app-name=Agenturm", "--", "Agenturm attention", body])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -299,18 +332,36 @@ fn start_notifier(claimed: usize, includes_alerts: bool) -> Notifier {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn start_notifier(_claimed: usize, _includes_alerts: bool) -> Notifier {
+fn start_notifier(_body: &str) -> Notifier {
     Notifier::completed(Delivery::Unavailable, WorkflowDeliveryState::Unavailable)
 }
 
 #[cfg(target_os = "linux")]
 fn notify(claimed: usize, stop: &AtomicBool) -> Delivery {
-    start_notifier(claimed, false).wait(stop).0
+    start_notifier(&notification_body(claimed, 0, std::iter::empty()))
+        .wait(stop)
+        .0
 }
 
 #[cfg(test)]
 mod tests {
-    use super::covers_clock_window;
+    use super::{NativeRequestKind, covers_clock_window, notification_body};
+
+    #[test]
+    fn desktop_banners_name_request_kinds_and_keep_workflow_action() {
+        assert_eq!(
+            notification_body(
+                2,
+                0,
+                [NativeRequestKind::Approval, NativeRequestKind::UserInput].into_iter()
+            ),
+            "Approval requested · Input requested. Open Agenturm to inspect and respond in the agent terminal."
+        );
+        assert_eq!(
+            notification_body(4, 1, [NativeRequestKind::UserInput; 2].into_iter()),
+            "2 input requests · Attention request · Workflow alert. Open Workflow to inspect."
+        );
+    }
 
     #[test]
     fn a_partial_history_covers_the_fresh_window_only_past_its_boundary() {
