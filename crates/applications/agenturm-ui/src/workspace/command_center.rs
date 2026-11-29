@@ -311,6 +311,7 @@ fn status(row: &RecordedSession) -> &str {
     match row.state.as_deref() {
         Some("failed") => "Error",
         Some("interrupted" | "waiting" | "blocked") => "Needs you",
+        _ if !row.pending_status_known => "Unknown",
         Some("running" | "started" | "restored") => "Working",
         Some("completed" | "ended") => "Ready",
         Some("paused") => "Paused",

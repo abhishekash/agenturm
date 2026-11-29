@@ -454,6 +454,8 @@ mod tests {
                 retained_observations: 259,
             },
             reviewed: false,
+            review_status_known: true,
+            pending_status_known: true,
             history_identity: Some(store.history_identity().unwrap()),
             pending_requests: Vec::new(),
         };

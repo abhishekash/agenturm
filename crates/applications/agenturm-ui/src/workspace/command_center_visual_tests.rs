@@ -33,6 +33,8 @@ fn task(id: &str, title: &str, state: &str, project: &str, minutes: u64) -> Reco
             retained_observations: 1,
         },
         reviewed: false,
+        review_status_known: true,
+        pending_status_known: true,
         history_identity: None,
         pending_requests: Vec::new(),
     }

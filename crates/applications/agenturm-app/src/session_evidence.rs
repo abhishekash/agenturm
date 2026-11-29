@@ -5,7 +5,7 @@ use agenturm_kernel::{
 };
 use agenturm_ui::{
     EvidenceTable, EvidenceTables, OperationIdentity, OperationRow, OperationTables,
-    RecordedSession,
+    RecordedSession, SessionView,
 };
 
 mod table;
@@ -15,12 +15,12 @@ pub(super) struct SessionPaneIds {
     pub(super) overview: ExtensionId,
     pub(super) details: ExtensionId,
     pub(super) activity: ExtensionId,
-    pub(super) mcp: ExtensionId,
+    pub(super) mcp: Option<ExtensionId>,
     pub(super) tools: ExtensionId,
     pub(super) tables: OperationTables,
     pub(super) evidence: EvidenceTables,
-    pub(super) review: ExtensionId,
-    pub(super) usage: ExtensionId,
+    pub(super) review: Option<ExtensionId>,
+    pub(super) usage: Option<ExtensionId>,
 }
 
 pub(super) struct WorkspacePaneIds {
@@ -142,10 +142,19 @@ pub(super) fn add_workspace_panes(snapshot: &mut Snapshot) -> WorkspacePaneIds {
     }
 }
 
-pub(super) fn add_session_panes(
+#[cfg(test)]
+fn add_session_panes(snapshot: &mut Snapshot, session: &RecordedSession) -> SessionPaneIds {
+    add_session_panes_for_view(snapshot, session, None)
+}
+
+/// Shared inspector tabs use the same retained page. The dedicated secondary
+/// views build their own projections only when requested at that snapshot.
+pub(super) fn add_session_panes_for_view(
     snapshot: &mut Snapshot,
     session: &RecordedSession,
+    view: Option<SessionView>,
 ) -> SessionPaneIds {
+    let needs = |mode| view.is_none_or(|view| view == mode);
     let source_id = session.harness_id.as_str();
     let session_id = session.session_id.as_str();
     let mut evidence: Vec<_> = snapshot
@@ -170,21 +179,28 @@ pub(super) fn add_session_panes(
             .collect(),
         "No observations for this session on this page",
     );
-    let turn_endings = recorded_turn_endings(&evidence);
-    let review = review_rows(&evidence, &turn_endings);
-    let (mcp, calls) = mcp_rows(&evidence, ViewScope::Session);
     let mut tables = OperationTables::new();
     let (operations, groups) = operation_rows(&evidence, ViewScope::Session);
-    let usage = usage_rows(&evidence, ViewScope::Session);
-    let (traces, trace_table) = trace_presentation(&evidence, ViewScope::Session);
     let mut activity_table = table::activity(&evidence);
     activity_table.spec.empty = "No observations for this session on this page.";
-    let usage_table = table::usage(&evidence);
-    // Keep an MCP pane available for a selected agent even when its page has
-    // no recorded calls; the UI can show an honest empty state without falling
-    // back to workspace-wide evidence.
-    let mcp = insert_pane(snapshot, "app.session-mcp", "MCP", mcp);
-    tables.insert(mcp.clone(), calls);
+    let mcp = needs(SessionView::Mcp).then(|| mcp_rows(&evidence, ViewScope::Session));
+    let usage = needs(SessionView::Usage).then(|| {
+        (
+            usage_rows(&evidence, ViewScope::Session),
+            table::usage(&evidence),
+        )
+    });
+    let review = needs(SessionView::Review)
+        .then(|| review_rows(&evidence, &recorded_turn_endings(&evidence)));
+    let traces = view
+        .is_none()
+        .then(|| trace_presentation(&evidence, ViewScope::Session));
+    // The requested MCP view remains available even if no calls were retained.
+    let mcp = mcp.map(|(rows, calls)| {
+        let id = insert_pane(snapshot, "app.session-mcp", "MCP", rows);
+        tables.insert(id.clone(), calls);
+        id
+    });
     let tools = insert_pane(
         snapshot,
         "app.session-operations",
@@ -193,18 +209,22 @@ pub(super) fn add_session_panes(
     );
     tables.insert(tools.clone(), groups);
     let activity = insert_pane(snapshot, "app.session-activity", "Activity", activity);
-    let usage = insert_pane(snapshot, "app.session-usage", "Usage", usage);
-    let mut evidence = EvidenceTables::from([
-        (activity.clone(), activity_table),
-        (usage.clone(), usage_table),
-    ]);
-    if !traces.is_empty() {
+    let mut evidence_tables = EvidenceTables::from([(activity.clone(), activity_table)]);
+    let usage = usage.map(|(rows, table)| {
+        let id = insert_pane(snapshot, "app.session-usage", "Usage", rows);
+        evidence_tables.insert(id.clone(), table);
+        id
+    });
+    let review = review.map(|rows| insert_pane(snapshot, "app.session-review", "Review", rows));
+    if let Some((traces, trace_table)) = traces
+        && !traces.is_empty()
+    {
         let id = insert_pane(snapshot, "app.session-traces", "Traces", traces);
-        evidence.insert(id, trace_table);
+        evidence_tables.insert(id, trace_table);
     }
     SessionPaneIds {
         tables,
-        evidence,
+        evidence: evidence_tables,
         overview: insert_pane(
             snapshot,
             "app.session-overview",
@@ -215,7 +235,7 @@ pub(super) fn add_session_panes(
         activity,
         mcp,
         tools,
-        review: insert_pane(snapshot, "app.session-review", "Review", review),
+        review,
         usage,
     }
 }
@@ -550,7 +570,9 @@ fn session_details_rows(
     ));
     rows.push(metric(
         "Review state",
-        if session.reviewed {
+        if !session.review_status_known {
+            "Unknown"
+        } else if session.reviewed {
             "Reviewed for this record"
         } else {
             "Not reviewed for this record"
@@ -1618,6 +1640,8 @@ mod tests {
                 retained_observations: 0,
             },
             reviewed: false,
+            review_status_known: true,
+            pending_status_known: true,
             history_identity: None,
             pending_requests: Vec::new(),
         }
@@ -1914,8 +1938,32 @@ mod tests {
         assert_eq!(snapshot.panes[&panes.overview].title, "Session overview");
         assert_eq!(snapshot.panes[&panes.details].title, "Session details");
         assert_eq!(snapshot.panes[&panes.activity].title, "Activity");
-        assert_eq!(snapshot.panes[&panes.review].title, "Review");
-        assert_eq!(snapshot.panes[&panes.usage].title, "Usage");
+        assert_eq!(
+            snapshot.panes[panes.review.as_ref().unwrap()].title,
+            "Review"
+        );
+        assert_eq!(snapshot.panes[panes.usage.as_ref().unwrap()].title, "Usage");
+    }
+
+    #[test]
+    fn overview_only_prepares_shared_inspector_sections() {
+        let session = recorded_session("harness.codex", "session-a");
+        let mut snapshot = Snapshot::default();
+        let panes =
+            add_session_panes_for_view(&mut snapshot, &session, Some(SessionView::Overview));
+        assert!(panes.mcp.is_none() && panes.usage.is_none() && panes.review.is_none());
+        for id in [
+            &panes.overview,
+            &panes.details,
+            &panes.tools,
+            &panes.activity,
+        ] {
+            assert!(snapshot.panes.contains_key(id));
+        }
+        let mut snapshot = Snapshot::default();
+        let panes = add_session_panes_for_view(&mut snapshot, &session, Some(SessionView::Mcp));
+        assert!(panes.mcp.is_some());
+        assert!(panes.usage.is_none() && panes.review.is_none());
     }
 
     #[test]

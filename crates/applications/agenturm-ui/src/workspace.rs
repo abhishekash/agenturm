@@ -48,6 +48,8 @@ pub struct RecordedSession {
     pub relationship_kind: Option<RelationshipKind>,
     pub review_version: ReviewVersion,
     pub reviewed: bool,
+    pub review_status_known: bool,
+    pub pending_status_known: bool,
     pub history_identity: Option<String>,
     pub pending_requests: Vec<RequestEntry>,
 }
@@ -96,6 +98,7 @@ pub struct SessionCursor {
     pub snapshot_id: ReadSnapshot,
 }
 
+#[derive(Clone)]
 pub struct SessionCatalog {
     pub sessions: Vec<RecordedSession>,
     pub older: Option<SessionCursor>,
@@ -288,7 +291,8 @@ impl Filter {
         match self {
             Self::All => true,
             Self::Active => {
-                !Self::Attention.accepts(session)
+                session.pending_status_known
+                    && !Self::Attention.accepts(session)
                     && matches!(state, Some("running" | "started" | "restored"))
             }
             Self::Attention => {
@@ -299,17 +303,21 @@ impl Filter {
                     )
             }
             Self::Finished => {
-                !Self::Attention.accepts(session) && matches!(state, Some("completed" | "ended"))
+                session.pending_status_known
+                    && !Self::Attention.accepts(session)
+                    && matches!(state, Some("completed" | "ended"))
             }
             Self::Inactive => {
-                !Self::Attention.accepts(session)
+                session.pending_status_known
+                    && !Self::Attention.accepts(session)
                     && matches!(
                         state,
                         Some("paused" | "idle" | "stopped" | "cancelled" | "closed")
                     )
             }
             Self::ToReview => {
-                !session.reviewed
+                session.review_status_known
+                    && !session.reviewed
                     && matches!(
                         state,
                         Some("completed" | "ended" | "failed" | "interrupted")
@@ -1260,6 +1268,7 @@ impl Workspace {
                     })
                 {
                     row.reviewed = true;
+                    row.review_status_known = true;
                     self.agents.apply_filters(Some(&identity));
                 }
                 if let Some(view) = self.history.last_mut()
@@ -1269,6 +1278,7 @@ impl Workspace {
                     && row.review_version == session.review_version
                 {
                     row.reviewed = true;
+                    row.review_status_known = true;
                 }
                 self.message = Some("Review saved for this evidence".into());
             }
@@ -5326,6 +5336,8 @@ mod tests {
                 retained_observations: 2,
             },
             reviewed: false,
+            review_status_known: true,
+            pending_status_known: true,
             history_identity: None,
             pending_requests: Vec::new(),
         }

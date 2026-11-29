@@ -2064,12 +2064,54 @@ fn load_session_catalog(
     load_session_catalog_with_sources(store, db, before, None)
 }
 
-fn load_session_catalog_with_sources(
+/// Publish actionable rows before reading the slower, optional metadata. Both
+/// stages use the same retained page: enrichment never reissues a latest query.
+fn load_progressive_roster(
     store: &impl HistoryReader,
     db: &std::path::Path,
+    notice: impl Fn() -> Option<String>,
+    sources: impl FnOnce() -> Option<discovery::SourceAuthority>,
+    stop: &AtomicBool,
+    publish: &mut dyn FnMut(WorkspaceResponse) -> bool,
+) -> Result<WorkspaceResponse, String> {
+    let page = query_roster_page(store, None)?;
+    let mut catalog = basic_session_catalog(store, &page);
+    catalog.notice = notice();
+    if page.sessions.is_empty() {
+        return Ok(WorkspaceResponse::Sessions(catalog));
+    }
+    let mut initial = catalog.clone();
+    initial.notice = Some("Loading task details and attention status…".into());
+    if !publish(WorkspaceResponse::Sessions(initial)) || stop.load(Ordering::Acquire) {
+        return Ok(WorkspaceResponse::Sessions(catalog));
+    }
+    let sources = sources();
+    enrich_session_catalog(store, db, &page, &mut catalog, sources.as_ref());
+    #[cfg(target_os = "linux")]
+    if !stop.load(Ordering::Acquire) && attention::poll_workflow_delivery(store, db, stop).is_err()
+    {
+        append_roster_notice(
+            &mut catalog,
+            "Workflow notification check unavailable".into(),
+        );
+    }
+    if let Some(status) = notice() {
+        append_roster_notice(&mut catalog, status);
+    }
+    Ok(WorkspaceResponse::Sessions(catalog))
+}
+
+fn append_roster_notice(catalog: &mut SessionCatalog, status: String) {
+    catalog.notice = Some(match catalog.notice.take() {
+        Some(previous) if previous != status => format!("{previous} · {status}"),
+        _ => status,
+    });
+}
+
+fn query_roster_page(
+    store: &impl HistoryReader,
     before: Option<SessionCursor>,
-    source_authority: Option<&discovery::SourceAuthority>,
-) -> Result<SessionCatalog, String> {
+) -> Result<agenturm_store::SessionPage, String> {
     let mut query = SessionQuery::latest(200);
     query.before = before.map(|cursor| SessionPosition {
         observed_at_unix_ns: cursor.updated_at_unix_ns,
@@ -2078,14 +2120,86 @@ fn load_session_catalog_with_sources(
         snapshot_id: cursor.snapshot_id,
     });
     query.snapshot_id = query.before.as_ref().map(|cursor| cursor.snapshot_id);
-    let page = store
+    store
         .query_sessions(&query)
-        .map_err(|error| format!("Read sessions failed: {error}"))?;
-    let mut titles = session_titles::load(store, db, &page);
-    let mut activity = session_titles::last_activity(store, &page);
-    let mut projects = session_projects::load(store.session_title_store(), db, &page);
+        .map_err(|error| format!("Read sessions failed: {error}"))
+}
+
+fn load_session_catalog_with_sources(
+    store: &impl HistoryReader,
+    db: &std::path::Path,
+    before: Option<SessionCursor>,
+    source_authority: Option<&discovery::SourceAuthority>,
+) -> Result<SessionCatalog, String> {
+    let page = query_roster_page(store, before)?;
+    let mut catalog = basic_session_catalog(store, &page);
+    enrich_session_catalog(store, db, &page, &mut catalog, source_authority);
+    Ok(catalog)
+}
+
+fn basic_session_catalog(
+    store: &impl HistoryReader,
+    page: &agenturm_store::SessionPage,
+) -> SessionCatalog {
+    let history_identity = store.workspace_history_identity();
+    let sessions = page
+        .sessions
+        .iter()
+        .map(|session| {
+            let life = session.lifecycle.as_ref();
+            RecordedSession {
+                harness_id: session.harness_id.as_str().to_owned(),
+                session_id: session.session_id.clone(),
+                project_origin: None,
+                project_path: None,
+                task_title: None,
+                native_context: None,
+                worker_id: life.and_then(|life| life.worker_id.clone()),
+                pending_requests: Vec::new(),
+                history_identity: history_identity.clone(),
+                updated_at_unix_ns: session.observed_at_unix_ns,
+                snapshot_id: page.snapshot_id,
+                state: life.map(|life| life.state.clone()),
+                reason: life.and_then(|life| life.reason_code.clone()),
+                turn_id: life.and_then(|life| life.turn_id.clone()),
+                parent_session_id: session.parent_session_id.clone(),
+                relationship_kind: session.relationship_kind,
+                review_version: ReviewVersion {
+                    receipt_sequence: session.review_version.receipt_sequence,
+                    retained_observations: session.review_version.retained_observations,
+                },
+                reviewed: false,
+                review_status_known: false,
+                pending_status_known: false,
+            }
+        })
+        .collect();
+    let older = page.next_before.as_ref().map(|cursor| SessionCursor {
+        harness_id: cursor.harness_id.clone(),
+        session_id: cursor.session_id.clone(),
+        updated_at_unix_ns: cursor.observed_at_unix_ns,
+        snapshot_id: cursor.snapshot_id,
+    });
+    SessionCatalog {
+        sessions,
+        older,
+        notice: None,
+        day_start_unix_ns: local_day_start_unix_ns(),
+    }
+}
+
+fn enrich_session_catalog(
+    store: &impl HistoryReader,
+    db: &std::path::Path,
+    page: &agenturm_store::SessionPage,
+    catalog: &mut SessionCatalog,
+    source_authority: Option<&discovery::SourceAuthority>,
+) {
+    let mut titles = session_titles::load(store, db, page);
+    let mut activity = session_titles::last_activity(store, page);
+    let mut projects = session_projects::load(store.session_title_store(), db, page);
     let mut native =
-        native_session_context::load(store.session_title_store(), db, &page, source_authority);
+        native_session_context::load(store.session_title_store(), db, page, source_authority);
     let keys = page
         .sessions
         .iter()
@@ -2097,17 +2211,15 @@ fn load_session_catalog_with_sources(
     let (reviewed, mut notice) = match ReviewLedger::open(db)
         .and_then(|ledger| ledger.reviewed_in(&keys, page.snapshot_id.incarnation()))
     {
-        Ok(reviewed) => (reviewed, None),
-        Err(error) => (
-            BTreeMap::new(),
-            Some(format!("Review status unavailable: {error}")),
-        ),
+        Ok(reviewed) => (Some(reviewed), None),
+        Err(error) => (None, Some(format!("Review status unavailable: {error}"))),
     };
-    let history_identity = store.workspace_history_identity();
     let mut pending = std::collections::HashMap::<_, Vec<_>>::new();
+    let mut pending_status_known = page.sessions.is_empty();
     if !page.sessions.is_empty() {
         match cockpit_workflows::roster_pending(store, db, page.snapshot_id) {
             Ok((requests, partial)) => {
+                pending_status_known = !partial;
                 for item in requests {
                     pending
                         .entry((item.owner.source.clone(), item.owner.session.clone()))
@@ -2136,93 +2248,51 @@ fn load_session_catalog_with_sources(
             notice = Some(partial);
         }
     }
-    let sessions = page
-        .sessions
-        .into_iter()
-        .zip(keys)
-        .map(|(session, key)| {
-            let (state, reason, turn_id, worker_id) =
-                session.lifecycle.map_or((None, None, None, None), |life| {
-                    (
-                        Some(life.state),
-                        life.reason_code,
-                        life.turn_id,
-                        life.worker_id,
-                    )
-                });
-            let session_key = (session.harness_id.clone(), session.session_id.clone());
-            let metadata = native.remove(&session_key);
-            let task_title = titles
-                .remove(&session_key)
-                .or_else(|| metadata.as_ref().and_then(|row| row.title.clone()))
-                .map(String::into_boxed_str);
-            let project = projects
-                .remove(&session_key)
-                .map(|path| (path, ProjectOrigin::OperatorTaskWorkspace))
-                .or_else(|| {
-                    metadata
-                        .as_ref()
-                        .and_then(|row| row.workspace.clone())
-                        .map(|path| (path, ProjectOrigin::NativeRecordedWorkspace))
-                });
-            let (project_path, project_origin) = project.map_or((None, None), |(path, origin)| {
-                (Some(path.into_boxed_str()), Some(origin))
+    for ((row, session), key) in catalog.sessions.iter_mut().zip(&page.sessions).zip(keys) {
+        let session_key = (session.harness_id.clone(), session.session_id.clone());
+        let metadata = native.remove(&session_key);
+        let task_title = titles
+            .remove(&session_key)
+            .or_else(|| metadata.as_ref().and_then(|row| row.title.clone()))
+            .map(String::into_boxed_str);
+        let project = projects
+            .remove(&session_key)
+            .map(|path| (path, ProjectOrigin::OperatorTaskWorkspace))
+            .or_else(|| {
+                metadata
+                    .as_ref()
+                    .and_then(|row| row.workspace.clone())
+                    .map(|path| (path, ProjectOrigin::NativeRecordedWorkspace))
             });
-            let last_activity = activity.remove(&session_key).map(String::into_boxed_str);
-            let native_context = if metadata.is_some() || last_activity.is_some() {
-                let metadata = metadata.unwrap_or_default();
-                Some(Box::new(NativeSessionContext {
-                    agent_name: metadata.agent_name.map(String::into_boxed_str),
-                    agent_role: metadata.agent_role.map(String::into_boxed_str),
-                    agent_path: metadata.agent_path.map(String::into_boxed_str),
-                    model_provider: metadata.model_provider.map(String::into_boxed_str),
-                    last_activity,
-                }))
-            } else {
-                None
-            };
-            RecordedSession {
-                harness_id: session.harness_id.as_str().to_owned(),
-                project_origin,
-                project_path,
-                task_title,
-                native_context,
-                worker_id,
-                pending_requests: pending
-                    .remove(&(
-                        session.harness_id.as_str().to_owned(),
-                        session.session_id.clone(),
-                    ))
-                    .unwrap_or_default(),
-                history_identity: history_identity.clone(),
-                session_id: session.session_id,
-                updated_at_unix_ns: session.observed_at_unix_ns,
-                snapshot_id: page.snapshot_id,
-                state,
-                reason,
-                turn_id,
-                parent_session_id: session.parent_session_id,
-                relationship_kind: session.relationship_kind,
-                review_version: ReviewVersion {
-                    receipt_sequence: session.review_version.receipt_sequence,
-                    retained_observations: session.review_version.retained_observations,
-                },
-                reviewed: reviewed.get(&key) == Some(&session.review_version),
-            }
-        })
-        .collect();
-    let older = page.next_before.map(|cursor| SessionCursor {
-        harness_id: cursor.harness_id,
-        session_id: cursor.session_id,
-        updated_at_unix_ns: cursor.observed_at_unix_ns,
-        snapshot_id: cursor.snapshot_id,
-    });
-    Ok(SessionCatalog {
-        sessions,
-        older,
-        notice,
-        day_start_unix_ns: local_day_start_unix_ns(),
-    })
+        let (project_path, project_origin) = project.map_or((None, None), |(path, origin)| {
+            (Some(path.into_boxed_str()), Some(origin))
+        });
+        let last_activity = activity.remove(&session_key).map(String::into_boxed_str);
+        let native_context = if metadata.is_some() || last_activity.is_some() {
+            let metadata = metadata.unwrap_or_default();
+            Some(Box::new(NativeSessionContext {
+                agent_name: metadata.agent_name.map(String::into_boxed_str),
+                agent_role: metadata.agent_role.map(String::into_boxed_str),
+                agent_path: metadata.agent_path.map(String::into_boxed_str),
+                model_provider: metadata.model_provider.map(String::into_boxed_str),
+                last_activity,
+            }))
+        } else {
+            None
+        };
+        row.project_origin = project_origin;
+        row.project_path = project_path;
+        row.task_title = task_title;
+        row.native_context = native_context;
+        row.pending_requests = pending
+            .remove(&(row.harness_id.clone(), row.session_id.clone()))
+            .unwrap_or_default();
+        row.pending_status_known = pending_status_known;
+        row.review_status_known = reviewed.is_some();
+        row.reviewed =
+            reviewed.as_ref().and_then(|rows| rows.get(&key)) == Some(&session.review_version);
+    }
+    catalog.notice = notice;
 }
 
 /// The host resolves the local calendar boundary once per catalog read. The
@@ -2727,39 +2797,29 @@ fn load_workspace_history(
             Ok(inspector_activity::turn_review_page(snapshot, &turn))
         }
         HistorySelection::Session(session, view) => {
-            let select_pane: fn(session_evidence::SessionPaneIds) -> ExtensionId = match view {
-                SessionView::Overview => |ids| ids.overview,
-                SessionView::Details => |ids| ids.details,
-                SessionView::Activity => |ids| ids.activity,
-                SessionView::Mcp => |ids| ids.mcp,
-                SessionView::Tools => |ids| ids.tools,
-                SessionView::Review => |ids| ids.review,
-                SessionView::Metrics => |ids| ids.overview,
-                SessionView::Usage => |ids| ids.usage,
-                SessionView::Traces => {
-                    let page = if session.harness_id.starts_with("otlp.") {
-                        store.query_observations(&query)
-                    } else {
-                        store.query_linked_traces(&query)
-                    }
-                    .map_err(|error| format!("Read session traces failed: {error}"))?;
-                    let mut snapshot = Snapshot {
-                        observations: page.observations,
-                        observations_truncated: page.has_more,
-                        history_snapshot_id: page.snapshot_id,
-                        ..Snapshot::default()
-                    };
-                    let (pane, evidence) = session_evidence::add_session_trace_pane(
-                        &mut snapshot,
-                        &session.harness_id,
-                        &session.session_id,
-                    );
-                    let mut page = inspector_activity::overview_page(snapshot);
-                    page.evidence_tables.insert(pane.clone(), evidence);
-                    page.initial_pane = Some(pane);
-                    return Ok(page);
+            if view == SessionView::Traces {
+                let page = if session.harness_id.starts_with("otlp.") {
+                    store.query_observations(&query)
+                } else {
+                    store.query_linked_traces(&query)
                 }
-            };
+                .map_err(|error| format!("Read session traces failed: {error}"))?;
+                let mut snapshot = Snapshot {
+                    observations: page.observations,
+                    observations_truncated: page.has_more,
+                    history_snapshot_id: page.snapshot_id,
+                    ..Snapshot::default()
+                };
+                let (pane, evidence) = session_evidence::add_session_trace_pane(
+                    &mut snapshot,
+                    &session.harness_id,
+                    &session.session_id,
+                );
+                let mut page = inspector_activity::overview_page(snapshot);
+                page.evidence_tables.insert(pane.clone(), evidence);
+                page.initial_pane = Some(pane);
+                return Ok(page);
+            }
             let history = if view == SessionView::Mcp {
                 // Apply the call projection before the page limit, otherwise a
                 // busy session can hide every MCP call behind newer events.
@@ -2785,12 +2845,13 @@ fn load_workspace_history(
                 }
             };
             let (mut snapshot, continuation) = visible_workspace_history(history, include_reviews)?;
-            let mut panes = session_evidence::add_session_panes(&mut snapshot, &session);
+            let mut panes =
+                session_evidence::add_session_panes_for_view(&mut snapshot, &session, Some(view));
             session_display::add_context(&mut snapshot, &panes.overview, &session);
             let mut page = inspector_activity::overview_page(snapshot);
             page.features.continuation = continuation.map(Box::new);
             if !page.snapshot.observations.is_empty() {
-                page.review_pane = Some(panes.review.clone());
+                page.review_pane = panes.review.clone();
             }
             page.operation_tables = std::mem::take(&mut panes.tables);
             page.evidence_tables = std::mem::take(&mut panes.evidence);
@@ -2825,7 +2886,16 @@ fn load_workspace_history(
                     (SessionView::Tools, panes.tools.clone()),
                 ]);
             }
-            page.initial_pane = Some(select_pane(panes));
+            page.initial_pane = match view {
+                SessionView::Overview | SessionView::Metrics => Some(panes.overview),
+                SessionView::Details => Some(panes.details),
+                SessionView::Activity => Some(panes.activity),
+                SessionView::Mcp => panes.mcp,
+                SessionView::Tools => Some(panes.tools),
+                SessionView::Review => panes.review,
+                SessionView::Usage => panes.usage,
+                SessionView::Traces => unreachable!("traces have their own projection"),
+            };
             Ok(page)
         }
         HistorySelection::All(view) => {
@@ -4736,6 +4806,55 @@ pub fn render(command: Command) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roster_is_selectable_before_optional_source_metadata_is_resolved() {
+        let mut store = Store::open(":memory:").unwrap();
+        let source = ExtensionId::parse("harness.fixture").unwrap();
+        ObservationStore::commit(
+            &mut store,
+            source.as_str(),
+            None,
+            "roster-fixture",
+            &[Observation {
+                harness_id: source.clone(),
+                event_id: "session-start".into(),
+                revision: 0,
+                identity: agenturm_kernel::ObservationIdentity::session("selected"),
+                observed_at_unix_ns: 10,
+                kind: ObservationKind::Lifecycle {
+                    state: "started".into(),
+                    reason_code: None,
+                },
+            }],
+        )
+        .unwrap();
+        let mut delivered = false;
+        load_progressive_roster(
+            &store,
+            std::path::Path::new("unused.sqlite"),
+            || None,
+            || panic!("enrichment must not run after a reader cancels delivery"),
+            &AtomicBool::new(false),
+            &mut |response| {
+                let WorkspaceResponse::Sessions(catalog) = response else {
+                    panic!("expected selectable roster");
+                };
+                let [row] = catalog.sessions.as_slice() else {
+                    panic!("expected one row");
+                };
+                assert_eq!(row.harness_id, source.as_str());
+                assert_eq!(row.session_id, "selected");
+                assert_eq!(row.state.as_deref(), Some("started"));
+                assert_eq!(row.review_version.retained_observations, 1);
+                assert!(!row.pending_status_known && !row.review_status_known);
+                delivered = true;
+                false
+            },
+        )
+        .unwrap();
+        assert!(delivered);
+    }
 
     #[test]
     fn workspace_traces_loads_trace_evidence_before_the_general_history_page_limit() {
