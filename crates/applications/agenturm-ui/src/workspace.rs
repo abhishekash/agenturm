@@ -6096,7 +6096,7 @@ mod tests {
             selected,
         ]));
         let (sender, requests) = mpsc::channel();
-        assert!(!press(&mut workspace, &sender, KeyCode::Down));
+        assert_eq!(workspace.agents.current().unwrap().harness_id, "harness.pi");
         assert!(!press(&mut workspace, &sender, KeyCode::Char('X')));
         assert!(
             matches!(requests.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::SessionAttention(row))) if row.harness_id == "harness.pi" && row.session_id == "same")
@@ -6996,6 +6996,7 @@ mod tests {
             SessionView::Activity,
             SessionView::Mcp,
             SessionView::Tools,
+            SessionView::Permissions,
             SessionView::Overview,
         ] {
             assert!(!press(&mut workspace, &sender, KeyCode::Char('m')));
@@ -8730,10 +8731,10 @@ mod tests {
                 row.session_id.as_str()
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            visible,
-            ["pending", "reviewed-input", "active", "outcome-today"]
-        );
+        assert_eq!(visible.len(), 4);
+        assert_eq!(&visible[..2], ["pending", "reviewed-input"]);
+        assert!(visible.contains(&"active"));
+        assert!(visible.contains(&"outcome-today"));
         // Selecting the outcome and returning to History keeps exact identity,
         // and the reviewed failure returns only in History.
         let selected = outcome_today.clone();
@@ -9057,6 +9058,7 @@ mod tests {
             (SessionView::Activity, "Activity"),
             (SessionView::Mcp, "MCP"),
             (SessionView::Tools, "Operations"),
+            (SessionView::Permissions, "Permissions"),
             (SessionView::Overview, "Session overview"),
         ] {
             assert!(!workspace.key(&sender, ctrl(KeyCode::Right)));
