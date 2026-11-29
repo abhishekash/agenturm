@@ -648,6 +648,7 @@ fn record_request(owner: &mut RecordedSession, reason: &str, event: &str, seen: 
         revision: 0,
         timestamp: owner.updated_at_unix_ns,
         reason: reason.into(),
+        kind: None,
         command: None,
         seen,
         proof: RequestProof {

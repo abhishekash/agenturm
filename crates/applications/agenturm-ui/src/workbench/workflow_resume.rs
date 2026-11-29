@@ -74,6 +74,7 @@ mod tests {
                 revision: 0,
                 timestamp: 1,
                 reason: "approval".into(),
+                kind: None,
                 command: None,
                 seen: false,
                 proof: RequestProof {
@@ -113,6 +114,7 @@ mod tests {
                     revision: 0,
                     timestamp: 1,
                     reason: "approval".into(),
+                    kind: None,
                     command: None,
                     seen: false,
                     proof: RequestProof {

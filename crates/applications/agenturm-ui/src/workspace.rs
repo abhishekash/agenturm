@@ -6493,7 +6493,7 @@ fn draw_home_request(frame: &mut Frame, detail: &mut RequestDetail, view: Reques
     let mut text = format!(
         "{}\n{}\n{}\n{}",
         context,
-        command_center::request_label(&request.reason),
+        command_center::request_label(request),
         state,
         age(request.timestamp)
     );
@@ -7476,6 +7476,7 @@ mod tests {
             revision: 2,
             timestamp: 1,
             reason: "codex_approval_request".into(),
+            kind: None,
             command: None,
             seen: false,
             proof: RequestProof {
@@ -7562,6 +7563,7 @@ mod tests {
                 history_identity: Some("fixture-history".into()),
             },
             command: None,
+            kind: None,
         };
         let mut sibling = selected.clone();
         sibling.event_id = "sibling-approval".into();
@@ -7691,6 +7693,7 @@ mod tests {
                 history_identity: Some("fixture-history".into()),
             },
             command: None,
+            kind: None,
         };
         let mut sibling = selected.clone();
         sibling.owner.source = "harness.codex.sibling".into();
@@ -10551,6 +10554,7 @@ mod tests {
         RequestEntry {
             owner: WorkAnchor::from(owner),
             command: None,
+            kind: None,
             event_id: "approval".into(),
             revision: 1,
             timestamp: 1,

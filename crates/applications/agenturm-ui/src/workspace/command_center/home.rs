@@ -22,7 +22,7 @@ pub(in crate::workspace) struct Presentation<'a> {
 }
 
 pub(in crate::workspace) fn request_action(request: &RequestEntry) -> String {
-    let label = request_label(&request.reason);
+    let label = request_label(request);
     match (label.as_str(), command(request)) {
         ("Approval requested", Some(command)) => format!("Approve {}", visible_text(command)),
         _ => label,
@@ -428,7 +428,7 @@ fn draw_preview(frame: &mut Frame, area: Rect, entry: &Entry<'_>) {
             &mut lines,
             width,
             "Request",
-            &request_label(&request.reason),
+            &request_label(request),
         );
         preview_fact(&mut lines, width, "Status", "Awaiting response");
     } else {

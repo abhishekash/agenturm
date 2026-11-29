@@ -1,6 +1,7 @@
 //! Full-width task navigation; inspectors open through the normal history stack.
 use super::navigation::{self, Pointer, Target};
 use super::*;
+use agenturm_kernel::native_review::NativeRequestKind;
 use ratatui::widgets::HighlightSpacing;
 use std::{collections::BTreeMap, ops::Range};
 
@@ -860,12 +861,12 @@ fn status(row: &RecordedSession) -> &'static str {
         let approvals = row
             .pending_requests
             .iter()
-            .filter(|request| is_approval_reason(&request.reason))
+            .filter(|request| request_kind(request) == Some(NativeRequestKind::Approval))
             .count();
         let inputs = row
             .pending_requests
             .iter()
-            .filter(|request| is_input_reason(&request.reason))
+            .filter(|request| request_kind(request) == Some(NativeRequestKind::UserInput))
             .count();
         if approvals == row.pending_requests.len() {
             return "Approval";
@@ -898,15 +899,12 @@ fn status_style(row: &RecordedSession) -> Style {
     }
 }
 
-fn is_approval_reason(reason: &str) -> bool {
-    matches!(reason, "native_approval_request" | "codex_approval_request")
-}
-
-fn is_input_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "native_user_input_request" | "codex_user_input_request" | "kiro_interaction_pending"
-    )
+fn request_kind(request: &RequestEntry) -> Option<NativeRequestKind> {
+    request.kind.or(match request.reason.as_str() {
+        "native_approval_request" | "codex_approval_request" | "approval" => Some(NativeRequestKind::Approval),
+        "native_user_input_request" | "codex_user_input_request" | "kiro_interaction_pending" | "input" | "user_input" => Some(NativeRequestKind::UserInput),
+        _ => None,
+    })
 }
 
 pub(super) fn attention_context(row: &RecordedSession) -> Option<String> {
@@ -918,7 +916,7 @@ pub(super) fn attention_context(row: &RecordedSession) -> Option<String> {
         .pending_requests
         .iter()
         .max_by_key(|request| request.timestamp)?;
-    let mut labels = vec![request_label(&latest.reason)];
+    let mut labels = vec![request_label(latest)];
     if row.pending_requests.len() > 1 {
         labels.push(format!("{} open", row.pending_requests.len()));
     }
@@ -932,14 +930,13 @@ pub(super) fn attention_context(row: &RecordedSession) -> Option<String> {
     Some(labels.join(" · "))
 }
 
-pub(crate) fn request_label(reason: &str) -> String {
-    if is_approval_reason(reason) || reason == "approval" {
-        "Approval requested".into()
-    } else if is_input_reason(reason) || reason == "input" || reason == "user_input" {
-        "Input requested".into()
-    } else {
-        "Request open".into()
+pub(crate) fn request_label(request: &RequestEntry) -> String {
+    match request_kind(request) {
+        Some(NativeRequestKind::Approval) => "Approval requested",
+        Some(NativeRequestKind::UserInput) => "Input requested",
+        None => "Request open",
     }
+    .into()
 }
 
 fn outcome_label(state: &str) -> Option<&'static str> {

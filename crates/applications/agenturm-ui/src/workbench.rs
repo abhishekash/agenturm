@@ -59,6 +59,7 @@ pub struct RequestEntry {
     pub revision: u32,
     pub timestamp: u64,
     pub reason: String,
+    pub kind: Option<agenturm_kernel::native_review::NativeRequestKind>,
     /// Optional action text already permitted for display by the host.
     pub command: Option<Box<str>>,
     pub seen: bool,
@@ -3037,7 +3038,7 @@ fn handoff_details(
 }
 
 fn request_summary(request: &RequestEntry, labels: &command_center::CatalogLabels) -> String {
-    let action = command_center::request_label(&request.reason);
+    let action = command_center::request_label(request);
     let owner = labels.request_context(&request.owner);
     let seen = if request.seen { " · seen" } else { "" };
     format!("{action} · {owner}{seen}")
@@ -3051,7 +3052,7 @@ fn request_details(
     lines.extend(anchor_details(&request.owner, labels));
     lines.push(Line::from(format!(
         "{} · {}",
-        command_center::request_label(&request.reason),
+        command_center::request_label(request),
         workspace::age(request.timestamp)
     )));
     lines.push(Line::from(format!(
@@ -3326,6 +3327,7 @@ mod tests {
             revision: 2,
             timestamp: 0,
             reason: "approval".into(),
+            kind: None,
             command: None,
             seen: false,
             proof: RequestProof {
