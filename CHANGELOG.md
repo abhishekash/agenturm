@@ -4,6 +4,15 @@
 
 - Discover Kiro sessions from `$KIRO_HOME/sessions` (default `~/.kiro`): prompts, replies, shell commands with their recorded exit codes, file edits, MCP calls, turn outcomes and errors. Kiro tool approvals become waiting requests until answered. Delegated workers link to the session or worker that spawned them and take their outcome from it. List Kiro MCP servers from user and workspace `mcp.json`, and offer `kiro-cli chat --resume-id` for top-level sessions. Show Kiro-reported credits for each run, each session and all stored history, where other runtimes show tokens. List the tool-approval answers recorded in each Kiro session in the inspector, with rule-blocked calls, the standing user, workspace and agent rules that apply, and the folders trusted in Kiro.
 
+## Rust 0.3.18 — session names and recorded actions
+
+- On Linux, the Agents roster shows verified Pi and OpenCode session names without a saved task. An OpenCode rescan keeps an already-admitted owner's title visible while the database and WAL still match the collection checkpoint.
+- An unnamed session can lead with its last recorded action and result. Search for the displayed caption with `/`. The caption is not a task title or a claim about the outcome of the run.
+- Open the optional Home view from the command palette to triage requests and review turns. Tool details lead with recorded work; exact references remain available. Metric points show UTC times, values and units when recorded.
+- Before upgrading from the official 0.3.17 release, back up your workspace and stop older collectors. The first 0.3.18 writer upgrades history from schema 30 to 32; 0.3.17 cannot reopen the upgraded database.
+
+[Rust 0.3.18 release notes](docs/releases/rust-0.3.18.html)
+
 ## Rust 0.3.17 — live prompts and faster startup
 
 - Select recent sessions while the full roster loads on large histories. The first writer upgrades history to schema 30, and the collector builds the session index incrementally.
