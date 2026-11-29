@@ -81,6 +81,7 @@ pub enum RequestLiveStatus {
     Working,
     ForReview,
     Resolved,
+    ClosedUnobserved,
     Incomplete,
 }
 

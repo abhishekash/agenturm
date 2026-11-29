@@ -444,6 +444,145 @@ fn standalone_harness_admits_observability_story_with_or_without_decision() {
 
 #[cfg(unix)]
 #[test]
+fn standalone_harness_replays_matched_closure_without_a_permission_decision() {
+    use agenturm_kernel::ObservationKind;
+    use agenturm_kernel::native_review::{NativeRequest, NativeRequestKind, NativeRequestState};
+
+    let Some((host, adapter)) = standalone_harness_paths() else {
+        return;
+    };
+    const SELECTED: &str = "fixture.closure";
+    const CONTROL: &str = "fixture.closure-control";
+    const REQUEST_EVENT: &str = "e-f7e8";
+    const CLOSURE_EVENT: &str = "e-a48d";
+    const REQUEST_ID: &str = "63daa832c89d5e71536d940ad156333ed54a3a0ea3450d741370a36a9dead094";
+
+    let root = temporary_directory();
+    let config = standalone_collection_config(
+        &root,
+        &host,
+        &adapter,
+        "agenturm-observations/1",
+        &[
+            (SELECTED, "observability=waiting"),
+            (CONTROL, "observability=waiting"),
+        ],
+    );
+    let database = root.join("agenturm.sqlite");
+    let collect = |cursor: &str, selected_inserted: usize, control_inserted: usize| {
+        let output = collect_once(&config, &database);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "collection failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(stdout.matches("ACK sent=true").count(), 2, "{stdout}");
+        for (source, inserted) in [(SELECTED, selected_inserted), (CONTROL, control_inserted)] {
+            let committed = format!("{source}: committed {inserted} observation(s)");
+            let replay = format!("{source}: replay confirmed (0 newly inserted)");
+            assert!(
+                stdout.contains(&committed) || (inserted == 0 && stdout.contains(&replay)),
+                "{stdout}"
+            );
+        }
+        let store = Store::open_read_only(&database).expect("reopen durable closure history");
+        assert_eq!(
+            store.source_cursor(SELECTED).unwrap().as_deref(),
+            Some(cursor)
+        );
+        assert_eq!(
+            store.source_cursor(CONTROL).unwrap().as_deref(),
+            Some("c-6e1b")
+        );
+        store
+            .query_observations(&ObservationQuery::latest(32))
+            .unwrap()
+            .observations
+    };
+    let pending = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_agenturm"))
+            .args(["attention", "status", "--db"])
+            .arg(&database)
+            .output()
+            .expect("read attention from the durable history");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let snapshot: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(snapshot["partial"], false);
+        let mut requests: Vec<_> = snapshot["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["source_id"].as_str().unwrap().to_owned(),
+                    row["event_id"].as_str().unwrap().to_owned(),
+                    row["reason_code"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        requests.sort();
+        requests
+    };
+
+    let waiting = collect("c-6e1b", 8, 8);
+    assert_eq!(waiting.len(), 16);
+    let mut expected_pending = pending();
+    assert_eq!(expected_pending.len(), 4);
+    expected_pending.retain(|(source, event, reason)| {
+        !(source == SELECTED && event == REQUEST_EVENT && reason == "native_approval_request")
+    });
+    assert_eq!(expected_pending.len(), 3);
+    assert!(expected_pending.iter().any(|(source, event, reason)| {
+        source == CONTROL && event == REQUEST_EVENT && reason == "native_approval_request"
+    }));
+
+    fs::write(root.join(SELECTED), "observability=closed-without-decision")
+        .expect("close only the selected source's approval request");
+    let closed = collect("c-368b", 1, 0);
+    assert_eq!(closed.len(), waiting.len() + 1);
+    assert!(waiting.iter().all(|row| closed.contains(row)));
+    assert!(
+        !closed
+            .iter()
+            .any(|row| matches!(row.kind, ObservationKind::PermissionDecision(_)))
+    );
+    let request = waiting
+        .iter()
+        .find(|row| row.harness_id.as_str() == SELECTED && row.event_id == REQUEST_EVENT)
+        .expect("admitted approval request");
+    let closure = closed
+        .iter()
+        .find(|row| row.harness_id.as_str() == SELECTED && row.event_id == CLOSURE_EVENT)
+        .expect("admitted closure");
+    for (row, state) in [
+        (request, NativeRequestState::Requested),
+        (closure, NativeRequestState::Closed),
+    ] {
+        assert_eq!(
+            row.kind,
+            ObservationKind::NativeRequest(NativeRequest {
+                request_id: REQUEST_ID.into(),
+                request_kind: NativeRequestKind::Approval,
+                state,
+            })
+        );
+    }
+    assert_eq!(closure.identity, request.identity);
+    assert!(closure.observed_at_unix_ns > request.observed_at_unix_ns);
+    assert_eq!(pending(), expected_pending);
+
+    assert_eq!(collect("c-368b", 0, 0), closed);
+    assert_eq!(pending(), expected_pending);
+    fs::remove_dir_all(root).expect("remove standalone closure directory");
+}
+
+#[cfg(unix)]
+#[test]
 fn catalog_rejects_unsupported_observation_format_before_creating_database() {
     let Some((host, adapter)) = standalone_harness_paths() else {
         return;

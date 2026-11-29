@@ -1,6 +1,7 @@
 //! Content-free facts from one configured Kiro messages or sub-execution file.
 //! Kiro JSONL has no session header: identity comes from its bounded path shape.
 
+use agenturm_protocol::native_review::{NativeRequest, NativeRequestKind, NativeRequestState};
 use agenturm_protocol::observation::NANOCREDITS_PER_CREDIT;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -135,7 +136,9 @@ fn operation_key(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
 
-fn interaction_key(payload: &serde_json::Map<String, Value>) -> Result<String> {
+fn interaction_identity(
+    payload: &serde_json::Map<String, Value>,
+) -> Result<(&str, Option<String>)> {
     let operation = payload
         .get("toolCallId")
         .and_then(Value::as_str)
@@ -144,11 +147,51 @@ fn interaction_key(payload: &serde_json::Map<String, Value>) -> Result<String> {
         return Err(invalid("invalid Kiro interaction identity"));
     }
     let round = match payload.get("consentRound") {
-        Some(Value::Number(number)) if number.is_i64() || number.is_u64() => number.to_string(),
+        Some(Value::Number(number)) if number.is_i64() || number.is_u64() => {
+            Some(number.to_string())
+        }
         Some(Value::Number(_)) => return Err(invalid("unsupported Kiro consent round")),
-        _ => "0".to_owned(),
+        _ => None,
     };
-    Ok(digest_key(&format!("{operation}:{round}")))
+    Ok((operation, round))
+}
+
+fn interaction_request_id(
+    payload: &serde_json::Map<String, Value>,
+    context: &Context,
+    origin: &str,
+    operation: &str,
+    round: &str,
+) -> Option<String> {
+    let turn = payload.get("turnId");
+    let execution = payload.get("executionId");
+    if !context.turn_open
+        || context.turn_id.is_empty()
+        || turn.or(execution).is_none()
+        || [turn, execution]
+            .into_iter()
+            .flatten()
+            .any(|reported| reported.as_str() != Some(context.turn_id.as_str()))
+    {
+        return None;
+    }
+    Some(operation_key(&format!(
+        "kiro-consent:{}:{}:{}:{operation}:{round}:{origin}",
+        context.path_hash, context.session_id, context.turn_id,
+    )))
+}
+
+// Keep the cursor width unchanged; the non-hex marker separates proven
+// requests from legacy keys, which must never authorize a typed closure.
+fn typed_interaction_key(request_id: &str) -> String {
+    format!("t{}", &request_id[..23])
+}
+
+fn valid_interaction_key(value: &str) -> bool {
+    digest_field(value)
+        || (value.len() == 24
+            && value.starts_with('t')
+            && value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit))
 }
 
 fn digest_field(value: &str) -> bool {
@@ -200,7 +243,7 @@ pub(crate) fn restore(context: &mut Context, raw: &str) -> Result<()> {
         || queued_stamp.parse::<u64>().is_err()
         || (queued_id.is_empty() && queued_stamp != "0")
         || (!pending.is_empty()
-            && (pending.split('.').count() > 2 || !pending.split('.').all(digest_field)))
+            && (pending.split('.').count() > 2 || !pending.split('.').all(valid_interaction_key)))
         || !matches!(worker_started, "0" | "1")
         || parsed_calls.len() > 4
         || (version == 1 && parsed_calls.iter().any(|entry| entry.len() != 26))
@@ -632,56 +675,97 @@ pub(crate) fn translate_line(
                 ));
             }
         }
-        "pending_interaction" => {
-            let key = interaction_key(payload)?;
-            if !next.pending_interactions.contains(&key) {
-                if next.pending_interactions.len() == 2 {
-                    return Err(invalid(
-                        "more than two pending Kiro interactions are not representable",
+        "pending_interaction" | "interaction_resolved" => {
+            let (operation, round) = interaction_identity(payload)?;
+            let request_id = round
+                .as_deref()
+                .and_then(|round| interaction_request_id(payload, &next, origin, operation, round));
+            let pending = kind == "pending_interaction";
+            let typed_key = request_id.as_deref().map(typed_interaction_key);
+            let legacy_key =
+                digest_key(&format!("{operation}:{}", round.as_deref().unwrap_or("0")));
+            let key = typed_key
+                .as_ref()
+                .filter(|key| pending || next.pending_interactions.contains(key));
+            let duplicate_typed_wait =
+                pending && key.is_some_and(|key| next.pending_interactions.contains(key));
+            if pending {
+                let key = key.unwrap_or(&legacy_key);
+                if !next.pending_interactions.contains(key) {
+                    if next.pending_interactions.len() == 2 {
+                        return Err(invalid(
+                            "more than two pending Kiro interactions are not representable",
+                        ));
+                    }
+                    next.pending_interactions.push(key.clone());
+                }
+            }
+            if let (Some(key), Some(request_id)) = (key, request_id) {
+                let state = if pending {
+                    NativeRequestState::Requested
+                } else {
+                    next.pending_interactions.retain(|entry| entry != key);
+                    NativeRequestState::Closed
+                };
+                if !duplicate_typed_wait {
+                    // Equal source clocks still replay in the file's native
+                    // order. This new fact's key is independent of row labels.
+                    let ordered = format!("kiro:{origin}:consent-{offset:020}");
+                    facts.push(fact(
+                        &ordered,
+                        "native-request",
+                        "native_request",
+                        &time_ns,
+                        &next,
+                        json!(NativeRequest {
+                            request_id,
+                            request_kind: NativeRequestKind::UserInput,
+                            state
+                        }),
+                        Some(operation),
                     ));
                 }
-                next.pending_interactions.push(key);
-            }
-            facts.push(diagnostic(
-                &base,
-                "permission",
-                &time_ns,
-                &next,
-                "kiro_permission_unrepresented",
-                "info",
-            ));
-            facts.push(fact(
-                &base,
-                "waiting",
-                "lifecycle",
-                &time_ns,
-                &next,
-                json!({"state":"paused","reason_code":"kiro_interaction_pending"}),
-                None,
-            ));
-        }
-        "interaction_resolved" => {
-            let key = interaction_key(payload)?;
-            let prior_count = next.pending_interactions.len();
-            next.pending_interactions.retain(|pending| pending != &key);
-            facts.push(diagnostic(
-                &base,
-                "permission",
-                &time_ns,
-                &next,
-                "kiro_permission_unrepresented",
-                "info",
-            ));
-            if prior_count > 0 && next.pending_interactions.is_empty() && next.turn_open {
-                facts.push(fact(
+            } else {
+                let prior_count = next.pending_interactions.len();
+                if !pending {
+                    next.pending_interactions
+                        .retain(|entry| entry != &legacy_key);
+                }
+                facts.push(diagnostic(
                     &base,
-                    "resumed",
-                    "lifecycle",
+                    "permission",
                     &time_ns,
                     &next,
-                    json!({"state":"running"}),
-                    None,
+                    "kiro_permission_unrepresented",
+                    "info",
                 ));
+                if pending {
+                    facts.push(fact(
+                        &base,
+                        "waiting",
+                        "lifecycle",
+                        &time_ns,
+                        &next,
+                        json!({"state":"paused","reason_code":"kiro_interaction_pending"}),
+                        None,
+                    ));
+                } else if prior_count > next.pending_interactions.len()
+                    && next
+                        .pending_interactions
+                        .iter()
+                        .all(|entry| entry.starts_with('t'))
+                    && next.turn_open
+                {
+                    facts.push(fact(
+                        &base,
+                        "resumed",
+                        "lifecycle",
+                        &time_ns,
+                        &next,
+                        json!({"state":"running"}),
+                        None,
+                    ));
+                }
             }
         }
         "usage_summary" => {
@@ -981,31 +1065,70 @@ mod tests {
         let first = row("u1", 0, json!({"type":"user"}));
         let context = initial_context(Path::new("/x/sess_one/messages.jsonl"), &first).unwrap();
         let (_, mut current) = translate_line(&first, &context, "generation", 0).unwrap();
+        let mut requests = Vec::new();
         for round in [1, 2] {
             let pending = row(
                 &format!("pending-{round}"),
                 round,
-                json!({"type":"pending_interaction","toolCallId":"same-call","consentRound":round}),
+                json!({"type":"pending_interaction","toolCallId":"same-call","consentRound":round,"turnId":"u1"}),
             );
-            (_, current) = translate_line(&pending, &current, "generation", round as u64).unwrap();
+            let (facts, next) =
+                translate_line(&pending, &current, "generation", round as u64).unwrap();
+            assert_eq!(facts.len(), 1);
+            assert_eq!(facts[0]["kind"], "native_request");
+            let request: NativeRequest =
+                serde_json::from_value(facts[0]["payload"].clone()).unwrap();
+            assert!(request.is_valid());
+            assert_eq!(request.request_kind, NativeRequestKind::UserInput);
+            assert_eq!(request.state, NativeRequestState::Requested);
+            assert_eq!(facts[0]["identity"]["operation_id"], "same-call");
+            requests.push(request.request_id);
+            current = next;
         }
+        assert_ne!(requests[0], requests[1]);
         let mut restored = context.clone();
         restore(&mut restored, &checkpoint(&current)).unwrap();
+        for (call, round, turn) in [
+            ("other", 1, "u1"),
+            ("same-call", 3, "u1"),
+            ("same-call", 1, "u2"),
+        ] {
+            let unmatched = row(
+                "unmatched",
+                3,
+                json!({"type":"interaction_resolved","toolCallId":call,"consentRound":round,"turnId":turn}),
+            );
+            let (facts, unchanged) =
+                translate_line(&unmatched, &restored, "generation", 3).unwrap();
+            assert!(facts.iter().all(|fact| fact["kind"] == "diagnostic"));
+            assert_eq!(unchanged, restored);
+        }
         let old_round = row(
             "resolved-one",
             3,
-            json!({"type":"interaction_resolved","toolCallId":"same-call","consentRound":1}),
+            json!({"type":"interaction_resolved","toolCallId":"same-call","consentRound":1,"turnId":"u1"}),
         );
         let (facts, waiting) = translate_line(&old_round, &restored, "generation", 3).unwrap();
         assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0]["kind"], "native_request");
+        assert_eq!(
+            facts[0]["payload"],
+            json!({"request_id":requests[0],"request_kind":"user_input","state":"closed"})
+        );
+        assert_eq!(facts[0]["identity"]["operation_id"], "same-call");
         assert_eq!(waiting.pending_interactions.len(), 1);
         let new_round = row(
             "resolved-two",
             4,
-            json!({"type":"interaction_resolved","toolCallId":"same-call","consentRound":2}),
+            json!({"type":"interaction_resolved","toolCallId":"same-call","consentRound":2,"turnId":"u1"}),
         );
         let (facts, running) = translate_line(&new_round, &waiting, "generation", 4).unwrap();
-        assert_eq!(facts[1]["payload"]["state"], "running");
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0]["kind"], "native_request");
+        assert_eq!(
+            facts[0]["payload"],
+            json!({"request_id":requests[1],"request_kind":"user_input","state":"closed"})
+        );
         assert!(running.pending_interactions.is_empty());
         // The synthetic retained resolution names a call and round, but
         // carries no actor, answer or grant scope.
@@ -1014,6 +1137,55 @@ mod tests {
                 .iter()
                 .all(|fact| fact["kind"] != "permission_decision")
         );
+    }
+
+    #[test]
+    fn requests_without_proven_round_and_turn_use_legacy_waits() {
+        let first = row("u1", 0, json!({"type":"user"}));
+        let context = initial_context(Path::new("/x/sess_one/messages.jsonl"), &first).unwrap();
+        let (_, running) = translate_line(&first, &context, "generation", 0).unwrap();
+        for extra in [
+            json!({"turnId":"u1"}),
+            json!({"turnId":"u1","consentRound":"0"}),
+            json!({"consentRound":0}),
+            json!({"turnId":"u2","consentRound":0}),
+            json!({"turnId":"u1","executionId":"u2","consentRound":0}),
+        ] {
+            let mut payload = json!({"type":"pending_interaction","toolCallId":"call-1"});
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let pending = row("pending", 1, payload);
+            let (facts, _) = translate_line(&pending, &running, "generation", 1).unwrap();
+            assert_eq!(facts.len(), 2);
+            assert_eq!(facts[0]["kind"], "diagnostic");
+            assert_eq!(facts[1]["kind"], "lifecycle");
+            assert_eq!(facts[1]["payload"]["state"], "paused");
+        }
+    }
+
+    #[test]
+    fn legacy_pending_checkpoint_cannot_authorize_typed_closure() {
+        let first = row("u1", 0, json!({"type":"user"}));
+        let mut context = initial_context(Path::new("/x/sess_one/messages.jsonl"), &first).unwrap();
+        let legacy = format!(
+            "k2:{}:1:u1::0:{}:0:",
+            context.path_hash,
+            digest_key("call-1:1")
+        );
+        restore(&mut context, &legacy).unwrap();
+        let resolved = row(
+            "resolved",
+            1,
+            json!({"type":"interaction_resolved","toolCallId":"call-1","consentRound":1,"turnId":"u1"}),
+        );
+        let (facts, resumed) = translate_line(&resolved, &context, "generation", 1).unwrap();
+        assert_eq!(facts.len(), 2);
+        assert_eq!(facts[0]["kind"], "diagnostic");
+        assert_eq!(facts[1]["kind"], "lifecycle");
+        assert_eq!(facts[1]["payload"]["state"], "running");
+        assert!(resumed.pending_interactions.is_empty());
     }
 
     #[test]
@@ -1027,7 +1199,19 @@ mod tests {
             json!({"type":"tool_call","toolCallId":"call-1","toolName":"run_command","status":"denied"}),
         );
         let (facts, waiting) = translate_line(&denied, &running, "generation", 1).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0]["kind"], "tool");
         assert_eq!(facts[0]["payload"]["result"], "denied");
+        let operation = facts[0]["identity"]["operation_id"].clone();
+        let pending = row(
+            "pending",
+            1,
+            json!({"type":"pending_interaction","toolCallId":"call-1","consentRound":1,"turnId":"u1"}),
+        );
+        let (facts, waiting) = translate_line(&pending, &waiting, "generation", 2).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0]["kind"], "native_request");
+        assert_eq!(facts[0]["identity"]["operation_id"], operation);
         let mut restored = context.clone();
         restore(&mut restored, &checkpoint(&waiting)).unwrap();
         let result = row(
@@ -1038,7 +1222,11 @@ mod tests {
         let (facts, finished) = translate_line(&result, &restored, "generation", 2).unwrap();
         assert_eq!(facts[0]["payload"]["result"], "denied");
         assert_eq!(facts[0]["payload"]["category"], "shell");
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0]["kind"], "tool");
+        assert_eq!(facts[0]["identity"]["operation_id"], operation);
         assert!(finished.open_calls.is_empty());
+        assert_eq!(finished.pending_interactions, waiting.pending_interactions);
         let end = row("end", 3, json!({"type":"turn_end","stopReason":"end_turn"}));
         let (_, ended) = translate_line(&end, &waiting, "generation", 3).unwrap();
         let next_user = row("u2", 4, json!({"type":"user"}));

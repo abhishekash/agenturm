@@ -6649,6 +6649,7 @@ fn draw_home_request(frame: &mut Frame, detail: &mut RequestDetail, view: Reques
         RequestLiveStatus::Working => "Working · request closed",
         RequestLiveStatus::ForReview => "For review · request closed",
         RequestLiveStatus::Resolved => "Request closed",
+        RequestLiveStatus::ClosedUnobserved => "Request closed · decision unobserved",
     };
     let mut text = format!(
         "{}\n{}\n{}\n{}",

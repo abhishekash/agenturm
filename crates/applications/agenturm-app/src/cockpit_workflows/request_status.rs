@@ -4,6 +4,7 @@
 use super::{MAX_REQUESTS, event_position};
 use crate::HistoryReader;
 use agenturm_kernel::native_attention::{NativeAttentionKind, is_attention_event_id};
+use agenturm_kernel::native_review::NativeRequestState;
 use agenturm_kernel::retained_history::HistoryProjection;
 use agenturm_kernel::{
     ExtensionId, Observation, ObservationKind, ObservationPage, ObservationQuery, ReadSnapshot,
@@ -168,6 +169,7 @@ fn status_at_head(
 
     let mut resume: Option<(u64, String)> = None;
     let mut answer: Option<(u64, String)> = None;
+    let mut closure: Option<(u64, String)> = None;
     let mut terminal: Option<(u64, String, RequestLiveStatus)> = None;
     if let Some(at) = source_time {
         query.snapshot_id = Some(head);
@@ -207,6 +209,16 @@ fn status_at_head(
             {
                 answer = Some((position.0, row.event_id.clone()));
             }
+            if let ObservationKind::NativeRequest(closed) = &row.kind
+                && closed.state == NativeRequestState::Closed
+                && request.kind == Some(closed.request_kind)
+                && native_id.as_deref() == Some(closed.request_id.as_str())
+                && closure
+                    .as_ref()
+                    .is_none_or(|(at, id)| position > (*at, event_position(id)))
+            {
+                closure = Some((position.0, row.event_id.clone()));
+            }
             if let ObservationKind::Lifecycle { state, .. } = &row.kind {
                 let end = match state.as_str() {
                     "running" | "started" | "restored" => {
@@ -243,14 +255,23 @@ fn status_at_head(
     }
     if resume.as_ref().is_some_and(|(resumed_at, resumed_id)| {
         native_id.is_none()
-            || answer.as_ref().is_some_and(|(answered_at, answered_id)| {
-                (*resumed_at, event_position(resumed_id))
-                    > (*answered_at, event_position(answered_id))
-            })
+            || answer
+                .as_ref()
+                .or(closure.as_ref())
+                .is_some_and(|(closed_at, closed_id)| {
+                    (*resumed_at, event_position(resumed_id))
+                        > (*closed_at, event_position(closed_id))
+                })
     }) {
         return Some(RequestLiveStatus::Working);
     }
-    answer.is_some().then_some(RequestLiveStatus::Resolved)
+    if answer.is_some() {
+        Some(RequestLiveStatus::Resolved)
+    } else {
+        closure
+            .is_some()
+            .then_some(RequestLiveStatus::ClosedUnobserved)
+    }
 }
 
 fn exact_owner(row: &Observation, request: &RequestEntry) -> bool {

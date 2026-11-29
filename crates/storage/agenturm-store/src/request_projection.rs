@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use agenturm_kernel::native_review::NativeRequestKind;
+use agenturm_kernel::native_review::{NativeRequestKind, NativeRequestState};
 use agenturm_kernel::{Observation, ObservationKind, ObservationScope};
 
 use crate::WorkspaceAnchor;
@@ -39,7 +39,7 @@ pub fn pending_requests(rows: &[Observation]) -> Vec<ProjectedRequest> {
     });
 
     // Group typed waits by exact owner so a terminal turn event clears only that owner.
-    let mut typed = HashMap::new();
+    let mut typed = HashMap::<_, HashMap<&str, ProjectedRequest>>::new();
     let mut legacy = HashMap::new();
     for row in ordered {
         let Some(session) = row.identity.session_id.as_deref() else {
@@ -71,6 +71,17 @@ pub fn pending_requests(rows: &[Observation]) -> Vec<ProjectedRequest> {
         };
         match &row.kind {
             ObservationKind::NativeRequest(request) if turn.is_some() => {
+                if request.state == NativeRequestState::Closed {
+                    if let Some(waits) = typed.get_mut(&scope) {
+                        let id = request.request_id.as_str();
+                        if waits.get(id).is_some_and(|wait: &ProjectedRequest| {
+                            wait.kind == request.request_kind
+                        }) {
+                            waits.remove(id);
+                        }
+                    }
+                    continue;
+                }
                 let reason = match request.request_kind {
                     NativeRequestKind::Approval => "native_approval_request",
                     NativeRequestKind::UserInput => "native_user_input_request",
@@ -149,7 +160,7 @@ fn has_typed_companion(
     latest: &HashMap<(&str, &str), &Observation>,
 ) -> bool {
     exact_companion(row, "lifecycle", "native-request", latest).is_some_and(|sibling| {
-        matches!(&sibling.kind, ObservationKind::NativeRequest(request) if request.request_kind == kind)
+        matches!(&sibling.kind, ObservationKind::NativeRequest(request) if request.request_kind == kind && request.state == NativeRequestState::Requested)
     })
 }
 
@@ -206,7 +217,7 @@ pub fn event_position(event_id: &str) -> (&str, u64, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agenturm_kernel::native_review::{NativeRequest, NativeRequestState};
+    use agenturm_kernel::native_review::NativeRequest;
     use agenturm_kernel::permission::{
         PermissionDecision, PermissionDecisionKind, PermissionOrigin, PermissionScope,
     };
@@ -293,6 +304,32 @@ mod tests {
         assert_eq!(pending[0].request_id, Some("b".repeat(64)));
         rows.push(row(source, "end", 8, lifecycle("interrupted", None)));
         assert!(pending_requests(&rows).is_empty());
+    }
+
+    #[test]
+    fn matched_closure_without_a_decision_leaves_the_other_round_open() {
+        let source = "fixture.partial";
+        let a = row(
+            source,
+            "ask-a",
+            1,
+            request("a", NativeRequestKind::Approval),
+        );
+        let b = row(
+            source,
+            "ask-b",
+            1,
+            request("b", NativeRequestKind::Approval),
+        );
+        let ObservationKind::NativeRequest(mut closure) = request("a", NativeRequestKind::Approval)
+        else {
+            unreachable!()
+        };
+        closure.state = NativeRequestState::Closed;
+        let closed = row(source, "closed", 2, ObservationKind::NativeRequest(closure));
+        let pending = pending_requests(&[closed, a, b]);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].event_id, "ask-b");
     }
 
     #[test]

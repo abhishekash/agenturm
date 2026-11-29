@@ -10,6 +10,8 @@ use agenturm_protocol::permission::{
 const WAITING: &str = "c-6e1b";
 const RESUMED: &str = "c-77f3";
 const COMPLETED: &str = "c-139a";
+const CLOSED: &str = "c-368b";
+const CLOSURE_STAGE: &str = "observability=closed-without-decision";
 const APPROVAL_REQUEST: &str = "63daa832c89d5e71536d940ad156333ed54a3a0ea3450d741370a36a9dead094";
 const INPUT_REQUEST: &str = "4dbceb8ee2794b8a4af7f5907731ee9e6df7f8668c0c94775e4feda236691cbc";
 const COMMAND_OPERATION: &str = "o-e764";
@@ -135,8 +137,24 @@ pub fn poll(
     input: &str,
     cursor: Option<&str>,
 ) -> Result<(&'static str, Vec<ObservationRecord>), &'static str> {
+    if input == CLOSURE_STAGE && cursor == Some(WAITING) {
+        return Ok((
+            CLOSED,
+            vec![record(
+                "e-a48d",
+                240,
+                APPROVAL,
+                Some(COMMAND_OPERATION),
+                ObservationFact::NativeRequest(NativeRequest {
+                    request_id: APPROVAL_REQUEST.into(),
+                    request_kind: NativeRequestKind::Approval,
+                    state: NativeRequestState::Closed,
+                }),
+            )],
+        ));
+    }
     let (may_resume, may_complete, include_decision) = match input {
-        "observability=waiting" => (false, false, false),
+        "observability=waiting" | CLOSURE_STAGE => (false, false, false),
         "observability=resumed" => (true, false, true),
         "observability=resumed-without-decision" => (true, false, false),
         "observability=completed" => (true, true, true),
@@ -182,6 +200,32 @@ pub fn poll(
         Some(WAITING) => Ok((WAITING, Vec::new())),
         Some(RESUMED) => Ok((RESUMED, Vec::new())),
         Some(COMPLETED) => Ok((COMPLETED, Vec::new())),
+        Some(CLOSED) => Ok((CLOSED, Vec::new())),
         _ => Err("unexpected observability poll cursor"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matched_closure_emits_only_an_answerless_native_request() {
+        let (cursor, records) = poll(CLOSURE_STAGE, Some(WAITING)).unwrap();
+        assert_eq!(cursor, CLOSED);
+        let [closure] = records.as_slice() else {
+            panic!("expected exactly one closure fact");
+        };
+        let wire = serde_json::to_value(closure).unwrap();
+        assert_eq!(wire["kind"], "native_request");
+        assert_eq!(
+            wire["payload"],
+            serde_json::json!({
+                "request_id": APPROVAL_REQUEST,
+                "request_kind": "approval",
+                "state": "closed",
+            })
+        );
+        assert!(poll(CLOSURE_STAGE, Some(cursor)).unwrap().1.is_empty());
     }
 }
