@@ -1007,6 +1007,13 @@ mod tests {
         let (facts, running) = translate_line(&new_round, &waiting, "generation", 4).unwrap();
         assert_eq!(facts[1]["payload"]["state"], "running");
         assert!(running.pending_interactions.is_empty());
+        // The synthetic retained resolution names a call and round, but
+        // carries no actor, answer or grant scope.
+        assert!(
+            facts
+                .iter()
+                .all(|fact| fact["kind"] != "permission_decision")
+        );
     }
 
     #[test]
