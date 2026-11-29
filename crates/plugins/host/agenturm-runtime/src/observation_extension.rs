@@ -566,6 +566,7 @@ fn kind_name(kind: &ObservationKind) -> &'static str {
         ObservationKind::TraceSpan(_) => "trace-span",
         ObservationKind::InternalReview(_) => "internal-review",
         ObservationKind::NativeRequest(_) => "native-request",
+        ObservationKind::PermissionDecision(_) => "permission-decision",
         ObservationKind::TraceSpanSummary(_) => "trace-span-summary",
         ObservationKind::OtlpActivityLog(_) => "otlp-activity-log",
         ObservationKind::OtlpErrorLog(_) => "otlp-error-log",

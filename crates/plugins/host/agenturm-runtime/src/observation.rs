@@ -237,6 +237,16 @@ fn project_record(record: ObservationRecord, source_id: &str) -> Result<Option<R
             }
             ObservationKind::NativeRequest(request)
         }
+        ObservationFact::PermissionDecision(decision) => {
+            if identity.scope != ObservationScope::Session
+                || !decision.is_valid(identity.worker_id.as_deref())
+            {
+                return Err(RuntimeError::new(
+                    "source permission decision metadata is invalid",
+                ));
+            }
+            ObservationKind::PermissionDecision(decision)
+        }
         ObservationFact::SessionDiscovered(_) => {
             if record.revision != 0
                 || identity.scope != ObservationScope::Session
@@ -450,6 +460,26 @@ mod tests {
             let error = parse_source_batch(&batch.to_string(), "harness.codex").unwrap_err();
             assert!(!error.to_string().contains("private sentinel"));
         }
+    }
+
+    #[test]
+    fn permission_decisions_require_an_explicit_valid_scoped_payload() {
+        let mut batch = json!({"type":"batch","protocol":1,"source_id":"harness.codex","cursor":"permission",
+            "records":[{"event_id":"decision-1","revision":0,"kind":"permission_decision","time_ns":"42",
+                "identity":{"session_id":"session-a","worker_id":"worker-a","turn_id":"turn-a"},
+                "payload":{"request_id":"a".repeat(64),"decision":"allowed","capability":"write_files",
+                    "target":"./generated/","scope":"worker","origin":"user"}}]});
+        let decoded = parse_source_batch(&batch.to_string(), "harness.codex").unwrap();
+        let event = &decoded.observations[0];
+        assert!(matches!(event.kind, ObservationKind::PermissionDecision(_)));
+        assert_eq!(event.identity.worker_id.as_deref(), Some("worker-a"));
+
+        batch["records"][0]["identity"] = json!({"session_id":"session-a","turn_id":"turn-a"});
+        assert!(parse_source_batch(&batch.to_string(), "harness.codex").is_err());
+        batch["records"][0]["identity"] =
+            json!({"session_id":"session-a","worker_id":"worker-a","turn_id":"turn-a"});
+        batch["records"][0]["payload"]["decision"] = json!("succeeded");
+        assert!(parse_source_batch(&batch.to_string(), "harness.codex").is_err());
     }
 
     #[test]

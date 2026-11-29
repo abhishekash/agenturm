@@ -137,6 +137,7 @@ impl<'de> Deserialize<'de> for ObservationRecord {
             TraceSpan,
             InternalReview,
             NativeRequest,
+            PermissionDecision,
             SessionDiscovered,
             Lifecycle,
             Check,
@@ -171,6 +172,9 @@ impl<'de> Deserialize<'de> for ObservationRecord {
             }
             FactKind::NativeRequest => {
                 serde_json::from_str(payload).map(ObservationFact::NativeRequest)
+            }
+            FactKind::PermissionDecision => {
+                serde_json::from_str(payload).map(ObservationFact::PermissionDecision)
             }
             FactKind::SessionDiscovered => {
                 if !payload.trim_start().starts_with('{') {
@@ -253,6 +257,7 @@ pub enum ObservationFact {
     TraceSpan(TraceSpan),
     InternalReview(crate::native_review::InternalReview),
     NativeRequest(crate::native_review::NativeRequest),
+    PermissionDecision(crate::permission::PermissionDecision),
     SessionDiscovered(SessionDiscovered),
     Lifecycle(Lifecycle),
     Check(Check),

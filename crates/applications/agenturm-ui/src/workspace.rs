@@ -157,6 +157,7 @@ pub enum SessionView {
     Mcp,
     Tools,
     Review,
+    Permissions,
     Metrics,
     Usage,
     Traces,
@@ -4669,6 +4670,9 @@ fn pending_evidence_titles(selection: &HistorySelection) -> Option<(&'static str
         HistorySelection::Session(_, SessionView::Details) => {
             Some(("Session inspector", "Session details"))
         }
+        HistorySelection::Session(_, SessionView::Permissions) => {
+            Some(("Session inspector", "Permissions"))
+        }
         HistorySelection::All(WorkspaceView::Activity)
         | HistorySelection::Session(_, SessionView::Activity) => Some(("Activity", "Event detail")),
         HistorySelection::All(WorkspaceView::Findings) => Some(("Findings", "Evidence inspector")),
@@ -5143,6 +5147,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                         SessionView::Details => "details",
                         SessionView::Activity => "activity",
                         SessionView::Review => "review",
+                        SessionView::Permissions => "permissions",
                         SessionView::Metrics => "metrics",
                         SessionView::Usage => "usage",
                         SessionView::Traces => "traces",

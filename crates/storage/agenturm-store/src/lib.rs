@@ -172,6 +172,7 @@ pub enum ObservationKind {
     OtlpErrorLog(agenturm_kernel::telemetry_summary::OtlpErrorLog),
     InternalReview(agenturm_kernel::native_review::InternalReview),
     NativeRequest(agenturm_kernel::native_review::NativeRequest),
+    PermissionDecision(agenturm_kernel::permission::PermissionDecision),
     Lifecycle {
         state: String,
         reason_code: Option<String>,
@@ -360,6 +361,9 @@ impl ObservationBatch {
                     }
                     KernelObservationKind::NativeRequest(request) => {
                         ObservationKind::NativeRequest(request.clone())
+                    }
+                    KernelObservationKind::PermissionDecision(decision) => {
+                        ObservationKind::PermissionDecision(decision.clone())
                     }
                     KernelObservationKind::TraceSpanSummary(summary) => {
                         ObservationKind::TraceSpanSummary(summary.clone())
@@ -2345,6 +2349,9 @@ impl Store {
                     ObservationKind::NativeRequest(request) => {
                         KernelObservationKind::NativeRequest(request)
                     }
+                    ObservationKind::PermissionDecision(decision) => {
+                        KernelObservationKind::PermissionDecision(decision)
+                    }
                     ObservationKind::TraceSpanSummary(summary) => {
                         KernelObservationKind::TraceSpanSummary(summary)
                     }
@@ -2684,6 +2691,14 @@ fn validate_batch(batch: &ObservationBatch) -> Result<()> {
         {
             return Err(StoreError::Invalid(
                 "native requests require a session, turn and opaque request ID",
+            ));
+        }
+        if let ObservationKind::PermissionDecision(decision) = &observation.kind
+            && (observation.identity.scope != StoredScope::Session
+                || !decision.is_valid(observation.identity.worker_id.as_deref()))
+        {
+            return Err(StoreError::Invalid(
+                "permission decisions require valid session-scoped decision evidence",
             ));
         }
         if let ObservationKind::Activity { category } = &observation.kind

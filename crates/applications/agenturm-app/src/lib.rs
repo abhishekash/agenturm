@@ -2801,6 +2801,7 @@ fn load_workspace_history(
                 SessionView::Mcp => |ids| ids.mcp,
                 SessionView::Tools => |ids| ids.tools,
                 SessionView::Review => |ids| ids.review,
+                SessionView::Permissions => |ids| ids.permissions,
                 SessionView::Metrics => |ids| ids.overview,
                 SessionView::Usage => |ids| ids.usage,
                 SessionView::Traces => {
@@ -3306,7 +3307,7 @@ fn history_page_data(page: agenturm_kernel::ObservationPage) -> serde_json::Valu
                     "method":method.as_str(), "duration_ns":duration_ns.map(|nanos| nanos.to_string()),
                     "result":result,
                 }),
-                ObservationKind::TraceSpanSummary(_) | ObservationKind::OtlpActivityLog(_) | ObservationKind::OtlpErrorLog(_) | ObservationKind::InternalReview(_) | ObservationKind::NativeRequest(_) | ObservationKind::MetricPoint(_) | ObservationKind::MetricDescriptor(_) => serde_json::to_value(&row.kind)
+                ObservationKind::TraceSpanSummary(_) | ObservationKind::OtlpActivityLog(_) | ObservationKind::OtlpErrorLog(_) | ObservationKind::InternalReview(_) | ObservationKind::NativeRequest(_) | ObservationKind::PermissionDecision(_) | ObservationKind::MetricPoint(_) | ObservationKind::MetricDescriptor(_) => serde_json::to_value(&row.kind)
                     .expect("typed metric metadata serializes"),
                 ObservationKind::TraceSpan(span) => {
                     let mut evidence = serde_json::json!({
