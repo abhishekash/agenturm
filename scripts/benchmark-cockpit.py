@@ -157,16 +157,17 @@ def run(args, home, sandbox):
                 "return from prompt reader", args.roster_token, started
             )
             cockpit.drain()
-        started = cockpit.send(b"\r")
-        result["inspector_ready_ms"], _ = cockpit.expect(
-            "inspector", args.inspector_token, started
-        )
-        cockpit.drain()
-        started = cockpit.send(b"\x1b")
-        result["inspector_back_ms"], _ = cockpit.expect(
-            "return from inspector", args.roster_token, started
-        )
-        cockpit.drain()
+        if not args.roster_only:
+            started = cockpit.send(b"\r")
+            result["inspector_ready_ms"], _ = cockpit.expect(
+                "inspector", args.inspector_token, started
+            )
+            cockpit.drain()
+            started = cockpit.send(b"\x1b")
+            result["inspector_back_ms"], _ = cockpit.expect(
+                "return from inspector", args.roster_token, started
+            )
+            cockpit.drain()
         started = cockpit.send(b"q")
         if cockpit.process.wait(timeout=args.timeout) != 0:
             raise RuntimeError("cockpit quit failed")
@@ -190,6 +191,7 @@ def main():
                         help="send the second Esc required by the baseline prompt reader")
     parser.add_argument("--latest-prompt", help="known synthetic text on the selected live session")
     parser.add_argument("--older-prompt", help="known synthetic text on its previous prompt")
+    parser.add_argument("--roster-only", action="store_true", help="skip opening the inspector")
     parser.add_argument("--runs", type=int, default=12)
     parser.add_argument("--moves", type=int, default=15)
     parser.add_argument("--width", type=int, default=80)

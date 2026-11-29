@@ -418,6 +418,41 @@ impl AgentList {
         self.lost_selection
     }
 
+    /// Match the entire ordered page, not just whichever row is selected when
+    /// enrichment finishes. A newer SQLite commit or an older page cannot be
+    /// relabelled by a stale delivery, even with identical visible titles.
+    fn same_page(&self, incoming: &SessionCatalog) -> bool {
+        self.catalog.as_ref().is_some_and(|current| {
+            current.older == incoming.older
+                && current.sessions.len() == incoming.sessions.len()
+                && current.sessions.iter().zip(&incoming.sessions).all(|(a, b)| {
+                    a.harness_id == b.harness_id
+                        && a.session_id == b.session_id
+                        && a.snapshot_id == b.snapshot_id
+                        && a.review_version == b.review_version
+                })
+        })
+    }
+
+    fn enrich(&mut self, mut catalog: SessionCatalog) -> bool {
+        if !self.same_page(&catalog) {
+            return false;
+        }
+        let page = self.catalog.as_ref().expect("matching page exists");
+        for (current, enriched) in page.sessions.iter().zip(&mut catalog.sessions) {
+            // A local MarkReviewed can complete while metadata is being read.
+            // For the same evidence version it must not be undone by that read.
+            if current.reviewed {
+                enriched.reviewed = true;
+                enriched.review_status_known = true;
+            }
+        }
+        let show_more = self.show_more_selected;
+        self.update(catalog);
+        self.show_more_selected = show_more;
+        true
+    }
+
     /// Exact-agent or evidence-backed subtree membership, without time scope.
     fn in_identity_scope(&self, session: &RecordedSession) -> bool {
         match &self.session_scope {
