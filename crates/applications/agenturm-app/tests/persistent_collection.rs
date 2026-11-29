@@ -291,7 +291,7 @@ fn no_user_manager_falls_back_to_one_embedded_owner() {
     let db = fixture.db();
     fs::copy(
         fixture.0.join("sources.json"),
-        db.with_file_name("sources.json"),
+        db.with_file_name("live-sources.json"),
     )
     .unwrap();
     let start = |port: u16| {
@@ -387,7 +387,9 @@ fn watch_collects_with_no_cockpit_and_retains_receipts_across_restart() {
     let mut second = Cockpit::launch(fixture.command());
     for reader in [&mut first, &mut second] {
         reader.wait_for("service-fixture session");
-        reader.wait_for("Recorded trace");
+        // A cell diff can position the cursor across the space in this label.
+        reader.wait_for("Recorded");
+        reader.wait_for("trace");
     }
     let calls = wait_until(|| {
         let calls = fs::read_to_string(fixture.0.join("systemctl.calls")).unwrap();

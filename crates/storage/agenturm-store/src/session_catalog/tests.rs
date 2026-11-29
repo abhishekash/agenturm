@@ -442,6 +442,19 @@ fn post_append_catalog_matches_aggregate_with_bounded_work() {
     let archive = reader.query_sessions(&SessionQuery::latest(200)).unwrap();
     assert_eq!(version(&reader.connection), 28);
     assert_eq!(archive.sessions.len(), 200);
+    let recent_archive = reader
+        .recent_sessions_during_catalog_build()
+        .unwrap()
+        .unwrap();
+    assert!(!recent_archive.sessions.is_empty() && recent_archive.sessions.len() <= 16);
+    assert_eq!(recent_archive.snapshot_id, archive.snapshot_id);
+    assert!(recent_archive.next_before.is_none());
+    for row in &recent_archive.sessions {
+        assert!(
+            archive.sessions.contains(row),
+            "recent rows must include their full retained version and facts"
+        );
+    }
     let mut writer = Store::open(fixture.db()).unwrap();
     assert!(!backfill::is_ready(&writer.connection).unwrap());
     assert!(
@@ -453,7 +466,12 @@ fn post_append_catalog_matches_aggregate_with_bounded_work() {
         archive
     );
     assert!(!ROSTER_WORK.get().0);
+    assert_eq!(
+        reader.recent_sessions_during_catalog_build().unwrap(),
+        Some(recent_archive)
+    );
     assert_eq!(finish_build(&mut writer, 137).0, 24_000);
+    assert_eq!(reader.recent_sessions_during_catalog_build().unwrap(), None);
     assert_eq!(
         reader.query_sessions(&SessionQuery::latest(200)).unwrap(),
         archive
