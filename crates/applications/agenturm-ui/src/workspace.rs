@@ -228,6 +228,7 @@ impl TimeScope {
 
 pub enum WorkspaceRequest {
     Sessions(Option<SessionCursor>),
+    SessionsIfChanged,
     MarkReviewed(RecordedSession),
     Work(WorkCommand),
     MetricHistory(Box<agenturm_kernel::retained_history::MetricHistoryQuery>),
@@ -241,6 +242,7 @@ pub enum WorkspaceRequest {
 
 pub enum WorkspaceResponse {
     Sessions(SessionCatalog),
+    SessionsUnchanged,
     ReviewSaved,
     Work(WorkResult),
     MetricHistory(agenturm_kernel::retained_history::MetricHistoryPage),
@@ -1307,11 +1309,12 @@ impl Workspace {
             return false;
         }
         self.refresh_after = now + REFRESH_INTERVAL;
-        self.request(
-            sender,
-            WorkspaceRequest::Sessions(None),
-            Change::RefreshSessions,
-        );
+        let request = if raised_at.is_none() && self.readers.is_some() {
+            WorkspaceRequest::SessionsIfChanged
+        } else {
+            WorkspaceRequest::Sessions(None)
+        };
+        self.request(sender, request, Change::RefreshSessions);
         self.roster_wake_at = raised_at.filter(|_| timings);
         true
     }
@@ -1482,6 +1485,7 @@ impl Workspace {
                 self.browsing_older = false;
                 self.newer_sessions.clear();
             }
+            Ok(WorkspaceResponse::SessionsUnchanged) => {}
             Err(error) => self.message = Some(error),
             _ => self.message = Some("History reader returned an unexpected response".into()),
         }

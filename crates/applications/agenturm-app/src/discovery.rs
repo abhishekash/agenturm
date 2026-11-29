@@ -91,6 +91,8 @@ impl DiscoveryCoverage {
 pub(crate) struct FollowSchedule {
     epoch: u64,
     selected: BTreeMap<PathBuf, u64>,
+    transcripts: BTreeMap<PathBuf, TranscriptStamp>,
+    pending_changes: BTreeMap<PathBuf, u64>,
     reviews: BTreeMap<PathBuf, HeaderStamp>,
 }
 
@@ -102,11 +104,19 @@ struct HeaderStamp {
     review: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TranscriptStamp {
+    modified: SystemTime,
+    len: u64,
+    file: Option<open_transcripts::FileIdentity>,
+}
+
 #[derive(Debug)]
 struct Candidate {
     path: PathBuf,
     modified: SystemTime,
     open: bool,
+    stamp: Option<TranscriptStamp>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -534,6 +544,7 @@ impl FollowDiscovery {
         capacity: usize,
     ) -> Result<(Vec<super::CollectionSourceInput>, DiscoveryCoverage), String> {
         let mut openings = Vec::new();
+        let mut changed = Vec::new();
         let mut catch_up = Vec::new();
         let mut coverage = DiscoveryCoverage {
             handles_partial: open.partial,
@@ -541,6 +552,8 @@ impl FollowDiscovery {
         };
         let mut next_reviews = BTreeMap::new();
         let mut available = BTreeSet::new();
+        let mut transcripts = BTreeMap::new();
+        let mut pending_changes = schedule.pending_changes.clone();
         for (kind, plugin, root, shape) in self.targets() {
             let candidates = match shape {
                 SourceShape::SqliteFile => regular_database(root).map(|paths| {
@@ -551,6 +564,7 @@ impl FollowDiscovery {
                             path,
                             modified: SystemTime::UNIX_EPOCH,
                             open: false,
+                            stamp: None,
                         })
                         .collect()
                 }),
@@ -570,6 +584,20 @@ impl FollowDiscovery {
             }
             .map_err(|error| format!("scan {kind} sessions failed: {error}"))?;
             let mut candidates = candidates;
+            for candidate in &mut candidates {
+                if let Some(stamp) = candidate.stamp.take() {
+                    if schedule
+                        .transcripts
+                        .get(&candidate.path)
+                        .is_some_and(|previous| previous != &stamp)
+                    {
+                        pending_changes
+                            .entry(candidate.path.clone())
+                            .or_insert(schedule.epoch);
+                    }
+                    transcripts.insert(candidate.path.clone(), stamp);
+                }
+            }
             candidates.sort_unstable_by(|left, right| {
                 let key = |item: &Candidate| {
                     (
@@ -582,8 +610,13 @@ impl FollowDiscovery {
             available.extend(candidates.iter().map(|candidate| candidate.path.clone()));
             let (opened, historical): (Vec<_>, Vec<_>) =
                 candidates.into_iter().partition(|candidate| candidate.open);
+            let (mut updated, historical): (Vec<_>, Vec<_>) = historical
+                .into_iter()
+                .partition(|candidate| pending_changes.contains_key(&candidate.path));
+            updated.sort_by_key(|candidate| pending_changes[&candidate.path]);
             coverage.open_found += opened.len();
             openings.push((kind, plugin, opened.into_iter()));
+            changed.push((kind, plugin, updated.into_iter()));
             catch_up.push((
                 kind,
                 plugin,
@@ -594,10 +627,12 @@ impl FollowDiscovery {
         if !openings.is_empty() {
             let first = (schedule.epoch % openings.len() as u64) as usize;
             openings.rotate_left(first);
+            changed.rotate_left(first);
             catch_up.rotate_left(first);
         }
         allocate(&mut openings, capacity, &mut sources)?;
         coverage.open_selected = sources.len();
+        allocate(&mut changed, capacity, &mut sources)?;
         allocate(&mut catch_up, capacity, &mut sources)?;
         coverage.selected = sources.len();
         // Reserved built-in review slots never displace an ordinary harness.
@@ -636,6 +671,12 @@ impl FollowDiscovery {
                 .selected
                 .insert(source.source_root.clone(), schedule.epoch);
         }
+        pending_changes.retain(|path, _| transcripts.contains_key(path));
+        for source in &sources {
+            pending_changes.remove(&source.source_root);
+        }
+        schedule.transcripts = transcripts;
+        schedule.pending_changes = pending_changes;
         schedule.reviews = next_reviews;
         Ok((sources, coverage))
     }
@@ -821,6 +862,11 @@ impl TranscriptScan<'_> {
                 path,
                 modified,
                 open,
+                stamp: Some(TranscriptStamp {
+                    modified,
+                    len: metadata.len(),
+                    file,
+                }),
             });
         }
         Ok(candidates)
@@ -1180,6 +1226,54 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn changed_transcripts_use_available_slots_before_historical_rotation() {
+        let directory =
+            env::temp_dir().join(format!("agenturm-discover-changes-{}", std::process::id()));
+        let pi = directory.join("pi");
+        fs::create_dir_all(&pi).unwrap();
+        let paths = (0..16)
+            .map(|slot| {
+                let path = pi.join(format!("{slot:02}.jsonl"));
+                fs::write(&path, "{}\n").unwrap();
+                path
+            })
+            .collect::<BTreeSet<_>>();
+        let selection = FollowDiscovery {
+            targets: vec![],
+            codex_root: directory.join("codex"),
+            pi_root: pi,
+            claude_root: None,
+            kiro_root: None,
+            opencode_db: None,
+            sessions_per_harness: 4,
+        };
+        let mut schedule = FollowSchedule::default();
+        let open = Default::default();
+        assert_eq!(
+            selection.select(&mut schedule, &open, 16).unwrap().0.len(),
+            4
+        );
+        for path in &paths {
+            fs::write(path, "{}\n{}\n").unwrap();
+        }
+        let mut changed = BTreeSet::new();
+        for _ in 0..2 {
+            let (selected, _) = selection.select(&mut schedule, &open, 8).unwrap();
+            assert_eq!(selected.len(), 8);
+            changed.extend(selected.into_iter().map(|source| source.source_root));
+        }
+        assert_eq!(
+            changed, paths,
+            "queued changes must survive a discovery pass"
+        );
+        assert_eq!(
+            selection.select(&mut schedule, &open, 16).unwrap().0.len(),
+            4
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn follow_keeps_old_open_sessions_and_rotates_around_review_files_and_capacity() {
         let directory =
