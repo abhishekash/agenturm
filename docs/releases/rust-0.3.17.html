@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agenturm Rust 0.3.17</title>
+<style>
+:root{color-scheme:light dark;--bg:#f8f9fb;--fg:#20212a;--panel:#e9ebf2;--accent:#5940aa}
+@media(prefers-color-scheme:dark){:root{--bg:#15141a;--fg:#eeeaf4;--panel:#25212e;--accent:#c5adff}}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.65 system-ui,sans-serif}main{max-width:820px;margin:auto;padding:clamp(20px,5vw,64px)}h1{font-size:clamp(30px,6vw,46px);line-height:1.15}h2{line-height:1.3;margin-top:2em}p,li{overflow-wrap:anywhere}pre{background:var(--panel);padding:18px;border-radius:10px;overflow:auto;font-size:14px}a{color:var(--accent)}
+</style>
+<main>
+<h1>Agenturm Rust 0.3.17</h1>
+<h2>Cockpit and prompts</h2>
+<p>Open the cockpit to select recent sessions while older history loads. The collector builds a session index in the background and prioritizes changed transcripts. Idle refreshes reuse the existing roster.</p>
+<p>On Linux, press P on a session or open its Prompts tab to read the latest verified local prompt. Use [ and ] for adjacent prompts. Live discovery now finds sessions omitted by an old archive source list. Prompt text opens directly, including after a previous private-content revocation. Tool payloads keep their separate permissions.</p>
+<p>The command center highlights sessions that need attention. When a matching user service is installed, it can collect native sessions and OTLP telemetry while the cockpit is closed.</p>
+<h2>Upgrade</h2>
+<p>Quit older Agenturm processes and stop older collectors before starting 0.3.17. The first writer upgrades history to schema 30. Older versions cannot open the upgraded database.</p>
+<p>For custom embedded collection, copy your existing sources.json to live-sources.json beside history.sqlite. Explicit archive reads continue using sources.json, and managed collectors use the configuration in their service unit.</p>
+<p>Native downloads are available for Linux x86-64 and ARM64 with glibc 2.39 or newer, and for Apple Silicon with macOS 13 or newer. Each archive includes a separate SHA-256 checksum file.</p>
+</main>
+</html>
