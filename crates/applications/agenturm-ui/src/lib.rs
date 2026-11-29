@@ -55,8 +55,9 @@ pub use workbench::{
 
 pub use workspace::{
     HistorySelection, McpSearchScope, NativeSessionContext, ProjectOrigin, RecordedSession,
-    ReviewVersion, SessionCatalog, SessionCursor, SessionView, WorkspaceRequest, WorkspaceResponse,
-    WorkspaceView, run_workspace, run_workspace_with_roster_signal, run_workspace_with_stop,
+    ReviewVersion, RosterWakeSignal, SessionCatalog, SessionCursor, SessionView, WorkspaceRequest,
+    WorkspaceResponse, WorkspaceView, run_workspace, run_workspace_with_roster_signal,
+    run_workspace_with_stop,
 };
 
 use agenturm_kernel::ReadSnapshot;

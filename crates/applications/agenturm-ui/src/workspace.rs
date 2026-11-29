@@ -872,6 +872,26 @@ fn plain_code(code: KeyCode) -> event::KeyEvent {
 
 const CACHE_LIMIT: usize = 4;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+/// A durable change is coalesced until the active roster can read it.
+#[derive(Default)]
+pub struct RosterWakeSignal(Mutex<Option<Instant>>);
+
+impl RosterWakeSignal {
+    pub fn raise(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(Instant::now);
+    }
+
+    fn take(&self) -> Option<Instant> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
 const INITIAL_EMPTY_SESSIONS_RETRY: Duration = Duration::from_millis(1200);
 
 #[derive(Default)]
@@ -4356,8 +4376,11 @@ pub fn run_workspace_with_stop(
 pub fn run_workspace_with_roster_signal(
     mut load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
     stop: Arc<AtomicBool>,
-    roster_changed: Option<Arc<AtomicBool>>,
+    roster_changed: Option<Arc<RosterWakeSignal>>,
 ) -> io::Result<()> {
+    // Timing is opt-in and never writes over the terminal's alternate screen.
+    let timings = std::env::var_os("AGENTURM_TIMINGS").is_some()
+        && !std::io::IsTerminal::is_terminal(&std::io::stderr());
     let review_preferences = review_visibility::path();
     let include_reviews = review_preferences
         .as_deref()
@@ -4422,12 +4445,13 @@ pub fn run_workspace_with_roster_signal(
                     dirty = true;
                 }
                 if let Ok(result) = results.try_recv() {
-                    let completes_roster_wake = roster_wake_at.is_some()
-                        && matches!(workspace.pending, Some(Change::RefreshSessions));
-                    workspace.finish(result);
-                    if completes_roster_wake {
-                        roster_wake_render_at = roster_wake_at.take();
+                    if matches!(workspace.pending, Some(Change::RefreshSessions)) {
+                        let wake = roster_wake_at.take();
+                        if matches!(&result, Ok(WorkspaceResponse::Sessions(_))) {
+                            roster_wake_render_at = wake;
+                        }
                     }
+                    workspace.finish(result);
                     if workspace.pending.is_none() {
                         workspace.start_deferred_prompt_read(&request);
                     }
@@ -4448,13 +4472,9 @@ pub fn run_workspace_with_roster_signal(
                     && !workspace.browsing_older
                     && !workspace.agents.paused;
                 if roster_active
-                    && roster_changed
-                        .as_ref()
-                        .is_some_and(|wake| wake.swap(false, Ordering::AcqRel))
+                    && let Some(raised_at) = roster_changed.as_ref().and_then(|wake| wake.take())
                 {
-                    // The collector owns the durable receipt timestamp. This
-                    // local marker measures wake-consumption through redraw.
-                    roster_wake_at = Some(Instant::now());
+                    roster_wake_at = timings.then_some(raised_at);
                     workspace.refresh_after = Instant::now() + REFRESH_INTERVAL;
                     workspace.request(
                         &request,
@@ -5298,11 +5318,13 @@ mod tests {
 
     #[test]
     fn durable_roster_wakes_coalesce_until_the_next_roster_read() {
-        let wake = AtomicBool::new(false);
-        wake.store(true, Ordering::Release);
-        wake.store(true, Ordering::Release);
-        assert!(wake.swap(false, Ordering::AcqRel));
-        assert!(!wake.swap(false, Ordering::AcqRel));
+        let wake = RosterWakeSignal::default();
+        wake.raise();
+        let first = *wake.0.lock().unwrap();
+        wake.raise();
+        assert_eq!(wake.take(), first);
+        assert!(first.is_some());
+        assert!(wake.take().is_none());
     }
 
     use ratatui::{Terminal, backend::TestBackend};

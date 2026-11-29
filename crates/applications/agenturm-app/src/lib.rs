@@ -1823,7 +1823,7 @@ pub fn execute_cockpit_with_extensions(
     let mut store = None;
     let ui_stop = Arc::new(AtomicBool::new(false));
     let loader_stop = Arc::clone(&ui_stop);
-    let roster_changed = Arc::new(AtomicBool::new(false));
+    let roster_changed = Arc::new(agenturm_ui::RosterWakeSignal::default());
     let loader_roster_changed = Arc::clone(&roster_changed);
     let mut shared_history_watch = None;
     agenturm_ui::run_workspace_with_roster_signal(
@@ -1844,10 +1844,10 @@ pub fn execute_cockpit_with_extensions(
                     let wake = Arc::clone(&loader_roster_changed);
                     if let Some(watch) =
                         history_change_watch::HistoryChangeWatch::start(&startup.db, move || {
-                            wake.store(true, Ordering::Release);
+                            wake.raise();
                         })
                     {
-                        shared_history_watch.insert(watch);
+                        let _ = shared_history_watch.insert(watch);
                     }
                 }
             }
@@ -1895,11 +1895,10 @@ pub fn execute_inspect_ui(options: &InspectOptions) -> Result<(), String> {
     let db = options.db.clone();
     let ui_stop = Arc::new(AtomicBool::new(false));
     let loader_stop = Arc::clone(&ui_stop);
-    let roster_changed = Arc::new(AtomicBool::new(false));
+    let roster_changed = Arc::new(agenturm_ui::RosterWakeSignal::default());
     let wake = Arc::clone(&roster_changed);
-    let _shared_history_watch = history_change_watch::HistoryChangeWatch::start(&db, move || {
-        wake.store(true, Ordering::Release);
-    });
+    let _shared_history_watch =
+        history_change_watch::HistoryChangeWatch::start(&db, move || wake.raise());
     agenturm_ui::run_workspace_with_roster_signal(
         move |request| {
             let native_sources = matches!(request, WorkspaceRequest::Sessions(_))

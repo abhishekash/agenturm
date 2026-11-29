@@ -108,7 +108,7 @@ impl ActiveCollector {
         stop: Arc<AtomicBool>,
         initial_report: CollectionReport,
         timings: StartupTimings,
-        roster_changed: Arc<AtomicBool>,
+        roster_changed: Arc<agenturm_ui::RosterWakeSignal>,
     ) -> Result<Self, String> {
         let worker_stop = Arc::clone(&stop);
         let first_refresh_ms = Arc::new(AtomicU64::new(u64::MAX));
@@ -206,7 +206,7 @@ impl ActiveCollector {
                                             &observations,
                                         )
                                     },
-                                    &worker_roster_changed,
+                                    || worker_roster_changed.raise(),
                                 );
                                 let result = result.map(|_| ());
                                 let _ = reply.send(result);
@@ -228,11 +228,7 @@ impl ActiveCollector {
                     if collector.take_history_changed() {
                         // The snapshot ID advances only after durable history
                         // has been admitted and read from the store.
-                        worker_roster_changed.store(true, Ordering::Release);
-                        eprintln!(
-                            "agenturm timing: collector_refresh_to_roster_wake_ms={}",
-                            refresh_started.elapsed().as_millis()
-                        );
+                        worker_roster_changed.raise();
                     }
                     if first_refresh {
                         worker_first_refresh_ms.store(
@@ -310,18 +306,12 @@ impl ActiveCollector {
 
 fn commit_trace_and_wake(
     commit: impl FnOnce() -> Result<usize, String>,
-    roster_changed: &AtomicBool,
+    on_commit: impl FnOnce(),
 ) -> Result<usize, String> {
-    let commit_started = Instant::now();
     let inserted = commit()?;
     if inserted > 0 {
-        // The commit closure returns only after its transaction is durable.
-        // Raise the roster wake before acknowledging the receiver.
-        roster_changed.store(true, Ordering::Release);
-        eprintln!(
-            "agenturm timing: otlp_commit_and_roster_wake_ms={}",
-            commit_started.elapsed().as_millis()
-        );
+        // Wake the roster only after a durable commit and before acknowledging.
+        on_commit();
     }
     Ok(inserted)
 }
@@ -391,12 +381,12 @@ impl Drop for ActiveCollector {
 }
 
 pub(super) fn prepare_cockpit_store(db: Option<&Path>) -> Result<CockpitStartup, String> {
-    prepare_cockpit_store_with_roster_signal(db, Arc::new(AtomicBool::new(false)))
+    prepare_cockpit_store_with_roster_signal(db, Arc::new(agenturm_ui::RosterWakeSignal::default()))
 }
 
 pub(super) fn prepare_cockpit_store_with_roster_signal(
     db: Option<&Path>,
-    roster_changed: Arc<AtomicBool>,
+    roster_changed: Arc<agenturm_ui::RosterWakeSignal>,
 ) -> Result<CockpitStartup, String> {
     if let Some(db) = db {
         return Ok(CockpitStartup {
@@ -590,31 +580,27 @@ mod tests {
 
     #[test]
     fn durable_trace_receipt_wakes_roster_only_after_commit() {
-        let wake = AtomicBool::new(false);
-        let mut durable = false;
+        let durable = std::cell::Cell::new(false);
         let inserted = commit_trace_and_wake(
             || {
-                durable = true;
+                durable.set(true);
                 Ok(1)
             },
-            &wake,
+            || assert!(durable.get(), "wake is raised only after commit returns"),
         )
         .unwrap();
-
-        assert!(durable, "wake is raised only after commit returns");
         assert_eq!(inserted, 1);
-        assert!(wake.swap(false, Ordering::AcqRel));
-        assert!(!wake.swap(false, Ordering::AcqRel));
 
-        assert_eq!(commit_trace_and_wake(|| Ok(0), &wake), Ok(0));
-        assert!(
-            !wake.swap(false, Ordering::AcqRel),
-            "duplicate does not wake"
+        assert_eq!(
+            commit_trace_and_wake(|| Ok(0), || panic!("duplicate woke the roster")),
+            Ok(0)
         );
-        assert!(commit_trace_and_wake(|| Err("commit failed".into()), &wake).is_err());
         assert!(
-            !wake.swap(false, Ordering::AcqRel),
-            "failed write does not wake"
+            commit_trace_and_wake(
+                || Err("commit failed".into()),
+                || panic!("failed write woke the roster"),
+            )
+            .is_err()
         );
     }
 
