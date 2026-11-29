@@ -364,6 +364,7 @@ dependencies = [
  "ratatui",
  "rustix",
  "serde_json",
+ "time",
  "unicode-width",
 ]
 

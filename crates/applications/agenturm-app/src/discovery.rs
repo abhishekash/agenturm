@@ -39,6 +39,43 @@ pub(crate) struct SourceAuthority {
     pub(crate) follow: Option<FollowDiscovery>,
     pub(crate) sources: Vec<AuthorizedSource>,
     pub(crate) codex_home: Option<PathBuf>,
+    pub(crate) provider_display_names: BTreeMap<String, Box<str>>,
+}
+
+impl SourceAuthority {
+    /// Presentation only: join the catalog to exact configured source IDs, never
+    /// to a session ID, an event-supplied name, or a source namespace alone.
+    pub(super) fn label_sessions(&self, sessions: &mut [agenturm_ui::RecordedSession]) {
+        if self.provider_display_names.is_empty() {
+            return;
+        }
+        let explicit = self
+            .sources
+            .iter()
+            .map(|source| (source.source_id.as_str(), source.plugin_id.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        let recovered = self.follow.as_ref().map_or_else(Vec::new, |follow| {
+            let wanted = sessions
+                .iter()
+                .filter(|row| !explicit.contains_key(row.harness_id.as_str()))
+                .map(|row| row.harness_id.clone())
+                .collect();
+            follow
+                .authorize_retained_sources(&wanted)
+                .unwrap_or_default()
+        });
+        let recovered = recovered
+            .iter()
+            .map(|source| (source.source_id.as_str(), source.plugin_id.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        for row in sessions {
+            row.provider_display_name = explicit
+                .get(row.harness_id.as_str())
+                .or_else(|| recovered.get(row.harness_id.as_str()))
+                .and_then(|plugin| self.provider_display_names.get(*plugin))
+                .cloned();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

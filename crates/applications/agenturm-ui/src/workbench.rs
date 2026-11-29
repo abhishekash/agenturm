@@ -1,7 +1,7 @@
 //! Keyboard-first lists and editors for actions owned by the application.
 
 use super::*;
-use crate::workspace::{RecordedSession, ReviewVersion};
+use crate::workspace::{RecordedSession, ReviewVersion, command_center};
 use agenturm_kernel::ReadSnapshot;
 use agenturm_kernel::workflow_alerts::WorkflowAlertPage;
 use agenturm_kernel::workflow_notifications::{
@@ -2204,6 +2204,7 @@ impl Workbench {
         area: Rect,
         pending: bool,
         status: Option<&str>,
+        labels: &command_center::CatalogLabels,
     ) {
         if area.height < MIN_HEIGHT || area.width < MIN_WIDTH {
             frame.render_widget(
@@ -2740,28 +2741,7 @@ impl Workbench {
                 "Enter mark seen · ↑↓ select · Esc back",
                 items
                     .iter()
-                    .map(|item| {
-                        format!(
-                            "{} · worker {} · turn {}",
-                            if item.seen {
-                                "Pending · seen"
-                            } else {
-                                "Pending"
-                            },
-                            item.owner
-                                .worker
-                                .as_deref()
-                                .map(visible_text)
-                                .as_deref()
-                                .unwrap_or("session"),
-                            item.owner
-                                .turn
-                                .as_deref()
-                                .map(visible_text)
-                                .as_deref()
-                                .unwrap_or("unscoped"),
-                        )
-                    })
+                    .map(|item| request_summary(item, labels))
                     .collect(),
                 items.get(selected).map(request_details).unwrap_or_default(),
                 "No eligible pending requests",
@@ -2782,17 +2762,7 @@ impl Workbench {
                 },
                 items
                     .iter()
-                    .map(|item| {
-                        format!(
-                            "{}  {}",
-                            if item.seen {
-                                "Pending · seen"
-                            } else {
-                                "Pending"
-                            },
-                            item.owner.session
-                        )
-                    })
+                    .map(|item| request_summary(item, labels))
                     .collect(),
                 items.get(selected).map(request_details).unwrap_or_default(),
                 "No pending requests in loaded history",
@@ -2979,6 +2949,13 @@ fn handoff_details(handoff: &HandoffEntry) -> Vec<Line<'static>> {
             .map(|line| Line::from(visible_text(line))),
     );
     lines
+}
+
+fn request_summary(request: &RequestEntry, labels: &command_center::CatalogLabels) -> String {
+    let action = command_center::request_label(&request.reason);
+    let owner = labels.request_context(&request.owner);
+    let seen = if request.seen { " · seen" } else { "" };
+    format!("{action} · {owner}{seen}")
 }
 
 fn request_details(request: &RequestEntry) -> Vec<Line<'static>> {
@@ -3238,7 +3215,15 @@ mod tests {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| work.draw(frame, frame.area(), false, status))
+            .draw(|frame| {
+                work.draw(
+                    frame,
+                    frame.area(),
+                    false,
+                    status,
+                    &command_center::CatalogLabels::default(),
+                )
+            })
             .unwrap();
         terminal.backend().to_string()
     }

@@ -437,6 +437,7 @@ mod tests {
         let mut session = RecordedSession {
             harness_id: source.as_str().into(),
             session_id: "selected".into(),
+            provider_display_name: None,
             task_title: None,
             native_context: None,
             project_path: None,

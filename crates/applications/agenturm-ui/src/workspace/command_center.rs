@@ -2,7 +2,7 @@
 use super::navigation::{self, Pointer, Target};
 use super::*;
 use ratatui::widgets::HighlightSpacing;
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
 const FILTERS: [Filter; 6] = [
     Filter::All,
@@ -48,10 +48,16 @@ pub(super) fn project(row: &RecordedSession) -> &str {
 }
 
 pub(super) fn provider(row: &RecordedSession) -> &str {
-    // Presentation fallback only: the leading source family names the adapter,
-    // and a per-file or variant suffix does not change the human label. Nothing
-    // here routes or selects evidence.
-    let source = source_family(&row.harness_id);
+    row.provider_display_name
+        .as_deref()
+        .filter(|label| usable_name(row, label))
+        .map_or_else(|| legacy_provider_label(&row.harness_id), str::trim)
+}
+
+fn legacy_provider_label(source: &str) -> &'static str {
+    // These legacy aliases are for presentation only; in particular, they
+    // do not establish a configured source binding or grant handoff authority.
+    let source = source_family(source);
     let family = source.strip_prefix("harness.").unwrap_or(source);
     let root = family.split('.').next().unwrap_or(family);
     match root {
@@ -60,49 +66,68 @@ pub(super) fn provider(row: &RecordedSession) -> &str {
         "pi" => "Pi",
         "kiro" => "Kiro",
         "opencode" => "OpenCode",
-        other => other,
+        _ => "Agent",
+    }
+}
+
+fn usable_name(row: &RecordedSession, text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty()
+        && !text.chars().any(char::is_control)
+        && !(matches!(text.len(), 32 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit()))
+        && !looks_like_uuid(text)
+        && ![
+            Some(row.harness_id.as_str()),
+            Some(row.session_id.as_str()),
+            row.worker_id.as_deref(),
+            row.turn_id.as_deref(),
+            row.parent_session_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|key| text == key)
+}
+
+fn looks_like_uuid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(position, byte)| {
+            if matches!(position, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn fallback_name(provider: &str, worker: bool) -> String {
+    match (provider, worker) {
+        ("Agent", true) => "Worker".into(),
+        (_, true) => format!("{provider} worker"),
+        (_, false) => format!("{provider} session"),
     }
 }
 
 pub(super) fn name(row: &RecordedSession) -> std::borrow::Cow<'_, str> {
-    if let Some(title) = row
-        .task_title
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        return title.into();
-    }
-    if let Some(nickname) = row
+    let nickname = row
         .native_context
         .as_deref()
-        .and_then(|context| context.agent_name.as_deref())
-        .filter(|value| !value.trim().is_empty())
+        .and_then(|c| c.agent_name.as_deref());
+    if let Some(title) = [row.task_title.as_deref(), nickname]
+        .into_iter()
+        .flatten()
+        .find(|text| usable_name(row, text))
     {
-        return nickname.into();
+        return title.trim().into();
     }
-    // Never render a literal "Name unavailable". Derive the most specific
-    // human context the record actually has: provider, role and project.
     let provider = provider(row);
-    let provider = if provider.trim().is_empty() {
-        "Agent"
-    } else {
-        provider.trim()
-    };
-    let mut label = if row
-        .worker_id
-        .as_deref()
-        .is_some_and(|worker| !worker.trim().is_empty())
-    {
-        format!("{provider} worker")
-    } else {
-        format!("{provider} session")
-    };
+    let mut label = fallback_name(provider, row.worker_id.is_some());
     if let Some(role) = row
         .native_context
         .as_deref()
         .and_then(|context| context.agent_role.as_deref())
         .filter(|value| {
-            !value.trim().is_empty()
+            usable_name(row, value)
                 && *value != provider
                 && !(row.worker_id.is_some() && value.eq_ignore_ascii_case("worker"))
         })
@@ -128,8 +153,10 @@ fn supporting_parts(
     duplicate: bool,
 ) -> impl Iterator<Item = &str> {
     let context = row.native_context.as_deref();
-    let title = row.task_title.as_deref().filter(|v| !v.trim().is_empty());
-    let agent = context.and_then(|c| c.agent_name.as_deref());
+    let title = row.task_title.as_deref().filter(|v| usable_name(row, v));
+    let agent = context
+        .and_then(|c| c.agent_name.as_deref())
+        .filter(|v| usable_name(row, v));
     let has_name = title.is_some() || agent.is_some_and(|v| !v.trim().is_empty());
     [
         agent.filter(|v| !v.is_empty() && title.is_some_and(|title| title != *v)),
@@ -139,7 +166,7 @@ fn supporting_parts(
         duplicate.then_some("Same name"),
         context
             .and_then(|c| c.agent_role.as_deref())
-            .filter(|v| has_name && !v.is_empty()),
+            .filter(|v| has_name && usable_name(row, v)),
         (has_name && grouping != Grouping::Project && row.project_origin.is_some()).then(|| {
             let path = project(row);
             std::path::Path::new(path)
@@ -165,15 +192,40 @@ pub(super) fn group(row: &RecordedSession, grouping: Grouping) -> &str {
     }
 }
 
+type OwnerKey = (String, String, Option<String>);
+
+fn owner_key(row: &RecordedSession) -> OwnerKey {
+    (
+        row.harness_id.clone(),
+        row.session_id.clone(),
+        row.worker_id.clone(),
+    )
+}
+
 /// Catalog-wide presentation facts, independent of which tasks are visible.
 #[derive(Default)]
-pub(super) struct CatalogLabels {
+pub(crate) struct CatalogLabels {
     projects: HashMap<String, String>,
+    names: BTreeMap<OwnerKey, String>,
+    providers: HashMap<String, String>,
+    // Keep assigned numbers even if a row is temporarily outside the catalog page.
+    numbers: BTreeMap<String, BTreeMap<OwnerKey, usize>>,
+    history: Option<(Option<String>, Option<agenturm_kernel::ReadIncarnation>)>,
     mixed_providers: bool,
 }
 
 impl CatalogLabels {
-    pub(super) fn new(sessions: &[RecordedSession]) -> Self {
+    pub(super) fn update(&mut self, sessions: &[RecordedSession]) {
+        if let Some(first) = sessions.first() {
+            let history = (
+                first.history_identity.clone(),
+                first.snapshot_id.incarnation(),
+            );
+            if self.history.as_ref() != Some(&history) {
+                self.numbers.clear();
+                self.history = Some(history);
+            }
+        }
         let paths: BTreeSet<_> = sessions.iter().map(project).collect();
         let mut suffix_counts = HashMap::new();
         for &path in &paths {
@@ -209,15 +261,131 @@ impl CatalogLabels {
                 (path.to_owned(), label.unwrap_or_else(|| visible_text(path)))
             })
             .collect();
-        let mixed_providers = sessions.first().is_some_and(|first| {
+        self.projects = projects;
+        self.mixed_providers = sessions.first().is_some_and(|first| {
             let first = provider(first);
             sessions.iter().any(|row| provider(row) != first)
         });
-        Self {
-            projects,
-            mixed_providers,
+        self.providers = sessions
+            .iter()
+            .map(|row| (row.harness_id.clone(), provider(row).into()))
+            .collect();
+
+        let rows: BTreeMap<_, _> = sessions.iter().map(|row| (owner_key(row), row)).collect();
+        self.names = rows
+            .iter()
+            .map(|(key, row)| {
+                let child_name = row.display_name();
+                let parent = row
+                    .parent_session_id
+                    .as_ref()
+                    .filter(|parent| {
+                        *parent != &row.session_id
+                            && row.relationship_kind == Some(RelationshipKind::Delegated)
+                    })
+                    .and_then(|parent| rows.get(&(key.0.clone(), parent.clone(), None)));
+                let name = parent.map_or_else(
+                    || child_name.to_string(),
+                    |parent| format!("{} › {child_name}", parent.display_name()),
+                );
+                (key.clone(), name)
+            })
+            .collect();
+        add_distinguishing_labels(&mut self.names, |key| {
+            let row = rows[key];
+            row.project_origin
+                .and_then(|_| self.projects.get(project(row)).cloned())
+        });
+        add_distinguishing_labels(&mut self.names, |key| {
+            recorded_time(rows[key].updated_at_unix_ns)
+        });
+        for (label, keys) in label_groups(&self.names) {
+            if keys.len() > 1 || self.numbers.contains_key(&label) {
+                let numbers = self.numbers.entry(label).or_default();
+                for key in keys {
+                    let next = numbers.len() + 1;
+                    let number = numbers.entry(key.clone()).or_insert(next);
+                    let kind = if key.2.is_some() { "Worker" } else { "Session" };
+                    self.names
+                        .get_mut(&key)
+                        .expect("group contains an owner label")
+                        .push_str(&format!(" · {kind} {number}"));
+                }
+            }
         }
     }
+
+    pub(super) fn session_name<'a>(
+        &'a self,
+        row: &'a RecordedSession,
+    ) -> std::borrow::Cow<'a, str> {
+        self.names
+            .get(&owner_key(row))
+            .map_or_else(|| row.display_name(), |name| name.as_str().into())
+    }
+
+    pub(crate) fn request_context(&self, owner: &WorkAnchor) -> String {
+        let provider = self
+            .providers
+            .get(&owner.source)
+            .map_or_else(|| legacy_provider_label(&owner.source), String::as_str);
+        let key = (
+            owner.source.clone(),
+            owner.session.clone(),
+            owner.worker.clone(),
+        );
+        self.names.get(&key).map_or_else(
+            || fallback_name(provider, owner.worker.is_some()),
+            |name| format!("{provider} · {name}"),
+        )
+    }
+}
+
+fn label_groups(names: &BTreeMap<OwnerKey, String>) -> BTreeMap<String, Vec<OwnerKey>> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for (key, label) in names {
+        groups
+            .entry(label.to_lowercase())
+            .or_default()
+            .push(key.clone());
+    }
+    groups
+}
+
+fn add_distinguishing_labels(
+    names: &mut BTreeMap<OwnerKey, String>,
+    suffix: impl Fn(&OwnerKey) -> Option<String>,
+) {
+    for (_, keys) in label_groups(names)
+        .into_iter()
+        .filter(|(_, keys)| keys.len() > 1)
+    {
+        let parts = keys.iter().map(&suffix).collect::<Vec<_>>();
+        if parts.iter().skip(1).any(|value| value != &parts[0]) {
+            for (key, part) in keys.into_iter().zip(parts) {
+                if let Some(part) = part {
+                    names
+                        .get_mut(&key)
+                        .expect("group contains an owner label")
+                        .push_str(&format!(" · {part}"));
+                }
+            }
+        }
+    }
+}
+
+fn recorded_time(nanos: u64) -> Option<String> {
+    if nanos == 0 {
+        return None;
+    }
+    let timestamp = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos)).ok()?;
+    Some(format!(
+        "{} {:02}:{:02}:{:02} UTC",
+        timestamp.date(),
+        timestamp.hour(),
+        timestamp.minute(),
+        timestamp.second()
+    ))
 }
 
 #[derive(Default)]
@@ -568,7 +736,7 @@ pub(super) fn attention_context(row: &RecordedSession) -> Option<String> {
     Some(labels.join(" · "))
 }
 
-fn request_label(reason: &str) -> String {
+pub(crate) fn request_label(reason: &str) -> String {
     if is_approval_reason(reason) || reason == "approval" {
         "Approval requested".into()
     } else if is_input_reason(reason) || reason == "input" || reason == "user_input" {
@@ -938,6 +1106,7 @@ fn draw_with_window(
             detail_session,
             detail_empty,
             agents.show_more_selected,
+            &agents.catalog_labels,
         );
     }
     let loaded = agents
@@ -1034,7 +1203,10 @@ fn task_row(
         " "
     };
     let indent = "  ".repeat(item.depth.min(4));
-    let text = format!("{indent}{marker} {}", visible_text(&name(row)));
+    let text = format!(
+        "{indent}{marker} {}",
+        visible_text(&agents.catalog_labels.session_name(row))
+    );
     let mut title = vec![Line::styled(
         roster_cell(&text, task_width),
         theme::foreground(theme::palette().text),
@@ -1123,6 +1295,7 @@ fn draw_task_detail(
     session: Option<&RecordedSession>,
     empty_state: Option<&str>,
     show_more: bool,
+    labels: &CatalogLabels,
 ) {
     let Some(session) = session else {
         let text = if show_more {
@@ -1149,7 +1322,7 @@ fn draw_task_detail(
     frame.render_widget(block, area);
     let [summary, actions] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(4)]).areas(inner);
-    let title = visible_text(&name(session));
+    let title = visible_text(&labels.session_name(session));
     let mut lines = preview_lines(&title, summary.width, 2)
         .into_iter()
         .map(|line| {

@@ -1737,6 +1737,7 @@ mod tests {
         RecordedSession {
             harness_id: source.into(),
             session_id: id.into(),
+            provider_display_name: None,
             worker_id: None,
             task_title: None,
             native_context: None,

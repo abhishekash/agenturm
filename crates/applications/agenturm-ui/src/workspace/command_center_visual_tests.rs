@@ -16,6 +16,7 @@ fn task(id: &str, title: &str, state: &str, project: &str, minutes: u64) -> Reco
         .as_nanos() as u64;
     RecordedSession {
         harness_id: "harness.codex".into(),
+        provider_display_name: None,
         session_id: id.into(),
         worker_id: None,
         task_title: Some(title.into()),
@@ -952,7 +953,7 @@ fn command_center_attention_fixture_keeps_same_named_workers_distinct_on_refresh
     assert_eq!(first.display_name(), second.display_name());
     assert_eq!(first.provider_label(), second.provider_label());
     assert_ne!(first.parent_session_id, second.parent_session_id);
-    let first = &first.pending_requests[0];
+    let first = first.pending_requests[0].clone();
     let second = second.pending_requests[0].clone();
     assert_ne!(first.owner.source, second.owner.source);
     assert_ne!(first.owner.session, second.owner.session);
@@ -965,6 +966,14 @@ fn command_center_attention_fixture_keeps_same_named_workers_distinct_on_refresh
         ..AgentList::default()
     };
     agents.update(catalog.clone());
+    assert_eq!(
+        agents.catalog_labels.request_context(&first.owner),
+        "Kiro · Release notes › Changelog"
+    );
+    assert_eq!(
+        agents.catalog_labels.request_context(&second.owner),
+        "Kiro · Upgrade notes › Changelog"
+    );
     let key = (second.owner.source.clone(), second.owner.session.clone());
     agents.apply_filters(Some(&key));
     assert_eq!(
@@ -979,12 +988,95 @@ fn command_center_attention_fixture_keeps_same_named_workers_distinct_on_refresh
         .find(|row| row.session_id == first_session)
         .unwrap();
     first_worker.updated_at_unix_ns = second.timestamp + 1;
+    first_worker.task_title = Some("History".into());
     catalog.sessions.reverse();
     assert!(!agents.update(catalog));
     assert_ne!(agents.selection.selected(), selected_before);
     assert_eq!(
         agents.current().unwrap().pending_requests.as_slice(),
-        &[second]
+        std::slice::from_ref(&second)
+    );
+    assert_eq!(
+        agents.catalog_labels.request_context(&first.owner),
+        "Kiro · Release notes › History"
+    );
+    assert_eq!(
+        agents.catalog_labels.request_context(&second.owner),
+        "Kiro · Upgrade notes › Changelog"
+    );
+}
+
+#[test]
+fn command_center_labels_keep_tied_worker_numbers_when_reordered_or_paged() {
+    let mut catalog = attention_fixture(AttentionVariant::SameNamedWorkers).catalog;
+    catalog.sessions.retain(|row| row.worker_id.is_some());
+    for row in &mut catalog.sessions {
+        row.parent_session_id = None;
+        row.updated_at_unix_ns = 0;
+    }
+    let context = |agents: &AgentList, row: &RecordedSession| {
+        agents
+            .catalog_labels
+            .request_context(&row.pending_requests[0].owner)
+    };
+    let mut agents = AgentList::default();
+    agents.update(catalog.clone());
+    let [a, b] = catalog.sessions.as_slice() else {
+        panic!("two workers")
+    };
+    let a_label = context(&agents, a);
+    let b_label = context(&agents, b);
+    assert_ne!(a_label, b_label);
+    for label in [&a_label, &b_label] {
+        assert!(label.starts_with("Kiro · Changelog · Worker "), "{label}");
+    }
+    let mut single_page = catalog.clone();
+    single_page.sessions.remove(0);
+    agents.update(single_page);
+    assert_eq!(context(&agents, b), b_label);
+    let (a, b) = (a.clone(), b.clone());
+    catalog.sessions.reverse();
+    agents.update(catalog);
+    assert_eq!(context(&agents, &a), a_label);
+    assert_eq!(context(&agents, &b), b_label);
+}
+
+#[test]
+fn command_center_labels_enrich_only_the_exact_owner_and_reject_machine_names() {
+    let mut catalog = attention_fixture(AttentionVariant::Base).catalog;
+    let owner = catalog.sessions[0].pending_requests[0].owner.clone();
+    let mut labels = command_center::CatalogLabels::default();
+    assert_eq!(labels.request_context(&owner), "Codex session");
+    let billing = &mut catalog.sessions[0];
+    let title = billing.task_title.take();
+    billing.native_context = Some(Box::new(NativeSessionContext {
+        agent_name: Some("e5e8bc96-7dce-4ee0-8ec4-668811b47f75".into()),
+        ..NativeSessionContext::default()
+    }));
+    let mut different_owner = owner.clone();
+    different_owner.source = "fixture.61c2".into();
+    let mut different_row = billing.clone();
+    different_row.harness_id.clone_from(&different_owner.source);
+    different_row.task_title = Some("Another task".into());
+    different_row.provider_display_name = Some("Independent Reader".into());
+    labels.update(std::slice::from_ref(billing));
+    assert_eq!(
+        labels.request_context(&owner),
+        "Codex · Codex session · billing"
+    );
+    assert_eq!(labels.request_context(&different_owner), "Agent session");
+    billing.task_title = title;
+    catalog.sessions.push(different_row);
+    labels.update(&catalog.sessions);
+    assert_eq!(labels.request_context(&owner), "Codex · Invoice rounding");
+    assert_eq!(
+        labels.request_context(&different_owner),
+        "Independent Reader · Another task"
+    );
+    different_owner.worker = Some("x-ca23".into());
+    assert_eq!(
+        labels.request_context(&different_owner),
+        "Independent Reader worker"
     );
 }
 

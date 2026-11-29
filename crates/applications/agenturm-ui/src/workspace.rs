@@ -17,7 +17,7 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod analytics;
-mod command_center;
+pub(super) mod command_center;
 #[cfg(test)]
 #[path = "workspace/command_center_visual_tests.rs"]
 mod command_center_visual_tests;
@@ -35,6 +35,8 @@ use prompt::PromptScreen;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordedSession {
     pub harness_id: String,
+    /// Human provider name from the configured source binding, for display only.
+    pub provider_display_name: Option<Box<str>>,
     pub session_id: String,
     /// Exact worker identity when the recorded lifecycle names one.
     pub worker_id: Option<String>,
@@ -65,8 +67,8 @@ impl RecordedSession {
         command_center::name(self)
     }
 
-    /// Human provider label derived from the recorded source family. This is a
-    /// presentation fallback, never a routing decision.
+    /// Human provider label from registration or the legacy presentation aliases.
+    /// Never use it to select a source or authorize a handoff.
     pub fn provider_label(&self) -> &str {
         command_center::provider(self)
     }
@@ -444,7 +446,7 @@ impl AgentList {
                 }
             }
         }
-        self.catalog_labels = command_center::CatalogLabels::new(&catalog.sessions);
+        self.catalog_labels.update(&catalog.sessions);
         self.catalog = Some(catalog);
         self.apply_filters(identity.as_ref());
         self.lost_selection
@@ -5308,6 +5310,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             area,
             workspace.pending.is_some(),
             workspace.message.as_deref(),
+            &workspace.agents.catalog_labels,
         );
         return;
     }
@@ -6011,6 +6014,7 @@ mod tests {
     ) -> RecordedSession {
         RecordedSession {
             harness_id: source.into(),
+            provider_display_name: None,
             session_id: id.into(),
             worker_id: None,
             task_title: None,

@@ -406,6 +406,8 @@ struct AdapterCatalogFile {
 #[serde(deny_unknown_fields)]
 struct AdapterCatalogEntry {
     plugin_id: String,
+    #[serde(default)]
+    display_name: Option<Box<str>>,
     adapter: PathBuf,
     sha256: String,
     protocol: u32,
@@ -419,6 +421,7 @@ struct AdapterCatalogEntry {
 #[derive(Debug)]
 struct ValidatedAdapter {
     adapter: PathBuf,
+    display_name: Option<Box<str>>,
     sha256: String,
     features: Vec<String>,
     observation_format: ObservationFormat,
@@ -2244,6 +2247,7 @@ fn basic_recorded_session(
     RecordedSession {
         harness_id: session.harness_id.as_str().to_owned(),
         session_id: session.session_id.clone(),
+        provider_display_name: None,
         project_origin: None,
         project_path: None,
         task_title: None,
@@ -2373,6 +2377,9 @@ fn enrich_session_catalog(
             }
         }
         Err(_) => append_roster_notice(catalog, "Pending request status unavailable".into()),
+    }
+    if let Some(authority) = source_authority {
+        authority.label_sessions(&mut catalog.sessions);
     }
     let mut titles = session_titles::load(store, db, page);
     let mut activity = session_titles::last_activity(store, page);
@@ -4394,6 +4401,10 @@ fn validate_collection_config(
         _ => unreachable!("collection config version was validated"),
     };
 
+    let provider_display_names = catalog
+        .iter()
+        .filter_map(|(id, adapter)| Some((id.clone(), adapter.display_name.clone()?)))
+        .collect();
     let (sources, follow) = match config.follow {
         Some(mut selection) => {
             selection.validate_catalog_targets(&catalog)?;
@@ -4448,6 +4459,7 @@ fn validate_collection_config(
         sources,
         follow,
         host_capture,
+        provider_display_names,
     })
 }
 
@@ -4592,6 +4604,13 @@ fn decode_adapter_catalog(
     for mut plugin in catalog.plugins {
         ExtensionId::parse(plugin.plugin_id.clone())
             .map_err(|_| "plugin catalog contains an invalid plugin ID".to_owned())?;
+        if plugin
+            .display_name
+            .as_deref()
+            .is_some_and(|name| !valid_provider_display_name(name))
+        {
+            return Err(format!("invalid display_name for {}", plugin.plugin_id));
+        }
         if plugin.protocol != 1 {
             return Err(format!(
                 "unsupported plugin protocol for {}",
@@ -4646,6 +4665,7 @@ fn decode_adapter_catalog(
             .map_err(|_| format!("adapter artifact hash mismatch for {}", plugin.plugin_id))?;
         let adapter = ValidatedAdapter {
             adapter: plugin.adapter,
+            display_name: plugin.display_name,
             sha256: plugin.sha256,
             features: plugin.features,
             observation_format,
@@ -4656,6 +4676,20 @@ fn decode_adapter_catalog(
         }
     }
     Ok(plugins)
+}
+
+fn valid_provider_display_name(value: &str) -> bool {
+    const MAX_BYTES: usize = 128;
+    !value.trim().is_empty()
+        && value.len() <= MAX_BYTES
+        && !value.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                )
+        })
 }
 
 fn valid_config_path(path: &std::path::Path) -> bool {
@@ -4772,6 +4806,7 @@ fn canonicalize_with_missing_suffix(path: &std::path::Path) -> Result<PathBuf, S
 
 #[derive(Debug)]
 struct ValidatedCollectionConfig {
+    provider_display_names: BTreeMap<String, Box<str>>,
     plugin_host: PathBuf,
     sources: Vec<ConfiguredSource>,
     follow: Option<FollowSources>,
@@ -5019,6 +5054,143 @@ pub fn render(command: Command) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_display_names_are_bounded_printable_text() {
+        assert!(valid_provider_display_name("Independent Reader"));
+        assert!(valid_provider_display_name("Lecteur indépendant"));
+        assert!(valid_provider_display_name(&"é".repeat(64)));
+        assert!(!valid_provider_display_name(&"é".repeat(65)));
+        for invalid in [
+            "",
+            "  ",
+            "Reader\nName",
+            "Reader\x1b[0m",
+            "Reader\u{202e}Name",
+            "\u{200b}",
+        ] {
+            assert!(!valid_provider_display_name(invalid), "{invalid:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_registered_provider_label_reaches_session_catalog() {
+        use serde_json::json;
+        use std::fs;
+
+        let (Ok(host), Ok(adapter)) = (
+            std::env::var("AGENTURM_RUNTIME_PLUGIN_HOST"),
+            std::env::var("AGENTURM_RUNTIME_STANDALONE_ADAPTER"),
+        ) else {
+            eprintln!(
+                "skipping standalone label test: set plugin host and standalone adapter paths"
+            );
+            return;
+        };
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "agenturm-provider-label-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let config = root.join("sources.json");
+        let catalog = root.join("plugins.json");
+        let db = root.join("agenturm.sqlite");
+        let hash = std::process::Command::new("sha256sum")
+            .arg(&adapter)
+            .output()
+            .unwrap();
+        assert!(hash.status.success());
+        let digest = std::str::from_utf8(&hash.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        let plugin = "fixture.standalone-harness";
+        let display_name = "Independent Reader";
+        let mut registration = json!({
+            "version": 1,
+            "plugins": [{
+                "plugin_id": plugin,
+                "display_name": display_name,
+                "adapter": adapter,
+                "sha256": digest,
+                "protocol": 1,
+                "features": ["source-adapter/1", "configured-root/1"],
+                "observation_format": "agenturm-observations/1",
+            }],
+        });
+        fs::write(&catalog, serde_json::to_vec(&registration).unwrap()).unwrap();
+        let sources = ["reader.fixture", "reader.fixture.other"].map(|source_id| {
+            let path = root.join(source_id);
+            fs::write(&path, "tokens=42\n").unwrap();
+            json!({"plugin_id": plugin, "source_root": path, "source_id": source_id})
+        });
+        let mut collection = json!({
+            "version": 2,
+            "plugin_host": host,
+            "plugin_catalog": "plugins.json",
+            "sources": sources,
+        });
+        fs::write(&config, serde_json::to_vec(&collection).unwrap()).unwrap();
+        let report = execute_collect(&ConfiguredCollectOptions {
+            config: config.clone(),
+            db: db.clone(),
+            watch_interval: None,
+        })
+        .unwrap();
+        assert!(!report.has_failures(), "{}", report.summary);
+
+        let store = Store::open_read_only(&db).unwrap();
+        let read_catalog = || {
+            let authority = native_session_context::sources_from_config(&config).unwrap();
+            load_session_catalog_with_sources(&store, &db, None, Some(&authority)).unwrap()
+        };
+        let registered = read_catalog();
+        assert_eq!(registered.sessions.len(), 2);
+        assert!(
+            registered
+                .sessions
+                .iter()
+                .all(|row| row.provider_label() == display_name)
+        );
+
+        // Retain the second source's history, but remove its catalog binding.
+        collection["sources"].as_array_mut().unwrap().pop();
+        fs::write(&config, serde_json::to_vec(&collection).unwrap()).unwrap();
+        let labeled = read_catalog();
+        assert_eq!(labeled.sessions.len(), 2);
+        for row in &labeled.sessions {
+            assert_eq!(row.session_id, "standalone-session");
+            match row.harness_id.as_str() {
+                "reader.fixture" => {
+                    assert_eq!(row.provider_display_name.as_deref(), Some(display_name));
+                    assert_eq!(row.provider_label(), display_name);
+                }
+                "reader.fixture.other" => assert!(row.provider_display_name.is_none()),
+                other => panic!("unexpected source: {other}"),
+            }
+        }
+        registration["plugins"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("display_name");
+        fs::write(&catalog, serde_json::to_vec(&registration).unwrap()).unwrap();
+        let legacy = read_catalog();
+        assert_eq!(legacy.sessions.len(), 2);
+        assert!(
+            legacy
+                .sessions
+                .iter()
+                .all(|row| row.provider_display_name.is_none())
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn roster_is_selectable_before_optional_source_metadata_is_resolved() {
@@ -5325,6 +5497,7 @@ mod tests {
             observation_format: ObservationFormat::default(),
         };
         let config = ValidatedCollectionConfig {
+            provider_display_names: BTreeMap::new(),
             plugin_host: root.join("plugin-host"),
             sources: vec![source],
             host_capture: None,
@@ -6426,6 +6599,7 @@ mod tests {
         let id = ExtensionId::parse(&source.source_id).unwrap();
         let plugin_id = source.plugin_id.clone();
         let mut config = ValidatedCollectionConfig {
+            provider_display_names: BTreeMap::new(),
             plugin_host: root.join("plugin-host"),
             sources: Vec::new(),
             host_capture: None,
@@ -6434,6 +6608,7 @@ mod tests {
                 catalog: BTreeMap::from([(
                     plugin_id.clone(),
                     ValidatedAdapter {
+                        display_name: None,
                         adapter: root.join("adapter"),
                         sha256: "a".repeat(64),
                         features: vec!["source-adapter/1".into()],

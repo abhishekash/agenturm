@@ -289,7 +289,7 @@ fn install(options: &InstallOptions) -> Result<String, String> {
     let _lock = lock_catalog(&root, true)?;
     let artifacts = private_directory(&root, OsStr::new(ARTIFACTS))?;
     let mut plugins = existing_plugins(&root, &artifacts)?;
-    let new_entry = catalog_entry(
+    let mut new_entry = catalog_entry(
         &manifest.plugin_id,
         &manifest.sha256,
         &manifest.features,
@@ -299,6 +299,7 @@ fn install(options: &InstallOptions) -> Result<String, String> {
         .iter_mut()
         .find(|entry| entry.plugin_id == manifest.plugin_id)
     {
+        new_entry.display_name = existing.display_name.clone();
         if existing == &new_entry {
             // Check the input even on an exact retry. The previously installed
             // bytes alone do not prove the newly supplied package.
@@ -590,12 +591,14 @@ fn existing_plugins(root: &File, artifacts: &File) -> Result<Vec<ManagedEntry>, 
         {
             return Err("Managed adapter catalog contains an external artifact".into());
         }
-        entries.push(catalog_entry(
+        let mut managed = catalog_entry(
             &plugin,
             &entry.sha256,
             &entry.features,
             &entry.observation_format.to_string(),
-        ));
+        );
+        managed.display_name = entry.display_name;
+        entries.push(managed);
     }
     Ok(entries)
 }
@@ -603,6 +606,8 @@ fn existing_plugins(root: &File, artifacts: &File) -> Result<Vec<ManagedEntry>, 
 #[derive(serde::Serialize, PartialEq, Eq)]
 struct ManagedEntry {
     plugin_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_name: Option<Box<str>>,
     adapter: String,
     sha256: String,
     protocol: u32,
@@ -613,6 +618,7 @@ struct ManagedEntry {
 fn catalog_entry(plugin_id: &str, sha256: &str, features: &[String], format: &str) -> ManagedEntry {
     ManagedEntry {
         plugin_id: plugin_id.into(),
+        display_name: None,
         adapter: format!("{ARTIFACTS}/{sha256}"),
         sha256: sha256.into(),
         protocol: 1,
