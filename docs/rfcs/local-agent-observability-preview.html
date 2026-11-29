@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agenturm · Cockpit design reference</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --page: #101416; --canvas: #182022; --surface: #1d2729;
+    --line: #344244; --text: #e7ece6; --muted: #a4b1ad;
+    --brand: #8bd8c4; --selected: #c0e5d9; --ink: #142c29; --wait: #f3c176;
+    --mono: "IBM Plex Mono", "DejaVu Sans Mono", Consolas, monospace;
+    --sans: "Inter", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--text); background: var(--page); font: 15px/1.45 var(--sans); }
+  main { max-width: 1340px; padding: clamp(18px, 3vw, 46px); margin: 0 auto; }
+  h1, h2, h3, p { margin: 0; }
+  h1 { font-size: clamp(20px, 2.1vw, 28px); font-weight: 590; letter-spacing: -.03em; }
+  button, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  button:focus-visible, select:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+  .sheet-head, .replay { display: flex; gap: 16px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+  .sheet-head { padding-bottom: 16px; }
+  .preset { font-size: 13px; color: var(--muted); }
+  select, .controls button { padding: 6px 10px; border: 1px solid var(--line); background: var(--surface); border-radius: 3px; }
+  select { margin-left: 5px; font-family: var(--mono); color: var(--text); }
+  .stage { background: #111819; padding: 1px; }
+  .terminal {
+    --row: 1.5em; margin: 0 auto; background: var(--canvas);
+    font: 16px/1.5 var(--mono); display: flex; flex-direction: column;
+    overflow: hidden; outline: 1px solid var(--line);
+  }
+  .terminal:focus-visible { outline: 1px solid var(--brand); }
+  .top, .keys { display: flex; align-items: center; gap: 2ch; flex: 0 0 var(--row); padding: 0 1ch; }
+  .top { background: var(--surface); }
+  .name { color: var(--brand); }
+  .crumb, .quiet, .time { color: var(--muted); }
+  .clock { margin-left: auto; color: var(--muted); }
+  .clock strong { color: var(--brand); font-weight: 500; }
+  #content { min-height: 0; flex: 1; overflow: auto; }
+  .split { display: grid; grid-template-columns: minmax(0, 65fr) minmax(0, 55fr); min-height: 100%; }
+  .queue { min-width: 0; }
+  .terminal section + section { margin-top: var(--row); }
+  .terminal h2, .terminal h3 { font: bold 1em/1.5 var(--mono); }
+  .section-title { padding: 0 1ch; }
+  .action-title { color: var(--wait); }
+  .item { width: 100%; display: block; padding: 0 1ch 0 2ch; text-align: left; color: var(--text); background: transparent; border: 0; }
+  .item .main-line { display: flex; gap: 2ch; justify-content: space-between; }
+  .clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .second { display: block; color: var(--muted); }
+  .item .time { flex-shrink: 0; }
+  .item:hover, .key:hover { background: var(--line); }
+  .item.current { color: var(--ink); background: var(--selected); position: relative; }
+  .item.current::before { content: "›"; position: absolute; left: .5ch; }
+  .item.current .second, .item.current .time { color: #2e504a; }
+  .item b { font-weight: 650; }
+  .preview { border-left: 1px solid var(--line); padding: 0 2ch 1ch; min-width: 0; }
+  .context { color: var(--muted); }
+  .summary { padding-top: var(--row); }
+  .facts { display: grid; grid-template-columns: 10ch minmax(0, 1fr); margin: var(--row) 0 0; }
+  dt { color: var(--muted); }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  .command { color: var(--text); font-weight: bold; }
+  .action { color: var(--wait); }
+  .good { color: var(--brand); }
+  .keys { background: var(--surface); gap: 1ch; flex-wrap: wrap; }
+  .key { padding: 0; border: 0; background: transparent; color: var(--muted); white-space: nowrap; }
+  .key b { color: var(--text); margin-right: .55ch; }
+  .move { color: var(--muted); white-space: nowrap; }
+  .move .key { color: var(--text); font-weight: bold; }
+  .compact .long-label { display: none; }
+  .detail { padding: 0 2ch var(--row); max-width: 90ch; }
+  .detail-head { margin-bottom: var(--row); }
+  .detail .facts { margin-top: 0; }
+  .evidence-title { margin-top: var(--row) !important; }
+  .event-row { padding-right: 1ch; }
+  .event-row time { display: inline-block; min-width: 7ch; }
+  .compact .preview { display: none; }
+  .compact .split { display: block; }
+  .compact .detail { padding-left: 1ch; padding-right: 1ch; }
+  .compact .detail-head { margin-bottom: 0; }
+  .replay { margin-top: 20px; align-items: flex-start; }
+  .replay h2 { font-size: 15px; font-weight: 600; }
+  .replay p { color: var(--muted); font-size: 13px; max-width: 64ch; margin-top: 3px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 7px; }
+  .controls button { font-size: 13px; }
+  .controls button:disabled { opacity: .55; cursor: default; }
+  @media (max-width: 600px) { main { padding: 14px 8px; } .sheet-head { gap: 5px; } }
+</style>
+</head>
+<body>
+<main>
+  <header class="sheet-head">
+    <h1>Cockpit design reference</h1>
+    <label class="preset">Terminal size
+      <select id="size"><option value="auto">Auto</option><option value="120">120 × 32</option><option value="80">80 × 24</option><option value="60">60 × 18</option></select>
+    </label>
+  </header>
+  <div class="stage">
+    <div class="terminal" id="terminal" tabindex="0" role="region" aria-label="Interactive Agenturm terminal preview">
+      <header class="top"><b class="name">Agenturm</b><span class="crumb" id="crumb"></span><span class="clock"><strong>Live</strong> · <time id="clock"></time></span></header>
+      <div id="content"></div>
+      <nav class="keys" id="keys" aria-label="Terminal actions"></nav>
+    </div>
+  </div>
+  <section class="replay" aria-label="Synthetic source replay">
+    <div><h2>Synthetic source replay</h2>
+      <p>This design fixture supplies the command, permission decision and linked tool result.</p>
+      <p id="replay-state" aria-live="polite"></p>
+    </div>
+    <div class="controls"><button id="advance">Replay native answer</button><button id="reset">Restart replay</button></div>
+  </section>
+</main>
+<script>
+"use strict";
+
+// This local reference replays synthetic events. Keys are internal fixture handles.
+const sessions = {
+  billing: { title: "Invoice rounding", project: "billing", provider: "Codex", minute: 32 },
+  release: { title: "Release notes", project: "cli", provider: "Kiro", worker: "Changelog", minute: 35 },
+  routes: { title: "Route cleanup", project: "web", provider: "Pi", minute: 30 },
+  guide: { title: "Install guide", project: "docs", provider: "Claude Code", minute: 34 }
+};
+const observations = {
+  ask: ["14:32", "Requested shell access", "Codex requested permission to run cargo test -p billing.", "Command", "cargo test -p billing"],
+  allow: ["14:36", "User allowed once", "The user allowed this command in the Codex terminal.", "Scope", "This operation only"],
+  result: ["14:37", "Command exited 0", "The linked command reported a successful exit.", "Command", "cargo test -p billing"],
+  end: ["14:37", "Turn ended", "Codex reported the invoice rounding task complete.", "Owner", "Invoice rounding"],
+  input: ["14:35", "Worker requested input", "Kiro recorded a pending interaction for Changelog. The question text is unavailable.", "Parent", "Release notes"],
+  check: ["14:27", "Route tests passed", "The test runner reported a passing check.", "Command", "cargo test routes"],
+  edit: ["14:29", "Edited src/routes.rs", "Pi recorded an edit after the passing check.", "Path", "src/routes.rs"],
+  done: ["14:30", "Turn ended", "Pi reported the route cleanup complete. The captured checks precede the last edit.", "Owner", "Route cleanup"],
+  read: ["14:34", "Read README.md", "The Claude Code tool result recorded a successful file read.", "Path", "README.md"]
+};
+const terminal = document.querySelector("#terminal");
+const content = document.querySelector("#content");
+const keys = document.querySelector("#keys");
+const size = document.querySelector("#size");
+const sourceButton = document.querySelector("#advance");
+let replay = 0;
+let selected = "billing";
+let selectedEvent = "ask";
+let pages = ["Home"];
+let detailKind = "Request";
+let homeScroll = 0;
+let permissionOrigin = null;
+
+function owner(session) {
+  return session.project + " · " + session.provider;
+}
+function taskPath(session) { return [session.title, session.worker].filter(Boolean).join(" › "); }
+function groups() {
+  return [
+    ["Needs you", replay ? ["release"] : ["billing", "release"]],
+    ["For review", replay === 2 ? ["billing", "routes"] : ["routes"]],
+    ["Working", replay === 1 ? ["billing", "guide"] : ["guide"]]
+  ];
+}
+function groupOf(key) { return groups().find(([, ids]) => ids.includes(key))[0]; }
+function reason(key) {
+  if (key === "billing") return ["Approve cargo test -p billing", "Allowed once · execution unobserved", "Billing tests passed"][replay];
+  return { release: "Input requested", routes: "src/routes.rs edited after checks", guide: "Read README.md" }[key];
+}
+function events() {
+  if (selected === "billing") return [["ask"], ["ask", "allow"], ["ask", "allow", "result", "end"]][replay];
+  return { release: ["input"], routes: ["check", "edit", "done"], guide: ["read"] }[selected];
+}
+function shownEvents() {
+  return page() === "Permissions" ? events().filter(e => e !== "end") : events();
+}
+function page() { return pages[pages.length - 1]; }
+function details() {
+  if (selected === "billing") return [
+    ["Command", "cargo test -p billing", "command"],
+    ["Decision", ["Awaiting response", "User allowed once", "User allowed once"][replay], replay ? "good" : "action"],
+    ...(replay ? [["Scope", "This operation only"], ["Execution", replay === 1 ? "Unobserved" : "Exited 0"]] : [["Respond in", "Codex terminal · billing › tests"]])
+  ];
+  if (selected === "release") return [["Worker", "Changelog"], ["Parent", "Release notes"], ["Request", "Input requested", "action"], ["Question", "Text unavailable"], ["Respond in", "Kiro session for Release notes"]];
+  if (selected === "routes") return [["Request", "Simplify route registration"], ["Claim", "Pi reported completion"], ["Last check", "Route tests passed at 14:27"], ["Later edit", "src/routes.rs at 14:29", "action"]];
+  return [["Request", "Update the install guide"], ["Last step", "Read README.md"], ["Source", "Claude Code tool result"]];
+}
+function kindFor(key) {
+  return { "Needs you": "Request", "For review": "Review", "Working": "Session" }[groupOf(key)];
+}
+function overview(kind) {
+  if (kind === "Review" && selected === "billing") {
+    return [["Request", "Fix invoice rounding"], ["Outcome", "Codex reported completion"], ["Last check", "cargo test -p billing · exited 0", "good"], ["Permission", "User allowed once"]];
+  }
+  return details();
+}
+function facts(rows) {
+  return '<dl class="facts">' + rows.map(([k, v, cls]) => '<dt>' + k + '</dt><dd class="' + (cls || "") + '">' + v + '</dd>').join("") + '</dl>';
+}
+function queue() {
+  return groups().map(([name, ids]) => '<section><h2 class="section-title ' + (name === "Needs you" ? "action-title" : "") + '">' + name + '</h2>' +
+    ids.map(key => {
+      const item = sessions[key];
+      const age = key === "billing" && replay ? "now" : ((replay === 2 ? 37 : 36) - item.minute) + "m";
+      return '<button class="item ' + (selected === key ? "current" : "") + '" data-session="' + key + '"><span class="main-line"><b class="clip">' + reason(key) + '</b><span class="time">' + age + '</span></span><span class="second clip">' + owner(item) + ' · ' + taskPath(item) + '</span></button>';
+    }).join("") + '</section>').join("");
+}
+function preview() {
+  const item = sessions[selected];
+  const kind = kindFor(selected);
+  return '<aside class="preview"><div class="context">Selected ' + kind.toLowerCase() + '</div><h2>' + taskPath(item) + '</h2><p class="context">' + owner(item) + '</p>' + facts(overview(kind)) + '</aside>';
+}
+function timeline() {
+  const list = shownEvents();
+  if (!list.includes(selectedEvent)) selectedEvent = list[0];
+  return list.map(key => {
+    const [time, label] = observations[key];
+    return '<button class="item event-row ' + (key === selectedEvent ? "current" : "") + '" data-event="' + key + '"><time>' + time + '</time>' + label + '</button>';
+  }).join("");
+}
+function inspect() {
+  const item = sessions[selected];
+  const context = '<header class="detail-head"><h2>' + taskPath(item) + '</h2><p class="context">' + owner(item) + '</p></header>';
+  let body;
+  if (page() === "Evidence") {
+    const [time, name, text, k, v] = observations[selectedEvent];
+    body = '<h3>' + name + '</h3><p>' + text + '</p>' + facts([["Recorded", time], ["Source", item.provider], [k, v]]);
+  } else if (page() === "Terminal") {
+    body = '<h3>Located Codex terminal</h3><p>Verified tmux destination in this fixture.</p>' + facts([["Workspace", "billing"], ["Window", "tests"], ["Command", "cargo test -p billing"]]);
+  } else if (page() === "Permissions") {
+    body = facts(details()) + '<h3 class="evidence-title">Permission history</h3>' + timeline();
+  } else {
+    body = facts(overview(detailKind)) + '<h3 class="evidence-title">Recorded events</h3>' + timeline();
+  }
+  return '<article class="detail">' + context + body + '</article>';
+}
+function actions() {
+  const items = [];
+  if (page() === "Home" || ["Detail", "Permissions"].includes(page())) {
+    items.push(["prev", "↑", "Previous"], ["next", "↓", "Next"], ["inspect", "Enter", page() === "Home" ? "Inspect" : "Evidence"]);
+  }
+  if (selected === "billing" && (page() === "Detail" || (page() === "Evidence" && !pages.includes("Permissions")))) {
+    items.push(["permissions", "M", "Permissions"]);
+    if (replay === 0 && page() === "Detail") items.push(["locate", "L", "Locate terminal"]);
+  }
+  if (page() !== "Home") items.push(["back", "Esc", "Back"]);
+  return items;
+}
+function render(focus = true) {
+  const view = page();
+  document.querySelector("#crumb").textContent = view === "Home" ? "Agents" : (view === "Detail" ? detailKind : view);
+  document.querySelector("#clock").textContent = replay === 2 ? "14:37" : "14:36";
+  content.innerHTML = view === "Home" ? '<div class="split"><div class="queue">' + queue() + '</div>' + preview() + '</div>' : inspect();
+  keys.innerHTML = actions().map(([action, key, label]) => {
+    if (action === "prev") return '<span class="move"><button class="key" aria-label="Previous item" data-action="prev">↑</button>';
+    if (action === "next") return '<button class="key" aria-label="Next item" data-action="next">↓</button> Move</span>';
+    const title = action === "locate" ? 'Locate<span class="long-label"> terminal</span>' : label;
+    return '<button class="key" data-action="' + action + '"><b>' + key + '</b>' + title + '</button>';
+  }).join("");
+  document.querySelector("#replay-state").textContent = [
+    "Synthetic Codex is waiting. Replay its native answer to see the same request update.",
+    "The native user allowed one operation. Replay its result to see what ran.",
+    "The source recorded exit 0 and turn completion. Invoice rounding is ready for review."
+  ][replay];
+  sourceButton.disabled = replay === 2;
+  sourceButton.textContent = replay === 1 ? "Replay tool result" : replay === 0 ? "Replay native answer" : "Replay complete";
+  if (focus) terminal.focus({preventScroll: true});
+  if (view === "Home") content.scrollTop = homeScroll;
+}
+function openDetail(key) {
+  homeScroll = content.scrollTop;
+  selected = key;
+  detailKind = kindFor(key);
+  selectedEvent = events()[0];
+  pages.push("Detail");
+  content.scrollTop = 0;
+}
+function move(step) {
+  if (page() === "Home") {
+    const ids = groups().flatMap(([, items]) => items);
+    selected = ids[Math.max(0, Math.min(ids.indexOf(selected) + step, ids.length - 1))];
+    selectedEvent = events()[0];
+  } else {
+    const ids = shownEvents();
+    selectedEvent = ids[Math.max(0, Math.min(ids.indexOf(selectedEvent) + step, ids.length - 1))];
+  }
+}
+function run(action) {
+  if (!actions().some(([key]) => key === action)) return;
+  if (action === "prev" || action === "next") move(action === "prev" ? -1 : 1);
+  if (action === "inspect") {
+    if (page() === "Home") openDetail(selected);
+    else pages.push("Evidence");
+  }
+  if (action === "permissions") {
+    permissionOrigin = selectedEvent;
+    pages.push("Permissions");
+  }
+  if (action === "locate") pages.push("Terminal");
+  if (action === "back") {
+    if (pages.pop() === "Permissions") {
+      selectedEvent = permissionOrigin;
+      permissionOrigin = null;
+    }
+  }
+  render();
+  if (action === "prev" || action === "next") {
+    content.querySelector(".current")?.scrollIntoView({block: "nearest"});
+    if (page() === "Home") homeScroll = content.scrollTop;
+  }
+}
+terminal.addEventListener("click", event => {
+  const button = event.target.closest("button");
+  if (!button) return;
+  if (button.dataset.action) return run(button.dataset.action);
+  if (button.dataset.session) openDetail(button.dataset.session);
+  if (button.dataset.event) {
+    selectedEvent = button.dataset.event;
+    pages.push("Evidence");
+  }
+  render();
+});
+terminal.addEventListener("keydown", event => {
+  if (event.ctrlKey || event.altKey || event.metaKey) return;
+  if (event.key === "Enter" && event.target.closest("button")) return;
+  const key = {ArrowUp:"prev", ArrowDown:"next", Enter:"inspect", Escape:"back", m:"permissions", l:"locate"}[event.key.length === 1 ? event.key.toLowerCase() : event.key];
+  if (key && actions().some(([action]) => action === key)) {
+    event.preventDefault();
+    run(key);
+  }
+});
+sourceButton.onclick = () => {
+  if (replay < 2) replay++;
+  render();
+};
+document.querySelector("#reset").onclick = () => {
+  replay = 0; selected = "billing"; selectedEvent = "ask"; pages = ["Home"]; homeScroll = 0;
+  permissionOrigin = null;
+  render();
+};
+function resize() {
+  const space = terminal.parentElement.clientWidth - 2;
+  const cols = size.value === "auto" ? (space >= 1020 ? 120 : space >= 650 ? 80 : 60) : Number(size.value);
+  const rows = {60:18, 80:24, 120:32}[cols];
+  terminal.style.fontSize = Math.min(15, space / (cols * .605)) + "px";
+  terminal.style.width = cols + "ch";
+  terminal.style.height = (rows * 1.5) + "em";
+  terminal.classList.toggle("compact", cols < 120);
+}
+size.onchange = resize;
+new ResizeObserver(resize).observe(terminal.parentElement);
+render(false);
+resize();
+terminal.focus({preventScroll: true});
+</script>
+</body>
+</html>
