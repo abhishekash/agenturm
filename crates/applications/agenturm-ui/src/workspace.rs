@@ -3669,6 +3669,7 @@ impl Workspace {
             | keymap::id::HOST_NOW => (!catalog_ready).then_some("No session page is loaded"),
             keymap::id::OVERVIEW
             | keymap::id::SESSION_ACTIVITY
+            | keymap::id::SESSION_PERMISSIONS
             | keymap::id::SESSION_USAGE
             | keymap::id::SESSION_METRICS => (!session).then_some("Select an exact session first"),
             keymap::id::INSPECTOR_MODE => (!matches!(
@@ -4167,6 +4168,7 @@ impl Workspace {
             }
             keymap::id::SESSION_USAGE => return self.send_key(sender, plain_key('u')),
             keymap::id::SESSION_METRICS => return self.send_key(sender, plain_key('K')),
+            keymap::id::SESSION_PERMISSIONS => return self.send_key(sender, plain_key('M')),
             keymap::id::HOST_NOW => return self.send_key(sender, plain_key('H')),
             keymap::id::INSPECTOR_MODE => return self.send_key(sender, plain_key('m')),
             keymap::id::INSPECTOR_SECTIONS => self.focus_inspector_tabs(),
@@ -4330,7 +4332,7 @@ impl Workspace {
                     );
                 }
             }
-            KeyCode::Enter | KeyCode::Char('e' | 'm' | 'A' | 's' | 'V' | 'u' | 'K' | 't') => {
+            KeyCode::Enter | KeyCode::Char('e' | 'm' | 'M' | 'A' | 's' | 'V' | 'u' | 'K' | 't') => {
                 if let Some(session) = self.agents.current().cloned() {
                     let view = match key {
                         KeyCode::Char('A' | 's') => SessionView::Activity,
@@ -4338,6 +4340,7 @@ impl Workspace {
                         KeyCode::Char('u') => SessionView::Usage,
                         KeyCode::Char('K') => SessionView::Metrics,
                         KeyCode::Char('t') => SessionView::Traces,
+                        KeyCode::Char('M') => SessionView::Permissions,
                         _ => SessionView::Overview,
                     };
                     self.open(sender, HistorySelection::Session(session, view));
@@ -7764,6 +7767,20 @@ mod tests {
             command_center::outcome_context(&cancelled).as_deref(),
             Some("Run cancelled · User Cancelled")
         );
+    }
+
+    #[test]
+    fn roster_permissions_shortcut_opens_the_exact_selected_session() {
+        let row = session("harness.codex", "chosen", "running", None);
+        let (sender, receiver) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        workspace.agents.update(catalog(vec![row.clone()]));
+        press(&mut workspace, &sender, KeyCode::Char('M'));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WorkspaceRequest::History { selection: HistorySelection::Session(found, SessionView::Permissions), .. })
+                if session_key(&found) == session_key(&row)
+        ));
     }
 
     #[cfg(target_os = "linux")]

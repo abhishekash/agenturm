@@ -456,7 +456,7 @@ fn desktop_attention_claims_only_fresh_exact_requests_once_across_processes() {
     for line in output.lines() {
         assert_eq!(
             line,
-            "--app-name=Agenturm -- Agenturm attention 1 recorded attention request(s). Open Agenturm to inspect and respond in your agent terminal."
+            "--app-name=Agenturm -- Agenturm attention Approval requested. Open Agenturm to inspect and respond in the agent terminal."
         );
     }
 }
@@ -606,7 +606,7 @@ fn workflow_policy_delivers_only_proven_native_threshold_crossings() {
     assert!(notify_poll("0")["desktop_delivery"].is_null());
     assert_eq!(
         std::fs::read_to_string(&log).unwrap(),
-        "--app-name=Agenturm -- Agenturm attention 2 recorded attention item(s). Open Agenturm Workflow to inspect.\n"
+        "--app-name=Agenturm -- Agenturm attention 2 workflow alerts. Open Workflow to inspect.\n"
     );
 
     ledger
@@ -640,9 +640,7 @@ fn workflow_policy_delivers_only_proven_native_threshold_crossings() {
     assert!(notify_poll("0")["desktop_delivery"].is_null());
     assert_eq!(
         std::fs::read_to_string(&log).unwrap().lines().last(),
-        Some(
-            "--app-name=Agenturm -- Agenturm attention 1 recorded attention item(s). Open Agenturm Workflow to inspect."
-        )
+        Some("--app-name=Agenturm -- Agenturm attention Workflow alert. Open Workflow to inspect.")
     );
     assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 2);
 }

@@ -137,6 +137,7 @@ pub(crate) mod id {
     pub(crate) const FAMILY: &str = "session.family";
     pub(crate) const OVERVIEW: &str = "session.overview";
     pub(crate) const SESSION_ACTIVITY: &str = "session.activity";
+    pub(crate) const SESSION_PERMISSIONS: &str = "session.permissions";
     pub(crate) const SESSION_USAGE: &str = "session.usage";
     pub(crate) const SESSION_METRICS: &str = "session.metrics";
     pub(crate) const HOST_NOW: &str = "host.now";
@@ -942,6 +943,14 @@ pub(crate) const ACTIONS: &[Action] = &[
         "Open recorded Activity for the exact selected session",
         Group::Review,
         &[Context::CommandCenter, Context::History],
+    ),
+    action(
+        id::SESSION_PERMISSIONS,
+        "M",
+        "Session permissions",
+        "Open read-only permissions evidence for the exact selected session",
+        Group::Review,
+        &[Context::CommandCenter],
     ),
     action(
         id::SESSION_USAGE,

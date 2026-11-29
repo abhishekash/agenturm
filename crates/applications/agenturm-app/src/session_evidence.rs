@@ -238,8 +238,10 @@ fn permission_rows(evidence: &[&Observation], selected_worker: Option<&str>) -> 
         .iter()
         .filter_map(|row| match &row.kind {
             ObservationKind::PermissionDecision(decision)
-                if decision.scope != PermissionScope::Worker
-                    || row.identity.worker_id.as_deref() == selected_worker =>
+                if matches!(
+                    decision.scope,
+                    PermissionScope::Session | PermissionScope::Project
+                ) || row.identity.worker_id.as_deref() == selected_worker =>
             {
                 Some((*row, decision))
             }
@@ -290,8 +292,7 @@ fn permission_rows(evidence: &[&Observation], selected_worker: Option<&str>) -> 
         .iter()
         .filter_map(|row| match &row.kind {
             ObservationKind::NativeRequest(request)
-                if selected_worker
-                    .is_none_or(|selected| row.identity.worker_id.as_deref() == Some(selected)) =>
+                if row.identity.worker_id.as_deref() == selected_worker =>
             {
                 Some(request.request_kind.as_str())
             }
@@ -1800,6 +1801,12 @@ mod tests {
                 .iter()
                 .any(|row| row.value.contains("./other-session/"))
         );
+
+        selected.worker_id = None;
+        let panes = add_session_panes(&mut snapshot, &selected);
+        let main = &snapshot.panes[&panes.permissions].rows;
+        assert!(!main.iter().any(|row| row.label == "Observed requests"));
+        assert!(!main.iter().any(|row| row.value.contains("./worker-a/")));
 
         let no_evidence = permission_rows(&[], Some("worker-a"));
         assert!(no_evidence.iter().any(|row| {
