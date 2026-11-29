@@ -112,22 +112,26 @@ def main(binary, home, width, height, archive=None):
             elif op == "wait":
                 deadline = time.monotonic() + TIMEOUT
                 while True:
-                    text = visible()
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("expected screen did not appear")
+                    # Drain the diff *before* asking pyte to decode the cells. Mid-redraw,
+                    # a double-width continuation without its lead cell can break display.
+                    if pump(min(0.04, remaining)):
+                        continue
+                    text = visible()
                     if (all(s in text for s in command["present"])
                             and not any(s in text for s in command["absent"])):
-                        # Don't accept a transient screen in the middle of a diff.
-                        if not pump(min(0.04, remaining)):
-                            reply(ok=text)
-                            break
-                    else:
-                        pump(min(0.1, remaining))
+                        reply(ok=text)
+                        break
             else:
                 raise ValueError(f"unknown operation: {op}")
     except Exception as exc:
-        reply(error=f"{exc}\n--- terminal cells ---\n{visible()}\n--- PTY tail ---\n{transcript!r}")
+        try:
+            cells = visible()
+        except IndexError:
+            cells = "[incomplete wide-character cell]"
+        reply(error=f"{exc}\n--- terminal cells ---\n{cells}\n--- PTY tail ---\n{transcript!r}")
     finally:
         # The cockpit owns its PTY session/process group. Never leave it running
         # when the Rust test drops the driver (including after an assertion).

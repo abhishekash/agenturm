@@ -1,0 +1,519 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agenturm terminal audit: panel evidence ledger</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Agenturm terminal audit: panel evidence ledger</h1>
+<p><a href="results.html">Verdict and ranked fixes</a> · <a href="audit-prompt.html">Original test prompt</a> · <a href="../../.agents/skills/agenturm-inspect/SKILL.html">Agent evidence skill</a></p>
+<p>Each row is a <strong>settled screen</strong> from a real Linux terminal session, not a code-reading guess. The quoted cells are from the candidate at 80×24 unless noted. The entry column gives the route from the named starting view, not a universal key binding. <code>:</code> opens the palette; ↵ is Enter. The selected native run is the Pi checkout task unless the route says otherwise.</p>
+<p><strong>Reading the flag column.</strong> Numbers are starting terminal widths, not scores: <code>80/120 → —</code> means the mechanical scan found an issue at those two widths before, and at none after. It looks for recognizable UUID fragments, long hex keys, generated temporary titles, numeric snapshots/epochs, and two known incorrect Overview statements. It does not detect every opaque name, an incorrect count denominator, missing context, or a wrong selection. <strong>— does not mean usable.</strong> Source readers and exact receipts are deliberately outside the ordinary-view ban, but still subject to the private-payload check. Inspector Details and generic “Enter inspect” previews count as ordinary because neither requires choosing “exact references.” Wider panes frequently uncover defects that a short screen merely clips.</p>
+<p>A run at each size visited the same 62 states; 55 were ordinary, five were intentional prompt-reader states and two were explicit receipts. The last row is a <strong>resize from</strong> the stated size: 60×18 and 80×24 to 120×32, 120×36 to 100×32. It is not an extra full run at either destination size. All quoted material is synthetic.</p>
+<h2 id="find-a-run-and-decide-whether-it-needs-attention">Find a run and decide whether it needs attention</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Panel and entry</th>
+<th>Observed cells</th>
+<th>Widths flagged: before → after</th>
+<th>Change or keep; how to retest</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Agents / History</strong> · 1 (archive landing)</td>
+<td><code>Clipboard image</code></td>
+<td>60/80/120 → —</td>
+<td>Fixed the generated title. The two Checkout reviews now differ by provider before the clipped time. Next: collapse repeated provider text; changing sort order must never change the selected owner.</td>
+</tr>
+<tr>
+<td><strong>Agents / Today</strong> · T from History</td>
+<td><code>T Today</code></td>
+<td>60/80/120 → —</td>
+<td>Keep scope and freshness separate: Today may include older active work. With an old pending request, show why it is here; never call an archived row live.</td>
+</tr>
+<tr>
+<td><strong>Agents / search</strong> · O, /, type a nonexistent task</td>
+<td><code>No sessions match this search</code></td>
+<td>— → —</td>
+<td>Keep the no-match recovery; distinguish “leave editor” from “clear search.” Esc then reset must recover the prior roster, not silently broaden its scope.</td>
+</tr>
+<tr>
+<td><strong>Help</strong> · ? from roster</td>
+<td><code>Counts cover the loaded page</code></td>
+<td>— → —</td>
+<td>Lead with three questions: who needs me, what ran, what changed? A new operator should find Home and Tools without reading the whole key list.</td>
+</tr>
+<tr>
+<td><strong>Session chooser</strong> · :Choose agent session ↵</td>
+<td><code>Checkout review · 支払い · Claude Code</code></td>
+<td>60/80/120 → —</td>
+<td>Keep the readable choices and separate All sessions from the result count. Same-provider duplicates need a verified project/time or an explicit ambiguity; never auto-pick the first.</td>
+</tr>
+<tr>
+<td><strong>Home</strong> · :Home ↵</td>
+<td><code>No open requests</code></td>
+<td>— → —</td>
+<td>For review and Working are different from Needs you. Explain why the selected row is here and put its exact-turn action first; a failed collector must not yield a reassuring empty inbox.</td>
+</tr>
+<tr>
+<td><strong>Exact-turn review</strong> · Home → For review ↵</td>
+<td><code>no check recorded</code></td>
+<td>— → —</td>
+<td>Keep session-only checks out of this turn. Use “change target reported” for an invocation without a verified write; do not declare this edit tested.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="read-workspace-activity-calls-telemetry-and-usage">Read workspace activity, calls, telemetry and usage</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Panel and entry</th>
+<th>Observed cells</th>
+<th>Widths flagged: before → after</th>
+<th>Change or keep; how to retest</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Workspace activity</strong> · 2</td>
+<td><code>session_discovered</code></td>
+<td>60/80/120 → 60/80/120</td>
+<td>Lead with task, verb, time and result. Replace storage event names such as session_discovered with operator language; move exact keys out of the default preview.</td>
+</tr>
+<tr>
+<td><strong>Event inspector</strong> · Activity → Enter</td>
+<td><code>Revision</code></td>
+<td>60/80/120 → 60/80/120</td>
+<td>Its first detail is structured like a receipt. Show what happened and when first, put exact source/event/revision behind References, and preserve them there.</td>
+</tr>
+<tr>
+<td><strong>MCP calls</strong> · 3</td>
+<td><code>search_code</code></td>
+<td>120 → —</td>
+<td>Time, tool and failed result now fit; wide defaults no longer show event keys. Add the owning task or a direct scoped route. A start and finish are two records, not two independent invocations.</td>
+</tr>
+<tr>
+<td><strong>MCP inventory</strong> · MCP → i</td>
+<td><code>configuration has no health data</code></td>
+<td>— → —</td>
+<td>Two page records and one failure do not mean two calls or a broken server. Label the denominator and separate observed use, configured inventory and measured health.</td>
+</tr>
+<tr>
+<td><strong>MCP detail</strong> · MCP → Enter; # for references</td>
+<td><code>Call arguments not shown</code></td>
+<td>60/80/120 → —</td>
+<td>Keep server, tool, observed UTC and result above technical refs. Keep a missing target or unshared query explicit; # must not request a payload.</td>
+</tr>
+<tr>
+<td><strong>Traces</strong> · 4</td>
+<td><code>Root result</code></td>
+<td>60/80/120 → 60/80/120</td>
+<td>The row name is the trace key even beside an error. Lead with a permitted recorded span name or “Trace with reported error,” duration and time. Never borrow a task by matching just a session ID.</td>
+</tr>
+<tr>
+<td><strong>Execution tree</strong> · Traces → Enter</td>
+<td><code>error · 17 ms</code></td>
+<td>60/80/120 → 60/80/120</td>
+<td>Describe root/child and the recorded status, then drill to exact span refs. With no retained span name, do not recover one from private telemetry or invent a service.</td>
+</tr>
+<tr>
+<td><strong>Host archive</strong> · 5</td>
+<td><code>No recorded host samples</code></td>
+<td>— → —</td>
+<td>This is an honest empty archive, followed by “Select another row.” Remove the impossible action; distinguish missing history from an idle host and offer refresh/back.</td>
+</tr>
+<tr>
+<td><strong>Metric catalog</strong> · 6</td>
+<td><code>All authorized metric sources</code></td>
+<td>60/80/120 → —</td>
+<td>Keep name, kind and scope in view. Two gauges with the same name must be distinguishable by reported source/service/unit without using the series digest as the title.</td>
+</tr>
+<tr>
+<td><strong>Metric points</strong> · Metrics → Enter</td>
+<td><code>17 ms</code></td>
+<td>60/80/120 → —</td>
+<td>Fixed UTC time, millisecond distinction and gauge unit. For other instrument kinds label count versus sum, apply units only where valid, and test missing values.</td>
+</tr>
+<tr>
+<td><strong>Metric point detail</strong> · Points → Enter</td>
+<td><code>Start Unreported</code></td>
+<td>60/80/120 → —</td>
+<td>Retain unknown start and the measured 17 ms. Decode known flags in words; raw flag bits and series/exemplar refs belong in Evidence, not the headline.</td>
+</tr>
+<tr>
+<td><strong>Findings</strong> · 7</td>
+<td><code>6 groups · 6 occurrences · 36 examined</code></td>
+<td>60/80/120 → 60/80/120</td>
+<td>Keep grouped signals and denominator. The selected summary still begins with a source key. Name the owner and latest occurrence; distinguish a signal from root cause.</td>
+</tr>
+<tr>
+<td><strong>Finding occurrences</strong> · Findings → Enter on failed check</td>
+<td><code>Session</code></td>
+<td>60/80/120 → 60/80/120</td>
+<td>A session UUID is the distinguishing column, followed by revision. Use owner, time and reported result; Enter should be the first step that needs exact event provenance.</td>
+</tr>
+<tr>
+<td><strong>Exact occurrence</strong> · Occurrences → Enter</td>
+<td><code>Source route</code></td>
+<td>Exact receipt</td>
+<td>Intentionally exact. Keep revision and position; add UTC alongside the exact timestamp and a one-line explanation. An unavailable private source must remain unavailable.</td>
+</tr>
+<tr>
+<td><strong>Evaluation occurrences</strong> · Findings → Evaluation did not pass → Enter</td>
+<td><code>Revision</code></td>
+<td>60/80/120 → 60/80/120</td>
+<td>The selector is a trace hash plus revision. Lead with failed verdict, suite/task if reported, and observation context; retain trace identity only in the receipt.</td>
+</tr>
+<tr>
+<td><strong>Evaluation receipt</strong> · Evaluation occurrences → Enter</td>
+<td><code>Current evaluation at read time</code></td>
+<td>Exact receipt</td>
+<td>Keep “current evaluation” distinct from pinned trace evidence. Show the verdict and that distinction before refs; do not present a missing score or unretained reason as zero.</td>
+</tr>
+<tr>
+<td><strong>Operations</strong> · 9</td>
+<td><code>Shell command</code></td>
+<td>120 → —</td>
+<td>Keep UTC, action class and result even at 60 columns. Add task context on the mixed list; count operations separately from records. Do not recover targets from opaque operation IDs.</td>
+</tr>
+<tr>
+<td><strong>Operation detail</strong> · Operations → Enter on latest change</td>
+<td><code>Exact tool and target not shown</code></td>
+<td>60/80/120 → —</td>
+<td>This change started; the attempt is not a confirmed write. Keep the time-ordered facts on the first page and the source/session/operation context behind #.</td>
+</tr>
+<tr>
+<td><strong>Usage chart</strong> · U</td>
+<td><code>nonduplicated evidence</code></td>
+<td>— → —</td>
+<td>Keep all-source scope, missing days and partial-today marker. Put the date range and selected measure near the bars; turning missing observations into zero fails.</td>
+</tr>
+<tr>
+<td><strong>Usage list</strong> · Usage chart → v</td>
+<td><code>COVERAGE</code></td>
+<td>— → —</td>
+<td>Keep reports, units and coverage together. Chart and list should give the same 120 input tokens from one report, without adding output or span duplicates.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="inspect-one-selected-run-its-actions-and-its-requests">Inspect one selected run, its actions and its requests</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Panel and entry</th>
+<th>Observed cells</th>
+<th>Widths flagged: before → after</th>
+<th>Change or keep; how to retest</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Inspector overview</strong> · 1 → selected Pi review → Enter</td>
+<td><code>1 file-change record</code></td>
+<td>80/120 → —</td>
+<td>Fixed missed change targets and null counters. Next rank the last meaningful operation above a later message-role marker; still show the marker time separately.</td>
+</tr>
+<tr>
+<td><strong>Inspector prompts</strong> · Inspector → Prompts (Tab)</td>
+<td><code>Select a prompt to display it</code></td>
+<td>— → —</td>
+<td>An index says Request 2 of 2 but still asks for selection. Say “Enter to read this request”; do not fetch or display unrelated content for a label.</td>
+</tr>
+<tr>
+<td><strong>Inspector details</strong> · Inspector → Details (Tab ×2)</td>
+<td><code>Session details</code></td>
+<td>60/80/120 → 60/80/120</td>
+<td>Source/session precede task/provider. Treat this as an ordinary tab since Tab traverses it. Put collection, scope, project provenance and coverage first; offer opt-in exact references.</td>
+</tr>
+<tr>
+<td><strong>Inspector activity</strong> · Inspector → Activity (Tab ×3)</td>
+<td><code>session_discovered</code></td>
+<td>60/80/120 → 60/80/120</td>
+<td>Keep the selected task context. Use a readable action and hide identities from the peek; the global timeline and scoped timeline should describe the same event consistently.</td>
+</tr>
+<tr>
+<td><strong>Inspector MCP (no foreign calls)</strong> · Inspector → MCP (Tab ×4)</td>
+<td><code>No recorded operations on this page</code></td>
+<td>— → —</td>
+<td>Keep the page-local wording. Say “No MCP calls for this owner on this page”; never pull in the Claude search with the same native session ID.</td>
+</tr>
+<tr>
+<td><strong>Inspector tools</strong> · Inspector → Tools (Tab ×5)</td>
+<td><code>File operation</code></td>
+<td>120 → —</td>
+<td>A successful file operation, failed shell command, successful shell command and later started change are distinguishable. Promote Tools from the inspector landing when it contains the answer.</td>
+</tr>
+<tr>
+<td><strong>Shell retry detail</strong> · Tools → second row → Enter</td>
+<td><code>Result    succeeded</code></td>
+<td>80/120 → —</td>
+<td>Keep the reported test pass linked to this operation and observed time. Offer previous attempt, but never use this result to certify the subsequent file change.</td>
+</tr>
+<tr>
+<td><strong>Shell failure detail</strong> · Tools → third row → Enter</td>
+<td><code>Result    failed</code></td>
+<td>80/120 → —</td>
+<td>Keep “test · failed” with the failed shell operation. Say when command text, exit code and cause were not retained; do not label the session itself failed.</td>
+</tr>
+<tr>
+<td><strong>File completion detail</strong> · Tools → fourth row → Enter</td>
+<td><code>file · succeeded</code></td>
+<td>80/120 → —</td>
+<td>The native screenshot read is visible here only as a file operation. Show class, outcome, observed UTC and missing target; no invented read verb, path, or image contents.</td>
+</tr>
+<tr>
+<td><strong>Permission timeline</strong> · Inspector → Permissions (Tab ×6)</td>
+<td><code>Allowed now: unknown</code></td>
+<td>— → —</td>
+<td>Keep outcomes separate from authority. Introduce rows as Request, Decision or Execution; three outcomes without a decision must leave current authority unknown.</td>
+</tr>
+<tr>
+<td><strong>Permission event</strong> · Permission history → Enter</td>
+<td><code>Recorded metadata only</code></td>
+<td>— → —</td>
+<td>Keep a pinned result and its time. Where admitted, show actor/scope/target for the decision, not for a nearby outcome; Esc must restore the exact selected row.</td>
+</tr>
+<tr>
+<td><strong>Prompt reader</strong> · 1 → P</td>
+<td><code>Inspect the checkout screenshot</code></td>
+<td>Source reader</td>
+<td>Source reader by explicit action. Keep request number and source availability; show one “loaded” footer rather than two. Do not relabel or normalize the original text.</td>
+</tr>
+<tr>
+<td><strong>Earlier request</strong> · Prompt reader → [</td>
+<td><code>Triage the checkout regression</code></td>
+<td>Source reader</td>
+<td>Keep ordinal and prompt body in sync. Moving to the older request must not retain the newer text; signal the page boundary.</td>
+</tr>
+<tr>
+<td><strong>Latest request</strong> · Earlier request → ]</td>
+<td><code>Request 2 of 2</code></td>
+<td>Source reader</td>
+<td>Return to the later exact request, not a prompt from a same-ID owner. Preserve focus and clearly distinguish latest loaded from latest ever.</td>
+</tr>
+<tr>
+<td><strong>Readable form unavailable</strong> · Prompt reader → z</td>
+<td><code>Readable form unavailable</code></td>
+<td>Source reader</td>
+<td>The adapter supplied no readable normalization. Keep original as an explicit option; never synthesize a “cleaned” prompt to fill the gap.</td>
+</tr>
+<tr>
+<td><strong>Original prompt</strong> · Unavailable readable form → z</td>
+<td><code>Inspect the checkout screenshot</code></td>
+<td>Source reader</td>
+<td>Label this as captured text; verify redaction/close on revocation. The human-title rewrite must never change these bytes.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="test-scope-review-and-failure-investigation">Test scope, review and failure investigation</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Panel and entry</th>
+<th>Observed cells</th>
+<th>Widths flagged: before → after</th>
+<th>Change or keep; how to retest</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Workspace overview</strong> · 1 → g</td>
+<td><code>Latest lifecycle evidence</code></td>
+<td>80/120 → 80/120</td>
+<td>Counts are useful; the latest lifecycle line appends source/session and turn keys. Replace that tail with the named task, state, time and a link to evidence.</td>
+</tr>
+<tr>
+<td><strong>Metrics from session</strong> · 1 → K</td>
+<td><code>All authorized metric sources</code></td>
+<td>60/80/120 → —</td>
+<td>This shortcut is not a session filter. Keep its scope banner visible; if adding a session filter later require an explicit link, never just a matching string.</td>
+</tr>
+<tr>
+<td><strong>Session usage</strong> · 1 → u</td>
+<td><code>Input tokens</code></td>
+<td>60/80/120 → 60/80/120</td>
+<td>The owner header wraps two machine keys across two lines. Replace with selected task + provider; keep machine scope available separately and retain the same totals.</td>
+</tr>
+<tr>
+<td><strong>Unlinked session traces</strong> · 1 → t</td>
+<td><code>No trace evidence explicitly linked to this session</code></td>
+<td>60/80/120 → 60/80/120</td>
+<td>The absence is correct despite an OTLP record with the same session string. Keep that explanation; replace the raw source/session footer with the human task label.</td>
+</tr>
+<tr>
+<td><strong>Session review</strong> · 1 → Ctrl+R</td>
+<td><code>test · passed</code></td>
+<td>— → —</td>
+<td>Both outcomes and a file change are present, grouped by event kind. Add a chronological sentence: failed, passed, later change reported; exact-turn review may still say no check.</td>
+</tr>
+<tr>
+<td><strong>Turn chooser</strong> · Session review → T</td>
+<td><code>completed</code></td>
+<td>60/80/120 → 60/80/120</td>
+<td>Rows are named with turn IDs and source/session keys. Use turn order, time, observed state and a permitted request label; exact turn selection and back navigation must remain stable.</td>
+</tr>
+<tr>
+<td><strong>Turn activity</strong> · Turn chooser → Enter</td>
+<td><code>Turn owner  Main agent</code></td>
+<td>— → —</td>
+<td>Keep the proven owner. Order actions with timestamps and distinguish tool result from assistant message; do not attach the unbound session-level shell tests to this turn.</td>
+</tr>
+<tr>
+<td><strong>Investigation scope</strong> · 1 → :Investigate failures ↵</td>
+<td><code>Reported lifecycle, tool, MCP, check, trace and log failures</code></td>
+<td>60/80/120 → 60/80/120</td>
+<td>Lead with selected task and time/page budget, not its composite key. Make the scope preview explicit before Enter runs a search.</td>
+</tr>
+<tr>
+<td><strong>Failure search results</strong> · Investigation → Enter</td>
+<td><code>Tool failed</code></td>
+<td>60/80/120 → 60/80/120</td>
+<td>Two results here are shell and check failure signals, not two root causes. Show time, failure kind and task on each row; keep cursor and scope in an exact receipt.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="return-to-work-and-hand-it-to-someone-else">Return to work and hand it to someone else</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Panel and entry</th>
+<th>Observed cells</th>
+<th>Widths flagged: before → after</th>
+<th>Change or keep; how to retest</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Workflow inbox</strong> · 1 → w</td>
+<td><code>No pending requests in loaded history</code></td>
+<td>— → —</td>
+<td>Retain that scope qualification. Do not offer locate/resume as if actionable on an empty list; do not equate “seen” with “responded.”</td>
+</tr>
+<tr>
+<td><strong>Workflow incidents</strong> · Workflow → Tab</td>
+<td><code>Observed Unix ns</code></td>
+<td>80/120 → 80/120</td>
+<td>Use UTC and relative time in the ordinary incident detail, not nanoseconds. Keep delivery (unrecorded here), completion and correctness as separate facts.</td>
+</tr>
+<tr>
+<td><strong>Workflow settings</strong> · Workflow → S</td>
+<td><code>Use watch configuration</code></td>
+<td>— → —</td>
+<td>With zero values shown for thresholds, say whether they mean disabled, inherited or literally zero, according to the policy model. Cancel must not save changes.</td>
+</tr>
+<tr>
+<td><strong>Saved tasks</strong> · 1 → b</td>
+<td><code>Open  Clipboard image</code></td>
+<td>60/80/120 → —</td>
+<td>Path-only titles are fixed, but both Checkout rows still look identical here. Add confirmed workspace/provider to each; selecting payments-web must never open the payments-api anchor.</td>
+</tr>
+<tr>
+<td><strong>Linked runs</strong> · Saved tasks → r</td>
+<td><code>Pi · Clipboard image</code></td>
+<td>60/80/120 → —</td>
+<td>Name and provider survive the link. Include last observed action/time when safe; unlink must identify the human run and require the same stored anchor.</td>
+</tr>
+<tr>
+<td><strong>Task brief</strong> · Saved tasks → p</td>
+<td><code>Acceptance criteria</code></td>
+<td>— → —</td>
+<td>The initially selected artifact task has empty fields. Show the task title, distinguish empty from unavailable, and carry the approved next action into a handoff.</td>
+</tr>
+<tr>
+<td><strong>Task decisions</strong> · Saved tasks → v</td>
+<td><code>↑↓ versions</code></td>
+<td>— → —</td>
+<td>For this undecided task the pane is blank apart from controls. Say “No decisions recorded for this task”; test that the named review’s accepted decision remains scoped to it.</td>
+</tr>
+<tr>
+<td><strong>Handoffs</strong> · Saved tasks → o</td>
+<td><code>No saved handoffs</code></td>
+<td>— → —</td>
+<td>Offer one valid next step to create a handoff instead of edit/export/delete on an empty selection. A generated task brief is not a saved From/To handoff.</td>
+</tr>
+<tr>
+<td><strong>Handoff draft</strong> · Saved tasks → h</td>
+<td><code>From  Pi · Clipboard image</code></td>
+<td>60/80/120 → —</td>
+<td>Fixed the From label. Remove the repeated provider in To and surface both projects when known. Preview should state goal, last action, blocker, next step and omissions.</td>
+</tr>
+<tr>
+<td><strong>Handoff after resize</strong> · Resize focused draft; do not save</td>
+<td><code>To    Pi · Checkout review</code></td>
+<td>60/80/120 → —</td>
+<td>Keep From, To and unsaved state across layout change. Retest with two equally named destinations and an unsaved note; recovery must not link a different run.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="empty-live-and-conditional-surfaces">Empty, live and conditional surfaces</h2>
+<p>These are separate from the 62-state matrix. “Test” in the last column is a proposed acceptance check where the evidence is missing, not a claim that it ran.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Surface or condition</th>
+<th>Evidence status</th>
+<th>Action and acceptance check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Empty history</td>
+<td>Real empty configured archive; ten routes at each size: Agents, Activity, MCP, Traces, Host, Metrics, Findings, Operations, Usage and Home. The skill roster was empty.</td>
+<td>Keep empty, missing and unauthorized distinct. Suppress actions that require a selected row; no fake zero measurement and no auto-discovery of user histories.</td>
+</tr>
+<tr>
+<td>Live Home, selected request and permissions</td>
+<td>Replayed full and degraded release stories in disposable homes. “Awaiting response” survived an unavailable collection source. A new outcome arrived without moving a selected decision.</td>
+<td>Keep task/worker, requested action, actor, scope and effect separate. A retry must not inherit a previous allow or successful result.</td>
+</tr>
+<tr>
+<td>Delegated work and independently registered provider</td>
+<td>The degraded scenario reached the explicitly identified child “Release notes › Changelog.” An external standalone adapter ran through configured collection, once with a decision and once without.</td>
+<td>Keep the child distinct from the parent; state when there is no verified terminal to return to. Test identical names under different parent owners, not inferred relationships.</td>
+</tr>
+<tr>
+<td>Local Host Now, populated Host history, processes</td>
+<td>Only the empty archive was in the matrix; no reading of the operator’s current process list.</td>
+<td>Put hostname/recorded scope, capture time and units together. Test a synthetic retained host versus local live sample; neither may impersonate the other.</td>
+</tr>
+<tr>
+<td>Telemetry exemplars, multi-span trees, evaluation lists/revisions and protected payload readers</td>
+<td>One structural error span, two gauge points and a failed evaluation receipt were replayed. These deeper conditional routes were not an end-to-end visual sweep.</td>
+<td>Seed a linked exemplar and a broken link; show measured value, unit and actual link evidence. Preserve revision/capture scope. Test missing, denied and revoked details without exposing bodies.</td>
+</tr>
+<tr>
+<td>Investigate paths/commands/instructions, private file edits, Git diff, internal review, review receipts/excerpts/notes</td>
+<td>Failure mode was traversed; workspace tests cover native content gates and scoped review. No claim of visually qualifying every protected reader or export format.</td>
+<td>Make “reported target,” “authorized source preview,” and “verified diff” distinct. Test stale grants, mismatched histories and missing sources; the empty state should explain the next safe action.</td>
+</tr>
+<tr>
+<td>Task editing, decisions, handoff preview/export/delete, clipboard</td>
+<td>Opened drafts/empty lists and verified a populated saved brief through a fresh CLI process. No OS clipboard copy, deletion, or saved From/To draft in the panel sweep.</td>
+<td>Confirm recipient/project, selected fields and destination before an explicit write. Reopen a saved draft in a new process and verify the same owner and next action; cancellation must be inert.</td>
+</tr>
+<tr>
+<td>Theme selection, mouse, focus, accessibility</td>
+<td>Keyboard, text cells, Unicode and a focused resize were exercised. No visual contrast, screen reader, real terminal/font or mouse usability study.</td>
+<td>Ensure color is redundant with words; test mouse and keyboard reach the same action; test contrast, wide glyphs, focus announcement and recovery in actual terminals.</td>
+</tr>
+<tr>
+<td>Live receiver / remote or legacy readers / platform-specific runtime locate-resume</td>
+<td>Inspected inventory (Agents, Activity, Traces, Findings, Pending). No external receiver, SSH target, personal multiplexer, macOS, or real Kiro client was qualified.</td>
+<td>Repeat owner, offline/partial, revoked and unsupported cases through a disposable authorized receiver. Require a verified native destination or say that the return route is unavailable. Do not advertise remote parity on local evidence.</td>
+</tr>
+<tr>
+<td>Diagnostics, collection recovery, notification delivery/retry</td>
+<td>Degraded live collection and metadata-only requests covered by PTY stories; no real desktop notification, service install, delivery retry or capture-policy change.</td>
+<td>State what failed and what history is still readable. Test that repair/notification actions identify their target and never grant execution authority.</td>
+</tr>
+</tbody>
+</table></div>
+<p>For exact cells at every size rather than these excerpts, run the <a href="results.html#reproduce">reproduction commands</a> with <code>--cells</code>. The runner creates its own history; it takes no user archive.</p>
+<footer><a href="panel-ledger.md">Markdown source</a></footer></main></body></html>

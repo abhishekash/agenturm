@@ -26,6 +26,9 @@ pub struct OperationRow {
     pub tool: String,
     pub result: Option<String>,
     pub latency: Option<String>,
+    /// Time-ordered tool/check/file facts for the ordinary view, without storage identities.
+    pub activity: Vec<MetricRow>,
+    /// Additional exact evidence for the explicitly opened technical view.
     pub evidence: Vec<MetricRow>,
     /// Source-scoped event and revision for the recorded MCP call, when present.
     pub mcp_event: Option<(String, String, u32)>,
@@ -69,6 +72,7 @@ pub(super) struct OperationList {
     search: Filter,
     retained_search: bool,
     expanded: bool,
+    references: bool,
     offset: u16,
     max_offset: u16,
     inventory: Option<ServerInventory>,
@@ -212,6 +216,7 @@ impl Browser {
                 };
                 pane.selection.select(Some(visible_index));
                 pane.expanded = false;
+                pane.references = false;
                 pane.offset = 0;
                 Ok(())
             }
@@ -248,7 +253,9 @@ impl OperationList {
                 .selected_row()
                 .is_some_and(|row| row.mcp_event.is_some())
         {
-            "↑↓ scroll · t traces · m payload · Esc back"
+            "# references · t traces · m payload · Esc back"
+        } else if self.expanded {
+            "# references · ↑↓ scroll · Esc back"
         } else if self.inventory.is_some() {
             "/ search · f server · i inventory · Enter inspect · t trace"
         } else if self.search.active() {
@@ -320,7 +327,12 @@ impl OperationList {
                     .chain(row.server.as_deref())
                     .chain(row.result.as_deref())
                     .chain(row.latency.as_deref())
-                    .chain(row.evidence.iter().map(|field| field.value.as_str()));
+                    .chain(
+                        row.activity
+                            .iter()
+                            .chain(&row.evidence)
+                            .map(|field| field.value.as_str()),
+                    );
                 (server.is_none_or(|server| row.server.as_ref() == Some(server))
                     && (self.retained_search || self.search.matches(fields)))
                 .then_some(index)
@@ -374,8 +386,13 @@ impl OperationList {
         };
         match key {
             KeyCode::Enter => self.expanded = true,
+            KeyCode::Char('#') if self.expanded => {
+                self.references = !self.references;
+                self.offset = 0;
+            }
             KeyCode::Esc if self.expanded => {
                 self.expanded = false;
+                self.references = false;
                 self.offset = 0;
             }
             KeyCode::Down | KeyCode::Char('j') if self.expanded => {
@@ -511,7 +528,7 @@ impl OperationList {
             } else {
                 let compact = list.width < 70;
                 let headings: Vec<&str> = if compact {
-                    vec!["Tool / method", "Result", "Latency"]
+                    vec!["UTC", "Tool / method", "Result"]
                 } else {
                     vec!["UTC", "Server", "Tool / method", "Result", "Latency"]
                 };
@@ -519,12 +536,12 @@ impl OperationList {
                 let rows = self.visible.iter().enumerate().map(|(position, &index)| {
                     let op = &self.rows[index];
                     let mut cells = Vec::new();
+                    let time = op
+                        .time
+                        .split_once(' ')
+                        .map_or(op.time.as_str(), |(_, time)| time.trim_end_matches('Z'));
+                    cells.push(Cell::from(visible_text(time)).style(theme::muted()));
                     if !compact {
-                        let time = op
-                            .time
-                            .split_once(' ')
-                            .map_or(op.time.as_str(), |(_, time)| time.trim_end_matches('Z'));
-                        cells.push(Cell::from(visible_text(time)).style(theme::muted()));
                         cells.push(
                             Cell::from(visible_text(op.server.as_deref().unwrap_or("—")))
                                 .style(label_style()),
@@ -535,15 +552,17 @@ impl OperationList {
                         Cell::from(visible_text(op.result.as_deref().unwrap_or("—")))
                             .style(theme::status(op.result.as_deref().unwrap_or(""))),
                     );
-                    cells.push(Cell::from(visible_text(
-                        op.latency.as_deref().unwrap_or("—"),
-                    )));
+                    if !compact {
+                        cells.push(Cell::from(visible_text(
+                            op.latency.as_deref().unwrap_or("—"),
+                        )));
+                    }
                     Row::new(cells).style(theme::row(position))
                 });
                 let widths = if compact {
                     vec![
+                        Constraint::Length(8),
                         Constraint::Fill(1),
-                        Constraint::Length(10),
                         Constraint::Length(10),
                     ]
                 } else {
@@ -586,36 +605,44 @@ impl OperationList {
                 Span::raw(visible_text(value)),
             ]));
         }
-        let worker = row
-            .evidence
-            .iter()
-            .find(|field| field.label == "Worker")
-            .map(|field| field.value.as_str())
-            .unwrap_or("Unreported (main session or not recorded)");
-        lines.push(Line::from(vec![
-            Span::styled(format!("{:<10}", "Worker"), label_style()),
-            Span::raw(visible_text(worker)),
-        ]));
-        match &row.mcp_event {
-            Some((source, event, revision)) => lines.push(Line::from(vec![
-                Span::styled(format!("{:<10}", "Trace"), label_style()),
-                Span::raw(visible_text(&format!(
-                    "{source} / {event} r{revision}{}",
-                    if self.is_mcp() {
-                        " · t opens the linked retained trace"
-                    } else {
-                        " · follow it from MCP or Traces"
-                    }
-                ))),
-            ])),
-            None => lines.push(Line::from(vec![
-                Span::styled(format!("{:<10}", "Trace"), label_style()),
-                Span::raw("No linked MCP call for this operation"),
-            ])),
+        let has_worker = row
+            .identity
+            .as_ref()
+            .is_some_and(|id| id.worker_id.is_some());
+        lines.push(Line::from(if has_worker {
+            "Worker    Recorded worker"
+        } else {
+            "Worker    Unreported"
+        }));
+        let detail_note = if row.mcp_event.is_some() {
+            "Target    Call arguments not shown"
+        } else {
+            "Detail    Exact tool and target not shown"
+        };
+        lines.push(Line::from(detail_note));
+        if self.is_mcp() && row.mcp_event.is_some() {
+            lines.push(Line::from("t checks for a linked trace"));
         }
-        lines.push(Line::default());
-        lines.push(Line::styled("Recorded evidence", heading_style()));
-        for event in &row.evidence {
+        if self.references {
+            lines.push(Line::styled("Technical references", heading_style()));
+            if let Some((source, event, revision)) = &row.mcp_event {
+                lines.extend(
+                    wrap_display_width(
+                        &visible_text(&format!("{source} / {event} r{revision}")),
+                        usize::from(inner.width.max(1)),
+                    )
+                    .into_iter()
+                    .map(Line::from),
+                );
+            }
+        } else if !row.activity.is_empty() {
+            lines.push(Line::styled("Recorded activity", heading_style()));
+        }
+        for event in if self.references {
+            &row.evidence
+        } else {
+            &row.activity
+        } {
             lines.push(Line::styled(visible_text(&event.label), label_style()));
             lines.extend(
                 wrap_display_width(&visible_text(&event.value), usize::from(inner.width.max(1)))
@@ -833,6 +860,7 @@ mod tests {
             tool: identity.operation_id.clone(),
             result: None,
             latency: None,
+            activity: vec![],
             evidence: Vec::new(),
             mcp_event: None,
             identity: Some(identity),
@@ -966,6 +994,7 @@ mod tests {
                 tool: format!("tool-{i}"),
                 result: Some("succeeded".into()),
                 latency: None,
+                activity: vec![],
                 evidence: vec![],
                 mcp_event: Some(("source".into(), format!("event-{i}"), 0)),
                 identity: None,
@@ -988,6 +1017,58 @@ mod tests {
     }
 
     #[test]
+    fn operation_identity_is_opt_in_and_resets_on_return() {
+        let pane = ExtensionId::parse("app.workspace-mcp").unwrap();
+        let key = "7bbdcf41-b1a6-47c0-ad1e-c12cb81ea903";
+        let calls = vec![OperationRow {
+            time: "2026-11-29 12:34:56Z".into(),
+            server: Some("docs".into()),
+            tool: "search".into(),
+            result: Some("failed".into()),
+            latency: None,
+            activity: vec![MetricRow {
+                label: "MCP call".into(),
+                value: "tools/call · failed".into(),
+            }],
+            evidence: vec![MetricRow {
+                label: "Session".into(),
+                value: key.into(),
+            }],
+            mcp_event: Some(("fixture.source".into(), "exact-event".into(), 1)),
+            identity: None,
+        }];
+        let mut browser = Browser::new([(pane.clone(), calls)].into(), None);
+        let list = browser.panes.get_mut(&pane).unwrap();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 36)).unwrap();
+        let mut draw = |list: &mut OperationList| {
+            terminal.draw(|f| list.draw(f, f.area(), "MCP")).unwrap();
+            terminal.backend().to_string()
+        };
+        for expanded in [false, true] {
+            if expanded {
+                assert!(list.key(KeyCode::Enter));
+            }
+            let text = draw(list);
+            for fact in [
+                "search",
+                "12:34:56",
+                "failed",
+                "tools/call",
+                "Call arguments not shown",
+            ] {
+                assert!(text.contains(fact), "{text}");
+            }
+            assert!(!text.contains(key) && !text.contains("exact-event"));
+        }
+        assert!(list.key(KeyCode::Char('#')));
+        assert!(draw(list).contains(key));
+        assert!(list.key(KeyCode::Esc));
+        assert!(list.key(KeyCode::Enter));
+        assert!(!draw(list).contains(key));
+    }
+
+    #[test]
     fn operations_filter_the_loaded_page_and_clear_with_escape() {
         let id = ExtensionId::parse("test.operations").unwrap();
         let rows = [
@@ -1003,6 +1084,7 @@ mod tests {
             tool: tool.into(),
             result: result.map(str::to_owned),
             latency: None,
+            activity: vec![],
             evidence: vec![MetricRow {
                 label: "Worker".into(),
                 value: if i == 1 { "worker-a" } else { "" }.into(),
@@ -1080,7 +1162,7 @@ mod tests {
         assert!(screen.contains("Unreported"));
         assert!(screen.contains("Worker"));
         assert!(screen.contains("Filter page"));
-        assert!(screen.contains("No linked MCP call"));
+        assert!(screen.contains("Exact tool and target not shown"));
         let next_rows = ["tool-check", "tool-other"]
             .into_iter()
             .map(|tool| OperationRow {
@@ -1089,6 +1171,7 @@ mod tests {
                 tool: tool.into(),
                 result: Some("succeeded".into()),
                 latency: None,
+                activity: vec![],
                 evidence: vec![],
                 mcp_event: None,
                 identity: None,
@@ -1114,6 +1197,7 @@ mod tests {
             tool: "chosen-call".into(),
             result: Some("failed".into()),
             latency: None,
+            activity: vec![],
             evidence: vec![],
             mcp_event: Some(("source".into(), "call-event".into(), 2)),
             identity: None,

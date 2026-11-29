@@ -2755,7 +2755,7 @@ impl Workbench {
                         format!(
                             "{}  {}",
                             if item.completed { "Done" } else { "Open" },
-                            item.title
+                            crate::human_task_title(&item.title)
                         )
                     })
                     .collect(),

@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Can a reviewer tell what the agent actually did?</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Can a reviewer tell what the agent actually did?</h1>
+<p><strong>Verdict: not reliably across the cockpit.</strong> A reviewer can now distinguish the two checkout runs in the roster and reconstruct a failed MCP call or a completed file operation without reading a UUID. The moment they follow a failure, pick a turn or inspect a trace, they are back to choosing between database keys. <strong>Hold the ordinary-view usability gate open.</strong> The evidence skill passed its scoped, bounded fixture checks. Neither result is a human participant score.</p>
+<p><a href="panel-ledger.html">62-state panel ledger: routes, evidence and retests</a> · <a href="audit-prompt.html">Run the original ten-project test prompt</a> · <a href="../../.agents/skills/agenturm-inspect/SKILL.html">Use the evidence skill</a></p>
+<h2 id="what-you-can-say-about-the-screenshot">What you can say about the screenshot</h2>
+<p>Here is a handoff a reviewer can defend from the candidate's 80×24 replay. The timestamps are <strong>observed UTC on 2026-11-29</strong>; workspace names come from the saved tasks, not from inferred Git branches.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Task</th>
+<th>What happened</th>
+<th>What the evidence does not establish</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Checkout review · 支払い — payments-web, Pi</strong></td>
+<td>A file operation started at 17:46:25 and succeeded at 17:46:26. A shell check failed at 17:46:27; a later one passed at 17:46:28. At 17:46:29 another file operation started and a change record reported one target.</td>
+<td>The native fixture really called <code>read</code> on a clipboard PNG. The public tool record retained <strong>file</strong>, not the exact verb or target. It doesn't describe the image. The later change is not a verified write, and neither the earlier passing check nor “completed” certifies it. <strong>Next:</strong> check the final edit before release (the saved brief’s next action).</td>
+</tr>
+<tr>
+<td><strong>Checkout review · 支払い — payments-api, Claude Code</strong></td>
+<td>At 17:46:16, the recorded MCP call <code>github / search_code</code> failed. The preceding entry was its start, not another user's search.</td>
+<td>Server, tool, method and result are available. The query argument, failure cause and latency are not in this view. Do not attach this call to Pi even though the native session and call IDs collide.</td>
+</tr>
+</tbody>
+</table></div>
+<p>There are <strong>two different clipboard tests</strong>. One is the native tool argument above, which the public projection deliberately does not reveal. The other is a separate saved task whose <em>title</em> was literally <code>/tmp/pi-clipboard-bce737f5-19c9-4eb8-88b2-364d2bb58c31.png</code>. Showing <strong>Clipboard image</strong> there is a presentation fix, not recovery of the first tool’s target and not discovery of anybody’s intent. A useful title such as “Inspect the checkout screenshot” must have its own authorized source. Neither the original saved title nor the prompt is rewritten.</p>
+<h2 id="before-and-after">Before and after</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Ordinary view</th>
+<th>Baseline</th>
+<th>Candidate</th>
+<th>Still worth fixing</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Roster and chooser</td>
+<td>Both checkout tasks had clipped timestamp suffixes; the third task was a generated temp path.</td>
+<td>Duplicate titles prefer a distinguishing provider to a timestamp. Generated clipboard/image/file titles get display labels without a file read.</td>
+<td>Saved Tasks can still list both Checkout reviews with no differentiator. “Pi · Checkout review · 支払い · Pi” repeats the provider on several routes.</td>
+</tr>
+<tr>
+<td>Tools, Operations and MCP</td>
+<td>Compact rows spent space on latency without showing time; ordinary detail devoted its first page to source, session and operation IDs.</td>
+<td>UTC, action and result fit at 60 columns. Enter shows the observed activity and missing target/arguments; <strong>#</strong> toggles exact references and Esc resets the choice.</td>
+<td>Workspace-wide calls still need task context. MCP inventory calls two lifecycle records “2” page calls where the grouped Operations view counts one invocation.</td>
+</tr>
+<tr>
+<td>Session Overview</td>
+<td>“No file edits on this page” despite a change record; “total 0” with only input/output reported.</td>
+<td>“1 file-change record · 1 reported target”; input 120, output 18, total <strong>unreported</strong>. Mixed coverage carries a reported-record denominator.</td>
+<td>“Latest attributable progress” leads with an assistant message-role marker rather than the preceding change. The exact-turn review calls a reported target a “file edit.”</td>
+</tr>
+<tr>
+<td>Metrics</td>
+<td><code>Unix 179…</code>, bare <code>17</code>, hash for the series, numeric snapshot as the navigation footer.</td>
+<td>The two gauge points read <strong>13 ms</strong> and <strong>17 ms</strong>, 1 ms apart, with UTC dates. Footer distinguishes all authorized sources, a selected source and the selected series.</td>
+<td>Scope remains all authorized metric sources from the session shortcut when no source filter was applied. That is now labeled, not magically session attribution. Histogram/exemplar usability needs its own fixture.</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>How big was the change?</strong> The same script drove frozen baseline and candidate binaries. Each size visited 55 ordinary states, two intentionally exact receipts and five explicit source-reader states. Each run also visited ten empty-archive routes per size. The check is a pattern/known-error detector over the visible cells, not a rating of all text, unique defects or participants.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Starting size</th>
+<th style="text-align:right">Flagged ordinary samples before</th>
+<th style="text-align:right">After</th>
+<th style="text-align:right">Sampled ordinary states</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>60×18</td>
+<td style="text-align:right">27</td>
+<td style="text-align:right">14</td>
+<td style="text-align:right">55</td>
+</tr>
+<tr>
+<td>80×24</td>
+<td style="text-align:right">33</td>
+<td style="text-align:right">16</td>
+<td style="text-align:right">55</td>
+</tr>
+<tr>
+<td>120×36</td>
+<td style="text-align:right">36</td>
+<td style="text-align:right">16</td>
+<td style="text-align:right">55</td>
+</tr>
+<tr>
+<td><strong>Total</strong></td>
+<td style="text-align:right"><strong>96</strong></td>
+<td style="text-align:right"><strong>46</strong></td>
+<td style="text-align:right"><strong>165</strong></td>
+</tr>
+</tbody>
+</table></div>
+<p>At least one size flagged <strong>36 distinct ordinary states before, 16 after</strong>. The 16 still flagged are workspace Activity and its event inspector; Traces and its execution tree; Findings, its occurrence selector and evaluation selector; session Details and Activity; workspace Overview; session Usage and unlinked Traces; the turn chooser; investigation scope and results; and workflow incidents. The last shows a raw epoch rather than an identity. Wider screens exposed additional defects by opening an always-visible detail pane. A green 60-column capture can just mean the bad line is off-screen.</p>
+<h2 id="operator-journeys-and-acceptance">Operator journeys and acceptance</h2>
+<ul>
+<li><strong>Find who needs me.</strong> On the populated archive, Home said “No open requests,” not “everything succeeded.” In the live story, Invoice rounding needed approval and Release notes › Changelog needed input. Updating a separate decision/outcome did not change the selected permission row. In the degraded story an unavailable collector did not erase old requests or manufacture an actionable native destination.</li>
+<li><strong>Recognize a target when it <em>is</em> recorded.</strong> The independent configured-adapter story displayed “Capability · shell,” “Target · cargo test -p billing,” “Scope · once” and “Origin · User” on the pinned decision. It did <strong>not</strong> show execution succeeded there. The later outcome was a separate event; in the no-decision variant the cockpit did not manufacture user authorization. This is the pattern to extend to tools, not an invitation to expose arbitrary arguments.</li>
+<li><strong>Read a call without learning an ID.</strong> From the roster, <code>3 → Enter</code> (two actions) reached the named failed MCP call. For the selected Pi task the tested path to the successful file completion was <code>Enter → Tab ×5 → down ×3 → Enter</code> (ten actions). The task-specific path is safer than a mixed list but too long for this common question. These are replayed routes, not optimal key counts or human timings.</li>
+<li><strong>Review the right scope.</strong> Session Review has the failed and passed shell checks. Home’s exact-turn review says <strong>no check recorded</strong>, correctly: those check records carry no turn anchor. The OTLP source sharing that native session ID had an error span but no explicit link to the Pi session. The session Traces empty state was right; its UUID footer was not.</li>
+<li><strong>Read intentionally, hand off durably.</strong> In the Pi reader, earlier/later toggled between two actual requests. Unavailable normalization did not replace the original. The saved task title plus <em>workspace</em> resolved the right anchor in a fresh CLI process; the saved next action was recoverable without copying the TUI. This did <strong>not</strong> prove saving and reopening a From/To draft or OS clipboard delivery.</li>
+<li><strong>Cross-check privacy.</strong> A distinctive synthetic private string occupied tool arguments/results and a log body. It was absent from the sampled terminal cells and skill output. An exact receipt or # is permission to see metadata, not permission to fetch a payload. The workspace tests separately exercise grant and source-proof failures. No audit of all possible sensitive strings, real-user archives or all private-reader lifetimes is claimed.</li>
+</ul>
+<h2 id="ranked-next-changes">Ranked next changes</h2>
+<p>First fix the decisions that can send a reviewer to the wrong run or make them ship an unverified edit. Component names here assign implementation responsibility, not ownership to a person. Use typed, admitted observations; do not add provider switches in the host or UI.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Rank · consequence</th>
+<th>Owner and change</th>
+<th>Done when</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>1 · Wrong run or wrong failure</strong></td>
+<td>UI catalog labels + Activity, Findings, investigation, turn and saved-task selectors: resolve a task/project/provider label using the <strong>exact owner and compatible history</strong>. Lead with what happened and when; put provenance behind a named action.</td>
+<td>With two same-title tasks and three sources sharing a session string, choose the failed search and the failed local check correctly at all sizes. No raw key is required; unknown/ambiguous stays explicit. Machine refs still select the original event/revision.</td>
+</tr>
+<tr>
+<td><strong>2 · False release confidence</strong></td>
+<td>App review/attention summaries: distinguish a target reported by a tool from a confirmed edit. Show time-ordered check and change facts across the explicitly selected scope.</td>
+<td>For fail → pass → change request without a later check, answer “later change not validated here.” Never say it wrote the file, passed after the change, or had a turn-level check. Preserve the valid absence of a check in exact-turn review.</td>
+</tr>
+<tr>
+<td><strong>3 · Cannot answer which tool, on what, for which task</strong></td>
+<td>Session evidence + Operations UI; adapter/contract owners <strong>only if adding new evidence</strong>: attach a proven task label and offer an already authorized safe target classification where one exists. Elevate the last consequential call from Overview.</td>
+<td>A reviewer can give task, observed UTC, exact tool <strong>or class</strong>, target <strong>or why unavailable</strong>, and result in one detail view. A sparse/new provider still works; no retrieval of command text or file paths just to make a label nicer.</td>
+</tr>
+<tr>
+<td><strong>4 · Trace/evaluation dead ends</strong></td>
+<td>Traces, Findings and evaluations: name a failed run by a safe recorded description/status/duration; keep graph structure, whether a link exists and current-vs-pinned evaluation scope.</td>
+<td>Name the 17 ms error span and failed evaluation without a hash; follow only proven links. Missing span name becomes “unnamed span,” not a guessed service. Exact references remain reachable.</td>
+</tr>
+<tr>
+<td><strong>5 · Misread costs, counts or time</strong></td>
+<td>Metrics, Usage, MCP inventory, workspace Overview and Workflow: use human UTC/units and scoped denominators consistently. Distinguish operation records from invocations and unknown from zero.</td>
+<td>Start/finish of one call cannot read as two independent calls. 120 input tokens with null total stays null; 17 ms does not become 17 s; an incident’s source-reported time does not render as epoch nanoseconds.</td>
+</tr>
+<tr>
+<td><strong>6 · Empty screens and fragile handoffs</strong></td>
+<td>Workbench, Host, prompt index and contextual help: state the subject, evidence availability and one valid next action. Disambiguate From/To before save.</td>
+<td>Empty Host never says select another row; empty Decisions says no decisions; draft survives resize and can be reopened with the same owner/next action. Disabled or missing handoff is honest.</td>
+</tr>
+<tr>
+<td><strong>7 · Unknown human and platform outcomes</strong></td>
+<td>Release QA: run the consented task-based trial plus platform, remote/receiver, accessibility, and guarded-reader cases listed in the ledger.</td>
+<td>Report paired human correctness/timeouts/wrong-run counts separately from PTY latency. Do not claim real Kiro permission semantics, contrast, mouse, macOS or remote parity from this Linux replay.</td>
+</tr>
+</tbody>
+</table></div>
+<p>If more target detail is needed, design a minimal public metadata contract (e.g. a known target <em>kind</em>), with opt-in, backward compatibility, admission validation and an independent configured plugin test. <strong>Do not parse a saved prompt in the UI, join on title, display command arguments by default, or turn a local filename into a claim about its contents.</strong></p>
+<h2 id="agent-evidence-gate">Agent evidence gate</h2>
+<p>The <a href="../../.agents/skills/agenturm-inspect/SKILL.html">agenturm-inspect skill</a> has a no-dependency Python helper. It uses an explicit archive and public CLI, not SQLite internals, terminal scraping or a running assistant. The helper reads metadata; task-ledger commands are a separate, optional working-copy workflow because they open a writable sidecar.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Challenge on the same fixture</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Select an owner with partial roster and duplicate keys</td>
+<td>5 sessions; one native session ID under <strong>3</strong> sources. Roster limit 1 reported more. Title + payments-web identified the Pi task; title alone did not. An empty archive returned no sessions.</td>
+</tr>
+<tr>
+<td>Paginate without crossing a boundary</td>
+<td><strong>21</strong> Pi events via <strong>6</strong> pages at limit 4 reproduced the single pinned read exactly. Reusing its cursor with a different source, session, snapshot or backup file produced no evidence; an absent session produced an empty scoped result.</td>
+</tr>
+<tr>
+<td>Recover reported tool facts</td>
+<td>One Claude MCP start and failure for github/search_code; neither appeared in Pi evidence. The Pi file success had null exact tool/target. Event, revision, worker, turn and operation references remained available when reported.</td>
+</tr>
+<tr>
+<td>Cross-check independent reads</td>
+<td>The exact turn omitted the session-only checks. Scoped failure investigation reported two signals and exhausted its search scope. The OTLP source supplied the 13/17 ms points and a failed evaluation for its own trace. Host had no samples. The saved task supplied its next action. These reads have different scopes; they are not one atomic transaction.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="validation-and-performance">Validation and performance</h2>
+<p>Tested on Linux x86-64, Rust <strong>1.100.0</strong>, Python <strong>3.12.3</strong>, pyte <strong>0.8.2</strong>, Agenturm <strong>0.3.17</strong>. Baseline tree: <code>a76d12d0</code> (the same tree as <code>a6c0e7df</code>); candidate: the Rust changes accompanying this report. Debug binary SHA-256 prefixes for this build: baseline <code>4fdf839add57</code>, candidate <code>97151ee5a5ca</code>. These identify build artifacts, not human-readable run labels.</p>
+<ul>
+<li>Formatting and workspace/all-target Clippy with warnings denied passed. Ordinary locked workspace tests: <strong>1,173 passed, 0 failed, 10 opt-in tests ignored</strong>. Ran the full and degraded attention PTY stories and the independent registered-adapter PTY story explicitly. The 20 repaired screen states and the skill checks have a separate CI regression mode, not an exemption from the broad red gate.</li>
+<li>A separate <strong>release</strong> PTY run used a fresh <strong>one-million-observation</strong> fixture. Twelve warm launches and arrivals per arm; 72 selection moves per arm. Busy writer: <strong>43 batches, 688 unrelated rows in 6.881 s</strong>. The table gives p95 milliseconds; not human reading speed, cold start or time in a real terminal emulator.</li>
+</ul>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Time to visible evidence (p95)</th>
+<th style="text-align:right">Idle</th>
+<th style="text-align:right">Busy</th>
+<th style="text-align:right">Target</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Selectable roster</td>
+<td style="text-align:right">29.842 ms</td>
+<td style="text-align:right">29.420 ms</td>
+<td style="text-align:right">500 ms</td>
+</tr>
+<tr>
+<td>Selectable Home</td>
+<td style="text-align:right">50.719 ms</td>
+<td style="text-align:right">52.044 ms</td>
+<td style="text-align:right">500 ms</td>
+</tr>
+<tr>
+<td>Move visible Home selection</td>
+<td style="text-align:right">3.937 ms</td>
+<td style="text-align:right">4.416 ms</td>
+<td style="text-align:right">16 ms</td>
+</tr>
+<tr>
+<td>Home Enter → selected request</td>
+<td style="text-align:right">0.454 ms</td>
+<td style="text-align:right">0.497 ms</td>
+<td style="text-align:right">50 ms</td>
+</tr>
+<tr>
+<td>Durable receipt → visible request</td>
+<td style="text-align:right">202.235 ms</td>
+<td style="text-align:right">206.838 ms</td>
+<td style="text-align:right">2,000 ms</td>
+</tr>
+</tbody>
+</table></div>
+<p>A fast key redraw does not make a hash understandable. <strong>No human participants were run.</strong> Use the <a href="../rfcs/local-agent-observability-trial.md">existing five-developer trial</a> for triage and permission comprehension. Add two blinded questions on equivalent A/B fixtures: “Which checkout run used code search and what happened?” and “Is there evidence the final change passed a check?” Record correctness, wrong-run selections, hints, time to answer and recovery after Back. Score “target not reported” as correct when that is all the evidence supports. Never use real private prompts to make the test more realistic.</p>
+<h2 id="reproduce">Reproduce</h2>
+<p>From the repository root on Linux with a Rust toolchain and Python 3.11+:</p>
+<pre><code class="language-sh">cargo build --locked --bin agenturm --bin agenturm-plugin-host \
+  --bin agenturm-pi-harness --bin agenturm-claude-harness
+scratch=$(mktemp -d)
+python3 -m venv &quot;$scratch/venv&quot;
+&quot;$scratch/venv/bin/python&quot; -m pip install pyte==0.8.2
+bin=&quot;${CARGO_TARGET_DIR:-target}/debug&quot;
+
+# Broad UX gate: 0 clear, 1 reproducible findings, 2 incomplete replay.
+PYTHONDONTWRITEBYTECODE=1 &quot;$scratch/venv/bin/python&quot; scripts/usability/audit.py \
+  --bin-dir &quot;$bin&quot; --cells &gt; &quot;$scratch/candidate.json&quot;
+
+# Independent CI gate: fail on a repaired surface/skill regression;
+# still enumerate and count the open findings.
+PYTHONDONTWRITEBYTECODE=1 &quot;$scratch/venv/bin/python&quot; scripts/usability/audit.py \
+  --bin-dir &quot;$bin&quot; --check-fixed
+</code></pre>
+<p>To compare, build the same four binaries from <code>a76d12d0</code> into a separate target directory and point the <strong>candidate’s audit script</strong> at that directory without <code>--check-fixed</code>. Each invocation creates its own temporary archive, configured adapters, synthetic task ledger, ephemeral loopback receiver and empty archive; the runner accepts <strong>no operator database</strong>. Exact dates, IDs derived from fixture bytes, and binary hashes may differ between runs. Keep the screen report if wanted, then remove the disposable venv/build/report files you created.</p>
+<p>See <a href="../../.github/workflows/ci.yml">the CI workflow</a> for the exact opt-in PTY story commands. To repeat the load test, set <code>AGENTURM_TEST_PYTHON</code> to the absolute venv Python and <code>AGENTURM_REFERENCE_HOME</code> to a new empty absolute directory under <code>/tmp</code> (not HOME), then run:</p>
+<pre><code class="language-sh">cargo test --release --locked -p agenturm-store seed_reference_cockpit_history -- --ignored --nocapture
+cargo test --release --locked -p agenturm-app --test cockpit_reference \
+  -- --ignored --exact reference_cockpit_under_ingest --nocapture
+</code></pre>
+<p>The <a href="panel-ledger.html">panel ledger</a> names the unexercised paths and how to test them. To republish the four self-contained HTML documents from their Markdown sources, run <code>python3 scripts/usability/render_docs.py</code> with <code>markdown-it-py==3.0.0</code> installed.</p>
+<footer><a href="results.md">Markdown source</a></footer></main></body></html>
