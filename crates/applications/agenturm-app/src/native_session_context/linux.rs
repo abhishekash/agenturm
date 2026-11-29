@@ -86,6 +86,15 @@ fn load_bound(
             .authorize_retained_sources(&wanted)
             .unwrap_or_default()
     });
+    let mut labels = registered_labels(
+        &current,
+        authority.sources.iter().rev().chain(&recovered),
+        &keys,
+        &[
+            agenturm_pi_harness::LABEL_READER,
+            agenturm_opencode_harness::LABEL_READER,
+        ],
+    );
     let mut seen = BTreeSet::new();
     let mut candidates = Vec::new();
     let mut scopes = BTreeMap::<String, usize>::new();
@@ -132,7 +141,13 @@ fn load_bound(
     current
         .verify_native_context_snapshot(page.snapshot_id)
         .ok()?;
-    let mut result = BTreeMap::new();
+    labels.retain(|(id, _), (cursor, _)| {
+        current.source_cursor(id.as_str()).ok().flatten().as_ref() == Some(cursor)
+    });
+    let mut result: BTreeMap<_, _> = labels
+        .into_iter()
+        .map(|(key, (_, context))| (key, context))
+        .collect();
     for mut candidate in candidates {
         if !still_bound(&current, &candidate) {
             continue;
@@ -178,6 +193,59 @@ fn load_bound(
         result.insert(candidate.key, candidate.metadata);
     }
     Some(result)
+}
+
+fn registered_labels<'a>(
+    store: &Store,
+    sources: impl Iterator<Item = &'a AuthorizedSource>,
+    keys: &BTreeSet<SessionKey>,
+    readers: &[agenturm_kernel::roster::SessionLabelReader],
+) -> BTreeMap<SessionKey, (String, NativeContext)> {
+    let mut labels = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for source in sources {
+        if !seen.insert(&source.source_id) {
+            continue;
+        }
+        let Some(reader) = readers.iter().find(|r| r.plugin_id == source.plugin_id) else {
+            continue;
+        };
+        let Ok(id) = ExtensionId::parse(&source.source_id) else {
+            continue;
+        };
+        let wanted = keys
+            .iter()
+            .filter(|(source_id, _)| source_id == &id)
+            .map(|(_, session)| session.as_str())
+            .collect::<BTreeSet<_>>();
+        if wanted.is_empty() {
+            continue;
+        }
+        let Ok(Some(cursor)) = store.source_cursor(id.as_str()) else {
+            continue;
+        };
+        // Apply the same nonsymlink file admission as the other roster readers.
+        if open_member(&source.source_root).is_none() {
+            continue;
+        }
+        for metadata in (reader.read)(&source.source_root, &cursor, &wanted) {
+            if !wanted.contains(metadata.session.as_str()) {
+                continue;
+            }
+            labels.insert(
+                (id.clone(), metadata.session),
+                (
+                    cursor.clone(),
+                    NativeContext {
+                        title: label(metadata.title.as_deref()),
+                        workspace: workspace(metadata.workspace.as_deref()),
+                        ..NativeContext::default()
+                    },
+                ),
+            );
+        }
+    }
+    labels
 }
 
 struct Candidate<'a> {
@@ -723,6 +791,95 @@ mod tests {
             plugin_id: plugin.into(),
             source_root: path,
         }
+    }
+
+    #[test]
+    fn registered_reader_is_scoped_to_configured_source_and_requested_session() {
+        use agenturm_kernel::roster::{SessionLabel, SessionLabelReader};
+        let scratch = Scratch::new();
+        let mut store = Store::open_collector(scratch.0.join("history.sqlite")).unwrap();
+        let source = seed(
+            &mut store,
+            scratch.0.join("fixture.jsonl"),
+            "custom.reader",
+            "fixture.bound",
+            "one",
+            "{}\n",
+        );
+        let keys = BTreeSet::from([(ExtensionId::parse("fixture.bound").unwrap(), "one".into())]);
+        let labels = registered_labels(
+            &store,
+            [&source].into_iter(),
+            &keys,
+            &[SessionLabelReader {
+                plugin_id: "custom.reader",
+                read: |_, cursor, keys| {
+                    assert!(!cursor.is_empty() && keys.contains("one"));
+                    ["one", "other"]
+                        .into_iter()
+                        .map(|id| SessionLabel {
+                            session: id.into(),
+                            title: Some("Named task".into()),
+                            workspace: Some("/tmp/../unverified".into()),
+                        })
+                        .collect()
+                },
+            }],
+        );
+        assert_eq!(labels.len(), 1);
+        let (_, context) = labels.values().next().unwrap();
+        assert_eq!(context.title.as_deref(), Some("Named task"));
+        assert!(context.workspace.is_none());
+    }
+
+    #[test]
+    fn pi_uses_latest_verified_name_and_workspace_without_promoting_prompts() {
+        let scratch = Scratch::new();
+        let db = scratch.0.join("history.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let path = scratch.0.join("member.jsonl");
+        let transcript = concat!(
+            r#"{"type":"session","id":"one","cwd":"/work/widget"}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"user","content":"private prompt"}}"#,
+            "\n",
+            r#"{"type":"session_info","name":"First name"}"#,
+            "\n",
+            r#"{"type":"session_info","name":"Shipping widget"}"#,
+            "\n"
+        );
+        let source = seed(
+            &mut store,
+            path.clone(),
+            agenturm_pi_harness::LABEL_READER.plugin_id,
+            "fixture.pi",
+            "one",
+            transcript,
+        );
+        let authority = SourceAuthority {
+            sources: vec![source],
+            follow: None,
+            codex_home: None,
+            provider_display_names: Default::default(),
+        };
+        let page = store.query_sessions(&SessionQuery::latest(1)).unwrap();
+        let read = || {
+            load(Some(&store), &db, &page, Some(&authority))
+                .into_values()
+                .next()
+                .unwrap()
+        };
+        let first = read();
+        assert_eq!(first.title.as_deref(), Some("Shipping widget"));
+        assert_eq!(first.workspace.as_deref(), Some("/work/widget"));
+        fs::write(
+            &path,
+            transcript.replace("Shipping widget", "Tampered widget"),
+        )
+        .unwrap();
+        let changed = read();
+        assert!(changed.title.is_none());
+        assert_eq!(changed.workspace.as_deref(), Some("/work/widget"));
     }
 
     #[test]

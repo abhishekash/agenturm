@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+pub use agenturm_protocol::roster;
 pub use agenturm_protocol::{permission, provider_failure};
 
 mod read_snapshot;

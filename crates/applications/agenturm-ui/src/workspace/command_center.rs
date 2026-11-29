@@ -886,7 +886,6 @@ fn status(row: &RecordedSession) -> &'static str {
         Some("interrupted") => "Interrupt",
         Some("waiting") => "Waiting",
         Some("blocked") => "Blocked",
-        _ if !row.pending_status_known => "Unknown",
         Some("running" | "started" | "restored") => "Working",
         Some("completed" | "ended") => "Ready",
         Some("paused") => "Paused",
@@ -1372,9 +1371,9 @@ fn draw_with_window(
     } else if !agents.search.is_empty() {
         "Enter inspect   / edit search   a reset   ? help"
     } else if area.width >= 80 {
-        "↑↓ select   Enter inspect   / search   Tab filter   : commands   ? help"
+        "↑↓ select  Enter inspect  / search  M permissions  Tab filter  : menu  ? help"
     } else {
-        "↑↓ select  Enter inspect  / search  Tab filter  ? help"
+        "↑↓ Enter inspect  / search  M permissions  Tab filter ? help"
     };
     frame.render_widget(
         Paragraph::new(vec![
@@ -1549,6 +1548,12 @@ fn draw_task_detail(
         format!("Updated {}", age(session.updated_at_unix_ns)),
         theme::muted(),
     ));
+    if status(session) == "Unknown" {
+        lines.push(Line::styled(
+            "No recognized lifecycle state recorded",
+            theme::muted(),
+        ));
+    }
     let attention = attention_context(session);
     let outcome = if attention.is_none() || session.state.as_deref() == Some("failed") {
         outcome_context(session)
@@ -1571,6 +1576,18 @@ fn draw_task_detail(
         );
     }
     lines.push(Line::from(""));
+    lines.push(Line::styled("Recorded permissions", theme::muted()));
+    let permission = session
+        .native_context
+        .as_deref()
+        .and_then(|context| context.recent_permission.as_deref())
+        .unwrap_or("No decision in recent evidence");
+    lines.extend(
+        preview_lines(&visible_text(permission), summary.width, 3)
+            .into_iter()
+            .map(Line::from),
+    );
+    lines.push(Line::default());
     lines.push(Line::styled("Project", theme::muted()));
     lines.push(Line::from(short_path(project(session), summary.width)));
     if let Some(activity) = session
@@ -1597,7 +1614,7 @@ fn draw_task_detail(
     frame.render_widget(Paragraph::new(lines), summary);
     frame.render_widget(
         Paragraph::new(vec![
-            Line::styled("Open this session", theme::muted()),
+            action_hint("M", "Permission history"),
             action_hint("Enter", "Session details"),
             action_hint("P", "Prompt history"),
             if super::locatable_request(session).is_some() {

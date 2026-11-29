@@ -110,6 +110,7 @@ impl RecordedSession {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NativeSessionContext {
+    pub recent_permission: Option<Box<str>>,
     pub agent_name: Option<Box<str>>,
     pub agent_role: Option<Box<str>>,
     pub agent_path: Option<Box<str>>,
@@ -353,8 +354,7 @@ impl Filter {
         match self {
             Self::All => true,
             Self::Active => {
-                session.pending_status_known
-                    && !Self::Attention.accepts(session)
+                !Self::Attention.accepts(session)
                     && matches!(state, Some("running" | "started" | "restored"))
             }
             Self::Attention => {
@@ -362,13 +362,10 @@ impl Filter {
                     || matches!(state, Some("failed" | "interrupted" | "blocked"))
             }
             Self::Finished => {
-                session.pending_status_known
-                    && !Self::Attention.accepts(session)
-                    && matches!(state, Some("completed" | "ended"))
+                !Self::Attention.accepts(session) && matches!(state, Some("completed" | "ended"))
             }
             Self::Inactive => {
-                session.pending_status_known
-                    && !Self::Attention.accepts(session)
+                !Self::Attention.accepts(session)
                     && matches!(
                         state,
                         Some("paused" | "idle" | "stopped" | "cancelled" | "closed")
@@ -8849,7 +8846,7 @@ mod tests {
             "Selected task",
             "Project",
             "/work/agenturm",
-            "Open this session",
+            "Permission history",
             "Prompt history",
             "Session activity",
             "Recent activity",
@@ -9596,6 +9593,21 @@ mod tests {
             assert!(!screen.contains("Session inspector"));
         }
     }
+    #[test]
+    fn partial_request_coverage_preserves_recorded_states_and_filter_counts() {
+        for (state, filter) in [
+            ("running", Filter::Active),
+            ("completed", Filter::Finished),
+            ("idle", Filter::Inactive),
+        ] {
+            let mut row = session("fixture.reader", "one", state, None);
+            row.pending_status_known = false;
+            assert!(filter.accepts(&row));
+            row.pending_requests.push(pending_request(&row));
+            assert!(!filter.accepts(&row));
+        }
+    }
+
     #[test]
     fn command_center_groups_projects_and_counts_only_evidenced_states() {
         let mut first = session("harness.codex", "a-session", "running", None);

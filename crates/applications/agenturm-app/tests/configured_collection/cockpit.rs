@@ -179,9 +179,8 @@ fn run_story(source: &str, with_decision: bool, host: &str, adapter: &str) {
         cockpit.key("j");
         let timeline = cockpit.wait(&["› Decision", AUTHORITY_UNKNOWN], &[EXECUTION_SUCCEEDED]);
         assert!(
-            timeline
-                .lines()
-                .any(|row| row.starts_with("› Decision") && row.ends_with("Allowed")),
+            timeline.lines().any(|row| row.starts_with("› Decision")
+                && row.contains("Allowed · shell · cargo test -p billing · once")),
             "{timeline}"
         );
         cockpit.key("\r");

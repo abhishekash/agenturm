@@ -310,10 +310,19 @@ pub(super) fn draw(frame: &mut Frame, workspace: &mut Workspace) -> bool {
         " Allowed now: unknown · no authoritative snapshot",
     )];
     if let Some(browser) = &mut view.permissions {
-        if browser.data.partial {
-            notices.push(Line::from(
-                " History incomplete · older evidence may be missing",
-            ));
+        let has_decision = browser
+            .data
+            .events
+            .iter()
+            .any(|event| event.kind == PermissionEventKind::Decision);
+        let coverage_note = match (!is_event && !has_decision, browser.data.partial) {
+            (true, true) => Some(" No decision in this read · older history incomplete"),
+            (true, false) => Some(" No allow or deny decision in the recorded events"),
+            (false, true) => Some(" History incomplete · older evidence may be missing"),
+            (false, false) => None,
+        };
+        if let Some(note) = coverage_note {
+            notices.push(Line::from(note));
         }
         if is_event {
             draw_event(frame, list, browser);
@@ -324,7 +333,15 @@ pub(super) fn draw(frame: &mut Frame, workspace: &mut Workspace) -> bool {
             );
         } else {
             let items = browser.data.events.iter().map(|event| {
-                let label = visible_text(&event.label);
+                let mut label = visible_text(&event.label);
+                if event.kind == PermissionEventKind::Decision {
+                    for field in &event.fields {
+                        if matches!(field.label.as_str(), "Capability" | "Target" | "Scope") {
+                            label.push_str(" · ");
+                            label.push_str(&visible_text(&field.value));
+                        }
+                    }
+                }
                 let prefix = match event.kind {
                     PermissionEventKind::Request => "Request",
                     PermissionEventKind::Decision => "Decision",

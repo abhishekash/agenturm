@@ -296,7 +296,7 @@ fn permission_rows(evidence: &[&Observation], session: &RecordedSession) -> Vec<
     rows
 }
 
-fn scope_label(scope: agenturm_kernel::permission::PermissionScope) -> &'static str {
+pub(super) fn scope_label(scope: agenturm_kernel::permission::PermissionScope) -> &'static str {
     use agenturm_kernel::permission::PermissionScope;
     match scope {
         PermissionScope::Once => "once",

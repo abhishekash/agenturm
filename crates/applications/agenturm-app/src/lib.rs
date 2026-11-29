@@ -2558,18 +2558,21 @@ fn enrich_session_catalog(
             .captions
             .remove(&session_key)
             .map(String::into_boxed_str);
-        let native_context = if metadata.is_some() || last_activity.is_some() {
-            let metadata = metadata.unwrap_or_default();
-            Some(Box::new(NativeSessionContext {
-                agent_name: metadata.agent_name.map(String::into_boxed_str),
-                agent_role: metadata.agent_role.map(String::into_boxed_str),
-                agent_path: metadata.agent_path.map(String::into_boxed_str),
-                model_provider: metadata.model_provider.map(String::into_boxed_str),
-                last_activity,
-            }))
-        } else {
-            None
-        };
+        let recent_permission = activity.permission.remove(&session_key);
+        let native_context =
+            if metadata.is_some() || last_activity.is_some() || recent_permission.is_some() {
+                let metadata = metadata.unwrap_or_default();
+                Some(Box::new(NativeSessionContext {
+                    agent_name: metadata.agent_name.map(String::into_boxed_str),
+                    agent_role: metadata.agent_role.map(String::into_boxed_str),
+                    agent_path: metadata.agent_path.map(String::into_boxed_str),
+                    model_provider: metadata.model_provider.map(String::into_boxed_str),
+                    last_activity,
+                    recent_permission,
+                }))
+            } else {
+                None
+            };
         row.project_origin = project_origin;
         row.project_path = project_path;
         row.task_title = task_title;

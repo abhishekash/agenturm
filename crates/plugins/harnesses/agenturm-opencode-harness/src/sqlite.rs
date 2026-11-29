@@ -232,6 +232,58 @@ fn preflight_sidecars(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn session_labels(
+    path: &Path,
+    raw_cursor: &str,
+    sessions: &std::collections::BTreeSet<&str>,
+) -> Result<Vec<agenturm_protocol::roster::SessionLabel>> {
+    let Some(cursor) = Cursor::parse(raw_cursor)? else {
+        return Ok(vec![]);
+    };
+    let stamp = fingerprint(path)?;
+    if cursor.epoch != stamp.0 {
+        return Ok(vec![]);
+    }
+    preflight_sidecars(path)?;
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.execute_batch("PRAGMA query_only=ON; BEGIN")?;
+    let fields = columns(&db, "session_v2")?;
+    let field = |name: &str| {
+        if fields.contains(name) {
+            format!("substr({name},1,1025)")
+        } else {
+            "NULL".into()
+        }
+    };
+    let mut query = db.prepare(&format!(
+        "SELECT {}, {} FROM session_v2 WHERE id=?1 AND rowid<=?2",
+        field("title"),
+        field("directory")
+    ))?;
+    let mut labels = Vec::new();
+    for session in sessions {
+        if let Some(label) = query
+            .query_row(params![session, cursor.session_max], |row| {
+                Ok(agenturm_protocol::roster::SessionLabel {
+                    session: (*session).to_owned(),
+                    title: row.get(0)?,
+                    workspace: row.get(1)?,
+                })
+            })
+            .optional()?
+        {
+            labels.push(label);
+        }
+    }
+    if fingerprint(path)? != stamp {
+        labels.clear();
+    }
+    Ok(labels)
+}
+
 fn columns(db: &Connection, table: &str) -> Result<HashSet<String>> {
     let mut stmt = db.prepare(&format!("PRAGMA table_info({table})"))?;
     Ok(stmt
@@ -2057,6 +2109,27 @@ mod tests {
                   \"hash\":\"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0\"}');",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn roster_labels_use_exact_session_and_checkpoint_database() {
+        let dir =
+            std::env::temp_dir().join(format!("agenturm-opencode-names-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("source.db");
+        fixture_database(&path);
+        Connection::open(&path).unwrap().execute_batch("ALTER TABLE session_v2 ADD COLUMN title TEXT; ALTER TABLE session_v2 ADD COLUMN directory TEXT; UPDATE session_v2 SET title='Native title',directory='/work/project'").unwrap();
+        let batch = poll(&path, "fixture.source", "", 256, 1024 * 1024).unwrap();
+        let cursor = batch["cursor"].as_str().unwrap();
+        let ids = std::collections::BTreeSet::from(["ses_1", "absent"]);
+        let rows = session_labels(&path, cursor, &ids).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title.as_deref(), Some("Native title"));
+        assert_eq!(rows[0].workspace.as_deref(), Some("/work/project"));
+        let other = dir.join("different.db");
+        fs::copy(&path, &other).unwrap();
+        assert!(session_labels(&other, cursor, &ids).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
