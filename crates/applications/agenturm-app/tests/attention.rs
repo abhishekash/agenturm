@@ -86,6 +86,151 @@ fn attention_cli_reopens_seen_state_and_watches_only_changes() {
 }
 
 #[test]
+fn codex_approval_and_kiro_input_resolve_by_runtime_and_replay_cleanly() {
+    let scratch = Scratch::new();
+    let database = scratch.0.join("demo-history.sqlite");
+    let fixtures = [
+        ("harness.codex", "codex-session", "codex_approval_request"),
+        ("harness.kiro", "kiro-session", "kiro_interaction_pending"),
+    ];
+    let mut writer = Store::open(&database).unwrap();
+    for (source_name, session, reason) in fixtures {
+        let source = ExtensionId::parse(source_name).unwrap();
+        let mut requested = lifecycle(&source, "request", "paused", Some(reason), 10);
+        requested.identity.session_id = Some(session.into());
+        ObservationStore::commit(
+            &mut writer,
+            source.as_str(),
+            None,
+            "requested",
+            &[requested],
+        )
+        .unwrap();
+    }
+    let receipt_time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        .to_string();
+    let quiet_source = ExtensionId::parse("harness.codex").unwrap();
+    let mut quiet = lifecycle(&quiet_source, "quiet-active", "running", None, 11);
+    quiet.identity.session_id = Some("quiet-session".into());
+    ObservationStore::commit(
+        &mut writer,
+        quiet_source.as_str(),
+        Some("requested"),
+        "quiet-active",
+        &[quiet],
+    )
+    .unwrap();
+
+    let initial = snapshot(&database, &["status"]);
+    assert_eq!(initial["pending"].as_array().unwrap().len(), 2);
+    let codex = initial["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["source_id"] == "harness.codex")
+        .unwrap();
+    assert_eq!(codex["reason_code"], "codex_approval_request");
+    assert_eq!(codex["session_id"], "codex-session");
+    let kiro = initial["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["source_id"] == "harness.kiro")
+        .unwrap();
+    assert_eq!(kiro["reason_code"], "kiro_interaction_pending");
+    assert_eq!(kiro["session_id"], "kiro-session");
+    let summary = Command::new(env!("CARGO_BIN_EXE_agenturm"))
+        .args(["cockpit", "--once", "--json", "--db"])
+        .arg(&database)
+        .output()
+        .unwrap();
+    assert!(summary.status.success());
+    let sessions: Value = serde_json::from_slice(&summary.stdout).unwrap();
+    assert!(sessions["sessions"].as_array().unwrap().iter().any(|row| {
+        row["session_id"] == "quiet-session" && row["lifecycle"]["state"] == "running"
+    }));
+
+    // A fresh Store and a fresh CLI process replay the same isolated history.
+    drop(writer);
+    assert_eq!(
+        snapshot(&database, &["status"])["pending"],
+        initial["pending"]
+    );
+
+    #[cfg(unix)]
+    {
+        let output = Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../scripts/pty_render_capture.py"
+            ))
+            .arg(env!("CARGO_BIN_EXE_agenturm"))
+            .arg(&database)
+            .arg(&receipt_time)
+            .arg("codex-session")
+            .output()
+            .expect("start the isolated PTY acceptance capture");
+        assert!(
+            output.status.success(),
+            "PTY capture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let rendered: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(rendered["fixture"], true);
+        assert!(
+            rendered["visible"]
+                .as_str()
+                .unwrap()
+                .contains("codex-session")
+        );
+        eprintln!(
+            "fixture timing only: receipt-to-PTY-visible-render={} ms (synthetic history; app startup included)",
+            rendered["receipt_to_visible_ms"]
+        );
+    }
+
+    for (source_name, session, reason) in fixtures {
+        let source = ExtensionId::parse(source_name).unwrap();
+        let mut resolved = lifecycle(&source, "resolved", "completed", None, 20);
+        resolved.identity.session_id = Some(session.into());
+        let mut writer = Store::open(&database).unwrap();
+        ObservationStore::commit(
+            &mut writer,
+            source.as_str(),
+            Some(if source_name == "harness.codex" {
+                "quiet-active"
+            } else {
+                "requested"
+            }),
+            "resolved",
+            &[resolved],
+        )
+        .unwrap();
+        drop(writer);
+        let after_resolution = snapshot(&database, &["status"]);
+        assert!(
+            !after_resolution["pending"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["source_id"] == source_name && row["reason_code"] == reason),
+            "resolution for {source_name} clears only its own request"
+        );
+        let replay = snapshot(&database, &["watch", "--once"]);
+        assert_eq!(replay["pending"], after_resolution["pending"]);
+    }
+    let final_state = snapshot(&database, &["status"]);
+    assert!(final_state["pending"].as_array().unwrap().is_empty());
+    assert!(
+        !database.with_extension("sqlite.workspace.sqlite").exists(),
+        "the validation never writes the user's workspace history"
+    );
+}
+
+#[test]
 fn attention_rejects_missing_history_without_creating_state() {
     let scratch = Scratch::new();
     let missing = scratch.0.join("absent.sqlite");
