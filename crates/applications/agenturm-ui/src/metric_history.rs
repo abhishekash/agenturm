@@ -673,7 +673,16 @@ impl MetricBrowser {
     }
 
     pub fn draw(&mut self, frame: &mut Frame, pending: bool, status: Option<&str>) {
-        let area = frame.area();
+        self.draw_in(frame, frame.area(), pending, status);
+    }
+
+    pub(crate) fn draw_in(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        pending: bool,
+        status: Option<&str>,
+    ) {
         let [body, footer] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).areas(area);
         let hint = self.hint();

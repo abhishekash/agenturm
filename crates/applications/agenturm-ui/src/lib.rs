@@ -238,20 +238,21 @@ impl UiModel {
 
     pub fn select_next(&mut self) {
         if !self.panes.is_empty() {
-            self.selected = (self.selected + 1) % self.panes.len();
-            self.evidence_inspection = None;
-            self.scroll = 0;
-            self.update_scroll_limit();
+            self.select_pane((self.selected + 1) % self.panes.len());
         }
     }
 
     pub fn select_previous(&mut self) {
         if !self.panes.is_empty() {
-            self.selected = self.selected.checked_sub(1).unwrap_or(self.panes.len() - 1);
-            self.evidence_inspection = None;
-            self.scroll = 0;
-            self.update_scroll_limit();
+            self.select_pane(self.selected.checked_sub(1).unwrap_or(self.panes.len() - 1));
         }
+    }
+
+    fn select_pane(&mut self, index: usize) {
+        self.selected = index;
+        self.evidence_inspection = None;
+        self.scroll = 0;
+        self.update_scroll_limit();
     }
 
     pub fn set_viewport(&mut self, width: u16, height: u16) {
@@ -990,7 +991,24 @@ fn draw(
     has_newer_page: bool,
     turn_picker: Option<(&[RecordedTurn], &mut ListState)>,
 ) {
-    let area = frame.area();
+    draw_at(
+        frame,
+        frame.area(),
+        model,
+        has_newer_page,
+        turn_picker,
+        None,
+    );
+}
+
+fn draw_at(
+    frame: &mut Frame,
+    area: Rect,
+    model: &UiModel,
+    has_newer_page: bool,
+    turn_picker: Option<(&[RecordedTurn], &mut ListState)>,
+    pointer: Option<&mut workspace::navigation::Pointer>,
+) {
     frame.render_widget(
         Block::default().style(surface(theme::palette().canvas)),
         area,
@@ -1019,7 +1037,7 @@ fn draw(
             Block::default().style(surface(theme::palette().canvas)),
             area,
         );
-        evidence_view::header(frame, model, head);
+        evidence_view::header(frame, model, head, pointer);
         let rows = model.evidence_visible();
         let keys = if let Some(inspection) = &model.evidence_inspection {
             table.draw_expanded_filtered(frame, body, rows, model.scroll, inspection);
@@ -1092,7 +1110,7 @@ fn draw(
             rows[1],
         );
     } else {
-        render_panes(frame, model, rows[1]);
+        render_panes(frame, model, rows[1], pointer);
     }
 
     let footer = if picking_turn {
@@ -1155,16 +1173,27 @@ fn render_turn_picker(
     frame.render_stateful_widget(list, area, state);
 }
 
-fn render_panes(frame: &mut Frame, model: &UiModel, area: Rect) {
+fn render_panes(
+    frame: &mut Frame,
+    model: &UiModel,
+    area: Rect,
+    pointer: Option<&mut workspace::navigation::Pointer>,
+) {
     let [bar, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
-    draw_view_bar(frame, model, bar);
+    draw_view_bar(frame, model, bar, pointer);
     render_selected_pane(frame, model, body);
 }
 
-fn draw_view_bar(frame: &mut Frame, model: &UiModel, area: Rect) {
+fn draw_view_bar(
+    frame: &mut Frame,
+    model: &UiModel,
+    area: Rect,
+    pointer: Option<&mut workspace::navigation::Pointer>,
+) {
     // Scroll the strip just enough to keep the active pane visible on a split terminal.
     let mut tabs = Vec::new();
     let mut used = 0;
+    let mut first = 0;
     for (index, pane) in model.panes.iter().enumerate() {
         let style = if index == model.selected {
             selection_style()
@@ -1179,6 +1208,14 @@ fn draw_view_bar(frame: &mut Frame, model: &UiModel, area: Rect) {
         tabs.push(tab);
         while index <= model.selected && used > usize::from(area.width) && tabs.len() > 1 {
             used -= tabs.remove(0).width();
+            first += 1;
+        }
+    }
+    if let Some(pointer) = pointer {
+        let mut x = area.x;
+        for (index, span) in tabs.iter().enumerate() {
+            pointer.pane(area, x, span, first + index);
+            x += span.width() as u16;
         }
     }
     frame.render_widget(Paragraph::new(Line::from(tabs)), area);

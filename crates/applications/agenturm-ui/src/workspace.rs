@@ -22,6 +22,7 @@ mod command_center;
 #[path = "workspace/command_center_visual_tests.rs"]
 mod command_center_visual_tests;
 mod inspector;
+pub(super) mod navigation;
 pub(crate) mod prompt;
 mod reader;
 #[cfg(test)]
@@ -352,6 +353,7 @@ struct AgentList {
     help: bool,
     show_more_selected: bool,
     display_offset: usize,
+    wheel_scrolling: bool,
     catalog_labels: command_center::CatalogLabels,
     roster: command_center::Roster,
     paused: bool,
@@ -604,6 +606,7 @@ impl AgentList {
     }
 
     fn apply_filters(&mut self, identity: Option<&(String, String)>) {
+        self.wheel_scrolling = false;
         self.refresh_scope_members();
         let previous = self.selection.selected().unwrap_or_default();
         self.visible = self.catalog.as_ref().map_or_else(Vec::new, |catalog| {
@@ -762,6 +765,20 @@ impl AgentList {
         if let Some(next) = next {
             self.selection.select(Some(next));
         }
+    }
+
+    fn scroll_roster(&mut self, down: bool, capacity: u16) -> bool {
+        let offset = if down {
+            (self.display_offset + 3).min(self.roster.last_offset(capacity))
+        } else {
+            self.display_offset.saturating_sub(3)
+        };
+        if self.display_offset == offset {
+            return false;
+        }
+        self.wheel_scrolling = true;
+        self.display_offset = offset;
+        true
     }
 
     fn move_selection(&mut self, down: bool) {
@@ -1097,6 +1114,7 @@ enum Change {
     OlderSessions,
     Open(HistorySelection),
     Navigate(HistorySelection),
+    NavigateHost,
     SessionMode(HistorySelection),
     OlderHistory,
     LatestHistory,
@@ -1130,6 +1148,7 @@ impl Change {
             Self::OlderSessions
                 | Self::Open(_)
                 | Self::Navigate(_)
+                | Self::NavigateHost
                 | Self::SessionMode(_)
                 | Self::OlderHistory
                 | Self::LatestHistory
@@ -1186,7 +1205,6 @@ struct Workspace {
     prompt_nav: Option<prompt::PromptNavigator>,
     prompt_cursor: Option<crate::workbench::PromptHistoryCursor>,
     prompt_retry_cursor: Option<crate::workbench::PromptHistoryCursor>,
-    prompt_return_inspector: Option<inspector::State>,
     deferred_prompt_read: Option<(PromptEntry, u64)>,
     redact_then_acknowledge: Option<mpsc::Sender<()>>,
     pending: Option<Change>,
@@ -1197,7 +1215,7 @@ struct Workspace {
     initial_sessions_refresh: InitialSessionsRefresh,
     palette: palette::Palette,
     help: help::Help,
-    inspector: inspector::State,
+    pointer: navigation::Pointer,
     theme_request: bool,
     pending_task_search: bool,
     generation: u64,
@@ -1226,7 +1244,6 @@ impl Workspace {
             prompt_nav: None,
             prompt_cursor: None,
             prompt_retry_cursor: None,
-            prompt_return_inspector: None,
             deferred_prompt_read: None,
             redact_then_acknowledge: None,
             pending: None,
@@ -1237,7 +1254,7 @@ impl Workspace {
             initial_sessions_refresh: InitialSessionsRefresh::default(),
             palette: palette::Palette::default(),
             help: help::Help::default(),
-            inspector: inspector::State::default(),
+            pointer: navigation::Pointer::default(),
             theme_request: false,
             pending_task_search: false,
             generation: 0,
@@ -1572,6 +1589,13 @@ impl Workspace {
                 self.history.clear();
                 self.history.push(HistoryView::new(selection, page));
             }
+            (
+                Change::NavigateHost,
+                Ok(WorkspaceResponse::Work(data @ WorkResult::HostHistory(_))),
+            ) => {
+                self.history.clear();
+                self.work = Some(Workbench::new(data, None));
+            }
             (Change::SessionMode(selection), Ok(WorkspaceResponse::History(page))) => {
                 let next = HistoryView::new(selection, page);
                 if let Some(view) = self.history.last_mut() {
@@ -1805,13 +1829,13 @@ impl Workspace {
                 self.prompt_nav = Some(nav);
                 self.prompt_cursor = None;
                 self.prompt_retry_cursor = None;
-                self.accept_prompt_page(token, page);
+                self.accept_prompt_page(token, page, true);
                 self.work = None;
             }
             (
                 Change::PromptPage(token),
                 Ok(WorkspaceResponse::Work(WorkResult::PromptHistory(page))),
-            ) => self.accept_prompt_page(token, page),
+            ) => self.accept_prompt_page(token, page, false),
             (
                 Change::PromptPage(token),
                 Ok(WorkspaceResponse::Work(WorkResult::Prompts(entries))),
@@ -1871,13 +1895,6 @@ impl Workspace {
 
     fn open(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, selection: HistorySelection) {
         self.close_prompts();
-        if let HistorySelection::Session(_, view) = &selection
-            && inspector::Tab::from_view(*view).is_some()
-        {
-            // A fresh inspector starts on its tab strip; the content reader is
-            // one Enter away. Section switches preserve the current focus.
-            self.inspector = inspector::State::focused(*view);
-        }
         self.request(
             sender,
             self.history_request(selection.clone(), None),
@@ -1885,40 +1902,31 @@ impl Workspace {
         );
     }
 
-    fn navigate(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, destination: Destination) {
-        self.close_prompts();
-        let selected_agent = match self.history.last().map(|view| &view.selection) {
-            Some(HistorySelection::Session(session, _)) => Some(session.clone()),
-            Some(HistorySelection::ReviewEdits(session)) => Some(session.as_ref().clone()),
-            Some(HistorySelection::McpSearch {
-                scope: McpSearchScope::Session(session),
-                ..
-            }) => Some(session.as_ref().clone()),
-            Some(_) => None,
-            None => self.agents.session_scope.as_ref().and_then(|identity| {
-                self.agents.catalog.as_ref().and_then(|catalog| {
-                    catalog
-                        .sessions
-                        .iter()
-                        .find(|session| session_key(session) == *identity)
-                        .cloned()
-                })
-            }),
-        };
-        if let Some(session) = selected_agent
-            && let Some(mode) = match destination {
-                Destination::Activity => Some(SessionView::Activity),
-                Destination::Mcp => Some(SessionView::Mcp),
-                _ => None,
+    fn switch_view(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, destination: Destination) {
+        if self.work.as_ref().is_some_and(Workbench::is_host_view) {
+            if destination == Destination::Host || self.pending.is_some() {
+                return;
             }
+            self.work = None;
+            self.history.clear();
+        }
+        if self.pending.is_none()
+            && let Some(HistoryView {
+                selection: selection @ HistorySelection::All(_),
+                ..
+            }) = self.history.last()
+            && navigation::destination(selection) == destination
         {
-            self.select_session_mode(sender, session, mode);
             return;
         }
+        self.navigate(sender, destination);
+    }
+
+    fn navigate(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, destination: Destination) {
+        self.close_prompts();
         let view = match destination {
             Destination::Agents => {
                 self.history.clear();
-                self.inspector = inspector::State::default();
                 self.generation = self.generation.wrapping_add(1);
                 self.message = None;
                 return;
@@ -1927,7 +1935,7 @@ impl Workspace {
                 self.request(
                     sender,
                     WorkspaceRequest::Work(WorkCommand::HostHistory(None)),
-                    Change::Work(None),
+                    Change::NavigateHost,
                 );
                 return;
             }
@@ -1953,9 +1961,6 @@ impl Workspace {
         session: RecordedSession,
         mode: SessionView,
     ) {
-        if let Some(tab) = inspector::Tab::from_view(mode) {
-            self.inspector.tab = tab;
-        }
         let selection = HistorySelection::Session(session, mode);
         self.request(
             sender,
@@ -1964,25 +1969,44 @@ impl Workspace {
         );
     }
 
-    fn inspector_session(&self) -> Option<(RecordedSession, SessionView)> {
+    fn inspector_session(&self) -> Option<(&RecordedSession, SessionView)> {
         match self.history.last().map(|view| &view.selection) {
             Some(HistorySelection::Session(row, view))
                 if inspector::Tab::from_view(*view).is_some() =>
             {
-                Some((row.clone(), *view))
+                Some((row, *view))
             }
             _ => None,
         }
     }
 
+    fn inspector_tab(&self) -> inspector::Tab {
+        if self.prompt_nav.is_some() {
+            return inspector::Tab::Prompts;
+        }
+        if let Some(Change::SessionMode(HistorySelection::Session(_, mode))) = &self.pending
+            && let Some(tab) = inspector::Tab::from_view(*mode)
+        {
+            return tab;
+        }
+        self.inspector_session()
+            .and_then(|(_, mode)| inspector::Tab::from_view(mode))
+            .unwrap_or_default()
+    }
+
     fn open_prompts(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, anchor: WorkAnchor) {
+        self.show_prompts(sender, anchor, true);
+    }
+
+    fn show_prompts(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        anchor: WorkAnchor,
+        direct: bool,
+    ) {
         if self.pending.is_some() && self.foreground_read.is_none() {
             return;
         }
-        if self.prompt_nav.is_none() {
-            self.prompt_return_inspector = Some(self.inspector);
-        }
-        self.inspector.tab = inspector::Tab::Prompts;
         self.deferred_prompt_read = None;
         self.prompt_cursor = None;
         self.prompt_retry_cursor = None;
@@ -1990,7 +2014,9 @@ impl Workspace {
             &anchor,
             prompt::PromptCapture::Unknown,
         ));
-        nav.open_direct();
+        if direct {
+            nav.open_direct();
+        }
         let token = nav.begin_load();
         self.prompt_nav = Some(nav);
         self.request(
@@ -2010,32 +2036,25 @@ impl Workspace {
         ) {
             self.cancel_foreground_read();
         }
-        if let Some(previous) = self.prompt_return_inspector.take() {
-            self.inspector = previous;
-        }
         self.deferred_prompt_read = None;
         self.generation = self.generation.wrapping_add(1);
         self.message = None;
     }
 
-    fn open_inspector_prompts(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
-        if let Some((session, _)) = self.inspector_session() {
-            self.open_prompts(sender, WorkAnchor::from(&session));
-        }
+    fn move_inspector_tab(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, forward: bool) {
+        let current = self.inspector_tab();
+        let next = if forward {
+            current.next()
+        } else {
+            current.previous()
+        };
+        self.select_inspector_tab(sender, next);
     }
 
-    fn enter_inspector(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
-        match self.inspector.tab {
-            inspector::Tab::Prompts => self.open_inspector_prompts(sender),
-            _ => self.inspector.tabs_focused = false,
-        }
-    }
-
-    fn move_inspector_tab(
+    fn select_inspector_tab(
         &mut self,
         sender: &mpsc::Sender<WorkspaceRequest>,
-        forward: bool,
-        focus_tabs: bool,
+        next: inspector::Tab,
     ) {
         let Some((session, current)) = self.inspector_session() else {
             return;
@@ -2043,26 +2062,25 @@ impl Workspace {
         if self.pending.is_some() && self.foreground_read.is_none() {
             return;
         }
-        let next = if forward {
-            self.inspector.tab.next()
-        } else {
-            self.inspector.tab.previous()
-        };
-        if next == inspector::Tab::Prompts {
-            self.inspector.tab = next;
-            self.inspector.tabs_focused = true;
-            self.open_prompts(sender, WorkAnchor::from(&session));
+        if next == self.inspector_tab()
+            && (self.prompt_nav.is_some() || self.pending.is_some() || next.view() == Some(current))
+        {
             return;
         }
+        if next == inspector::Tab::Prompts {
+            if self.prompt_nav.is_none() {
+                self.show_prompts(sender, WorkAnchor::from(session), false);
+            }
+            return;
+        }
+        let session = session.clone();
+        self.close_prompts();
         self.cancel_foreground_read();
-        self.inspector.tab = next;
-        self.inspector.tabs_focused = focus_tabs;
         self.message = None;
         match next.view() {
             Some(view) if view != current => {
-                // These four panes are built together from the same pinned page.
-                // MCP uses a separate projection. Moving off an older page
-                // retains the existing behavior of opening the newest page.
+                // Reuse sections projected from this pinned page when possible.
+                // MCP and moves off an older page use a fresh read.
                 if let Some(history) = self.history.last_mut()
                     && history.page.review_before.is_none()
                     && history.newer.is_empty()
@@ -2078,11 +2096,7 @@ impl Workspace {
                         .iter()
                         .position(|pane| pane.id.as_ref() == Some(id))
                 {
-                    let ui = &mut history.page.ui;
-                    ui.selected = index;
-                    ui.scroll = 0;
-                    ui.evidence_inspection = None;
-                    ui.update_scroll_limit();
+                    history.page.ui.select_pane(index);
                     history.selection = HistorySelection::Session(session, view);
                     return;
                 }
@@ -2092,21 +2106,13 @@ impl Workspace {
         }
     }
 
-    fn focus_inspector_tabs(&mut self) {
-        if self.inspector_session().is_none() {
-            return;
-        }
-        self.inspector.tabs_focused = true;
-        self.message = Some("Inspector sections · ←/→ choose · Enter read".into());
-    }
-
     fn open_inspector_activity(&mut self, sender: &mpsc::Sender<WorkspaceRequest>) {
         let Some((session, _)) = self.inspector_session() else {
             return;
         };
         self.open(
             sender,
-            HistorySelection::Session(session, SessionView::Activity),
+            HistorySelection::Session(session.clone(), SessionView::Activity),
         );
     }
 
@@ -2116,7 +2122,7 @@ impl Workspace {
         };
         self.open(
             sender,
-            HistorySelection::Session(session, SessionView::Usage),
+            HistorySelection::Session(session.clone(), SessionView::Usage),
         );
     }
 
@@ -2126,78 +2132,41 @@ impl Workspace {
         };
         self.open(
             sender,
-            HistorySelection::Session(session, SessionView::Metrics),
+            HistorySelection::Session(session.clone(), SessionView::Metrics),
         );
     }
 
-    /// Inspector key handling. The tab strip is one focus stop; content owns
-    /// scrolling. Ctrl+Left/Right and `m` switch sections from content, and
-    /// plain Left/Right never steals a reader's horizontal keys.
     fn inspector_key(
         &mut self,
         sender: &mpsc::Sender<WorkspaceRequest>,
         key: event::KeyEvent,
+        focus: keymap::Focus,
     ) -> bool {
-        if self.inspector_session().is_none() {
+        if self.inspector_session().is_none() || focus == keymap::Focus::HistorySearch {
             return false;
         }
-        let control = key.modifiers == KeyModifiers::CONTROL;
+        let control_arrow = key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Left | KeyCode::Right);
         let code = keymap::plain(key).unwrap_or(KeyCode::Null);
-        if code == KeyCode::Char('K') {
-            self.open_inspector_metrics(sender);
+        if control_arrow {
+            self.move_inspector_tab(sender, key.code == KeyCode::Right);
             return true;
         }
-        if control && matches!(key.code, KeyCode::Left | KeyCode::Right) {
-            self.move_inspector_tab(
-                sender,
-                key.code == KeyCode::Right,
-                self.inspector.tabs_focused,
-            );
-            return true;
+        if focus == keymap::Focus::EvidenceInspection {
+            return false;
         }
-        if self.inspector.tabs_focused {
-            match code {
-                KeyCode::Left => {
-                    self.move_inspector_tab(sender, false, true);
-                    return true;
-                }
-                KeyCode::Right => {
-                    self.move_inspector_tab(sender, true, true);
-                    return true;
-                }
-                KeyCode::Enter | KeyCode::Down => {
-                    self.enter_inspector(sender);
-                    return true;
-                }
-                KeyCode::Up if self.inspector.tab == inspector::Tab::Prompts => {
-                    self.enter_inspector(sender);
-                    return true;
-                }
-                KeyCode::Char('m') => {
-                    self.move_inspector_tab(sender, true, true);
-                    return true;
-                }
-                _ => {}
+        match code {
+            KeyCode::Tab | KeyCode::Right => self.move_inspector_tab(sender, true),
+            KeyCode::BackTab | KeyCode::Left => self.move_inspector_tab(sender, false),
+            KeyCode::Char('m') => {
+                self.move_inspector_tab(sender, true);
             }
-        } else {
-            match code {
-                KeyCode::Char('m') if self.inspector.tab != inspector::Tab::Mcp => {
-                    let forward = true;
-                    self.move_inspector_tab(sender, forward, false);
-                    return true;
-                }
-                KeyCode::Char('s' | 'A') if self.focus() != keymap::Focus::HistorySearch => {
-                    self.open_inspector_activity(sender);
-                    return true;
-                }
-                KeyCode::Char('u') => {
-                    self.open_inspector_usage(sender);
-                    return true;
-                }
-                _ => {}
-            }
+            KeyCode::Char('s' | 'A') => self.open_inspector_activity(sender),
+            KeyCode::Char('u') => self.open_inspector_usage(sender),
+            KeyCode::Char('K') => self.open_inspector_metrics(sender),
+            _ => return false,
         }
-        false
+        true
     }
 
     fn toggle_pause(&mut self) {
@@ -2287,9 +2256,14 @@ impl Workspace {
         }
     }
 
-    fn accept_prompt_page(&mut self, token: u64, page: crate::workbench::PromptHistoryPage) {
+    fn accept_prompt_page(
+        &mut self,
+        token: u64,
+        page: crate::workbench::PromptHistoryPage,
+        open_selected: bool,
+    ) {
         use crate::workbench::PromptAvailability;
-        let mut open_selected = None;
+        let mut read = None;
         let Some(nav) = &mut self.prompt_nav else {
             return;
         };
@@ -2319,7 +2293,9 @@ impl Workspace {
                 );
                 if accepted {
                     self.prompt_cursor = page.older;
-                    open_selected = nav.open_selected_if_needed();
+                    if open_selected || nav.focus() == prompt::PromptFocus::Reader {
+                        read = nav.open_selected_if_needed();
+                    }
                 }
             }
             PromptAvailability::MissingIdentity => nav.missing_identity(),
@@ -2327,8 +2303,8 @@ impl Workspace {
             PromptAvailability::Unavailable(reason) => nav.unavailable(reason),
             PromptAvailability::Stale(reason) => nav.stale(reason),
         }
-        if let Some(read) = open_selected {
-            self.deferred_prompt_read = Some(read);
+        if read.is_some() {
+            self.deferred_prompt_read = read;
         }
         self.message = None;
     }
@@ -2656,6 +2632,27 @@ impl Workspace {
             if code == KeyCode::Char('q') {
                 return true;
             }
+            if self
+                .prompt_nav
+                .as_ref()
+                .is_some_and(prompt::PromptNavigator::section_navigation_available)
+                && self.inspector_session().is_some()
+            {
+                if matches!(code, KeyCode::Tab | KeyCode::BackTab) {
+                    self.move_inspector_tab(sender, code == KeyCode::Tab);
+                    return false;
+                }
+                if key.modifiers == KeyModifiers::CONTROL
+                    && matches!(key.code, KeyCode::Left | KeyCode::Right)
+                {
+                    self.move_inspector_tab(sender, key.code == KeyCode::Right);
+                    return false;
+                }
+                if let Some(destination) = keymap::destination(code) {
+                    self.switch_view(sender, destination);
+                    return false;
+                }
+            }
             self.prompt_nav_key(sender, key);
             return false;
         }
@@ -2722,6 +2719,13 @@ impl Workspace {
                 InvestigationInput::Edited => self.message = None,
                 InvestigationInput::Handled => {}
             }
+            return false;
+        }
+        if matches!(focus, keymap::Focus::Workbench)
+            && self.work.as_ref().is_some_and(Workbench::is_host_view)
+            && let Some(destination) = keymap::destination(code)
+        {
+            self.switch_view(sender, destination);
             return false;
         }
         if let Some(work) = &mut self.work {
@@ -3101,7 +3105,7 @@ impl Workspace {
             }
         }
 
-        if self.inspector_key(sender, key) {
+        if self.inspector_key(sender, key, focus) {
             return false;
         }
 
@@ -3135,7 +3139,7 @@ impl Workspace {
             return view.page.ui.handle_key(key.code);
         }
         if let Some(destination) = keymap::destination(code) {
-            self.navigate(sender, destination);
+            self.switch_view(sender, destination);
             return false;
         }
 
@@ -3601,6 +3605,7 @@ impl Workspace {
             if view.page.turn_picker.is_some()
                 || view.page.operation_picker.is_some()
                 || view.page.evaluation_picker.is_some()
+                || view.page.trace_picker.is_some()
             {
                 return keymap::Focus::HistoryChooser;
             }
@@ -3799,7 +3804,8 @@ impl Workspace {
         let mut sections = keymap::help_sections(context);
         let mut current = Vec::new();
         if context == keymap::Context::CommandCenter {
-            current.push("Counts cover the loaded page. Status is recorded lifecycle evidence, not live process state. T Today · O History · Tab / Shift+Tab state filter · G grouping · E errors only".into());
+            current.push("Counts cover the loaded page. Status describes recorded lifecycle. T Today · O History · Tab / Shift+Tab state filter · G grouping · E errors only".into());
+            current.push("Mouse: click tabs and filters, click a task to select, double-click to inspect, wheel to scroll. Hold Shift in most terminals to select text, or set AGENTURM_NO_MOUSE=1.".into());
             if let Some(row) = self.agents.current() {
                 current.push(format!(
                     "Selected project: {}",
@@ -3852,8 +3858,8 @@ impl Workspace {
                 ));
                 if inspector::Tab::from_view(*mode).is_some() {
                     current.push(format!(
-                        "Inspector section {} · ←/→ tabs · Enter/Down read · m next · Esc roster",
-                        self.inspector.tab.label()
+                        "Session section {} · Tab / Shift+Tab or ←/→ switch · ↑↓ read · Esc back",
+                        self.inspector_tab().label()
                     ));
                     current.push(
                         "Overview links: s Activity · Ctrl+R Review · t Traces · u Usage · K Metrics · P Prompts"
@@ -4333,6 +4339,15 @@ impl Workspace {
         self.message = Some(message);
     }
 
+    fn set_filter(&mut self, filter: Filter) {
+        if self.agents.filter != filter {
+            let identity = self.agents.current().map(session_key);
+            self.agents.filter = filter;
+            self.agents.apply_filters(identity.as_ref());
+            self.message = None;
+        }
+    }
+
     fn toggle_errors(&mut self) {
         self.agents.errors_only = !self.agents.errors_only;
         let identity = self.agents.current().map(session_key);
@@ -4423,15 +4438,15 @@ impl Workspace {
             keymap::id::PALETTE => self.open_palette(),
             keymap::id::THEMES => self.theme_request = true,
             keymap::id::HELP => self.open_help(),
-            keymap::id::GO_AGENTS => self.navigate(sender, Destination::Agents),
-            keymap::id::GO_ACTIVITY => self.navigate(sender, Destination::Activity),
-            keymap::id::GO_MCP => self.navigate(sender, Destination::Mcp),
-            keymap::id::GO_TRACES => self.navigate(sender, Destination::Traces),
-            keymap::id::GO_HOST => self.navigate(sender, Destination::Host),
-            keymap::id::GO_METRICS => self.navigate(sender, Destination::Metrics),
-            keymap::id::GO_FINDINGS => self.navigate(sender, Destination::Findings),
-            keymap::id::GO_OPERATIONS => self.navigate(sender, Destination::Operations),
-            keymap::id::GO_USAGE => self.navigate(sender, Destination::Usage),
+            keymap::id::GO_AGENTS => self.switch_view(sender, Destination::Agents),
+            keymap::id::GO_ACTIVITY => self.switch_view(sender, Destination::Activity),
+            keymap::id::GO_MCP => self.switch_view(sender, Destination::Mcp),
+            keymap::id::GO_TRACES => self.switch_view(sender, Destination::Traces),
+            keymap::id::GO_HOST => self.switch_view(sender, Destination::Host),
+            keymap::id::GO_METRICS => self.switch_view(sender, Destination::Metrics),
+            keymap::id::GO_FINDINGS => self.switch_view(sender, Destination::Findings),
+            keymap::id::GO_OPERATIONS => self.switch_view(sender, Destination::Operations),
+            keymap::id::GO_USAGE => self.switch_view(sender, Destination::Usage),
             keymap::id::SESSION_CHOOSER => self.open_session_chooser(),
             keymap::id::SCOPE_TODAY => self.set_time_scope(TimeScope::Today),
             keymap::id::SCOPE_HISTORY => self.set_time_scope(TimeScope::All),
@@ -4579,7 +4594,7 @@ impl Workspace {
             keymap::id::SESSION_PERMISSIONS => return self.send_key(sender, plain_key('M')),
             keymap::id::HOST_NOW => return self.send_key(sender, plain_key('H')),
             keymap::id::INSPECTOR_MODE => return self.send_key(sender, plain_key('m')),
-            keymap::id::INSPECTOR_SECTIONS => self.focus_inspector_tabs(),
+            keymap::id::INSPECTOR_SECTIONS => self.move_inspector_tab(sender, true),
             keymap::id::SEARCH => return self.send_key(sender, plain_key('/')),
             keymap::id::INSPECT => return self.send_key(sender, plain_code(KeyCode::Enter)),
             keymap::id::BACK => return self.send_key(sender, plain_code(KeyCode::Esc)),
@@ -4612,6 +4627,7 @@ impl Workspace {
             self.agents.apply_filters(identity.as_ref());
             return false;
         }
+        self.agents.wheel_scrolling = false;
         if event.modifiers == KeyModifiers::ALT
             && matches!(event.code, KeyCode::Up | KeyCode::Down | KeyCode::Right)
         {
@@ -4628,7 +4644,7 @@ impl Workspace {
             return false;
         }
         if let Some(destination) = keymap::destination(key) {
-            self.navigate(sender, destination);
+            self.switch_view(sender, destination);
             return false;
         }
         match key {
@@ -4667,12 +4683,11 @@ impl Workspace {
                 self.agents.apply_filters(None);
             }
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('F') => {
-                self.agents.filter = if key == KeyCode::BackTab {
+                self.set_filter(if key == KeyCode::BackTab {
                     self.agents.filter.previous()
                 } else {
                     self.agents.filter.next()
-                };
-                self.agents.apply_filters(None);
+                });
             }
             KeyCode::Char('R') | keymap::LATEST => self.request(
                 sender,
@@ -4907,6 +4922,7 @@ fn run_workspace_internal(
         });
         let stop_on_exit = StopWorkspaceLoader(&stop);
         let terminal_result = ratatui::run(|terminal| {
+            let _mouse = navigation::MouseCapture::start()?;
             let mut workspace = Workspace::new();
             workspace.readers = readers;
             workspace.include_reviews = include_reviews;
@@ -5047,6 +5063,7 @@ fn run_workspace_internal(
                                 dirty = true;
                                 continue;
                             }
+                            workspace.pointer.reset_click();
                             let quit = workspace.key(&request, key);
                             if std::mem::take(&mut workspace.theme_request) {
                                 appearance.open();
@@ -5075,7 +5092,16 @@ fn run_workspace_internal(
                             }
                             dirty = true;
                         }
-                        Event::Resize(_, _) => dirty = true,
+                        Event::Mouse(event) if !appearance.active() => {
+                            dirty |= workspace.mouse(&request, event);
+                            if std::mem::take(&mut workspace.theme_request) {
+                                appearance.open();
+                            }
+                        }
+                        Event::Resize(_, _) => {
+                            workspace.pointer.reset_click();
+                            dirty = true;
+                        }
                         _ => {}
                     }
                 }
@@ -5230,7 +5256,11 @@ fn draw_review_edits(frame: &mut Frame, view: ReviewEditView<'_>, selection: &mu
 }
 
 fn draw_workspace(frame: &mut Frame, workspace: &mut Workspace) {
+    workspace.pointer.clear_frame();
     draw_workspace_base(frame, workspace);
+    if workspace.help.is_open() || workspace.palette.is_open() {
+        workspace.pointer.clear_frame();
+    }
     if workspace.help.is_open() {
         workspace.help.draw(frame);
     } else if workspace.palette.is_open() {
@@ -5239,9 +5269,10 @@ fn draw_workspace(frame: &mut Frame, workspace: &mut Workspace) {
 }
 
 fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
+    let full = frame.area();
     frame.render_widget(
         Block::default().style(surface(theme::palette().canvas)),
-        frame.area(),
+        full,
     );
     if let Some(prompt) = &mut workspace.prompt {
         prompt.draw(frame);
@@ -5264,27 +5295,41 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
         return;
     }
     if let Some(work) = &mut workspace.work {
+        let area = if work.is_host_view() {
+            navigation::history_bar(frame, full, Destination::Host, &mut workspace.pointer)
+        } else {
+            full
+        };
+        if work.editing() {
+            workspace.pointer.clear_frame();
+        }
         work.draw(
             frame,
+            area,
             workspace.pending.is_some(),
             workspace.message.as_deref(),
         );
         return;
     }
-    let area = frame.area();
     if let Some(navigator) = &mut workspace.prompt_nav {
         if let Some(HistoryView {
             selection: HistorySelection::Session(session, _),
             ..
         }) = workspace.history.last()
         {
+            let area = if navigator.section_navigation_available() {
+                navigation::history_bar(frame, full, Destination::Agents, &mut workspace.pointer)
+            } else {
+                full
+            };
             inspector::draw_prompts(
                 frame,
+                area,
                 session,
-                workspace.inspector,
                 navigator,
                 workspace.pending.is_some(),
                 workspace.message.as_deref(),
+                &mut workspace.pointer,
             );
         } else {
             let [body, status, keys] = Layout::vertical([
@@ -5292,23 +5337,51 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 Constraint::Length(1),
                 Constraint::Length(1),
             ])
-            .areas(area);
+            .areas(full);
             navigator.draw(frame, body);
             frame.render_widget(Paragraph::new(navigator.status_line()), status);
-            frame.render_widget(Paragraph::new(navigator.hints_for(area.width)), keys);
+            frame.render_widget(Paragraph::new(navigator.hints_for(full.width)), keys);
         }
         return;
     }
     if workspace.history.is_empty()
-        && frame.area().width >= MIN_WIDTH
-        && frame.area().height >= MIN_HEIGHT
+        && full.width >= MIN_WIDTH
+        && full.height >= MIN_HEIGHT
         && let Some(Change::Open(selection)) = &workspace.pending
         && let Some((title, inspector)) = pending_evidence_titles(selection)
     {
-        evidence_view::loading(frame, title, inspector);
+        let area =
+            navigation::history_bar(frame, full, Destination::Agents, &mut workspace.pointer);
+        evidence_view::loading(frame, area, title, inspector);
         return;
     }
+    let tab = workspace.inspector_tab();
+    let focus = if workspace.history.is_empty() {
+        None
+    } else {
+        Some(workspace.focus())
+    };
     if let Some(view) = workspace.history.last_mut() {
+        let area = if matches!(
+            focus,
+            Some(
+                keymap::Focus::HistoryTable
+                    | keymap::Focus::HistorySearch
+                    | keymap::Focus::EvidenceInspection
+            )
+        ) {
+            navigation::history_bar(
+                frame,
+                full,
+                navigation::destination(&view.selection),
+                &mut workspace.pointer,
+            )
+        } else {
+            full
+        };
+        if focus == Some(keymap::Focus::HistorySearch) {
+            workspace.pointer.clear_frame();
+        }
         if let Some(picker) = &mut view.page.trace_picker {
             if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
                 frame.render_widget(
@@ -5450,41 +5523,28 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 .pending
                 .as_ref()
                 .is_some_and(|change| !matches!(change, Change::MetricHistory { cancelled: true }));
-            analytics.draw(frame, loading, workspace.message.as_deref());
+            analytics.draw(frame, area, loading, workspace.message.as_deref());
             return;
         }
         if area.width >= MIN_WIDTH
             && area.height >= MIN_HEIGHT
             && view.page.turn_picker.is_none()
-            && let Some(navigator) = &mut workspace.prompt_nav
-            && let HistorySelection::Session(session, _) = &view.selection
-        {
-            inspector::draw_prompts(
-                frame,
-                session,
-                workspace.inspector,
-                navigator,
-                workspace.pending.is_some(),
-                workspace.message.as_deref(),
-            );
-            return;
-        }
-        if area.width >= MIN_WIDTH
-            && area.height >= MIN_HEIGHT
-            && view.page.turn_picker.is_none()
-            && let HistorySelection::Session(session, session_view) = &view.selection
+            && let HistorySelection::Session(_, session_view) = &view.selection
             && inspector::Tab::from_view(*session_view).is_some()
         {
             view.page.ui.set_viewport(area.width, area.height);
             inspector::draw(
                 frame,
-                session,
-                &mut view.page,
-                workspace.inspector,
-                !view.newer.is_empty(),
+                area,
+                view,
+                tab,
                 workspace.pending.is_some(),
                 workspace.message.as_deref(),
+                &mut workspace.pointer,
             );
+            if focus == Some(keymap::Focus::HistorySearch) {
+                workspace.pointer.clear_frame();
+            }
             return;
         }
         view.page.ui.set_viewport(area.width, area.height);
@@ -5501,7 +5561,12 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 Constraint::Length(1),
             ])
             .areas(area);
-            evidence_view::header(frame, &view.page.ui, head);
+            evidence_view::header(
+                frame,
+                &view.page.ui,
+                head,
+                (focus == Some(keymap::Focus::HistoryTable)).then_some(&mut workspace.pointer),
+            );
             let browser = view
                 .page
                 .active_findings()
@@ -5588,7 +5653,12 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 _ => format!(" Agenturm   ·   {} observations", view.page.ui.observations),
             };
             frame.render_widget(Paragraph::new(heading).style(heading_style()), brand);
-            draw_view_bar(frame, &view.page.ui, tabs);
+            draw_view_bar(
+                frame,
+                &view.page.ui,
+                tabs,
+                (focus == Some(keymap::Focus::HistoryTable)).then_some(&mut workspace.pointer),
+            );
             table.draw(
                 frame,
                 body,
@@ -5603,14 +5673,16 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             };
             frame.render_widget(Paragraph::new(hint), keys);
         } else {
-            draw(
+            draw_at(
                 frame,
+                area,
                 &view.page.ui,
                 !view.newer.is_empty(),
                 view.page
                     .turn_picker
                     .as_mut()
                     .map(|state| (view.page.turns.as_slice(), state)),
+                (focus == Some(keymap::Focus::HistoryTable)).then_some(&mut workspace.pointer),
             );
         }
         if area.height != 0 {
@@ -5692,7 +5764,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             } else {
                 back_pages
             };
-            let footer = Rect::new(0, area.height.saturating_sub(1), area.width, 1);
+            let footer = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
             let status = if let Some(index) = view.page.review_control {
                 format!(
                     "Review controls › {} · Tab/Shift+Tab · Enter · {status}",
@@ -5719,11 +5791,12 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
         .as_ref()
         .and_then(|catalog| catalog.notice.as_deref());
     let message = workspace.message.as_deref().or(notice).map(str::to_owned);
-    draw_agents(
+    command_center::draw(
         frame,
         &mut workspace.agents,
         workspace.pending.is_some() || workspace.roster_refresh.is_some(),
         message.as_deref(),
+        &mut workspace.pointer,
     );
 }
 
@@ -5785,8 +5858,15 @@ fn is_trace_view(view: &HistoryView) -> bool {
     )
 }
 
+#[cfg(test)]
 fn draw_agents(frame: &mut Frame, agents: &mut AgentList, pending: bool, message: Option<&str>) {
-    command_center::draw(frame, agents, pending, message);
+    command_center::draw(
+        frame,
+        agents,
+        pending,
+        message,
+        &mut navigation::Pointer::default(),
+    );
 }
 
 #[cfg(test)]
@@ -7505,25 +7585,23 @@ mod tests {
         ));
         workspace.finish(Ok(WorkspaceResponse::History(empty_history_page())));
         // Choosing Prompts starts its read without an extra Enter.
-        assert_eq!(workspace.inspector.tab, inspector::Tab::Overview);
+        assert_eq!(workspace.inspector_tab(), inspector::Tab::Overview);
         assert!(!press(&mut workspace, &sender, KeyCode::Char('m')));
-        assert_eq!(workspace.inspector.tab, inspector::Tab::Prompts);
-        assert_eq!(workspace.focus(), keymap::Focus::PromptReader);
+        assert_eq!(workspace.inspector_tab(), inspector::Tab::Prompts);
+        assert_eq!(workspace.focus(), keymap::Focus::PromptNavigator);
         assert!(
             matches!(requests.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::Prompts(owner))) if owner.source == "harness.pi" && owner.session == "selected")
         );
         workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::Prompts(Vec::new()))));
         assert!(workspace.prompt_nav.is_some());
         assert!(workspace.work.is_none());
-        // The UI-04 navigator is an overlay; Esc returns to the same inspector
-        // section before a section switch is available.
-        assert!(!press(&mut workspace, &sender, KeyCode::Esc));
+        // The prompt list is a section and Tab advances to Details without Back.
+        assert!(!press(&mut workspace, &sender, KeyCode::Tab));
         assert!(workspace.prompt_nav.is_none());
-        assert!(!press(&mut workspace, &sender, KeyCode::Char('m')));
         assert!(
             matches!(requests.try_recv(), Ok(WorkspaceRequest::History { selection: HistorySelection::Session(row, SessionView::Details), .. }) if row.session_id == "selected")
         );
-        assert_eq!(workspace.inspector.tab, inspector::Tab::Details);
+        assert_eq!(workspace.inspector_tab(), inspector::Tab::Details);
         workspace.finish(Ok(WorkspaceResponse::History(empty_history_page())));
         assert_eq!(workspace.history.len(), 1);
         for mode in [
@@ -7581,8 +7659,8 @@ mod tests {
             inspector::Tab::Details,
             inspector::Tab::Activity,
         ] {
-            press(&mut workspace, &sender, KeyCode::Right);
-            assert_eq!(workspace.inspector.tab, tab);
+            press(&mut workspace, &sender, KeyCode::Tab);
+            assert_eq!(workspace.inspector_tab(), tab);
             if tab == inspector::Tab::Prompts {
                 assert!(matches!(
                     requests.try_recv(),
@@ -7591,7 +7669,6 @@ mod tests {
                 workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::PromptHistory(
                     prompt_page(WorkAnchor::from(&row)),
                 ))));
-                press(&mut workspace, &sender, KeyCode::Esc);
             } else {
                 assert!(requests.try_recv().is_err());
             }
@@ -7608,7 +7685,7 @@ mod tests {
                 );
             }
         }
-        press(&mut workspace, &sender, KeyCode::Right);
+        press(&mut workspace, &sender, KeyCode::Tab);
         assert!(matches!(
             requests.try_recv(),
             Ok(WorkspaceRequest::History {
@@ -8080,8 +8157,8 @@ mod tests {
                     .iter()
                     .position(|line| line.contains(inspector))
                     .unwrap();
-                assert_eq!(detail_top == 2, width >= 96);
-                assert!(initial[0].contains("partial page"));
+                assert_eq!(detail_top == 3, width >= 96);
+                assert!(initial[1].contains("partial page"));
                 let model = &mut workspace.history.last_mut().unwrap().page.ui;
                 for _ in 0..28 {
                     model.scroll_down();
@@ -8211,12 +8288,12 @@ mod tests {
                 evidence_tables: Default::default(),
             })));
             let _ = frame(&mut workspace);
-            // The inspector opens on its tab strip; Enter enters the content
-            // reader before Left/Right/Down reach panes or scrolling.
-            assert!(!press(&mut workspace, KeyCode::Enter));
-            assert!(!press(&mut workspace, KeyCode::Right));
+            // The section opens ready to scroll.
             assert!(!press(&mut workspace, KeyCode::Down));
-            assert_eq!(workspace.history[0].page.ui.selected_title(), Some("Usage"));
+            assert_eq!(
+                workspace.history[0].page.ui.selected_title(),
+                Some("Activity")
+            );
             assert_eq!(workspace.history[0].page.ui.scroll, 1);
             let inspector = frame(&mut workspace);
 
@@ -8536,9 +8613,8 @@ mod tests {
                 for group in ["beta · 1", "No recorded project", "Unknown"] {
                     assert!(text.contains(group), "{text}");
                 }
-            } else {
-                assert!(text.contains("Tab change"), "{text}");
             }
+            assert!(text.contains("Tab filter"), "{text}");
             assert!(!text.contains("Session inspector"));
             assert_eq!(agents.current().unwrap().session_id, "a-session");
         }
@@ -8581,6 +8657,150 @@ mod tests {
         assert_eq!(workspace.agents.grouping, command_center::Grouping::Source);
         press(&mut workspace, &sender, KeyCode::BackTab);
         assert_eq!(workspace.agents.filter, Filter::All);
+    }
+
+    fn mouse_at(
+        workspace: &mut Workspace,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        screen: &str,
+        token: &str,
+        kind: event::MouseEventKind,
+    ) -> bool {
+        let (row, prefix) = screen
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| line.find(token).map(|column| (row, &line[..column])))
+            .unwrap_or_else(|| panic!("{token:?} missing:\n{screen}"));
+        workspace.mouse(
+            sender,
+            event::MouseEvent {
+                kind,
+                column: prefix.cell_width(),
+                row: row as u16,
+                modifiers: KeyModifiers::NONE,
+            },
+        )
+    }
+
+    #[test]
+    fn cockpit_clicks_follow_rendered_tabs_filters_and_task_rows() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (sender, receiver) = mpsc::channel();
+        let click = MouseEventKind::Down(MouseButton::Left);
+        for (width, height) in [(120, 32), (80, 24), (60, 18)] {
+            let mut workspace = Workspace::new();
+            let mut first = session("harness.codex", "first", "running", None);
+            first.task_title = Some("Fix retry ordering".into());
+            let mut target = session("harness.pi", "target", "completed", None);
+            target.task_title = Some("Verify chart totals".into());
+            workspace
+                .agents
+                .update(catalog(vec![first, target.clone()]));
+
+            let screen = workspace_text(&mut workspace, width, height);
+            assert!(mouse_at(&mut workspace, &sender, &screen, "T Today", click));
+            assert_eq!(workspace.agents.time_scope, TimeScope::Today);
+            let screen = workspace_text(&mut workspace, width, height);
+            assert!(mouse_at(
+                &mut workspace,
+                &sender,
+                &screen,
+                "O History",
+                click
+            ));
+            assert_eq!(workspace.agents.time_scope, TimeScope::All);
+            let screen = workspace_text(&mut workspace, width, height);
+            assert!(mouse_at(&mut workspace, &sender, &screen, "Ready 1", click));
+            assert_eq!(workspace.agents.filter, Filter::Finished);
+            let screen = workspace_text(&mut workspace, width, height);
+            assert!(mouse_at(&mut workspace, &sender, &screen, "› ", click));
+            assert!(receiver.try_recv().is_err(), "a first click only selects");
+            assert!(mouse_at(&mut workspace, &sender, &screen, "› ", click));
+            assert!(matches!(receiver.try_recv(), Ok(WorkspaceRequest::History {
+                selection: HistorySelection::Session(row, SessionView::Overview), ..
+            }) if row == target));
+            workspace.finish(Ok(WorkspaceResponse::History(session_history_page(&[
+                "Session overview",
+            ]))));
+
+            let screen = workspace_text(&mut workspace, width, height);
+            assert!(mouse_at(&mut workspace, &sender, &screen, "Details", click));
+            assert!(matches!(receiver.try_recv(), Ok(WorkspaceRequest::History {
+                selection: HistorySelection::Session(row, SessionView::Details), ..
+            }) if row == target));
+            workspace.finish(Ok(WorkspaceResponse::History(session_history_page(&[
+                "Session details",
+            ]))));
+            let screen = workspace_text(&mut workspace, width, height);
+            assert!(mouse_at(
+                &mut workspace,
+                &sender,
+                &screen,
+                "2 Activity",
+                click
+            ));
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(WorkspaceRequest::History {
+                    selection: HistorySelection::All(WorkspaceView::Activity),
+                    ..
+                })
+            ));
+            workspace.finish(Ok(WorkspaceResponse::History(empty_history_page())));
+            let screen = workspace_text(&mut workspace, width, height);
+            assert!(mouse_at(
+                &mut workspace,
+                &sender,
+                &screen,
+                "1 Agents",
+                click
+            ));
+            assert!(workspace.history.is_empty());
+            assert_eq!(workspace.agents.current(), Some(&target));
+        }
+    }
+
+    #[test]
+    fn roster_wheel_scrolls_without_selecting_and_modal_blocks_background_clicks() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (sender, receiver) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        workspace.agents.update(catalog(
+            (0..32)
+                .map(|index| {
+                    let mut row = session(
+                        "harness.codex",
+                        &format!("session-{index:02}"),
+                        "running",
+                        None,
+                    );
+                    row.task_title = Some(format!("Synthetic task {index:02}").into());
+                    row
+                })
+                .collect(),
+        ));
+        let selected = session_key(workspace.agents.current().unwrap());
+        let screen = workspace_text(&mut workspace, 80, 24);
+        assert!(mouse_at(
+            &mut workspace,
+            &sender,
+            &screen,
+            "Synthetic task 00",
+            MouseEventKind::ScrollDown
+        ));
+        let scrolled = workspace_text(&mut workspace, 80, 24);
+        assert!(!scrolled.contains("Synthetic task 00"));
+        assert_eq!(session_key(workspace.agents.current().unwrap()), selected);
+        press(&mut workspace, &sender, KeyCode::Char('?'));
+        workspace_text(&mut workspace, 80, 24);
+        assert!(!mouse_at(
+            &mut workspace,
+            &sender,
+            &screen,
+            "2 Activity",
+            MouseEventKind::Down(MouseButton::Left)
+        ));
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]
@@ -9595,8 +9815,7 @@ mod tests {
             "Session overview",
             "Session details",
         ]))));
-        assert_eq!(workspace.inspector.tab, inspector::Tab::Overview);
-        assert!(workspace.inspector.tabs_focused);
+        assert_eq!(workspace.inspector_tab(), inspector::Tab::Overview);
 
         let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
         terminal
@@ -9621,21 +9840,17 @@ mod tests {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
 
-        // Choosing Prompts opens the reader; Esc returns to the tab strip.
+        // Choosing Prompts opens the list and leaves the section controls active.
         assert!(!press(&mut workspace, &sender, KeyCode::Right));
-        assert_eq!(workspace.inspector.tab, inspector::Tab::Prompts);
-        assert_eq!(workspace.focus(), keymap::Focus::PromptReader);
+        assert_eq!(workspace.inspector_tab(), inspector::Tab::Prompts);
+        assert_eq!(workspace.focus(), keymap::Focus::PromptNavigator);
         assert!(
             matches!(requests.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::Prompts(owner))) if owner.session == "selected")
         );
         workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::Prompts(Vec::new()))));
         assert!(workspace.prompt_nav.is_some());
-        press(&mut workspace, &sender, KeyCode::Esc);
+        assert!(!press(&mut workspace, &sender, KeyCode::Tab));
         assert!(workspace.prompt_nav.is_none());
-
-        // `m` from the section content loads Details in place and preserves
-        // content focus. Enter from the tab strip sets read focus.
-        assert!(!press(&mut workspace, &sender, KeyCode::Char('m')));
         assert!(matches!(
             requests.try_recv(),
             Ok(WorkspaceRequest::History {
@@ -9646,7 +9861,7 @@ mod tests {
         workspace.finish(Ok(WorkspaceResponse::History(session_history_page(&[
             "Session details",
         ]))));
-        assert_eq!(workspace.inspector.tab, inspector::Tab::Details);
+        assert_eq!(workspace.inspector_tab(), inspector::Tab::Details);
         terminal
             .draw(|frame| draw_workspace(frame, &mut workspace))
             .unwrap();
@@ -9660,9 +9875,7 @@ mod tests {
         assert!(text.contains("Session details value"), "{text}");
 
         assert!(!press(&mut workspace, &sender, KeyCode::Enter));
-        assert!(!workspace.inspector.tabs_focused);
-        // Ctrl+Left/Right switch sections from content without returning to the
-        // tab strip or losing content focus.
+        // The existing Ctrl+Arrow shortcuts also switch sections directly.
         for (mode, title) in [
             (SessionView::Activity, "Activity"),
             (SessionView::Mcp, "MCP"),
@@ -9678,10 +9891,8 @@ mod tests {
                 title,
             ]))));
             assert_eq!(workspace.history.len(), 1);
-            assert!(!workspace.inspector.tabs_focused);
         }
-        assert_eq!(workspace.inspector.tab, inspector::Tab::Overview);
-        assert!(!workspace.inspector.tabs_focused);
+        assert_eq!(workspace.inspector_tab(), inspector::Tab::Overview);
         assert!(!press(&mut workspace, &sender, KeyCode::Esc));
         assert!(workspace.history.is_empty());
         assert_eq!(workspace.agents.current(), Some(&selected));

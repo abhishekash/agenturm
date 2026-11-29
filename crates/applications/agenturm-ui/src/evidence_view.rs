@@ -50,7 +50,12 @@ impl EvidenceSpec {
     }
 }
 
-pub(super) fn header(frame: &mut Frame, model: &super::UiModel, area: Rect) {
+pub(super) fn header(
+    frame: &mut Frame,
+    model: &super::UiModel,
+    area: Rect,
+    pointer: Option<&mut super::workspace::navigation::Pointer>,
+) {
     let [brand, tabs] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
     let coverage = if model.truncated {
@@ -66,12 +71,11 @@ pub(super) fn header(frame: &mut Frame, model: &super::UiModel, area: Rect) {
         .style(heading_style()),
         brand,
     );
-    draw_view_bar(frame, model, tabs);
+    draw_view_bar(frame, model, tabs, pointer);
 }
 
-pub(super) fn loading(frame: &mut Frame, title: &str, inspector: &str) {
-    let [brand, body] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(frame.area());
+pub(super) fn loading(frame: &mut Frame, area: Rect, title: &str, inspector: &str) {
+    let [brand, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
     frame.render_widget(
         Paragraph::new(format!(" Agenturm / {title}")).style(heading_style()),
         brand,
