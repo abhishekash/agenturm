@@ -45,7 +45,8 @@ pub(super) fn drop_indexes(connection: &Connection) {
     // Our synthetic pre-v28 fixtures must also omit later catalog objects.
     connection
         .execute_batch(
-            "DROP TABLE agenturm_session_catalog_state; DROP TABLE agenturm_session_summaries;",
+            "DROP TABLE IF EXISTS agenturm_request_index_state; DROP TABLE IF EXISTS agenturm_request_index;
+             DROP TABLE agenturm_session_catalog_state; DROP TABLE agenturm_session_summaries;",
         )
         .unwrap();
     for name in INDEX_NAMES {
