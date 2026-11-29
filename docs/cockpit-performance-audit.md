@@ -2,6 +2,8 @@
 
 29 November 2026 · Linux x86-64 · Rust release build
 
+[Self-contained HTML](cockpit-performance-audit.html) · [Implementation and qualification](cockpit-performance-results.html)
+
 ## Where the time goes
 
 The largest measured wait is opening the session roster on a large history. The local schema-28 database was 7.0 GiB and held 6,618,142 observations across 42,470 admitted batches. A read-only run of the roster aggregate returned 201 candidates in 27.1 seconds. A second run took 17.8 seconds. These are individual wall-clock samples under desktop load.

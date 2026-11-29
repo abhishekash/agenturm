@@ -1,5 +1,7 @@
 # Implementation plan for responsive cockpit navigation
 
+[Self-contained HTML](cockpit-performance-plan.html) · [Implementation and qualification](cockpit-performance-results.html)
+
 **The main user test is simple.** Launch Agenturm, select a session, press `P`, read its latest local prompt, browse with `[` and `]`, and use Esc to go back. This must work while the collector is busy. Opening local prompt history is already grant-free in the Linux live cockpit. Preserve that behavior, including for sources whose private-content grant was previously revoked. Activating Prompts should open the reader directly. The reader stays open until the user navigates away. [Local prompt history](default-prompt-history.md)
 
 Build on commit `3b8bea8`. Its release build opened a populated inspector in 9–11 ms on the small synthetic fixture. On the active 6.6-million-observation history, the first store read for 200 sessions still took 36.5 seconds. The first number measures a UI interaction and the second measures a database read. Track them separately. [Performance audit](cockpit-performance-audit.md)

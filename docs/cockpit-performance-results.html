@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Responsive cockpit: implementation and qualification · Agenturm</title>
+<style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#162239;--sub:#4a5f79;--line:#c8d3df;--panel:#f0f5fa;--link:#1155a0;--accent:#12675a}
+@media(prefers-color-scheme:dark){:root{--paper:#111927;--ink:#edf4ff;--sub:#afc0d5;--line:#395069;--panel:#1c2b3d;--link:#9bc7ff;--accent:#89dbca}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.63 system-ui,sans-serif}
+main{width:min(100% - 2rem,68rem);margin:clamp(2rem,6vw,5rem) auto;padding-bottom:4rem}
+h1,h2,h3{line-height:1.18;text-wrap:balance;letter-spacing:-.025em}
+h1{font-size:clamp(2rem,5vw,3.65rem);margin:.35rem 0 1rem}
+h2{font-size:clamp(1.5rem,3vw,2.15rem);margin:2.6rem 0 1rem;border-bottom:1px solid var(--line);padding-bottom:.48rem}
+h3{font-size:1.24rem;margin:1.9rem 0 .65rem}
+p,ol,ul{max-width:78ch}li{margin:.5rem 0}
+a{color:var(--link);text-underline-offset:.2em}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.kicker{font-size:.78rem;font-weight:750;text-transform:uppercase;letter-spacing:.15em;color:var(--accent)}
+nav{margin:0 0 2rem;color:var(--sub);font-size:.9rem;display:flex;flex-wrap:wrap;gap:.4rem 1.05rem}
+code,pre{font-family:ui-monospace,monospace;font-size:.92em}code{background:var(--panel);padding:.12em .3em;border-radius:.28rem;overflow-wrap:anywhere}
+pre{background:var(--panel);padding:1rem;border-radius:.5rem;white-space:pre-wrap;overflow-wrap:anywhere}pre code{padding:0}
+.table-scroll{overflow-x:auto;margin:1rem 0 1.2rem;border:1px solid var(--line);border-radius:.55rem}
+table{border-collapse:collapse;width:100%;font-size:.92rem}th,td{vertical-align:top;padding:.62rem .82rem;text-align:left;border-block-end:1px solid var(--line)}
+th{background:var(--panel)}tbody tr:last-child td{border-bottom:0}
+@media(max-width:38rem){th,td{padding:.6rem .55rem}table{min-width:30rem}main{width:calc(100% - 1.5rem)}}
+@media print{main{width:100%;margin:0}nav{display:none}h2{break-after:avoid}.table-scroll{overflow:visible}}
+</style>
+</head>
+<body>
+<main>
+<div class="kicker">Agenturm · Cockpit performance</div>
+<nav aria-label="Related documents"><a href="cockpit-performance-plan.html">Plan</a><a href="cockpit-performance-audit.html">Baseline audit</a><a href="cockpit-performance-results.html">Qualification</a><a href="cockpit-performance-results.md">Markdown source</a></nav>
+<h1 id="responsive-cockpit-implementation-and-qualification">Responsive cockpit: implementation and qualification</h1>
+<p>29 November 2026 · Linux x86-64 · baseline <code>3b8bea8</code></p>
+<p>The first useful screen is now independent of most roster metadata. Once the session keys and retained facts are ready, the roster is selectable. Titles, projects, review and attention status update those same rows later. While status is unresolved, the UI does not label a session clear. The foreground and refresh readers have independent SQLite connections; superseding an active SQLite read cancels its statement. Writes remain ordered.</p>
+<p>Press <strong>P</strong> or activate <strong>Prompts</strong> to open the latest local request. <strong>[</strong> and <strong>]</strong> read adjacent prompts, clear the previous text immediately, and keep navigation available. <strong>Esc</strong> returns to the launching view. The Linux local prompt reader still verifies the exact source, session, event, and revision, including on histories with a revoked private-content grant. Grant-gated tool and telemetry previews were not converted to grant-free reads.</p>
+<h2 id="storage">Storage</h2>
+<p>Schema 30 installs a small catalog and resumes backfill from a committed position in bounded writer transactions. Current pages come from the ordered summary index once ready. Readers retain the historical path for older archives, incomplete backfill, and cursors pinned before a write. Admission and retention update the affected keys within their own transaction. One-shot writers can leave backfill in progress; a running local collector advances it on every tick, including idle ticks. No migration command is required.</p>
+<p>The release storage workload uses exactly one million synthetic observations, with skew, source collisions and tied timestamps. It compares the current page and its cursor against the historical aggregate after a real single-event admission, including source restrictions and the pre-append cursor. The acceptance assertion counts SQLite work for both the roster and its fact lookups. Ordinary tests also cover interrupted backfill, concurrent admissions, corrections, pruning and restoring a partially built catalog.</p>
+<h2 id="process-boundary">Process boundary</h2>
+<p>An explicitly installed Linux user service now owns both the collector and the loopback OTLP receiver. A matching cockpit attaches without replacing or restarting the unit; an unmanaged cockpit uses embedded collection. Plain <code>collect --watch</code> remains listener-free with its configured retention policy. Upgrade older units through the existing <code>agenturm service install</code> command if they should enable capture. The cockpit does not auto-install a service: grant-fenced private previews still need a secure path to the writer, and a normal launch must not silently disable them. An explicit archive opens read-only and starts neither service nor receiver.</p>
+<p>The isolated process test sends metrics, traces and logs with no cockpit running, follows a native source, opens two cockpits on the resulting history, restarts the collector and replays an acknowledged export. It verifies retained counts, cursor advancement and one owner. It runs a real collector child and exercises the unit contract through a fixture manager; it does not reconfigure the host's systemd user manager.</p>
+<h2 id="measurements">Measurements</h2>
+<h3 id="sqlite-one-million-retained-observations-one-append">SQLite: one million retained observations, one append</h3>
+<div class="table-scroll" role="region" aria-label="Comparison table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Release operation</th>
+<th style="text-align: right;">Aggregate p50 / p95</th>
+<th style="text-align: right;">Indexed p50 / p95</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Single-event commit</td>
+<td style="text-align: right;">102.19 / 117.81 ms</td>
+<td style="text-align: right;">109.84 / 126.93 ms</td>
+</tr>
+<tr>
+<td>200-session refresh after the commit</td>
+<td style="text-align: right;">1,973.45 / 2,808.42 ms</td>
+<td style="text-align: right;">1.29 / 1.90 ms</td>
+</tr>
+</tbody>
+</table></div>
+<p>Four alternating runs per arm, with equivalent seeded copies and a warmed reader per run. The measured median ingestion increment was <strong>7.65 ms (+7.49%)</strong>, not a general throughput estimate. The indexed path recorded 200 summary scan steps, zero observation full-scan steps, zero sorts, and 12,319 combined VM steps including indexed lifecycle and relationship lookups. Schema installation was 14.5 ms; backfill was 3.77 s with a longest writer step of 48.4 ms and 52 KiB of checkpointed growth on this fixture. The separately paced live upgrade and backfill below took 11.9 s. Those upgrade times are not startup samples.</p>
+<h3 id="terminal-8024-pty-release-builds">Terminal: 80×24 PTY, release builds</h3>
+<div class="table-scroll" role="region" aria-label="Comparison table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Scenario and action</th>
+<th style="text-align: right;">p50</th>
+<th style="text-align: right;">p95</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Baseline, one-million-observation archive: first selectable roster</td>
+<td style="text-align: right;">4,015.16 ms</td>
+<td style="text-align: right;">43,588.54 ms</td>
+</tr>
+<tr>
+<td>Indexed, migrated million-observation archive: first selectable roster</td>
+<td style="text-align: right;">13.33 ms</td>
+<td style="text-align: right;">16.21 ms</td>
+</tr>
+<tr>
+<td>Indexed, million-observation live history with collector running: first selectable roster</td>
+<td style="text-align: right;">12.38 ms</td>
+<td style="text-align: right;">16.03 ms</td>
+</tr>
+<tr>
+<td>Same live history: P to reader</td>
+<td style="text-align: right;">0.35 ms</td>
+<td style="text-align: right;">0.71 ms</td>
+</tr>
+<tr>
+<td>Same live history: P to verified prompt text</td>
+<td style="text-align: right;">17.50 ms</td>
+<td style="text-align: right;">18.12 ms</td>
+</tr>
+<tr>
+<td>Same live history: [ to adjacent prompt text</td>
+<td style="text-align: right;">8.79 ms</td>
+<td style="text-align: right;">10.86 ms</td>
+</tr>
+<tr>
+<td>Same live history: Esc back from the reader</td>
+<td style="text-align: right;">5.27 ms</td>
+<td style="text-align: right;">10.27 ms</td>
+</tr>
+<tr>
+<td>Same live history: Enter to ready inspector</td>
+<td style="text-align: right;">9.15 ms</td>
+<td style="text-align: right;">11.56 ms</td>
+</tr>
+<tr>
+<td>Same live history: Esc back from the inspector</td>
+<td style="text-align: right;">6.46 ms</td>
+<td style="text-align: right;">12.98 ms</td>
+</tr>
+<tr>
+<td>Same live history: quit to process exit</td>
+<td style="text-align: right;">2.15 ms</td>
+<td style="text-align: right;">3.22 ms</td>
+</tr>
+</tbody>
+</table></div>
+<p>Twelve runs per scenario. The live workload appended a prompt through the configured source, moving its session above the first-page boundary, and acknowledged nine synthetic metric exports during interactive sampling. The source's prior content revocation remained in force. The candidate archive and live startup values use migrated synthetic fixtures and warm filesystem runs. Desktop load varied, especially for the baseline archive; the controlled SQLite comparison is a better measure of storage work. The PTY sees cells decoded from terminal output, not their display time in a terminal emulator.</p>
+<p>The separate 200-session / 20,000-observation archive stayed at schema 28 to cover the legacy read path. Selectable-roster p95 was 306.14 ms baseline and 124.51 ms candidate. Down-to-first-output p95 was 2.15 and 1.76 ms respectively over 180 keys per build; this is a terminal-output proxy, not a measurement of selection movement during sustained ingestion. Release <code>TestBackend</code> render-only p95 for a 1,000-row roster at 120×32 went from 27.52 to 0.93 ms; filtered evidence went from 3.63 to 0.66 ms. Deterministic render tests additionally cover Unicode, focus, and resize at 60×18, 80×24 and 120×32.</p>
+<p>Workspace qualification: 1,077 tests passed and four opt-in tests were skipped in the ordinary run. Workspace/all-target Clippy and formatting checks passed.</p>
+<h2 id="reproduce">Reproduce</h2>
+<pre><code class="language-sh">cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+AGENTURM_CATALOG_BENCH_REPEATS=4 cargo test --release --locked -p agenturm-store \
+  benchmark_million_observation_roster -- --ignored --nocapture
+
+python -m pip install pyte==0.8.2  # use a temporary virtual environment
+python scripts/benchmark-cockpit.py ./target/release/agenturm \
+  --archive /path/to/synthetic/history.sqlite --runs 12
+</code></pre>
+<p>The PTY harness accepts an isolated synthetic <code>--fixture-home</code> for live prompt tests. Pass the expected latest and older synthetic text as short <code>--latest-prompt</code> and <code>--older-prompt</code> tokens, and <code>--moves 0</code> to use the initially selected row. It reports counts and durations only; it does not save PTY output. Fixture setup and SQLite backfill are outside the steady-state samples. Terminal-emulator presentation is not included.</p>
+<h2 id="remaining-qualification">Remaining qualification</h2>
+<ul>
+<li>Add a writer-fenced private-preview transport before automatically installing or switching a cockpit to the managed daemon. Qualify the actual systemd deployment separately from the process fixture.</li>
+<li>The deterministic tests hold a roster refresh and enrichment open while exercising movement, prompt and inspector navigation. The PTY and SQLite runs are complementary, not a wall-clock measurement of those deliberately stalled tests. They do not split every foreground sample into queue, SQLite, native read, model and terminal phases.</li>
+<li>Measure cold-cache startup, sustained collector CPU/throughput, WAL checkpoint progress, and retention under long-running real workloads before tuning source rotation or maintenance further. Do not extrapolate the synthetic percentiles to all histories or terminals.</li>
+</ul>
+<p><a href="cockpit-performance-results.html">Self-contained HTML</a> · <a href="cockpit-performance-plan.html">Plan</a> · <a href="cockpit-performance-audit.html">Baseline audit</a></p>
+</main>
+</body>
+</html>

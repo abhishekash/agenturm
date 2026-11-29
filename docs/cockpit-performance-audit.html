@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cockpit navigation performance audit · Agenturm</title>
+<style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#162239;--sub:#4a5f79;--line:#c8d3df;--panel:#f0f5fa;--link:#1155a0;--accent:#12675a}
+@media(prefers-color-scheme:dark){:root{--paper:#111927;--ink:#edf4ff;--sub:#afc0d5;--line:#395069;--panel:#1c2b3d;--link:#9bc7ff;--accent:#89dbca}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.63 system-ui,sans-serif}
+main{width:min(100% - 2rem,68rem);margin:clamp(2rem,6vw,5rem) auto;padding-bottom:4rem}
+h1,h2,h3{line-height:1.18;text-wrap:balance;letter-spacing:-.025em}
+h1{font-size:clamp(2rem,5vw,3.65rem);margin:.35rem 0 1rem}
+h2{font-size:clamp(1.5rem,3vw,2.15rem);margin:2.6rem 0 1rem;border-bottom:1px solid var(--line);padding-bottom:.48rem}
+h3{font-size:1.24rem;margin:1.9rem 0 .65rem}
+p,ol,ul{max-width:78ch}li{margin:.5rem 0}
+a{color:var(--link);text-underline-offset:.2em}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.kicker{font-size:.78rem;font-weight:750;text-transform:uppercase;letter-spacing:.15em;color:var(--accent)}
+nav{margin:0 0 2rem;color:var(--sub);font-size:.9rem;display:flex;flex-wrap:wrap;gap:.4rem 1.05rem}
+code,pre{font-family:ui-monospace,monospace;font-size:.92em}code{background:var(--panel);padding:.12em .3em;border-radius:.28rem;overflow-wrap:anywhere}
+pre{background:var(--panel);padding:1rem;border-radius:.5rem;white-space:pre-wrap;overflow-wrap:anywhere}pre code{padding:0}
+.table-scroll{overflow-x:auto;margin:1rem 0 1.2rem;border:1px solid var(--line);border-radius:.55rem}
+table{border-collapse:collapse;width:100%;font-size:.92rem}th,td{vertical-align:top;padding:.62rem .82rem;text-align:left;border-block-end:1px solid var(--line)}
+th{background:var(--panel)}tbody tr:last-child td{border-bottom:0}
+@media(max-width:38rem){th,td{padding:.6rem .55rem}table{min-width:30rem}main{width:calc(100% - 1.5rem)}}
+@media print{main{width:100%;margin:0}nav{display:none}h2{break-after:avoid}.table-scroll{overflow:visible}}
+</style>
+</head>
+<body>
+<main>
+<div class="kicker">Agenturm · Cockpit performance</div>
+<nav aria-label="Related documents"><a href="cockpit-performance-plan.html">Plan</a><a href="cockpit-performance-audit.html">Baseline audit</a><a href="cockpit-performance-results.html">Qualification</a><a href="cockpit-performance-audit.md">Markdown source</a></nav>
+<h1 id="cockpit-navigation-performance-audit">Cockpit navigation performance audit</h1>
+<p>29 November 2026 · Linux x86-64 · Rust release build</p>
+<p><a href="cockpit-performance-audit.html">Self-contained HTML</a> · <a href="cockpit-performance-results.html">Implementation and qualification</a></p>
+<h2 id="where-the-time-goes">Where the time goes</h2>
+<p>The largest measured wait is opening the session roster on a large history. The local schema-28 database was 7.0 GiB and held 6,618,142 observations across 42,470 admitted batches. A read-only run of the roster aggregate returned 201 candidates in 27.1 seconds. A second run took 17.8 seconds. These are individual wall-clock samples under desktop load.</p>
+<p>SQLite uses the session index to visit observations, looks up each observation's batch, and builds temporary trees for grouping and ordering. The limit applies after that work. In a single pinned read transaction, forcing a sequential scan returned identical candidates in 10.3 and 10.4 seconds. Both plans still scale with retained history. A permanent planner hint would also apply to stores with different proportions of session and source observations.</p>
+<p>A fresh Rust Store connection opened in 1.49 ms. Its first 200-session page, including fact lookups, took 36.53 seconds while the history was active. The next live read returned a changed page, so the cache-hit measurements below use a stable synthetic fixture. These samples include filesystem and competing workload effects. The three-second roster refresh interval starts again after the response.</p>
+<h2 id="interaction-measurements">Interaction measurements</h2>
+<p>An 80×24 PTY drove the release binary through the normal <code>cockpit --db</code> entry point. The fixture contained 200 sessions and 20,000 synthetic observations with no live collector. The harness waited for a populated roster, sent 15 Down keys, opened the selected session, switched to Prompts and Details, returned to the roster and quit.</p>
+<div class="table-scroll" role="region" aria-label="Comparison table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Operation</th>
+<th>Observed latency</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Enter to output containing the loaded inspector tab strip, original 80 ms poll</td>
+<td>81.3, 81.5, 89.0 ms</td>
+</tr>
+<tr>
+<td>Same action with the shorter initial poll</td>
+<td>9.3, 9.4, 11.5 ms</td>
+</tr>
+<tr>
+<td>Down to first terminal bytes, final build</td>
+<td>Per-run medians of 1.9–2.1 ms</td>
+</tr>
+<tr>
+<td>Prompts to prepared Details pane, final build</td>
+<td>0.7, 3.1, 0.8 ms</td>
+</tr>
+<tr>
+<td>First 200-session Store read on the stable fixture</td>
+<td>90.8 ms</td>
+</tr>
+<tr>
+<td>Five repeated Store reads on the same connection and snapshot</td>
+<td>0.047–0.130 ms</td>
+</tr>
+</tbody>
+</table></div>
+<p>The PTY measured terminal output from the process. Terminal-emulator presentation adds its own latency. The before/after runs used the same fixture and key sequence to test the polling change. The timings are three desktop runs with concurrent build activity. Production key-to-frame percentiles, collector CPU, peak memory and checkpoint stalls require a longer instrumented run.</p>
+<h2 id="changes-in-this-checkout">Changes in this checkout</h2>
+<ul>
+<li>The store keeps one unrestricted first page per connection. It resolves the current snapshot inside a read transaction before reuse and checks the requested page size. New admissions and retention barriers change the snapshot. Source-restricted queries take their own read path. The cockpit still refreshes titles, review marks and pending requests separately.</li>
+<li>Overview, Details, Activity and Tools share a pinned session page. The app supplies the actual pane IDs, including any suffix needed to avoid an extension ID collision. Switching among available sections selects the prepared pane. Older pages and projections such as MCP use the loader.</li>
+<li>The roster computes group sizes and duplicate-title counts in one pass per frame and finds delegated parents in one pass per catalog update. Evidence tables format only the one-line rows that fit between the column header and the bottom border.</li>
+<li>The event loop checks for a result after 8 ms following an active redraw, doubling the wait up to 80 ms for longer reads. Keyboard events wake the poll immediately. The roster labels the selection keys, the inspector labels the section and open keys, and selecting Prompts shows its entry action.</li>
+</ul>
+<h2 id="remaining-work-in-priority-order">Remaining work in priority order</h2>
+<div class="table-scroll" role="region" aria-label="Comparison table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Priority</th>
+<th>Path</th>
+<th>Cost or failure mode</th>
+<th>Improvement and verification</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Session catalog on first open and after writes</td>
+<td>Each changed snapshot reaggregates millions of observations. Even a warm connection misses during active ingestion.</td>
+<td>Maintain session summaries in the admission transaction and index the newest-session order. Keep the pinned historical query for older snapshots. Compare results across revisions, out-of-order events, equal timestamps, source grants and pruning. Measure index build, write cost and database growth.</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Foreground navigation during refresh</td>
+<td>One loader executes requests serially. A navigation action can wait for an entire roster refresh. Some input paths return while a request is pending. Exiting can wait for an in-flight read.</td>
+<td>Give interactive reads priority and make background SQLite reads interruptible. Keep mutation ordering intact. Measure Enter-to-ready and quit during a deliberately slow refresh.</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Collector tick</td>
+<td>The cockpit schedules collection at one-second intervals. Kernel refresh admits batches, reads up to 16,384 recent observations and evaluates extensions. The collection report consumes admission results and failures.</td>
+<td>Instrument admission, history read and extension evaluation independently. Evaluate a collection-only path that retains storage-failure reporting. Measure idle CPU, interference during navigation and ingestion throughput with a backlog.</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Roster enrichment</td>
+<td>Each nonempty page also reads up to 256 observations for activity captions and 5,000 for pending requests. Native context can scan up to 32 MiB of Claude prefixes per roster and reopens the store to verify identity.</td>
+<td>Deliver the basic roster first and fill labels and attention state separately. Reuse verified facts by source, receipt and identity. Keep partial or loading state visible and verify changes to grants and review marks.</td>
+</tr>
+<tr>
+<td>5</td>
+<td>Opening one inspector</td>
+<td>The default session history page reads up to 500 records, evaluates extensions, then builds panes and tables for several sections. Reusing the result speeds tab navigation but first open pays for all those models.</td>
+<td>Time extension evaluation, evidence sorting, pane construction and first paint separately. Build expensive secondary panes on first use against the pinned page.</td>
+</tr>
+<tr>
+<td>6</td>
+<td>Scrolling and filtering</td>
+<td>The roster still builds off-screen variable-height rows, filters compute several counts per frame, and project-label disambiguation scans the catalog. Generic pane layout wraps full content for scroll bounds and rendering. Evidence filtering still builds index vectors.</td>
+<td>Cache counts and project labels when filters or data change, cache wrapping by pane and width, and render only visible roster rows. Compare buffers during resize, Unicode wrapping, filtering and deep scrolling.</td>
+</tr>
+<tr>
+<td>7</td>
+<td>Background I/O and tail latency</td>
+<td>Source rotation can discard process-local prefix verification caches. Startup performs source discovery before the first saved roster. Long reads can overlap writes, checkpointing or retention. The sampled WAL occupied 583 MiB.</td>
+<td>Measure process starts, bytes hashed, discovery time, read-transaction duration, checkpoint progress and retention time during normal collection. WAL size alone cannot identify checkpoint starvation.</td>
+</tr>
+<tr>
+<td>8</td>
+<td>Performance regression coverage</td>
+<td>Query-work tests cover recent observation pages. They do not exercise the interaction between a refresh, a queued key and terminal output.</td>
+<td>Use a large synthetic catalog and PTY workload in release mode. Record first useful roster, key-to-first-output, key-to-ready, refresh queue time, query work and idle CPU separately. Exercise archive and live collection at 60×18, 80×24 and 120×32.</td>
+</tr>
+</tbody>
+</table></div>
+<p>The storage and source-poll benchmarks cover complementary workloads. <a href="navigation-performance.md">Indexed history pages</a> · <a href="jsonl-source-poll-performance.md">Verified source prefixes</a></p>
+</main>
+</body>
+</html>
