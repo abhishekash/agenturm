@@ -5,6 +5,7 @@
 //! scripts/render_rust_command_center.py renders those cells for visual review.
 
 use super::*;
+use agenturm_kernel::{FileChange, Observation, ObservationIdentity, ObservationKind};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 use serde_json::{Value, json};
 
@@ -631,8 +632,10 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
 }
 
 fn record_request(owner: &mut RecordedSession, reason: &str, event: &str, seen: bool) {
+    let mut anchor = WorkAnchor::from(&*owner);
+    anchor.turn.clone_from(&owner.turn_id);
     owner.pending_requests.push(RequestEntry {
-        owner: WorkAnchor::from(&*owner),
+        owner: anchor,
         event_id: event.into(),
         revision: 0,
         timestamp: owner.updated_at_unix_ns,
@@ -640,43 +643,381 @@ fn record_request(owner: &mut RecordedSession, reason: &str, event: &str, seen: 
         seen,
         proof: RequestProof {
             snapshot_id: owner.snapshot_id,
-            history_identity: None,
+            history_identity: owner.history_identity.clone(),
         },
     });
 }
 
+const BILLING_SOURCE: &str = "harness.codex.2ac379be614865d30f98bade9b77d921";
+const CLI_SOURCE: &str = "harness.kiro.194ca796ce4a08fbbf4dc95c465abc4a";
+const WEB_SOURCE: &str = "harness.pi.4bfe167b16c9a0ed67a44e4aa357b81f";
+const DOCS_SOURCE: &str = "harness.claude.7352d21d51cd97afeb8868f1dad01b77";
+const BILLING_SESSION: &str = "b47a20e9-408a-403a-a897-e223c73d823d";
+const APPROVAL_EVENT: &str = "e-8f634a";
+const INPUT_EVENT: &str = "e-f69e20";
+
+enum AttentionVariant {
+    Base,
+    TwoRequestsInTurn,
+    SameNamedWorkers,
+}
+
+struct AttentionFixture {
+    catalog: SessionCatalog,
+    evidence: [Observation; 4],
+    // Synthetic reveal text for APPROVAL_EVENT; RequestEntry carries no command.
+    approval_command: Option<&'static str>,
+}
+
+fn attention_fixture(variant: AttentionVariant) -> AttentionFixture {
+    let recorded = |source: &str, session, turn: &str, title, state, project, minutes| {
+        let mut row = task(session, title, state, project, minutes);
+        row.harness_id = source.into();
+        row.turn_id = Some(turn.into());
+        row.history_identity = Some("h-dd0396".into());
+        row
+    };
+    let mut billing = recorded(
+        BILLING_SOURCE,
+        BILLING_SESSION,
+        "t-b7314f",
+        "Invoice rounding",
+        "waiting",
+        "/work/billing",
+        4,
+    );
+    record_request(&mut billing, "codex_approval_request", APPROVAL_EVENT, true);
+    if matches!(variant, AttentionVariant::TwoRequestsInTurn) {
+        record_request(&mut billing, "codex_approval_request", "e-857d82", false);
+    }
+
+    let parent = recorded(
+        CLI_SOURCE,
+        "s-d379e8",
+        "t-a10ef3",
+        "Release notes",
+        "idle",
+        "/work/cli",
+        2,
+    );
+    let mut cli = recorded(
+        CLI_SOURCE,
+        "s-1a35e9",
+        "t-1c9eb6",
+        "Changelog",
+        "waiting",
+        "/work/cli",
+        1,
+    );
+    cli.parent_session_id = Some(parent.session_id.clone());
+    cli.relationship_kind = Some(RelationshipKind::Delegated);
+    cli.worker_id = Some("w-7142ce".into());
+    record_request(&mut cli, "kiro_interaction_pending", INPUT_EVENT, false);
+
+    let mut web = recorded(
+        WEB_SOURCE,
+        "s-c18701",
+        "t-a424ed",
+        "Route cleanup",
+        "completed",
+        "/work/web",
+        2,
+    );
+    web.native_context = Some(Box::new(NativeSessionContext {
+        last_activity: Some("Edited src/routes.rs".into()),
+        ..NativeSessionContext::default()
+    }));
+    let mut docs = recorded(
+        DOCS_SOURCE,
+        "s-86b4ab",
+        "t-25fb26",
+        "Install guide",
+        "running",
+        "/work/docs",
+        0,
+    );
+    docs.native_context = Some(Box::new(NativeSessionContext {
+        last_activity: Some("Reading README.md".into()),
+        ..NativeSessionContext::default()
+    }));
+
+    let observation =
+        |row: &RecordedSession, event: &str, operation: Option<&str>, before: u64, kind| {
+            let mut identity = ObservationIdentity::session(row.session_id.as_str());
+            identity.turn_id.clone_from(&row.turn_id);
+            identity.worker_id.clone_from(&row.worker_id);
+            identity.operation_id = operation.map(str::to_owned);
+            Observation {
+                harness_id: ExtensionId::parse(row.harness_id.as_str()).unwrap(),
+                identity,
+                event_id: event.into(),
+                revision: 0,
+                observed_at_unix_ns: row.updated_at_unix_ns - before,
+                kind,
+            }
+        };
+    let evidence = [
+        observation(
+            &web,
+            "e-a73fdc",
+            Some("o-42837a"),
+            20_000_000_000,
+            ObservationKind::Check {
+                category: "test".into(),
+                result: "passed".into(),
+            },
+        ),
+        observation(
+            &web,
+            "e-d89821",
+            Some("o-703daa"),
+            10_000_000_000,
+            ObservationKind::FileChange(FileChange {
+                files: 1,
+                digest: "5c92e17add8a01f63d957b32b5cd8240f898fb3231af8157bf45126a99caa13e".into(),
+            }),
+        ),
+        observation(
+            &web,
+            "e-2c61a9",
+            None,
+            0,
+            ObservationKind::Lifecycle {
+                state: "completed".into(),
+                reason_code: None,
+            },
+        ),
+        observation(
+            &docs,
+            "e-c83884",
+            Some("o-a2f447"),
+            0,
+            ObservationKind::Tool {
+                category: "read".into(),
+                result: "success".into(),
+            },
+        ),
+    ];
+    let mut sessions = vec![billing, parent, cli, web, docs];
+    if matches!(variant, AttentionVariant::SameNamedWorkers) {
+        let source = "harness.kiro.0a698baac103741c4b779cea221493e3";
+        let other_parent = recorded(
+            source,
+            "s-10a8c5",
+            "t-cd64a8",
+            "Upgrade notes",
+            "idle",
+            "/work/cli",
+            2,
+        );
+        let mut other_worker = recorded(
+            source,
+            "s-b34a85",
+            "t-475fb3",
+            "Changelog",
+            "waiting",
+            "/work/cli",
+            1,
+        );
+        other_worker.parent_session_id = Some(other_parent.session_id.clone());
+        other_worker.relationship_kind = Some(RelationshipKind::Delegated);
+        other_worker.worker_id = Some("w-ee18ea".into());
+        record_request(
+            &mut other_worker,
+            "kiro_interaction_pending",
+            "e-523610",
+            false,
+        );
+        sessions.extend([other_parent, other_worker]);
+    }
+    AttentionFixture {
+        catalog: SessionCatalog {
+            sessions,
+            older: None,
+            notice: None,
+            day_start_unix_ns: 1,
+        },
+        evidence,
+        approval_command: Some("cargo test -p billing"),
+    }
+}
+
+impl AttentionFixture {
+    fn metadata_only(mut self) -> Self {
+        self.approval_command = None;
+        self
+    }
+}
+
+#[test]
+fn command_center_attention_fixture_keeps_exact_request_and_evidence_identities() {
+    let full = attention_fixture(AttentionVariant::Base);
+    assert_eq!(full.approval_command, Some("cargo test -p billing"));
+    let expected_approval = full.catalog.sessions[0].pending_requests[0].clone();
+    let metadata_only = full.metadata_only();
+    assert_eq!(metadata_only.approval_command, None);
+    let [billing, parent, cli, web, docs] = metadata_only.catalog.sessions.as_slice() else {
+        panic!("expected four tasks and the recorded Kiro parent");
+    };
+    let [approval] = billing.pending_requests.as_slice() else {
+        panic!("expected one approval");
+    };
+    let [input] = cli.pending_requests.as_slice() else {
+        panic!("expected one input request");
+    };
+    assert_eq!(approval, &expected_approval);
+    assert_eq!(
+        (approval.event_id.as_str(), input.event_id.as_str()),
+        (APPROVAL_EVENT, INPUT_EVENT)
+    );
+    assert_eq!(
+        approval.owner,
+        WorkAnchor {
+            source: BILLING_SOURCE.into(),
+            session: BILLING_SESSION.into(),
+            worker: None,
+            turn: Some("t-b7314f".into()),
+        }
+    );
+    assert_eq!(
+        input.owner,
+        WorkAnchor {
+            source: CLI_SOURCE.into(),
+            session: "s-1a35e9".into(),
+            worker: Some("w-7142ce".into()),
+            turn: Some("t-1c9eb6".into()),
+        }
+    );
+    assert_eq!(cli.parent_session_id.as_ref(), Some(&parent.session_id));
+    assert_eq!(cli.relationship_kind, Some(RelationshipKind::Delegated));
+    assert!(approval.timestamp < input.timestamp);
+    for (request, owner) in [(approval, billing), (input, cli)] {
+        assert_eq!(request.proof.snapshot_id, owner.snapshot_id);
+        assert_eq!(request.proof.history_identity, owner.history_identity);
+    }
+    assert!(web.pending_requests.is_empty() && docs.pending_requests.is_empty());
+    assert_eq!(docs.state.as_deref(), Some("running"));
+
+    let [check, edit, completed, read] = &metadata_only.evidence;
+    for (event, row, event_id) in [
+        (check, web, "e-a73fdc"),
+        (edit, web, "e-d89821"),
+        (completed, web, "e-2c61a9"),
+        (read, docs, "e-c83884"),
+    ] {
+        assert_eq!(event.harness_id.as_str(), row.harness_id);
+        assert_eq!(event.identity.session_id.as_ref(), Some(&row.session_id));
+        assert_eq!(event.identity.turn_id, row.turn_id);
+        assert_eq!(event.identity.worker_id, row.worker_id);
+        assert_eq!((event.event_id.as_str(), event.revision), (event_id, 0));
+    }
+    assert!(matches!(&check.kind, ObservationKind::Check { result, .. } if result == "passed"));
+    assert!(matches!(&edit.kind, ObservationKind::FileChange(change) if change.is_valid()));
+    assert!(
+        matches!(&completed.kind, ObservationKind::Lifecycle { state, .. } if state == "completed")
+    );
+    assert!(matches!(&read.kind, ObservationKind::Tool { category, .. } if category == "read"));
+    assert_ne!(check.identity.operation_id, edit.identity.operation_id);
+    assert!(check.observed_at_unix_ns < edit.observed_at_unix_ns);
+    assert!(edit.observed_at_unix_ns < completed.observed_at_unix_ns);
+}
+
+#[test]
+fn command_center_attention_fixture_distinguishes_same_turn_requests() {
+    let demo = attention_fixture(AttentionVariant::TwoRequestsInTurn);
+    let [first, second] = demo.catalog.sessions[0].pending_requests.as_slice() else {
+        panic!("expected two requests in the billing turn");
+    };
+    assert_eq!(first.owner, second.owner);
+    assert_eq!(first.proof, second.proof);
+    assert_eq!(first.timestamp, second.timestamp);
+    assert_eq!(
+        (first.event_id.as_str(), second.event_id.as_str()),
+        (APPROVAL_EVENT, "e-857d82")
+    );
+    assert!(first.seen && !second.seen);
+}
+
+#[test]
+fn command_center_attention_fixture_keeps_same_named_workers_distinct_on_refresh() {
+    let mut catalog = attention_fixture(AttentionVariant::SameNamedWorkers).catalog;
+    let workers = catalog
+        .sessions
+        .iter()
+        .filter(|row| row.worker_id.is_some())
+        .collect::<Vec<_>>();
+    let [first, second] = workers.as_slice() else {
+        panic!("expected two delegated workers");
+    };
+    assert_eq!(first.display_name(), second.display_name());
+    assert_eq!(first.provider_label(), second.provider_label());
+    assert_ne!(first.parent_session_id, second.parent_session_id);
+    let first = &first.pending_requests[0];
+    let second = second.pending_requests[0].clone();
+    assert_ne!(first.owner.source, second.owner.source);
+    assert_ne!(first.owner.session, second.owner.session);
+    assert_ne!(first.owner.worker, second.owner.worker);
+    assert_ne!(first.owner.turn, second.owner.turn);
+    assert_ne!(first.event_id, second.event_id);
+
+    let mut agents = AgentList {
+        flat: true,
+        ..AgentList::default()
+    };
+    agents.update(catalog.clone());
+    let key = (second.owner.source.clone(), second.owner.session.clone());
+    agents.apply_filters(Some(&key));
+    assert_eq!(
+        agents.current().unwrap().pending_requests.as_slice(),
+        std::slice::from_ref(&second)
+    );
+    let selected_before = agents.selection.selected();
+    let first_session = first.owner.session.clone();
+    let first_worker = catalog
+        .sessions
+        .iter_mut()
+        .find(|row| row.session_id == first_session)
+        .unwrap();
+    first_worker.updated_at_unix_ns = second.timestamp + 1;
+    catalog.sessions.reverse();
+    assert!(!agents.update(catalog));
+    assert_ne!(agents.selection.selected(), selected_before);
+    assert_eq!(
+        agents.current().unwrap().pending_requests.as_slice(),
+        &[second]
+    );
+}
+
 #[test]
 fn attention_demo_rows_name_codex_approval_kiro_input_and_quiet_activity() {
-    let project = "/work/agenturm-demo";
-    let mut codex = task("fixture-codex-approval", "Payments", "waiting", project, 0);
-    let mut kiro = task("fixture-kiro-input", "Checkout", "waiting", project, 0);
-    kiro.harness_id = "harness.kiro".into();
-    let quiet = task("fixture-quiet-build", "Build docs", "running", project, 8);
-    record_request(&mut codex, "codex_approval_request", "codex-approval", true);
-    record_request(&mut kiro, "kiro_interaction_pending", "kiro-input", false);
-    let mut agents = AgentList::default();
-    agents.update(SessionCatalog {
-        sessions: vec![quiet, codex, kiro],
-        older: None,
-        notice: None,
-        day_start_unix_ns: 1,
-    });
+    // The legacy roster folds delegated workers. Use All agents' flat view
+    // to check both requests without changing the fixture's recorded ancestry.
+    let mut agents = AgentList {
+        flat: true,
+        ..AgentList::default()
+    };
+    agents.update(
+        attention_fixture(AttentionVariant::Base)
+            .metadata_only()
+            .catalog,
+    );
     let text = lines(&render(&mut agents, 120, 32, false, None)).join("\n");
     for expected in [
-        "Payments",
+        "Invoice rounding",
         "Approval",
         "Approval requested",
-        "Checkout",
+        "Changelog",
         "Input",
         "Input requested",
-        "Build docs",
+        "Route cleanup",
+        "Install guide",
         "Working",
         "Attention 2",
     ] {
         assert!(text.contains(expected), "missing {expected}:\n{text}");
     }
     assert!(
-        !text.contains("Needs you · Build docs"),
+        !text.contains("Needs you · Install guide"),
         "quiet activity is not an attention request"
     );
 }

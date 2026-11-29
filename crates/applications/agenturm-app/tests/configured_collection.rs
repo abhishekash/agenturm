@@ -191,6 +191,219 @@ fn standalone_harness_commits_without_admitting_malformed_or_failed_sources() {
 
 #[cfg(unix)]
 #[test]
+fn standalone_harness_admits_observability_story_with_or_without_decision() {
+    use agenturm_kernel::native_review::{NativeRequest, NativeRequestKind, NativeRequestState};
+    use agenturm_kernel::permission::{
+        PermissionDecision, PermissionDecisionKind, PermissionOrigin, PermissionScope,
+    };
+    use agenturm_kernel::{Observation, ObservationIdentity, ObservationKind, WorkerLaunch};
+
+    fn event<'a>(rows: &'a [Observation], source: &str, id: &str) -> &'a Observation {
+        rows.iter()
+            .find(|row| row.harness_id.as_str() == source && row.event_id == id)
+            .unwrap_or_else(|| panic!("missing {source}/{id}"))
+    }
+
+    let Some((host, adapter)) = standalone_harness_paths() else {
+        return;
+    };
+    const FULL: &str = "fixture.4d9a";
+    const OMITTED: &str = "fixture.391e";
+    const APPROVAL_ID: &str = "63daa832c89d5e71536d940ad156333ed54a3a0ea3450d741370a36a9dead094";
+    const INPUT_ID: &str = "4dbceb8ee2794b8a4af7f5907731ee9e6df7f8668c0c94775e4feda236691cbc";
+
+    let root = temporary_directory();
+    let config = standalone_collection_config(
+        &root,
+        &host,
+        &adapter,
+        "agenturm-observations/1",
+        &[
+            (FULL, "observability=waiting"),
+            (OMITTED, "observability=waiting"),
+        ],
+    );
+    let database = root.join("agenturm.sqlite");
+    let collect = |cursor: &str, full_inserted: usize, omitted_inserted: usize| {
+        let output = collect_once(&config, &database);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "collection failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(stdout.matches("ACK sent=true").count(), 2, "{stdout}");
+        let store = Store::open_read_only(&database).expect("reopen durable story");
+        for (source, inserted) in [(FULL, full_inserted), (OMITTED, omitted_inserted)] {
+            let committed = format!("{source}: committed {inserted} observation(s)");
+            let replay = format!("{source}: replay confirmed (0 newly inserted)");
+            assert!(
+                stdout.contains(&committed) || (inserted == 0 && stdout.contains(&replay)),
+                "{stdout}"
+            );
+            assert_eq!(
+                store.source_cursor(source).unwrap().as_deref(),
+                Some(cursor)
+            );
+        }
+        store
+            .query_observations(&ObservationQuery::latest(32))
+            .unwrap()
+            .observations
+    };
+    let advance = |full: &str, omitted: &str| {
+        fs::write(root.join(FULL), full).expect("advance full story");
+        fs::write(root.join(OMITTED), omitted).expect("advance story without decision");
+    };
+    let identity = |session: &str, worker: Option<&str>, turn: &str, operation: Option<&str>| {
+        ObservationIdentity {
+            worker_id: worker.map(str::to_owned),
+            turn_id: Some(turn.into()),
+            operation_id: operation.map(str::to_owned),
+            ..ObservationIdentity::session(session)
+        }
+    };
+    let request = |id: &str, kind| {
+        ObservationKind::NativeRequest(NativeRequest {
+            request_id: id.into(),
+            request_kind: kind,
+            state: NativeRequestState::Requested,
+        })
+    };
+    let lifecycle = |state: &str| ObservationKind::Lifecycle {
+        state: state.into(),
+        reason_code: None,
+    };
+    let succeeded = |category: &str| ObservationKind::Tool {
+        category: category.into(),
+        result: "succeeded".into(),
+    };
+
+    let waiting = collect("c-6e1b", 8, 8);
+    assert_eq!(waiting.len(), 16);
+    for source in [FULL, OMITTED] {
+        let event = |id| event(&waiting, source, id);
+        let approval = event("e-f7e8");
+        assert_eq!(
+            approval.identity,
+            identity("s-f261", None, "t-532e", Some("o-e764"))
+        );
+        assert_eq!(
+            approval.kind,
+            request(APPROVAL_ID, NativeRequestKind::Approval)
+        );
+        let input = event("e-c073");
+        assert_eq!(
+            input.identity,
+            identity("s-29c7", Some("w-8ed1"), "t-c4bd", Some("o-ad31"))
+        );
+        assert_eq!(input.kind, request(INPUT_ID, NativeRequestKind::UserInput));
+        let launch = event("e-293e");
+        assert_eq!(
+            launch.identity,
+            identity("s-29c7", None, "t-9e82", Some("o-1d93"))
+        );
+        assert_eq!(
+            launch.kind,
+            ObservationKind::WorkerLaunch(WorkerLaunch {
+                child_worker_id: "w-8ed1".into()
+            })
+        );
+        assert!(approval.observed_at_unix_ns < input.observed_at_unix_ns);
+
+        let check = event("e-b5a8");
+        assert_eq!(
+            check.identity,
+            identity("s-a702", None, "t-30cf", Some("o-3f9c"))
+        );
+        assert!(
+            matches!(&check.kind, ObservationKind::Check { category, result } if category == "test" && result == "passed")
+        );
+        let edit = event("e-28fc");
+        assert_eq!(
+            edit.identity,
+            identity("s-a702", None, "t-30cf", Some("o-fd4d"))
+        );
+        assert!(matches!(&edit.kind, ObservationKind::FileEdit(edit) if edit.updated == 1));
+        let ended = event("e-89a3");
+        assert_eq!(ended.identity, identity("s-a702", None, "t-30cf", None));
+        assert_eq!(ended.kind, lifecycle("completed"));
+        assert!(check.observed_at_unix_ns < edit.observed_at_unix_ns);
+        assert!(edit.observed_at_unix_ns < ended.observed_at_unix_ns);
+
+        let running = event("e-e421");
+        assert_eq!(running.identity, identity("s-3fd8", None, "t-524c", None));
+        assert_eq!(running.kind, lifecycle("running"));
+        let file_tool = event("e-609f");
+        assert_eq!(
+            file_tool.identity,
+            identity("s-3fd8", None, "t-524c", Some("o-daf4"))
+        );
+        assert_eq!(file_tool.kind, succeeded("file"));
+        assert!(running.observed_at_unix_ns < file_tool.observed_at_unix_ns);
+    }
+
+    advance(
+        "observability=resumed",
+        "observability=resumed-without-decision",
+    );
+    let resumed = collect("c-77f3", 2, 1);
+    assert_eq!(resumed.len(), 19);
+    assert!(waiting.iter().all(|row| resumed.contains(row)));
+    let decisions: Vec<_> = resumed
+        .iter()
+        .filter(|row| matches!(row.kind, ObservationKind::PermissionDecision(_)))
+        .collect();
+    let [decision] = decisions.as_slice() else {
+        panic!("expected one observed decision")
+    };
+    assert_eq!(*decision, event(&resumed, FULL, "e-c458"));
+    let operation = identity("s-f261", None, "t-532e", Some("o-e764"));
+    let turn = identity("s-f261", None, "t-532e", None);
+    assert_eq!(decision.identity, operation);
+    assert_eq!(
+        decision.kind,
+        ObservationKind::PermissionDecision(PermissionDecision {
+            request_id: Some(APPROVAL_ID.into()),
+            decision: PermissionDecisionKind::Allowed,
+            capability: "shell".into(),
+            target: "cargo test -p billing".into(),
+            scope: PermissionScope::Once,
+            origin: PermissionOrigin::User,
+        })
+    );
+    for source in [FULL, OMITTED] {
+        let running = event(&resumed, source, "e-7c30");
+        assert_eq!(running.identity, turn);
+        assert_eq!(running.kind, lifecycle("running"));
+        assert!(decision.observed_at_unix_ns < running.observed_at_unix_ns);
+    }
+    assert!(!resumed.iter().any(|row| row.kind == succeeded("shell")));
+
+    advance(
+        "observability=completed",
+        "observability=completed-without-decision",
+    );
+    let completed = collect("c-139a", 2, 2);
+    assert_eq!(completed.len(), 23);
+    assert!(resumed.iter().all(|row| completed.contains(row)));
+    for source in [FULL, OMITTED] {
+        let event = |id| event(&completed, source, id);
+        let outcome = event("e-d42b");
+        assert_eq!(outcome.identity, operation);
+        assert_eq!(outcome.kind, succeeded("shell"));
+        let ended = event("e-09d8");
+        assert_eq!(ended.identity, turn);
+        assert_eq!(ended.kind, lifecycle("completed"));
+        assert!(event("e-7c30").observed_at_unix_ns < outcome.observed_at_unix_ns);
+        assert!(outcome.observed_at_unix_ns < ended.observed_at_unix_ns);
+    }
+    assert_eq!(collect("c-139a", 0, 0), completed);
+    fs::remove_dir_all(root).expect("remove standalone story directory");
+}
+
+#[cfg(unix)]
+#[test]
 fn catalog_rejects_unsupported_observation_format_before_creating_database() {
     let Some((host, adapter)) = standalone_harness_paths() else {
         return;
