@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenturm_kernel::retained_history::HistoryProjection;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::request_projection::{ProjectedRequest, pending_requests};
 use crate::{
@@ -29,33 +29,88 @@ const ACTIVE_INDEX: &str = "CREATE UNIQUE INDEX agenturm_request_index_active
     ON agenturm_request_index (source_id, session_id, event_id) WHERE valid_until IS NULL";
 const CLOSED_INDEX: &str = "CREATE INDEX agenturm_request_index_closed
     ON agenturm_request_index (valid_until) WHERE valid_until IS NOT NULL";
-const STATE_TABLE: &str = "CREATE TABLE agenturm_request_index_state (
+const ORDER_INDEX: &str = "CREATE INDEX agenturm_request_index_by_age
+    ON agenturm_request_index ((observed_at_unix_ns=0), observed_at_unix_ns, source_id, session_id, event_id, revision)";
+const STATE_TABLE_V31: &str = "CREATE TABLE agenturm_request_index_state (
     singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
     ready INTEGER NOT NULL CHECK (ready IN (0, 1)),
     cursor_source_id TEXT,
     cursor_session_id TEXT,
     CHECK ((cursor_source_id IS NULL) = (cursor_session_id IS NULL))
 )";
+const STATE_TABLE: &str = "CREATE TABLE agenturm_request_index_state (
+    singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
+    ready INTEGER NOT NULL CHECK (ready IN (0, 1)),
+    ready_from INTEGER NOT NULL CHECK (ready_from >= 0),
+    legacy_watermark INTEGER NOT NULL CHECK (legacy_watermark >= 0),
+    position TEXT,
+    end_position TEXT
+)";
 
 /// Caller owns schema installation and its transaction.
 pub(super) fn install(connection: &Connection, fresh: bool) -> Result<()> {
-    connection.execute_batch(&format!(
-        "{INDEX_TABLE};\n{ACTIVE_INDEX};\n{CLOSED_INDEX};\n{STATE_TABLE};"
-    ))?;
+    connection.execute_batch(&format!("{INDEX_TABLE};\n{ACTIVE_INDEX};\n{CLOSED_INDEX};"))?;
+    install_readiness(connection, fresh)
+}
+
+pub(super) fn upgrade_v31(connection: &Connection) -> Result<()> {
+    let ready = connection.query_row(
+        "SELECT ready FROM agenturm_request_index_state WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    connection.execute_batch("DROP TABLE agenturm_request_index_state;")?;
+    install_readiness(connection, ready)
+}
+
+fn install_readiness(connection: &Connection, fresh: bool) -> Result<()> {
+    connection.execute_batch(&format!("{ORDER_INDEX};\n{STATE_TABLE};"))?;
+    // Seek the far edge of the existing observation primary-key index. No
+    // history scan or new observation index is needed during migration.
+    let (watermark, end) = if fresh {
+        (0, None)
+    } else {
+        let end = connection
+            .query_row(
+                "SELECT source_id, event_id, revision FROM agenturm_observations
+                 ORDER BY source_id DESC, event_id DESC, revision DESC LIMIT 1",
+                [],
+                read_position,
+            )
+            .optional()?;
+        (crate::retention::receipt_head(connection)?, end)
+    };
     connection.execute(
-        "INSERT INTO agenturm_request_index_state (singleton, ready) VALUES (1, ?1)",
-        [fresh],
+        "INSERT INTO agenturm_request_index_state
+         (singleton, ready, ready_from, legacy_watermark, end_position)
+         VALUES (1, ?1, 0, ?2, ?3)",
+        params![
+            fresh,
+            watermark,
+            end.map(|key| serde_json::to_string(&key)).transpose()?,
+        ],
     )?;
     Ok(())
 }
 
-pub(super) fn validate_schema(connection: &Connection) -> Result<()> {
-    for (name, expected) in [
+pub(super) fn validate_schema(connection: &Connection, version: i64) -> Result<()> {
+    let mut expected_sql = vec![
         ("agenturm_request_index", INDEX_TABLE),
         ("agenturm_request_index_active", ACTIVE_INDEX),
         ("agenturm_request_index_closed", CLOSED_INDEX),
-        ("agenturm_request_index_state", STATE_TABLE),
-    ] {
+        (
+            "agenturm_request_index_state",
+            if version == 31 {
+                STATE_TABLE_V31
+            } else {
+                STATE_TABLE
+            },
+        ),
+    ];
+    if version >= 32 {
+        expected_sql.push(("agenturm_request_index_by_age", ORDER_INDEX));
+    }
+    for (name, expected) in expected_sql {
         let sql: Option<String> = connection
             .query_row(
                 "SELECT sql FROM sqlite_schema WHERE name=?1",
@@ -76,6 +131,135 @@ pub(super) fn validate_schema(connection: &Connection) -> Result<()> {
         return Err(StoreError::UnrecognizedDatabase);
     }
     Ok(())
+}
+
+const MAX_BACKFILL_ROWS: usize = 4096;
+
+// Use the declared observation primary key, rather than a rowid that might
+// change when a store is compacted or restored.
+type Position = (String, String, i64);
+
+fn read_position(row: &rusqlite::Row<'_>) -> rusqlite::Result<Position> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
+
+/// Progress from one committed request-index maintenance step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RequestIndexBackfill {
+    /// Number of observation keys visited, including newer keys in the range.
+    pub scanned: usize,
+    pub ready: bool,
+}
+
+impl Store {
+    /// Resume the legacy scan with a budget of 1..=4096 observation keys.
+    /// Each affected session is rebuilt from current retained observations in
+    /// the writer transaction, not from an older snapshot of the legacy range.
+    pub fn backfill_request_index(&mut self, limit: usize) -> Result<RequestIndexBackfill> {
+        if !(1..=MAX_BACKFILL_ROWS).contains(&limit) {
+            return Err(StoreError::Invalid(
+                "request index backfill budget must be 1..=4096",
+            ));
+        }
+        if self.connection.is_readonly(rusqlite::MAIN_DB)? {
+            return Err(StoreError::Invalid(
+                "request index backfill requires a writable store",
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if self.writer_lease.is_none() {
+            return Err(StoreError::WriterLease(std::io::Error::other(
+                "request index backfill requires a writer lease",
+            )));
+        }
+        self.verify_write_admission()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let progress = advance(&transaction, limit)?;
+        transaction.commit()?;
+        Ok(progress)
+    }
+}
+
+fn advance(connection: &Connection, limit: usize) -> Result<RequestIndexBackfill> {
+    let (ready, watermark, cursor, end): (bool, i64, Option<String>, Option<String>) = connection
+        .query_row(
+        "SELECT ready, legacy_watermark, position, end_position
+             FROM agenturm_request_index_state WHERE singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    if ready {
+        return Ok(RequestIndexBackfill { scanned: 0, ready });
+    }
+    let cursor: Option<Position> = cursor.as_deref().map(serde_json::from_str).transpose()?;
+    let end: Option<Position> = end.as_deref().map(serde_json::from_str).transpose()?;
+    let mut scanned = 0;
+    let mut last = None;
+    let mut sessions = BTreeSet::new();
+    if let Some(end) = &end {
+        let lower = if cursor.is_some() {
+            "AND (o.source_id, o.event_id, o.revision) > (?6, ?7, ?8)"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT o.source_id, o.event_id, o.revision,
+                    CASE WHEN h.sequence<=?4 AND o.scope='session'
+                          AND json_extract(o.kind_json,'$.kind')
+                              IN ('lifecycle','native_request','permission_decision')
+                         THEN o.session_id END
+             FROM agenturm_observations AS o
+             CROSS JOIN agenturm_history_batches AS h ON h.request_id=o.request_id
+             WHERE (o.source_id, o.event_id, o.revision) <= (?1, ?2, ?3) {lower}
+             ORDER BY o.source_id, o.event_id, o.revision LIMIT ?5"
+        );
+        let mut statement = connection.prepare_cached(&sql)?;
+        let mut rows = if let Some((source, event, revision)) = cursor {
+            statement.query(params![
+                end.0,
+                end.1,
+                end.2,
+                watermark,
+                limit as i64,
+                source,
+                event,
+                revision,
+            ])?
+        } else {
+            statement.query(params![end.0, end.1, end.2, watermark, limit as i64])?
+        };
+        while let Some(row) = rows.next()? {
+            let key = read_position(row)?;
+            if let Some(session) = row.get::<_, Option<String>>(3)? {
+                sessions.insert((key.0.clone(), session));
+            }
+            last = Some(key);
+            scanned += 1;
+        }
+    }
+    let ready = scanned < limit || last == end;
+    let head = crate::retention::receipt_head(connection)?;
+    for (source, session) in sessions {
+        rebuild_session(connection, &source, &session, head)?;
+    }
+    connection.execute(
+        "UPDATE agenturm_request_index_state SET ready=?1,
+            ready_from=CASE WHEN ?1 THEN ?2 ELSE ready_from END,
+            position=?3, end_position=CASE WHEN ?1 THEN NULL ELSE end_position END
+         WHERE singleton=1",
+        params![
+            ready,
+            head,
+            if ready {
+                None
+            } else {
+                last.map(|key| serde_json::to_string(&key)).transpose()?
+            },
+        ],
+    )?;
+    Ok(RequestIndexBackfill { scanned, ready })
 }
 
 /// Include superseded retained revisions: a correction may move a transition
@@ -310,32 +494,212 @@ mod tests {
     #[test]
     fn readiness_is_initialized_and_validated() {
         for fresh in [true, false] {
-            let connection = Connection::open_in_memory().unwrap();
-            install(&connection, fresh).unwrap();
-            validate_schema(&connection).unwrap();
+            let store = Store::open(":memory:").unwrap();
+            let connection = &store.connection;
+            if !fresh {
+                connection
+                    .execute_batch(
+                        "DROP TABLE agenturm_request_index;
+                         DROP TABLE agenturm_request_index_state;",
+                    )
+                    .unwrap();
+                install(connection, false).unwrap();
+            }
+            validate_schema(connection, crate::SCHEMA_VERSION).unwrap();
             assert_eq!(
                 connection
                     .query_row(
-                        "SELECT ready, cursor_source_id, cursor_session_id
+                        "SELECT ready, ready_from, position, end_position
                  FROM agenturm_request_index_state WHERE singleton=1",
                         [],
                         |row| Ok((
                             row.get::<_, bool>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, Option<String>>(2)?
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?
                         )),
                     )
                     .unwrap(),
-                (fresh, None, None)
+                (fresh, 0, None, None)
             );
             connection
                 .execute("DELETE FROM agenturm_request_index_state", [])
                 .unwrap();
             assert!(matches!(
-                validate_schema(&connection),
+                validate_schema(connection, crate::SCHEMA_VERSION),
                 Err(StoreError::UnrecognizedDatabase)
             ));
         }
+    }
+
+    #[test]
+    fn v31_ready_index_keeps_open_intervals_on_upgrade() {
+        let mut store = Store::open(":memory:").unwrap();
+        store
+            .commit(
+                "codex",
+                None,
+                "one",
+                &[pause("wait", "session", "turn", 10)],
+            )
+            .unwrap();
+        let before = intervals(&store.connection);
+        store
+            .connection
+            .execute_batch(&format!(
+                "DROP INDEX agenturm_request_index_by_age;
+             DROP TABLE agenturm_request_index_state;
+             {STATE_TABLE_V31};
+             INSERT INTO agenturm_request_index_state VALUES (1,1,NULL,NULL);"
+            ))
+            .unwrap();
+        validate_schema(&store.connection, 31).unwrap();
+        upgrade_v31(&store.connection).unwrap();
+        validate_schema(&store.connection, crate::SCHEMA_VERSION).unwrap();
+        assert_eq!(intervals(&store.connection), before);
+        assert_eq!(
+            store
+                .connection
+                .query_row(
+                    "SELECT ready_from FROM agenturm_request_index_state WHERE singleton=1",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn v30_backfill_resumes_and_preserves_live_writes() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "agenturm-request-backfill-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let root = TempDir(root);
+        let path = root.0.join("history.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        store
+            .commit(
+                "codex",
+                None,
+                "legacy",
+                &[
+                    pause("a", "a", "one", 10),
+                    pause("b", "old", "one", 20),
+                    pause("c", "c", "one", 30),
+                ],
+            )
+            .unwrap();
+        let legacy_head = receipt_head(&store.connection).unwrap();
+        store
+            .connection
+            .execute_batch(
+                "DROP TABLE agenturm_request_index;
+                 DROP TABLE agenturm_request_index_state;
+                 UPDATE agenturm_store_meta SET value='agenturm.observation-store.v30'
+                 WHERE key='format';
+                 PRAGMA user_version=30;",
+            )
+            .unwrap();
+        drop(store);
+
+        let mut store = Store::open(&path).unwrap();
+        assert!(intervals(&store.connection).is_empty());
+        store
+            .connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_progress BEFORE UPDATE ON agenturm_request_index_state
+                 BEGIN SELECT RAISE(ABORT, 'test rollback'); END;",
+            )
+            .unwrap();
+        assert!(store.backfill_request_index(1).is_err());
+        assert!(intervals(&store.connection).is_empty());
+        store
+            .connection
+            .execute_batch("DROP TRIGGER reject_progress")
+            .unwrap();
+        assert_eq!(
+            store.backfill_request_index(1).unwrap(),
+            RequestIndexBackfill {
+                scanned: 1,
+                ready: false
+            }
+        );
+        assert_eq!(
+            intervals(&store.connection),
+            vec![("a".into(), "a".into(), 0, legacy_head, None)]
+        );
+        drop(store);
+
+        let mut store = Store::open(&path).unwrap();
+        let mut correction = pause("b", "new", "one", 40);
+        correction.revision = 1;
+        store
+            .commit(
+                "codex",
+                Some("legacy"),
+                "live",
+                &[
+                    correction,
+                    pause("0", "before", "one", 50),
+                    pause("bb", "within", "one", 60),
+                    pause("z", "after", "one", 70),
+                ],
+            )
+            .unwrap();
+        let live_head = receipt_head(&store.connection).unwrap();
+        let live_intervals = intervals(&store.connection);
+        assert_eq!(live_intervals.len(), 5);
+        assert_eq!(
+            store.backfill_request_index(2).unwrap(),
+            RequestIndexBackfill {
+                scanned: 2,
+                ready: false
+            }
+        );
+        assert_eq!(intervals(&store.connection), live_intervals);
+        assert_eq!(
+            store.backfill_request_index(2).unwrap(),
+            RequestIndexBackfill {
+                scanned: 2,
+                ready: true
+            }
+        );
+        let mut expected = live_intervals;
+        expected.push(("c".into(), "c".into(), 0, live_head, None));
+        expected.sort();
+        assert_eq!(intervals(&store.connection), expected);
+        drop(store);
+
+        let mut store = Store::open(&path).unwrap();
+        let ready_from: i64 = store
+            .connection
+            .query_row(
+                "SELECT ready_from FROM agenturm_request_index_state WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ready_from, live_head);
+        assert_eq!(
+            store.backfill_request_index(1).unwrap(),
+            RequestIndexBackfill {
+                scanned: 0,
+                ready: true
+            }
+        );
     }
 
     #[test]

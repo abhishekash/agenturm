@@ -3731,15 +3731,18 @@ impl Drop for WatchSignalRegistrations {
 type CollectorMaintenance<S> = fn(&mut S) -> Result<(), String>;
 type CatalogMaintenance<S> = fn(&mut S) -> Result<bool, String>;
 
-fn advance_local_session_catalog(store: &mut Store) -> Result<bool, String> {
+fn advance_local_history_indexes(store: &mut Store) -> Result<bool, String> {
     let start = Instant::now();
-    // Commit each step independently. Share the writer with collection and
-    // keep per-tick maintenance bounded, even for a single very large session.
+    // Give both indexes a bounded slot under the same writer lease. Each
+    // step commits independently and collection can continue between ticks.
     for _ in 0..4 {
-        let step = store
+        let catalog = store
             .backfill_session_catalog(4096)
             .map_err(|error| format!("Session catalog backfill could not advance: {error}"))?;
-        if step.ready {
+        let requests = store
+            .backfill_request_index(32)
+            .map_err(|error| format!("Request index backfill could not advance: {error}"))?;
+        if catalog.ready && requests.ready {
             return Ok(true);
         }
         if start.elapsed() >= Duration::from_millis(50) {
@@ -3818,7 +3821,7 @@ impl ConfiguredCollector {
         stop: Option<&Arc<AtomicBool>>,
     ) -> Result<Self, String> {
         let mut collector = Self::with_store(config, database, store, stop)?;
-        collector.catalog_maintenance = Some(advance_local_session_catalog);
+        collector.catalog_maintenance = Some(advance_local_history_indexes);
         collector.local_maintenance = Some(|store| {
             store
                 .apply_current_automatic_retention()
@@ -3837,7 +3840,7 @@ impl ConfiguredCollector {
         stop: Option<&Arc<AtomicBool>>,
     ) -> Result<Self, String> {
         let mut collector = Self::with_store_mode(config, database, store, stop, true)?;
-        collector.catalog_maintenance = Some(advance_local_session_catalog);
+        collector.catalog_maintenance = Some(advance_local_history_indexes);
         collector.local_maintenance = Some(|store| {
             store
                 .apply_current_automatic_retention()

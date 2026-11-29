@@ -401,51 +401,8 @@ impl Store {
         let transaction = self.connection.unchecked_transaction()?;
         let (snapshot_id, watermark) =
             retention::resolve_read_snapshot(&transaction, query.snapshot_id)?;
-        let mut pending = Vec::new();
-        if table_exists(&transaction)? {
-            let sql = format!(
-                "SELECT event_id,o.kind,receipt_time_unix_ns,source_id,session_id,turn_id,worker_id,source_time_unix_ns
-                FROM agenturm_native_attention_events o WHERE {PENDING}
-                  AND (?2 IS NULL OR o.source_id=?2)
-                  AND (?3 IS NULL OR o.session_id=?3)
-                  AND (?4 IS NULL OR (o.collector_id IN (SELECT value FROM json_each(?4))
-                                      AND o.source_id IN (SELECT value FROM json_each(?4))))
-                ORDER BY o.history_sequence DESC LIMIT ?5"
-            );
-            let mut statement = transaction.prepare(&sql)?;
-            let mut rows = statement.query(params![
-                watermark,
-                query.source_id.as_ref().map(ExtensionId::as_str),
-                query.session_id,
-                allowed_sources.map(serde_json::to_string).transpose()?,
-                (query.limit + 1) as i64,
-            ])?;
-            while let Some(row) = rows.next()? {
-                let kind = match row.get::<_, String>(1)?.as_str() {
-                    "approval_requested" => NativeAttentionKind::ApprovalRequested,
-                    "reply_requested" => NativeAttentionKind::ReplyRequested,
-                    _ => {
-                        return Err(StoreError::Invalid(
-                            "unexpected retained native attention kind",
-                        ));
-                    }
-                };
-                pending.push(NativeAttentionPending {
-                    event_id: row.get(0)?,
-                    kind,
-                    receipt_time_unix_ns: row.get(2)?,
-                    source_time_unix_ns: row.get(7)?,
-                    scope: NativeAttentionScope {
-                        source_id: row.get(3)?,
-                        session_id: row.get(4)?,
-                        turn_id: row.get(5)?,
-                        worker_id: row.get(6)?,
-                    },
-                });
-            }
-        }
-        let truncated = pending.len() > query.limit;
-        pending.truncate(query.limit);
+        let (pending, truncated) =
+            pending_in(&transaction, watermark, query, allowed_sources, false)?;
         Ok(NativeAttentionPage {
             snapshot_id,
             pending,
@@ -468,6 +425,77 @@ impl Store {
         let transaction = self.connection.unchecked_transaction()?;
         contains_event_in(&transaction, anchor, event_id, revision, allowed_sources)
     }
+}
+
+pub(super) fn pending_oldest_in(
+    connection: &Connection,
+    watermark: i64,
+    query: &NativeAttentionQuery,
+    allowed_sources: Option<&BTreeSet<ExtensionId>>,
+) -> Result<(Vec<NativeAttentionPending>, bool)> {
+    let mut query = query.clone();
+    query.limit = MAX_PENDING;
+    pending_in(connection, watermark, &query, allowed_sources, true)
+}
+
+fn pending_in(
+    connection: &Connection,
+    watermark: i64,
+    query: &NativeAttentionQuery,
+    allowed_sources: Option<&BTreeSet<ExtensionId>>,
+    oldest_first: bool,
+) -> Result<(Vec<NativeAttentionPending>, bool)> {
+    let mut pending = Vec::new();
+    if table_exists(connection)? {
+        let order = if oldest_first {
+            "o.receipt_time_unix_ns, o.source_id, o.session_id, o.event_id"
+        } else {
+            "o.history_sequence DESC"
+        };
+        let sql = format!(
+                "SELECT event_id,o.kind,receipt_time_unix_ns,source_id,session_id,turn_id,worker_id,source_time_unix_ns
+                FROM agenturm_native_attention_events o WHERE {PENDING}
+                  AND (?2 IS NULL OR o.source_id=?2)
+                  AND (?3 IS NULL OR o.session_id=?3)
+                  AND (?4 IS NULL OR (o.collector_id IN (SELECT value FROM json_each(?4))
+                                      AND o.source_id IN (SELECT value FROM json_each(?4))))
+                ORDER BY {order} LIMIT ?5"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let mut rows = statement.query(params![
+            watermark,
+            query.source_id.as_ref().map(ExtensionId::as_str),
+            query.session_id,
+            allowed_sources.map(serde_json::to_string).transpose()?,
+            (query.limit + 1) as i64,
+        ])?;
+        while let Some(row) = rows.next()? {
+            let kind = match row.get::<_, String>(1)?.as_str() {
+                "approval_requested" => NativeAttentionKind::ApprovalRequested,
+                "reply_requested" => NativeAttentionKind::ReplyRequested,
+                _ => {
+                    return Err(StoreError::Invalid(
+                        "unexpected retained native attention kind",
+                    ));
+                }
+            };
+            pending.push(NativeAttentionPending {
+                event_id: row.get(0)?,
+                kind,
+                receipt_time_unix_ns: row.get(2)?,
+                source_time_unix_ns: row.get(7)?,
+                scope: NativeAttentionScope {
+                    source_id: row.get(3)?,
+                    session_id: row.get(4)?,
+                    turn_id: row.get(5)?,
+                    worker_id: row.get(6)?,
+                },
+            });
+        }
+    }
+    let truncated = pending.len() > query.limit;
+    pending.truncate(query.limit);
+    Ok((pending, truncated))
 }
 
 pub(super) fn contains_event_in(
@@ -600,6 +628,104 @@ mod tests {
             limit: 16,
             include_receiver_clock: false,
         }
+    }
+
+    #[test]
+    fn indexed_page_merges_only_exact_bridge_duplicates_and_checks_collectors() {
+        use crate::request_index_page::RequestQuery;
+
+        let (mut store, collector, target, capture) = setup();
+        let receipt = store
+            .admit_native_attention(&collector, &capture, None)
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO agenturm_request_index
+             (source_id,session_id,event_id,revision,observed_at_unix_ns,turn_id,worker_id,
+              kind,reason,valid_from)
+             SELECT source_id,session_id,event_id,0,receipt_time_unix_ns,turn_id,worker_id,
+                    'approval','native_approval_request',history_sequence
+             FROM agenturm_native_attention_events WHERE event_id=?1",
+                [&receipt.event_id],
+            )
+            .unwrap();
+        let mut query = RequestQuery {
+            source_id: Some(target.clone()),
+            session_id: Some(capture.scope.session_id),
+            snapshot_id: None,
+            after: None,
+            limit: 1,
+        };
+        let allowed = BTreeSet::from([target.clone(), collector]);
+        let first = store
+            .query_pending_requests(&query, Some(&allowed))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.pending.len(), 1);
+        assert!(first.next.is_none());
+
+        store
+            .connection
+            .execute(
+                "UPDATE agenturm_request_index SET reason='different_reason' WHERE event_id=?1",
+                [&receipt.event_id],
+            )
+            .unwrap();
+        let first = store
+            .query_pending_requests(&query, Some(&allowed))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.pending[0].reason, "different_reason");
+        query.after = first.next;
+        assert!(query.after.is_some());
+        let second = store
+            .query_pending_requests(&query, Some(&allowed))
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.pending[0].reason, "native_approval_request");
+        assert!(second.next.is_none());
+        assert!(!second.partial);
+
+        query.after = None;
+        let without_collector = BTreeSet::from([target]);
+        let first = store
+            .query_pending_requests(&query, Some(&without_collector))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.pending[0].reason, "different_reason");
+        assert!(first.next.is_none());
+    }
+
+    #[test]
+    fn indexed_page_reports_bridge_capacity_on_the_last_known_page() {
+        use crate::request_index_page::RequestQuery;
+
+        let (mut store, collector, target, mut capture) = setup();
+        for n in 1..=MAX_PENDING + 1 {
+            capture.sequence = n as u64;
+            capture.event_id = format!("event-{n}");
+            capture.request_id = Some(format!("request-{n}"));
+            store
+                .admit_native_attention(&collector, &capture, None)
+                .unwrap();
+        }
+        let mut query = RequestQuery {
+            source_id: Some(target),
+            session_id: Some(capture.scope.session_id),
+            snapshot_id: None,
+            after: None,
+            limit: 900,
+        };
+        let first = store.query_pending_requests(&query, None).unwrap().unwrap();
+        assert_eq!(first.pending.len(), 900);
+        assert!(first.partial);
+        query.after = first.next;
+        assert!(query.after.is_some());
+        let last = store.query_pending_requests(&query, None).unwrap().unwrap();
+        assert_eq!(last.pending.len(), MAX_PENDING - 900);
+        assert!(last.partial);
+        assert!(last.next.is_none());
     }
 
     #[test]

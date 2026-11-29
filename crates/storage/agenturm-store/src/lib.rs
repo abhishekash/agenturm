@@ -29,6 +29,7 @@ mod native_codex_metadata;
 pub mod native_outbox;
 mod private_text;
 mod request_index;
+pub mod request_index_page;
 pub mod request_projection;
 mod retention;
 mod review_ledger;
@@ -67,6 +68,7 @@ pub use linked_trace::{
 #[cfg(target_os = "linux")]
 pub use native_codex_metadata::{CodexThreadMetadata, read_codex_thread_metadata};
 pub use private_text::{bounded_local_prompt, bounded_text_preview};
+pub use request_index::RequestIndexBackfill;
 pub use retention::RetentionOutcome;
 pub use review_ledger::{ReviewDecisionNote, ReviewError, ReviewKey, ReviewLedger, ReviewVersion};
 pub use session_catalog::{
@@ -105,7 +107,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 31;
+const SCHEMA_VERSION: i64 = 32;
 pub const MAX_HOST_HISTORY_PAGE: usize = 64;
 const MAX_BATCH_EVENTS: usize = 2_048;
 pub const MAX_OTLP_BATCH_SPANS: usize = 1_024;
@@ -136,7 +138,8 @@ const STORE_MARKER_V27: &str = "agenturm.observation-store.v27";
 const STORE_MARKER_V28: &str = "agenturm.observation-store.v28";
 const STORE_MARKER_V29: &str = "agenturm.observation-store.v29";
 const STORE_MARKER_V30: &str = "agenturm.observation-store.v30";
-const STORE_MARKER: &str = "agenturm.observation-store.v31";
+const STORE_MARKER_V31: &str = "agenturm.observation-store.v31";
+const STORE_MARKER: &str = "agenturm.observation-store.v32";
 const STORE_MARKER_V9: &str = "agenturm.observation-store.v9";
 const STORE_MARKER_V8: &str = "agenturm.observation-store.v8";
 const STORE_MARKER_V7: &str = "agenturm.observation-store.v7";
@@ -681,7 +684,10 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
             ("index".into(), "agenturm_request_index_active".into()),
             ("index".into(), "agenturm_request_index_closed".into()),
         ]);
-        request_index::validate_schema(connection)?;
+        request_index::validate_schema(connection, version)?;
+    }
+    if version >= 32 {
+        expected.push(("index".into(), "agenturm_request_index_by_age".into()));
     }
     expected.sort();
     if objects != expected {
@@ -724,6 +730,7 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
         28 => STORE_MARKER_V28,
         29 => STORE_MARKER_V29,
         30 => STORE_MARKER_V30,
+        31 => STORE_MARKER_V31,
         SCHEMA_VERSION => STORE_MARKER,
         _ => return Err(StoreError::UnrecognizedDatabase),
     };
@@ -1668,9 +1675,13 @@ impl Store {
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version: i64 =
                 transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            if version == 30 {
-                validate_marked_shape(&transaction, 30)?;
-                request_index::install(&transaction, false)?;
+            if (30..SCHEMA_VERSION).contains(&version) {
+                validate_marked_shape(&transaction, version)?;
+                if version == 30 {
+                    request_index::install(&transaction, false)?;
+                } else {
+                    request_index::upgrade_v31(&transaction)?;
+                }
                 transaction.execute(
                     "UPDATE agenturm_store_meta SET value=?1 WHERE key='format'",
                     [STORE_MARKER],
