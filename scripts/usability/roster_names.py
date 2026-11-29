@@ -64,6 +64,11 @@ def story(root, binaries, fixture_adapter):
         blank,
         "unlabeled",
         {"type": "message", "id": "req", "timestamp": DAY, "message": {"role": "user", "content": CANARY}},
+        {
+            "type": "message", "id": "shell", "timestamp": DAY,
+            "message": {"role": "bashExecution", "command": "cargo test", "exitCode": 1,
+                        "cancelled": False, "output": CANARY},
+        },
     )
     transcript(other, OWNER, info("Review receipts"))
     plugins = [
@@ -106,6 +111,8 @@ def story(root, binaries, fixture_adapter):
                     "Wrong session title",
                     "Wrong worker title",
                     "Superseded title",
+                    "cargo test",
+                    "not-a-session-name",
                     *absent,
                 ],
             )
@@ -131,7 +138,9 @@ def story(root, binaries, fixture_adapter):
         collect()
         # No saved tasks or content grants. The same session ID belongs to three sources.
         for size in SIZES:
-            screen(["Fix tax rounding", "Check refunds", "Review receipts"], size=size)
+            cells = screen(["Fix tax rounding", "Check refunds", "Review receipts", "Last: Tests failed"], size=size)
+            require(any("Last: Tests failed" in line and "Pi" in line for line in cells.splitlines()),
+                    "action and result must lead the unnamed Pi row, not appear only in details")
         # Also run the default cockpit, with no --db and no saved tasks. It must recover
         # members from the configured follow roots, not from archive sources.json.
         live_root = f.home / ".pi/agent/sessions"
@@ -162,28 +171,46 @@ def story(root, binaries, fixture_adapter):
             send("wait", present=["Balance stock", "Check refunds"], absent=[CANARY, "Fix tax rounding"])
         # Name an actually unnamed session without opening private prompts or typing an ID.
         with terminal(f, 120, 36) as send:
-            cells = send("wait", present=["Fix tax rounding", "Review receipts"], absent=[CANARY])
-            for _ in range(4):
-                if "Session name unavailable" in cells:
-                    break
-                send("key", key="j")
-                cells = send("wait", present=[], absent=[CANARY])
+            send("wait", present=["Fix tax rounding", "Review receipts"], absent=[CANARY])
+            send("key", key="/tests failed")
+            cells = send("wait", present=["Last: Tests failed", "Session name unavailable"], absent=["Fix tax rounding", CANARY])
             require("b then n: add a task title" in cells, "missing unnamed-session guidance")
+            send("key", key="\r")
             send("key", key="b")
             send("wait", present=["No saved tasks"], absent=[CANARY])
             send("key", key="n")
             send("wait", present=["Ctrl+S save", "Title"], absent=[CANARY])
             send("key", key="Check cart totals")
             send("key", key="\x13")
-            send("wait", present=["Check cart totals"], absent=["Ctrl+S save", CANARY])
+            send("wait", present=[], absent=["Ctrl+S save", CANARY])
         screen(["Check cart totals", "Check refunds", "Fix tax rounding", "Review receipts"])
         with pi.open("a") as file:
             file.write(json.dumps(info("Audit tax rules")) + "\n")
+        # An existing owner's lifecycle was admitted in the previous sweep. A new
+        # owner's message is admitted in the next poll, but its session row isn't.
         db.execute("UPDATE session_v2 SET title='Audit returns'")
+        db.execute(
+            """INSERT INTO session_v2(id,project_id,slug,directory,title,version,time_created,time_updated)
+               SELECT 'new-owner',project_id,'new-slug',directory,'New owner title',version,time_created,time_updated
+               FROM session_v2 WHERE id=?""", (OWNER,)
+        )
+        now_ms = int(NOW.timestamp() * 1000)
+        # Only users after a verified turn boundary consume a prompt-proof slot.
+        db.execute("INSERT INTO session_message VALUES('msg_boundary',?,'idle',0,?2,?2,'{}')",
+                   (OWNER, now_ms))
+        db.executemany(
+            "INSERT INTO session_message VALUES(?,?,'user',?,?,?,?)",
+            [(f"msg_{i}", "new-owner" if i == 2 else OWNER, i, now_ms, now_ms,
+              json.dumps({"text": CANARY})) for i in range(2, 12)],
+        )
         db.commit()
         screen(["Fix tax rounding", "Review receipts"], ["Audit tax rules", "Check refunds", "Audit returns"])
+        collect()  # six prompt proofs fill the first page, still in the message phase
+        new_rows = f.data("query", "--harness-id", "harness.opencode", "--session-id", "new-owner")["observations"]
+        require({r["observation"]["kind"] for r in new_rows} == {"message"}, "fixture didn't stop mid-sweep")
+        screen(["Audit tax rules", "Audit returns", "Review receipts"], ["Fix tax rounding", "New owner title"])
         collect()
-        screen(["Audit tax rules", "Audit returns", "Review receipts"], ["Fix tax rounding"])
+        screen(["Audit returns", "New owner title"])
         # No current source proof: don't reuse a label across the replacement.
         replacement = f.home / "replacement"
         replacement.write_bytes(pi.read_bytes())
@@ -194,6 +221,20 @@ def story(root, binaries, fixture_adapter):
         plugins[-1]["roster_format"] = "unknown-labels/1"
         save(catalog, {"version": 1, "plugins": plugins})
         screen(["Recheck refunds", "storefront"], ["Audit returns", "Review receipts"])
+
+        # Same native ID in a replacement database must not inherit the old
+        # epoch's receipt. Make the replacement while SQLite can see the WAL.
+        replacement = f.home / "replacement.db"
+        with closing(sqlite3.connect(replacement)) as new_db:
+            db.backup(new_db)
+            new_db.execute("PRAGMA journal_mode=DELETE")  # closed replacement has no WAL sidecars
+            new_db.execute("UPDATE session_v2 SET title='Replacement title' WHERE id='new-owner'")
+            new_db.commit()
+    replacement.replace(database)
+    collect()
+    screen(["Recheck refunds"], ["New owner title", "Replacement title"])
+    collect()
+    screen(["Replacement title", "Recheck refunds"])
 
 
 def main():
@@ -206,7 +247,7 @@ def main():
     print(
         "Native roster names passed: Pi, OpenCode WAL and an independent configured reader; "
         "three sizes, no-argument follow discovery, interactive naming, rename, stale/replaced source, "
-        "missing format and saved-title precedence."
+        "mid-sweep prior vs new owners, epoch replacement, unnamed action/results, missing format and saved-title precedence."
     )
 
 

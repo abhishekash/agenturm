@@ -606,6 +606,8 @@ impl AgentList {
                 .project_path
                 .as_deref()
                 .is_some_and(|project| project.to_ascii_lowercase().contains(&query))
+            || command_center::roster_activity(session)
+                .is_some_and(|action| action.to_ascii_lowercase().contains(&query))
             || session.native_context.as_deref().is_some_and(|context| {
                 [
                     context.agent_name.as_deref(),
@@ -9078,7 +9080,7 @@ mod tests {
     }
 
     #[test]
-    fn native_context_search_uses_nicknames_without_activity_or_ids() {
+    fn roster_search_matches_the_visible_activity_without_renaming_the_owner() {
         let mut row = session("harness.claude.selected", "opaque-id", "completed", None);
         row.project_path = Some("/work/alpha-project".into());
         row.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
@@ -9091,7 +9093,7 @@ mod tests {
         }));
         let mut agents = AgentList::default();
         agents.update(catalog(vec![row]));
-        for query in ["MIRA", "reviewer", "anthropic", "alpha-project"] {
+        for query in ["MIRA", "reviewer", "anthropic", "alpha-project", "mcp tool"] {
             agents.search = query.into();
             agents.apply_filters(None);
             assert_eq!(agents.visible.len(), 1, "{query}");
@@ -11420,7 +11422,10 @@ mod tests {
                 text.contains("Codex worker · payments-api"),
                 "{width}: {text}"
             );
-            assert!(text.contains("Checking budget race"), "{width}: {text}");
+            assert!(
+                text.contains("Last: Checking budget race"),
+                "{width}: {text}"
+            );
             assert!(!text.contains("w-1"), "{width}: {text}");
             assert!(text.contains("payments-helper"), "{width}: {text}");
             assert!(!text.contains("Name unavailable"), "{width}: {text}");

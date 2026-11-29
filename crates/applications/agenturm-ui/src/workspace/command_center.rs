@@ -141,6 +141,21 @@ pub(super) fn name(row: &RecordedSession) -> std::borrow::Cow<'_, str> {
     label.into()
 }
 
+pub(super) fn roster_activity(row: &RecordedSession) -> Option<&str> {
+    if row
+        .task_title
+        .as_deref()
+        .is_some_and(|v| usable_name(row, v))
+    {
+        return None;
+    }
+    row.native_context
+        .as_deref()?
+        .last_activity
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+}
+
 fn supporting_parts(
     row: &RecordedSession,
     grouping: Grouping,
@@ -154,9 +169,6 @@ fn supporting_parts(
     let has_name = title.is_some() || agent.is_some_and(|v| !v.trim().is_empty());
     [
         agent.filter(|v| !v.is_empty() && title.is_some_and(|title| title != *v)),
-        context
-            .and_then(|c| c.last_activity.as_deref())
-            .filter(|v| title.is_none() && !v.trim().is_empty()),
         duplicate.then_some("Same name"),
         context
             .and_then(|c| c.agent_role.as_deref())
@@ -679,6 +691,7 @@ impl Roster {
             let height = 1 + u16::from(
                 !row.pending_requests.is_empty()
                     || show_roster_outcome(row)
+                    || roster_activity(row).is_some()
                     || supporting_parts(row, agents.grouping, duplicate)
                         .next()
                         .is_some(),
@@ -1400,23 +1413,30 @@ fn task_row(
         " "
     };
     let indent = "  ".repeat(item.depth.min(4));
-    let text = format!(
-        "{indent}{marker} {}",
-        visible_text(&agents.catalog_labels.session_name(row))
-    );
+    // A caption describes a retained action, not the name of a task. Keep the
+    // stable owner label visible and keep actionable requests ahead of captions.
+    let name = visible_text(&agents.catalog_labels.session_name(row));
+    let (primary, secondary) = match roster_activity(row) {
+        Some(last) if recorded_name(row).is_none() && row.pending_requests.is_empty() => {
+            (format!("Last: {}", visible_text(last)), Some(name))
+        }
+        activity => (name, activity.map(visible_text)),
+    };
+    let text = format!("{indent}{marker} {primary}");
     let mut title = vec![Line::styled(
         roster_cell(&text, task_width),
         theme::foreground(theme::palette().text),
     )];
-    let attention_or_outcome = attention_context(row).or_else(|| {
-        if show_roster_outcome(row) {
-            outcome_context(row)
-        } else {
-            None
-        }
-    });
-    let supporting = attention_or_outcome
+    let attention = attention_context(row);
+    let outcome = if attention.is_none() && show_roster_outcome(row) {
+        outcome_context(row)
+    } else {
+        None
+    };
+    let supporting = attention
         .into_iter()
+        .chain(secondary)
+        .chain(outcome)
         .chain(supporting_parts(row, agents.grouping, duplicate).map(visible_text))
         .collect::<Vec<_>>()
         .join(" · ");

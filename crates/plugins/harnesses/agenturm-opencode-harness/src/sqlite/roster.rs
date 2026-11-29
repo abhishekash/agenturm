@@ -1,6 +1,8 @@
 //! Only explicit session_v2 metadata; never query message/part bodies for a title.
-use super::{Cursor, MAX_WAL_BYTES, fingerprint, preflight_header};
-use agenturm_roster_api::{LabelRead, Labels, Reader, SessionLabel};
+use super::{Cursor, MAX_WAL_BYTES, fingerprint, preflight_header, wire_id};
+use agenturm_roster_api::{
+    LabelRead, Labels, OwnerEventLookup, Reader, Registration, SessionLabel,
+};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::fmt::Write as _;
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
@@ -9,8 +11,13 @@ use std::path::Path;
 pub const SESSION_LABELS: Reader = Reader {
     format: "opencode-session-v2/1",
     default_plugin: "example.rust-opencode-harness",
-    read: |request| read(request).unwrap_or_default(),
+    read: |request| read(request, &mut |_, _| false).unwrap_or_default(),
     companions_current: Some(|path, raw| committed(path, raw).is_some()),
+};
+
+pub const SESSION_ROSTER: Registration = Registration {
+    reader: SESSION_LABELS,
+    witnessed: Some(|request, admitted| read(request, admitted).unwrap_or_default()),
 };
 
 fn committed(path: &Path, raw: &str) -> Option<Cursor> {
@@ -32,14 +39,15 @@ fn committed(path: &Path, raw: &str) -> Option<Cursor> {
     (cursor.epoch == epoch && cursor.signature == signature).then_some(cursor)
 }
 
-fn read(request: LabelRead<'_>) -> Option<Labels> {
+fn read(request: LabelRead<'_>, admitted: &mut OwnerEventLookup<'_>) -> Option<Labels> {
     let cursor = committed(request.path, request.cursor)?;
-    let bound = match cursor.phase {
+    let visited = match cursor.phase {
         'd' => cursor.session_max,
         's' => cursor.rowid.min(cursor.session_max),
+        'm' | 'p' => 0,
         _ => return None,
     };
-    if bound == 0 {
+    if cursor.session_max == 0 {
         return None;
     }
     preflight_header(request.path, request.file).ok()?;
@@ -111,6 +119,21 @@ fn read(request: LabelRead<'_>) -> Option<Labels> {
         }
         if *request.byte_budget < 8192 {
             break;
+        }
+        // A rescan visits every message/part before the session table. An older
+        // admission of this exact session-level event from the SAME database epoch
+        // proves membership even while the new sweep is still processing messages.
+        // The title itself must still come from the current committed DB/WAL image.
+        let bound = if visited < cursor.session_max
+            && cursor.proofs
+            && admitted(id, &wire_id(&cursor.epoch, "session", id, id, "lifecycle"))
+        {
+            cursor.session_max
+        } else {
+            visited
+        };
+        if bound == 0 {
+            continue;
         }
         if let Some(label) = select
             .query_row(params![id, bound], |row| {

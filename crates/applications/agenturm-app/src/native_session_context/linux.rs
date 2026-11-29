@@ -746,6 +746,64 @@ mod tests {
     }
 
     #[test]
+    fn independent_registered_reader_can_witness_a_pinned_owner_without_a_payload() {
+        use agenturm_roster_api::{Labels, Reader, Registration, SessionLabel};
+
+        const FIXTURE: Registration = Registration {
+            reader: Reader {
+                format: "fixture-labels/1",
+                default_plugin: "fixture.compatible",
+                read: |_| Labels::new(),
+                companions_current: None,
+            },
+            witnessed: Some(|request, admitted| {
+                assert!(!admitted("another-owner", "explicit-session"));
+                let mut labels = Labels::new();
+                for owner in request.owners.keys() {
+                    if admitted(owner, "explicit-session") {
+                        labels.insert(
+                            owner.clone(),
+                            SessionLabel {
+                                title: Some("Reconcile invoices".into()),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+                labels
+            }),
+        };
+        let scratch = Scratch::new();
+        let mut store = Store::open_collector(scratch.0.join("history.sqlite")).unwrap();
+        let source = seed(
+            &mut store,
+            scratch.0.join("member"),
+            "fixture.compatible",
+            "fixture.billing",
+            "owner",
+            "synthetic receipt\n",
+        );
+        let page = store.query_sessions(&SessionQuery::latest(2)).unwrap();
+        let collect = |store: &Store| {
+            let mut labels = BTreeMap::new();
+            for group in registered::collect(store, &page, vec![(&source, &FIXTURE)]) {
+                group.deliver(store, &mut labels);
+            }
+            labels
+        };
+        let key = (
+            ExtensionId::parse("fixture.billing").unwrap(),
+            "owner".into(),
+        );
+        assert_eq!(
+            collect(&store)[&key].title.as_deref(),
+            Some("Reconcile invoices")
+        );
+        store.prune_observations_before(1001).unwrap();
+        assert!(collect(&store).is_empty());
+    }
+
+    #[test]
     fn registered_jsonl_label_needs_the_exact_worker_and_committed_bytes() {
         use agenturm_roster_api::LabelRead;
 
@@ -771,9 +829,10 @@ mod tests {
             raw,
         );
         let cursor = store.source_cursor(&source.source_id).unwrap().unwrap();
-        let reader = registered::reader(&source.plugin_id, Some("pi-session-info/1")).unwrap();
+        let registration =
+            registered::reader(&source.plugin_id, Some("pi-session-info/1")).unwrap();
         let read = |owner: &str, worker: Option<&str>, mut budget: u64| {
-            (reader.read)(LabelRead {
+            (registration.reader.read)(LabelRead {
                 path: &source.source_root,
                 file: &mut open_member(&source.source_root).unwrap(),
                 cursor: &cursor,
