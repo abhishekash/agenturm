@@ -129,6 +129,12 @@ fn supporting_context(row: &RecordedSession, grouping: Grouping, duplicate: bool
             .and_then(|context| context.agent_name.as_deref())
             .is_some_and(|value| !value.trim().is_empty());
     let mut parts = Vec::new();
+    if let Some(attention) = attention_context(row) {
+        parts.push(attention);
+    }
+    if let Some(outcome) = outcome_context(row) {
+        parts.push(outcome);
+    }
     if has_specific_name
         && let Some(value) = row
             .native_context
@@ -305,17 +311,143 @@ fn filter_lines(agents: &AgentList, width: u16) -> Vec<Line<'static>> {
 }
 
 fn status(row: &RecordedSession) -> &str {
-    if row.pending_requests.iter().any(|request| !request.seen) {
-        return "Needs you";
+    if !row.pending_requests.is_empty() {
+        let approvals = row
+            .pending_requests
+            .iter()
+            .filter(|request| is_approval_reason(&request.reason))
+            .count();
+        let inputs = row
+            .pending_requests
+            .iter()
+            .filter(|request| is_input_reason(&request.reason))
+            .count();
+        if approvals == row.pending_requests.len() {
+            return "Approval";
+        }
+        if inputs == row.pending_requests.len() {
+            return "Input";
+        }
+        return "Request";
     }
     match row.state.as_deref() {
-        Some("failed") => "Error",
-        Some("interrupted" | "waiting" | "blocked") => "Needs you",
+        Some("failed") => "Failed",
+        Some("interrupted") => "Interrupt",
+        Some("waiting") => "Waiting",
+        Some("blocked") => "Blocked",
         Some("running" | "started" | "restored") => "Working",
         Some("completed" | "ended") => "Ready",
         Some("paused") => "Paused",
         Some("idle" | "stopped" | "cancelled" | "closed") => "Inactive",
         Some(_) | None => "Unknown",
+    }
+}
+
+fn status_color(row: &RecordedSession) -> &str {
+    if !row.pending_requests.is_empty() {
+        "Needs you"
+    } else if row.state.as_deref() == Some("interrupted") {
+        "Interrupted"
+    } else {
+        status(row)
+    }
+}
+
+fn is_approval_reason(reason: &str) -> bool {
+    matches!(reason, "native_approval_request" | "codex_approval_request")
+}
+
+fn is_input_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "native_user_input_request" | "codex_user_input_request" | "kiro_interaction_pending"
+    )
+}
+
+fn attention_context(row: &RecordedSession) -> Option<String> {
+    if row.pending_requests.is_empty() {
+        return None;
+    }
+
+    let approvals = row
+        .pending_requests
+        .iter()
+        .filter(|request| is_approval_reason(&request.reason))
+        .count();
+    let inputs = row
+        .pending_requests
+        .iter()
+        .filter(|request| is_input_reason(&request.reason))
+        .count();
+    let other = row.pending_requests.len() - approvals - inputs;
+    let mut labels = Vec::new();
+    if approvals > 0 {
+        labels.push(format!(
+            "{} approval request{}",
+            approvals,
+            if approvals == 1 { "" } else { "s" }
+        ));
+    }
+    if inputs > 0 {
+        labels.push(format!(
+            "{} input request{}",
+            inputs,
+            if inputs == 1 { "" } else { "s" }
+        ));
+    }
+    if other > 0 {
+        labels.push(format!(
+            "{other} request{}",
+            if other == 1 { "" } else { "s" }
+        ));
+    }
+    let latest = row
+        .pending_requests
+        .iter()
+        .map(|request| request.timestamp)
+        .max()
+        .unwrap_or_default();
+    labels.push(age(latest));
+    Some(labels.join(" · "))
+}
+
+fn outcome_context(row: &RecordedSession) -> Option<String> {
+    let state = row.state.as_deref()?;
+    let label = match state {
+        "failed" => "Run failed",
+        "interrupted" => "Run interrupted",
+        "blocked" => "Blocked",
+        "waiting" => "Waiting",
+        _ => return None,
+    };
+    let reason = row
+        .reason
+        .as_deref()
+        .filter(|reason| !reason.trim().is_empty())
+        .map(display_reason);
+    Some(match (state, reason) {
+        ("interrupted", None) => format!("{label} — inspect last activity"),
+        (_, Some(reason)) => format!("{label} · {reason}"),
+        (_, None) => label.to_owned(),
+    })
+}
+
+fn display_reason(reason: &str) -> String {
+    match reason {
+        "codex_approval_request" | "native_approval_request" => "Approval requested".into(),
+        "codex_user_input_request" | "native_user_input_request" => "Input requested".into(),
+        "kiro_interaction_pending" => "Input requested".into(),
+        value => value
+            .split('_')
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let mut chars = part.chars();
+                chars.next().map_or_else(String::new, |first| {
+                    first.to_uppercase().collect::<String>() + chars.as_str()
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
     }
 }
 
@@ -550,7 +682,7 @@ pub(super) fn draw(
             if matches!(status(row), "Ready" | "Inactive" | "Unknown") {
                 theme::muted()
             } else {
-                theme::status(status(row))
+                theme::status(status_color(row))
             },
         ));
         if show_updated {
@@ -819,22 +951,21 @@ fn draw_task_detail(
         .collect::<Vec<_>>();
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
-        Span::styled(status(session).to_owned(), theme::status(status(session))),
+        Span::styled(
+            status(session).to_owned(),
+            theme::status(status_color(session)),
+        ),
         Span::styled(format!("  ·  {}", provider(session)), theme::muted()),
     ]));
     lines.push(Line::styled(
         format!("Updated {}", age(session.updated_at_unix_ns)),
         theme::muted(),
     ));
-    let unseen = session
-        .pending_requests
-        .iter()
-        .filter(|request| !request.seen)
-        .count();
-    if unseen > 0 {
+    let pending_requests = session.pending_requests.len();
+    if pending_requests > 0 {
         lines.push(Line::from(""));
         lines.push(Line::styled(
-            format!("{} pending request(s)", unseen),
+            format!("{pending_requests} unanswered request(s)"),
             theme::status("Needs you"),
         ));
     }
