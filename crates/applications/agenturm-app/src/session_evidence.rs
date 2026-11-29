@@ -8,6 +8,7 @@ use agenturm_ui::{
     RecordedSession, SessionView,
 };
 
+pub(crate) mod permissions;
 mod table;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -245,85 +246,48 @@ pub(super) fn add_session_panes_for_view(
 }
 
 fn permission_rows(evidence: &[&Observation], session: &RecordedSession) -> Vec<MetricRow> {
-    use agenturm_kernel::permission::{PermissionDecisionKind, PermissionOrigin, PermissionScope};
-    let selected_worker = session.worker_id.as_deref();
+    use agenturm_ui::{PermissionEventKind, RequestProof, WorkAnchor};
+    let events = permissions::project(
+        evidence,
+        &WorkAnchor::from(session),
+        None,
+        &RequestProof {
+            snapshot_id: session.snapshot_id,
+            history_identity: session.history_identity.clone(),
+        },
+    );
     let mut rows = vec![metric(
         "Allowed now",
         "Unknown · no authoritative effective-permission snapshot is recorded",
     )];
-    let decisions = evidence
+    let decisions = events
         .iter()
-        .filter_map(|row| match &row.kind {
-            ObservationKind::PermissionDecision(decision)
-                if matches!(
-                    decision.scope,
-                    PermissionScope::Session | PermissionScope::Project
-                ) || row.identity.worker_id.as_deref() == selected_worker =>
-            {
-                Some((*row, decision))
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if decisions.is_empty() {
-        rows.push(metric(
-            "Decision history",
-            "Grant history unavailable for this session",
-        ));
-    } else {
-        rows.push(metric(
-            "Decision history",
-            format!("{} recorded decisions", decisions.len()),
-        ));
-        for (row, decision) in decisions {
-            let action = match decision.decision {
-                PermissionDecisionKind::Allowed => "Allowed",
-                PermissionDecisionKind::Denied => "Denied",
-            };
-            let origin = match decision.origin {
-                PermissionOrigin::User => "User decision",
-                PermissionOrigin::Automatic => "Automatic decision",
-                PermissionOrigin::Rule => "Rule decision",
-                PermissionOrigin::Unknown => "Decision actor unknown",
-            };
-            let mut value = format!(
-                "{} · {} · {} · {}",
-                decision.target,
-                scope_label(decision.scope),
-                origin,
-                timestamp(row),
-            );
-            if let Some(worker) = row.identity.worker_id.as_deref() {
-                value.push_str(" · ");
-                if Some(worker) == selected_worker {
-                    value.push_str(&session.display_name());
-                } else {
-                    value.push_str("Worker");
-                }
-            }
-            rows.push(metric(
-                &format!("{action} · {}", decision.capability),
-                value,
-            ));
-        }
-    }
-    let pending = evidence
+        .filter(|event| event.kind == PermissionEventKind::Decision)
+        .count();
+    let requests = events
         .iter()
-        .filter_map(|row| match &row.kind {
-            ObservationKind::NativeRequest(request)
-                if row.identity.worker_id.as_deref() == selected_worker =>
-            {
-                Some(request.request_kind.as_str())
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if !pending.is_empty() {
-        rows.push(metric(
-            "Observed requests",
-            format!("{} observed · {}", pending.len(), pending.join(", ")),
-        ));
+        .filter(|event| event.kind == PermissionEventKind::Request)
+        .count();
+    rows.push(metric(
+        "Decision history",
+        if decisions == 0 {
+            "Grant history unavailable for this session".to_owned()
+        } else {
+            format!("{decisions} recorded decisions")
+        },
+    ));
+    if requests != 0 {
+        rows.push(metric("Observed requests", format!("{requests} observed")));
     }
+    rows.extend(events.into_iter().map(|event| {
+        let fields = event
+            .fields
+            .into_iter()
+            .map(|field| field.value)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        metric(&event.label, fields)
+    }));
     rows.push(metric(
         "Current-state note",
         "A decision records one event; it does not prove a grant is still active",

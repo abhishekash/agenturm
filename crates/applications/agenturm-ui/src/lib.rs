@@ -16,6 +16,7 @@ pub mod metric_history;
 mod operation_table;
 mod palette;
 mod pane_filter;
+mod permission_timeline;
 mod theme;
 pub mod usage_chart;
 mod workbench;
@@ -45,6 +46,9 @@ pub use workbench::investigation::{
 pub use workbench::workflow_resume::{ResumeRuntime, WorkflowResume};
 
 pub use agenturm_kernel::workflow_notifications::WorkflowDelivery;
+pub use permission_timeline::{
+    PermissionEvent, PermissionEventKind, PermissionEventRef, PermissionTimeline,
+};
 pub use workbench::{
     CurrentHostSample, HandoffEntry, OperationDetailEntry, OperationDetailKind, PinnedReviewQuery,
     PromptAvailability, PromptDelivery, PromptEntry, PromptHistoryCursor, PromptHistoryPage,
