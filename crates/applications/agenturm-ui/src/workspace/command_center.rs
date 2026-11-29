@@ -326,6 +326,11 @@ impl CatalogLabels {
             .map_or_else(|| row.display_name(), |name| name.as_str().into())
     }
 
+    pub(super) fn project_name(&self, row: &RecordedSession) -> Option<&str> {
+        row.project_origin
+            .and_then(|_| self.projects.get(project(row)).map(String::as_str))
+    }
+
     pub(crate) fn request_context(&self, owner: &WorkAnchor) -> String {
         let provider = self
             .providers

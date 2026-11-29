@@ -155,41 +155,23 @@ pub fn execute_remote_cockpit(options: &RemoteHistoryOptions) -> Result<(), Stri
             .ok_or_else(|| "--save-route requires --route-file".to_owned())?;
         crate::workflow_route::save_route(store.endpoint, &store.identity, route)?;
     }
-    let route = match explicit_route {
-        Some(route) => Some(route),
-        None => crate::workflow_route::load_saved_route(store.endpoint, &store.identity)?,
-    };
+    // Keep validating saved configuration, but transport authentication does
+    // not establish the receiver's exact source-to-plugin binding.
+    if explicit_route.is_none() {
+        crate::workflow_route::load_saved_route(store.endpoint, &store.identity)?;
+    }
     let mut app = AgenturmApp::default_composition();
     let ui_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let loader_stop = std::sync::Arc::clone(&ui_stop);
     agenturm_ui::run_workspace_with_stop(move |request| {
-        if let WorkspaceRequest::Work(command) = &request {
-            if cockpit_workflows::is_prompt_command(command) {
+        match &request {
+            WorkspaceRequest::Work(command) if cockpit_workflows::is_prompt_command(command) => {
                 return Err("This receiver supplies metadata only. Use a local or broker content reader for protected evidence.".into());
             }
-            if let WorkCommand::Locate(item) = command {
-                if item.owner.worker.is_some() {
-                    return Err(
-                        "This request belongs to a worker. Its native terminal could not be verified."
-                            .into(),
-                    );
-                }
-                let Some(route) = route.as_ref() else {
-                    return Err(
-                        "The native terminal belongs to the receiver host. Configure an authenticated host route with --route-file to route there."
-                            .into(),
-                    );
-                };
-                cockpit_workflows::verify_current_request(&store, item)?;
-                let message = crate::workflow_route::remote_locate(
-                    route,
-                    &item.owner.source,
-                    &item.owner.session,
-                )?;
-                return Ok(agenturm_ui::WorkspaceResponse::Work(
-                    agenturm_ui::WorkResult::Status(message),
-                ));
+            WorkspaceRequest::Work(WorkCommand::Locate(_) | WorkCommand::WorkflowResume(_)) => {
+                return Err("This receiver does not verify the selected source's native terminal binding.".into());
             }
+            _ => {}
         }
         workspace_response(&mut app, &store, &marker, request, || None, &loader_stop)
     }, ui_stop)

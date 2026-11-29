@@ -1199,6 +1199,10 @@ enum Change {
     PromptPage(u64),
     PromptText(Box<(PromptEntry, u64, PromptReceiver)>),
     WorkflowResume(Box<RequestEntry>),
+    RequestHandoff {
+        request: Box<RequestEntry>,
+        action: RequestHandoff,
+    },
     WorkflowRetry {
         authority: WorkflowNotificationAuthority,
         key: [u8; 32],
@@ -1225,6 +1229,10 @@ impl Change {
                 | Self::MetricHistory { .. }
                 | Self::PromptPage(_)
                 | Self::PromptText(_)
+                | Self::RequestHandoff {
+                    action: RequestHandoff::Inspect,
+                    ..
+                }
         )
     }
 
@@ -1237,6 +1245,7 @@ impl Change {
                 | Self::PromptPage(_)
                 | Self::PromptText(_)
                 | Self::WorkflowResume(_)
+                | Self::RequestHandoff { .. }
                 | Self::WorkflowRetry { .. }
         )
     }
@@ -1271,6 +1280,13 @@ struct HomeCursor {
     frame_revision: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RequestHandoff {
+    Inspect,
+    Locate,
+    Copy,
+}
+
 /// A local detail route over a retained occurrence; caller state is suspended,
 /// not rebuilt, while the operator inspects it.
 struct RequestDetail {
@@ -1278,6 +1294,8 @@ struct RequestDetail {
     scroll: u16,
     caller: RequestCaller,
     caller_message: Option<String>,
+    depth: usize,
+    actions: RequestActions,
 }
 
 enum RequestCaller {
@@ -1641,6 +1659,10 @@ impl Workspace {
             return;
         }
         if matches!(change, Change::Investigation) && self.investigation.is_none() {
+            return;
+        }
+        if let Change::RequestHandoff { request, action } = change {
+            self.finish_request_handoff(&request, action, result);
             return;
         }
         match (change, result) {
@@ -2137,7 +2159,7 @@ impl Workspace {
         let selection = match row {
             HomeRow::Request { request, .. } => {
                 if let Some(request) = session.pending_requests.get(request).cloned() {
-                    self.open_request(request, RequestCaller::Home);
+                    self.open_request(sender, request, RequestCaller::Home);
                 }
                 return;
             }
@@ -2154,14 +2176,123 @@ impl Workspace {
         self.open(sender, selection);
     }
 
-    fn open_request(&mut self, request: RequestEntry, caller: RequestCaller) {
+    fn open_request(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        request: RequestEntry,
+        caller: RequestCaller,
+    ) {
         self.generation = self.generation.wrapping_add(1);
         self.request_detail = Some(RequestDetail {
             request,
             scroll: 0,
             caller,
             caller_message: self.message.take(),
+            depth: self.history.len(),
+            actions: RequestActions::default(),
         });
+        if self.source == WorkspaceSource::Live && self.readers.is_some() {
+            self.request_handoff(sender, RequestHandoff::Inspect);
+        }
+    }
+
+    fn request_handoff(&mut self, sender: &mpsc::Sender<WorkspaceRequest>, action: RequestHandoff) {
+        let Some(detail) = self
+            .request_detail
+            .as_ref()
+            .filter(|detail| detail.depth == self.history.len())
+        else {
+            return;
+        };
+        if self.pending.is_some() {
+            return;
+        }
+        let request = detail.request.clone();
+        let command = match action {
+            RequestHandoff::Inspect => WorkCommand::RequestActions(Box::new(request.clone())),
+            RequestHandoff::Locate if detail.actions.locate => WorkCommand::Locate(request.clone()),
+            RequestHandoff::Copy if detail.actions.copy_resume => {
+                WorkCommand::WorkflowResume(request.clone())
+            }
+            _ => return,
+        };
+        self.request(
+            sender,
+            WorkspaceRequest::Work(command),
+            Change::RequestHandoff {
+                request: Box::new(request),
+                action,
+            },
+        );
+    }
+
+    fn finish_request_handoff(
+        &mut self,
+        expected: &RequestEntry,
+        action: RequestHandoff,
+        result: Result<WorkspaceResponse, String>,
+    ) {
+        let Some(detail) = self
+            .request_detail
+            .as_mut()
+            .filter(|detail| &detail.request == expected)
+        else {
+            return;
+        };
+        match (action, result) {
+            (
+                RequestHandoff::Inspect,
+                Ok(WorkspaceResponse::Work(WorkResult::RequestActions { request, actions })),
+            ) if request.as_ref() == expected => {
+                detail.actions = actions;
+            }
+            (RequestHandoff::Locate, Ok(WorkspaceResponse::Work(WorkResult::Status(status)))) => {
+                self.message = Some(public_diagnostic(status, "Verified terminal located"));
+            }
+            (
+                RequestHandoff::Copy,
+                Ok(WorkspaceResponse::Work(WorkResult::WorkflowResume(receipt))),
+            ) if &receipt.request == expected => {
+                let copy = receipt
+                    .command()
+                    .ok_or_else(|| "Native resume is unavailable for this request".to_owned())
+                    .and_then(|command| crate::loaded_view::clipboard_request(&command));
+                match copy {
+                    Ok(request) => {
+                        self.view_io.clipboard = Some(request);
+                        self.message =
+                            Some("Resume command copied · terminal support required".into());
+                    }
+                    Err(error) => self.message = Some(error),
+                }
+            }
+            (RequestHandoff::Locate, Err(_)) => {
+                self.message = Some("No terminal could be verified for this request".into());
+            }
+            (RequestHandoff::Copy, Err(_)) => {
+                self.message = Some("Could not verify a resume command for this request".into());
+            }
+            _ => {}
+        }
+    }
+
+    fn request_parent(&self, request: &RequestEntry) -> Option<&RecordedSession> {
+        let worker = request.owner.worker.as_ref()?;
+        let sessions = &self.agents.catalog.as_ref()?.sessions;
+        let child = sessions.iter().find(|row| {
+            row.harness_id == request.owner.source
+                && row.session_id == request.owner.session
+                && row.worker_id.as_ref() == Some(worker)
+                && row.relationship_kind == Some(RelationshipKind::Delegated)
+        })?;
+        let parent = child.parent_session_id.as_ref()?;
+        sessions.iter().find(|row| {
+            row.harness_id == child.harness_id
+                && row.session_id == *parent
+                && row.worker_id.is_none()
+                && row.snapshot_id == child.snapshot_id
+                && row.history_identity == child.history_identity
+        })
     }
 
     fn close_request(&mut self) {
@@ -2885,9 +3016,24 @@ impl Workspace {
             return false;
         }
         let code = keymap::plain(key).unwrap_or(KeyCode::Null);
-        if let Some(detail) = &mut self.request_detail {
+        if let Some(detail) = self
+            .request_detail
+            .as_mut()
+            .filter(|detail| detail.depth == self.history.len())
+        {
             match code {
                 KeyCode::Esc => self.close_request(),
+                KeyCode::Char('l') => self.request_handoff(sender, RequestHandoff::Locate),
+                KeyCode::Char('c') => self.request_handoff(sender, RequestHandoff::Copy),
+                KeyCode::Char('p') if self.pending.is_none() => {
+                    let request = detail.request.clone();
+                    if let Some(parent) = self.request_parent(&request).cloned() {
+                        self.open(
+                            sender,
+                            HistorySelection::Session(parent, SessionView::Overview),
+                        );
+                    }
+                }
                 KeyCode::Down | KeyCode::Char('j') => {
                     detail.scroll = detail.scroll.saturating_add(1)
                 }
@@ -3040,7 +3186,11 @@ impl Workspace {
             match work.key(key) {
                 WorkInput::OpenRequest(request) if self.pending.is_none() => {
                     if let Some(caller) = self.work.take() {
-                        self.open_request(*request, RequestCaller::Workflow(Box::new(caller)));
+                        self.open_request(
+                            sender,
+                            *request,
+                            RequestCaller::Workflow(Box::new(caller)),
+                        );
                     }
                 }
                 WorkInput::OpenRequest(_) => {}
@@ -5566,12 +5716,30 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
         );
         return;
     }
-    if let Some(detail) = &mut workspace.request_detail {
+    if let Some(request) = workspace
+        .request_detail
+        .as_ref()
+        .filter(|detail| detail.depth == workspace.history.len())
+        .map(|detail| &detail.request)
+    {
+        let parent = workspace.request_parent(request).is_some();
+        let owner = workspace.agents.catalog.as_ref().and_then(|catalog| {
+            catalog.sessions.iter().find(|row| {
+                row.harness_id == request.owner.source
+                    && row.session_id == request.owner.session
+                    && row.worker_id == request.owner.worker
+            })
+        });
         draw_home_request(
             frame,
-            detail,
-            &workspace.agents.catalog_labels,
-            workspace.source,
+            workspace.request_detail.as_mut().unwrap(),
+            RequestPresentation {
+                labels: &workspace.agents.catalog_labels,
+                source: workspace.source,
+                owner,
+                parent,
+                message: workspace.message.as_deref(),
+            },
         );
         return;
     }
@@ -6128,12 +6296,15 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
     );
 }
 
-fn draw_home_request(
-    frame: &mut Frame,
-    detail: &mut RequestDetail,
-    labels: &command_center::CatalogLabels,
+struct RequestPresentation<'a> {
+    labels: &'a command_center::CatalogLabels,
     source: WorkspaceSource,
-) {
+    owner: Option<&'a RecordedSession>,
+    parent: bool,
+    message: Option<&'a str>,
+}
+
+fn draw_home_request(frame: &mut Frame, detail: &mut RequestDetail, view: RequestPresentation<'_>) {
     let area = frame.area();
     if area.width < 60 || area.height < 18 {
         theme::resize_notice(frame, "60×18 or larger");
@@ -6146,11 +6317,12 @@ fn draw_home_request(
     ])
     .areas(area);
     frame.render_widget(
-        Paragraph::new(format!(" Agenturm / Request · {}", source.label())).style(heading_style()),
+        Paragraph::new(format!(" Agenturm / Request · {}", view.source.label()))
+            .style(heading_style()),
         header,
     );
     let request = &detail.request;
-    let context = labels.request_context(&request.owner);
+    let context = view.labels.request_context(&request.owner);
     let mut text = format!(
         "{}\n{}\n{}",
         context,
@@ -6160,6 +6332,21 @@ fn draw_home_request(
     if let Some(command) = request.command.as_deref() {
         text.push_str("\n\nCommand\n");
         text.push_str(command);
+    }
+    if let Some(project) = view.owner.and_then(|owner| view.labels.project_name(owner)) {
+        text.push_str(&format!("\n\nProject · {project}"));
+    }
+    if let Some(provider) = detail.actions.launch_label.as_deref() {
+        let subject = view
+            .owner
+            .map(|owner| view.labels.session_name(owner))
+            .unwrap_or("this session".into());
+        text.push_str(&format!("\n\nOpen {subject} in {provider}"));
+    } else if request.owner.worker.is_some() && !view.parent {
+        text.push_str("\n\nNo recorded parent session is available.");
+    }
+    if let Some(message) = view.message {
+        text.push_str(&format!("\n\n{message}"));
     }
     let width = usize::from(body.width.saturating_sub(2));
     let lines = text
@@ -6177,8 +6364,22 @@ fn draw_home_request(
             .min(u16::MAX as usize) as u16,
     );
     frame.render_widget(Paragraph::new(lines).scroll((detail.scroll, 0)), body);
+    let mut actions = vec!["Esc back"];
+    if detail.actions.locate {
+        actions.push("l locate terminal");
+    }
+    if detail.actions.copy_resume {
+        actions.push("c copy resume");
+    }
+    if view.parent {
+        actions.push("p parent session");
+    }
+    if actions.len() < 3 {
+        actions.push("↑↓ scroll");
+        actions.push(": commands");
+    }
     frame.render_widget(
-        Paragraph::new(" Esc back · ↑↓ scroll · : commands").style(label_style()),
+        Paragraph::new(format!(" {}", actions.join(" · "))).style(label_style()),
         footer,
     );
 }
@@ -9087,6 +9288,90 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             },
         )
+    }
+
+    #[test]
+    fn request_handoff_uses_only_host_offers_for_the_open_occurrence() {
+        let (sender, receiver) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        let mut session = session("harness.codex.fixture", "checked-session", "paused", None);
+        session.task_title = Some("Invoice rounding".into());
+        let request = pending_request(&session);
+        workspace.agents.update(catalog(vec![session]));
+        workspace.open_request(&sender, request.clone(), RequestCaller::Home);
+        press(&mut workspace, &sender, KeyCode::Char('l'));
+        assert!(receiver.try_recv().is_err());
+        workspace.request_handoff(&sender, RequestHandoff::Inspect);
+        assert!(
+            matches!(receiver.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::RequestActions(found))) if *found == request)
+        );
+        let actions = RequestActions {
+            locate: true,
+            copy_resume: true,
+            launch_label: Some("Codex".into()),
+        };
+        let mut different = request.clone();
+        different.revision += 1;
+        workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::RequestActions {
+            request: Box::new(different),
+            actions: actions.clone(),
+        })));
+        assert!(!workspace_text(&mut workspace, 60, 18).contains("locate terminal"));
+        workspace.request_handoff(&sender, RequestHandoff::Inspect);
+        assert!(receiver.try_recv().is_ok());
+        workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::RequestActions {
+            request: Box::new(request.clone()),
+            actions,
+        })));
+        let frame = workspace_text(&mut workspace, 60, 18);
+        assert!(
+            frame.contains("Open Invoice rounding in Codex") && frame.contains("l locate terminal")
+        );
+        press(&mut workspace, &sender, KeyCode::Char('l'));
+        assert!(
+            matches!(receiver.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::Locate(found))) if found == request)
+        );
+        workspace.finish(Err("pane cannot be verified".into()));
+        assert!(workspace.request_detail.is_some());
+        press(&mut workspace, &sender, KeyCode::Char('c'));
+        assert!(
+            matches!(receiver.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::WorkflowResume(found))) if found == request)
+        );
+        workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::WorkflowResume(
+            Box::new(crate::WorkflowResume {
+                request,
+                runtime: crate::ResumeRuntime::Codex,
+            }),
+        ))));
+        assert!(workspace.view_io.clipboard.is_some());
+        assert!(workspace.request_detail.is_some());
+    }
+
+    #[test]
+    fn request_handoff_worker_opens_only_its_recorded_parent_and_returns() {
+        let (sender, receiver) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        let source = "harness.kiro.fixture";
+        let parent = session(source, "parent", "running", None);
+        let mut child = session(source, "child", "paused", Some("parent"));
+        child.worker_id = Some("worker".into());
+        let request = pending_request(&child);
+        workspace
+            .agents
+            .update(catalog(vec![child, parent.clone()]));
+        workspace.open_request(&sender, request.clone(), RequestCaller::Home);
+        assert!(workspace_text(&mut workspace, 60, 18).contains("p parent session"));
+        press(&mut workspace, &sender, KeyCode::Char('p'));
+        assert!(
+            matches!(receiver.try_recv(), Ok(WorkspaceRequest::History { selection: HistorySelection::Session(found, SessionView::Overview), .. }) if found == parent)
+        );
+        workspace.finish(Ok(WorkspaceResponse::History(session_history_page(&[
+            "Parent overview",
+        ]))));
+        assert!(workspace_text(&mut workspace, 60, 18).contains("Parent overview"));
+        press(&mut workspace, &sender, KeyCode::Esc);
+        assert_eq!(workspace.request_detail.as_ref().unwrap().request, request);
+        assert!(workspace_text(&mut workspace, 60, 18).contains("p parent session"));
     }
 
     #[test]

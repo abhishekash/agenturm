@@ -4,8 +4,9 @@ use agenturm_store::{
     TaskDecisionKind, WorkspaceAnchor, WorkspaceLedger,
 };
 use agenturm_ui::{
-    HandoffEntry, PromptEntry, RecordedSession, RequestEntry, RequestProof, ReviewNoteEntry,
-    ReviewVersion, TaskDecisionEntry, TaskEntry, WorkAnchor, WorkCommand, WorkResult,
+    HandoffEntry, PromptEntry, RecordedSession, RequestActions, RequestEntry, RequestProof,
+    ReviewNoteEntry, ReviewVersion, TaskDecisionEntry, TaskEntry, WorkAnchor, WorkCommand,
+    WorkResult,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -77,6 +78,7 @@ pub(super) fn execute(
     store: &impl super::HistoryReader,
     db: &Path,
     command: WorkCommand,
+    sources: Option<&super::discovery::SourceAuthority>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<WorkResult, String> {
     match command {
@@ -426,9 +428,15 @@ pub(super) fn execute(
         }
         WorkCommand::SessionAttention(session) => session_attention(store, db, session),
         WorkCommand::Seen(item) => mark_seen(store, db, item),
+        WorkCommand::RequestActions(request) => {
+            let actions = verified_route(store, db, &request, sources)
+                .map_or_else(|_| RequestActions::default(), |route| route.actions());
+            Ok(WorkResult::RequestActions { request, actions })
+        }
         WorkCommand::WorkflowResume(item) => {
-            verify_current_request(store, &item)?;
-            let runtime = resume_runtime(&item.owner)?;
+            let runtime = verified_route(store, db, &item, sources)?
+                .resume_runtime()
+                .ok_or("This provider does not have a supported native resume command")?;
             Ok(WorkResult::WorkflowResume(Box::new(
                 agenturm_ui::WorkflowResume {
                     request: item,
@@ -436,17 +444,9 @@ pub(super) fn execute(
                 },
             )))
         }
-        WorkCommand::Locate(item) => {
-            verify_current_request(store, &item)?;
-            if item.owner.worker.is_some() {
-                return Err(
-                    "This request belongs to a worker. Its native terminal could not be verified."
-                        .into(),
-                );
-            }
-            super::workflow_route::locate(&item.owner.source, &item.owner.session)
-                .map(WorkResult::Status)
-        }
+        WorkCommand::Locate(item) => verified_route(store, db, &item, sources)?
+            .locate()
+            .map(WorkResult::Status),
         command => execute_prompt(db, None, command),
     }
 }
@@ -1088,37 +1088,26 @@ fn same_request(left: &RequestEntry, right: &RequestEntry) -> bool {
         && left.proof.snapshot_id.incarnation() == right.proof.snapshot_id.incarnation()
 }
 
-fn resume_runtime(owner: &WorkAnchor) -> Result<agenturm_ui::ResumeRuntime, String> {
-    if owner.worker.is_some()
-        || owner.session.len() > 200
-        || !owner
-            .session
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        || !owner
-            .session
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
-    {
-        return Err(
-            "A resume command requires an exact main session with a safe native identifier".into(),
-        );
-    }
-    for (source, runtime) in [
-        ("harness.codex", agenturm_ui::ResumeRuntime::Codex),
-        ("harness.claude", agenturm_ui::ResumeRuntime::Claude),
-    ] {
-        if owner.source == source
-            || owner
-                .source
-                .strip_prefix(source)
-                .is_some_and(|rest| rest.starts_with('.'))
+fn verified_route<'a>(
+    store: &impl super::HistoryReader,
+    db: &Path,
+    request: &'a RequestEntry,
+    sources: Option<&super::discovery::SourceAuthority>,
+) -> Result<super::workflow_route::NativeRoute<'a>, String> {
+    let sources = sources.ok_or("No configured native source was verified for this request")?;
+    verify_current_request(store, request)?;
+    let route = super::workflow_route::NativeRoute::bind(&request.owner, Some(sources))?;
+    // A long-lived local reader can still have a replaced history open.
+    if store.session_title_store().is_some() {
+        let current = Store::open_read_only(db).map_err(string)?;
+        if Some(current.history_identity().map_err(string)?) != request.proof.history_identity
+            || current.read_incarnation().map_err(string)?
+                != request.proof.snapshot_id.incarnation()
         {
-            return Ok(runtime);
+            return Err("The selected request history changed".into());
         }
     }
-    Err("This provider does not have a supported native resume command".into())
+    Ok(route)
 }
 
 pub(crate) fn verify_current_request(
@@ -1274,6 +1263,7 @@ mod tests {
             store,
             db,
             command,
+            None,
             &std::sync::atomic::AtomicBool::new(false),
         )
     }
@@ -1709,6 +1699,185 @@ mod tests {
         drop(ledger);
         drop(store);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn native_handoff_is_bound_to_the_configured_plugin_and_exact_current_occurrence() {
+        use agenturm_kernel::ObservationStore;
+
+        let dir = scratch("verified-native-handoff");
+        let db = dir.join("history.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let bundled = "fixture.opaque-source";
+        let independent = "harness.codex.independent";
+        let entry = |source: &str, event: &str, turn: &str, worker: Option<&str>, revision, at| {
+            let mut identity = ObservationIdentity::session("synthetic-handoff-session-22");
+            identity.turn_id = Some(turn.into());
+            identity.worker_id = worker.map(str::to_owned);
+            Observation {
+                harness_id: ExtensionId::parse(source).unwrap(),
+                event_id: event.into(),
+                revision,
+                identity,
+                observed_at_unix_ns: at,
+                kind: ObservationKind::Lifecycle {
+                    state: "paused".into(),
+                    reason_code: Some("codex_approval_request".into()),
+                },
+            }
+        };
+        store
+            .commit(
+                bundled,
+                None,
+                "one",
+                &[
+                    entry(bundled, "first", "turn-a", None, 0, 10),
+                    entry(bundled, "second", "turn-b", None, 0, 20),
+                    entry(bundled, "worker", "turn-a", Some("worker-a"), 0, 30),
+                ],
+            )
+            .unwrap();
+        store
+            .commit(
+                independent,
+                None,
+                "one",
+                &[entry(independent, "first", "turn-a", None, 0, 40)],
+            )
+            .unwrap();
+        let independent_plugin = "fixture.independent-adapter";
+        let plugins = [
+            (agenturm_runtime::CODEX_PLUGIN_ID, "codex-adapter"),
+            (independent_plugin, "independent-adapter"),
+        ]
+        .map(|(plugin_id, adapter)| {
+            std::fs::write(dir.join(adapter), b"adapter-artifact").unwrap();
+            serde_json::json!({
+                "plugin_id": plugin_id,
+                "adapter": adapter,
+                "sha256": "2de1f3a1752dc35308e48cde8ee2e146620d022fa0974ffbd4acf078bcb665f0",
+                "protocol": 1,
+                "features": ["source-adapter/1", "configured-root/1"]
+            })
+        });
+        std::fs::write(
+            dir.join("plugins.json"),
+            serde_json::json!({
+                "version": 1, "plugins": plugins
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let config = dir.join("sources.json");
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "version": 2,
+                "plugin_host": "host",
+                "plugin_catalog": "plugins.json",
+                "sources": [
+                    {"source_id": bundled, "plugin_id": agenturm_runtime::CODEX_PLUGIN_ID,
+                     "source_root": "codex.jsonl"},
+                    {"source_id": independent, "plugin_id": independent_plugin,
+                     "source_root": "independent.jsonl"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let authority = crate::native_session_context::sources_from_config(&config).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let run =
+            |store: &Store, command, sources| super::execute(store, &db, command, sources, &stop);
+        let offer = |store: &Store, item: &RequestEntry, sources| {
+            let WorkResult::RequestActions { request, actions } = run(
+                store,
+                WorkCommand::RequestActions(Box::new(item.clone())),
+                sources,
+            )
+            .unwrap() else {
+                panic!("expected exact request actions");
+            };
+            assert_eq!(request.as_ref(), item);
+            actions
+        };
+        let pending = pending_requests(&store, None, None).unwrap().0;
+        let select = |source: &str, event: &str| {
+            pending
+                .iter()
+                .find(|item| item.owner.source == source && item.event_id == event)
+                .unwrap()
+                .clone()
+        };
+        let first = select(bundled, "first");
+        let second = select(bundled, "second");
+        let fixture = select(independent, "first");
+        let worker = select(bundled, "worker");
+        let mut unknown = first.clone();
+        unknown.proof.history_identity = None;
+        let mut wrong_turn = first.clone();
+        wrong_turn.owner.turn.clone_from(&second.owner.turn);
+        for item in [&fixture, &worker, &unknown, &wrong_turn] {
+            let actions = offer(&store, item, Some(&authority));
+            assert!(!actions.locate && !actions.copy_resume && actions.launch_label.is_none());
+            assert!(run(&store, WorkCommand::Locate(item.clone()), Some(&authority)).is_err());
+            assert!(
+                run(
+                    &store,
+                    WorkCommand::WorkflowResume(item.clone()),
+                    Some(&authority)
+                )
+                .is_err()
+            );
+        }
+        assert!(!offer(&store, &first, None).copy_resume);
+        let mut ambiguous = authority.clone();
+        ambiguous.sources.push(authority.sources[0].clone());
+        let actions = offer(&store, &first, Some(&ambiguous));
+        assert!(!actions.locate && !actions.copy_resume && actions.launch_label.is_none());
+        let offered = offer(&store, &first, Some(&authority));
+        assert!(offered.copy_resume);
+        if !offered.locate {
+            assert_eq!(offered.launch_label.as_deref(), Some("Codex"));
+        }
+        let WorkResult::WorkflowResume(receipt) = run(
+            &store,
+            WorkCommand::WorkflowResume(first.clone()),
+            Some(&authority),
+        )
+        .unwrap() else {
+            panic!("expected verified resume receipt");
+        };
+        assert_eq!(receipt.request, first);
+        assert_eq!(receipt.runtime, agenturm_ui::ResumeRuntime::Codex);
+
+        store
+            .commit(
+                bundled,
+                Some("one"),
+                "two",
+                &[entry(bundled, "first", "turn-a", None, 1, 10)],
+            )
+            .unwrap();
+        let stale = offer(&store, &first, Some(&authority));
+        assert!(!stale.locate && !stale.copy_resume && stale.launch_label.is_none());
+        assert!(run(&store, WorkCommand::Locate(first.clone()), Some(&authority)).is_err());
+        assert!(run(&store, WorkCommand::WorkflowResume(first), Some(&authority)).is_err());
+        assert!(offer(&store, &second, Some(&authority)).copy_resume);
+
+        store.prune_observations_before(15).unwrap();
+        let expired = offer(&store, &second, Some(&authority));
+        assert!(!expired.locate && !expired.copy_resume && expired.launch_label.is_none());
+        let fresh = pending_requests(&store, None, None)
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|item| item.owner.source == bundled && item.event_id == "second")
+            .unwrap();
+        assert!(offer(&store, &fresh, Some(&authority)).copy_resume);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -37,26 +37,19 @@ impl WorkflowResume {
                 "A resume command requires an exact main session with a safe native identifier.",
             );
         }
-        let source = match self.runtime {
-            ResumeRuntime::Codex => "harness.codex",
-            ResumeRuntime::Claude => "harness.claude",
-        };
-        let owner = &self.request.owner.source;
-        (owner != source
-            && !owner
-                .strip_prefix(source)
-                .is_some_and(|rest| rest.starts_with('.')))
-        .then_some("This provider does not have a supported native resume command")
+        // The runtime comes from the host's verified source binding, not
+        // from the display label or the configured source ID's spelling.
+        None
     }
 
-    pub(super) fn command(&self) -> Option<String> {
+    pub(crate) fn command(&self) -> Option<String> {
         if self.unavailable_reason().is_some() {
             return None;
         }
         let session = &self.request.owner.session;
-        let (_, command) = match self.runtime {
-            ResumeRuntime::Codex => ("harness.codex", "codex resume"),
-            ResumeRuntime::Claude => ("harness.claude", "claude --resume"),
+        let command = match self.runtime {
+            ResumeRuntime::Codex => "codex resume",
+            ResumeRuntime::Claude => "claude --resume",
         };
         Some(format!("{command} {session}"))
     }
@@ -97,10 +90,6 @@ mod tests {
         assert_eq!(
             request("harness.codex", "--help", None).unavailable_reason(),
             Some("A resume command requires an exact main session with a safe native identifier.")
-        );
-        assert_eq!(
-            request("harness.kiro", "session", None).unavailable_reason(),
-            Some("This provider does not have a supported native resume command")
         );
         assert!(
             request("harness.codex", "session", None)
@@ -152,8 +141,10 @@ mod tests {
         for session in ["", "--help", "1;pwd", "one two", "line\nnext"] {
             assert!(resume("harness.codex", session, None, ResumeRuntime::Codex).is_none());
         }
-        assert!(resume("harness.codexcopy", "session", None, ResumeRuntime::Codex).is_none());
-        assert!(resume("harness.codex", "session", None, ResumeRuntime::Claude).is_none());
+        assert_eq!(
+            resume("source.opaque", "session", None, ResumeRuntime::Codex).as_deref(),
+            Some("codex resume session")
+        );
         assert!(
             resume(
                 "harness.codex",

@@ -1865,6 +1865,11 @@ pub fn execute_cockpit_with_extensions(
             let native_sources = matches!(
                 request,
                 WorkspaceRequest::Sessions(_)
+                    | WorkspaceRequest::Work(
+                        agenturm_ui::WorkCommand::RequestActions(_)
+                            | agenturm_ui::WorkCommand::Locate(_)
+                            | agenturm_ui::WorkCommand::WorkflowResume(_)
+                    )
                     | WorkspaceRequest::History {
                         selection: HistorySelection::All(_),
                         ..
@@ -2094,7 +2099,8 @@ fn workspace_response_with_sources(
             Ok(WorkspaceResponse::Sessions(catalog))
         }
         WorkspaceRequest::Work(command) => {
-            cockpit_workflows::execute(store, db, command, stop).map(WorkspaceResponse::Work)
+            cockpit_workflows::execute(store, db, command, native_sources, stop)
+                .map(WorkspaceResponse::Work)
         }
         WorkspaceRequest::MarkReviewed(session) => {
             cockpit_workflows::verify_review_snapshot(store, &session)?;

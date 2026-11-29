@@ -65,6 +65,13 @@ pub struct RequestEntry {
     pub proof: RequestProof,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RequestActions {
+    pub locate: bool,
+    pub copy_resume: bool,
+    pub launch_label: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RequestProof {
     pub snapshot_id: agenturm_kernel::ReadSnapshot,
@@ -526,6 +533,7 @@ pub enum WorkCommand {
         expected_revision: u64,
         expected_attempt: u64,
     },
+    RequestActions(Box<RequestEntry>),
     WorkflowResume(RequestEntry),
     SessionAttention(RecordedSession),
     Seen(RequestEntry),
@@ -675,6 +683,10 @@ pub enum WorkResult {
     WorkflowSettings {
         policy: Box<WorkflowNotificationPolicy>,
         authority: WorkflowNotificationAuthority,
+    },
+    RequestActions {
+        request: Box<RequestEntry>,
+        actions: RequestActions,
     },
     WorkflowResume(Box<WorkflowResume>),
     WorkflowDeliveryUpdated(WorkflowDelivery),
@@ -1315,6 +1327,7 @@ impl Workbench {
             | WorkResult::WorkflowDeliveryUpdated(_)
             | WorkResult::Seen(_)
             | WorkResult::PromptHistory(_)
+            | WorkResult::RequestActions { .. }
             | WorkResult::Status(_) => 0,
         }
     }
@@ -2879,6 +2892,7 @@ impl Workbench {
             | WorkResult::WorkflowDeliveryUpdated(_)
             | WorkResult::Seen(_)
             | WorkResult::PromptHistory(_)
+            | WorkResult::RequestActions { .. }
             | WorkResult::Status(_) => return,
         };
         frame.render_widget(
