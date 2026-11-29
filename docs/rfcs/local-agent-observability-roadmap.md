@@ -6,6 +6,12 @@ This is a proposed implementation roadmap for the Rust cockpit. The review used 
 
 [Start with the ordered implementation tickets](local-agent-observability-build-guide.md) · [Try the interactive terminal reference](local-agent-observability-preview.html)
 
+## Plugin architecture
+
+A new agent that reports the same facts must get the same cockpit experience through configuration alone. Its harness translates native records into typed observations. The plugin host validates them, the store indexes them, and Home, Workflow, Permissions and Review consume the shared facts. A provider that only reports requests gets a useful waiting row. Additional decision and operation evidence fills in the same timeline. Terminal handoff is a separate, optional action verified by the host. [Workspace architecture](../rust-workspace-architecture.md) · [Implementation boundaries and test](local-agent-observability-build-guide.md#plugin-boundaries)
+
+Prove this with two sources during implementation: a bundled reader and the independently built test harness loaded through the configured plugin catalog. The latter must reach the same request, decision and result screens without adding its name to production code. Ticket 01 establishes the fixture and ticket 18 exercises the complete path. [Standalone harness](../../crates/applications/agenturm-app/tests/fixtures/standalone_harness)
+
 ## What gets in the operator’s way today
 
 | Finding | Consequence | What to build on |

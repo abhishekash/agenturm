@@ -4,6 +4,17 @@ Implement one numbered ticket at a time, in order. Each ticket names the existin
 
 **Start with ticket 01.** Implement its fixture using the current checkout, run the two baseline tests, and commit it. For each subsequent ticket, use its **Verify** sentence as the acceptance test and the commands at the end for that layer. The preview is a design specimen. Implement the experience through the Rust cockpit’s normal entry points.
 
+## Plugin boundaries
+
+| Owner | Work in this plan |
+| --- | --- |
+| Harness plugin | Parse native fields, associate provider-specific call IDs and consent rounds, and emit the shared facts the source can establish. A reader can omit unsupported facts. |
+| Protocol, kernel and plugin host | Define the shared observation shapes. At admission validate source binding, schema, scope and identity before committing facts with the cursor. Keep raw-content access and host action authority under existing policy. [Wire types](../../crates/core/agenturm-protocol/src/observation.rs) · [Runtime admission](../../crates/plugins/host/agenturm-runtime/src/observation.rs) |
+| Storage and shared queries | Project scoped requests, decisions and effects from admitted observations. Own replay, corrections, retention, indexing and pagination. Keep native formats and harness dependencies outside these crates. |
+| Application and TUI | Compose registered contributions, query those projections, and render the same labels, ordering and screens for equivalent facts. Treat missing facts as unknown. A display label or source-name prefix grants no terminal or content access. |
+
+Use the extension point that already owns the change. A configured external reader uses the source adapter protocol and catalog. A separately packaged metric or pane uses the existing capability or pane registration path. Home navigation and the durable request index belong to the shared application and store. [Plugin architecture](../rust-workspace-architecture.md) · [Capability and pane composition test](../../crates/applications/agenturm-app/tests/sample_extension_composition.rs)
+
 ## The fixture everybody implements
 
 | Project · provider | Task shown to the user | Initial fact | Home section |
@@ -70,11 +81,15 @@ In the file hints below, `ui` means [agenturm-ui/src](../../crates/applications/
 
 Extend `ui/workspace/command_center_visual_tests.rs` beside `attention_demo_rows_name_codex_approval_kiro_input_and_quiet_activity`. Reuse its request helper. Give the two variants their own exact source/session/worker/turn/event keys. Build the app-level equivalent beside `agenturm-app/tests/attention.rs` using its store helpers for each event shape (install synthetic decision/outcome facts for tests without changing the production reader). Run `sh scripts/validate-session-attention-demo.sh` for the two baseline checks.
 
-**Verify** two requests, a later edit and a working agent are distinguishable by their typed identities before any rendering.
+Also extend the [standalone harness fixture](../../crates/applications/agenturm-app/tests/fixtures/standalone_harness) with a selectable scenario that emits the public request, permission-decision and tool facts. Give it a source ID unrelated to the bundled runtimes. Start from the existing configured-collection integration test and retain its usage-only scenario.
+
+**Verify** two requests, a later edit and a working agent are distinguishable by their typed identities before any rendering. The standalone scenario must pass through the real child process and host admission before its facts reach the store.
 
 #### 02 · Name the subjects
 
 In `ui/workspace/command_center.rs` reuse `name`, `provider` and `CatalogLabels`. Give the home projection and workbench one display-label lookup keyed by exact owner. With no enrichment, show the provider and request kind immediately. Fill in the title on the same row when it arrives.
+
+Use a registered human label when one is available and a neutral “Agent session” or “Worker” fallback otherwise. The bundled display aliases are legacy presentation data. Accept the independent reader without adding an alias or a UI branch.
 
 **Verify** a missing title, an all-UUID nickname and two duplicate workers each yield usable labels. Sorting, renaming and switching sources retain the correct anchors.
 
@@ -106,6 +121,8 @@ Give the workspace history stack a request-detail route carrying the original `R
 
 In the new detail dispatch `WorkCommand::Locate(selected_request)` to `app/cockpit_workflows.rs`. Keep `verify_current_request` and provider eligibility in `workflow_route.rs`/the existing resume path. Session-level `locatable_request(session)` can pick another request. Use it only for the legacy session shortcut. Copy the verified resume command on explicit action where supported.
 
+Expose Locate and Copy as optional actions supplied by trusted application code for that request. Resolve eligibility from the configured source-to-plugin binding and supported route, then recheck the request and destination when invoked. The TUI renders the offered actions. A configured observation adapter gets Inspect and readable owner context by default. Give the independent fixture a Codex-looking source alias in one test and verify it still gets only its own actions. [Source binding](../../crates/applications/agenturm-app/src/discovery.rs)
+
 **Verify** a superseded request offers no handoff, a worker exposes its evidenced parent or a readable fallback, and an eligible main session locates the particular owner. Preserve the existing resume-copy and seen tests.
 
 #### 08 · Handle live changes with detail open
@@ -121,6 +138,8 @@ In the new detail dispatch `WorkCommand::Locate(selected_request)` to `app/cockp
 Use `app/cockpit_workflows.rs::{project_requests,pending_requests,same_request}` as the behavioral baseline. Put the new pure transition function and its storage-facing row in a proposed `store/request_projection.rs`, alongside `native_attention.rs`. It accepts store observations and returns scoped rows. The app maps these rows to `RequestEntry`. Both admission and backfill can then call the same reducer. Read the [native request protocol](../../crates/core/agenturm-protocol/src/native_review.rs). Give identified requests distinct source/session/turn/worker/request keys. Represent a lifecycle-only pause separately at owner/turn precision. Replay the latest revision of each event in provider-defined order. A matched resolution closes that request. An authoritative turn end closes outstanding waits with decision unknown. A later tool success alone never resolves one.
 
 **Verify** two requests with one answer, a corrected event, duplicate bridge delivery, and identical IDs from different sources.
+
+Keep the current Codex/Kiro lifecycle reason decoding and Codex event-position handling in a bounded compatibility path for older records. Use typed request kinds and scoped observations for new adapters. Carry normalized request kinds through to the UI so the independent fixture never needs a new reason-string match in Home, the CLI or the index.
 
 #### 10 · Index those transitions transactionally
 
@@ -150,7 +169,9 @@ In a disposable Kiro project reproduce allow-once, denial and retry. Compare the
 
 #### 14 · Emit the facts the provider can prove
 
-In Kiro’s `translate_line`, retain the call/consent-round association across checkpoint restore. Emit the existing [PermissionDecision](../../crates/core/agenturm-protocol/src/permission.rs) only for explicit decisions with valid required fields. Use an explicit typed closure for an observed resolution as needed. Reuse the operation identity on observations. Keep policy-denied tool outcomes separate from user decisions. For additional coverage, qualify one other source with ticket 13 before extending it.
+In Kiro’s `translate_line`, retain the call/consent-round association across checkpoint restore. Emit the existing [PermissionDecision](../../crates/core/agenturm-protocol/src/permission.rs) only for explicit decisions with valid required fields. Reuse the operation identity on observations. Keep policy-denied tool outcomes separate from user decisions. For additional coverage, qualify one other source with ticket 13 before extending it.
+
+The public transcript request currently represents only `Requested`. If the qualified source can establish a matched closure that the contract cannot express, define it once in the shared wire and kernel types, update runtime admission and persistence, and cover replay by the independent fixture. Keep existing adapter payloads and historical archives readable. A closure with no decision must round-trip as such. [Current request shape](../../crates/core/agenturm-protocol/src/native_review.rs)
 
 **Verify** a Kiro resolution lacking an answer, a rule denial, retries and out-of-order tool results. Include an older observation in the same replay. Record coverage per reader and capture mode. Codex can expose requests. Display decisions from Claude, Pi or OpenCode when a fixture proves that reader emits them.
 
@@ -177,6 +198,8 @@ In `app/session_evidence.rs::{review_rows,checks_summary}`, derive the short hom
 #### 18 · Run the complete release scenario
 
 Replay the fixture under the actual TUI entry point against an isolated synthetic store and follow the complete story at the top of this guide. Drive native answers and tool results from a fixture writer. Repeat with current request-only capture, a denied retry and a worker that cannot be located. Check the terminal in a narrow split and again after resizing while reading evidence.
+
+Run the standalone scenario from ticket 01 through the configured catalog and collector. Open its waiting row, inspect its permission and linked outcome, and return to its review. Compare the shared results with a bundled source that supplied equivalent facts. Repeat with the decision omitted. The standalone provider must need no production dispatch change, and its unsupported terminal handoff must stay unavailable. Run the integration test with the host and adapter binary paths supplied as in CI so its optional process test actually executes. [Configured collection](../../crates/applications/agenturm-app/tests/configured_collection.rs) · [CI setup](../../.github/workflows/ci.yml)
 
 **Verify** normal launch, matching CLI results, selection after return, readable labels and truthful empty, partial and disconnected states. Retain the existing [release performance targets](../cockpit-performance-plan.md) and the [human acceptance tests](local-agent-observability-roadmap.md#how-to-decide-whether-to-ship-it).
 
