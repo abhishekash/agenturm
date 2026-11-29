@@ -7,6 +7,7 @@ use std::error::Error;
 use std::io::{self, BufReader};
 
 mod observability;
+mod session_info;
 
 const PLUGIN_ID: &str = "fixture.standalone-harness";
 const NEXT_CURSOR: &str = "standalone-record-1";
@@ -28,18 +29,21 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "features": ["source-adapter/1", "configured-root/1"],
             }),
             Some("poll") if pending_cursor.is_none() => {
-                let source = std::fs::read_to_string(&source_root)?;
-                let source = source.trim();
+                let raw = std::fs::read_to_string(&source_root)?;
+                let source = raw.trim();
                 if source == "crash" {
                     std::process::exit(17);
                 }
                 let cursor = request["cursor"].as_str();
-                let (next_cursor, records) = if source.starts_with("observability=") {
-                    observability::poll(source, cursor)?
+                let (next_cursor, records) = if source.starts_with('{') {
+                    session_info::poll(source_root.as_ref(), &raw, cursor)?
+                } else if source.starts_with("observability=") {
+                    let (next, records) = observability::poll(source, cursor)?;
+                    (next.to_owned(), records)
                 } else {
-                    (NEXT_CURSOR, usage_records(source, cursor)?)
+                    (NEXT_CURSOR.to_owned(), usage_records(source, cursor)?)
                 };
-                let batch = ObservationBatch::new(source_id, next_cursor, records);
+                let batch = ObservationBatch::new(source_id, &next_cursor, records);
                 let mut batch = serde_json::to_value(batch)?;
                 if source == "malformed" {
                     let records = batch["records"].as_array_mut().ok_or("records missing")?;
@@ -52,7 +56,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 batch
             }
             Some("ack")
-                if pending_cursor.is_some() && request["cursor"].as_str() == pending_cursor =>
+                if pending_cursor.is_some()
+                    && request["cursor"].as_str() == pending_cursor.as_deref() =>
             {
                 pending_cursor = None;
                 continue;

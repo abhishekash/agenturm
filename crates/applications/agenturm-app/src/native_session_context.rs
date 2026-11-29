@@ -85,6 +85,7 @@ pub(super) fn sources_from_config(path: &Path) -> Option<SourceAuthority> {
             .collect(),
         codex_home,
         provider_display_names: config.provider_display_names,
+        roster_formats: config.roster_formats,
     })
 }
 

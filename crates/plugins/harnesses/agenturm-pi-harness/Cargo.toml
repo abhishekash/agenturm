@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+agenturm-roster-api = { path = "../../api/agenturm-roster-api" }
 agenturm-directory-source = { path = "../../host/agenturm-directory-source" }
 agenturm-jsonl-source = { path = "../../host/agenturm-jsonl-source" }
 agenturm-protocol = { path = "../../../core/agenturm-protocol" }

@@ -16,6 +16,8 @@ use std::io::Read;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+pub(crate) mod roster;
+
 const MAX_ROW_BYTES: i64 = 64 * 1024;
 const MAX_SCAN_ROWS: usize = 256;
 const MAX_STRUCTURAL_TOKENS: usize = 8192;
@@ -212,7 +214,10 @@ fn fingerprint(path: &Path) -> Result<(String, String)> {
 }
 
 fn preflight_sidecars(path: &Path) -> Result<()> {
-    let mut file = File::open(path)?;
+    preflight_header(path, &mut File::open(path)?)
+}
+
+fn preflight_header(path: &Path, file: &mut File) -> Result<()> {
     let mut header = [0_u8; 20];
     file.read_exact(&mut header)?;
     if &header[..16] != b"SQLite format 3\0" {

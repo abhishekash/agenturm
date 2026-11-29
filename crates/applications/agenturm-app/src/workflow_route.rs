@@ -972,6 +972,7 @@ exit 0",
                 .collect(),
                 codex_home: None,
                 provider_display_names: Default::default(),
+                roster_formats: Default::default(),
             };
             Ok(NativeRoute::bind(&owner, Some(&authority))?
                 .runtime

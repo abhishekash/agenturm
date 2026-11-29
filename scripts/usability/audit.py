@@ -47,9 +47,12 @@ def require(condition, reason):
 
 
 @contextmanager
-def terminal(f, width, height):
+def terminal(f, width, height, *, live=False):
+    args = [sys.executable, DRIVER, f.bin / "agenturm", f.home, str(width), str(height)]
+    if not live:
+        args.append(f.db)
     with subprocess.Popen(
-        [sys.executable, DRIVER, f.bin / "agenturm", f.home, str(width), str(height), f.db],
+        args,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,

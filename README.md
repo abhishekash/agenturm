@@ -101,7 +101,7 @@ agenturm review \
 
 Reviews can distinguish a producer’s completion message from recorded command results, show later edits, and disclose incomplete coverage. They describe captured evidence; they do not certify the current worktree or independently attest that a command ran. See the [changelog](CHANGELOG.md) for recent capabilities and [release notes](docs/releases/) for versioned changes.
 
-For an agent reading an existing archive, use the repository skill [agenturm-inspect](.agents/skills/agenturm-inspect/SKILL.md). It resolves exact owners, pages through recorded tool activity, and keeps references separate from the human explanation. See the [terminal usability audit](docs/usability/results.html) for tested panels and known gaps.
+For an agent reading an existing archive, use the repository skill [agenturm-inspect](.agents/skills/agenturm-inspect/SKILL.md). It resolves exact owners, pages through recorded tool activity, and keeps references separate from the human explanation. See [session names in the roster](docs/usability/session-names.html) for native names and how to label an unnamed session, and the [terminal usability audit](docs/usability/results.html) for tested panels and known gaps.
 
 ## Local by default
 

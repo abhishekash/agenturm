@@ -11,6 +11,8 @@ dependencies = [
  "agenturm-kernel",
  "agenturm-lifecycle-extension-fixture",
  "agenturm-opencode-harness",
+ "agenturm-pi-harness",
+ "agenturm-roster-api",
  "agenturm-runtime",
  "agenturm-service",
  "agenturm-storage-service",
@@ -197,6 +199,7 @@ name = "agenturm-opencode-harness"
 version = "0.1.0"
 dependencies = [
  "agenturm-protocol",
+ "agenturm-roster-api",
  "agenturm-source-process",
  "rusqlite",
  "serde",
@@ -211,6 +214,7 @@ dependencies = [
  "agenturm-directory-source",
  "agenturm-jsonl-source",
  "agenturm-protocol",
+ "agenturm-roster-api",
  "agenturm-source-process",
  "libc",
  "serde",
@@ -247,6 +251,10 @@ dependencies = [
  "serde_json",
  "sha2",
 ]
+
+[[package]]
+name = "agenturm-roster-api"
+version = "0.1.0"
 
 [[package]]
 name = "agenturm-runtime"

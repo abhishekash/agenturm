@@ -1,0 +1,124 @@
+//! Composition and delivery of configured native label formats. No format parsing here.
+use super::{
+    AuthorizedSource, ExtensionId, Metadata, NativeContext, PathBuf, SessionKey, SessionPage,
+    Store, label, open_member, safe_display, same_stamp, workspace,
+};
+use agenturm_roster_api::{LabelRead, Labels, Reader};
+use std::collections::BTreeMap;
+
+const READERS: &[Reader] = &[
+    agenturm_pi_harness::SESSION_LABELS,
+    agenturm_opencode_harness::SESSION_LABELS,
+];
+const BUDGET_PER_FORMAT: u64 = 32 * 1024 * 1024;
+
+pub(super) fn reader(plugin: &str, format: Option<&str>) -> Option<&'static Reader> {
+    READERS
+        .iter()
+        .find(|r| format.map_or(r.default_plugin == plugin, |id| r.format == id))
+}
+
+pub(super) struct Group {
+    source: ExtensionId,
+    path: PathBuf,
+    cursor: String,
+    stamp: Metadata,
+    reader: &'static Reader,
+    labels: Labels,
+}
+
+pub(super) fn collect(
+    store: &Store,
+    page: &SessionPage,
+    mut sources: Vec<(&AuthorizedSource, &'static Reader)>,
+) -> Vec<Group> {
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    let mut owners = BTreeMap::<_, BTreeMap<_, _>>::new();
+    let mut newest = BTreeMap::new();
+    for session in &page.sessions {
+        let source = session.harness_id.as_str();
+        let last = newest.entry(source).or_insert(0);
+        *last = (*last).max(session.observed_at_unix_ns);
+        owners.entry(source).or_default().insert(
+            session.session_id.clone(),
+            session
+                .lifecycle
+                .as_ref()
+                .and_then(|life| life.worker_id.clone()),
+        );
+    }
+    sources.sort_by_key(|(source, _)| {
+        std::cmp::Reverse(newest.get(source.source_id.as_str()).copied())
+    });
+    let mut budgets = BTreeMap::new();
+    sources
+        .into_iter()
+        .filter_map(|(source, reader)| {
+            let sessions = owners.get(source.source_id.as_str())?;
+            let cursor = store.source_cursor(&source.source_id).ok()??;
+            let mut file = open_member(&source.source_root)?;
+            let stamp = file.metadata().ok()?;
+            let mut labels = (reader.read)(LabelRead {
+                path: &source.source_root,
+                file: &mut file,
+                cursor: &cursor,
+                owners: sessions,
+                byte_budget: budgets.entry(reader.format).or_insert(BUDGET_PER_FORMAT),
+            });
+            labels.retain(|id, _| sessions.contains_key(id));
+            if labels.is_empty() || !same_stamp(&file, &stamp) {
+                return None;
+            }
+            Some(Group {
+                source: ExtensionId::parse(&source.source_id).ok()?,
+                path: source.source_root.clone(),
+                cursor,
+                stamp,
+                reader,
+                labels,
+            })
+        })
+        .collect()
+}
+
+fn clean_field(raw: Option<String>) -> Option<String> {
+    let text = raw?;
+    if !safe_display(&text) {
+        return None;
+    }
+    agenturm_store::bounded_text_preview(text, 4096).ok()
+}
+
+impl Group {
+    pub(super) fn deliver(self, current: &Store, out: &mut BTreeMap<SessionKey, NativeContext>) {
+        if current
+            .source_cursor(self.source.as_str())
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some(&self.cursor)
+            || !open_member(&self.path).is_some_and(|f| same_stamp(&f, &self.stamp))
+            || self
+                .reader
+                .companions_current
+                .is_some_and(|check| !check(&self.path, &self.cursor))
+        {
+            return;
+        }
+        for (session, fields) in self.labels {
+            let title = label(clean_field(fields.title).as_deref());
+            let workspace = workspace(clean_field(fields.workspace).as_deref());
+            out.insert(
+                (self.source.clone(), session),
+                NativeContext {
+                    title,
+                    workspace,
+                    partial_title: fields.partial_title,
+                    ..NativeContext::default()
+                },
+            );
+        }
+    }
+}
