@@ -295,10 +295,7 @@ impl Filter {
             }
             Self::Attention => {
                 !session.pending_requests.is_empty()
-                    || matches!(
-                        state,
-                        Some("failed" | "interrupted" | "waiting" | "blocked")
-                    )
+                    || matches!(state, Some("failed" | "interrupted" | "blocked"))
             }
             Self::Finished => {
                 !Self::Attention.accepts(session) && matches!(state, Some("completed" | "ended"))
@@ -542,6 +539,11 @@ impl AgentList {
                 };
                 right_rank
                     .cmp(&left_rank)
+                    .then_with(|| {
+                        self.flat
+                            .then(|| session_status_rank(right).cmp(&session_status_rank(left)))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
                     .then_with(|| {
                         if self.grouping == command_center::Grouping::None {
                             right.updated_at_unix_ns.cmp(&left.updated_at_unix_ns)
@@ -7073,7 +7075,7 @@ mod tests {
             "Selected task",
             "Project",
             "/work/agenturm",
-            "Open task",
+            "Open this session",
             "Prompt history",
             "Session activity",
             "Recent activity",
@@ -7674,6 +7676,75 @@ mod tests {
     }
 
     #[test]
+    fn attention_filter_keeps_seen_requests_and_excludes_generic_waits() {
+        let mut open = session("harness.kiro", "open", "waiting", None);
+        let mut request = pending_request(&open);
+        request.reason = "kiro_interaction_pending".into();
+        request.seen = true;
+        open.pending_requests.push(request);
+        let waiting = session("harness.codex", "waiting", "waiting", None);
+        let failed = session("harness.pi", "failed", "failed", None);
+        let interrupted = session("harness.codex", "interrupted", "interrupted", None);
+        let blocked = session("harness.codex", "blocked", "blocked", None);
+
+        assert!(Filter::Attention.accepts(&open));
+        assert!(!Filter::Attention.accepts(&waiting));
+        assert!(Filter::Attention.accepts(&failed));
+        assert!(Filter::Attention.accepts(&interrupted));
+        assert!(Filter::Attention.accepts(&blocked));
+        assert_eq!(command_center::status_color(&open), "Input requested");
+        let mut second = pending_request(&open);
+        second.event_id = "second".into();
+        second.reason = "native_user_input_request".into();
+        open.pending_requests.push(second);
+        let context = command_center::attention_context(&open).unwrap();
+        assert!(
+            context.starts_with("Input requested · 2 open · "),
+            "{context}"
+        );
+        assert_eq!(
+            command_center::outcome_context(&interrupted).as_deref(),
+            Some("Run interrupted — inspect last activity")
+        );
+        let mut cancelled = session("harness.codex", "cancelled", "cancelled", None);
+        cancelled.reason = Some("user_cancelled".into());
+        assert_eq!(
+            command_center::outcome_context(&cancelled).as_deref(),
+            Some("Run cancelled · User Cancelled")
+        );
+    }
+
+    #[test]
+    fn selecting_session_survives_attention_reorder() {
+        let selected = session("harness.pi", "alpha", "running", None);
+        let other = session("harness.codex", "zeta", "running", None);
+        let mut agents = AgentList::default();
+        agents.flat = true;
+        agents.grouping = command_center::Grouping::None;
+        agents.update(catalog(vec![selected.clone(), other.clone()]));
+        agents.move_selection(true);
+        assert_eq!(
+            agents.current().map(session_key),
+            Some(session_key(&selected))
+        );
+
+        let mut newly_attention = selected.clone();
+        newly_attention
+            .pending_requests
+            .push(pending_request(&newly_attention));
+        agents.update(catalog(vec![other.clone(), newly_attention]));
+
+        assert_eq!(
+            agents.current().map(session_key),
+            Some(session_key(&selected))
+        );
+        assert_eq!(
+            agents.visible[0].index, 1,
+            "open request sorts ahead of ordinary work"
+        );
+    }
+
+    #[test]
     fn dashboard_shows_scoped_session_at_both_viewport_sizes() {
         for (width, height) in [(60, 18), (100, 24)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -7697,7 +7768,7 @@ mod tests {
             for text in [
                 "Agenturm command center",
                 "Codex session",
-                "Needs you",
+                "Interrupt",
                 "Enter inspect",
             ] {
                 assert!(screen.contains(text), "{text} missing at {width} columns");
@@ -7750,7 +7821,7 @@ mod tests {
                 );
             }
             if width >= 120 {
-                for count in ["Attention 1", "Working 1", "Ready 1", "Inactive 1"] {
+                for count in ["Attention 0", "Working 1", "Ready 1", "Inactive 1"] {
                     assert!(text.contains(count), "{text}");
                 }
                 for group in ["beta · 1", "No recorded project", "Unknown"] {
@@ -7768,9 +7839,13 @@ mod tests {
     fn command_center_tab_filter_and_inspector_back_keep_exact_selection() {
         let (sender, receiver) = mpsc::channel();
         let mut workspace = Workspace::new();
+        let mut first = session("harness.codex", "same", "waiting", None);
+        first.pending_requests.push(pending_request(&first));
+        let mut second = session("harness.pi", "same", "waiting", None);
+        second.pending_requests.push(pending_request(&second));
         workspace.agents.update(catalog(vec![
-            session("harness.codex", "same", "waiting", None),
-            session("harness.pi", "same", "waiting", None),
+            first,
+            second,
             session("harness.pi", "other", "completed", None),
         ]));
         press(&mut workspace, &sender, KeyCode::Tab);
@@ -8533,6 +8608,7 @@ mod tests {
         reviewed_failure.reviewed = true;
 
         let mut agents = AgentList::default();
+        agents.flat = true;
         agents.update(catalog_at(
             vec![
                 active.clone(),

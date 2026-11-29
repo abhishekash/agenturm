@@ -343,13 +343,21 @@ fn status(row: &RecordedSession) -> &str {
     }
 }
 
-fn status_color(row: &RecordedSession) -> &str {
-    if !row.pending_requests.is_empty() {
-        "Needs you"
-    } else if row.state.as_deref() == Some("interrupted") {
-        "Interrupted"
-    } else {
-        status(row)
+pub(super) fn status_color(row: &RecordedSession) -> String {
+    if let Some(request) = row
+        .pending_requests
+        .iter()
+        .max_by_key(|request| request.timestamp)
+    {
+        return request_label(&request.reason);
+    }
+    match row.state.as_deref() {
+        Some("failed") => "Run failed".into(),
+        Some("interrupted") => "Interrupted".into(),
+        Some("blocked") => "Blocked".into(),
+        Some("waiting") => "Waiting".into(),
+        Some("cancelled" | "canceled") => "Run cancelled".into(),
+        _ => status(row).into(),
     }
 }
 
@@ -364,60 +372,43 @@ fn is_input_reason(reason: &str) -> bool {
     )
 }
 
-fn attention_context(row: &RecordedSession) -> Option<String> {
+pub(super) fn attention_context(row: &RecordedSession) -> Option<String> {
     if row.pending_requests.is_empty() {
         return None;
     }
 
-    let approvals = row
-        .pending_requests
-        .iter()
-        .filter(|request| is_approval_reason(&request.reason))
-        .count();
-    let inputs = row
-        .pending_requests
-        .iter()
-        .filter(|request| is_input_reason(&request.reason))
-        .count();
-    let other = row.pending_requests.len() - approvals - inputs;
-    let mut labels = Vec::new();
-    if approvals > 0 {
-        labels.push(format!(
-            "{} approval request{}",
-            approvals,
-            if approvals == 1 { "" } else { "s" }
-        ));
-    }
-    if inputs > 0 {
-        labels.push(format!(
-            "{} input request{}",
-            inputs,
-            if inputs == 1 { "" } else { "s" }
-        ));
-    }
-    if other > 0 {
-        labels.push(format!(
-            "{other} request{}",
-            if other == 1 { "" } else { "s" }
-        ));
-    }
     let latest = row
         .pending_requests
         .iter()
-        .map(|request| request.timestamp)
-        .max()
-        .unwrap_or_default();
-    labels.push(age(latest));
+        .max_by_key(|request| request.timestamp)?;
+    let mut labels = vec![request_label(&latest.reason)];
+    if row.pending_requests.len() > 1 {
+        labels.push(format!("{} open", row.pending_requests.len()));
+    }
+    labels.push(age(latest.timestamp));
     Some(labels.join(" · "))
 }
 
-fn outcome_context(row: &RecordedSession) -> Option<String> {
+fn request_label(reason: &str) -> String {
+    if is_approval_reason(reason) || reason == "approval" {
+        "Approval requested".into()
+    } else if is_input_reason(reason) || reason == "input" || reason == "user_input" {
+        "Input requested".into()
+    } else if reason.trim().is_empty() {
+        "Request open".into()
+    } else {
+        display_reason(reason)
+    }
+}
+
+pub(super) fn outcome_context(row: &RecordedSession) -> Option<String> {
     let state = row.state.as_deref()?;
     let label = match state {
         "failed" => "Run failed",
         "interrupted" => "Run interrupted",
         "blocked" => "Blocked",
         "waiting" => "Waiting",
+        "cancelled" | "canceled" => "Run cancelled",
         _ => return None,
     };
     let reason = row
@@ -434,9 +425,12 @@ fn outcome_context(row: &RecordedSession) -> Option<String> {
 
 fn display_reason(reason: &str) -> String {
     match reason {
-        "codex_approval_request" | "native_approval_request" => "Approval requested".into(),
+        "codex_approval_request" | "native_approval_request" | "approval" => {
+            "Approval requested".into()
+        }
         "codex_user_input_request" | "native_user_input_request" => "Input requested".into(),
-        "kiro_interaction_pending" => "Input requested".into(),
+        "kiro_interaction_pending" | "input" | "user_input" => "Input requested".into(),
+        "cancelled" | "canceled" | "routine_cancellation" => "Run cancelled".into(),
         value => value
             .split('_')
             .filter(|part| !part.is_empty())
@@ -682,7 +676,7 @@ pub(super) fn draw(
             if matches!(status(row), "Ready" | "Inactive" | "Unknown") {
                 theme::muted()
             } else {
-                theme::status(status_color(row))
+                theme::status(&status_color(row))
             },
         ));
         if show_updated {
@@ -953,7 +947,7 @@ fn draw_task_detail(
     lines.push(Line::from(vec![
         Span::styled(
             status(session).to_owned(),
-            theme::status(status_color(session)),
+            theme::status(&status_color(session)),
         ),
         Span::styled(format!("  ·  {}", provider(session)), theme::muted()),
     ]));
@@ -965,8 +959,8 @@ fn draw_task_detail(
     if pending_requests > 0 {
         lines.push(Line::from(""));
         lines.push(Line::styled(
-            format!("{pending_requests} unanswered request(s)"),
-            theme::status("Needs you"),
+            attention_context(session).unwrap_or_default(),
+            theme::status(&status_color(session)),
         ));
     }
     lines.push(Line::from(""));
@@ -996,8 +990,8 @@ fn draw_task_detail(
     frame.render_widget(Paragraph::new(lines), summary);
     frame.render_widget(
         Paragraph::new(vec![
-            Line::styled("Open task", theme::muted()),
-            action_hint("Enter", "Overview & details"),
+            Line::styled("Open this session", theme::muted()),
+            action_hint("Enter", "Session details"),
             action_hint("P", "Prompt history"),
             action_hint("s", "Session activity"),
         ]),
