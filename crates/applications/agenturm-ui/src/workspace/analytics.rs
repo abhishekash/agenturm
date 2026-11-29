@@ -60,12 +60,18 @@ impl HistoryAnalytics {
         }
     }
 
-    pub(super) fn draw(&mut self, frame: &mut Frame, pending: bool, message: Option<&str>) {
+    pub(super) fn draw(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        pending: bool,
+        message: Option<&str>,
+    ) {
         match self {
-            Self::Metrics(browser) => browser.draw(frame, pending, message),
+            Self::Metrics(browser) => browser.draw_in(frame, area, pending, message),
             Self::Usage(chart) => {
-                let [body, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(2)])
-                    .areas(frame.area());
+                let [body, footer] =
+                    Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(area);
                 chart.draw(frame, body);
                 frame.render_widget(
                     Paragraph::new(vec![

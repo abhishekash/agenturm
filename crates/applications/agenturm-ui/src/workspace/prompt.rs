@@ -1287,6 +1287,10 @@ impl PromptNavigator {
         }
     }
 
+    pub(super) fn section_navigation_available(&self) -> bool {
+        self.focus != PromptFocus::Reader && !self.chooser.open
+    }
+
     pub(crate) fn chooser_open(&self) -> bool {
         self.chooser.open
     }

@@ -560,7 +560,6 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
         let rendered = lines(&buffer);
         let text = rendered.join("\n");
         for expected in [
-            "Views",
             "1 Agents",
             "Tasks",
             "Implement agent tool",
@@ -689,20 +688,12 @@ fn command_center_navigation_is_one_row_and_preserves_task_screen_budget() {
         let rendered = lines(&render(&mut agents, width, height, false, None));
         let navigation = &rendered[1];
         assert!(
-            navigation.contains("Views"),
-            "{width}×{height}: {navigation}"
-        );
-        assert!(
             navigation.contains("[1 Agents]")
                 && navigation.contains("2 Activity")
                 && navigation.contains("3 MCP"),
             "primary navigation remains discoverable at {width}×{height}: {navigation}"
         );
-        if width < 100 {
-            assert!(navigation.contains(": More views"), "{navigation}");
-        } else {
-            assert!(navigation.contains("7 Findings"), "{navigation}");
-        }
+        assert!(navigation.contains("7 Find"), "{navigation}");
         assert!(
             !navigation.contains("╭") && !navigation.contains("╰"),
             "navigation is a single flat row, not a nested panel"

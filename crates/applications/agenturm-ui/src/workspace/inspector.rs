@@ -8,12 +8,13 @@
 //! text.
 
 use super::command_center;
-use super::{RecordedSession, SessionView, age};
-use crate::{MIN_HEIGHT, MIN_WIDTH, keymap, label_style, selection_style, theme, visible_text};
+use super::navigation::{Pointer, Target};
+use super::{HistorySelection, HistoryView, RecordedSession, SessionView, age};
+use crate::{MIN_HEIGHT, MIN_WIDTH, label_style, selection_style, theme, visible_text};
 use ratatui::Frame;
 use ratatui::buffer::CellWidth;
-use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Modifier, Style};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
@@ -96,42 +97,19 @@ impl Tab {
     }
 }
 
-/// Inspector-local focus. `tabs_focused` means Left/Right choose a section and
-/// Enter/Down enters it; false means the content reader owns Up/Down/scroll.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct State {
-    pub(super) tab: Tab,
-    pub(super) tabs_focused: bool,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            tab: Tab::Overview,
-            tabs_focused: true,
-        }
-    }
-}
-
-impl State {
-    pub(super) fn focused(view: SessionView) -> Self {
-        Self {
-            tab: Tab::from_view(view).unwrap_or_default(),
-            tabs_focused: true,
-        }
-    }
-}
-
 pub(super) fn draw(
     frame: &mut Frame,
-    session: &RecordedSession,
-    page: &mut super::PageView,
-    state: State,
-    has_newer_page: bool,
+    area: Rect,
+    view: &mut HistoryView,
+    tab: Tab,
     pending: bool,
     message: Option<&str>,
+    pointer: &mut Pointer,
 ) {
-    let area = frame.area();
+    let HistorySelection::Session(session, mode) = &view.selection else {
+        return;
+    };
+    let page = &mut view.page;
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         frame.render_widget(
             Paragraph::new("Terminal too small · widen the window to inspect Agenturm")
@@ -149,45 +127,13 @@ pub(super) fn draw(
     ])
     .areas(area);
 
-    let name = visible_text(&command_center::name(session));
-    let project = project_label(session);
-    let state_label = session.state.as_deref().unwrap_or("unknown");
-    let mut context = format!(
-        " {} · {} · recorded {} · {}",
-        visible_text(session.provider_label()),
-        visible_text(&project),
-        visible_text(state_label),
-        age(session.updated_at_unix_ns),
-    );
-    if let Some(worker) = session.worker_id.as_deref() {
-        context.push_str(&format!(" · worker {}", visible_text(worker)));
-    }
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                format!(" Agenturm · {name}"),
-                theme::foreground(theme::palette().text).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("   {context}"),
-                if context.cell_width() + name.cell_width() + 14 <= area.width {
-                    label_style()
-                } else {
-                    theme::muted()
-                },
-            ),
-        ]))
-        .block(Block::default().borders(Borders::BOTTOM)),
-        head,
-    );
-
-    draw_tabs(frame, tabs, state);
+    draw_header(frame, head, session);
+    draw_tabs(frame, tabs, tab, Some(pointer));
 
     let ui = &page.ui;
-    let content_hint = if state.tab == Tab::Prompts {
+    let content_hint = if Tab::from_view(*mode) != Some(tab) {
         frame.render_widget(
-            Paragraph::new("Prompt reader closed · Enter or P to reopen.")
-                .wrap(Wrap { trim: true }),
+            Paragraph::new(format!("Loading {}…", tab.label())).style(theme::muted()),
             body,
         );
         None
@@ -211,31 +157,10 @@ pub(super) fn draw(
         None
     };
 
-    let hints = if state.tabs_focused {
-        "←/→ section · Enter/↓ open · Esc back · ? help".to_owned()
-    } else {
-        format!(
-            "↑↓ scroll · {}",
-            keymap::hint(&[
-                keymap::id::INSPECTOR_SECTIONS,
-                keymap::id::PROMPTS,
-                keymap::id::SESSION_ACTIVITY,
-                keymap::id::REVIEW,
-                keymap::id::TRACES,
-                keymap::id::SESSION_USAGE,
-                keymap::id::SESSION_METRICS,
-                keymap::id::BACK,
-                keymap::id::HELP,
-            ])
-        )
-    };
-    let hints = if !state.tabs_focused {
-        content_hint.map_or(hints.clone(), |content| {
-            format!("{content} · Ctrl+←/→ sections")
-        })
-    } else {
-        hints
-    };
+    let content = content_hint
+        .as_deref()
+        .unwrap_or("↑↓ read · Esc back · P prompts · ? help");
+    let hints = format!("Tab/←→ sections · {content}");
     let mut footer_lines = Vec::new();
     if let Some(error) = message {
         footer_lines.push(Line::styled(visible_text(error), label_style()));
@@ -243,7 +168,7 @@ pub(super) fn draw(
         footer_lines.push(Line::styled("Loading this section…", label_style()));
     }
     let mut pages = String::new();
-    if has_newer_page {
+    if !view.newer.is_empty() {
         pages.push_str("[ newer · ");
     }
     if ui.older_cursor().is_some() {
@@ -263,13 +188,13 @@ pub(super) fn draw(
 /// body. The navigator owns its own reader, chooser and status line.
 pub(super) fn draw_prompts(
     frame: &mut Frame,
+    area: Rect,
     session: &RecordedSession,
-    state: State,
-    navigator: &mut crate::workspace::prompt::PromptNavigator,
+    navigator: &mut super::prompt::PromptNavigator,
     pending: bool,
     message: Option<&str>,
+    pointer: &mut Pointer,
 ) {
-    let area = frame.area();
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         frame.render_widget(
             Paragraph::new("Terminal too small · widen the window to inspect Agenturm")
@@ -286,27 +211,10 @@ pub(super) fn draw_prompts(
         Constraint::Length(3),
     ])
     .areas(area);
-    let name = visible_text(&command_center::name(session));
-    let context = format!(
-        " {} · {} · recorded {} · {}",
-        visible_text(session.provider_label()),
-        visible_text(&project_label(session)),
-        visible_text(session.state.as_deref().unwrap_or("unknown")),
-        age(session.updated_at_unix_ns),
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                format!(" Agenturm · {name}"),
-                theme::foreground(theme::palette().text).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("   {context}"), label_style()),
-        ]))
-        .block(Block::default().borders(Borders::BOTTOM)),
-        head,
-    );
-    draw_tabs(frame, tabs, state);
+    draw_header(frame, head, session);
     navigator.set_layout(area.width);
+    let browsing = navigator.section_navigation_available();
+    draw_tabs(frame, tabs, Tab::Prompts, browsing.then_some(pointer));
     navigator.draw(frame, body);
     let mut lines = Vec::new();
     if let Some(error) = message {
@@ -319,41 +227,69 @@ pub(super) fn draw_prompts(
     {
         lines.push(Line::styled("Loading this prompt page…", label_style()));
     }
-    lines.push(Line::from(navigator.hints_for(area.width)));
+    let hints = navigator.hints_for(area.width);
+    lines.push(Line::from(if browsing {
+        format!("Tab sections · {hints}")
+    } else {
+        hints
+    }));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), footer);
 }
 
-fn draw_tabs(frame: &mut Frame, area: ratatui::layout::Rect, state: State) {
-    let active_index = Tab::ORDER
-        .iter()
-        .position(|tab| *tab == state.tab)
-        .unwrap_or(0);
+fn draw_header(frame: &mut Frame, head: Rect, session: &RecordedSession) {
+    let name = visible_text(&command_center::name(session));
+    let project = project_label(session);
+    let state_label = session.state.as_deref().unwrap_or("unknown");
+    let mut context = format!(
+        " {} · {} · recorded {} · {}",
+        visible_text(session.provider_label()),
+        visible_text(&project),
+        visible_text(state_label),
+        age(session.updated_at_unix_ns),
+    );
+    if let Some(worker) = session.worker_id.as_deref() {
+        context.push_str(&format!(" · worker {}", visible_text(worker)));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!(" Session · {name}"),
+                theme::foreground(theme::palette().text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("   {context}"),
+                if context.cell_width() + name.cell_width() + 14 <= head.width {
+                    label_style()
+                } else {
+                    theme::muted()
+                },
+            ),
+        ]))
+        .block(Block::default().borders(Borders::BOTTOM)),
+        head,
+    );
+}
+
+fn draw_tabs(frame: &mut Frame, area: Rect, current: Tab, mut pointer: Option<&mut Pointer>) {
+    let full = area.width >= 58;
+    let mut x = area.x;
     let mut line = Vec::new();
-    let mut used = 0;
-    for (index, tab) in Tab::ORDER.into_iter().enumerate() {
-        let active = tab == state.tab;
-        let mut style = if active {
-            selection_style()
+    for (tab, compact) in Tab::ORDER
+        .into_iter()
+        .zip(["Over", "Prompt", "Info", "Act", "MCP", "Tools", "Perm"])
+    {
+        let label = if full { tab.label() } else { compact };
+        let span = if tab == current {
+            Span::styled(format!("[{label}]"), selection_style())
         } else {
-            Style::default()
+            Span::styled(label, theme::foreground(theme::palette().text))
         };
-        if active && !state.tabs_focused {
-            style = style.add_modifier(Modifier::UNDERLINED);
+        if let Some(pointer) = pointer.as_deref_mut() {
+            pointer.span(area, x, &span, Target::Section(tab));
         }
-        let marker = if active && state.tabs_focused {
-            "›"
-        } else {
-            " "
-        };
-        let span = Span::styled(format!("{marker}{}  ", tab.label()), style);
-        if index > active_index && used + span.width() > usize::from(area.width) {
-            break;
-        }
-        used += span.width();
+        x += span.width() as u16 + 1;
         line.push(span);
-        while used > usize::from(area.width) && line.len() > 1 {
-            used -= line.remove(0).width();
-        }
+        line.push(Span::raw(" "));
     }
     frame.render_widget(Paragraph::new(Line::from(line)), area);
 }
@@ -381,19 +317,10 @@ mod tests {
         for tab in Tab::ORDER {
             let mut terminal = Terminal::new(TestBackend::new(MIN_WIDTH, 1)).unwrap();
             terminal
-                .draw(|frame| {
-                    draw_tabs(
-                        frame,
-                        frame.area(),
-                        State {
-                            tab,
-                            tabs_focused: true,
-                        },
-                    )
-                })
+                .draw(|frame| draw_tabs(frame, frame.area(), tab, None))
                 .unwrap();
             let text = terminal.backend().to_string();
-            assert!(text.contains(&format!("›{}", tab.label())), "{text}");
+            assert!(text.contains('[') && text.contains(']'), "{text}");
         }
     }
 }

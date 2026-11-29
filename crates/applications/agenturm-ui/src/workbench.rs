@@ -2191,8 +2191,20 @@ impl Workbench {
             )
     }
 
-    pub(super) fn draw(&mut self, frame: &mut Frame, pending: bool, status: Option<&str>) {
-        let area = frame.area();
+    pub(super) fn is_host_view(&self) -> bool {
+        matches!(
+            self.data,
+            WorkResult::HostHistory(_) | WorkResult::HostInventory(_) | WorkResult::HostNow(_)
+        )
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        pending: bool,
+        status: Option<&str>,
+    ) {
         if area.height < MIN_HEIGHT || area.width < MIN_WIDTH {
             frame.render_widget(
                 Paragraph::new("Terminal too small · widen the window"),
@@ -3226,7 +3238,7 @@ mod tests {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| work.draw(frame, false, status))
+            .draw(|frame| work.draw(frame, frame.area(), false, status))
             .unwrap();
         terminal.backend().to_string()
     }

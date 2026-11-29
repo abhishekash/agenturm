@@ -1,4 +1,5 @@
 //! Full-width task navigation; inspectors open through the normal history stack.
+use super::navigation::{self, Pointer, Target};
 use super::*;
 use ratatui::widgets::HighlightSpacing;
 use std::ops::Range;
@@ -327,6 +328,19 @@ impl Roster {
         roster
     }
 
+    pub(super) fn last_offset(&self, capacity: u16) -> usize {
+        let mut left = capacity;
+        let mut start = self.rows.len();
+        for row in self.rows.iter().rev() {
+            if row.height() > left {
+                break;
+            }
+            left -= row.height();
+            start -= 1;
+        }
+        start.min(self.rows.len().saturating_sub(1))
+    }
+
     /// Match Table's viewport: start at the retained offset, scroll just
     /// enough to fit the selected row, and allow one partial bottom row.
     /// A distant jump only inspects heights near the two viewport edges.
@@ -367,104 +381,117 @@ impl Roster {
     }
 }
 
-fn filter_lines(agents: &AgentList, width: u16) -> Vec<Line<'static>> {
-    let loaded = agents.catalog.is_some();
+fn filter_lines(agents: &AgentList, area: Rect, pointer: &mut Pointer) -> [Line<'static>; 2] {
     let counts = &agents.roster.counts;
     let count = |value: usize| {
-        if loaded {
+        if agents.catalog.is_some() {
             value.to_string()
         } else {
             "—".to_owned()
         }
     };
-    let mut time = Vec::new();
-    let time_chip = |label: &str, value: String, active: bool| {
-        (
-            if active {
-                format!(" [{label} {value}] ")
-            } else {
-                format!(" {label} {value} ")
-            },
-            if active {
-                active_control_style()
-            } else {
-                theme::muted()
-            },
-        )
+    let time_chip = |label: &str, value: usize, active: bool| {
+        let label = format!("{label} {}", count(value));
+        control(&label, active)
     };
-    time.push(time_chip(
+    let today = time_chip(
         "T Today",
-        count(counts.today),
+        counts.today,
         agents.time_scope == TimeScope::Today,
-    ));
-    time.push(time_chip(
+    );
+    let history = time_chip(
         "O History",
-        count(counts.history),
+        counts.history,
         agents.time_scope == TimeScope::All,
-    ));
-    let mut spans = Vec::new();
-    for (text, style) in time {
-        spans.push(Span::styled(text, style));
-        spans.push(Span::raw(" "));
-    }
-    let time_width = spans.iter().map(Span::width).sum::<usize>();
-    let grouping = format!("G Group: {}", agents.grouping.label());
-    let gap = usize::from(width).saturating_sub(time_width + grouping.len() + 1);
-    spans.push(Span::raw(" ".repeat(gap)));
-    spans.push(Span::styled(grouping, theme::muted()));
-    let mut lines = vec![Line::from(spans)];
-    let mut chips = Vec::new();
-    // Small terminals show the active state explicitly. Tab still cycles the
-    // complete filter inventory; zero-value counters never crowd out tasks.
-    let filters = if width < 90 {
-        vec![agents.filter]
-    } else {
-        FILTERS[..5 + usize::from(agents.filter == Filter::ToReview)].to_vec()
-    };
-    for filter in filters {
-        let matching = counts.filters[filter as usize];
-        chips.push((
-            if filter == agents.filter {
-                format!(" [{} {}] ", filter.label(), count(matching))
-            } else {
-                format!(" {} {} ", filter.label(), count(matching))
-            },
-            if filter == agents.filter {
-                active_control_style()
-            } else {
-                theme::muted()
-            },
-        ));
-    }
-    if width < 90 {
-        chips.push((" Tab change ".into(), theme::muted()));
-    }
-    let errors = counts.errors;
-    if errors > 0 || agents.errors_only {
-        chips.push((
-            format!(" E Errors {} ", count(errors)),
-            if agents.errors_only {
-                active_control_style()
-            } else {
-                theme::status("Error")
-            },
-        ));
-    }
+    );
+    let group = control(&format!("G Group: {}", agents.grouping.label()), false);
+    pointer.span(area, area.x + 1, &today, Target::Key(KeyCode::Char('T')));
+    let history_x = area.x + 3 + today.width() as u16;
+    pointer.span(area, history_x, &history, Target::Key(KeyCode::Char('O')));
+    pointer.span(
+        area,
+        history_x + history.width() as u16 + 2,
+        &group,
+        Target::Key(KeyCode::Char('G')),
+    );
+    let time = Line::from(vec![
+        Span::raw(" "),
+        today,
+        Span::raw("  "),
+        history,
+        Span::raw("  "),
+        group,
+    ]);
+
+    let states = Rect::new(area.x, area.y + 1, area.width, 1);
+    let gap = if area.width < 70 { " " } else { "  " };
     let mut spans = vec![Span::styled(" State ", theme::muted())];
-    let mut occupied = 7;
-    for (text, style) in chips {
-        let cells = text.cell_width() + 1;
-        if occupied + cells > width && occupied > 1 {
-            lines.push(Line::from(spans));
-            spans = vec![Span::raw(" ")];
-            occupied = 1;
+    let mut x = states.x + 7;
+    let mut add = |span: Span<'static>, target| {
+        pointer.span(states, x, &span, target);
+        x += (span.width() + gap.len()) as u16;
+        spans.push(span);
+        spans.push(Span::raw(gap));
+    };
+    let visible = &FILTERS[..5 + usize::from(agents.filter == Filter::ToReview)];
+    let chips = visible
+        .iter()
+        .map(|filter| {
+            let label = format!(
+                "{} {}",
+                filter.label(),
+                count(counts.filters[*filter as usize])
+            );
+            (
+                control(&label, agents.filter == *filter),
+                Target::Filter(*filter),
+            )
+        })
+        .collect::<Vec<_>>();
+    let errors = (counts.errors > 0 || agents.errors_only).then(|| {
+        let mut span = control(
+            &format!("E Errors {}", count(counts.errors)),
+            agents.errors_only,
+        );
+        if !agents.errors_only {
+            span.style = theme::status("Error");
         }
-        occupied += cells;
-        spans.push(Span::styled(text, style));
-        spans.push(Span::raw(" "));
+        span
+    });
+    let full_width = 7
+        + chips
+            .iter()
+            .map(|(span, _)| span.width() + gap.len())
+            .sum::<usize>()
+        + errors.as_ref().map_or(0, Span::width);
+    if full_width <= usize::from(area.width) {
+        for (span, target) in chips {
+            add(span, target);
+        }
+    } else {
+        let label = format!(
+            "{} {}",
+            agents.filter.label(),
+            count(counts.filters[agents.filter as usize])
+        );
+        add(control(&label, true), Target::Key(KeyCode::Tab));
+        add(
+            Span::styled("Tab change", theme::muted()),
+            Target::Key(KeyCode::Tab),
+        );
     }
-    lines.push(Line::from(spans));
-    lines
+    if let Some(span) = errors {
+        add(span, Target::Key(KeyCode::Char('E')));
+    }
+    [time, Line::from(spans)]
+}
+
+fn control(label: &str, active: bool) -> Span<'static> {
+    if active {
+        Span::styled(format!("[{label}]"), selection_style())
+    } else {
+        Span::styled(label.to_owned(), theme::foreground(theme::palette().text))
+    }
 }
 
 fn status(row: &RecordedSession) -> &'static str {
@@ -606,15 +633,21 @@ pub(super) fn draw(
     agents: &mut AgentList,
     pending: bool,
     message: Option<&str>,
+    pointer: &mut Pointer,
 ) {
-    draw_with_window(frame, agents, pending, message, Roster::window);
+    draw_with_window(frame, agents, pending, message, pointer, Roster::window);
 }
 
 #[cfg(test)]
 pub(super) fn draw_full_table(frame: &mut Frame, agents: &mut AgentList) {
-    draw_with_window(frame, agents, false, None, |roster, _, _, _| {
-        0..roster.rows.len()
-    });
+    draw_with_window(
+        frame,
+        agents,
+        false,
+        None,
+        &mut Pointer::default(),
+        |roster, _, _, _| 0..roster.rows.len(),
+    );
 }
 
 fn draw_with_window(
@@ -622,6 +655,7 @@ fn draw_with_window(
     agents: &mut AgentList,
     pending: bool,
     message: Option<&str>,
+    pointer: &mut Pointer,
     window: impl FnOnce(&Roster, usize, Option<usize>, u16) -> Range<usize>,
 ) {
     let full = frame.area();
@@ -637,7 +671,6 @@ fn draw_with_window(
         );
         return;
     }
-    let lines = filter_lines(agents, area.width);
     // 120 columns is wide enough for the 64/36 master-detail split while
     // preserving a useful task column. Keep the inspector out of short
     // terminals, where it would compete with the roster for vertical space.
@@ -645,7 +678,7 @@ fn draw_with_window(
     let [brand, navigation, filters, body, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
-        Constraint::Length(lines.len() as u16),
+        Constraint::Length(2),
         Constraint::Min(1),
         Constraint::Length(2),
     ])
@@ -668,36 +701,28 @@ fn draw_with_window(
         ])),
         identity,
     );
+    let theme_link = Span::styled("F2 Themes", theme::muted());
+    let help_link = Span::styled("? Help", theme::muted());
+    pointer.span(
+        appearance,
+        appearance.right() - 17,
+        &theme_link,
+        Target::Key(KeyCode::F(2)),
+    );
+    pointer.span(
+        appearance,
+        appearance.right() - 6,
+        &help_link,
+        Target::Key(KeyCode::F(1)),
+    );
+    navigation::view_bar(frame, navigation, Destination::Agents, pointer);
     frame.render_widget(
-        Paragraph::new(lines).style(surface(theme::palette().surface)),
+        Paragraph::new(Vec::from(filter_lines(agents, filters, pointer)))
+            .style(surface(theme::palette().surface)),
         filters,
     );
-    let mut navigation_spans = vec![Span::styled(" Views ", theme::muted())];
-    let shown = if area.width >= 100 { 7 } else { 3 };
-    for (index, (key, _, label)) in keymap::NAVIGATION[..shown].iter().enumerate() {
-        if index == 3 {
-            navigation_spans.push(Span::styled(" │ ", theme::muted()));
-        } else if index > 0 {
-            navigation_spans.push(Span::raw("  "));
-        }
-        navigation_spans.push(Span::styled(
-            if index == 0 {
-                format!(" [{key} {label}] ")
-            } else {
-                format!(" {key} {label} ")
-            },
-            if index == 0 {
-                active_control_style()
-            } else {
-                theme::muted()
-            },
-        ));
-    }
-    if shown < 7 {
-        navigation_spans.push(Span::styled("  : More views", theme::muted()));
-    }
-    frame.render_widget(Paragraph::new(Line::from(navigation_spans)), navigation);
     if agents.help {
+        pointer.clear_frame();
         // The shell owns the scrollable reference (`F1` / `?`). A direct render
         // of the command center keeps one deterministic pointer instead of a
         // second, drifting help table.
@@ -773,10 +798,12 @@ fn draw_with_window(
     let range = window(
         roster,
         agents.display_offset,
-        selected_display,
+        selected_display.filter(|_| !agents.wheel_scrolling),
         table_area.height.saturating_sub(2),
     );
     let start = range.start;
+    let row_limit = range.end;
+    pointer.set_roster(table_area);
     let mut selection = TableState::default()
         .with_selected(
             selected_display
@@ -843,6 +870,28 @@ fn draw_with_window(
         &mut selection,
     );
     agents.display_offset = start + selection.offset();
+    let mut y = table_area.y + 2;
+    for display in &roster.rows[agents.display_offset..row_limit] {
+        let height = display.height().min(table_area.bottom().saturating_sub(y));
+        if height == 0 {
+            break;
+        }
+        let area = Rect::new(table_area.x, y, table_area.width, height);
+        match display {
+            DisplayRow::Task { position, .. } => {
+                pointer.add(area, Target::Task(*position));
+                let row = &agents.visible[*position];
+                if row.has_children {
+                    let x = area.x
+                        + 2 * (row.depth.min(4) as u16 + u16::from(selected_display.is_some()));
+                    pointer.add(Rect::new(x, y, 1, 1), Target::ToggleChildren(*position));
+                }
+            }
+            DisplayRow::More => pointer.add(area, Target::Key(keymap::OLDER)),
+            DisplayRow::Group(_) => {}
+        }
+        y += height;
+    }
     let empty_state = agents.visible.is_empty().then(|| match sessions {
         None if pending => "Loading session evidence…",
         None => "Session history unavailable · R retry",
@@ -878,6 +927,11 @@ fn draw_with_window(
             Some(_) if !agents.search.is_empty() => "No tasks match this search.",
             Some(_) => state,
         });
+        if detail_session.is_some() {
+            pointer.add(detail_area, Target::Key(KeyCode::Enter));
+        } else if agents.show_more_selected {
+            pointer.add(detail_area, Target::Key(keymap::OLDER));
+        }
         draw_task_detail(
             frame,
             detail_area,
@@ -959,10 +1013,6 @@ fn contour(title: &str) -> Block<'_> {
     panel(title)
         .border_type(ratatui::widgets::BorderType::Rounded)
         .title_style(theme::muted())
-}
-
-fn active_control_style() -> Style {
-    theme::foreground(theme::palette().text).add_modifier(Modifier::BOLD)
 }
 
 fn task_row(
