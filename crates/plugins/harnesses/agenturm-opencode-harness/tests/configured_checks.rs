@@ -355,6 +355,12 @@ fn opencode_turns_and_prompts_are_source_proven_without_grants() {
     assert!(!query.contains("synthetic private tool input"));
     let json: Value = serde_json::from_str(&query).unwrap();
     let rows = json["observations"].as_array().unwrap();
+    // User prompts, completed tool calls, and idle outcomes are not evidence
+    // that OpenCode has a pending approval. Do not infer attention without a
+    // source contract that identifies the request and its current state.
+    assert!(!rows
+        .iter()
+        .any(|row| row["observation"]["kind"] == "native_request"));
     let failed = rows
         .iter()
         .find(|row| {
