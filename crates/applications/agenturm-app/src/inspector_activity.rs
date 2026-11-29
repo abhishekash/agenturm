@@ -438,6 +438,7 @@ mod tests {
             reviewed: false,
             review_status_known: true,
             pending_status_known: true,
+            home_evidence: Default::default(),
             history_identity: Some(store.history_identity().unwrap()),
             pending_requests: Vec::new(),
         };

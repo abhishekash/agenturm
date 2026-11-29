@@ -2269,6 +2269,7 @@ fn basic_recorded_session(
         reviewed: false,
         review_status_known: false,
         pending_status_known: false,
+        home_evidence: Default::default(),
     }
 }
 
@@ -2382,7 +2383,7 @@ fn enrich_session_catalog(
         authority.label_sessions(&mut catalog.sessions);
     }
     let mut titles = session_titles::load(store, db, page);
-    let mut activity = session_titles::last_activity(store, page);
+    let mut activity = session_titles::roster_activity(store, page);
     let mut projects = session_projects::load(store.session_title_store(), db, page);
     let mut native =
         native_session_context::load(store.session_title_store(), db, page, source_authority);
@@ -2437,7 +2438,10 @@ fn enrich_session_catalog(
         let (project_path, project_origin) = project.map_or((None, None), |(path, origin)| {
             (Some(path.into_boxed_str()), Some(origin))
         });
-        let last_activity = activity.remove(&session_key).map(String::into_boxed_str);
+        let last_activity = activity
+            .captions
+            .remove(&session_key)
+            .map(String::into_boxed_str);
         let native_context = if metadata.is_some() || last_activity.is_some() {
             let metadata = metadata.unwrap_or_default();
             Some(Box::new(NativeSessionContext {
@@ -2461,6 +2465,13 @@ fn enrich_session_catalog(
         row.review_status_known = reviewed.is_some();
         row.reviewed =
             reviewed.as_ref().and_then(|rows| rows.get(&key)) == Some(&session.review_version);
+        row.home_evidence = activity.home_evidence(
+            &session_key,
+            session,
+            page.snapshot_id,
+            catalog.day_start_unix_ns,
+            row.review_status_known && !row.reviewed,
+        );
     }
 }
 
@@ -5374,6 +5385,14 @@ mod tests {
         assert_eq!(pinned.snapshot_id, regular_page.snapshot_id);
         assert_eq!(pinned.state.as_deref(), Some("paused"));
         assert_eq!(pinned.worker_id.as_deref(), Some("native-worker"));
+        let home = agenturm_ui::HomeSections::from_catalog(Some(&catalog));
+        let [agenturm_ui::HomeRow::Request { session, request }] = home.needs_you.as_slice() else {
+            panic!("the pinned request should appear on Home");
+        };
+        assert_eq!(
+            catalog.sessions[*session].pending_requests[*request],
+            pinned.pending_requests[0]
+        );
         let other = catalog
             .sessions
             .iter()

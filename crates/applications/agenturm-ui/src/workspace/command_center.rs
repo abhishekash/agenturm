@@ -388,6 +388,184 @@ fn recorded_time(nanos: u64) -> Option<String> {
     ))
 }
 
+/// A selectable Home row, indexed into the exact catalog from which it was built.
+/// Headers and blank lines are presentation only, so they cannot be selected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HomeRow {
+    Request { session: usize, request: usize },
+    Review { session: usize },
+    Working { session: usize },
+}
+
+impl HomeRow {
+    pub(crate) fn session(self) -> usize {
+        match self {
+            Self::Request { session, .. }
+            | Self::Review { session }
+            | Self::Working { session } => session,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestCoverage {
+    Checking,
+    Incomplete,
+    Known,
+    EmptyCatalog,
+}
+
+/// Attention-first projection of the catalog; independent of roster filters,
+/// collapsed groups and display labels. Row references remain snapshot-bound.
+#[derive(Debug)]
+pub struct HomeSections {
+    pub needs_you: Vec<HomeRow>,
+    pub for_review: Vec<HomeRow>,
+    pub working: Vec<HomeRow>,
+    pub request_coverage: RequestCoverage,
+}
+
+impl HomeSections {
+    pub fn from_catalog(catalog: Option<&SessionCatalog>) -> Self {
+        let mut home = Self {
+            needs_you: Vec::new(),
+            for_review: Vec::new(),
+            working: Vec::new(),
+            request_coverage: RequestCoverage::Checking,
+        };
+        let Some(catalog) = catalog else { return home };
+        home.request_coverage = if catalog.sessions.is_empty() {
+            RequestCoverage::EmptyCatalog
+        } else if catalog.sessions.iter().all(|row| row.pending_status_known) {
+            RequestCoverage::Known
+        } else if catalog.notice.is_some()
+            || catalog
+                .sessions
+                .iter()
+                .any(|row| row.pending_status_known || !row.pending_requests.is_empty())
+        {
+            RequestCoverage::Incomplete
+        } else {
+            RequestCoverage::Checking
+        };
+        let mut occurrences = BTreeSet::new();
+        let mut waiting_turns = BTreeSet::new();
+        for (session, row) in catalog.sessions.iter().enumerate() {
+            for (request, item) in row.pending_requests.iter().enumerate() {
+                if item.owner.source != row.harness_id || item.owner.session != row.session_id {
+                    continue;
+                }
+                if occurrences.insert(request_key(item)) {
+                    waiting_turns.insert(anchor_key(&item.owner));
+                    home.needs_you.push(HomeRow::Request { session, request });
+                }
+            }
+        }
+        home.needs_you.sort_by(|a, b| {
+            let request = |row| match row {
+                HomeRow::Request { session, request } => {
+                    &catalog.sessions[session].pending_requests[request]
+                }
+                _ => unreachable!("waiting section contains requests only"),
+            };
+            let (a, b) = (request(*a), request(*b));
+            (a.timestamp == 0, a.timestamp, request_key(a)).cmp(&(
+                b.timestamp == 0,
+                b.timestamp,
+                request_key(b),
+            ))
+        });
+        for (session, row) in catalog.sessions.iter().enumerate() {
+            let mut in_review = false;
+            if row.review_status_known
+                && !row.reviewed
+                && let Some(review) = &row.home_evidence.review
+                && review.changed_at_unix_ns > 0
+                && review.changed_at_unix_ns >= catalog.day_start_unix_ns
+                && review.turn.harness_id == row.harness_id
+                && review.turn.session_id == row.session_id
+                && review.turn.snapshot_id == row.snapshot_id
+                && !waiting_turns.contains(&(
+                    review.turn.harness_id.as_str(),
+                    review.turn.session_id.as_str(),
+                    review.turn.worker_id.as_deref(),
+                    Some(review.turn.turn_id.as_str()),
+                ))
+            {
+                home.for_review.push(HomeRow::Review { session });
+                in_review = true;
+            }
+            if !in_review
+                && matches!(
+                    row.state.as_deref(),
+                    Some("started" | "running" | "restored")
+                )
+                && row.home_evidence.working_at_unix_ns.is_some()
+                && !waiting_turns.contains(&(
+                    row.harness_id.as_str(),
+                    row.session_id.as_str(),
+                    row.worker_id.as_deref(),
+                    row.turn_id.as_deref(),
+                ))
+            {
+                home.working.push(HomeRow::Working { session });
+            }
+        }
+        let order_by = |rows: &mut [HomeRow], time: fn(&RecordedSession) -> Option<u64>| {
+            rows.sort_by(|a, b| {
+                let (a, b) = (
+                    &catalog.sessions[a.session()],
+                    &catalog.sessions[b.session()],
+                );
+                time(b).cmp(&time(a)).then_with(|| {
+                    (&a.harness_id, &a.session_id, &a.worker_id).cmp(&(
+                        &b.harness_id,
+                        &b.session_id,
+                        &b.worker_id,
+                    ))
+                })
+            });
+        };
+        order_by(&mut home.for_review, |row| {
+            row.home_evidence
+                .review
+                .as_ref()
+                .map(|review| review.changed_at_unix_ns)
+        });
+        order_by(&mut home.working, |row| {
+            row.home_evidence.working_at_unix_ns
+        });
+        home
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = HomeRow> + '_ {
+        self.needs_you
+            .iter()
+            .chain(&self.for_review)
+            .chain(&self.working)
+            .copied()
+    }
+}
+
+type AnchorKey<'a> = (&'a str, &'a str, Option<&'a str>, Option<&'a str>);
+
+fn anchor_key(anchor: &WorkAnchor) -> AnchorKey<'_> {
+    (
+        &anchor.source,
+        &anchor.session,
+        anchor.worker.as_deref(),
+        anchor.turn.as_deref(),
+    )
+}
+
+fn request_key(request: &RequestEntry) -> (AnchorKey<'_>, &str, u32) {
+    (
+        anchor_key(&request.owner),
+        &request.event_id,
+        request.revision,
+    )
+}
+
 #[derive(Default)]
 struct FilterCounts {
     today: usize,

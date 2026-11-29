@@ -39,6 +39,7 @@ fn task(id: &str, title: &str, state: &str, project: &str, minutes: u64) -> Reco
         pending_status_known: true,
         history_identity: None,
         pending_requests: Vec::new(),
+        home_evidence: HomeEvidence::default(),
     }
 }
 
@@ -799,6 +800,18 @@ fn attention_fixture(variant: AttentionVariant) -> AttentionFixture {
             },
         ),
     ];
+    web.home_evidence.review = Some(Box::new(HomeReview {
+        turn: RecordedTurn {
+            harness_id: web.harness_id.clone(),
+            session_id: web.session_id.clone(),
+            turn_id: web.turn_id.clone().unwrap(),
+            worker_id: None,
+            snapshot_id: web.snapshot_id,
+            lifecycle: Some(("completed".into(), None)),
+        },
+        changed_at_unix_ns: evidence[2].observed_at_unix_ns,
+    }));
+    docs.home_evidence.working_at_unix_ns = Some(evidence[3].observed_at_unix_ns);
     let mut sessions = vec![billing, parent, cli, web, docs];
     if matches!(variant, AttentionVariant::SameNamedWorkers) {
         let source = "harness.kiro.0a698baac103741c4b779cea221493e3";
@@ -1077,6 +1090,88 @@ fn command_center_labels_enrich_only_the_exact_owner_and_reject_machine_names() 
     assert_eq!(
         labels.request_context(&different_owner),
         "Independent Reader worker"
+    );
+}
+
+#[test]
+fn command_center_home_projects_exact_waits_independently_of_roster_filtering() {
+    use command_center::{HomeRow, HomeSections, RequestCoverage};
+    let mut agents = AgentList::default();
+    let mut catalog = attention_fixture(AttentionVariant::TwoRequestsInTurn).catalog;
+    catalog.sessions[0].pending_requests[1].timestamp = 0;
+    catalog.sessions[0].state = Some("running".into());
+    catalog.sessions[0].home_evidence.working_at_unix_ns = Some(123);
+    catalog.sessions[2].pending_status_known = false;
+    catalog.notice = Some("Pending request coverage is partial".into());
+    agents.update(catalog);
+    assert!(
+        !agents.visible.iter().any(|row| row.index == 2),
+        "delegated worker is collapsed in All agents"
+    );
+    let home = HomeSections::from_catalog(agents.catalog.as_ref());
+    assert_eq!(home.request_coverage, RequestCoverage::Incomplete);
+    assert_eq!(
+        home.needs_you,
+        [
+            HomeRow::Request {
+                session: 0,
+                request: 0
+            },
+            HomeRow::Request {
+                session: 2,
+                request: 0
+            },
+            HomeRow::Request {
+                session: 0,
+                request: 1
+            }
+        ]
+    );
+    assert_eq!(home.for_review, [HomeRow::Review { session: 3 }]);
+    assert_eq!(home.working, [HomeRow::Working { session: 4 }]);
+    assert_eq!(home.rows().count(), 5);
+}
+
+#[test]
+fn command_center_home_requires_material_review_and_proven_work() {
+    use command_center::{HomeRow, HomeSections, RequestCoverage};
+    let mut catalog = attention_fixture(AttentionVariant::Base).catalog;
+    let changed = catalog.sessions[3]
+        .home_evidence
+        .review
+        .as_ref()
+        .unwrap()
+        .changed_at_unix_ns;
+    catalog.day_start_unix_ns = changed;
+    let mut old = catalog.sessions[3].clone();
+    old.session_id = "s-14a".into();
+    let old_review = old.home_evidence.review.as_mut().unwrap();
+    old_review.turn.session_id = old.session_id.clone();
+    old_review.changed_at_unix_ns = changed - 1;
+    old_review.turn.lifecycle = Some(("failed".into(), None));
+    old.state = Some("failed".into());
+    let mut quiet = catalog.sessions[4].clone();
+    quiet.session_id = "s-04a".into();
+    quiet.home_evidence.working_at_unix_ns = None;
+    catalog.sessions.extend([old, quiet]);
+    let home = HomeSections::from_catalog(Some(&catalog));
+    assert_eq!(home.request_coverage, RequestCoverage::Known);
+    assert_eq!(home.for_review, [HomeRow::Review { session: 3 }]);
+    assert_eq!(home.working, [HomeRow::Working { session: 4 }]);
+    catalog.sessions[3].reviewed = true;
+    assert!(
+        HomeSections::from_catalog(Some(&catalog))
+            .for_review
+            .is_empty()
+    );
+    assert_eq!(
+        HomeSections::from_catalog(None).request_coverage,
+        RequestCoverage::Checking
+    );
+    catalog.sessions.clear();
+    assert_eq!(
+        HomeSections::from_catalog(Some(&catalog)).request_coverage,
+        RequestCoverage::EmptyCatalog
     );
 }
 

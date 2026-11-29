@@ -58,6 +58,20 @@ pub struct RecordedSession {
     pub pending_status_known: bool,
     pub history_identity: Option<String>,
     pub pending_requests: Vec<RequestEntry>,
+    /// Proof-scoped attention facts, supplied independently of title enrichment.
+    pub home_evidence: HomeEvidence,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HomeEvidence {
+    pub review: Option<Box<HomeReview>>,
+    pub working_at_unix_ns: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HomeReview {
+    pub turn: RecordedTurn,
+    pub changed_at_unix_ns: u64,
 }
 
 /// Explicit display metadata, separate from stable source/session identity.
@@ -6073,6 +6087,7 @@ mod tests {
             pending_status_known: true,
             history_identity: None,
             pending_requests: Vec::new(),
+            home_evidence: HomeEvidence::default(),
         }
     }
 
