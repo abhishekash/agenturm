@@ -103,7 +103,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 28;
+const SCHEMA_VERSION: i64 = 29;
 pub const MAX_HOST_HISTORY_PAGE: usize = 64;
 const MAX_BATCH_EVENTS: usize = 2_048;
 pub const MAX_OTLP_BATCH_SPANS: usize = 1_024;
@@ -131,7 +131,8 @@ const STORE_MARKER_V24: &str = "agenturm.observation-store.v24";
 const STORE_MARKER_V25: &str = "agenturm.observation-store.v25";
 const STORE_MARKER_V26: &str = "agenturm.observation-store.v26";
 const STORE_MARKER_V27: &str = "agenturm.observation-store.v27";
-const STORE_MARKER: &str = "agenturm.observation-store.v28";
+const STORE_MARKER_V28: &str = "agenturm.observation-store.v28";
+const STORE_MARKER: &str = "agenturm.observation-store.v29";
 const STORE_MARKER_V9: &str = "agenturm.observation-store.v9";
 const STORE_MARKER_V8: &str = "agenturm.observation-store.v8";
 const STORE_MARKER_V7: &str = "agenturm.observation-store.v7";
@@ -574,11 +575,17 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
          WHERE name NOT LIKE 'sqlite_%' AND type IN ('table', 'index', 'view', 'trigger')
          ORDER BY type, name",
     )?;
-    let objects = statement
+    let mut objects = statement
         .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    if version < 29 {
+        objects.retain(|object| {
+            object.1 != "agenturm_session_summaries"
+                && object.1 != "agenturm_session_summaries_by_activity"
+        });
+    }
     let mut expected = vec![
         (
             "index".to_owned(),
@@ -654,6 +661,13 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
         }
         history_read::validate_indexes(connection)?;
     }
+    if version >= 29 {
+        expected.push(("table".into(), "agenturm_session_summaries".into()));
+        expected.push((
+            "index".into(),
+            "agenturm_session_summaries_by_activity".into(),
+        ));
+    }
     expected.sort();
     if objects != expected {
         return Err(StoreError::UnrecognizedDatabase);
@@ -692,7 +706,8 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
         25 => STORE_MARKER_V25,
         26 => STORE_MARKER_V26,
         27 => STORE_MARKER_V27,
-        28..=SCHEMA_VERSION => STORE_MARKER,
+        28 => STORE_MARKER_V28,
+        29..=SCHEMA_VERSION => STORE_MARKER,
         _ => return Err(StoreError::UnrecognizedDatabase),
     };
     if marker.as_deref() != Some(expected_marker) {
@@ -1163,7 +1178,18 @@ impl Store {
                 );
                 CREATE INDEX agenturm_observations_by_session
                     ON agenturm_observations
-                        (session_id, observed_at_unix_ns, event_id, revision);",
+                        (session_id, observed_at_unix_ns, event_id, revision);
+                CREATE TABLE agenturm_session_summaries (
+                    source_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    last_activity_unix_ns INTEGER NOT NULL,
+                    observation_count INTEGER NOT NULL CHECK(observation_count > 0),
+                    latest_sequence INTEGER NOT NULL,
+                    PRIMARY KEY(source_id, session_id)
+                );
+                CREATE INDEX agenturm_session_summaries_by_activity
+                    ON agenturm_session_summaries
+                        (last_activity_unix_ns DESC, source_id DESC, session_id DESC);",
             )?;
             transaction.execute(
                 "INSERT INTO agenturm_store_meta (key, value) VALUES ('format', ?1)",
@@ -1565,6 +1591,38 @@ impl Store {
             history_read::create_indexes(&transaction)?;
             transaction.execute(
                 "UPDATE agenturm_store_meta SET value=?1 WHERE key='format'",
+                [STORE_MARKER_V28],
+            )?;
+            transaction.pragma_update(None, "user_version", 28)?;
+            validate_marked_shape(&transaction, 28)?;
+            transaction.commit()?;
+        }
+        if (2..29).contains(&schema_version) {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute_batch(
+                "CREATE TABLE IF NOT EXISTS agenturm_session_summaries (
+                    source_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    last_activity_unix_ns INTEGER NOT NULL,
+                    observation_count INTEGER NOT NULL CHECK(observation_count > 0),
+                    latest_sequence INTEGER NOT NULL,
+                    PRIMARY KEY(source_id, session_id)
+                );
+                CREATE INDEX IF NOT EXISTS agenturm_session_summaries_by_activity
+                    ON agenturm_session_summaries
+                        (last_activity_unix_ns DESC, source_id DESC, session_id DESC);
+                DELETE FROM agenturm_session_summaries;
+                INSERT INTO agenturm_session_summaries
+                    (source_id, session_id, last_activity_unix_ns, observation_count, latest_sequence)
+                SELECT o.source_id, o.session_id, MAX(o.observed_at_unix_ns), COUNT(*), MAX(h.sequence)
+                  FROM agenturm_observations o
+                  JOIN agenturm_history_batches h ON h.request_id=o.request_id
+                 WHERE o.session_id IS NOT NULL
+                 GROUP BY o.source_id, o.session_id;"
+            )?;
+            transaction.execute(
+                "UPDATE agenturm_store_meta SET value=?1 WHERE key='format'",
                 [STORE_MARKER],
             )?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -1698,6 +1756,7 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?;
         let mut inserted = 0;
+        let mut affected_sessions = BTreeSet::new();
         for observation in &batch.observations {
             let payload = payloads.get(observation.event_id.as_str());
             let event_hash = event_digest(&batch.source_id, observation)?;
@@ -1753,6 +1812,9 @@ impl Store {
                 timestamp,
                 serde_json::to_string(&observation.kind)?,
             ])?;
+            if let Some(session_id) = observation.identity.session_id.as_deref() {
+                affected_sessions.insert(session_id.to_owned());
+            }
             inserted += 1;
             if fail_after_insert == Some(inserted) {
                 return Err(StoreError::InjectedFailure);
@@ -1798,6 +1860,22 @@ impl Store {
                 admitted_at
             ],
         )?;
+        for session_id in affected_sessions {
+            transaction.execute(
+                "INSERT INTO agenturm_session_summaries
+                    (source_id, session_id, last_activity_unix_ns, observation_count, latest_sequence)
+                 SELECT o.source_id, o.session_id, MAX(o.observed_at_unix_ns), COUNT(*), MAX(h.sequence)
+                   FROM agenturm_observations o
+                   JOIN agenturm_history_batches h ON h.request_id=o.request_id
+                  WHERE o.source_id=?1 AND o.session_id=?2
+                  GROUP BY o.source_id, o.session_id
+                 ON CONFLICT(source_id, session_id) DO UPDATE SET
+                    last_activity_unix_ns=excluded.last_activity_unix_ns,
+                    observation_count=excluded.observation_count,
+                    latest_sequence=excluded.latest_sequence",
+                params![batch.source_id, session_id],
+            )?;
+        }
         transaction.execute(
             "INSERT INTO agenturm_source_state (source_id, cursor) VALUES (?1, ?2)
              ON CONFLICT(source_id) DO UPDATE SET cursor = excluded.cursor",

@@ -311,6 +311,17 @@ pub(super) fn prune_in(
         [cutoff],
     )?;
     if removed_observations > 0 {
+        transaction.execute("DELETE FROM agenturm_session_summaries", [])?;
+        transaction.execute(
+            "INSERT INTO agenturm_session_summaries
+                (source_id, session_id, last_activity_unix_ns, observation_count, latest_sequence)
+             SELECT o.source_id, o.session_id, MAX(o.observed_at_unix_ns), COUNT(*), MAX(h.sequence)
+               FROM agenturm_observations o
+               JOIN agenturm_history_batches h ON h.request_id=o.request_id
+              WHERE o.session_id IS NOT NULL
+              GROUP BY o.source_id, o.session_id",
+            [],
+        )?;
         crate::eval_outcome::purge_unretained(transaction)?;
         crate::eval_detail::purge_unretained(transaction)?;
         transaction.execute(

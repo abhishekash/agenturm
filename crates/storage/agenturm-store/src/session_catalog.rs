@@ -151,7 +151,14 @@ impl Store {
         {
             return Ok(page.clone());
         }
-        let mut list = transaction.prepare_cached(
+        let current_roster = query.before.is_none() && query.snapshot_id.is_none();
+        let current_sql = "SELECT source_id, session_id, last_activity_unix_ns, latest_sequence, observation_count
+             FROM agenturm_session_summaries
+             WHERE (?2 IS NULL OR source_id = ?2)
+               AND (?7 IS NULL OR source_id IN (SELECT value FROM json_each(?7)))
+             ORDER BY last_activity_unix_ns DESC, source_id DESC, session_id DESC
+             LIMIT ?6";
+        let historical_sql =
             "SELECT o.source_id, o.session_id, MAX(o.observed_at_unix_ns) AS latest,
                     MAX(h.sequence), COUNT(*)
              FROM agenturm_observations AS o
@@ -162,8 +169,12 @@ impl Store {
              GROUP BY o.session_id, o.source_id
              HAVING ?3 IS NULL OR (latest, o.source_id, o.session_id) < (?3, ?4, ?5)
              ORDER BY latest DESC, o.source_id DESC, o.session_id DESC
-             LIMIT ?6",
-        )?;
+             LIMIT ?6";
+        let mut list = transaction.prepare_cached(if current_roster {
+            current_sql
+        } else {
+            historical_sql
+        })?;
         let before = query.before.as_ref();
         let mut rows = list.query_map(
             params![
