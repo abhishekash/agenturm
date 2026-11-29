@@ -791,6 +791,39 @@ fn writer_steps_stay_bounded_inside_wide_ties_and_allow_concurrent_admissions() 
     );
 }
 
+// The end-to-end PTY benchmark uses the same skewed fixture as the storage
+// benchmark below. Setup and migrations are never part of the timed interval.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "prepare a fresh synthetic HOME for the release PTY benchmark"]
+fn seed_reference_cockpit_history() {
+    let home = std::fs::canonicalize(std::env::var_os("AGENTURM_REFERENCE_HOME").unwrap()).unwrap();
+    let temporary = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    assert!(home != temporary && home.starts_with(&temporary));
+    assert!(
+        home.read_dir().unwrap().next().is_none(),
+        "fixture HOME must be empty"
+    );
+    let state = home.join(".local/state/agenturm-rust");
+    std::fs::create_dir_all(&state).unwrap();
+    let path = state.join("history.sqlite");
+    seed(&path, 1_000_000);
+    let mut store = Store::open_collector(&path).unwrap();
+    assert_eq!(finish_build(&mut store, 4096).0, 1_000_000);
+    let mut scanned = 0;
+    loop {
+        let step = store.backfill_request_index(4096).unwrap();
+        scanned += step.scanned;
+        if step.ready {
+            break;
+        }
+        assert!(step.scanned > 0);
+    }
+    assert_eq!(scanned, 1_000_000);
+    checkpoint(&store);
+    std::fs::write(home.join("agenturm-reference-fixture-v1"), b"1000000\n").unwrap();
+}
+
 // cargo test --release -p agenturm-store benchmark_million_observation_roster -- --ignored --nocapture
 #[cfg(target_os = "linux")]
 #[test]

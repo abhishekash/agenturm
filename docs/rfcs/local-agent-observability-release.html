@@ -10,11 +10,11 @@
 main{background:var(--paper);max-width:78ch;margin:clamp(.5rem,4vw,3rem) auto;padding:clamp(1rem,5vw,3.5rem);border:1px solid var(--rule);border-radius:.7rem}
 h1,h2,h3{line-height:1.18}h1{font-size:clamp(1.85rem,4.8vw,2.9rem);margin-top:0}h2{margin-top:1.8em;border-top:1px solid var(--rule);padding-top:.9em}
 a{color:var(--link);text-underline-offset:.19em}li{margin:.55em 0}pre,code{background:var(--code);border-radius:.3rem}code{padding:.12em .26em;overflow-wrap:anywhere}pre{padding:1em;white-space:pre-wrap}pre code{padding:0}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid var(--rule);padding:.45em .5em;text-align:left}td+td,th+th{white-space:nowrap;text-align:right}
-@media(max-width:40rem){main{margin:0;border:0;border-radius:0}th,td{padding:.35em .22em}ul{padding-left:1.3em}}
+@media(max-width:40rem){main{margin:0;border:0;border-radius:0}th,td{padding:.35em .22em}td+td,th+th{white-space:normal}ul{padding-left:1.3em}}
 </style>
 <main>
 <h1>Observability cockpit release checks</h1>
-<p><a href="local-agent-observability-release.html">Self-contained HTML</a> · <a href="local-agent-observability-build-guide.md">Build guide</a> · <a href="local-agent-observability-qualification.html">Provider qualification</a></p>
+<p><a href="local-agent-observability-release.html">Self-contained HTML</a> · <a href="local-agent-observability-build-guide.md">Build guide</a> · <a href="local-agent-observability-qualification.html">Provider qualification</a> · <a href="local-agent-observability-trial.html">Facilitator protocol and blank results form</a></p>
 <h2>Launch decision</h2>
 <p><strong>Keep All agents as the default.</strong> Open Home from the command palette (<code>:</code>, then <strong>Home</strong>). <code>1</code> still returns to All agents. In a request or an exact-turn review, <code>g</code> opens permission history, Enter opens the selected event at its saved snapshot, and Esc returns one level.</p>
 <p>The automated fixtures are ready for an opt-in evaluation, not a replacement for the <a href="local-agent-observability-roadmap.md#how-to-decide-whether-to-ship-it">human release trial</a>. The five-developer triage and permission-comprehension tests and the week of voluntary use have not run. No native Kiro client or versioned consent transcript was available; native allow-once, denial and retry remain unqualified. The Kiro replay proves matched closure, not a permission answer. The cockpit does not infer who answered, what scope applies now, or whether a command ran without evidence of that outcome.</p>
@@ -25,8 +25,8 @@ a{color:var(--link);text-underline-offset:.19em}li{margin:.55em 0}pre,code{backg
 <li>Review explains the observed order of the Pi check and edit. An ordinary screen shows the admitted file count, not the private path. The exact edit can reveal <code>src/routes.rs</code> only through the existing verified content reader. A Pi edit target is not independent proof of a filesystem write.</li>
 <li>The regular workspace suite checks paginated/replayed requests, expired and replaced history proofs, empty and partial views, and human-readable labels without altering machine identity. These tests use synthetic data and perform no real provider actions.</li>
 </ul>
-<h3>Performance samples</h3>
-<p>Warm release PTY samples on the four-session synthetic fixture. These are regression checks, not percentiles under sustained production ingestion or terminal-emulator presentation timings. Discovery delay is not included in the receipt measurement.</p>
+<h3>Four-session smoke timings</h3>
+<p>Warm release PTY samples on the four-session synthetic fixture. These are regression checks, not terminal-emulator presentation timings. Discovery delay is not included in the receipt measurement.</p>
 <table>
 <thead>
 <tr>
@@ -68,7 +68,58 @@ a{color:var(--link);text-underline-offset:.19em}li{margin:.55em 0}pre,code{backg
 </tr>
 </tbody>
 </table>
-<p>The one-million-observation storage benchmark also passed: the indexed 200-row post-append refresh took 1.56 ms p95 over four rounds (aggregate comparison: 2,589 ms p95). That is SQLite query time, not end-to-end Home startup. The unchanged release targets are 500 ms for selectable launch, 16 ms for selection, and a proposed two seconds from local receipt to visible request. A release gate under sustained ingestion still needs a controlled run at the reference workload.</p>
+<p>The one-million-observation storage benchmark also passed: the indexed 200-row post-append refresh took 1.56 ms p95 over four rounds (aggregate comparison: 2,589 ms p95). That is SQLite query time, not end-to-end Home startup.</p>
+<h3>Sustained reference-load benchmark</h3>
+<p><strong>Passed twice on the measured Linux x86-64 host (Core i7-1165G7).</strong> The real release cockpit opened a migrated one-million-observation history with the same skew and timestamp ties as the storage benchmark. Each arm used 12 warm launches after one warm-up, 72 visible selection movements, and 12 durable request arrivals. A separate writer held the collector lease and added unrelated activity through real store commits. The table shows the second run: 43 batches / 688 observations over 6.80 seconds in the busy arm, about 101 observations/s. The first run sustained about 65 observations/s and also passed. The idle arm had no background writes. No real provider data was used.</p>
+<table>
+<thead>
+<tr>
+<th>Metric</th>
+<th style="text-align:right">Idle p50 / p95 (ms)</th>
+<th style="text-align:right">Busy p50 / p95 (ms)</th>
+<th style="text-align:right">p95 target</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Launch to selectable All agents</td>
+<td style="text-align:right">47.29 / 57.70</td>
+<td style="text-align:right">29.19 / 66.33</td>
+<td style="text-align:right">500 ms</td>
+</tr>
+<tr>
+<td>Launch to selectable Home (including automated palette navigation)</td>
+<td style="text-align:right">79.51 / 90.61</td>
+<td style="text-align:right">52.88 / 105.38</td>
+<td style="text-align:right">500 ms</td>
+</tr>
+<tr>
+<td>Home key to visible selection</td>
+<td style="text-align:right">0.40 / 4.01</td>
+<td style="text-align:right">0.42 / 4.83</td>
+<td style="text-align:right">16 ms</td>
+</tr>
+<tr>
+<td>Enter on Home to visible request detail</td>
+<td style="text-align:right">0.46 / 0.74</td>
+<td style="text-align:right">0.45 / 0.67</td>
+<td style="text-align:right">50 ms</td>
+</tr>
+<tr>
+<td>Durable request receipt to visible row</td>
+<td style="text-align:right">106.95 / 118.15</td>
+<td style="text-align:right">71.84 / 279.64</td>
+<td style="text-align:right">2,000 ms</td>
+</tr>
+<tr>
+<td>Fixture writer command to durable receipt</td>
+<td style="text-align:right">100.86 / 118.06</td>
+<td style="text-align:right">140.30 / 175.37</td>
+<td style="text-align:right">Diagnostic only</td>
+</tr>
+</tbody>
+</table>
+<p>The receipt clock starts after the store commit returns. The writer-command measurement includes local queueing and storage work; it is not native provider discovery latency, which this run did not exercise. These samples measure decoded PTY cells and exclude seed creation, migration, prompt-source reads, and terminal-emulator rendering. They qualify this bounded synthetic workload, not arbitrary production traffic.</p>
 <h2>Reproduce</h2>
 <p>Run the <a href="../../CONTRIBUTING.md">workspace checks</a> and <code>sh scripts/validate-session-attention-demo.sh</code> first. To run the Linux PTY tests, point <code>AGENTURM_TEST_PYTHON</code> at a Python virtual environment with <code>pyte==0.8.2</code>. Build the standalone host and adapter first, and set <code>AGENTURM_RUNTIME_PLUGIN_HOST</code> and <code>AGENTURM_RUNTIME_STANDALONE_ADAPTER</code> to their absolute binary paths as in <a href="../../.github/workflows/ci.yml">CI</a>.</p>
 <pre><code class="language-sh">cargo test --locked -p agenturm-app --test attention -- --ignored --exact observability_demo::attention_demo_release_story_through_cockpit
@@ -78,6 +129,17 @@ cargo test --locked -p agenturm-app --test configured_collection standalone_harn
 cargo test --release --locked -p agenturm-app --test attention live_fixture_receipt_to_visible_roster_latency -- --ignored --nocapture
 AGENTURM_CATALOG_BENCH_REPEATS=4 cargo test --release --locked -p agenturm-store benchmark_million_observation_roster -- --ignored --nocapture
 </code></pre>
-<p>Use the <a href="../../scripts/benchmark-cockpit.py">existing PTY benchmark</a> with a synthetic <code>--fixture-home</code> or <code>--archive</code> for timing. Never point a fixture writer or a release test at an operator’s real history.</p>
+<p>Run the sustained benchmark in a fresh temporary directory containing only the generated fixture. The seed step prepares both projections outside the measured interval. The runner requires exactly one million starting observations; reseed a fresh directory for a second run.</p>
+<pre><code class="language-sh">root=$(mktemp -d /tmp/agenturm-reference.XXXXXX)
+trap 'rm -rf -- &quot;$root&quot;' EXIT
+mkdir &quot;$root/home&quot;
+python3 -m venv &quot;$root/venv&quot;
+&quot;$root/venv/bin/python&quot; -m pip install pyte==0.8.2
+export AGENTURM_REFERENCE_HOME=&quot;$root/home&quot;
+export AGENTURM_TEST_PYTHON=&quot;$root/venv/bin/python&quot;
+cargo test --release --locked -p agenturm-store seed_reference_cockpit_history -- --ignored --nocapture
+cargo test --release --locked -p agenturm-app --test cockpit_reference -- --ignored --exact reference_cockpit_under_ingest --nocapture
+</code></pre>
+<p>Use the <a href="../../scripts/benchmark-cockpit.py">existing PTY benchmark</a> with a synthetic <code>--fixture-home</code> or <code>--archive</code> for other timing runs. Never point a fixture writer or a release test at an operator’s real history.</p>
 </main>
 </html>
