@@ -8,6 +8,12 @@ On Linux, the **Task** column uses a linked, operator-saved task title first. Wi
 - **OpenCode:** The `title` on the matching `session_v2` row; `directory` supplies the project. A generated slug, message body or tool argument isn't a substitute. An older schema without a title can still supply a recorded directory.
 - **Codex and Claude Code:** Existing verified native title and nickname readers still apply. A provider display name, like **Pi**, is not a session name.
 
+## Reading the cockpit header and last state
+
+The version beside **Agenturm command center** is the version of the executable running this terminal, the same one it prints with `--version`. It also appears in **Home** and in **? Help** when there's room. Installing another binary doesn't change an open cockpit; quit and relaunch the intended one.
+
+In **Agents**, **Last state** shows an open approval or input request first. If request history is incomplete but the session reported a lifecycle, the row can still say **Running** or **Completed**. The selected task labels that fact **Last reported**. It does not mean the agent is working now, has no open requests, or is ready for review. With no recognized state, the cell shows a muted **—**, and the selected task shows just the agent on that line. A tool call that succeeded does not fill in a missing session outcome.
+
 ## What changes on screen
 
 In **Agents**, press **O** for **History** to include older sessions. These are examples from a synthetic archive, not titles taken from a user's prompts:

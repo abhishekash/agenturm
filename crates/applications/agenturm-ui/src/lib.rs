@@ -81,6 +81,7 @@ use std::collections::BTreeMap;
 use std::io;
 use unicode_width::UnicodeWidthChar;
 
+const VERSION_BADGE: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const MIN_WIDTH: u16 = 38;
 const MIN_HEIGHT: u16 = 8;
 

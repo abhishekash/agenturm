@@ -4636,7 +4636,8 @@ impl Workspace {
         let mut sections = keymap::help_sections(context);
         let mut current = Vec::new();
         if context == keymap::Context::CommandCenter {
-            current.push("Counts cover the loaded page. Status describes recorded lifecycle. T Today · O History · Tab / Shift+Tab state filter · G grouping · E errors only".into());
+            current.push("Counts cover the loaded page. T Today · O History · Tab / Shift+Tab state filter · G grouping · E errors only".into());
+            current.push("Last state: an open request takes priority. With incomplete request history, Running or Completed is the last reported lifecycle, not a claim that the agent is working or ready now. A dash (—) means no state to summarize.".into());
             current.push("Mouse: click tabs and filters, click a task to select, double-click to inspect, wheel to scroll. Hold Shift in most terminals to select text, or set AGENTURM_NO_MOUSE=1.".into());
             if let Some(row) = self.agents.current() {
                 current.push(format!(
@@ -6834,7 +6835,7 @@ fn roster_cell(text: &str, width: u16) -> String {
 
 pub(super) fn age(nanos: u64) -> String {
     if nanos == 0 {
-        return "Unknown".into();
+        return "—".into();
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -8847,7 +8848,7 @@ mod tests {
             .collect::<String>();
         for expected in [
             "Tasks",
-            "Status",
+            "Last state",
             "Updated",
             "Repair retry handling",
             "Selected task",
@@ -9648,9 +9649,10 @@ mod tests {
                 for count in ["Attention 0", "Working 1", "Ready 1", "Inactive 1"] {
                     assert!(text.contains(count), "{text}");
                 }
-                for group in ["beta · 1", "No recorded project", "Unknown"] {
+                for group in ["beta · 1", "No recorded project"] {
                     assert!(text.contains(group), "{text}");
                 }
+                assert!(!text.contains("Unknown"), "{text}");
             }
             assert!(text.contains("Tab filter"), "{text}");
             assert!(!text.contains("Session inspector"));

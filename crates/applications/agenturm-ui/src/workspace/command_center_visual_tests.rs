@@ -564,6 +564,98 @@ fn capture(name: &str, buffer: &Buffer) {
 }
 
 #[test]
+fn last_state_keeps_requests_and_lifecycle_separate_from_tool_results() {
+    let mut catalog = attention_fixture(AttentionVariant::Base).catalog;
+    catalog.sessions.truncate(1);
+    let row = &mut catalog.sessions[0];
+    let requests = std::mem::take(&mut row.pending_requests);
+    row.task_title = None;
+    row.provider_display_name = Some("Pilot".into());
+    row.native_context = Some(Box::new(NativeSessionContext {
+        last_activity: Some("Tool call succeeded".into()),
+        ..NativeSessionContext::default()
+    }));
+    row.updated_at_unix_ns = 0;
+    let mut agents = AgentList {
+        time_scope: TimeScope::All,
+        ..AgentList::default()
+    };
+    for (state, complete, open, cell, detail) in [
+        (None, true, false, "—", "Pilot"),
+        (Some("unrecognized"), false, false, "—", "Pilot"),
+        (
+            Some("running"),
+            false,
+            false,
+            "Running",
+            "Last reported: Running  ·  Pilot",
+        ),
+        (
+            Some("completed"),
+            false,
+            false,
+            "Completed",
+            "Last reported: Completed  ·  Pilot",
+        ),
+        (Some("completed"), true, false, "Ready", "Ready  ·  Pilot"),
+        (Some("failed"), false, false, "Failed", "Failed  ·  Pilot"),
+        (
+            Some("interrupted"),
+            false,
+            false,
+            "Interrupt",
+            "Interrupt  ·  Pilot",
+        ),
+        (
+            Some("completed"),
+            false,
+            true,
+            "Approval",
+            "Approval  ·  Pilot",
+        ),
+    ] {
+        let row = &mut catalog.sessions[0];
+        row.state = state.map(str::to_owned);
+        row.pending_status_known = complete;
+        row.pending_requests = if open { requests.clone() } else { Vec::new() };
+        agents.update(catalog.clone());
+        let buffer = render(&mut agents, 160, 32, false, None);
+        let rows = glyph_lines(&buffer);
+        let x = rows
+            .iter()
+            .find_map(|line| line.split_once("Last state"))
+            .unwrap()
+            .0
+            .cell_width();
+        let y = rows.iter().position(|line| line.contains('›')).unwrap() as u16;
+        let value: String = (x..x + 10).map(|x| buffer[(x, y)].symbol()).collect();
+        assert_eq!(value.trim(), cell, "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|line| line.split('│').any(|s| s.trim() == detail)),
+            "{rows:?}"
+        );
+        assert!(!rows.join("\n").contains("Unknown"));
+        if !open {
+            assert!(rows[usize::from(y)].contains("Last: Tool call succeeded"));
+        }
+    }
+    let row = &mut catalog.sessions[0];
+    row.pending_requests.clear();
+    row.provider_display_name = Some("Independent reader".into());
+    agents.update(catalog);
+    let split = glyph_lines(&render(&mut agents, 120, 24, false, None));
+    for label in ["Last reported: Completed", "Independent reader"] {
+        assert!(
+            split
+                .iter()
+                .any(|line| line.split('│').any(|s| s.trim() == label)),
+            "{split:?}"
+        );
+    }
+}
+
+#[test]
 fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
     for (width, height) in [(160, 40), (120, 32), (120, 24), (80, 24), (60, 18)] {
         let mut agents = fixture();
@@ -571,6 +663,9 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
         let buffer = render(&mut agents, width, height, false, None);
         let rendered = lines(&buffer);
         let text = rendered.join("\n");
+        assert!(
+            rendered[0].contains(crate::VERSION_BADGE) && rendered[0].contains("F2 Themes  ? Help")
+        );
         for expected in [
             "1 Agents",
             "Tasks",
@@ -1201,7 +1296,8 @@ fn command_center_pinned_frames_keep_home_readable() {
         let rows = glyph_lines(&buffer);
         let text = rows.join("\n");
         assert_eq!(buffer.area, Rect::new(0, 0, width, height));
-        assert!(rows[0].contains("Agenturm  Agents") && rows[0].ends_with("Live"));
+        assert!(rows[0].contains("Agenturm  Agents") && rows[0].contains(crate::VERSION_BADGE));
+        assert!(rows[0].ends_with("Live"));
         assert!(rows[1].starts_with("Needs you"));
         assert!(rows[2].starts_with("› Approve cargo test -p billing"));
         assert!(rows[3].starts_with("  billing · Codex · Invoice rounding"));

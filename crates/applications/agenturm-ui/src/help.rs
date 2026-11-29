@@ -164,8 +164,16 @@ impl Help {
         frame.render_widget(Clear, area);
         let [body, footer] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
-        let block = panel(format!(" Help · {} ", visible_text(&self.title)))
-            .border_style(theme::foreground(theme::palette().primary));
+        let title = Line::from(format!(" Help · {} ", visible_text(&self.title)));
+        let version = Line::styled(
+            format!(" Agenturm {} ", crate::VERSION_BADGE),
+            theme::muted(),
+        );
+        let fits = title.width() + version.width() + 3 <= usize::from(body.width);
+        let mut block = panel(title).border_style(theme::foreground(theme::palette().primary));
+        if fits {
+            block = block.title_top(version.right_aligned());
+        }
         let inner = block.inner(body);
         frame.render_widget(block, body);
         let anchor = self.anchor();
@@ -247,6 +255,8 @@ mod tests {
             let mut help = long_help();
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| help.draw(frame)).unwrap();
+            // At the tiny help floor, keep the context title instead of colliding with it.
+            assert_eq!(text(&terminal).contains(crate::VERSION_BADGE), width >= 60);
             assert_eq!(help.viewport_width, usize::from(width - 2));
             assert_eq!(help.viewport_height, usize::from(height - 3));
             help.key(key(KeyCode::End));
