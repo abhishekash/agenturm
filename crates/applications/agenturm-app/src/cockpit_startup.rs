@@ -198,12 +198,17 @@ impl ActiveCollector {
                                 // A request already handed to this worker is
                                 // committed before its receiver can return a
                                 // success response, including during shutdown.
-                                let result = super::trace_import::commit_with_store(
-                                    &mut collector.store,
-                                    &source,
-                                    &observations,
-                                )
-                                .map(|_| ());
+                                let result = commit_trace_and_wake(
+                                    || {
+                                        super::trace_import::commit_with_store(
+                                            &mut collector.store,
+                                            &source,
+                                            &observations,
+                                        )
+                                    },
+                                    &worker_roster_changed,
+                                );
+                                let result = result.map(|_| ());
                                 let _ = reply.send(result);
                             }
                         }
@@ -221,9 +226,13 @@ impl ActiveCollector {
                     let refresh_started = Instant::now();
                     let report = collector.refresh();
                     if collector.take_history_changed() {
-                        // One pending bit coalesces every commit until the
-                        // active roster has started its next bounded read.
+                        // The snapshot ID advances only after durable history
+                        // has been admitted and read from the store.
                         worker_roster_changed.store(true, Ordering::Release);
+                        eprintln!(
+                            "agenturm timing: collector_refresh_to_roster_wake_ms={}",
+                            refresh_started.elapsed().as_millis()
+                        );
                     }
                     if first_refresh {
                         worker_first_refresh_ms.store(
@@ -297,6 +306,24 @@ impl ActiveCollector {
             authority,
         })
     }
+}
+
+fn commit_trace_and_wake(
+    commit: impl FnOnce() -> Result<usize, String>,
+    roster_changed: &AtomicBool,
+) -> Result<usize, String> {
+    let commit_started = Instant::now();
+    let inserted = commit()?;
+    if inserted > 0 {
+        // The commit closure returns only after its transaction is durable.
+        // Raise the roster wake before acknowledging the receiver.
+        roster_changed.store(true, Ordering::Release);
+        eprintln!(
+            "agenturm timing: otlp_commit_and_roster_wake_ms={}",
+            commit_started.elapsed().as_millis()
+        );
+    }
+    Ok(inserted)
 }
 
 fn launch_pending_sources(
@@ -560,6 +587,36 @@ pub(super) fn state_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durable_trace_receipt_wakes_roster_only_after_commit() {
+        let wake = AtomicBool::new(false);
+        let mut durable = false;
+        let inserted = commit_trace_and_wake(
+            || {
+                durable = true;
+                Ok(1)
+            },
+            &wake,
+        )
+        .unwrap();
+
+        assert!(durable, "wake is raised only after commit returns");
+        assert_eq!(inserted, 1);
+        assert!(wake.swap(false, Ordering::AcqRel));
+        assert!(!wake.swap(false, Ordering::AcqRel));
+
+        assert_eq!(commit_trace_and_wake(|| Ok(0), &wake), Ok(0));
+        assert!(
+            !wake.swap(false, Ordering::AcqRel),
+            "duplicate does not wake"
+        );
+        assert!(commit_trace_and_wake(|| Err("commit failed".into()), &wake).is_err());
+        assert!(
+            !wake.swap(false, Ordering::AcqRel),
+            "failed write does not wake"
+        );
+    }
 
     #[test]
     fn collection_notice_keeps_failure_counts_brief_and_full_diagnostics_readable() {

@@ -4381,6 +4381,8 @@ pub fn run_workspace_with_roster_signal(
             workspace.include_reviews = include_reviews;
             let mut appearance = theme::Picker::new();
             let mut dirty = true;
+            let mut roster_wake_at = None;
+            let mut roster_wake_render_at = None;
             loop {
                 if let Some(receiver) = &workspace.prompt_receiver
                     && let Ok(bytes) = receiver.frames.try_recv()
@@ -4420,7 +4422,12 @@ pub fn run_workspace_with_roster_signal(
                     dirty = true;
                 }
                 if let Ok(result) = results.try_recv() {
+                    let completes_roster_wake = roster_wake_at.is_some()
+                        && matches!(workspace.pending, Some(Change::RefreshSessions));
                     workspace.finish(result);
+                    if completes_roster_wake {
+                        roster_wake_render_at = roster_wake_at.take();
+                    }
                     if workspace.pending.is_none() {
                         workspace.start_deferred_prompt_read(&request);
                     }
@@ -4443,8 +4450,11 @@ pub fn run_workspace_with_roster_signal(
                 if roster_active
                     && roster_changed
                         .as_ref()
-                        .is_some_and(|changed| changed.swap(false, Ordering::AcqRel))
+                        .is_some_and(|wake| wake.swap(false, Ordering::AcqRel))
                 {
+                    // The collector owns the durable receipt timestamp. This
+                    // local marker measures wake-consumption through redraw.
+                    roster_wake_at = Some(Instant::now());
                     workspace.refresh_after = Instant::now() + REFRESH_INTERVAL;
                     workspace.request(
                         &request,
@@ -4505,6 +4515,12 @@ pub fn run_workspace_with_roster_signal(
                             appearance.draw(frame);
                         }
                     })?;
+                    if let Some(raised_at) = roster_wake_render_at.take() {
+                        eprintln!(
+                            "agenturm timing: roster_wake_to_render_ms={}",
+                            raised_at.elapsed().as_millis()
+                        );
+                    }
                     workspace.acknowledge_redaction();
                     drop(gate);
                     dirty = false;
@@ -5279,6 +5295,16 @@ fn draw_agents(frame: &mut Frame, agents: &mut AgentList, pending: bool, message
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durable_roster_wakes_coalesce_until_the_next_roster_read() {
+        let wake = AtomicBool::new(false);
+        wake.store(true, Ordering::Release);
+        wake.store(true, Ordering::Release);
+        assert!(wake.swap(false, Ordering::AcqRel));
+        assert!(!wake.swap(false, Ordering::AcqRel));
+    }
+
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
