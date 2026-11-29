@@ -48,9 +48,10 @@ pub use agenturm_kernel::workflow_notifications::WorkflowDelivery;
 pub use workbench::{
     CurrentHostSample, HandoffEntry, OperationDetailEntry, OperationDetailKind, PinnedReviewQuery,
     PromptAvailability, PromptDelivery, PromptEntry, PromptHistoryCursor, PromptHistoryPage,
-    RequestActions, RequestEntry, RequestProof, ReviewDocumentRequest, ReviewEditSelection,
-    ReviewExcerpt, ReviewFormat, ReviewNoteEntry, TaskDecisionEntry, TaskEntry, TelemetryLogEntry,
-    TelemetrySpanEntry, WorkAnchor, WorkCommand, WorkResult, WorkflowAlertInbox,
+    RequestActions, RequestEntry, RequestLiveStatus, RequestProof, ReviewDocumentRequest,
+    ReviewEditSelection, ReviewExcerpt, ReviewFormat, ReviewNoteEntry, TaskDecisionEntry,
+    TaskEntry, TelemetryLogEntry, TelemetrySpanEntry, WorkAnchor, WorkCommand, WorkResult,
+    WorkflowAlertInbox,
 };
 
 pub use workspace::command_center::{HomeRow, HomeSections, RequestCoverage};

@@ -11,6 +11,8 @@ use agenturm_ui::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+mod request_status;
+
 const WORK_PAGE_SIZE: usize = 100;
 const WORKFLOW_EVIDENCE_LIMIT: usize = 5000;
 const MAX_REQUESTS: usize = 200;
@@ -428,6 +430,7 @@ pub(super) fn execute(
         }
         WorkCommand::SessionAttention(session) => session_attention(store, db, session),
         WorkCommand::Seen(item) => mark_seen(store, db, item),
+        WorkCommand::RequestStatus(request) => Ok(request_status::read(store, db, request, stop)),
         WorkCommand::RequestActions(request) => {
             let actions = verified_route(store, db, &request, sources)
                 .map_or_else(|_| RequestActions::default(), |route| route.actions());
@@ -1279,6 +1282,134 @@ mod tests {
         ));
         std::fs::create_dir(&directory).unwrap();
         directory
+    }
+
+    #[test]
+    fn request_live_status_uses_exact_scope_and_never_treats_a_tool_result_as_resolution() {
+        use agenturm_kernel::ObservationStore;
+        use agenturm_ui::RequestLiveStatus;
+        let dir = scratch("live-request");
+        let db = dir.join("history.sqlite");
+        let mut store = Store::open(&db).unwrap();
+        let source = ExtensionId::parse("harness.codex").unwrap();
+        let event = |id: &str, timestamp, turn: &str, worker: Option<&str>, kind| {
+            let mut identity = ObservationIdentity::session("owner");
+            identity.turn_id = Some(turn.into());
+            identity.worker_id = worker.map(str::to_owned);
+            Observation {
+                harness_id: source.clone(),
+                identity,
+                event_id: id.into(),
+                revision: 0,
+                observed_at_unix_ns: timestamp,
+                kind,
+            }
+        };
+        let lifecycle = |state: &str, reason: Option<&str>| ObservationKind::Lifecycle {
+            state: state.into(),
+            reason_code: reason.map(str::to_owned),
+        };
+        let wait = event(
+            "request",
+            10,
+            "selected",
+            None,
+            lifecycle("paused", Some("codex_approval_request")),
+        );
+        store.commit(source.as_str(), None, "a", &[wait]).unwrap();
+        let pinned = pending_requests(&store, None, None).unwrap().0.remove(0);
+        let state = |store: &Store| {
+            let WorkResult::RequestStatus {
+                request,
+                status,
+                watermark,
+            } = request_status::read(
+                store,
+                &db,
+                Box::new(pinned.clone()),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            else {
+                unreachable!()
+            };
+            assert_eq!(*request, pinned);
+            if let Some(snapshot) = watermark {
+                assert_eq!(
+                    snapshot.incarnation(),
+                    pinned.proof.snapshot_id.incarnation()
+                );
+                assert!(snapshot.watermark() >= pinned.proof.snapshot_id.watermark());
+            }
+            status
+        };
+        store
+            .commit(
+                source.as_str(),
+                Some("a"),
+                "b",
+                &[
+                    event(
+                        "tool",
+                        11,
+                        "selected",
+                        None,
+                        ObservationKind::Tool {
+                            category: "shell".into(),
+                            result: "succeeded".into(),
+                        },
+                    ),
+                    event(
+                        "worker-resume",
+                        12,
+                        "selected",
+                        Some("worker"),
+                        lifecycle("running", None),
+                    ),
+                    event(
+                        "other-turn",
+                        13,
+                        "elsewhere",
+                        None,
+                        lifecycle("completed", None),
+                    ),
+                ],
+            )
+            .unwrap();
+        assert_eq!(state(&store), RequestLiveStatus::Pending);
+        store
+            .commit(
+                source.as_str(),
+                Some("b"),
+                "c",
+                &[event(
+                    "resume",
+                    14,
+                    "selected",
+                    None,
+                    lifecycle("running", None),
+                )],
+            )
+            .unwrap();
+        assert_eq!(state(&store), RequestLiveStatus::Working);
+        store
+            .commit(
+                source.as_str(),
+                Some("c"),
+                "d",
+                &[event(
+                    "complete",
+                    15,
+                    "selected",
+                    None,
+                    lifecycle("completed", None),
+                )],
+            )
+            .unwrap();
+        assert_eq!(state(&store), RequestLiveStatus::ForReview);
+        store.prune_observations_before(11).unwrap();
+        assert_eq!(state(&store), RequestLiveStatus::Incomplete);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]

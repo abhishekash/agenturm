@@ -1203,6 +1203,7 @@ enum Change {
         request: Box<RequestEntry>,
         action: RequestHandoff,
     },
+    RequestLive(Box<RequestEntry>),
     WorkflowRetry {
         authority: WorkflowNotificationAuthority,
         key: [u8; 32],
@@ -1229,6 +1230,7 @@ impl Change {
                 | Self::MetricHistory { .. }
                 | Self::PromptPage(_)
                 | Self::PromptText(_)
+                | Self::RequestLive(_)
                 | Self::RequestHandoff {
                     action: RequestHandoff::Inspect,
                     ..
@@ -1245,6 +1247,7 @@ impl Change {
                 | Self::PromptPage(_)
                 | Self::PromptText(_)
                 | Self::WorkflowResume(_)
+                | Self::RequestLive(_)
                 | Self::RequestHandoff { .. }
                 | Self::WorkflowRetry { .. }
         )
@@ -1264,11 +1267,19 @@ struct WorkspaceReaders {
     refresh: reader::Reader,
 }
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum HomeSubject {
     Request(WorkAnchor, String, u32),
     Review(WorkAnchor),
     Working(WorkAnchor),
+}
+
+impl HomeSubject {
+    fn owner(&self) -> &WorkAnchor {
+        match self {
+            Self::Request(owner, ..) | Self::Review(owner) | Self::Working(owner) => owner,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1278,6 +1289,7 @@ struct HomeCursor {
     last_position: usize,
     subject: Option<HomeSubject>,
     frame_revision: Option<u64>,
+    follow_resolution: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1296,6 +1308,9 @@ struct RequestDetail {
     caller_message: Option<String>,
     depth: usize,
     actions: RequestActions,
+    status: RequestLiveStatus,
+    coverage_incomplete: bool,
+    watermark: Option<ReadSnapshot>,
 }
 
 enum RequestCaller {
@@ -1463,13 +1478,17 @@ impl Workspace {
     fn roster_stamp(&self) -> RosterStamp {
         RosterStamp {
             generation: self.generation,
-            selected: self.agents.current().map(|row| {
-                (
-                    row.harness_id.clone(),
-                    row.session_id.clone(),
-                    row.snapshot_id,
-                )
-            }),
+            selected: self
+                .agents
+                .current()
+                .filter(|_| self.request_detail.is_none())
+                .map(|row| {
+                    (
+                        row.harness_id.clone(),
+                        row.session_id.clone(),
+                        row.snapshot_id,
+                    )
+                }),
             show_more: self.agents.show_more_selected,
             browsing_older: self.browsing_older,
         }
@@ -1624,6 +1643,24 @@ impl Workspace {
                             .into(),
                     );
                 }
+                if self.home.active
+                    && self.home.follow_resolution
+                    && matches!(
+                        self.agents.home_sections.request_coverage,
+                        command_center::RequestCoverage::Known
+                            | command_center::RequestCoverage::EmptyCatalog
+                    )
+                {
+                    self.home.follow_resolution = false;
+                    if let Some(position) = self.home_matching_position() {
+                        self.home_select(position);
+                    } else {
+                        let position = self.home_position();
+                        self.home_select(position);
+                        self.message =
+                            Some("The selected task left Home · kept the nearest row".into());
+                    }
+                }
                 self.browsing_older = false;
                 self.newer_sessions.clear();
             }
@@ -1643,7 +1680,13 @@ impl Workspace {
         self.refresh_after = Instant::now() + REFRESH_INTERVAL;
         if generation.is_some_and(|generation| generation != self.generation) {
             self.discard_work_result = false;
-            self.message = Some("Discarded a late response for a closed or superseded view".into());
+            if !matches!(
+                change,
+                Change::RequestLive(_) | Change::RequestHandoff { .. }
+            ) {
+                self.message =
+                    Some("Discarded a late response for a closed or superseded view".into());
+            }
             return;
         }
         if change.is_work() && std::mem::take(&mut self.discard_work_result) {
@@ -1663,6 +1706,10 @@ impl Workspace {
         }
         if let Change::RequestHandoff { request, action } = change {
             self.finish_request_handoff(&request, action, result);
+            return;
+        }
+        if let Change::RequestLive(request) = change {
+            self.finish_request_status(&request, result);
             return;
         }
         match (change, result) {
@@ -2121,21 +2168,46 @@ impl Workspace {
         })
     }
 
-    fn home_position(&self) -> usize {
-        let rows = self.agents.home_sections.rows();
-        if let Some(selected) = &self.home.subject
-            && let Some(index) = rows
-                .clone()
-                .position(|row| self.home_subject(row).as_ref() == Some(selected))
-        {
-            return index;
+    fn home_matching_position(&self) -> Option<usize> {
+        let selected = self.home.subject.as_ref()?;
+        let mut exact = None;
+        let mut same_turn = None;
+        let mut same_task = None;
+        let owner = selected.owner();
+        for (position, row) in self.agents.home_sections.rows().enumerate() {
+            let Some(subject) = self.home_subject(row) else {
+                continue;
+            };
+            if &subject == selected {
+                exact = Some(position);
+                break;
+            }
+            let other = subject.owner();
+            if owner == other {
+                same_turn.get_or_insert(position);
+            } else if !matches!(subject, HomeSubject::Request(..))
+                && owner.source == other.source
+                && owner.session == other.session
+                && owner.worker == other.worker
+            {
+                same_task.get_or_insert(position);
+            }
         }
-        self.home.last_position.min(rows.count().saturating_sub(1))
+        exact.or(same_turn).or(same_task)
+    }
+
+    fn home_position(&self) -> usize {
+        self.home_matching_position().unwrap_or_else(|| {
+            self.home
+                .last_position
+                .min(self.agents.home_sections.rows().count().saturating_sub(1))
+        })
     }
 
     fn home_select(&mut self, index: usize) -> Option<HomeRow> {
         let row = self.agents.home_sections.rows().nth(index)?;
         self.home.last_position = index;
+        self.home.follow_resolution = false;
         self.home.subject = self.home_subject(row);
         self.message = None;
         Some(row)
@@ -2190,9 +2262,94 @@ impl Workspace {
             caller_message: self.message.take(),
             depth: self.history.len(),
             actions: RequestActions::default(),
+            status: RequestLiveStatus::Pending,
+            coverage_incomplete: false,
+            watermark: None,
         });
         if self.source == WorkspaceSource::Live && self.readers.is_some() {
             self.request_handoff(sender, RequestHandoff::Inspect);
+        }
+    }
+
+    fn refresh_request_if_due(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        wake: Option<&RosterWakeSignal>,
+    ) -> bool {
+        if self.source != WorkspaceSource::Live
+            || self.pending.is_some()
+            || self.agents.paused
+            || self.palette.is_open()
+            || self.help.is_open()
+        {
+            return false;
+        }
+        let Some(detail) = self
+            .request_detail
+            .as_ref()
+            .filter(|detail| detail.depth == self.history.len())
+        else {
+            return false;
+        };
+        if wake.and_then(RosterWakeSignal::take).is_none() && Instant::now() < self.refresh_after {
+            return false;
+        }
+        self.refresh_after = Instant::now() + REFRESH_INTERVAL;
+        let request = Box::new(detail.request.clone());
+        self.request(
+            sender,
+            WorkspaceRequest::Work(WorkCommand::RequestStatus(request.clone())),
+            Change::RequestLive(request),
+        );
+        true
+    }
+
+    fn finish_request_status(
+        &mut self,
+        expected: &RequestEntry,
+        result: Result<WorkspaceResponse, String>,
+    ) {
+        if self.source != WorkspaceSource::Live {
+            return;
+        }
+        let Some(detail) = self
+            .request_detail
+            .as_mut()
+            .filter(|detail| &detail.request == expected)
+        else {
+            return;
+        };
+        let (watermark, status) = match result {
+            Ok(WorkspaceResponse::Work(WorkResult::RequestStatus {
+                request,
+                watermark,
+                status,
+            })) if request.as_ref() == expected => (watermark, status),
+            Err(_) => (None, RequestLiveStatus::Incomplete),
+            _ => return,
+        };
+        if watermark.is_some_and(|next| {
+            next.incarnation() != expected.proof.snapshot_id.incarnation()
+                || next.watermark() < expected.proof.snapshot_id.watermark()
+                || detail
+                    .watermark
+                    .is_some_and(|prior| next.watermark() < prior.watermark())
+        }) {
+            return;
+        }
+        if status == RequestLiveStatus::Incomplete {
+            detail.coverage_incomplete = true;
+            detail.actions = RequestActions::default();
+            return;
+        }
+        let Some(watermark) = watermark else {
+            return;
+        };
+        detail.watermark = Some(watermark);
+        detail.status = status;
+        detail.coverage_incomplete = false;
+        if status != RequestLiveStatus::Pending {
+            detail.actions = RequestActions::default();
         }
     }
 
@@ -2299,8 +2456,11 @@ impl Workspace {
         if let Some(detail) = self.request_detail.take() {
             if let RequestCaller::Workflow(work) = detail.caller {
                 self.work = Some(*work);
+            } else if !detail.coverage_incomplete && detail.status != RequestLiveStatus::Pending {
+                self.home.follow_resolution = true;
             }
             self.message = detail.caller_message;
+            self.refresh_after = Instant::now();
             self.generation = self.generation.wrapping_add(1);
         }
     }
@@ -5402,6 +5562,7 @@ fn run_workspace_internal(
                     );
                     dirty = true;
                 }
+                dirty |= workspace.refresh_request_if_due(&request, roster_changed.as_deref());
                 dirty |=
                     workspace.refresh_roster_if_due(&request, roster_changed.as_deref(), timings);
                 dirty |= workspace.expire_prompt(Instant::now());
@@ -6323,12 +6484,22 @@ fn draw_home_request(frame: &mut Frame, detail: &mut RequestDetail, view: Reques
     );
     let request = &detail.request;
     let context = view.labels.request_context(&request.owner);
+    let state = match detail.status {
+        RequestLiveStatus::Pending | RequestLiveStatus::Incomplete => "Awaiting response",
+        RequestLiveStatus::Working => "Working · request closed",
+        RequestLiveStatus::ForReview => "For review · request closed",
+        RequestLiveStatus::Resolved => "Request closed",
+    };
     let mut text = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         context,
         command_center::request_label(&request.reason),
+        state,
         age(request.timestamp)
     );
+    if detail.coverage_incomplete {
+        text.push_str("\nRequest history incomplete");
+    }
     if let Some(command) = request.command.as_deref() {
         text.push_str("\n\nCommand\n");
         text.push_str(command);
@@ -9288,6 +9459,98 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             },
         )
+    }
+
+    #[test]
+    fn request_live_refresh_is_pinned_and_restores_the_exact_owner_after_resolution() {
+        let (sender, receiver) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        let mut owner = session("harness.codex", "first", "paused", None);
+        owner.task_title = Some("Invoice rounding".into());
+        owner.turn_id = Some("turn-scope".into());
+        let mut first = pending_request(&owner);
+        first.owner.turn.clone_from(&owner.turn_id);
+        let mut sibling = first.clone();
+        sibling.event_id = "different-request".into();
+        sibling.timestamp += 1;
+        owner.pending_requests = vec![first.clone(), sibling.clone()];
+        workspace.agents.update(catalog(vec![owner.clone()]));
+        workspace.home.active = true;
+        workspace.home_open(&sender, 0);
+        workspace.refresh_after = Instant::now();
+        assert!(workspace.refresh_request_if_due(&sender, None));
+        assert!(
+            matches!(receiver.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::RequestStatus(found))) if *found == first)
+        );
+        let status = |request: &RequestEntry, status, at: u64| {
+            Ok(WorkspaceResponse::Work(WorkResult::RequestStatus {
+                request: Box::new(request.clone()),
+                watermark: Some(at.into()),
+                status,
+            }))
+        };
+        workspace.finish(status(&first, RequestLiveStatus::Pending, 10));
+        assert!(workspace_text(&mut workspace, 60, 18).contains("Awaiting response"));
+        workspace.finish_request_status(&first, Err("disconnected".into()));
+        let frame = workspace_text(&mut workspace, 60, 18);
+        assert!(
+            frame.contains("Awaiting response") && frame.contains("Request history incomplete")
+        );
+        workspace.finish_request_status(&first, status(&first, RequestLiveStatus::Working, 11));
+        assert!(workspace_text(&mut workspace, 60, 18).contains("Working · request closed"));
+        workspace.finish_request_status(&first, status(&first, RequestLiveStatus::Pending, 10));
+        assert_eq!(
+            workspace.request_detail.as_ref().unwrap().status,
+            RequestLiveStatus::Working
+        );
+        press(&mut workspace, &sender, KeyCode::Esc);
+        owner.pending_requests.remove(0);
+        workspace.finish_refresh(Ok(WorkspaceResponse::Sessions(catalog(vec![
+            owner.clone(),
+        ]))));
+        assert_eq!(
+            workspace.home.subject.as_ref(),
+            Some(&HomeSubject::Request(
+                sibling.owner.clone(),
+                sibling.event_id.clone(),
+                sibling.revision
+            ))
+        );
+        workspace.home_open(&sender, 0);
+        workspace.finish_request_status(&first, status(&first, RequestLiveStatus::Working, 12));
+        assert_eq!(workspace.request_detail.as_ref().unwrap().request, sibling);
+        assert_eq!(
+            workspace.request_detail.as_ref().unwrap().status,
+            RequestLiveStatus::Pending
+        );
+        workspace.finish_request_status(&sibling, status(&sibling, RequestLiveStatus::Working, 12));
+        press(&mut workspace, &sender, KeyCode::Esc);
+        workspace
+            .finish_request_status(&sibling, status(&sibling, RequestLiveStatus::ForReview, 13));
+        assert!(workspace.request_detail.is_none());
+        owner.pending_requests.clear();
+        owner.state = Some("running".into());
+        owner.home_evidence.working_at_unix_ns = Some(100);
+        workspace.finish_refresh(Ok(WorkspaceResponse::Sessions(catalog(vec![owner]))));
+        assert!(
+            matches!(&workspace.home.subject, Some(HomeSubject::Working(anchor)) if *anchor == first.owner)
+        );
+    }
+
+    #[test]
+    fn request_live_archive_stays_at_the_opening_observation() {
+        let (sender, receiver) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        workspace.source = WorkspaceSource::Archive;
+        let request = pending_request(&session("fixture.archive", "first", "paused", None));
+        workspace.open_request(&sender, request.clone(), RequestCaller::Home);
+        workspace.refresh_after = Instant::now();
+        assert!(!workspace.refresh_request_if_due(&sender, None));
+        assert!(receiver.try_recv().is_err());
+        workspace.finish_request_status(&request, Err("disconnected".into()));
+        let detail = workspace.request_detail.as_ref().unwrap();
+        assert_eq!(detail.status, RequestLiveStatus::Pending);
+        assert!(!detail.coverage_incomplete);
     }
 
     #[test]

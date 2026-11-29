@@ -72,6 +72,17 @@ pub struct RequestActions {
     pub launch_label: Option<String>,
 }
 
+/// A source-scoped read of a previously opened request, distinct from the
+/// original occurrence and from any terminal-control permission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestLiveStatus {
+    Pending,
+    Working,
+    ForReview,
+    Resolved,
+    Incomplete,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RequestProof {
     pub snapshot_id: agenturm_kernel::ReadSnapshot,
@@ -534,6 +545,7 @@ pub enum WorkCommand {
         expected_attempt: u64,
     },
     RequestActions(Box<RequestEntry>),
+    RequestStatus(Box<RequestEntry>),
     WorkflowResume(RequestEntry),
     SessionAttention(RecordedSession),
     Seen(RequestEntry),
@@ -687,6 +699,11 @@ pub enum WorkResult {
     RequestActions {
         request: Box<RequestEntry>,
         actions: RequestActions,
+    },
+    RequestStatus {
+        request: Box<RequestEntry>,
+        watermark: Option<ReadSnapshot>,
+        status: RequestLiveStatus,
     },
     WorkflowResume(Box<WorkflowResume>),
     WorkflowDeliveryUpdated(WorkflowDelivery),
@@ -1328,6 +1345,7 @@ impl Workbench {
             | WorkResult::Seen(_)
             | WorkResult::PromptHistory(_)
             | WorkResult::RequestActions { .. }
+            | WorkResult::RequestStatus { .. }
             | WorkResult::Status(_) => 0,
         }
     }
@@ -2893,6 +2911,7 @@ impl Workbench {
             | WorkResult::Seen(_)
             | WorkResult::PromptHistory(_)
             | WorkResult::RequestActions { .. }
+            | WorkResult::RequestStatus { .. }
             | WorkResult::Status(_) => return,
         };
         frame.render_widget(

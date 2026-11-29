@@ -108,7 +108,12 @@ fn turn_activity(
                 | ObservationKind::FileChange(_)
                 | ObservationKind::FileEdit(_)
         );
+        // A source-backed start/resume is an action even when no tool has
+        // run yet. A consent decision or a telemetry update alone is not.
+        let started_or_resumed = matches!(&observation.kind, ObservationKind::Lifecycle { state, .. }
+            if matches!(state.as_str(), "running" | "started" | "restored"));
         if material
+            || started_or_resumed
             || matches!(
                 &observation.kind,
                 ObservationKind::Tool { .. }
@@ -378,6 +383,15 @@ mod tests {
         prior.identity.turn_id = Some("prior".into());
         let mut events = vec![prior, event(&active, 200, usage())];
         assert!(home(&active, &events, true).working_at_unix_ns.is_none());
+        events.push(event(
+            &active,
+            105,
+            ObservationKind::Lifecycle {
+                state: "running".into(),
+                reason_code: None,
+            },
+        ));
+        assert_eq!(home(&active, &events, false).working_at_unix_ns, Some(105));
         events.extend([
             event(
                 &active,
