@@ -210,6 +210,7 @@ mod tests {
 
 pub mod native_review;
 pub mod permission;
+pub mod provider_failure;
 
 pub mod telemetry_summary;
 

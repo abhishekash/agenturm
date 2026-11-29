@@ -670,10 +670,22 @@ fn session_details_rows(
         "Recorded state",
         session.state.as_deref().unwrap_or("Unknown"),
     ));
-    rows.push(metric(
-        "Recorded reason",
-        session.reason.as_deref().unwrap_or("No reason recorded"),
-    ));
+    if session.state.as_deref() == Some("failed")
+        && let Some(failure) = session
+            .reason
+            .as_deref()
+            .and_then(agenturm_kernel::provider_failure::ProviderHttpFailure::from_reason)
+    {
+        rows.push(metric("Recorded reason", failure.to_string()));
+        if let Some(delay) = failure.reported_delay() {
+            rows.push(metric("Provider report", delay));
+        }
+    } else {
+        rows.push(metric(
+            "Recorded reason",
+            session.reason.as_deref().unwrap_or("No reason recorded"),
+        ));
+    }
     rows.push(metric(
         "Last recorded update",
         timestamp_at(session.updated_at_unix_ns),
@@ -1391,6 +1403,15 @@ fn span_description(span: &TraceSpan) -> String {
 }
 
 fn lifecycle(state: &str, reason: Option<&str>) -> String {
+    if state == "failed"
+        && let Some(failure) =
+            reason.and_then(agenturm_kernel::provider_failure::ProviderHttpFailure::from_reason)
+    {
+        return match failure.reported_delay() {
+            Some(delay) => format!("{failure} · {delay}"),
+            None => failure.to_string(),
+        };
+    }
     reason.map_or_else(|| state.to_owned(), |reason| format!("{state} · {reason}"))
 }
 

@@ -964,12 +964,27 @@ fn outcome_label(state: &str) -> Option<&'static str> {
 pub(super) fn outcome_context(row: &RecordedSession) -> Option<String> {
     let state = row.state.as_deref()?;
     let label = outcome_label(state)?;
+    if state == "failed" {
+        if let Some(failure) = provider_failure(row) {
+            return Some(failure.to_string());
+        }
+        if row.reason.as_deref().and_then(display_reason).is_none() {
+            return Some("Failure cause not recorded".into());
+        }
+    }
     let reason = row.reason.as_deref().and_then(display_reason);
     Some(match (state, reason) {
         ("interrupted", None) => format!("{label} — inspect last activity"),
         (_, Some(reason)) => format!("{label} · {reason}"),
         (_, None) => label.to_owned(),
     })
+}
+
+fn provider_failure(
+    row: &RecordedSession,
+) -> Option<agenturm_kernel::provider_failure::ProviderHttpFailure> {
+    (row.state.as_deref() == Some("failed")).then_some(())?;
+    agenturm_kernel::provider_failure::ProviderHttpFailure::from_reason(row.reason.as_deref()?)
 }
 
 fn display_reason(reason: &str) -> Option<&'static str> {
@@ -985,9 +1000,6 @@ fn display_reason(reason: &str) -> Option<&'static str> {
         "cancelled" | "canceled" | "routine_cancellation" | "kiro_cancelled" => "Run cancelled",
         "user_cancelled" => "User Cancelled",
         "codex_task_aborted" | "codex_turn_aborted" | "pi_stop_aborted" => "Execution stopped",
-        "codex_task_failed" | "kiro_error" | "pi_stop_error" | "opencode_idle_failed" => {
-            "Execution reported an error"
-        }
         _ => return None,
     })
 }
@@ -1537,9 +1549,26 @@ fn draw_task_detail(
         format!("Updated {}", age(session.updated_at_unix_ns)),
         theme::muted(),
     ));
-    if let Some(reason) = attention_context(session).or_else(|| outcome_context(session)) {
-        lines.push(Line::from(""));
-        lines.push(Line::styled(reason, status_style(session)));
+    let attention = attention_context(session);
+    let outcome = if attention.is_none() || session.state.as_deref() == Some("failed") {
+        outcome_context(session)
+    } else {
+        None
+    };
+    for detail in attention.into_iter().chain(outcome) {
+        lines.push(Line::default());
+        lines.extend(
+            preview_lines(&detail, summary.width, 3)
+                .into_iter()
+                .map(|line| Line::styled(line, status_style(session))),
+        );
+    }
+    if let Some(delay) = provider_failure(session).and_then(|failure| failure.reported_delay()) {
+        lines.extend(
+            preview_lines(&delay, summary.width, 2)
+                .into_iter()
+                .map(Line::from),
+        );
     }
     lines.push(Line::from(""));
     lines.push(Line::styled("Project", theme::muted()));

@@ -523,13 +523,50 @@ fn usage(raw: &Value) -> Result<Option<Value>> {
     Ok((!result.is_empty()).then_some(Value::Object(result)))
 }
 
-fn known_idle_outcome(outcome: Option<&str>) -> Option<(&'static str, &'static str)> {
-    match outcome? {
-        "succeeded" => Some(("completed", "opencode_idle_succeeded")),
-        "failed" => Some(("failed", "opencode_idle_failed")),
-        "interrupted" => Some(("interrupted", "opencode_idle_interrupted")),
-        _ => None,
-    }
+fn failure_projection_signature(native: &str) -> String {
+    digest(format!("opencode-provider-failure-v1:{native}"))
+}
+
+fn known_idle_outcome(raw: &Value, detailed: bool) -> Option<(&'static str, String)> {
+    let (state, reason) = match raw.get("outcome")?.as_str()? {
+        "succeeded" => ("completed", "opencode_idle_succeeded"),
+        "interrupted" => ("interrupted", "opencode_idle_interrupted"),
+        "failed" => {
+            let error = &raw["error"];
+            if detailed
+                && error["type"]
+                    .as_str()
+                    .is_some_and(|kind| kind.starts_with("provider."))
+                && let Some(status) = error["status"].as_u64().and_then(|n| u16::try_from(n).ok())
+                && let Some(failure) = agenturm_protocol::provider_failure::ProviderHttpFailure::new(
+                    status,
+                    error["retryAfterMs"].as_u64(),
+                )
+            {
+                let monthly = status == 429
+                    && error["type"] == "provider.go-limit"
+                    && error
+                        .pointer("/response/body")
+                        .and_then(Value::as_str)
+                        .and_then(|body| serde_json::from_str::<Value>(body).ok())
+                        .is_some_and(|body| {
+                            body.pointer("/error/type").and_then(Value::as_str)
+                                == Some("GoUsageLimitError")
+                                && body.pointer("/metadata/limitName").and_then(Value::as_str)
+                                    == Some("monthly")
+                        });
+                let failure = if monthly {
+                    failure.with_monthly_usage_limit()
+                } else {
+                    failure
+                };
+                return Some(("failed", failure.reason_code()));
+            }
+            ("failed", "opencode_idle_failed")
+        }
+        _ => return None,
+    };
+    Some((state, reason.into()))
 }
 
 fn verified_turn(
@@ -649,17 +686,12 @@ fn message_facts(
             facts.extend(inline_tool_facts(db, cursor, &scope, &raw)?);
             facts
         }
-        "idle" => {
-            match (
-                turn.as_deref(),
-                known_idle_outcome(raw.get("outcome").and_then(Value::as_str)),
-            ) {
-                (Some(_), Some((state, reason))) => {
-                    vec![scope.record("lifecycle", json!({"state":state,"reason_code":reason}))]
-                }
-                _ => Vec::new(),
+        "idle" => match (turn.as_deref(), known_idle_outcome(&raw, native_costs)) {
+            (Some(_), Some((state, reason))) => {
+                vec![scope.record("lifecycle", json!({"state":state,"reason_code":reason}))]
             }
-        }
+            _ => Vec::new(),
+        },
         _ => vec![scope.diagnostic("unsupported_opencode_message")],
     };
     Ok(facts)
@@ -986,14 +1018,19 @@ fn tool_facts(scope: &FactScope<'_>, raw: &Value) -> Result<Vec<Value>> {
     Ok(facts)
 }
 
-fn session_fact(db: &Connection, cursor: &Cursor, session: &str) -> Result<Vec<Value>> {
+fn session_fact(
+    db: &Connection,
+    cursor: &Cursor,
+    session: &str,
+    native_costs: bool,
+) -> Result<Vec<Value>> {
     if session.is_empty() || session.len() > 256 {
         return Err(invalid("invalid OpenCode session identity"));
     }
     let latest: Option<(String,i64,Option<String>)> = db.query_row(
-        "SELECT substr(type,1,33),time_updated,CASE WHEN length(CAST(data AS BLOB))<=65536 AND json_valid(data) THEN substr(json_extract(data,'$.outcome'),1,65) END FROM session_message WHERE session_id=?1 AND rowid<=?2 AND type IN ('user','assistant','idle') ORDER BY seq DESC,id DESC LIMIT 1",
+        "SELECT substr(type,1,33),time_updated,CASE WHEN type='idle' AND length(CAST(data AS BLOB))<=65536 AND json_valid(data) THEN data END FROM session_message WHERE session_id=?1 AND rowid<=?2 AND type IN ('user','assistant','idle') ORDER BY seq DESC,id DESC LIMIT 1",
         params![session,cursor.message_max],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-    let Some((role, updated, outcome)) = latest else {
+    let Some((role, updated, idle_data)) = latest else {
         return Ok(Vec::new());
     };
     let time_ns = stamp(updated)?;
@@ -1008,10 +1045,13 @@ fn session_fact(db: &Connection, cursor: &Cursor, session: &str) -> Result<Vec<V
         turn: None,
     };
     let (state, reason) = match role.as_str() {
-        "user" => ("running", "opencode_latest_user"),
-        "assistant" => ("running", "opencode_latest_assistant"),
-        "idle" => known_idle_outcome(outcome.as_deref())
-            .unwrap_or(("paused", "opencode_idle_outcome_unknown")),
+        "user" => ("running", "opencode_latest_user".to_owned()),
+        "assistant" => ("running", "opencode_latest_assistant".to_owned()),
+        "idle" => idle_data
+            .as_deref()
+            .and_then(|data| serde_json::from_str(data).ok())
+            .and_then(|raw| known_idle_outcome(&raw, native_costs))
+            .unwrap_or(("paused", "opencode_idle_outcome_unknown".into())),
         _ => return Ok(vec![scope.diagnostic("opencode_latest_role_unknown")]),
     };
     Ok(vec![scope.record(
@@ -1132,7 +1172,8 @@ pub fn prove_user_prompts(
         .filter(|cursor| cursor.turns && cursor.epoch == *epoch)
         .ok_or_else(|| invalid(SOURCE_CHANGED))?;
     let has_digest = evidence.iter().any(|row| row.admitted_proof.is_some());
-    let current_sweep = cursor.signature == *signature;
+    let current_sweep = cursor.signature == *signature
+        || cursor.signature == failure_projection_signature(signature);
     if !has_digest && !current_sweep {
         return Err(invalid(SOURCE_CHANGED));
     }
@@ -1434,6 +1475,14 @@ fn poll_with_native_costs(
         }
         Err(_) => return Err(invalid("OpenCode source unavailable")),
     };
+    // A changed projection must revisit unchanged native rows once. Salt the
+    // sweep signature, keeping cursor layout and event identity compatible in
+    // both directions. An in-progress older sweep still reaches its boundary.
+    let signature = if native_costs {
+        failure_projection_signature(&signature)
+    } else {
+        signature
+    };
     let replacement = previous.as_ref().is_some_and(|c| c.epoch != epoch);
     let sweep_finished = previous.as_ref().is_some_and(|c| c.phase == 'd');
     if sweep_finished
@@ -1603,7 +1652,7 @@ fn poll_with_native_costs(
                 db.query_row("SELECT id FROM session_v2 WHERE rowid=?1", [rowid], |r| {
                     r.get(0)
                 })?;
-            let mut facts = session_fact(&db, &cursor, &session)?;
+            let mut facts = session_fact(&db, &cursor, &session, native_costs)?;
             facts.extend(session_relationships(
                 &db,
                 &cursor,
@@ -2008,6 +2057,40 @@ mod tests {
                   \"hash\":\"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0\"}');",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn settled_oc5_failure_is_enriched_on_replay() {
+        let directory =
+            std::env::temp_dir().join(format!("agenturm-failure-replay-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("source.db");
+        fixture_database(&path);
+        let idle = json!({"outcome":"failed","error":{"type":"provider.api","status":503,"message":"private sentinel"}});
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE session_message SET data=?1 WHERE id='msg_end'",
+                [idle.to_string()],
+            )
+            .unwrap();
+        let page = poll(&path, "fixture.source", "", 256, 1024 * 1024).unwrap();
+        let mut prior = Cursor::parse(page["cursor"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        prior.signature = fingerprint(&path).unwrap().1;
+        let old = prior.encode(&[]);
+        let replay = poll(&path, "fixture.source", &old, 256, 1024 * 1024).unwrap();
+        let failures = replay["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["payload"]["reason_code"] == "provider_http_503")
+            .collect::<Vec<_>>();
+        assert_eq!(failures.len(), 2);
+        assert!(failures.iter().all(|row| row["revision"] == 1));
+        assert!(!replay.to_string().contains("private sentinel"));
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
