@@ -1850,7 +1850,11 @@ pub fn execute_cockpit_with_extensions(
             }
             let native_sources = matches!(
                 request,
-                WorkspaceRequest::Sessions(_) | WorkspaceRequest::History { .. }
+                WorkspaceRequest::Sessions(_)
+                    | WorkspaceRequest::History {
+                        selection: HistorySelection::All(_),
+                        ..
+                    }
             )
             .then(|| {
                 startup
@@ -1982,7 +1986,11 @@ fn workspace_response_with_sources(
     let notification_unavailable = if matches!(
         &request,
         WorkspaceRequest::Sessions(None)
-            | WorkspaceRequest::History { before: None, .. }
+            | WorkspaceRequest::History {
+                selection: HistorySelection::All(_),
+                before: None,
+                ..
+            }
             | WorkspaceRequest::MetricHistory(_)
             | WorkspaceRequest::Work(
                 agenturm_ui::WorkCommand::Workflow | agenturm_ui::WorkCommand::WorkflowAlerts
@@ -4898,7 +4906,7 @@ mod tests {
                 identity: agenturm_kernel::ObservationIdentity::session("selected"),
                 observed_at_unix_ns: 10,
                 kind: ObservationKind::Lifecycle {
-                    state: "started".into(),
+                    state: "running".into(),
                     reason_code: None,
                 },
             }],
@@ -4920,7 +4928,7 @@ mod tests {
                 };
                 assert_eq!(row.harness_id, source.as_str());
                 assert_eq!(row.session_id, "selected");
-                assert_eq!(row.state.as_deref(), Some("started"));
+                assert_eq!(row.state.as_deref(), Some("running"));
                 assert_eq!(row.review_version.retained_observations, 1);
                 assert!(!row.pending_status_known && !row.review_status_known);
                 delivered = true;
