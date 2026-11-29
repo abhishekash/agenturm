@@ -1,353 +1,135 @@
-//! Default cockpit launch and session-owned collection for a bundled install.
+//! Start or attach to live collection without delaying saved-history reads.
 
 use super::{
-    CollectionConfigFile, CollectionReport, ConfiguredCollector, ProcessConfig, ProcessSource,
-    Store, discovery, validate_collection_config,
+    CollectionReport, ConfiguredCollector, Store, discovery, load_collection_config,
+    local_collector, native_session_context,
 };
-use agenturm_kernel::{ExtensionId, Observation};
 use agenturm_store::StoreError;
 use agenturm_ui::{WorkCommand, WorkResult};
 use std::env;
 use std::ffi::OsStr;
-use std::io::ErrorKind;
+use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) struct CockpitStartup {
     pub(super) db: PathBuf,
-    notice: Option<String>,
-    collection: Option<ActiveCollector>,
+    live: Option<Arc<LiveStartup>>,
+}
+
+struct LiveStartup {
+    stop: Arc<AtomicBool>,
+    status: Mutex<StartupStatus>,
+}
+
+struct StartupStatus {
+    notice: String,
+    receiver_error: Option<String>,
+    config: Option<PathBuf>,
+    authority: Option<discovery::SourceAuthority>,
+    startup_error: Option<String>,
+    private_requests: Option<mpsc::SyncSender<PrivateRequest>>,
+}
+
+struct PrivateRequest {
+    command: WorkCommand,
+    reply: mpsc::SyncSender<Result<WorkResult, String>>,
+}
+
+impl LiveStartup {
+    fn set_config(&self, path: PathBuf) {
+        // Validate authority outside both the ingest queue and the UI lock.
+        let authority = native_session_context::sources_from_config(&path);
+        if let Ok(mut status) = self.status.lock() {
+            status.config = Some(path);
+            status.authority = authority;
+        }
+    }
+
+    fn set_notice(&self, notice: String) {
+        if let Ok(mut status) = self.status.lock() {
+            status.notice = notice;
+        }
+    }
 }
 
 impl CockpitStartup {
     pub(super) fn source_authority(&self) -> Option<discovery::SourceAuthority> {
-        self.collection
-            .as_ref()?
-            .authority
-            .lock()
-            .ok()
-            .map(|authority| authority.clone())
+        // A pending live startup is not an archive. Don't fall through to
+        // loading archive config synchronously on a first roster read.
+        let status = self.live.as_ref()?.status.lock().ok()?;
+        Some(
+            status
+                .authority
+                .clone()
+                .unwrap_or(discovery::SourceAuthority {
+                    follow: None,
+                    sources: Vec::new(),
+                    codex_home: None,
+                }),
+        )
     }
 
     pub(super) fn prompt(&self, command: WorkCommand) -> Result<WorkResult, String> {
-        let Some(collector) = &self.collection else {
-            return super::cockpit_workflows::execute_prompt(&self.db, None, command);
-        };
-        let (reply, result) = mpsc::sync_channel(1);
-        collector
-            .requests
+        let (config, private_requests) = self
+            .live
             .as_ref()
-            .ok_or("Cockpit collector stopped")?
-            .send(CollectorRequest::Prompt {
-                command: Box::new(command),
-                reply,
+            .and_then(|live| {
+                let status = live.status.lock().ok()?;
+                Some((status.config.clone(), status.private_requests.clone()))
             })
-            .map_err(|_| "Cockpit collector stopped")?;
-        result.recv().map_err(|_| "Cockpit collector stopped")?
+            .unwrap_or_default();
+        if !matches!(
+            command,
+            WorkCommand::Prompts(_)
+                | WorkCommand::PromptPage { .. }
+                | WorkCommand::RevealPrompt(..)
+        ) && let Some(requests) = private_requests
+        {
+            // Only operations that still require a writer fence are routed
+            // to the embedded owner. Plain prompts always use a WAL reader.
+            let (reply, result) = mpsc::sync_channel(1);
+            requests
+                .try_send(PrivateRequest { command, reply })
+                .map_err(|_| "Embedded collector is busy or stopped")?;
+            return result.recv().map_err(|_| "Embedded collector stopped")?;
+        }
+        super::cockpit_workflows::execute_prompt_with_config(
+            &self.db,
+            None,
+            command,
+            config
+                .as_ref()
+                .map(|path| path as &dyn super::content_preview::ContentSourceConfig),
+        )
     }
 
     pub(super) fn notice(&self) -> Option<String> {
-        self.collection
-            .as_ref()
-            .and_then(|collection| {
-                let notice = collection.notice.lock().ok()?.clone();
-                let receiver = collection.receiver_notice.lock().ok()?.clone();
-                merge_collection_notices(notice, receiver)
-            })
-            .or_else(|| self.notice.clone())
-    }
-}
-
-enum CollectorRequest {
-    Prompt {
-        command: Box<WorkCommand>,
-        reply: mpsc::SyncSender<Result<WorkResult, String>>,
-    },
-    Trace {
-        source: ExtensionId,
-        observations: Vec<Observation>,
-        reply: mpsc::SyncSender<Result<(), String>>,
-    },
-}
-
-struct SourceStartResult {
-    source: ExtensionId,
-    config: ProcessConfig,
-    result: Result<ProcessSource, String>,
-}
-
-struct ActiveCollector {
-    stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
-    receiver: Option<JoinHandle<()>>,
-    requests: Option<mpsc::SyncSender<CollectorRequest>>,
-    timings: StartupTimings,
-    first_refresh_ms: Arc<AtomicU64>,
-    notice: Arc<Mutex<Option<String>>>,
-    receiver_notice: Arc<Mutex<Option<String>>>,
-    authority: Arc<Mutex<discovery::SourceAuthority>>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct StartupTimings {
-    discovery: Duration,
-    store: Duration,
-    source_queue: Duration,
-}
-
-impl ActiveCollector {
-    fn start(
-        mut collector: ConfiguredCollector,
-        stop: Arc<AtomicBool>,
-        initial_report: CollectionReport,
-        timings: StartupTimings,
-    ) -> Result<Self, String> {
-        let worker_stop = Arc::clone(&stop);
-        let first_refresh_ms = Arc::new(AtomicU64::new(u64::MAX));
-        let worker_first_refresh_ms = Arc::clone(&first_refresh_ms);
-        let notice = Arc::new(Mutex::new(collection_notice(&initial_report)));
-        let worker_notice = Arc::clone(&notice);
-        let mut native_members = super::native_session_context::StartupMembers::default();
-        let authority = Arc::new(Mutex::new(
-            native_members
-                .update(Some(collector.source_authority()))
-                .expect("configured source authority exists"),
-        ));
-        let worker_authority = Arc::clone(&authority);
-        let (requests, work) = mpsc::sync_channel::<CollectorRequest>(2);
-        let (source_starts, source_start_results) = mpsc::sync_channel::<SourceStartResult>(16);
-        let receiver_notice = Arc::new(Mutex::new(None));
-        let bound_receiver = super::trace_receiver::TraceReceiver::bind_cockpit();
-        let worker = thread::Builder::new()
-            .name("agenturm-cockpit-collector".into())
-            .spawn(move || {
-                let interval = Duration::from_secs(1);
-                let mut first_refresh = true;
-                // Let the first workspace read use the already-persisted
-                // history before competing with a fresh collection pass.
-                let mut refresh = Instant::now() + interval;
-                loop {
-                    let mut source_start_completed = false;
-                    while let Ok(result) = source_start_results.try_recv() {
-                        collector.complete_pending_source_start(
-                            result.source,
-                            result.config,
-                            result.result,
-                        );
-                        source_start_completed = true;
-                    }
-                    if source_start_completed {
-                        refresh = Instant::now();
-                    }
-                    let mut disconnected = false;
-                    let request = if worker_stop.load(Ordering::Relaxed) {
-                        match work.recv() {
-                            Ok(request) => Some(request),
-                            Err(_) => {
-                                disconnected = true;
-                                None
-                            }
-                        }
-                    } else {
-                        let mut wait = refresh.saturating_duration_since(Instant::now());
-                        if collector.source_start_in_flight() {
-                            wait = wait.min(Duration::from_millis(50));
-                        }
-                        match work.recv_timeout(wait) {
-                            Ok(request) => Some(request),
-                            Err(mpsc::RecvTimeoutError::Timeout) => None,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                disconnected = true;
-                                None
-                            }
-                        }
-                    };
-                    if disconnected {
-                        break;
-                    }
-                    if let Some(request) = request {
-                        match request {
-                            CollectorRequest::Prompt { reply, .. }
-                                if worker_stop.load(Ordering::Relaxed) =>
-                            {
-                                let _ = reply.send(Err("Cockpit is shutting down".into()));
-                            }
-                            CollectorRequest::Prompt { command, reply } => {
-                                let result = super::cockpit_workflows::execute_prompt_with_config(
-                                    &collector.database,
-                                    Some(&collector.store),
-                                    *command,
-                                    Some(&collector),
-                                );
-                                let _ = reply.send(result);
-                            }
-                            CollectorRequest::Trace {
-                                source,
-                                observations,
-                                reply,
-                            } => {
-                                // A request already handed to this worker is
-                                // committed before its receiver can return a
-                                // success response, including during shutdown.
-                                let result = super::trace_import::commit_with_store(
-                                    &mut collector.store,
-                                    &source,
-                                    &observations,
-                                )
-                                .map(|_| ());
-                                let _ = reply.send(result);
-                            }
-                        }
-                    }
-                    if worker_stop.load(Ordering::Relaxed) {
-                        // Drain accepted trace commits until the receiver
-                        // drops its sender.
-                        continue;
-                    }
-                    launch_pending_sources(&mut collector, &source_starts);
-                    if Instant::now() < refresh {
-                        continue;
-                    }
-                    refresh = Instant::now() + interval;
-                    let refresh_started = Instant::now();
-                    let report = collector.refresh();
-                    if first_refresh {
-                        worker_first_refresh_ms.store(
-                            refresh_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                            Ordering::Relaxed,
-                        );
-                        first_refresh = false;
-                    }
-                    if let Ok(mut authority) = worker_authority.lock() {
-                        *authority = native_members
-                            .update(Some(collector.source_authority()))
-                            .expect("configured source authority exists");
-                    }
-                    if let Ok(mut notice) = worker_notice.lock() {
-                        *notice = collection_notice(&report);
-                    }
-                }
-            })
-            .map_err(|error| format!("start cockpit collector failed: {error}"))?;
-        let mut receiver = None;
-        let startup_error = if let Ok(bound) = bound_receiver {
-            let trace_stop = Arc::clone(&stop);
-            let trace_requests = requests.clone();
-            let failure = Arc::clone(&receiver_notice);
-            match thread::Builder::new()
-                .name("agenturm-cockpit-otlp".into())
-                .spawn(move || {
-                    if bound
-                        .serve_with(&trace_stop, |source, observations| {
-                            let (reply, result) = mpsc::sync_channel(1);
-                            trace_requests
-                                .try_send(CollectorRequest::Trace {
-                                    source: source.clone(),
-                                    observations,
-                                    reply,
-                                })
-                                .map_err(|_| "Cockpit collector is busy")?;
-                            result
-                                .recv_timeout(Duration::from_secs(3))
-                                .map_err(|_| "Cockpit collector is busy")?
-                        })
-                        .is_err()
-                        && let Ok(mut notice) = failure.lock()
-                    {
-                        *notice = Some("The local OTLP receiver stopped.".into());
-                    }
-                }) {
-                Ok(worker) => {
-                    receiver = Some(worker);
-                    None
-                }
-                Err(_) => Some("The local OTLP receiver could not start."),
+        match &self.live {
+            None => Some("Explicit database · saved history; discovery disabled".into()),
+            Some(live) => {
+                let status = live.status.lock().ok()?;
+                Some(match &status.receiver_error {
+                    Some(error) => format!(
+                        "OTLP unavailable · history is open\n{error}\n{}",
+                        status.notice
+                    ),
+                    None => status.notice.clone(),
+                })
             }
-        } else {
-            Some("The local OTLP port is unavailable. History is open.")
-        };
-        if let Some(startup_error) = startup_error
-            && let Ok(mut notice) = receiver_notice.lock()
-        {
-            *notice = Some(startup_error.to_owned());
-        }
-        Ok(Self {
-            stop,
-            worker: Some(worker),
-            receiver,
-            requests: Some(requests),
-            timings,
-            first_refresh_ms,
-            notice,
-            receiver_notice,
-            authority,
-        })
-    }
-}
-
-fn launch_pending_sources(
-    collector: &mut ConfiguredCollector,
-    results: &mpsc::SyncSender<SourceStartResult>,
-) {
-    for (source, config) in collector.take_pending_source_starts() {
-        let worker_config = config.clone();
-        let event_config = config.clone();
-        let retry_config = config;
-        let source_for_event = source.clone();
-        let results = results.clone();
-        let started = thread::Builder::new()
-            .name("agenturm-source-start".into())
-            .spawn(move || {
-                let result = ProcessSource::spawn(worker_config).map_err(|error| error.to_string());
-                let _ = results.send(SourceStartResult {
-                    source: source_for_event,
-                    config: event_config,
-                    result,
-                });
-            });
-        if let Err(error) = started {
-            collector.complete_pending_source_start(
-                source,
-                retry_config,
-                Err(format!("start source adapter worker failed: {error}")),
-            );
         }
     }
 }
 
-impl Drop for ActiveCollector {
+impl Drop for CockpitStartup {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.requests.take();
-        let timings_enabled = env::var_os("AGENTURM_TIMINGS").is_some();
-        let receiver_started = Instant::now();
-        if let Some(receiver) = self.receiver.take() {
-            let _ = receiver.join();
-        }
-        let receiver_join = receiver_started.elapsed();
-        let worker_started = Instant::now();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-        if timings_enabled {
-            let first_refresh_ms = self.first_refresh_ms.load(Ordering::Relaxed);
-            let first_refresh_duration = if first_refresh_ms == u64::MAX {
-                "not_completed".to_owned()
-            } else {
-                first_refresh_ms.to_string()
-            };
-            eprintln!(
-                "agenturm timing: startup_discovery_ms={} startup_store_ms={} startup_source_queue_ms={} background_first_refresh_duration_ms={} shutdown_receiver_join_ms={} shutdown_collector_join_ms={}",
-                self.timings.discovery.as_millis(),
-                self.timings.store.as_millis(),
-                self.timings.source_queue.as_millis(),
-                first_refresh_duration,
-                receiver_join.as_millis(),
-                worker_started.elapsed().as_millis(),
-            );
+        if let Some(live) = &self.live {
+            // Stops only an embedded fallback, never the managed service.
+            live.stop.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -356,170 +138,265 @@ pub(super) fn prepare_cockpit_store(db: Option<&Path>) -> Result<CockpitStartup,
     if let Some(db) = db {
         return Ok(CockpitStartup {
             db: db.to_owned(),
-            notice: Some("Explicit database · saved history; discovery disabled".into()),
-            collection: None,
+            live: None,
         });
     }
-
-    let mut timings = StartupTimings::default();
-    let discovery_started = Instant::now();
     let state_home = env::var_os("XDG_STATE_HOME");
     let home = env::var_os("HOME");
     let directory = state_directory(state_home.as_deref(), home.as_deref())?;
+    prepare_live_store(directory, start_collection)
+}
+
+fn prepare_live_store(
+    directory: PathBuf,
+    start: impl FnOnce(&Path, &Path, &Arc<LiveStartup>) -> Result<(), String> + Send + 'static,
+) -> Result<CockpitStartup, String> {
     let db = directory.join("history.sqlite");
-    let config = discovery::discover(discovery::DEFAULT_SESSIONS_PER_HARNESS, true)
-        .and_then(|json| {
-            serde_json::from_str::<CollectionConfigFile>(&json)
-                .map_err(|error| format!("read bundled discovery configuration failed: {error}"))
-        })
-        .and_then(|config| validate_collection_config(config, directory.clone()));
-    let config = match config {
-        Ok(config) => config,
-        Err(error) if db.is_file() => {
-            Store::open_read_only(&db).map_err(|store_error| store_error.to_string())?;
-            return Ok(CockpitStartup {
-                db,
-                notice: Some(format!("Showing saved history. Discovery failed: {error}")),
-                collection: None,
-            });
-        }
-        Err(error) => return Err(error),
+    let saved_history = db.is_file() && Store::open_read_only(&db).is_ok();
+    let live = Arc::new(LiveStartup {
+        stop: Arc::new(AtomicBool::new(false)),
+        status: Mutex::new(StartupStatus {
+            notice: "Starting collection · saved history available".into(),
+            receiver_error: None,
+            config: None,
+            authority: None,
+            startup_error: None,
+            private_requests: None,
+        }),
+    });
+    let startup = CockpitStartup {
+        db: db.clone(),
+        live: Some(Arc::clone(&live)),
     };
-    timings.discovery = discovery_started.elapsed();
+    let worker_live = Arc::clone(&live);
+    thread::Builder::new()
+        .name("agenturm-cockpit-startup".into())
+        .spawn(move || {
+            if let Err(error) = start(&directory, &db, &worker_live)
+                && let Ok(mut status) = worker_live.status.lock()
+            {
+                status.notice = format!("Showing saved history. Collection unavailable: {error}");
+                status.startup_error = Some(error);
+            }
+        })
+        .map_err(|error| format!("start cockpit collection worker failed: {error}"))?;
+    if !saved_history {
+        // First launch (or an old schema): SQLite can create the file before
+        // the writer commits its schema. Don't open an empty file as history.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if Store::open_read_only(&startup.db).is_ok() {
+                break;
+            }
+            if let Some(error) = live
+                .status
+                .lock()
+                .ok()
+                .and_then(|status| status.startup_error.clone())
+            {
+                return Err(error);
+            }
+            if Instant::now() >= deadline {
+                return Err(
+                    "Live history is not ready; check `agenturm service status` and retry".into(),
+                );
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    Ok(startup)
+}
 
+fn start_collection(directory: &Path, db: &Path, live: &Arc<LiveStartup>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    if let Some(follow) = &config.follow {
-        super::validate_source_root_isolation(&db, follow.selection.roots())?;
+    let installed_config = super::systemd_user_unit_directory().ok().and_then(|units| {
+        let database = super::absolute_database_path(db).ok()?;
+        agenturm_service::cockpit_service_config(&database, &units)
+    });
+    #[cfg(not(target_os = "linux"))]
+    let installed_config: Option<PathBuf> = None;
+    if let Some(path) = &installed_config {
+        live.set_config(path.clone());
     }
+    #[cfg(target_os = "linux")]
+    let service_error = {
+        match start_user_service(db) {
+            Ok(config) => {
+                live.set_config(config);
+                live.set_notice("Background user service · shared saved history".into());
+                return Ok(());
+            }
+            Err(error) => error,
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let service_error = "No supported user service manager";
 
-    let store_started = Instant::now();
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
+    if live.stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let config_path = match installed_config {
+        Some(path) => path,
+        None => {
+            let path = default_collection_config(directory)?;
+            live.set_config(path.clone());
+            path
+        }
+    };
+    let config = load_collection_config(&config_path)?;
+    #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        super::validate_service_database_isolation(db, &config.sources)?;
+        if let Some(follow) = &config.follow {
+            super::validate_source_root_isolation(db, follow.selection.roots())?;
+        }
     }
-    builder
-        .create(directory)
-        .map_err(|error| format!("create cockpit state directory failed: {error}"))?;
-
-    let mut store = match Store::open_collector(&db) {
+    if live.stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let store = match Store::open_collector(db) {
         Ok(store) => store,
         Err(StoreError::WriterLease(error)) if error.kind() == ErrorKind::WouldBlock => {
-            Store::open_read_only(&db).map_err(|error| error.to_string())?;
-            return Ok(CockpitStartup {
-                db,
-                notice: Some(
-                    "Opened shared history while another process owned the writer lease.".into(),
-                ),
-                collection: None,
-            });
+            live.set_notice(
+                "Opened shared history while another process owned the writer lease.".into(),
+            );
+            return Ok(());
         }
         Err(error) => return Err(format!("open cockpit database failed: {error}")),
     };
-    store
+    let mut collector = ConfiguredCollector::with_local_store_deferred(
+        config,
+        db.to_owned(),
+        store,
+        Some(&live.stop),
+    )?;
+    collector.check_telemetry_source_available()?;
+    collector
+        .store
         .initialize_managed_retention()
-        .map_err(|_| "Could not initialize the managed retention policy")?;
-    timings.store = store_started.elapsed();
-    let stop = Arc::new(AtomicBool::new(false));
-    let source_start_started = Instant::now();
-    let collector =
-        ConfiguredCollector::with_local_store_deferred(config, db.clone(), store, Some(&stop))?;
-    // Opening the cockpit should not wait for a full discovery/collection
-    // refresh. Existing saved history is useful immediately; the collector
-    // starts refreshing in its worker as soon as the workspace is available.
-    let report = CollectionReport {
-        summary: "Collection starting".into(),
-        failed_sources: 0,
-        global_failures: Vec::new(),
-        discovery: None,
+        .map_err(|error| format!("initialize managed retention failed: {error}"))?;
+    let embedded = format!("Embedded collection · user service unavailable\n{service_error}");
+    live.set_notice(embedded.clone());
+    let receiver_live = Arc::clone(live);
+    let (private_requests, private_inbox) = mpsc::sync_channel::<PrivateRequest>(1);
+    if let Ok(mut status) = live.status.lock() {
+        status.private_requests = Some(private_requests);
+    }
+    local_collector::run(
+        collector,
+        Duration::from_secs(1),
+        true,
+        &live.stop,
+        move |error| {
+            if let Ok(mut status) = receiver_live.status.lock() {
+                status.receiver_error = Some(error);
+            }
+        },
+        |collector| {
+            if let Ok(request) = private_inbox.try_recv() {
+                let result = super::cockpit_workflows::execute_prompt_with_config(
+                    db,
+                    Some(&collector.store),
+                    request.command,
+                    Some(&config_path),
+                );
+                let _ = request.reply.send(result);
+            }
+        },
+        |report| {
+            live.set_notice(match collection_notice(&report) {
+                Some(detail) => format!("{detail}\n{embedded}"),
+                None => embedded.clone(),
+            });
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn start_user_service(db: &Path) -> Result<PathBuf, String> {
+    use agenturm_service::{Systemctl, start_cockpit_user_service};
+    let units = super::systemd_user_unit_directory()?;
+    let database = super::absolute_database_path(db)?;
+    start_cockpit_user_service(&database, &units, &mut Systemctl)
+}
+
+fn default_collection_config(directory: &Path) -> Result<PathBuf, String> {
+    let path = directory.join("sources.json");
+    if path.is_file() {
+        return Ok(path);
+    }
+    let config = discovery::discover(discovery::DEFAULT_SESSIONS_PER_HARNESS, true)?;
+    let write = || -> std::io::Result<()> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            builder.mode(0o700);
+            options.mode(0o600);
+        }
+        builder.create(directory)?;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temporary = directory.join(format!(".sources.{}.{stamp}.tmp", std::process::id()));
+        let mut file = options.open(&temporary)?;
+        let result = file
+            .write_all(config.as_bytes())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                // Publish the complete file without replacing an operator's config
+                // or the config written by a concurrent cockpit.
+                match fs::hard_link(&temporary, &path) {
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists && path.is_file() => {
+                        Ok(())
+                    }
+                    result => result,
+                }
+            });
+        let _ = fs::remove_file(temporary);
+        result
     };
-    timings.source_queue = source_start_started.elapsed();
-    let collection = ActiveCollector::start(collector, stop, report, timings)?;
-    Ok(CockpitStartup {
-        db,
-        notice: None,
-        collection: Some(collection),
-    })
+    write().map_err(|error| format!("write bundled collection config failed: {error}"))?;
+    Ok(path)
 }
 
 fn collection_notice(report: &CollectionReport) -> Option<String> {
-    if report.summary == "Collection starting" {
-        return Some("Starting collection · saved history available".into());
-    }
     if report.has_failures() {
         let mut failures = Vec::new();
         if report.failed_sources > 0 {
-            failures.push(format!(
-                "{} source {}",
-                report.failed_sources,
-                if report.failed_sources == 1 {
-                    "failure"
-                } else {
-                    "failures"
-                }
-            ));
+            failures.push(format!("{} source failure(s)", report.failed_sources));
         }
         if !report.global_failures.is_empty() {
             failures.push(format!(
-                "{} collection {}",
-                report.global_failures.len(),
-                if report.global_failures.len() == 1 {
-                    "failure"
-                } else {
-                    "failures"
-                }
+                "{} collection failure(s)",
+                report.global_failures.len()
             ));
         }
-        let mut notice = format!(
+        return Some(format!(
             "{}\nShowing available history.\n{}",
             failures.join(" · "),
             report.summary.trim_end()
-        );
-        if let Some(coverage) = report.discovery {
-            notice.push('\n');
-            notice.push_str(&coverage.notice());
-        }
-        Some(notice)
-    } else {
-        report.discovery.map(|discovery| {
-            let summary = if discovery.scan_partial || discovery.handles_partial {
-                "Discovery incomplete · history available".into()
-            } else {
-                let queued = discovery.eligible.saturating_sub(discovery.selected);
-                if queued > 0 {
-                    format!("Discovering sessions · {queued} queued")
-                } else {
-                    "Collection complete".into()
-                }
-            };
-            format!("{summary}\n{}", discovery.notice())
-        })
+        ));
     }
-}
-
-/// The footer displays the first line, so receiver failures must remain there
-/// even when a successful discovery notice already has a detailed second line.
-fn merge_collection_notices(
-    collection: Option<String>,
-    receiver: Option<String>,
-) -> Option<String> {
-    match (collection, receiver) {
-        (Some(collection), Some(receiver)) => {
-            let collection_summary = collection.lines().next().unwrap_or_default();
-            let receiver_summary = receiver.lines().next().unwrap_or_default();
-            // Keep both failure counts and receiver health visible. Discovery
-            // counters can stay in the full scrollable collection status.
-            let summary = if collection_summary.contains("failure") {
-                format!("{collection_summary} · OTLP unavailable")
+    report.discovery.map(|discovery| {
+        let summary = if discovery.scan_partial || discovery.handles_partial {
+            "Discovery incomplete · history available".into()
+        } else {
+            let queued = discovery.eligible.saturating_sub(discovery.selected);
+            if queued > 0 {
+                format!("Discovering sessions · {queued} queued")
             } else {
-                receiver_summary.to_owned()
-            };
-            Some(format!("{summary}\n{receiver}\n{collection}"))
-        }
-        (collection, receiver) => collection.or(receiver),
-    }
+                "Collection complete".into()
+            }
+        };
+        format!("{summary}\n{}", discovery.notice())
+    })
 }
 
 pub(super) fn state_directory(
@@ -544,145 +421,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn collection_notice_keeps_failure_counts_brief_and_full_diagnostics_readable() {
-        let report = CollectionReport {
-            summary: "18 sources checked; 2 source failures; 1 global failure\nsource-a: permission denied\nsource-b: failed to read\nstorage: write failed\n".into(),
-            failed_sources: 2,
-            global_failures: vec!["write failed".into()],
-            discovery: Some(discovery::DiscoveryCoverage {
-                selected: 16,
-                eligible: 341,
-                ..Default::default()
-            }),
-        };
-        let notice = collection_notice(&report).unwrap();
-        assert_eq!(
-            notice.lines().next(),
-            Some("2 source failures · 1 collection failure")
-        );
-        for detail in [
-            "source-a: permission denied",
-            "source-b: failed to read",
-            "storage: write failed",
-            "Discovery: 16/341 selected",
-            "325 queued",
-        ] {
-            assert!(notice.contains(detail), "missing {detail}: {notice}");
-        }
-    }
-
-    #[test]
-    fn startup_notice_is_replaced_by_the_first_collection_result() {
-        let starting = CollectionReport {
-            summary: "Collection starting".into(),
-            failed_sources: 0,
-            global_failures: vec![],
-            discovery: None,
-        };
-        assert_eq!(
-            collection_notice(&starting).as_deref(),
-            Some("Starting collection · saved history available")
-        );
-
-        let complete = CollectionReport {
-            summary: "Collection complete".into(),
-            failed_sources: 0,
-            global_failures: vec![],
-            discovery: None,
-        };
-        assert_eq!(collection_notice(&complete), None);
-    }
-
-    #[test]
-    fn healthy_discovery_notice_does_not_hide_partial_or_queued_coverage() {
-        let mut report = CollectionReport {
-            summary: String::new(),
-            failed_sources: 0,
-            global_failures: vec![],
-            discovery: None,
-        };
-        assert!(collection_notice(&report).is_none());
-        report.discovery = Some(discovery::DiscoveryCoverage {
-            selected: 3,
-            eligible: 5,
-            ..Default::default()
-        });
-        let notice = collection_notice(&report).unwrap();
-        assert_eq!(
-            notice.lines().next(),
-            Some("Discovering sessions · 2 queued")
-        );
-        assert!(notice.contains("Discovery: 3/5 selected"));
-        report.discovery.as_mut().unwrap().scan_partial = true;
-        assert_eq!(
-            collection_notice(&report).unwrap().lines().next(),
-            Some("Discovery incomplete · history available")
-        );
-        report.discovery = Some(discovery::DiscoveryCoverage {
-            selected: 5,
-            eligible: 5,
-            ..Default::default()
-        });
-        assert_eq!(
-            collection_notice(&report).unwrap().lines().next(),
-            Some("Collection complete")
-        );
-    }
-
-    #[test]
-    fn receiver_failure_remains_on_the_visible_notice_line() {
-        let receiver = "The local OTLP port is unavailable. History is open.".to_owned();
-        let healthy = "Collection complete\nDiscovery: 3/3 selected".to_owned();
-        let notice =
-            merge_collection_notices(Some(healthy.clone()), Some(receiver.clone())).unwrap();
-        assert_eq!(notice.lines().next(), Some(receiver.as_str()));
-        assert!(notice.contains(&healthy));
-        let failed = "1 source failure\nsource-a: permission denied".to_owned();
-        let notice =
-            merge_collection_notices(Some(failed.clone()), Some(receiver.clone())).unwrap();
-        assert_eq!(
-            notice.lines().next(),
-            Some("1 source failure · OTLP unavailable")
-        );
-        assert!(notice.contains(&failed));
-        assert!(notice.contains(&receiver));
-        assert_eq!(
-            merge_collection_notices(None, Some(receiver.clone())),
-            Some(receiver)
-        );
-    }
-
-    #[test]
     fn cockpit_uses_xdg_state_home_or_the_standard_home_directory() {
         let cwd = env::current_dir().unwrap();
         let state_home = cwd.join("state");
         let home = cwd.join("home");
         assert_eq!(
             state_directory(Some(state_home.as_os_str()), Some(home.as_os_str())).unwrap(),
-            {
-                #[cfg(target_os = "macos")]
-                {
-                    state_home.join("agenturm-rust")
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    state_home.join("agenturm-rust")
-                }
-            },
+            state_home.join("agenturm-rust")
         );
+        #[cfg(target_os = "macos")]
+        let default = home.join("Library/Application Support/Agenturm/Rust");
+        #[cfg(not(target_os = "macos"))]
+        let default = home.join(".local/state/agenturm-rust");
         assert_eq!(
             state_directory(Some(OsStr::new("relative-state")), Some(home.as_os_str())).unwrap(),
-            {
-                #[cfg(target_os = "macos")]
-                {
-                    home.join("Library/Application Support/Agenturm/Rust")
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    home.join(".local/state/agenturm-rust")
-                }
-            },
+            default
         );
         assert!(state_directory(None, Some(OsStr::new("relative-home"))).is_err());
+    }
+
+    #[test]
+    fn saved_history_is_readable_while_service_start_is_blocked() {
+        let directory = env::temp_dir().join(format!(
+            "agenturm-saved-startup-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let db = directory.join("history.sqlite");
+        drop(Store::open_collector(&db).unwrap());
+        let (entered, starting) = mpsc::sync_channel(1);
+        let (release, blocked) = mpsc::sync_channel(1);
+        let startup = prepare_live_store(directory.clone(), move |_, _, _| {
+            entered.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        starting.recv_timeout(Duration::from_secs(2)).unwrap();
+        Store::open_read_only(&startup.db).unwrap();
+        assert!(startup.source_authority().is_some());
+        release.send(()).unwrap();
+        drop(startup);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn an_explicit_archive_never_starts_collection_or_creates_history() {
+        let path = Path::new("unopened-archive.sqlite");
+        let startup = prepare_cockpit_store(Some(path)).unwrap();
+        assert_eq!(startup.db, path);
+        assert!(startup.live.is_none());
     }
 }

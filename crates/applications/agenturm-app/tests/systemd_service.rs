@@ -51,6 +51,7 @@ fn cli_installs_reports_and_uninstalls_the_user_unit() {
             .args(arguments)
             .env("PATH", &path)
             .env("XDG_CONFIG_HOME", &config_home)
+            .env("AGENTURM_OTLP_PORT", "24318")
             .env("AGENTURM_SYSTEMCTL_LOG", &systemctl_log)
             .output()
             .expect("run Agenturm service command")
@@ -74,6 +75,7 @@ fn cli_installs_reports_and_uninstalls_the_user_unit() {
         .join("agenturm-collector.service");
     let unit_contents = fs::read_to_string(&unit).expect("read installed unit");
     assert!(unit_contents.contains("--watch --interval-ms 2000"));
+    assert!(unit_contents.contains("Environment=AGENTURM_OTLP_PORT=24318"));
     assert!(unit_contents.contains(database.to_str().unwrap()));
     assert_eq!(
         fs::metadata(&unit).unwrap().permissions().mode() & 0o777,

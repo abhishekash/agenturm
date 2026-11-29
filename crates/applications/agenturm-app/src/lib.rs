@@ -25,6 +25,7 @@ mod handoff_export;
 mod host_cli;
 mod inspector_activity;
 mod investigate_cli;
+mod local_collector;
 mod mcp_inventory;
 mod metric_history;
 mod native_session_context;
@@ -1034,6 +1035,7 @@ fn execute_systemd_service(action: &ServiceCommand) -> Result<String, String> {
                 collection_config: config,
                 database,
                 interval_ms: *interval_ms,
+                otlp_port: trace_receiver::collector_port()?,
             };
             let path = install_user_service(&spec, &unit_directory, &mut manager)?;
             Ok(format!(
@@ -3469,7 +3471,27 @@ pub fn execute_watch(
     let stop = Arc::new(AtomicBool::new(false));
     let _signals = WatchSignalRegistrations::new(Arc::clone(&stop))?;
     let collector = ConfiguredCollector::open_with_stop(options, Some(&stop))?;
-    watch_collector(collector, interval, &stop)
+    // Only the generated service enables this endpoint. Standalone watches
+    // keep their existing listener-free behavior and retention configuration.
+    if std::env::var_os("AGENTURM_COLLECTOR_OTLP").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return watch_collector(collector, interval, &stop);
+    }
+    collector.check_telemetry_source_available()?;
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+    local_collector::run(
+        collector,
+        interval,
+        false,
+        &stop,
+        |error| eprintln!("Local OTLP receiver unavailable: {error}"),
+        |_| {},
+        |report| {
+            writeln!(output, "{}", report.summary.trim_end())
+                .and_then(|()| output.flush())
+                .map_err(|error| format!("write collection report failed: {error}"))
+        },
+    )
 }
 
 fn watch_collector<S: ObservationStore>(
@@ -3571,7 +3593,6 @@ pub struct ConfiguredCollector<S = Store> {
     defer_source_start: bool,
     plugin_host: PathBuf,
     follow: Option<FollowSources>,
-    authorized_sources: Vec<discovery::AuthorizedSource>,
     database: PathBuf,
     #[cfg(target_os = "linux")]
     validate_local_database: bool,
@@ -3596,6 +3617,13 @@ impl content_preview::ContentSourceConfig for ConfiguredCollector {
 }
 
 impl ConfiguredCollector {
+    fn check_telemetry_source_available(&self) -> Result<(), String> {
+        if self.source_ids.iter().any(|id| id.as_str() == "otlp.local") {
+            return Err("The collector reserves the otlp.local source ID for telemetry".into());
+        }
+        Ok(())
+    }
+
     pub fn open(options: &ConfiguredCollectOptions) -> Result<Self, String> {
         Self::open_with_stop(options, None)
     }
@@ -3683,7 +3711,6 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             defer_source_start,
             plugin_host: config.plugin_host,
             follow: config.follow,
-            authorized_sources: Vec::new(),
             database,
             #[cfg(target_os = "linux")]
             validate_local_database: true,
@@ -3703,7 +3730,6 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
         let source_id = ExtensionId::parse(source.source_id.clone())
             .map_err(|error| format!("invalid source ID: {error}"))?;
         self.source_ids.push(source_id.clone());
-        self.authorized_sources.push(authorized_source(&source));
         if self
             .stop_flag
             .as_ref()
@@ -3767,7 +3793,6 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             validate_source_root_isolation(&self.database, follow.selection.roots())?;
         }
         let selected = follow.resolve()?;
-        let authorized = selected.iter().map(authorized_source).collect();
         let selected_ids = selected
             .iter()
             .map(|source| source.source_id.as_str())
@@ -3791,19 +3816,7 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
                 self.add_source(source, self.defer_source_start)?;
             }
         }
-        self.authorized_sources = authorized;
         Ok(())
-    }
-
-    fn source_authority(&self) -> discovery::SourceAuthority {
-        discovery::SourceAuthority {
-            follow: self.follow.as_ref().map(|follow| follow.selection.clone()),
-            sources: self.authorized_sources.clone(),
-            codex_home: self
-                .follow
-                .as_ref()
-                .and_then(|follow| follow.selection.codex_home()),
-        }
     }
 
     pub fn refresh(&mut self) -> CollectionReport {
@@ -3950,7 +3963,8 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             .collect()
     }
 
-    pub(crate) fn source_start_in_flight(&self) -> bool {
+    #[cfg(test)]
+    fn source_start_in_flight(&self) -> bool {
         !self.starting_sources.is_empty()
     }
 
@@ -4146,6 +4160,13 @@ fn build_collection_report_with_discovery(
 }
 
 fn load_collection_config(path: &std::path::Path) -> Result<ValidatedCollectionConfig, String> {
+    load_collection_config_mode(path, true)
+}
+
+fn load_collection_config_mode(
+    path: &std::path::Path,
+    select_follow_members: bool,
+) -> Result<ValidatedCollectionConfig, String> {
     let file =
         File::open(path).map_err(|error| format!("open collection config failed: {error}"))?;
     let mut bytes = Vec::new();
@@ -4163,12 +4184,13 @@ fn load_collection_config(path: &std::path::Path) -> Result<ValidatedCollectionC
         .unwrap_or(std::path::Path::new("."));
     let base = std::path::absolute(base)
         .map_err(|error| format!("resolve collection config directory failed: {error}"))?;
-    validate_collection_config(config, base)
+    validate_collection_config(config, base, select_follow_members)
 }
 
 fn validate_collection_config(
     mut config: CollectionConfigFile,
     base: PathBuf,
+    select_follow_members: bool,
 ) -> Result<ValidatedCollectionConfig, String> {
     if !matches!(config.version, 1 | 2) {
         return Err("unsupported collection config version".into());
@@ -4264,7 +4286,12 @@ fn validate_collection_config(
                 capacity: MAX_CONFIGURED_SOURCES - usize::from(host_capture.is_some()),
                 coverage: discovery::DiscoveryCoverage::default(),
             };
-            (follow.resolve()?, Some(follow))
+            let sources = if select_follow_members {
+                follow.resolve()?
+            } else {
+                Vec::new()
+            };
+            (sources, Some(follow))
         }
         None => (
             resolve_collection_sources(config.sources, config.version, &catalog, &base)?,
@@ -4689,14 +4716,6 @@ impl FollowSources {
         let sources = resolve_collection_sources(inputs, 2, &self.catalog, &self.base)?;
         self.coverage = coverage;
         Ok(sources)
-    }
-}
-
-fn authorized_source(source: &ConfiguredSource) -> discovery::AuthorizedSource {
-    discovery::AuthorizedSource {
-        source_id: source.source_id.clone(),
-        plugin_id: source.plugin_id.clone(),
-        source_root: source.source_root.clone(),
     }
 }
 
@@ -6332,7 +6351,7 @@ mod tests {
     fn host_only_collection_validates_explicit_v2_capture_and_interval() {
         let parse = |config: &str| {
             let config = serde_json::from_str(config).unwrap();
-            validate_collection_config(config, std::env::current_dir().unwrap())
+            validate_collection_config(config, std::env::current_dir().unwrap(), true)
         };
         let config =
             parse(r#"{"version":2,"host":{"source_id":"host.workstation","interval_ms":1000}}"#)

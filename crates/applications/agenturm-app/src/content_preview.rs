@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "Usage: agenturm content binding|grant|revoke --kind pi.mcp_payload|codex.mcp_payload|claude.mcp_payload|...\n       agenturm content preview --kind pi.mcp_payload|codex.mcp_payload|claude.mcp_payload --db <path> --config <path> --source-id <id> --session-id <id> --turn-id <id> --operation-id <id> --event-id <id> --revision <revision>";
 
-/// The configuration that supplied the local source. The live cockpit uses
-/// its collector; explicit histories reload their configured source file.
+/// The configuration that supplied the local source, resolved independently
+/// of the writer's source selection and ingestion queue.
 pub trait ContentSourceConfig {
     #[cfg(target_os = "linux")]
     fn resolve_content_source(
@@ -29,7 +29,7 @@ impl ContentSourceConfig for Path {
         &self,
         id: &ExtensionId,
     ) -> Result<agenturm_content::ResolvedSource, String> {
-        crate::load_collection_config(self)?.content_source(id)
+        crate::load_collection_config_mode(self, false)?.content_source(id)
     }
 }
 
@@ -224,7 +224,7 @@ pub(crate) fn list_user_prompts(
     let store = if let Some(writer) = writer {
         writer
     } else {
-        opened = linux::open_store(db)?;
+        opened = Store::open_read_only(db).map_err(|error| error.to_string())?;
         &opened
     };
     agenturm_content::list_for_worker(store, &linux::resolver(config), source, session, worker)
@@ -294,7 +294,7 @@ pub(super) fn reveal_user_prompt(
         let writer = if let Some(writer) = writer {
             writer
         } else {
-            owned = linux::open_store(db)?;
+            owned = Store::open_read_only(db).map_err(|error| error.to_string())?;
             &owned
         };
         agenturm_content::reveal_selected_prompt(

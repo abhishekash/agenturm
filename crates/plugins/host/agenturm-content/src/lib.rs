@@ -344,7 +344,7 @@ pub fn list_for_worker(
         return Err("invalid selected worker ID".into());
     }
     store
-        .with_user_content_fence(|store| {
+        .with_local_prompt_snapshot(|store| {
             let mut source = BoundSource::open(resolver, source_id)?;
             let evidence = store
                 .current_user_text_references(&source.scope, session_id, worker_id)
@@ -417,11 +417,13 @@ pub fn reveal_selected_prompt(
     selection: PromptSelection<'_>,
     output: &mut dyn Write,
 ) -> Result<(), String> {
-    // Prove the exact retained row while writes are serialized, then release
-    // the store fence before invoking a potentially blocking output sink.
-    let text = with_selected_prompt(writer, resolver, source_id, selection, |prompt| {
-        prompt.text.clone()
-    })?;
+    // Prove the exact retained row in one committed snapshot. Release it
+    // before invoking a potentially blocking output sink.
+    let text = writer
+        .with_local_prompt_snapshot(|store| {
+            verified_prompt(store, resolver, source_id, selection).map(|prompt| prompt.text)
+        })
+        .map_err(|error| error.to_string())??;
     // JSON escaping keeps controls out of terminal output. The source
     // validator has already removed C1 and Unicode direction controls.
     let mut line = serde_json::to_vec(&text).map_err(|_| "cannot encode user-text preview")?;

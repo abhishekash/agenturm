@@ -1657,6 +1657,21 @@ impl Store {
         self.commit_batch_inner(
             batch,
             None,
+            false,
+            None,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    /// Push producers don't advance through a native source cursor. If every
+    /// event was already admitted, keep the latest cursor and receipt instead
+    /// of moving them back when an older export is retried.
+    pub fn commit_push_export(&mut self, batch: &ObservationBatch) -> Result<CommitOutcome> {
+        self.commit_batch_inner(
+            batch,
+            None,
+            true,
             None,
             #[cfg(test)]
             None,
@@ -1673,6 +1688,7 @@ impl Store {
         self.commit_batch_inner(
             batch,
             Some(telemetry_payload::Admission::Spans(binding, payloads)),
+            false,
             None,
             #[cfg(test)]
             None,
@@ -1689,6 +1705,7 @@ impl Store {
         self.commit_batch_inner(
             batch,
             Some(telemetry_payload::Admission::Logs(binding, records)),
+            false,
             None,
             #[cfg(test)]
             None,
@@ -1699,6 +1716,7 @@ impl Store {
         &mut self,
         batch: &ObservationBatch,
         telemetry: Option<telemetry_payload::Admission<'_>>,
+        skip_duplicate_push: bool,
         fail_after_insert: Option<usize>,
         #[cfg(test)] before_commit: Option<fn()>,
     ) -> Result<CommitOutcome> {
@@ -1762,6 +1780,7 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?;
         let mut inserted = 0;
+        let mut admitted_new_event = false;
         let mut session_deltas = BTreeMap::<&str, session_catalog::backfill::Delta>::new();
         #[cfg(test)]
         let maintain_catalog = !session_catalog::tests::legacy_catalog();
@@ -1792,6 +1811,7 @@ impl Store {
             if validating_telemetry_replay {
                 return Err(StoreError::RequestConflict);
             }
+            admitted_new_event = true;
             let timestamp = i64::try_from(observation.observed_at_unix_ns)
                 .map_err(|_| StoreError::Invalid("timestamp exceeds SQLite INTEGER"))?;
             let retained = retention::observation_age_time(observation, timestamp, admitted_at)
@@ -1837,7 +1857,7 @@ impl Store {
                 return Err(StoreError::InjectedFailure);
             }
         }
-        if validating_telemetry_replay {
+        if validating_telemetry_replay || (skip_duplicate_push && !admitted_new_event) {
             return Ok(CommitOutcome::Replay);
         }
         drop((prior_event_digest, insert_retired, insert_observation));
@@ -6037,7 +6057,7 @@ mod tests {
             ],
         );
         assert!(matches!(
-            store.commit_batch_inner(&input, None, Some(1), None),
+            store.commit_batch_inner(&input, None, false, Some(1), None),
             Err(StoreError::InjectedFailure)
         ));
         assert!(store.observations().unwrap().is_empty());
@@ -6084,6 +6104,7 @@ mod tests {
                 .commit_batch_inner(
                     &input,
                     None,
+                    false,
                     None,
                     Some(|| {
                         fs::write(std::env::var_os(CHILD_MARKER).unwrap(), b"ready").unwrap();

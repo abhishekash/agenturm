@@ -485,9 +485,23 @@ impl Store {
         Ok(response)
     }
 
+    /// Pins one committed snapshot for grant-free local prompt proof. A
+    /// read-only cockpit must not take the writer lease or block admissions
+    /// while reading native prompt bytes. Writable callers retain their
+    /// existing writer fence; private grant consumers must use that fence.
+    pub fn with_local_prompt_snapshot<T>(&self, read: impl FnOnce(&Self) -> T) -> Result<T> {
+        if !self.connection.is_readonly("main")? {
+            return self.with_user_content_fence(read);
+        }
+        let snapshot = self.connection.unchecked_transaction()?;
+        let response = read(self);
+        snapshot.rollback()?;
+        Ok(response)
+    }
+
     /// Selects a retained observation and its admission proof. Older rows
     /// require their own receipt proof. Legacy rows can use the latest
-    /// commit only. The caller holds storage's writer fence through use.
+    /// commit only. Call inside a local prompt snapshot through verification.
     pub fn current_user_text_evidence(
         &self,
         scope: &ContentGrantScope,
@@ -616,7 +630,9 @@ impl Store {
         worker_id: Option<&str>,
         revision: Option<u32>,
     ) -> Result<Vec<(String, UserTextEvidence)>> {
-        self.verify_content_writer()?;
+        if !self.connection.is_readonly("main")? {
+            self.verify_content_writer()?;
+        }
         if matches!(
             scope.kind,
             ContentKind::PiEditDetail
@@ -645,7 +661,7 @@ impl Store {
         let version = self
             .connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-        if version != SCHEMA_VERSION {
+        if !(28..=SCHEMA_VERSION).contains(&version) {
             return Err(StoreError::UnsupportedSchema(version));
         }
         let opencode = scope.kind == ContentKind::OpenCodeUserText;

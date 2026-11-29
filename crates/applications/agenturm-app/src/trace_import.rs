@@ -207,6 +207,25 @@ pub(super) fn commit_with_store(
     }
 }
 
+pub(super) fn commit_collector_export(
+    store: &mut Store,
+    source_id: &ExtensionId,
+    observations: &[Observation],
+) -> Result<(), String> {
+    let next = import_cursor(observations)?;
+    let prior = admission_cursor(store, source_id)?;
+    let batch = ObservationBatch::from_observations(
+        source_id.as_str(),
+        prior.as_deref(),
+        &next,
+        observations,
+    )?;
+    store
+        .commit_push_export(&batch)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 pub(super) fn prepare_payload_batch(
     store: &impl ObservationStore,
     binding: &TelemetryBinding,

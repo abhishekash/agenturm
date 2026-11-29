@@ -354,6 +354,16 @@ fn version_two_catalog_runs_a_pinned_real_pi_process() {
 }
 
 #[cfg(unix)]
+fn fixture_otlp_port() -> String {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string()
+}
+
+#[cfg(unix)]
 #[test]
 fn configured_watch_retries_startup_failure_and_shuts_down_on_interrupt() {
     let (Ok(plugin_host), Ok(pi_adapter)) = (
@@ -399,6 +409,7 @@ fn configured_watch_retries_startup_failure_and_shuts_down_on_interrupt() {
             "--interval-ms",
             "100",
         ])
+        .env("AGENTURM_OTLP_PORT", fixture_otlp_port())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -539,6 +550,7 @@ fn configured_watch_exits_cleanly_on_terminate_between_cycles() {
             "--interval-ms",
             "1000",
         ])
+        .env("AGENTURM_OTLP_PORT", fixture_otlp_port())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
