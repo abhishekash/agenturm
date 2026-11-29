@@ -10,6 +10,14 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
+#[path = "support/cockpit_pty.rs"]
+mod cockpit_pty;
+
+#[cfg(target_os = "linux")]
+#[path = "configured_collection/cockpit.rs"]
+mod configured_cockpit;
+
 #[cfg(unix)]
 #[path = "fixtures/crash_recovery.rs"]
 mod crash_recovery;

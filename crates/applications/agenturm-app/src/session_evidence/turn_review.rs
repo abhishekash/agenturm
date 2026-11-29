@@ -64,7 +64,9 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
                     .sum();
                 edits.push((row.observed_at_unix_ns, count));
             }
-            ObservationKind::Lifecycle { .. } if turn_end(row).is_some() => terminal = Some(index),
+            ObservationKind::Lifecycle { .. } if turn_end(row).is_some() => {
+                terminal = turn_end(row).map(|(_, state, _)| (index, state));
+            }
             ObservationKind::PullRequestRaised { .. }
             | ObservationKind::Tool { .. }
             | ObservationKind::McpCall { .. } => {}
@@ -106,6 +108,17 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
     } else {
         format!("{} · no check recorded", changes(&edits))
     };
+    if let Some((_, state)) = terminal {
+        let prefix = match state {
+            "failed" => Some("Turn failed"),
+            "interrupted" => Some("Turn interrupted"),
+            "completed" if latest_check.is_none() && edits.is_empty() => Some("Turn completed"),
+            _ => None,
+        };
+        if let Some(prefix) = prefix {
+            summary = format!("{prefix} · {summary}");
+        }
+    }
     if remaining_failures != 0 {
         let noun = if remaining_failures == 1 {
             "check"
@@ -122,7 +135,7 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
     } else {
         latest_edit.max(latest_check.map(|(index, _, _)| index))
     }
-    .or(terminal)
+    .or(terminal.map(|(index, _)| index))
     .or_else(|| entries.len().checked_sub(1));
 
     Review {

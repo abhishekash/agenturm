@@ -150,7 +150,10 @@ fn correction_wins_before_ordering_and_a_later_pass_covers_the_edit() {
 fn terminal_outcome_is_not_a_check_and_partial_coverage_is_visible() {
     let end = completed(2);
     let review = project(&[&end], true);
-    assert_eq!(review.summary, "No check recorded · partial evidence");
+    assert_eq!(
+        review.summary,
+        "Turn completed · No check recorded · partial evidence"
+    );
     assert_eq!(selected(&review).label, "completed");
     let review = project(&[], false);
     assert_eq!(review.summary, "No check recorded");

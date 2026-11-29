@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+#[path = "support/cockpit_pty.rs"]
+mod cockpit_pty;
+
 #[test]
 fn attention_cli_reopens_seen_state_and_watches_only_changes() {
     let scratch = Scratch::new();
@@ -539,6 +543,51 @@ mod observability_demo {
             );
         }
 
+        #[cfg(unix)]
+        fn retry(&self, store: &mut Store) -> Observation {
+            let retry = request(
+                &self.invoice,
+                1040,
+                1041,
+                self.at + 6,
+                NativeRequestKind::Approval,
+            );
+            commit(
+                store,
+                &self.invoice,
+                1043,
+                &[
+                    self.invoice.lifecycle(1042, self.at + 5, "paused", None),
+                    retry.clone(),
+                ],
+            );
+            retry
+        }
+
+        #[cfg(unix)]
+        fn deny_retry(&self, store: &mut Store, retry: &Observation) {
+            let ObservationKind::NativeRequest(request) = &retry.kind else {
+                unreachable!()
+            };
+            let mut decision = self.invoice.event(
+                1050,
+                self.at + 7,
+                ObservationKind::PermissionDecision(PermissionDecision {
+                    request_id: Some(request.request_id.clone()),
+                    decision: PermissionDecisionKind::Denied,
+                    capability: "shell".into(),
+                    target: COMMAND.into(),
+                    scope: PermissionScope::Once,
+                    origin: PermissionOrigin::User,
+                }),
+            );
+            decision
+                .identity
+                .operation_id
+                .clone_from(&retry.identity.operation_id);
+            commit(store, &self.invoice, 1051, &[decision]);
+        }
+
         fn exit_zero_and_end(&mut self, store: &mut Store) {
             let mut result = self.invoice.event(
                 1030,
@@ -595,7 +644,9 @@ mod observability_demo {
 
     fn setup(scenario: Scenario) -> (Scratch, PathBuf, Store, Demo) {
         let scratch = Scratch::new();
-        let database = scratch.0.join("observability.sqlite");
+        // Seed the same history that a no-argument, live cockpit will open.
+        let database = scratch.0.join(".local/state/agenturm-rust/history.sqlite");
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
         let mut store = Store::open(&database).unwrap();
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -705,6 +756,443 @@ mod observability_demo {
             snapshot(&database, &["watch", "--once"])["pending"],
             json!([kiro_pending])
         );
+    }
+
+    #[cfg(unix)]
+    const HANDOFF: &[&str] = &[
+        "locate terminal",
+        "copy resume",
+        "Open Invoice rounding in",
+        "Open Changelog in",
+        "Verified terminal located",
+        "No terminal could be verified",
+        "Resume command copied",
+    ];
+
+    #[cfg(unix)]
+    fn open_cockpit_home(scratch: &Scratch) -> crate::cockpit_pty::Cockpit {
+        let mut cockpit = crate::cockpit_pty::Cockpit::launch(
+            env!("CARGO_BIN_EXE_agenturm"),
+            &scratch.0,
+            None,
+            60,
+            18,
+        );
+        cockpit.wait(
+            &["Agenturm command center", "[1 Agents]", "Invoice rounding"],
+            &["Needs you"],
+        );
+        cockpit.key(":");
+        cockpit.key("Home");
+        cockpit.wait(&["Open requests, recent results"], &[]);
+        cockpit.key("\r");
+        cockpit
+    }
+
+    #[cfg(unix)]
+    fn exact_attention(database: &Path, expected: &[(&Observation, &str)]) {
+        let status = snapshot(database, &["status"]);
+        assert_eq!(snapshot(database, &["watch", "--once"]), status);
+        assert_eq!(status["partial"], false, "{status}");
+        let pending = status["pending"].as_array().unwrap();
+        assert_eq!(pending.len(), expected.len(), "{status}");
+        for (event, reason) in expected {
+            let row = json!({
+                "source_id": event.harness_id.as_str(),
+                "session_id": event.identity.session_id,
+                "worker_id": event.identity.worker_id,
+                "turn_id": event.identity.turn_id,
+                "event_id": event.event_id,
+                "revision": event.revision,
+                "observed_at_unix_ns": event.observed_at_unix_ns.to_string(),
+                "reason_code": reason,
+                "seen": false,
+            });
+            assert!(pending.contains(&row), "missing {row} in {status}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn worker_request(demo: &Demo, store: &Store) -> Observation {
+        demo.changelog
+            .turn(store)
+            .into_iter()
+            .find(|event| {
+                matches!(&event.kind, ObservationKind::NativeRequest(request)
+                if request.request_kind == NativeRequestKind::UserInput)
+            })
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "real cockpit PTY; set AGENTURM_TEST_PYTHON to a Python 3 interpreter with pyte"]
+    fn attention_demo_release_story_through_cockpit() {
+        let (scratch, database, mut store, mut demo) = setup(Scenario::Full);
+        let input = worker_request(&demo, &store);
+        let worker = (&input, "native_user_input_request");
+        exact_attention(
+            &database,
+            &[(&demo.approval, "native_approval_request"), worker],
+        );
+
+        let mut cockpit = open_cockpit_home(&scratch);
+        let home = cockpit.wait(
+            &[
+                "Needs you",
+                "Invoice rounding",
+                "Input requested",
+                "Changelog",
+                "For review",
+                "edit recorded after the test passed",
+                "Route cleanup",
+                "Working",
+                "Install guide",
+            ],
+            &[CODEX, "Selected request"],
+        );
+        let mut rows = home.lines();
+        assert!(rows.next().unwrap().ends_with("Live"), "{home}");
+        assert_eq!(rows.next().unwrap(), "Needs you", "{home}");
+        assert!(
+            rows.next().unwrap().starts_with("› Approval requested"),
+            "{home}"
+        );
+        assert!(rows.next().unwrap().contains("Invoice rounding"), "{home}");
+
+        cockpit.key("\r");
+        cockpit.wait(
+            &[
+                "Agenturm / Request",
+                "Invoice rounding",
+                "Awaiting response",
+                "g permission history",
+            ],
+            HANDOFF,
+        );
+        // The bundled source is not configured and the HOME contains no native
+        // content or terminal bindings. Only the fixture writer answers it.
+        cockpit.key("l");
+        cockpit.wait(&["Awaiting response"], HANDOFF);
+        demo.allow_once_and_resume(&mut store);
+        cockpit.wait(
+            &["Invoice rounding", "Working · request closed"],
+            &["Awaiting response"],
+        );
+        exact_attention(&database, &[worker]);
+        cockpit.key("g");
+        cockpit.wait(
+            &[
+                "Permission history",
+                "Invoice rounding",
+                "Request observed",
+                "Allowed",
+                "unknown",
+            ],
+            &["Execution succeeded"],
+        );
+        cockpit.key("j");
+        let selected = cockpit.wait(&["› Decision"], &["Execution succeeded"]);
+        assert!(
+            selected
+                .lines()
+                .any(|line| line.starts_with("› Decision") && line.ends_with("Allowed")),
+            "{selected}"
+        );
+
+        // Keep the selection live while the writer commits an actual outcome.
+        demo.exit_zero_and_end(&mut store);
+        let updated = cockpit.wait(&["› Decision", "Execution succeeded"], &[]);
+        assert!(
+            updated
+                .lines()
+                .any(|line| line.starts_with("› Decision") && line.ends_with("Allowed")),
+            "{updated}"
+        );
+        exact_attention(&database, &[worker]);
+        cockpit.resize(120, 32);
+        let wide_footer = format!("{} ↑↓ select · Enter event", "\n".repeat(20));
+        let wide = cockpit.wait(&["› Decision", "Execution succeeded", &wide_footer], &[]);
+        assert!(
+            wide.lines()
+                .nth(31)
+                .unwrap_or_default()
+                .contains("Enter event"),
+            "{wide}"
+        );
+        cockpit.key("\r");
+        let decision_fields = [
+            "Permission event · pinned",
+            "Invoice rounding",
+            "Allowed",
+            "Scope · once",
+            "Origin · User",
+            COMMAND,
+            "Exact request link recorded",
+        ];
+        let decision = cockpit.wait(&decision_fields, &["Execution succeeded"]);
+        cockpit.key("\x1b");
+        cockpit.wait(
+            &["Permission history", "› Decision"],
+            &["Permission event · pinned"],
+        );
+        cockpit.key("j");
+        cockpit.wait(&["› Outcome", "Execution succeeded"], &["› Decision"]);
+        cockpit.key("\r");
+        let outcome_fields = [
+            "Permission event · pinned",
+            "Invoice rounding",
+            "Execution succeeded",
+            "Exact request link recorded",
+            "Exact decision link recorded",
+        ];
+        let outcome = cockpit.wait(&outcome_fields, &["Tool call denied"]);
+        cockpit.key("\x1b");
+        cockpit.wait(
+            &["Permission history", "› Outcome"],
+            &["Permission event · pinned"],
+        );
+        cockpit.key("\x1b");
+        cockpit.wait(
+            &[
+                "Agenturm / Request",
+                "Invoice rounding",
+                "For review · request closed",
+            ],
+            &[],
+        );
+        cockpit.key("\x1b");
+        let home = cockpit.wait(
+            &[
+                "For review",
+                "Selected review",
+                "Invoice rounding",
+                "No check recorded",
+            ],
+            &["Agenturm / Request"],
+        );
+        let mut lines = home.lines();
+        assert!(
+            lines.any(|line| line.starts_with('›') && line.contains("No check recorded")),
+            "{home}"
+        );
+        assert!(
+            lines
+                .next()
+                .unwrap_or_default()
+                .split('│')
+                .next()
+                .unwrap()
+                .contains("Invoice rounding"),
+            "{home}"
+        );
+        cockpit.key("\r");
+        cockpit.wait(
+            &["Review · exact turn", "Invoice rounding", "Enter evidence"],
+            &["Needs you"],
+        );
+        cockpit.key("g");
+        cockpit.wait(
+            &[
+                "Permission history",
+                "Invoice rounding",
+                "Execution succeeded",
+            ],
+            &[],
+        );
+        cockpit.key("j");
+        cockpit.wait(&["› Decision"], &[]);
+        cockpit.key("\r");
+        assert_eq!(
+            cockpit.wait(&decision_fields, &["Execution succeeded"]),
+            decision
+        );
+        cockpit.key("\x1b");
+        cockpit.wait(
+            &["Permission history", "› Decision"],
+            &["Permission event · pinned"],
+        );
+        cockpit.key("j");
+        cockpit.wait(&["› Outcome", "Execution succeeded"], &[]);
+        cockpit.key("\r");
+        assert_eq!(
+            cockpit.wait(&outcome_fields, &["Tool call denied"]),
+            outcome
+        );
+        cockpit.key("\x1b");
+        cockpit.wait(
+            &["Permission history", "› Outcome"],
+            &["Permission event · pinned"],
+        );
+        cockpit.key("\x1b");
+        cockpit.wait(
+            &["Invoice rounding", "Enter evidence"],
+            &["Permission history"],
+        );
+        cockpit.key("\x1b");
+        cockpit.wait(&["Selected review", "Needs you", "Input requested"], &[]);
+
+        // The verified-empty state must not be inferred merely from closing one request.
+        commit(
+            &mut store,
+            &demo.changelog,
+            2020,
+            &[demo
+                .changelog
+                .lifecycle(2021, demo.at + 5, "completed", None)],
+        );
+        cockpit.wait(
+            &["No open requests", "For review", "Install guide"],
+            &["Needs you", "Input requested", "Request history incomplete"],
+        );
+        exact_attention(&database, &[]);
+        cockpit.key("q");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "real cockpit PTY; set AGENTURM_TEST_PYTHON to a Python 3 interpreter with pyte"]
+    fn attention_demo_degraded_story_through_cockpit() {
+        let (scratch, database, store, demo) = setup(Scenario::MetadataOnly);
+        // An unreadable live configuration must not hide saved requests or
+        // create a handoff merely because a recorded source is recognizable.
+        std::fs::write(database.with_file_name("live-sources.json"), b"not JSON").unwrap();
+        let input = worker_request(&demo, &store);
+        let worker = (&input, "native_user_input_request");
+        let mut cockpit = open_cockpit_home(&scratch);
+        cockpit.wait(
+            &[
+                "Needs you",
+                "Invoice rounding",
+                "Changelog",
+                "Collection unavailable",
+            ],
+            &[COMMAND, "No open requests"],
+        );
+        exact_attention(
+            &database,
+            &[(&demo.approval, "native_approval_request"), worker],
+        );
+        cockpit.key("\r");
+        cockpit.wait(
+            &[
+                "Agenturm / Request",
+                "Invoice rounding",
+                "Awaiting response",
+            ],
+            &[COMMAND],
+        );
+        cockpit.key("g");
+        cockpit.wait(
+            &[
+                "Permission history",
+                "Request observed",
+                "Allowed now: unknown",
+            ],
+            &["Decision", "Outcome", COMMAND],
+        );
+        cockpit.key("\r");
+        cockpit.wait(
+            &[
+                "Permission event · pinned",
+                "Recorded metadata only",
+                "Request · Approval",
+            ],
+            &["Exact decision link recorded", COMMAND],
+        );
+        cockpit.key("\x1b");
+        cockpit.wait(
+            &["Permission history", "› Request"],
+            &["Permission event · pinned"],
+        );
+        cockpit.key("\x1b");
+        cockpit.wait(&["Agenturm / Request", "Awaiting response"], &[]);
+        cockpit.key("\x1b");
+        cockpit.wait(&["Needs you", "› Approval requested"], &[]);
+        cockpit.key("j");
+        cockpit.wait(&["› Input requested"], &[]);
+        cockpit.key("\r");
+        cockpit.wait(
+            &[
+                "Agenturm / Request",
+                "Release notes › Changelog",
+                "Input requested",
+                "Awaiting response",
+            ],
+            HANDOFF,
+        );
+        cockpit.key("l");
+        cockpit.wait(&["Release notes › Changelog", "Awaiting response"], HANDOFF);
+        cockpit.key("g");
+        cockpit.wait(
+            &[
+                "Permission history",
+                "Release notes › Changelog",
+                "Request observed",
+            ],
+            &["Decision", "Outcome"],
+        );
+        cockpit.key("\r");
+        cockpit.wait(&["Permission event · pinned", "Request · User input"], &[]);
+        cockpit.key("q");
+        drop(cockpit);
+
+        // A later retry in the *same* turn must not borrow the first attempt's
+        // successful outcome or decision, even though the command is identical.
+        let (scratch, database, mut store, mut demo) = setup(Scenario::Full);
+        let input = worker_request(&demo, &store);
+        let worker = (&input, "native_user_input_request");
+        demo.allow_once_and_resume(&mut store);
+        demo.exit_zero_and_end(&mut store);
+        let retry = demo.retry(&mut store);
+        exact_attention(&database, &[(&retry, "native_approval_request"), worker]);
+        let mut cockpit = open_cockpit_home(&scratch);
+        cockpit.wait(&["Needs you", "Invoice rounding", "Changelog"], &[]);
+        // The older Kiro request is first now; select the invoice retry.
+        cockpit.key("j");
+        let home = cockpit.wait(&["› Approval requested"], &[]);
+        assert!(
+            home.lines()
+                .skip_while(|line| !line.starts_with("› Approval requested"))
+                .nth(1)
+                .unwrap()
+                .contains("Invoice rounding"),
+            "{home}"
+        );
+        cockpit.key("\r");
+        cockpit.wait(
+            &[
+                "Agenturm / Request",
+                "Invoice rounding",
+                "Awaiting response",
+            ],
+            HANDOFF,
+        );
+        cockpit.key("g");
+        cockpit.wait(
+            &["Permission history", "Request observed"],
+            &["Decision", "Execution succeeded"],
+        );
+        demo.deny_retry(&mut store, &retry);
+        cockpit.wait(
+            &["Permission history", "Denied", "Allowed now: unknown"],
+            &["Execution succeeded"],
+        );
+        exact_attention(&database, &[worker]);
+        cockpit.key("j");
+        cockpit.wait(&["› Decision"], &[]);
+        cockpit.key("\r");
+        cockpit.wait(
+            &[
+                "Permission event · pinned",
+                "Denied",
+                "Scope · once",
+                "Origin · User",
+                "Exact request link recorded",
+            ],
+            &["Execution succeeded", "Exact decision link recorded"],
+        );
+        cockpit.key("q");
     }
 
     #[test]

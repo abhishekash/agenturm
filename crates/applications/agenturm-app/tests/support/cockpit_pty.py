@@ -1,0 +1,147 @@
+"""JSON-lines control for an actual cockpit on a controlling PTY (requires pyte)."""
+
+import codecs
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import struct
+import sys
+import termios
+import time
+
+import pyte
+
+
+TIMEOUT = 10
+
+
+def set_size(fd, width, height):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+
+
+def reply(**value):
+    print(json.dumps(value), flush=True)
+
+
+def main(binary, home, width, height, archive=None):
+    home = Path(home).resolve()
+    # Do not inherit a live user's config, source settings, or multiplexer socket.
+    env = {"PATH": os.defpath, "TERM": "xterm-256color", "LANG": "C.UTF-8", "HOME": str(home)}
+    for name, path in {
+        "XDG_CONFIG_HOME": home / ".config",
+        "XDG_STATE_HOME": home / ".local/state",
+        "XDG_DATA_HOME": home / ".local/share",
+        "XDG_CACHE_HOME": home / ".cache",
+        "XDG_RUNTIME_DIR": home / "runtime",
+        "TMPDIR": home / "tmp",
+    }.items():
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        env[name] = str(path)
+    args = [binary] if archive is None else [binary, "cockpit", "--db", archive]
+    width, height = int(width), int(height)
+    # Synchronize initial size with exec, so the first draw sees the correct size.
+    gate_read, gate_write = os.pipe()
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.close(gate_write)
+            if os.read(gate_read, 1) != b"1":
+                os._exit(1)
+            os.close(gate_read)
+            os.chdir(home)
+            os.execve(binary, args, env)
+        except BaseException as exc:
+            print(f"cockpit exec: {exc}", file=sys.stderr, flush=True)
+            os._exit(127)
+
+    os.close(gate_read)
+    screen = pyte.Screen(width, height)
+    stream = pyte.Stream(screen)
+    utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    transcript = b""
+
+    def visible():
+        return "\n".join(row.rstrip() for row in screen.display)
+
+    def pump(timeout):
+        nonlocal transcript
+        if not select.select([fd], [], [], timeout)[0]:
+            return False
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError as exc:
+            if exc.errno != errno.EIO:
+                raise
+            chunk = b""
+        if not chunk:
+            raise RuntimeError("cockpit closed its PTY")
+        transcript = (transcript + chunk)[-2048:]
+        stream.feed(utf8.decode(chunk))
+        return True
+
+    try:
+        try:
+            set_size(fd, width, height)
+            os.write(gate_write, b"1")
+        finally:
+            os.close(gate_write)
+        reply(ok=None)
+        for line in sys.stdin:
+            command = json.loads(line)
+            op = command["op"]
+            if op == "key":
+                pending = command["key"].encode("utf-8")
+                while pending:
+                    if not select.select([], [fd], [], TIMEOUT)[1]:
+                        raise TimeoutError("writing cockpit input")
+                    pending = pending[os.write(fd, pending):]
+                reply(ok=None)
+            elif op == "resize":
+                width, height = command["width"], command["height"]
+                # Apply all available old-size diffs before changing decoder geometry.
+                while pump(0):
+                    pass
+                screen.resize(lines=height, columns=width)
+                set_size(fd, width, height)
+                reply(ok=None)
+            elif op == "wait":
+                deadline = time.monotonic() + TIMEOUT
+                while True:
+                    text = visible()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("expected screen did not appear")
+                    if (all(s in text for s in command["present"])
+                            and not any(s in text for s in command["absent"])):
+                        # Don't accept a transient screen in the middle of a diff.
+                        if not pump(min(0.04, remaining)):
+                            reply(ok=text)
+                            break
+                    else:
+                        pump(min(0.1, remaining))
+            else:
+                raise ValueError(f"unknown operation: {op}")
+    except Exception as exc:
+        reply(error=f"{exc}\n--- terminal cells ---\n{visible()}\n--- PTY tail ---\n{transcript!r}")
+    finally:
+        # The cockpit owns its PTY session/process group. Never leave it running
+        # when the Rust test drops the driver (including after an assertion).
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            # forkpty's child may not have called setsid yet after a startup error.
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        os.close(fd)
+        os.waitpid(pid, 0)
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])
