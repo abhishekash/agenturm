@@ -4,20 +4,20 @@ set -euo pipefail
 umask 077
 
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
-version=0.3.16
+version=0.3.17
 case "$(uname -s):$(uname -m)" in
   Darwin:arm64)
     target=macos-aarch64
-    digest=a4f7ea0b73654057f5978775c2c04a2158ba8f739c3d053abf810bc0e9718091
+    digest=503dd898db0801540d521aeb21f5ada7184c3858433d33cd139f5e60b894c6e5
     [[ $(sw_vers -productVersion | cut -d. -f1) -ge 13 ]] || fail 'macOS 13 or newer is required'
     ;;
   Linux:x86_64|Linux:amd64)
     target=linux-x86_64
-    digest=7892d72645e817ac00b64fcb086d0037093046c22aee844d61234ce3da2961f6
+    digest=e39d387f40b5088cbb46885922de3100ad202d2b7b3925ebe2bca613b0ee6abb
     ;;
   Linux:aarch64|Linux:arm64)
     target=linux-aarch64
-    digest=04746b9150960b2921acc54158d2d192ec640782923fe4e735e25e9239febf68
+    digest=6185a9bdb1a8f420534727df25db983da44ddd200b147e34e35a4e484f43a703
     ;;
   Darwin:*) fail 'Apple Silicon is required; Intel Macs and Rosetta are unsupported';;
   *) fail "unsupported platform: $(uname -s) $(uname -m)";;
