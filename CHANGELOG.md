@@ -2,9 +2,17 @@
 
 ## Unreleased
 
+- Discover Kiro sessions from `$KIRO_HOME/sessions` (default `~/.kiro`): prompts, replies, shell commands with their recorded exit codes, file edits, MCP calls, turn outcomes and errors. Kiro tool approvals become waiting requests until answered. Delegated workers link to the session or worker that spawned them and take their outcome from it. List Kiro MCP servers from user and workspace `mcp.json`, and offer `kiro-cli chat --resume-id` for top-level sessions. Show Kiro-reported credits for each run, each session and all stored history, where other runtimes show tokens. List the tool-approval answers recorded in each Kiro session in the inspector, with rule-blocked calls, the standing user, workspace and agent rules that apply, and the folders trusted in Kiro.
+
+## Rust 0.3.17 — live prompts and faster startup
+
+- Select recent sessions while the full roster loads on large histories. The first writer upgrades history to schema 30, and the collector builds the session index incrementally.
+- Use the live collector's discovery roots to read recent prompts even when a stale archive source list exists beside the database.
+- Surface sessions that need attention, prioritize changed transcripts, and skip unchanged roster reads.
+
 - Open local Linux prompt history without an enable step, including after prior content revocation. The latest prompt opens by default, navigation moves directly between prompts, and the reader has no display timeout or acknowledgement step. Exact source/session/worker/event/revision checks remain; tool-payload permissions stay separate. [Prompt privacy](docs/default-prompt-history.html).
 
-- Discover Kiro sessions from `$KIRO_HOME/sessions` (default `~/.kiro`): prompts, replies, shell commands with their recorded exit codes, file edits, MCP calls, turn outcomes and errors. Kiro tool approvals become waiting requests until answered. Delegated workers link to the session or worker that spawned them and take their outcome from it. List Kiro MCP servers from user and workspace `mcp.json`, and offer `kiro-cli chat --resume-id` for top-level sessions. Show Kiro-reported credits for each run, each session and all stored history, where other runtimes show tokens. List the tool-approval answers recorded in each Kiro session in the inspector, with rule-blocked calls, the standing user, workspace and agent rules that apply, and the folders trusted in Kiro.
+[Rust 0.3.17 release notes](docs/releases/rust-0.3.17.html)
 
 ## Rust 0.3.16 — navigation performance
 

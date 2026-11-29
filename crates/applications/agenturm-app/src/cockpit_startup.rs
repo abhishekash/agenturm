@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,6 +24,7 @@ pub(super) struct CockpitStartup {
 struct LiveStartup {
     stop: Arc<AtomicBool>,
     status: Mutex<StartupStatus>,
+    config_ready: Condvar,
 }
 
 struct StartupStatus {
@@ -47,6 +48,7 @@ impl LiveStartup {
         if let Ok(mut status) = self.status.lock() {
             status.config = Some(path);
             status.authority = authority;
+            self.config_ready.notify_all();
         }
     }
 
@@ -54,6 +56,35 @@ impl LiveStartup {
         if let Ok(mut status) = self.status.lock() {
             status.notice = notice;
         }
+    }
+}
+
+impl super::content_preview::ContentSourceConfig for LiveStartup {
+    #[cfg(target_os = "linux")]
+    fn resolve_content_source(
+        &self,
+        id: &agenturm_kernel::ExtensionId,
+    ) -> Result<agenturm_content::ResolvedSource, String> {
+        // An early P may arrive before discovery. Wait only when a reader
+        // needs native authority, never substitute the archive configuration.
+        let status = self
+            .status
+            .lock()
+            .map_err(|_| "Collection startup stopped")?;
+        let status = self
+            .config_ready
+            .wait_while(status, |status| {
+                status.config.is_none() && status.startup_error.is_none()
+            })
+            .map_err(|_| "Collection startup stopped")?;
+        let path = status.config.clone().ok_or_else(|| {
+            status
+                .startup_error
+                .clone()
+                .unwrap_or_else(|| "Collection unavailable".into())
+        })?;
+        drop(status);
+        path.resolve_content_source(id)
     }
 }
 
@@ -75,14 +106,10 @@ impl CockpitStartup {
     }
 
     pub(super) fn prompt(&self, command: WorkCommand) -> Result<WorkResult, String> {
-        let (config, private_requests) = self
+        let private_requests = self
             .live
             .as_ref()
-            .and_then(|live| {
-                let status = live.status.lock().ok()?;
-                Some((status.config.clone(), status.private_requests.clone()))
-            })
-            .unwrap_or_default();
+            .and_then(|live| live.status.lock().ok()?.private_requests.clone());
         if !matches!(
             command,
             WorkCommand::Prompts(_)
@@ -102,9 +129,9 @@ impl CockpitStartup {
             &self.db,
             None,
             command,
-            config
-                .as_ref()
-                .map(|path| path as &dyn super::content_preview::ContentSourceConfig),
+            self.live
+                .as_deref()
+                .map(|live| live as &dyn super::content_preview::ContentSourceConfig),
         )
     }
 
@@ -155,6 +182,7 @@ fn prepare_live_store(
     let saved_history = db.is_file() && Store::open_read_only(&db).is_ok();
     let live = Arc::new(LiveStartup {
         stop: Arc::new(AtomicBool::new(false)),
+        config_ready: Condvar::new(),
         status: Mutex::new(StartupStatus {
             notice: "Starting collection · saved history available".into(),
             receiver_error: None,
@@ -177,6 +205,7 @@ fn prepare_live_store(
             {
                 status.notice = format!("Showing saved history. Collection unavailable: {error}");
                 status.startup_error = Some(error);
+                worker_live.config_ready.notify_all();
             }
         })
         .map_err(|error| format!("start cockpit collection worker failed: {error}"))?;
@@ -241,7 +270,9 @@ fn start_collection(directory: &Path, db: &Path, live: &Arc<LiveStartup>) -> Res
     let config_path = match installed_config {
         Some(path) => path,
         None => {
-            let path = default_collection_config(directory)?;
+            let path = default_collection_config(directory, || {
+                discovery::discover(discovery::DEFAULT_SESSIONS_PER_HARNESS, true)
+            })?;
             live.set_config(path.clone());
             path
         }
@@ -329,8 +360,13 @@ fn start_user_service(db: &Path) -> Result<PathBuf, String> {
     start_cockpit_user_service(&database, &units, &mut Systemctl)
 }
 
-fn default_collection_config(directory: &Path) -> Result<PathBuf, String> {
-    let operator_config = directory.join("sources.json");
+fn default_collection_config(
+    directory: &Path,
+    discover: impl FnOnce() -> Result<String, String>,
+) -> Result<PathBuf, String> {
+    // sources.json belongs to explicit archive reads and may be a stale
+    // one-shot discovery snapshot. Live collection follows the bundled roots.
+    let operator_config = directory.join("live-sources.json");
     if operator_config.is_file() {
         return Ok(operator_config);
     }
@@ -338,7 +374,7 @@ fn default_collection_config(directory: &Path) -> Result<PathBuf, String> {
     // this executable's bundle, so a release update must refresh the paths
     // rather than continuing to trust a previous release's adapter catalog.
     let path = directory.join(".cockpit-sources.json");
-    let config = discovery::discover(discovery::DEFAULT_SESSIONS_PER_HARNESS, true)?;
+    let config = discover()?;
     let write = || -> std::io::Result<()> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
@@ -468,6 +504,33 @@ mod tests {
         assert!(startup.source_authority().is_some());
         release.send(()).unwrap();
         drop(startup);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn stale_archive_source_list_does_not_override_live_discovery() {
+        let directory = env::temp_dir().join(format!(
+            "agenturm-live-config-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let archive = directory.join("sources.json");
+        fs::write(&archive, "old selection").unwrap();
+        let generated =
+            default_collection_config(&directory, || Ok("new follow config".into())).unwrap();
+        assert_eq!(fs::read_to_string(generated).unwrap(), "new follow config");
+        assert_eq!(fs::read_to_string(archive).unwrap(), "old selection");
+
+        let pinned = directory.join("live-sources.json");
+        fs::write(&pinned, "operator selection").unwrap();
+        assert_eq!(
+            default_collection_config(&directory, || panic!("unexpected discovery")).unwrap(),
+            pinned
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 

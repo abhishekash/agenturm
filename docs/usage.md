@@ -24,6 +24,13 @@ content revocation. The reader stays open until closed or another prompt is
 selected; there is no display timeout or acknowledgement. Tool payloads remain
 separately permissioned.
 
+The default live cockpit follows the bundled discovery roots. A managed collector
+supplies its own configuration. To pin an embedded cockpit to a custom collection,
+place the configuration in `live-sources.json` beside `history.sqlite`.
+If you previously used `sources.json` there to select live sources, copy it to
+`live-sources.json`. Explicit archive reads still use `sources.json` or
+`AGENTURM_CONTENT_CONFIG`.
+
 See [local prompt history and privacy boundaries](default-prompt-history.html).
 Native prompt reading remains unavailable on macOS.
 

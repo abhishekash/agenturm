@@ -1894,6 +1894,7 @@ pub fn execute_cockpit_with_extensions(
     let foreground = lane(app, None);
     let mut roster_store = archive;
     let mut roster_revision = None;
+    let mut first_roster = true;
     agenturm_ui::run_workspace_with_readers(
         |request| commands(request, Arc::clone(&ui_stop)),
         foreground,
@@ -1931,10 +1932,29 @@ pub fn execute_cockpit_with_extensions(
                         #[cfg(not(target_os = "linux"))]
                         return Ok(WorkspaceResponse::SessionsUnchanged);
                     }
+                    let recent = if std::mem::take(&mut first_roster) {
+                        store
+                            .recent_sessions_during_catalog_build()
+                            .map_err(|error| format!("Read recent sessions failed: {error}"))?
+                    } else {
+                        None
+                    };
+                    let loading_older = recent.is_some();
+                    let page = match recent {
+                        Some(page) => page,
+                        None => query_roster_page(store, None)?,
+                    };
                     let result = load_progressive_roster(
                         store,
                         &startup.db,
-                        || notice,
+                        page,
+                        || {
+                            if loading_older {
+                                Some("Showing recent sessions · loading older sessions…".into())
+                            } else {
+                                notice
+                            }
+                        },
                         || {
                             startup
                                 .source_authority()
@@ -1943,7 +1963,8 @@ pub fn execute_cockpit_with_extensions(
                         &cancel,
                         publish,
                     );
-                    if result.is_ok() && !cancel.load(Ordering::Acquire) {
+                    // The recent subset still needs a full page even on an idle database.
+                    if !loading_older && result.is_ok() && !cancel.load(Ordering::Acquire) {
                         roster_revision = revision.map(|revision| (revision, Instant::now()));
                     }
                     result
@@ -2138,12 +2159,12 @@ fn load_session_catalog(
 fn load_progressive_roster(
     store: &impl HistoryReader,
     db: &std::path::Path,
+    mut page: agenturm_store::SessionPage,
     notice: impl FnOnce() -> Option<String>,
     sources: impl FnOnce() -> Option<discovery::SourceAuthority>,
     stop: &AtomicBool,
     publish: &mut dyn FnMut(WorkspaceResponse) -> bool,
 ) -> Result<WorkspaceResponse, String> {
-    let mut page = query_roster_page(store, None)?;
     let mut catalog = basic_session_catalog(store, &page);
     if page.sessions.is_empty() {
         catalog.notice = notice();
@@ -5025,6 +5046,7 @@ mod tests {
         load_progressive_roster(
             &store,
             std::path::Path::new("unused.sqlite"),
+            query_roster_page(&store, None).unwrap(),
             || None,
             || panic!("enrichment must not run after a reader cancels delivery"),
             &AtomicBool::new(false),
@@ -5145,6 +5167,7 @@ mod tests {
         let final_response = load_progressive_roster(
             &store,
             &db,
+            query_roster_page(&store, None).unwrap(),
             || None,
             || None,
             &AtomicBool::new(false),

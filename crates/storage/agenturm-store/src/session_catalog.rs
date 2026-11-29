@@ -186,6 +186,45 @@ pub struct SessionLifecycle {
 }
 
 impl Store {
+    /// A first-screen subset for readers that would otherwise have to group
+    /// the entire observation history. Candidate discovery uses a fixed
+    /// window of the time index. Pinned reads supply complete facts/counts
+    /// for those identities. Only the full roster owns a pagination cursor.
+    pub fn recent_sessions_during_catalog_build(&self) -> Result<Option<SessionPage>> {
+        let version: i64 = self
+            .connection
+            .pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version < 28
+            || (version >= SCHEMA_WITH_READINESS && backfill::is_ready(&self.connection)?)
+        {
+            return Ok(None);
+        }
+        let mut stmt = self.connection.prepare_cached(
+            "SELECT source_id, session_id FROM (
+                 SELECT source_id, session_id, observed_at_unix_ns
+                 FROM agenturm_observations INDEXED BY agenturm_observations_by_time
+                 ORDER BY observed_at_unix_ns DESC, source_id DESC, event_id DESC, revision DESC
+                 LIMIT 512
+             ) WHERE session_id IS NOT NULL
+             GROUP BY source_id, session_id
+             ORDER BY MAX(observed_at_unix_ns) DESC, source_id DESC, session_id DESC LIMIT 16",
+        )?;
+        let keys = stmt
+            .query_map([], |row| {
+                Ok(SessionKey {
+                    harness_id: row.get(0)?,
+                    session_id: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let mut query = SessionQuery::latest(keys.len());
+        query.session_keys = Some(keys);
+        self.query_sessions(&query).map(Some)
+    }
+
     /// Reads at most the requested number of source-scoped sessions at a
     /// pinned observation watermark. Source-wide diagnostics are excluded.
     /// An active traversal keeps its ordering and lifecycle evidence when

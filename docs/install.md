@@ -1,6 +1,6 @@
 # Install Agenturm
 
-Agenturm 0.3.16 is a native Rust application. The installer detects your system,
+Agenturm 0.3.17 is a native Rust application. The installer detects your system,
 fetches the matching release, verifies its pinned SHA-256, and installs the
 `agenturm` command. No compiler or runtime is required.
 
@@ -43,8 +43,9 @@ See the [usage guide](usage.md) or [privacy notes](privacy.md).
 
 Open an agent and choose Prompts (or press P from the agent list). The latest request opens automatically; use [ and ] to browse. Local prompt reading has no enable step, display timeout or acknowledgement, even if content access was revoked earlier. Tool payload permissions remain separate. See [local prompt history and privacy boundaries](default-prompt-history.html).
 
-Close an older running Agenturm process before launching the updated command. Confirm the installed command with `agenturm --version`; this update reports `agenturm 0.3.16`.
+Close an older running Agenturm process before launching the updated command. Confirm the installed command with `agenturm --version`; this update reports `agenturm 0.3.17`.
 
-Version 0.3.16 upgrades native history to schema 28 on the first writer open.
-Index construction can take longer on a large history. Older Agenturm versions
-cannot read the upgraded store; do not keep an older collector running against it.
+The first writer upgrades native history to schema 30. The collector builds
+the session index in the background. Older writers cannot open the upgraded
+history. If you pinned embedded collection through a `sources.json` file
+beside the database, copy it to `live-sources.json` to keep that selection.
