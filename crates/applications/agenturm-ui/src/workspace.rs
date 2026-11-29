@@ -157,6 +157,7 @@ pub enum SessionView {
     Mcp,
     Tools,
     Review,
+    Permissions,
     Metrics,
     Usage,
     Traces,
@@ -209,7 +210,9 @@ impl TimeScope {
             agenturm_kernel::session_scope::SessionScopeFacts {
                 state: row.state.as_deref(),
                 updated_at_unix_ns: row.updated_at_unix_ns,
-                pending_input: row.pending_requests.iter().any(|request| !request.seen),
+                // Acknowledging the notification does not resolve the request.
+                // Keep an open request in Today until fresh evidence clears it.
+                pending_input: !row.pending_requests.is_empty(),
                 reviewed: row.reviewed,
             },
             day_start_unix_ns,
@@ -276,7 +279,7 @@ impl Filter {
         match self {
             Self::All => "All",
             Self::Active => "Working",
-            Self::Attention => "Needs you",
+            Self::Attention => "Attention",
             Self::Finished => "Ready",
             Self::Inactive => "Inactive",
             Self::ToReview => "To review",
@@ -292,11 +295,8 @@ impl Filter {
                     && matches!(state, Some("running" | "started" | "restored"))
             }
             Self::Attention => {
-                session.pending_requests.iter().any(|request| !request.seen)
-                    || matches!(
-                        state,
-                        Some("failed" | "interrupted" | "waiting" | "blocked")
-                    )
+                !session.pending_requests.is_empty()
+                    || matches!(state, Some("failed" | "interrupted" | "blocked"))
             }
             Self::Finished => {
                 !Self::Attention.accepts(session) && matches!(state, Some("completed" | "ended"))
@@ -350,6 +350,31 @@ struct AgentList {
     subtree_unsupported: usize,
     subtree_outside_page: usize,
     lost_selection: bool,
+}
+
+// The locator revalidates the request and process identity on demand. The
+// roster never probes /proc or claims to know a pane from metadata alone.
+fn locatable_request(session: &RecordedSession) -> Option<&RequestEntry> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    session
+        .pending_requests
+        .iter()
+        .filter(|request| {
+            let owner = &request.owner;
+            owner.worker.is_none()
+                && match owner
+                    .source
+                    .strip_prefix("harness.")
+                    .and_then(|s| s.split('.').next())
+                {
+                    Some("codex" | "claude") => true,
+                    Some("kiro") => owner.session.starts_with("sess_"),
+                    _ => false,
+                }
+        })
+        .max_by_key(|request| request.timestamp)
 }
 
 impl AgentList {
@@ -548,6 +573,13 @@ impl AgentList {
                         }
                     })
                     .then_with(|| left_group.cmp(right_group))
+                    // Promote open requests within the owning group. Keep
+                    // workers subordinate in tree view rather than moving
+                    // them ahead of their parent.
+                    .then_with(|| {
+                        (b.depth == 0 && !right.pending_requests.is_empty())
+                            .cmp(&(a.depth == 0 && !left.pending_requests.is_empty()))
+                    })
                     .then_with(|| right.updated_at_unix_ns.cmp(&left.updated_at_unix_ns))
                     .then_with(|| a.depth.cmp(&b.depth))
                     .then_with(|| left.harness_id.cmp(&right.harness_id))
@@ -677,7 +709,7 @@ impl AgentList {
 }
 
 fn session_status_rank(row: &RecordedSession) -> u8 {
-    if row.pending_requests.iter().any(|request| !request.seen) {
+    if !row.pending_requests.is_empty() {
         return 3;
     }
     match row.state.as_deref() {
@@ -870,6 +902,26 @@ fn plain_code(code: KeyCode) -> event::KeyEvent {
 
 const CACHE_LIMIT: usize = 4;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+/// A durable change is coalesced until the active roster can read it.
+#[derive(Default)]
+pub struct RosterWakeSignal(Mutex<Option<Instant>>);
+
+impl RosterWakeSignal {
+    pub fn raise(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(Instant::now);
+    }
+
+    fn take(&self) -> Option<Instant> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
 const INITIAL_EMPTY_SESSIONS_RETRY: Duration = Duration::from_millis(1200);
 
 #[derive(Default)]
@@ -3597,6 +3649,12 @@ impl Workspace {
                 (!loaded).then_some("No loaded metadata view in this focus")
             }
             keymap::id::ATTENTION => (!catalog_ready).then_some("No session page is loaded"),
+            keymap::id::ROSTER_LOCATE => self
+                .agents
+                .current()
+                .and_then(locatable_request)
+                .is_none()
+                .then_some("No supported main-session request to locate"),
             keymap::id::MARK_SEEN => {
                 let pending = self
                     .agents
@@ -3611,6 +3669,7 @@ impl Workspace {
             | keymap::id::HOST_NOW => (!catalog_ready).then_some("No session page is loaded"),
             keymap::id::OVERVIEW
             | keymap::id::SESSION_ACTIVITY
+            | keymap::id::SESSION_PERMISSIONS
             | keymap::id::SESSION_USAGE
             | keymap::id::SESSION_METRICS => (!session).then_some("Select an exact session first"),
             keymap::id::INSPECTOR_MODE => (!matches!(
@@ -4030,6 +4089,7 @@ impl Workspace {
                 );
             }
             keymap::id::WORKFLOW_SEEN => return self.send_key(sender, plain_key('r')),
+            keymap::id::ROSTER_LOCATE => return self.send_key(sender, plain_key('L')),
             keymap::id::WORKFLOW_LOCATE => return self.send_key(sender, plain_key('l')),
             keymap::id::WORKFLOW_RESUME => return self.send_key(sender, plain_key('c')),
             keymap::id::WORKFLOW_RETRY => return self.send_key(sender, plain_key('T')),
@@ -4108,6 +4168,7 @@ impl Workspace {
             }
             keymap::id::SESSION_USAGE => return self.send_key(sender, plain_key('u')),
             keymap::id::SESSION_METRICS => return self.send_key(sender, plain_key('K')),
+            keymap::id::SESSION_PERMISSIONS => return self.send_key(sender, plain_key('M')),
             keymap::id::HOST_NOW => return self.send_key(sender, plain_key('H')),
             keymap::id::INSPECTOR_MODE => return self.send_key(sender, plain_key('m')),
             keymap::id::INSPECTOR_SECTIONS => self.focus_inspector_tabs(),
@@ -4229,6 +4290,15 @@ impl Workspace {
                     );
                 }
             }
+            KeyCode::Char('L') => {
+                if let Some(request) = self.agents.current().and_then(locatable_request) {
+                    self.request(
+                        sender,
+                        WorkspaceRequest::Work(WorkCommand::Locate(request.clone())),
+                        Change::Work(None),
+                    );
+                }
+            }
             KeyCode::Char('p') => self.toggle_pause(),
             KeyCode::Char('P') => {
                 if let Some(session) = self.agents.current() {
@@ -4262,7 +4332,7 @@ impl Workspace {
                     );
                 }
             }
-            KeyCode::Enter | KeyCode::Char('e' | 'm' | 'A' | 's' | 'V' | 'u' | 'K' | 't') => {
+            KeyCode::Enter | KeyCode::Char('e' | 'm' | 'M' | 'A' | 's' | 'V' | 'u' | 'K' | 't') => {
                 if let Some(session) = self.agents.current().cloned() {
                     let view = match key {
                         KeyCode::Char('A' | 's') => SessionView::Activity,
@@ -4270,6 +4340,7 @@ impl Workspace {
                         KeyCode::Char('u') => SessionView::Usage,
                         KeyCode::Char('K') => SessionView::Metrics,
                         KeyCode::Char('t') => SessionView::Traces,
+                        KeyCode::Char('M') => SessionView::Permissions,
                         _ => SessionView::Overview,
                     };
                     self.open(sender, HistorySelection::Session(session, view));
@@ -4342,9 +4413,23 @@ fn load_workspace_requests(
 /// Signal cancellation on terminal exit before waiting for the loader.
 /// Long-running readers can observe the shared flag during a request.
 pub fn run_workspace_with_stop(
-    mut load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
+    load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
+    run_workspace_with_roster_signal(load, stop, None)
+}
+
+/// Run the workspace with an optional coalescing signal for durable history
+/// changes. The signal is consumed only while the session roster is active;
+/// periodic refresh remains the recovery path for missed notifications.
+pub fn run_workspace_with_roster_signal(
+    mut load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
+    stop: Arc<AtomicBool>,
+    roster_changed: Option<Arc<RosterWakeSignal>>,
+) -> io::Result<()> {
+    // Timing is opt-in and never writes over the terminal's alternate screen.
+    let timings = std::env::var_os("AGENTURM_TIMINGS").is_some()
+        && !std::io::IsTerminal::is_terminal(&std::io::stderr());
     let review_preferences = review_visibility::path();
     let include_reviews = review_preferences
         .as_deref()
@@ -4368,6 +4453,8 @@ pub fn run_workspace_with_stop(
             workspace.include_reviews = include_reviews;
             let mut appearance = theme::Picker::new();
             let mut dirty = true;
+            let mut roster_wake_at = None;
+            let mut roster_wake_render_at = None;
             loop {
                 if let Some(receiver) = &workspace.prompt_receiver
                     && let Ok(bytes) = receiver.frames.try_recv()
@@ -4407,6 +4494,12 @@ pub fn run_workspace_with_stop(
                     dirty = true;
                 }
                 if let Ok(result) = results.try_recv() {
+                    if matches!(workspace.pending, Some(Change::RefreshSessions)) {
+                        let wake = roster_wake_at.take();
+                        if matches!(&result, Ok(WorkspaceResponse::Sessions(_))) {
+                            roster_wake_render_at = wake;
+                        }
+                    }
                     workspace.finish(result);
                     if workspace.pending.is_none() {
                         workspace.start_deferred_prompt_read(&request);
@@ -4419,6 +4512,24 @@ pub fn run_workspace_with_stop(
                     {
                         workspace.reveal(&request, queued);
                     }
+                    dirty = true;
+                }
+                let roster_active = workspace.history.is_empty()
+                    && workspace.work.is_none()
+                    && workspace.investigation.is_none()
+                    && workspace.pending.is_none()
+                    && !workspace.browsing_older
+                    && !workspace.agents.paused;
+                if roster_active
+                    && let Some(raised_at) = roster_changed.as_ref().and_then(|wake| wake.take())
+                {
+                    roster_wake_at = timings.then_some(raised_at);
+                    workspace.refresh_after = Instant::now() + REFRESH_INTERVAL;
+                    workspace.request(
+                        &request,
+                        WorkspaceRequest::Sessions(None),
+                        Change::RefreshSessions,
+                    );
                     dirty = true;
                 }
                 if workspace.pending.is_none()
@@ -4473,6 +4584,12 @@ pub fn run_workspace_with_stop(
                             appearance.draw(frame);
                         }
                     })?;
+                    if let Some(raised_at) = roster_wake_render_at.take() {
+                        eprintln!(
+                            "agenturm timing: roster_wake_to_render_ms={}",
+                            raised_at.elapsed().as_millis()
+                        );
+                    }
                     workspace.acknowledge_redaction();
                     drop(gate);
                     dirty = false;
@@ -4554,6 +4671,9 @@ fn pending_evidence_titles(selection: &HistorySelection) -> Option<(&'static str
         }
         HistorySelection::Session(_, SessionView::Details) => {
             Some(("Session inspector", "Session details"))
+        }
+        HistorySelection::Session(_, SessionView::Permissions) => {
+            Some(("Session inspector", "Permissions"))
         }
         HistorySelection::All(WorkspaceView::Activity)
         | HistorySelection::Session(_, SessionView::Activity) => Some(("Activity", "Event detail")),
@@ -5029,6 +5149,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                         SessionView::Details => "details",
                         SessionView::Activity => "activity",
                         SessionView::Review => "review",
+                        SessionView::Permissions => "permissions",
                         SessionView::Metrics => "metrics",
                         SessionView::Usage => "usage",
                         SessionView::Traces => "traces",
@@ -5247,6 +5368,18 @@ fn draw_agents(frame: &mut Frame, agents: &mut AgentList, pending: bool, message
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durable_roster_wakes_coalesce_until_the_next_roster_read() {
+        let wake = RosterWakeSignal::default();
+        wake.raise();
+        let first = *wake.0.lock().unwrap();
+        wake.raise();
+        assert_eq!(wake.take(), first);
+        assert!(first.is_some());
+        assert!(wake.take().is_none());
+    }
+
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
@@ -5963,7 +6096,7 @@ mod tests {
             selected,
         ]));
         let (sender, requests) = mpsc::channel();
-        assert!(!press(&mut workspace, &sender, KeyCode::Down));
+        assert_eq!(workspace.agents.current().unwrap().harness_id, "harness.pi");
         assert!(!press(&mut workspace, &sender, KeyCode::Char('X')));
         assert!(
             matches!(requests.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::SessionAttention(row))) if row.harness_id == "harness.pi" && row.session_id == "same")
@@ -6863,6 +6996,7 @@ mod tests {
             SessionView::Activity,
             SessionView::Mcp,
             SessionView::Tools,
+            SessionView::Permissions,
             SessionView::Overview,
         ] {
             assert!(!press(&mut workspace, &sender, KeyCode::Char('m')));
@@ -6993,7 +7127,7 @@ mod tests {
             "Selected task",
             "Project",
             "/work/agenturm",
-            "Open task",
+            "Open this session",
             "Prompt history",
             "Session activity",
             "Recent activity",
@@ -7594,6 +7728,121 @@ mod tests {
     }
 
     #[test]
+    fn attention_filter_keeps_seen_requests_and_excludes_generic_waits() {
+        let mut open = session("harness.kiro", "open", "waiting", None);
+        let mut request = pending_request(&open);
+        request.reason = "kiro_interaction_pending".into();
+        request.seen = true;
+        open.pending_requests.push(request);
+        let waiting = session("harness.codex", "waiting", "waiting", None);
+        let failed = session("harness.pi", "failed", "failed", None);
+        let interrupted = session("harness.codex", "interrupted", "interrupted", None);
+        let blocked = session("harness.codex", "blocked", "blocked", None);
+
+        assert!(Filter::Attention.accepts(&open));
+        assert!(!Filter::Attention.accepts(&waiting));
+        assert!(Filter::Attention.accepts(&failed));
+        assert!(Filter::Attention.accepts(&interrupted));
+        assert!(Filter::Attention.accepts(&blocked));
+        assert!(
+            command_center::attention_context(&open)
+                .unwrap()
+                .starts_with("Input requested")
+        );
+        let mut second = pending_request(&open);
+        second.event_id = "second".into();
+        second.reason = "native_user_input_request".into();
+        open.pending_requests.push(second);
+        let context = command_center::attention_context(&open).unwrap();
+        assert!(
+            context.starts_with("Input requested · 2 open · "),
+            "{context}"
+        );
+        assert_eq!(
+            command_center::outcome_context(&interrupted).as_deref(),
+            Some("Run interrupted — inspect last activity")
+        );
+        let mut cancelled = session("harness.codex", "cancelled", "cancelled", None);
+        cancelled.reason = Some("user_cancelled".into());
+        assert_eq!(
+            command_center::outcome_context(&cancelled).as_deref(),
+            Some("Run cancelled · User Cancelled")
+        );
+    }
+
+    #[test]
+    fn roster_permissions_shortcut_opens_the_exact_selected_session() {
+        let row = session("harness.codex", "chosen", "running", None);
+        let (sender, receiver) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        workspace.agents.update(catalog(vec![row.clone()]));
+        press(&mut workspace, &sender, KeyCode::Char('M'));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WorkspaceRequest::History { selection: HistorySelection::Session(found, SessionView::Permissions), .. })
+                if session_key(&found) == session_key(&row)
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn roster_locate_dispatches_only_the_selected_main_session_request() {
+        let mut row = session("harness.codex", "one", "waiting", None);
+        let request = pending_request(&row);
+        let mut worker = request.clone();
+        worker.owner.worker = Some("worker-a".into());
+        worker.timestamp += 1;
+        row.pending_requests.push(worker);
+        let (sender, receiver) = mpsc::channel();
+        let mut workspace = Workspace::new();
+        workspace.agents.update(catalog(vec![row.clone()]));
+        press(&mut workspace, &sender, KeyCode::Char('L'));
+        assert!(
+            receiver.try_recv().is_err(),
+            "must not guess a worker terminal"
+        );
+        row.pending_requests.push(request.clone());
+        workspace.agents.update(catalog(vec![row]));
+        press(&mut workspace, &sender, KeyCode::Char('L'));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WorkspaceRequest::Work(WorkCommand::Locate(found))) if found == request
+        ));
+    }
+
+    #[test]
+    fn selecting_session_survives_attention_reorder() {
+        let selected = session("harness.pi", "alpha", "running", None);
+        let other = session("harness.codex", "zeta", "running", None);
+        let mut agents = AgentList {
+            flat: true,
+            grouping: command_center::Grouping::None,
+            ..AgentList::default()
+        };
+        agents.update(catalog(vec![selected.clone(), other.clone()]));
+        agents.move_selection(true);
+        assert_eq!(
+            agents.current().map(session_key),
+            Some(session_key(&selected))
+        );
+
+        let mut newly_attention = selected.clone();
+        newly_attention
+            .pending_requests
+            .push(pending_request(&newly_attention));
+        agents.update(catalog(vec![other.clone(), newly_attention]));
+
+        assert_eq!(
+            agents.current().map(session_key),
+            Some(session_key(&selected))
+        );
+        assert_eq!(
+            agents.visible[0].index, 1,
+            "open request sorts ahead of ordinary work"
+        );
+    }
+
+    #[test]
     fn dashboard_shows_scoped_session_at_both_viewport_sizes() {
         for (width, height) in [(60, 18), (100, 24)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -7617,7 +7866,7 @@ mod tests {
             for text in [
                 "Agenturm command center",
                 "Codex session",
-                "Needs you",
+                "Interrupt",
                 "Enter inspect",
             ] {
                 assert!(screen.contains(text), "{text} missing at {width} columns");
@@ -7670,7 +7919,7 @@ mod tests {
                 );
             }
             if width >= 120 {
-                for count in ["Needs you 1", "Working 1", "Ready 1", "Inactive 1"] {
+                for count in ["Attention 0", "Working 1", "Ready 1", "Inactive 1"] {
                     assert!(text.contains(count), "{text}");
                 }
                 for group in ["beta · 1", "No recorded project", "Unknown"] {
@@ -7688,9 +7937,13 @@ mod tests {
     fn command_center_tab_filter_and_inspector_back_keep_exact_selection() {
         let (sender, receiver) = mpsc::channel();
         let mut workspace = Workspace::new();
+        let mut first = session("harness.codex", "same", "waiting", None);
+        first.pending_requests.push(pending_request(&first));
+        let mut second = session("harness.pi", "same", "waiting", None);
+        second.pending_requests.push(pending_request(&second));
         workspace.agents.update(catalog(vec![
-            session("harness.codex", "same", "waiting", None),
-            session("harness.pi", "same", "waiting", None),
+            first,
+            second,
             session("harness.pi", "other", "completed", None),
         ]));
         press(&mut workspace, &sender, KeyCode::Tab);
@@ -8452,7 +8705,10 @@ mod tests {
         reviewed_failure.updated_at_unix_ns = day + 1;
         reviewed_failure.reviewed = true;
 
-        let mut agents = AgentList::default();
+        let mut agents = AgentList {
+            flat: true,
+            ..AgentList::default()
+        };
         agents.update(catalog_at(
             vec![
                 active.clone(),
@@ -8475,11 +8731,17 @@ mod tests {
                 row.session_id.as_str()
             })
             .collect::<Vec<_>>();
-        assert_eq!(visible, ["outcome-today", "pending", "active"]);
+        assert_eq!(visible.len(), 4);
+        assert_eq!(&visible[..2], ["pending", "reviewed-input"]);
+        assert!(visible.contains(&"active"));
+        assert!(visible.contains(&"outcome-today"));
         // Selecting the outcome and returning to History keeps exact identity,
         // and the reviewed failure returns only in History.
         let selected = outcome_today.clone();
-        agents.selection.select(Some(2));
+        let outcome_position = agents.visible.iter().position(|item| {
+            agents.catalog.as_ref().unwrap().sessions[item.index].session_id == selected.session_id
+        });
+        agents.selection.select(outcome_position);
         agents.time_scope = TimeScope::All;
         agents.apply_filters(Some(&session_key(&selected)));
         assert_eq!(agents.current(), Some(&selected));
@@ -8796,6 +9058,7 @@ mod tests {
             (SessionView::Activity, "Activity"),
             (SessionView::Mcp, "MCP"),
             (SessionView::Tools, "Operations"),
+            (SessionView::Permissions, "Permissions"),
             (SessionView::Overview, "Session overview"),
         ] {
             assert!(!workspace.key(&sender, ctrl(KeyCode::Right)));

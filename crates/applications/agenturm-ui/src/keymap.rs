@@ -103,6 +103,7 @@ pub(crate) mod id {
     pub(crate) const WORKFLOW_INCIDENTS: &str = "workflow.incidents";
     pub(crate) const WORKFLOW_SEEN: &str = "workflow.seen";
     pub(crate) const WORKFLOW_LOCATE: &str = "workflow.locate";
+    pub(crate) const ROSTER_LOCATE: &str = "session.locate-request";
     pub(crate) const WORKFLOW_RESUME: &str = "workflow.resume";
     pub(crate) const WORKFLOW_RETRY: &str = "workflow.retry";
     pub(crate) const WORKFLOW_SETTINGS: &str = "workflow.settings";
@@ -136,6 +137,7 @@ pub(crate) mod id {
     pub(crate) const FAMILY: &str = "session.family";
     pub(crate) const OVERVIEW: &str = "session.overview";
     pub(crate) const SESSION_ACTIVITY: &str = "session.activity";
+    pub(crate) const SESSION_PERMISSIONS: &str = "session.permissions";
     pub(crate) const SESSION_USAGE: &str = "session.usage";
     pub(crate) const SESSION_METRICS: &str = "session.metrics";
     pub(crate) const HOST_NOW: &str = "host.now";
@@ -775,6 +777,14 @@ pub(crate) const ACTIONS: &[Action] = &[
         &[Context::Workbench],
     ),
     action(
+        id::ROSTER_LOCATE,
+        "L",
+        "Locate terminal",
+        "Jump only if the selected pending request has a verified local tmux destination",
+        Group::Workflow,
+        &[Context::CommandCenter],
+    ),
+    action(
         id::WORKFLOW_LOCATE,
         "l",
         "Locate request",
@@ -933,6 +943,14 @@ pub(crate) const ACTIONS: &[Action] = &[
         "Open recorded Activity for the exact selected session",
         Group::Review,
         &[Context::CommandCenter, Context::History],
+    ),
+    action(
+        id::SESSION_PERMISSIONS,
+        "M",
+        "Session permissions",
+        "Open read-only permissions evidence for the exact selected session",
+        Group::Review,
+        &[Context::CommandCenter],
     ),
     action(
         id::SESSION_USAGE,

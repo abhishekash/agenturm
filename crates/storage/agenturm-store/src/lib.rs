@@ -68,8 +68,8 @@ pub use private_text::{bounded_local_prompt, bounded_text_preview};
 pub use retention::RetentionOutcome;
 pub use review_ledger::{ReviewDecisionNote, ReviewError, ReviewKey, ReviewLedger, ReviewVersion};
 pub use session_catalog::{
-    MAX_SESSION_PAGE_SIZE, SessionLifecycle, SessionPage, SessionPosition, SessionQuery,
-    SessionSummary,
+    MAX_PINNED_SESSION_KEYS, MAX_SESSION_PAGE_SIZE, SessionKey, SessionLifecycle, SessionPage,
+    SessionPosition, SessionQuery, SessionSummary,
 };
 pub use telemetry_log_text::{
     TelemetryLogText, TelemetryLogTextBinding, TelemetryLogTextSelection,
@@ -172,6 +172,7 @@ pub enum ObservationKind {
     OtlpErrorLog(agenturm_kernel::telemetry_summary::OtlpErrorLog),
     InternalReview(agenturm_kernel::native_review::InternalReview),
     NativeRequest(agenturm_kernel::native_review::NativeRequest),
+    PermissionDecision(agenturm_kernel::permission::PermissionDecision),
     Lifecycle {
         state: String,
         reason_code: Option<String>,
@@ -360,6 +361,9 @@ impl ObservationBatch {
                     }
                     KernelObservationKind::NativeRequest(request) => {
                         ObservationKind::NativeRequest(request.clone())
+                    }
+                    KernelObservationKind::PermissionDecision(decision) => {
+                        ObservationKind::PermissionDecision(decision.clone())
                     }
                     KernelObservationKind::TraceSpanSummary(summary) => {
                         ObservationKind::TraceSpanSummary(summary.clone())
@@ -2345,6 +2349,9 @@ impl Store {
                     ObservationKind::NativeRequest(request) => {
                         KernelObservationKind::NativeRequest(request)
                     }
+                    ObservationKind::PermissionDecision(decision) => {
+                        KernelObservationKind::PermissionDecision(decision)
+                    }
                     ObservationKind::TraceSpanSummary(summary) => {
                         KernelObservationKind::TraceSpanSummary(summary)
                     }
@@ -2684,6 +2691,14 @@ fn validate_batch(batch: &ObservationBatch) -> Result<()> {
         {
             return Err(StoreError::Invalid(
                 "native requests require a session, turn and opaque request ID",
+            ));
+        }
+        if let ObservationKind::PermissionDecision(decision) = &observation.kind
+            && (observation.identity.scope != StoredScope::Session
+                || !decision.is_valid(observation.identity.worker_id.as_deref()))
+        {
+            return Err(StoreError::Invalid(
+                "permission decisions require valid session-scoped decision evidence",
             ));
         }
         if let ObservationKind::Activity { category } = &observation.kind
@@ -5505,6 +5520,79 @@ mod tests {
         assert_eq!(
             fresh.sessions[1].lifecycle.as_ref().unwrap().state,
             "completed"
+        );
+    }
+
+    #[test]
+    fn session_catalog_reads_explicit_pins_at_the_same_snapshot_and_with_source_scope() {
+        let db = TempDb::new();
+        let mut writer = Store::open_collector(&db.0).unwrap();
+        writer
+            .commit_batch(&batch(
+                "pinned-catalog",
+                vec![
+                    event("newest", "newest", 300),
+                    event("old-codex", "old-session", 10),
+                ],
+            ))
+            .unwrap();
+        let mut other_source = batch(
+            "pinned-other-source",
+            vec![event("old-other", "old-session", 20)],
+        );
+        other_source.source_id = "harness.pi".into();
+        writer.commit_batch(&other_source).unwrap();
+
+        let reader = Store::open_read_only(&db.0).unwrap();
+        let latest = reader.query_sessions(&SessionQuery::latest(1)).unwrap();
+        assert_eq!(latest.sessions[0].session_id, "newest");
+        assert!(latest.next_before.is_some());
+
+        let pinned = reader
+            .query_sessions(&SessionQuery {
+                limit: 1,
+                snapshot_id: Some(latest.snapshot_id),
+                session_keys: Some(vec![SessionKey {
+                    harness_id: "harness.codex".into(),
+                    session_id: "old-session".into(),
+                }]),
+                ..SessionQuery::latest(1)
+            })
+            .unwrap();
+        assert_eq!(pinned.snapshot_id, latest.snapshot_id);
+        assert_eq!(pinned.sessions.len(), 1);
+        assert_eq!(pinned.sessions[0].harness_id.as_str(), "harness.codex");
+        assert_eq!(pinned.sessions[0].observed_at_unix_ns, 10);
+        assert!(pinned.next_before.is_none());
+
+        let allowed = BTreeSet::from([ExtensionId::parse("harness.pi").unwrap()]);
+        assert!(
+            reader
+                .query_sessions_from_sources(
+                    &SessionQuery {
+                        limit: 1,
+                        snapshot_id: Some(latest.snapshot_id),
+                        session_keys: Some(vec![SessionKey {
+                            harness_id: "harness.codex".into(),
+                            session_id: "old-session".into(),
+                        }]),
+                        ..SessionQuery::latest(1)
+                    },
+                    &allowed,
+                )
+                .is_err()
+        );
+        assert!(
+            reader
+                .query_sessions(&SessionQuery {
+                    limit: 1,
+                    session_keys: Some(vec![SessionKey {
+                        harness_id: "harness.codex".into(),
+                        session_id: "old-session".into(),
+                    }]),
+                    ..SessionQuery::latest(1)
+                })
+                .is_ok()
         );
     }
 

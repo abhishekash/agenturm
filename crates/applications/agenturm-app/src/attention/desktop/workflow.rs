@@ -1,9 +1,13 @@
 //! Notification side effects are confined to current, positively verified requests.
 
-use super::{Delivery, Inventory, project_inventory, start_notifier};
+use super::{
+    Delivery, Inventory, notification_body, notification_request_kind, project_inventory,
+    start_notifier,
+};
 use crate::{
     HistoryReader,
     attention::Snapshot,
+    cockpit_workflows::request_key,
     workflow_alerts::{self, WorkflowAlertSample, WorkflowAlertSamplePage},
 };
 use agenturm_kernel::ObservationQuery;
@@ -311,6 +315,10 @@ pub(in crate::attention) fn observe(
     if claimed_requests.len() + claimed_alerts.len() != attempts.len() {
         return Err("Workflow delivery claim did not match its verified inventory".into());
     }
+    let claimed_request_keys = claimed_requests
+        .iter()
+        .map(|request| (&request.anchor, request.event_id.as_str(), request.revision))
+        .collect::<std::collections::BTreeSet<_>>();
     let started = ledger
         .start_workflow_delivery(read, &attempts, || {
             verify_location(&verified.authority)?;
@@ -341,10 +349,18 @@ pub(in crate::attention) fn observe(
             if stop.load(Ordering::Relaxed) {
                 return Ok(Err(Delivery::DeferredHistoryChanged));
             }
-            Ok(Ok(start_notifier(
+            let kinds = current.inventory.requests.iter().filter_map(|row| {
+                let (anchor, event_id, revision) = request_key(row).ok()?;
+                claimed_request_keys
+                    .contains(&(&anchor, event_id.as_str(), revision))
+                    .then(|| notification_request_kind(&row.reason))
+                    .flatten()
+            });
+            Ok(Ok(start_notifier(&notification_body(
                 attempts.len(),
-                !claimed_alerts.is_empty(),
-            )))
+                claimed_alerts.len(),
+                kinds,
+            ))))
         })
         .map_err(string)?;
     let delivery = match started {

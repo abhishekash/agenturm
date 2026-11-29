@@ -122,6 +122,7 @@ impl Request {
                 snapshot_id,
                 before,
                 limit,
+                session_keys: None,
             }));
         }
         let session_id = fields.remove("session_id");

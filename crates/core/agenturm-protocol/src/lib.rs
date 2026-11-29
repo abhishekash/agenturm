@@ -209,6 +209,7 @@ mod tests {
 }
 
 pub mod native_review;
+pub mod permission;
 
 pub mod telemetry_summary;
 
