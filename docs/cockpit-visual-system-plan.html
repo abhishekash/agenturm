@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Agenturm · Cockpit visual system plan</title><style>:root{color-scheme:light dark;--paper:#f7f8f2;--ink:#172019;--quiet:#475745;--rule:#b7c2b3;--aside:#e9eee4;--link:#276448;--t-canvas:#151a17;--t-text:#edf1e7;--t-muted:#abb4a5;--t-accent:#dceb5a;--t-row:#2b3429;--t-field:#222a24;--t-working:#86e3b5;--t-ready:#86d9ed;--t-bad:#ff8799}
+@media(prefers-color-scheme:dark){:root{--paper:#131915;--ink:#edf1e7;--quiet:#b8c3b3;--rule:#415047;--aside:#1e2921;--link:#a6deba}}
+*{box-sizing:border-box}html{scroll-padding-top:1rem}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.6 system-ui,sans-serif}main,header,footer{max-width:72rem;margin:auto;padding:1rem clamp(1rem,5vw,4rem)}header{padding-top:2.7rem}h1,h2,h3{line-height:1.14;text-wrap:balance}h1{font-size:clamp(2.25rem,6vw,4.5rem);margin:.22em 0}h2{font-size:clamp(1.5rem,3vw,2.05rem);border-top:1px solid var(--rule);padding-top:1.1rem;margin-top:2rem}h3{font-size:1.25rem;margin-top:1.8rem}p{max-width:83ch;margin:.75em 0}a{color:var(--link);text-underline-offset:.18em}a:focus-visible,[tabindex]:focus-visible,input:focus-visible{outline:3px solid var(--link);outline-offset:2px}.kicker{color:var(--quiet);font-size:.8rem;font-weight:750;text-transform:uppercase;letter-spacing:.12em}.deck{max-width:58ch;font-size:1.2rem;color:var(--quiet)}nav{display:flex;flex-wrap:wrap;gap:.45rem 1.3rem;margin-top:1.2rem}.skip{position:absolute;top:-5rem}.skip:focus{top:.2rem}.scroll,pre{max-width:100%;overflow:auto}table{border-collapse:collapse;min-width:42rem;width:100%;font-size:.94rem}th,td{text-align:left;vertical-align:top;border-bottom:1px solid var(--rule);padding:.65rem .8rem}th{background:var(--aside)}td:first-child{min-width:9rem}code,pre{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}p code,td code{background:var(--aside);padding:0 .15rem;overflow-wrap:anywhere}pre{font-size:.9rem;padding:.9rem;background:var(--aside);line-height:1.4}.terminal{margin:1rem 0}.terminal figcaption{font-size:.84rem;color:var(--quiet);font-weight:650}.terminal pre{margin:.35rem 0 0;background:var(--t-canvas);color:var(--t-text);border:1px solid var(--rule);border-radius:.2rem;font: .9rem/1.4 ui-monospace,SFMono-Regular,Consolas,monospace;font-variant-ligatures:none;tab-size:1}.before pre{color:#edf1e7;background:#151a17}.terminal i{color:var(--t-muted);font-style:normal}.tab{text-decoration:underline;color:var(--t-accent)}.chip{color:var(--t-text)}.row{background:var(--t-row);color:var(--t-text)}.field{background:var(--t-field)}.key,.ask{color:var(--t-accent)}.bad{color:var(--t-bad)}.working{color:var(--t-working)}.ready{color:var(--t-ready)}.mode{margin:.2rem .25rem .2rem .6rem}.modes{display:inline-block;font-size:.89rem;color:var(--quiet)}#bright:checked~article{--t-canvas:#fff;--t-text:#18202f;--t-muted:#4d5870;--t-accent:#805000;--t-row:#d4ddf0;--t-field:#e8ebf2;--t-working:#206540;--t-ready:#075b79;--t-bad:#ac2444}#mono:checked~article{--t-canvas:#151515;--t-text:#eee;--t-muted:#eee;--t-accent:#eee;--t-row:#eee;--t-field:#252525;--t-working:inherit;--t-ready:inherit;--t-bad:inherit}#mono:checked~article .row{color:#151515;font-weight:700}.byline{color:var(--quiet);font-size:.9rem}footer{padding-bottom:2.5rem}@media print{nav,.skip,.mode,.modes,label,footer{display:none}.scroll,pre{overflow:visible}table{min-width:0}.terminal{break-inside:avoid}tr{break-inside:avoid}main,header{padding:0}}</style></head><body><a class="skip" href="#plan">Skip to plan</a><header id="top"><div class="kicker">Agenturm / Design engineering</div><h1>A visual system for the terminal cockpit</h1><p class="deck">One shared pane edge. One strong task line. A clear difference between a tab, a filter and a selected row—even with color off.</p><nav aria-label="Plan sections"><a href="#1-the-visual-decision">Direction</a><a href="#2-component-sheet-what-to-build">Components</a><a href="#3-geometry-and-ownership">Geometry</a><a href="#4-delivery-sequence">Delivery</a><a href="#5-what-counts-as-finished">Acceptance</a></nav></header><main id="plan"><span class="modes" id="specimen-theme">Proposed specimen theme:</span> <input class="mode" name="appearance" id="observation" type="radio" checked><label for="observation">Observation</label><input class="mode" name="appearance" id="bright" type="radio"><label for="bright">Bright</label><input class="mode" name="appearance" id="mono" type="radio"><label for="mono">Monochrome</label><article><p><strong>Implementation plan · baseline <code>916ca045</code> · proposed, not shipped.</strong> <a href="cockpit-visual-system-plan.md">Markdown source</a>. The aim is to give every Agenturm surface the finish of Agent of Empires without making Agenturm look like a copy. Keep Rust, Ratatui, Crossterm, existing actions and the five saved themes. Change the drawing, not the job the product does.</p>
+<h2 id="1-the-visual-decision">1. The visual decision</h2>
+<p><strong>Build around the task row, not the box around it.</strong> The task title should be the strongest text in the frame. A quiet olive canvas, one shared seam between panes, a stable status gutter and light key legends should make the rest feel like one instrument. Keep the best detail already in Home: a strong first line, quieter identity beneath it and age aligned at the right. Use its two-line rhythm for rich items, not for every row in a dense table.</p>
+<p>Borrow three specific details from AoE: <a href="https://github.com/agent-of-empires/agent-of-empires/blob/689436e23dfd5b985679f6cdede5ffd901e1bd90/src/tui/home/render.rs">adjacent panes share an edge</a>; <a href="https://github.com/agent-of-empires/agent-of-empires/blob/689436e23dfd5b985679f6cdede5ffd901e1bd90/src/tui/components/hint_buttons.rs">keys and verbs are drawn as separate spans</a>; <a href="https://github.com/agent-of-empires/agent-of-empires/blob/689436e23dfd5b985679f6cdede5ffd901e1bd90/src/tui/home/icons.rs">status marks occupy a small, predictable gutter</a>. Do not copy its logo, amber palette, embedded agent artwork or session controls. No gradients, shadow panels, icon font, full-screen pulse, or invented activity to fill blank space.</p>
+<h3 id="the-first-paired-frame">The first paired frame</h3>
+<p>The <strong>before</strong> is the first ten rows of a real Observation-theme 80×24 <code>TestBackend</code> capture, with trailing blanks removed. Both excerpts show the same synthetic tasks, counts, states and selection. The <strong>proposal</strong> is a drawing target, not a candidate capture. The HTML shows the cell styling as well as the characters.</p>
+<figure class="terminal before"><figcaption>Baseline · actual cells · 80 × 24 crop</figcaption><pre tabindex="0" aria-label="Baseline · actual cells · 80 × 24 crop"><code><span style="color:#edf1e7;background-color:#151a17"> </span><span style="color:#edf1e7;background-color:#151a17;font-weight:700"> Agenturm</span><span style="color:#abb4a5;background-color:#151a17"> command center  ·  v0.3.18</span><span style="color:#edf1e7;background-color:#151a17">                         </span><span style="color:#abb4a5;background-color:#151a17">F2 Themes  ? Help</span><span style="color:#edf1e7;background-color:#151a17"> </span>
+<span style="color:#edf1e7;background-color:#151a17"> </span><span style="color:#abb4a5;background-color:#1c221e"> Views  </span><span style="color:#edf1e7;background-color:#2b3429;font-weight:700">[1 Agents]</span><span style="color:#edf1e7;background-color:#1c221e">  2 Activity  3 MCP  4 Traces  5 Host  6 Metrics  7 Findings</span><span style="color:#edf1e7;background-color:#151a17"> </span>
+<span style="color:#edf1e7;background-color:#151a17"> </span><span style="color:#edf1e7;background-color:#1c221e"> T Today 14  </span><span style="color:#edf1e7;background-color:#2b3429;font-weight:700">[O History 14]</span><span style="color:#edf1e7;background-color:#1c221e">  G Group: Project                                 </span><span style="color:#edf1e7;background-color:#151a17"> </span>
+<span style="color:#edf1e7;background-color:#151a17"> </span><span style="color:#abb4a5;background-color:#1c221e"> State </span><span style="color:#edf1e7;background-color:#2b3429;font-weight:700">[All 14]</span><span style="color:#edf1e7;background-color:#1c221e">  Attention 1  Working 2  Ready 8  Inactive 1  </span><span style="color:#ff8799;background-color:#1c221e">E Errors 1</span><span style="color:#edf1e7;background-color:#1c221e">      </span><span style="color:#edf1e7;background-color:#151a17"> </span>
+<span style="color:#edf1e7;background-color:#151a17"> </span><span style="color:#394239;background-color:#1c221e">╭</span><span style="color:#abb4a5;background-color:#1c221e"> Tasks </span><span style="color:#394239;background-color:#1c221e">─────────────────────────────────────────────────────────────────────╮</span><span style="color:#edf1e7;background-color:#151a17"> </span>
+<span style="color:#edf1e7;background-color:#151a17"> </span><span style="color:#394239;background-color:#1c221e">│</span><span style="color:#abb4a5;background-color:#1c221e">   Task                                       Agent      Last state Updated↓</span><span style="color:#394239;background-color:#1c221e">│</span><span style="color:#edf1e7;background-color:#151a17"> </span>
+<span style="color:#edf1e7;background-color:#151a17"> </span><span style="color:#394239;background-color:#1c221e">│</span><span style="color:#edf1e7;background-color:#1c221e">                                                                            </span><span style="color:#394239;background-color:#1c221e">│</span><span style="color:#edf1e7;background-color:#151a17"> </span>
+<span style="color:#edf1e7;background-color:#151a17"> </span><span style="color:#394239;background-color:#1c221e">│</span><span style="color:#abb4a5;background-color:#1c221e;font-weight:700">   team/agenturm · 10                                                       </span><span style="color:#394239;background-color:#1c221e">│</span><span style="color:#edf1e7;background-color:#151a17"> </span>
+<span style="color:#edf1e7;background-color:#151a17"> </span><span style="color:#394239;background-color:#1c221e">│</span><span style="color:#edf1e7;background-color:#2b3429;font-weight:700">› ▸ Implement agent tool hierarchy            Codex      Working    2m ago  </span><span style="color:#394239;background-color:#1c221e">│</span><span style="color:#edf1e7;background-color:#151a17"> </span>
+<span style="color:#edf1e7;background-color:#151a17"> </span><span style="color:#394239;background-color:#1c221e">│</span><span style="color:#edf1e7;background-color:#1c221e">    Repair prompt history                     </span><span style="color:#abb4a5;background-color:#1c221e">Codex     </span><span style="color:#edf1e7;background-color:#1c221e"> </span><span style="color:#abb4a5;background-color:#1c221e">Ready     </span><span style="color:#edf1e7;background-color:#1c221e"> </span><span style="color:#abb4a5;background-color:#1c221e">5m ago  </span><span style="color:#394239;background-color:#1c221e">│</span><span style="color:#edf1e7;background-color:#151a17"> </span></code></pre></figure>
+
+<figure class="terminal proposal"><figcaption>Target · same data · proposed paint</figcaption><pre tabindex="0" aria-label="Target · same data · proposed paint"><code> <b>Agenturm</b>  /  <b>Agents</b>                      <i>v0.3.18</i>             F2 Themes  ? Help
+<i> <strong class="tab">1 Agents</strong>   2 Activity   3 MCP   4 Traces   5 Host   6 Metrics   7 Findings</i>
+<i> T Today 14    <span class="chip">[O History 14]</span>    G Group: Project</i>
+<i> <span class="chip">[All 14]</span>   Attention 1   Working 2   Ready 8   Inactive 1   E Errors 1</i>
+<b> Tasks</b><i> ───────────────────────────────────────────────────────────────────────</i>
+<i>     Task                                      Agent      Last state    Updated↓</i>
+<i>     team/agenturm · 10</i>
+<span class="row"> › ▸ <b>Implement agent tool hierarchy</b>            Codex      <span class="working">● Working</span>       2m ago</span>
+     Repair prompt history                     Codex      <span class="ready">◇ Ready</span>         5m ago</code></pre></figure>
+
+<p>A title rule replaces the perimeter, a single-line underline identifies the active destination <strong>on its existing text</strong> (no extra row), and only the selected task gets a full-width fill. The tree marker stays distinct from selection. Omitting the header’s blank margin buys a row without changing font size or removing a control. Do not force two-line cells where existing rows fit in one. Do not redefine <strong>Ready</strong> as a successful check.</p>
+<h2 id="2-component-sheet-what-to-build">2. Component sheet: what to build</h2>
+<p>Implement these as theme roles and small drawing functions <strong>inside <code>agenturm-ui</code></strong>. The names below describe proposed parts, not new crates or APIs that plugins must implement.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable plan table"><table>
+<thead>
+<tr>
+<th>Element</th>
+<th>Drawing contract</th>
+<th>A reviewer should reject</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Shell, pane, separator</td>
+<td>One-cell horizontal inset where space permits. Title at the first content column. Adjacent panes share one low-contrast seam. Only a floating surface needs a closed perimeter.</td>
+<td>Doubled rules, borders touching letters, a third frame around a two-pane split.</td>
+</tr>
+<tr>
+<td>Type and spacing</td>
+<td>Three levels: bold subject, ordinary value, muted metadata. Align title, row content and detail values to repeatable columns. One cell inside a control; two between key/verb groups. Use a blank row between sections, not between every fact.</td>
+<td>All-caps headings plus bold rows plus bright borders competing for the same emphasis.</td>
+</tr>
+<tr>
+<td>Destination, tab, filter</td>
+<td>Active destination/tab: bold underline; active filter: tight brackets, ordinary background. Focus: a leading caret or focused field edge. Keep the names, counts, width-dependent aliases and key assignments.</td>
+<td>A filter that looks like a selected row; “active” disappearing without color; an extra row just for an underline.</td>
+</tr>
+<tr>
+<td>List, tree, table</td>
+<td>Full-width fill and <code>›</code> only on the focused selection. Preserve context selection with a quieter marker when focus is in detail. Reserve separate cells for tree disclosure and status. Left-align names; align numbers/ages at the right edge. Limit striping to dense tables.</td>
+<td>A spinner moving the title column; pointer selection landing one row below the painted marker; striping brighter than selection.</td>
+</tr>
+<tr>
+<td>State and progress</td>
+<td>Candidate marks: <code>!</code> needs attention, <code>×</code> failed, <code>●</code> working, <code>◇</code> ready, <code>—</code> unknown. Resolve from the <strong>existing display state</strong> and retain its label/qualifier. Keep selection color independent of outcome. Use a static marker by default.</td>
+<td>Coloring “last reported” as live; a green check on a task meaning tests passed; animation triggered by an old observation.</td>
+</tr>
+<tr>
+<td>Key strip and notices</td>
+<td>Key in accent, verb in ordinary text; keep each pair whole. Separate informational count/scope from command hints. Drop lowest-priority whole hints on overflow; keep the actual escape/help path in context.</td>
+<td><code>Enter inspe…</code>, a colored full-width advertising strip, or a notice that changes footer height every refresh.</td>
+</tr>
+<tr>
+<td>Search, menus and dialogs</td>
+<td>Shared label, field surface, visible caret and placeholder style. Menu highlight matches list selection. Dialogs use one perimeter, one-cell side inset, title, content and one hint row. Distinguish destructive intent from focus. Apply to settings/forms and existing confirmation controls only.</td>
+<td>Roster search drawn as border decoration while palette search looks like an unrelated product; bright inactive buttons; background resize exposing stale modal edges.</td>
+</tr>
+<tr>
+<td>Inspectors, readers, logs</td>
+<td>Section label muted, observed value normal, selected subject bold. Align short field labels; wrap long values at the value column. Keep original content separate from UI decoration. Show paused-follow/new-output indicators without restyling the entire log.</td>
+<td>Formatting source text as application chrome; ellipses cutting wide glyphs; a task title losing focus styling because new output arrived.</td>
+</tr>
+<tr>
+<td>Metrics, charts and sparklines</td>
+<td>Quiet axes and labels, one series emphasis, explicit units; align legends with the plot. Keep missing samples visually distinct from measured zero. Use a text marker or distinct stroke where hue alone would distinguish series.</td>
+<td>A decorative filled area implying coverage that was never recorded; a legend that shifts the plot on selection.</td>
+</tr>
+<tr>
+<td>Empty, loading, error and partial</td>
+<td>Use the same leading column as populated content. One short headline, one quieter explanation, then any existing action. Keep the region’s size stable. Error color belongs to the error, not the entire pane.</td>
+<td>A blank bordered box, a busy animation on an idle archive, or empty/unknown styled as success.</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="two-details-to-match-across-screens">Two details to match across screens</h3>
+<p>These are component crops, not new pages. The dot and diamond never stand in for their text labels. The narrow gutter at the seam belongs to the preview, not both panes.</p>
+<figure class="terminal proposal"><figcaption>Split workspace · proposed detail</figcaption><pre tabindex="0" aria-label="Split workspace · proposed detail"><code> Tasks                              <i>│</i> Selected task
+<span class="row"> › <b>Checkout review</b>       <span class="ask">! Approval</span> </span><i>│</i> Checkout review
+<i>   payments-web · Pi                </i><i>│</i> payments-web · Pi
+   Retry refund test     <span class="bad">× Failed</span>   <i>│</i>
+                                    <i>│</i> Last state    Approval requested
+ <b class="key">Enter</b> Inspect    <b class="key">/</b> Search    <b class="key">?</b> Help</code></pre></figure>
+
+<figure class="terminal proposal"><figcaption>Command palette · proposed detail</figcaption><pre tabindex="0" aria-label="Command palette · proposed detail"><code><i> ╭─ Commands ─────────────────────────────────────────╮</i>
+ │ <i>Search</i>   <span class="field">hist<b>▏</b></span>                                     │
+ │                                                    │
+ │ <span class="row">› <b>Session history</b>                                  </span>│
+ │   Prompt history                                   │
+ │                                                    │
+ │ <b class="key">Enter</b> Select    <b class="key">Esc</b> Close                          │
+<i> ╰────────────────────────────────────────────────────╯</i></code></pre></figure>
+
+<p>The palette crop illustrates field, caret, result rows and footer; its labels are illustrative, not a proposed change to the command inventory.</p>
+<p><strong>Theme contract.</strong> Start from Observation’s actual canvas <code>#151a17</code>, surface <code>#1c221e</code>, text <code>#edf1e7</code>, muted <code>#abb4a5</code>, accent <code>#dceb5a</code> and cursor fill <code>#2b3429</code>. Keep the olive/lime identity; do not hard-code those colors into widgets. Map each role through <code>theme.rs</code> for Observation, Current, Bright, Dark and Solarized. Check text on its <em>actual</em> background (ordinary, selected, field, overlay); target ≥4.5:1 for essential foreground/background pairs in the supplied true-color palettes. This is a token check, not a claim about all terminal fonts. In <code>NO_COLOR</code>, use weight, underline, reverse and marks; if underline or a decorative glyph is unavailable, retain a textual active marker or ASCII substitute. No Nerd Font dependency.</p>
+<p><strong>Motion budget.</strong> Ship the static design first. If a later pass adds motion, animate one reserved cell only while an existing foreground operation is actually pending. No new idle repaint timer; no blink for failure, hover or selection. Reduced-motion/static output must communicate the same state. No visual feature in this plan requests new telemetry.</p>
+<h2 id="3-geometry-and-ownership">3. Geometry and ownership</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable plan table"><table>
+<thead>
+<tr>
+<th>Terminal</th>
+<th>Required composition</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>60×18</td>
+<td>Single content pane. Preserve the compact navigation/hint variants, status label and target identity. Drop secondary decoration before a content row. Fit the active field and its caret. Below the existing minimum, retain the resize notice.</td>
+</tr>
+<tr>
+<td>80×24</td>
+<td>Design reference. Agents keeps one header row, one destination row and two filter rows. The Tasks region begins on row 5 (one-based). Home retains its separate, lighter header and does <strong>not</strong> acquire the Agents filter or tab bars.</td>
+</tr>
+<tr>
+<td>120×24 and 120×32</td>
+<td>Exercise the boundary: roster inspector can appear at 120×24; Home remains single-pane until 120×32. At 120×32 preserve Home’s 65-column list and 55-column remainder including divider. Let the preview own the seam; do not spend two columns on it.</td>
+</tr>
+<tr>
+<td>120×36 and 160×40</td>
+<td>Keep one list/detail composition. Extra width buys title, detail and chart space, not more nested panels. Test long titles, Unicode, folded trees, dense results and nearly empty lists.</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Where the drawing lives.</strong> Under <code>crates/applications/agenturm-ui/src/</code>, keep <code>theme.rs</code> as palette and cell-width owner. Put only used, shared draw/layout parts in a private <code>components/</code> module. First candidates: <code>key_strip</code>, <code>pane_frame</code>, <code>row</code>, <code>field</code>; add others on a second real use. <code>keymap.rs</code> stays authoritative for bindings; <code>workspace/navigation.rs</code> owns pointer targets. A draw helper should accept its available <code>Rect</code>, style roles and existing labels/actions, and return the exact visible hit rectangles. No second width calculation in input handling. Render only the visible window. Do not introduce a generic widget tree, a new renderer dependency or a second catalog of state names.</p>
+<p><strong>Boundaries.</strong> No changes to provider parsing, approved actions, filter definitions, evidence attribution, persistence, query frequency, or plugin contracts. Labels must not gain facts just to complete a design. Use a configured synthetic adapter with an unfamiliar provider name in the final replay. A renderer that needs to know it is drawing Claude rather than Pi has crossed the wrong boundary.</p>
+<h2 id="4-delivery-sequence">4. Delivery sequence</h2>
+<p>Effort is a planning estimate for one Rust TUI engineer with design review available, not a delivery promise. Budget <strong>9–14 engineer-days</strong> across seven independently reviewable changes. Do not bulk-migrate the rare screens before the pilot looks right in an actual terminal.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable plan table"><table>
+<thead>
+<tr>
+<th>Change / estimate</th>
+<th>Work and owner</th>
+<th>Exit evidence / dependency</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>1 · Freeze the reference</strong> · 1 day</td>
+<td>UI + design: pin the baseline, fixture, theme and viewport. Extend <code>workspace/command_center_visual_tests.rs</code> only as needed for a contact sheet: roster, Home, selected detail, modal, chart and empty state. Use existing synthetic data and record the capture recipe.</td>
+<td>Same screen twice under a fixed clock yields the same glyph/style cells. Attach old frames; inventory every surface against the existing panel ledger. No production paint changes.</td>
+</tr>
+<tr>
+<td><strong>2 · Prove one screen</strong> · 2–3 days</td>
+<td>UI: deliver the 80×24 Agents slice in <code>workspace/command_center.rs</code> and <code>workspace/navigation.rs</code>. Introduce only roles/primitives used by that screen. Render footer keys independently, clarify tabs vs filters, remove the doubled wide seam.</td>
+<td>Compare same-data before/after at 80×24 plus 60×18 and 120×24. Reviewers can point to the sole selection, active destination and pane edge in monochrome. If the visual reviewer prefers the old composition or cannot distinguish those states, refine this slice before porting it. Depends on 1.</td>
+</tr>
+<tr>
+<td><strong>3 · Port Home and overlays</strong> · 1–2 days</td>
+<td>UI: apply shared rows/panes to <code>workspace/command_center/home.rs</code>; migrate <code>palette.rs</code>, <code>help.rs</code>, appearance picker and roster search. Build field/hint/dialog variants using existing commands.</td>
+<td>Frame strip: unfocused → focused → edited → no matches → closed. Background cells restore exactly on close; hover, where supported, changes only the intended cells. Depends on 2.</td>
+</tr>
+<tr>
+<td><strong>4 · Evidence surfaces</strong> · 2–3 days</td>
+<td>UI: migrate <code>workspace/inspector.rs</code>, <code>evidence_view.rs</code>, <code>operation_table.rs</code>, <code>permission_timeline.rs</code>, <code>findings.rs</code>, prompt and source readers. Standardize tables, trees, receipts, long text, loading/error notices and selection.</td>
+<td>Same component styles on Activity, MCP, Traces, permission detail and source-reader samples; reproduced key/owner and privacy tests remain green. Depends on 2; coordinate shared parts with 3.</td>
+</tr>
+<tr>
+<td><strong>5 · Charts and secondary surfaces</strong> · 1–2 days</td>
+<td>UI: <code>usage_chart.rs</code>, <code>metric_history.rs</code>, <code>workbench.rs</code> and <code>workbench/</code> (tasks, handoff, workflow, host, investigations, evaluations), plus <code>live_receiver.rs</code> and <code>live_receiver/</code>. Reuse the same shell, table, legend, field and footer primitives.</td>
+<td>Contact sheet includes zero vs missing, archive vs live receiver, populated/empty workbench, chart/list and a destructive or confirmation state where one exists. Every ledger row has an owner and a migrated or explicitly not-applicable status. Depends on 3–4.</td>
+</tr>
+<tr>
+<td><strong>6 · Terminal qualification</strong> · 1–2 days</td>
+<td>QA + UI: run the matrix below; fix border junctions, narrow text, palette contrast, hit rectangles and redraws. Use isolated fixture homes and separate color/no-color processes.</td>
+<td>Attach style-cell diffs, real terminal pairs, regressions and any untested environment. No cosmetic change is accepted by updating snapshots alone. Depends on 2–5.</td>
+</tr>
+<tr>
+<td><strong>7 · Ship and remove duplicates</strong> · 1 day</td>
+<td>Maintainer: remove superseded drawing helpers after their last caller migrates. Update the theme/help illustrations and add the component sheet to contributor docs. Keep old preference names readable.</td>
+<td>Confirm release gates, link evidence in release notes, verify no new dependency or schema. Revert the last visual slice if necessary; no archive migration or user action to roll back. Depends on 6.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="5-what-counts-as-finished">5. What counts as finished</h2>
+<p><strong>Mechanical checks.</strong> Use Ratatui <code>TestBackend</code> for glyph, foreground, background and modifier assertions; count terminal cells, not bytes. Pin fixtures for ordinary, selected, selected-but-unfocused, hovered where supported, editing, disabled, loading, failed, unknown and empty. Check that the separator occupies one column, selection occupies one row footprint, footer pairs never split, and a mouse target ends at its last painted cell. For resize, test 80→120→60→80 with a picker open and with a scrolled reader. Exercise CJK, a combining accent and a ZWJ emoji at the clipping boundary. Verify the old target and scroll anchor survive. Run color and <code>NO_COLOR</code> in fresh processes. Keep golden files small: representative elements plus a few composed screens; review every deliberate baseline change.</p>
+<p><strong>Real-terminal and visual review.</strong> Every PR includes its changed screen at 80×24 and the most stressful size, with identical data, font, zoom and theme before and after. At release, assemble a contact sheet: Home, Agents, inspector, palette, search, long reader, chart, empty and error states. Cover all five palettes in style tests; review Observation, Bright and monochrome contact sheets at actual size, plus a spot check of the other three themes. Check Linux direct and in tmux, and a supported macOS terminal. Review without relying on labels alone: can a reviewer distinguish selected row vs active tab vs filter? Do neighboring panes share a clean edge? Do key pairs and numeric columns align? Does the overlay look related to the screen beneath it? Shuffle baseline and candidate labels for an actual-size A/B comparison. Ask which frame feels more finished and why, before revealing the revisions. Record the preference and one precise reason about hierarchy, alignment or emphasis; a tie is a reason to revisit the pilot, not to propagate it. Capture disagreements as an exact screen, cell region and requested adjustment. Named design reviewer and maintainer sign off on the actual frames; automated tests do not certify taste.</p>
+<p><strong>Performance and safety stop conditions.</strong> Compare a warmed release build against the pinned baseline using the same roster fixture and terminal (at least 30 alternating samples per arm for selection, overlay open/close and resize). Record p50/p95 key-to-visible-frame, viewport, font, OS, emulator and build. Keep the <a href="cockpit-performance-plan.md">prepared-navigation target</a> of 16 ms p95; if baseline already misses it, report that separately and block a reproducible regression beyond measurement noise. A settled screen must not acquire new periodic redraws. Block rollout for wrong-target input, missing qualifiers, clipped wide glyphs in supported configurations, false live/success styling, broken saved themes or private text in capture artifacts. An unavailable platform remains <strong>not tested</strong>, not passed.</p>
+<h3 id="first-implementation-ticket-make-one-roster-worth-copying">First implementation ticket: make one roster worth copying</h3>
+<p><strong>Scope:</strong> <code>workspace/command_center.rs</code>, <code>workspace/navigation.rs</code>, <code>theme.rs</code>, the first actually shared helpers, and their UI tests. Keep totals, sorting, row identity, controls and footer capacity unchanged or better. Use the 80×24 pair above as the brief. Include a 120×24 capture showing the seam.</p>
+<p><strong>Ready for review when:</strong> active tab, active filter, focused selection and status use four distinguishable treatments in Observation and monochrome; the row carries the same data as baseline; the full keyboard hint pair is painted or omitted; pointer edge cells still map to the painted target. Attach the paired frames before moving on to Home or another pane. If there is time for only one PR after baseline capture, ship this one.</p>
+<h3 id="reproduce-the-baseline">Reproduce the baseline</h3>
+<p>From the repository root at the pinned revision, use a new temporary directory. The capture hook exports real Ratatui cells. Treat freezes of clock/age for future long-lived goldens as work in change 1, not as an existing guarantee.</p>
+<pre><code class="language-sh">frames=$(mktemp -d)
+env -u NO_COLOR AGENTURM_UI_PREFERENCES=0 AGENTURM_UI_CAPTURE_DIR=&quot;$frames&quot; \
+  cargo test --locked -p agenturm-ui --lib command_center_pinned_frames_keep_tasks_and_controls_readable
+NO_COLOR=1 AGENTURM_UI_PREFERENCES=0 AGENTURM_UI_CAPTURE_DIR=&quot;$frames&quot; \
+  cargo test --locked -p agenturm-ui --lib command_center_pinned_frames_keep_tasks_and_controls_readable
+</code></pre>
+<p>For migration PRs, run <code>cargo test --locked -p agenturm-ui</code>, then workspace formatting, Clippy and tests per the <a href="rust-workspace-architecture.md">workspace guide</a>. Reuse the <a href="usability/panel-ledger.html">62-state panel ledger</a> for routes, the <a href="rfcs/rust-ui-compact-navigation.md">compact-navigation contract</a> for established layout and the <a href="usability/filters.html">filter fixture instructions</a> for a real PTY. The ledger is a coverage inventory, not a visual pass. This document is the blueprint; only the baseline, not the proposed UI, has been rendered by Agenturm here.</p></article></main><footer><a href="#top">Back to contents</a></footer></body></html>
