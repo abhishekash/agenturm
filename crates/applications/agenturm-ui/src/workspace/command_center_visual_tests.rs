@@ -165,7 +165,7 @@ fn fixture() -> AgentList {
             snapshot_id: 42.into(),
         }),
         notice: None,
-        day_start_unix_ns: 1,
+        local_day: 1..u64::MAX,
     });
     agents
 }
@@ -200,7 +200,7 @@ fn long_catalog(len: usize) -> SessionCatalog {
             snapshot_id: 42.into(),
         }),
         notice: None,
-        day_start_unix_ns: 1,
+        local_day: 1..u64::MAX,
     }
 }
 
@@ -225,7 +225,7 @@ fn long_evidence(len: usize) -> crate::UiModel {
                 .map(|i| crate::EvidenceRow {
                     cells: vec![
                         format!("event-{i:04}"),
-                        if i % 3 == 0 { "Native request" } else { "Tool" }.into(),
+                        "Same display label".into(), // Membership must not depend on translated text.
                         format!("任务 {i:04}"),
                     ],
                     details: vec![agenturm_kernel::MetricRow {
@@ -236,6 +236,7 @@ fn long_evidence(len: usize) -> crate::UiModel {
                 .collect(),
         ),
     );
+    ui.evidence.values_mut().next().unwrap().native_request_rows = (0..len).step_by(3).collect();
     ui
 }
 
@@ -381,7 +382,7 @@ fn roster_render_facts_refresh_with_visibility_and_catalog() {
         "{text}"
     );
     assert!(
-        !text.contains("Same name") && text.contains("Errors 1"),
+        !text.contains("Same name") && !text.contains("Errors 1"),
         "{text}"
     );
     let identity = agents.current().map(session_key).unwrap();
@@ -392,7 +393,7 @@ fn roster_render_facts_refresh_with_visibility_and_catalog() {
         older: None,
         request_continuation: None,
         notice: None,
-        day_start_unix_ns: 1,
+        local_day: 1..u64::MAX,
     });
     let text = glyph_lines(&render(&mut agents, 80, 24, false, None)).join("\n");
     assert_eq!(agents.current().map(session_key), Some(identity));
@@ -407,7 +408,7 @@ fn roster_render_facts_refresh_with_visibility_and_catalog() {
 fn evidence_projection_keeps_exact_unicode_row_focused_through_resize() {
     let mut ui = long_evidence(200);
     ui.scroll = 93;
-    assert_eq!(ui.toggle_activity_prompts(), Some(true));
+    assert_eq!(ui.toggle_activity_requests(), Some(true));
     let before = ui.evidence_visible().unwrap().as_ptr();
     assert!(ui.evidence_filter_key(KeyCode::Char('/')));
     for ch in "café -009".chars() {
@@ -445,7 +446,7 @@ fn evidence_projection_keeps_exact_unicode_row_focused_through_resize() {
     }
     assert!(ui.evidence_filter_key(KeyCode::Esc));
     assert_eq!(ui.evidence_actual_row(), Some(96));
-    assert_eq!(ui.toggle_activity_prompts(), Some(false));
+    assert_eq!(ui.toggle_activity_requests(), Some(false));
     assert_eq!(ui.evidence_visible(), None);
     assert_eq!(ui.evidence_actual_row(), Some(96));
 }
@@ -577,7 +578,7 @@ fn last_state_keeps_requests_and_lifecycle_separate_from_tool_results() {
     }));
     row.updated_at_unix_ns = 0;
     let mut agents = AgentList {
-        time_scope: TimeScope::All,
+        time_scope: TimeScope::History,
         ..AgentList::default()
     };
     for (state, complete, open, cell, detail) in [
@@ -956,7 +957,7 @@ fn attention_fixture(variant: AttentionVariant) -> AttentionFixture {
             older: None,
             request_continuation: None,
             notice: None,
-            day_start_unix_ns: 1,
+            local_day: 1..u64::MAX,
         },
         evidence,
     }
@@ -1458,7 +1459,7 @@ fn command_center_home_requires_material_review_and_proven_work() {
         .as_ref()
         .unwrap()
         .changed_at_unix_ns;
-    catalog.day_start_unix_ns = changed;
+    catalog.local_day.start = changed;
     let mut old = catalog.sessions[3].clone();
     old.session_id = "s-14a".into();
     let old_review = old.home_evidence.review.as_mut().unwrap();
@@ -1619,7 +1620,7 @@ fn command_center_pinned_frames_distinguish_loading_empty_and_failure() {
                     older: None,
                     request_continuation: None,
                     notice: None,
-                    day_start_unix_ns: 1,
+                    local_day: 1..u64::MAX,
                 });
             }
             let buffer = render(&mut agents, width, height, pending, message);

@@ -120,4 +120,4 @@ cargo test --release --locked -p agenturm-app --test cockpit_reference \
   -- --ignored --exact reference_cockpit_under_ingest --nocapture
 ```
 
-The [panel ledger](panel-ledger.html) names the unexercised paths and how to test them. To republish the four self-contained HTML documents from their Markdown sources, run `python3 scripts/usability/render_docs.py` with `markdown-it-py==3.0.0` installed.
+The [panel ledger](panel-ledger.html) names the unexercised paths and how to test them. To regenerate the audit, cockpit guides and skill in self-contained HTML from their Markdown sources, run `python3 scripts/usability/render_docs.py` with `markdown-it-py==3.0.0` installed.

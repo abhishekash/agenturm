@@ -4,6 +4,7 @@ use super::*;
 use crate::keymap::{self, Destination};
 use crate::workbench::investigation::{Investigation, InvestigationInput};
 use crate::workbench::{PromptKind, PromptReceiver, WorkInput, Workbench, prompt_channel};
+use agenturm_kernel::session_scope::SessionTimeScope as TimeScope;
 use agenturm_kernel::workflow_notifications::WorkflowNotificationAuthority;
 use agenturm_kernel::{ReadSnapshot, RelationshipKind};
 use ratatui::buffer::CellWidth;
@@ -29,6 +30,8 @@ mod reader;
 #[cfg(test)]
 mod reader_interaction_tests;
 mod review_visibility;
+#[cfg(test)]
+mod roster_filter_tests;
 mod view_io;
 
 use command_center::{HomeRow, HomeSections};
@@ -151,10 +154,8 @@ pub struct SessionCatalog {
     pub older: Option<SessionCursor>,
     pub request_continuation: Option<RequestContinuation>,
     pub notice: Option<String>,
-    /// Local calendar-day start in Unix nanoseconds, resolved by the host for
-    /// the instant this page was read. It keeps the Today boundary off the UI
-    /// thread and out of provider code.
-    pub day_start_unix_ns: u64,
+    /// Host-local calendar date at the page read, [midnight, next midnight) in Unix ns.
+    pub local_day: std::ops::Range<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -229,47 +230,10 @@ pub enum WorkspaceView {
     Traces,
 }
 
-/// Roster time scope. `All` is the approved landing behavior; `Today` is the
-/// discoverable narrowed scope and `History` keeps the complete retained page.
-/// UI-03 owns the final Today boundary; this shell preserves the scope across
-/// refresh, resize and session changes.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum TimeScope {
-    Today,
-    #[default]
-    All,
-}
-
-impl TimeScope {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Today => "Today",
-            Self::All => "History",
-        }
-    }
-
-    fn kernel(self) -> agenturm_kernel::session_scope::SessionTimeScope {
-        match self {
-            Self::Today => agenturm_kernel::session_scope::SessionTimeScope::Today,
-            Self::All => agenturm_kernel::session_scope::SessionTimeScope::History,
-        }
-    }
-
-    /// The neutral kernel rule consumes the host-resolved local day start.
-    /// `History` (the approved landing scope) always accepts.
-    fn accepts(self, row: &RecordedSession, day_start_unix_ns: u64) -> bool {
-        agenturm_kernel::session_scope::in_session_time_scope(
-            self.kernel(),
-            agenturm_kernel::session_scope::SessionScopeFacts {
-                state: row.state.as_deref(),
-                updated_at_unix_ns: row.updated_at_unix_ns,
-                // Acknowledging the notification does not resolve the request.
-                // Keep an open request in Today until fresh evidence clears it.
-                pending_input: !row.pending_requests.is_empty(),
-                reviewed: row.reviewed,
-            },
-            day_start_unix_ns,
-        )
+fn time_label(scope: TimeScope) -> &'static str {
+    match scope {
+        TimeScope::Today => "Today",
+        TimeScope::History => "History",
     }
 }
 
@@ -308,33 +272,29 @@ pub enum WorkspaceResponse {
 enum Filter {
     #[default]
     All,
-    Active,
     Attention,
+    Active,
     Finished,
-    ToReview,
     Inactive,
+    ToReview,
 }
 
 impl Filter {
+    const ORDER: [Self; 6] = [
+        Self::All,
+        Self::Attention,
+        Self::Active,
+        Self::Finished,
+        Self::Inactive,
+        Self::ToReview,
+    ];
+
     fn next(self) -> Self {
-        match self {
-            Self::All => Self::Attention,
-            Self::Attention => Self::Active,
-            Self::Active => Self::Finished,
-            Self::Finished => Self::Inactive,
-            Self::Inactive | Self::ToReview => Self::All,
-        }
+        Self::ORDER[(self as usize + 1) % Self::ORDER.len()]
     }
 
     fn previous(self) -> Self {
-        match self {
-            Self::All => Self::Inactive,
-            Self::Attention => Self::All,
-            Self::Active => Self::Attention,
-            Self::Finished => Self::Active,
-            Self::Inactive => Self::Finished,
-            Self::ToReview => Self::All,
-        }
+        Self::ORDER[(self as usize + Self::ORDER.len() - 1) % Self::ORDER.len()]
     }
 
     fn label(self) -> &'static str {
@@ -371,7 +331,7 @@ impl Filter {
                     && !Self::Attention.accepts(session)
                     && matches!(
                         state,
-                        Some("paused" | "idle" | "stopped" | "cancelled" | "closed")
+                        Some("paused" | "idle" | "stopped" | "cancelled" | "canceled" | "closed")
                     )
             }
             Self::ToReview => {
@@ -566,7 +526,9 @@ impl AgentList {
         }
         let show_more = self.show_more_selected;
         self.update(catalog);
-        self.show_more_selected = show_more;
+        self.show_more_selected = show_more
+            && !self.visible.is_empty()
+            && self.catalog.as_ref().is_some_and(|c| c.older.is_some());
         true
     }
 
@@ -581,64 +543,33 @@ impl AgentList {
         }
     }
 
-    /// Membership and time scope, without the status, error or search facets.
-    fn in_session_scope(&self, session: &RecordedSession) -> bool {
-        self.in_identity_scope(session) && self.time_scope.accepts(session, self.day_start())
-    }
-
-    fn matches_search(&self, session: &RecordedSession) -> bool {
-        let query = self.search.to_ascii_lowercase();
-        query.is_empty()
-            || session.session_id.to_ascii_lowercase().contains(&query)
-            || session.harness_id.to_ascii_lowercase().contains(&query)
-            || session
-                .worker_id
-                .as_deref()
-                .is_some_and(|worker| worker.to_ascii_lowercase().contains(&query))
-            || command_center::provider(session)
-                .to_ascii_lowercase()
-                .contains(&query)
-            || session
-                .task_title
-                .as_deref()
-                .is_some_and(|title| title.to_ascii_lowercase().contains(&query))
-            || session
-                .project_path
-                .as_deref()
-                .is_some_and(|project| project.to_ascii_lowercase().contains(&query))
-            || command_center::roster_activity(session)
-                .is_some_and(|action| action.to_ascii_lowercase().contains(&query))
-            || session.native_context.as_deref().is_some_and(|context| {
-                [
-                    context.agent_name.as_deref(),
-                    context.agent_role.as_deref(),
-                    context.agent_path.as_deref(),
-                    context.model_provider.as_deref(),
-                ]
-                .iter()
-                .flatten()
-                .any(|name| name.to_ascii_lowercase().contains(&query))
-            })
-            || session
-                .state
-                .as_ref()
-                .is_some_and(|state| state.contains(&query))
-            || session
-                .reason
-                .as_ref()
-                .is_some_and(|reason| reason.contains(&query))
-    }
-
-    fn accepts_scope(&self, session: &RecordedSession) -> bool {
-        self.in_session_scope(session)
-            && (!self.errors_only || errors_only(session))
-            && self.matches_search(session)
-    }
-
-    fn day_start(&self) -> u64 {
-        self.catalog
-            .as_ref()
-            .map_or(0, |catalog| catalog.day_start_unix_ns)
+    fn matches_search(&self, row: &RecordedSession, query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        let matches = |text: &str| text.to_lowercase().contains(query);
+        let context = row.native_context.as_deref();
+        [
+            Some(row.session_id.as_str()),
+            Some(row.harness_id.as_str()),
+            row.worker_id.as_deref(),
+            row.task_title.as_deref(),
+            row.project_path.as_deref(),
+            row.state.as_deref(),
+            row.reason.as_deref(),
+            context.and_then(|c| c.agent_name.as_deref()),
+            context.and_then(|c| c.agent_role.as_deref()),
+            context.and_then(|c| c.agent_path.as_deref()),
+            context.and_then(|c| c.model_provider.as_deref()),
+            Some(row.provider_label()),
+            command_center::status(row).label(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(matches)
+            || matches(&self.catalog_labels.session_name(row))
+            || command_center::roster_activity(row)
+                .is_some_and(|action| matches(action) || matches(&format!("Last: {action}")))
     }
 
     /// Recomputes the exact-agent or evidence-backed subtree membership once
@@ -668,24 +599,19 @@ impl AgentList {
         self.wheel_scrolling = false;
         self.refresh_scope_members();
         let previous = self.selection.selected().unwrap_or_default();
+        let (counts, matching) = self
+            .catalog
+            .as_ref()
+            .map(|catalog| command_center::FilterCounts::project(self, catalog))
+            .unwrap_or_default();
         self.visible = self.catalog.as_ref().map_or_else(Vec::new, |catalog| {
-            let matching = catalog
-                .sessions
-                .iter()
-                .enumerate()
-                .filter_map(|(index, session)| {
-                    (self.accepts_scope(session) && self.filter.accepts(session)).then_some(index)
-                })
-                .collect::<Vec<_>>();
             agent_rows(&catalog.sessions, &matching, self.flat, &self.collapsed)
         });
         if let Some(catalog) = &self.catalog {
             let mut newest = std::collections::BTreeMap::<&str, u64>::new();
             let mut group_status = std::collections::BTreeMap::<&str, u8>::new();
-            for row in &catalog.sessions {
-                if !self.accepts_scope(row) || !self.filter.accepts(row) {
-                    continue;
-                }
+            for index in matching {
+                let row = &catalog.sessions[index];
                 let key = command_center::group(row, self.grouping);
                 newest
                     .entry(key)
@@ -750,7 +676,7 @@ impl AgentList {
             selected.unwrap_or_else(|| previous.min(self.visible.len().saturating_sub(1)));
         self.selection
             .select((!self.visible.is_empty()).then_some(selected));
-        self.roster = command_center::Roster::new(self);
+        self.roster = command_center::Roster::new(self, counts);
     }
 
     fn toggle_tree(&mut self) {
@@ -941,30 +867,31 @@ fn scope_members(
     if !subtree {
         return (members, 0, 0);
     }
-    let identities = sessions
-        .iter()
-        .map(|row| {
-            (
-                source_family(&row.harness_id).to_owned(),
-                row.session_id.clone(),
-            )
-        })
-        .collect::<BTreeSet<_>>();
+    let identities = family_owners(sessions);
+    let family = source_family(&root.0);
     let mut unsupported = 0;
     let mut outside = 0;
-    let mut frontier = vec![root.1.clone()];
+    // A cached root from another page is not evidence that this page's child belongs to it.
+    let mut frontier = sessions
+        .iter()
+        .position(|r| r.harness_id == root.0 && r.session_id == root.1)
+        .into_iter()
+        .collect::<Vec<_>>();
     while let Some(parent) = frontier.pop() {
-        for row in sessions {
-            if row.parent_session_id.as_deref() != Some(parent.as_str()) {
+        for (child, row) in sessions.iter().enumerate() {
+            let parent_id = sessions[parent].session_id.as_str();
+            if row.parent_session_id.as_deref() != Some(parent_id) {
                 continue;
             }
-            let same_family = source_family(&row.harness_id) == source_family(&root.0);
-            if !same_family || row.relationship_kind != Some(RelationshipKind::Delegated) {
+            if row.relationship_kind != Some(RelationshipKind::Delegated)
+                || identities.get(&(source_family(&row.harness_id), parent_id))
+                    != Some(&Some(parent))
+            {
                 unsupported += 1;
                 continue;
             }
             if members.insert(session_key(row)) {
-                frontier.push(row.session_id.clone());
+                frontier.push(child);
             }
         }
     }
@@ -973,9 +900,9 @@ fn scope_members(
     // attaching it to the nearest relationship.
     for row in sessions {
         if row.relationship_kind == Some(RelationshipKind::Delegated)
-            && source_family(&row.harness_id) == source_family(&root.0)
+            && source_family(&row.harness_id) == family
             && let Some(parent) = row.parent_session_id.as_deref()
-            && !identities.contains(&(source_family(&row.harness_id).to_owned(), parent.to_owned()))
+            && !identities.contains_key(&(family, parent))
         {
             outside += 1;
         }
@@ -996,6 +923,19 @@ fn source_family(source: &str) -> &str {
     source
 }
 
+/// A delegated edge records a native parent, not its discovery-file digest.
+fn family_owners(sessions: &[RecordedSession]) -> HashMap<(&str, &str), Option<usize>> {
+    let mut identities = HashMap::new();
+    for (index, row) in sessions.iter().enumerate() {
+        let key = (source_family(&row.harness_id), row.session_id.as_str());
+        identities
+            .entry(key)
+            .and_modify(|id| *id = None)
+            .or_insert(Some(index));
+    }
+    identities
+}
+
 fn agent_rows(
     sessions: &[RecordedSession],
     matching: &[usize],
@@ -1011,14 +951,7 @@ fn agent_rows(
         }));
         return rows;
     }
-    let mut identities = HashMap::new();
-    for (index, row) in sessions.iter().enumerate() {
-        let key = (source_family(&row.harness_id), row.session_id.as_str());
-        identities
-            .entry(key)
-            .and_modify(|id| *id = None)
-            .or_insert(Some(index));
-    }
+    let identities = family_owners(sessions);
     let selected = matching.iter().copied().collect::<BTreeSet<_>>();
     let mut parents = vec![None; sessions.len()];
     let mut children = vec![Vec::new(); sessions.len()];
@@ -1655,8 +1588,10 @@ impl Workspace {
             .as_ref()
             .is_none_or(|p| p.sessions.is_empty())
             || (self.agents.filter == Filter::All
-                && self.agents.time_scope == TimeScope::All
-                && self.agents.search.is_empty())
+                && self.agents.time_scope == TimeScope::History
+                && self.agents.search.is_empty()
+                && !self.agents.errors_only
+                && self.agents.session_scope.is_none())
         {
             self.finish_refresh(Ok(WorkspaceResponse::Sessions(catalog)));
             self.enriching_roster = Some(base_len);
@@ -2674,6 +2609,14 @@ impl Workspace {
                 );
             }
             KeyCode::Esc => self.switch_view(sender, Destination::Agents),
+            // Home is independent of roster filters. Keyboard and palette
+            // shortcuts must show the list being changed, not filter it offscreen.
+            KeyCode::Char('T' | 'O' | 'E' | 'S' | 'Y' | '!' | 'a' | '/' | 'G' | 'f' | 'F')
+            | KeyCode::Tab
+            | KeyCode::BackTab => {
+                self.navigate(sender, Destination::Agents);
+                return self.agent_key(sender, plain_code(code));
+            }
             _ => {
                 if let Some(destination) = keymap::destination(code) {
                     self.switch_view(sender, destination);
@@ -3210,13 +3153,14 @@ impl Workspace {
             || view.page.turn_picker.is_some()
             || view.page.operation_picker.is_some()
             || view.page.evaluation_picker.is_some()
+            || view.page.trace_picker.is_some()
         {
             return false;
         }
-        if key == KeyCode::Char('F') && view.page.ui.activity_prompts_available() {
-            if let Some(enabled) = view.page.ui.toggle_activity_prompts() {
+        if key == KeyCode::Char('F') && view.page.ui.activity_requests_available() {
+            if let Some(enabled) = view.page.ui.toggle_activity_requests() {
                 self.message = Some(if enabled {
-                    "Activity filter · user prompts only".into()
+                    "Activity filter · agent requests only".into()
                 } else {
                     "Activity filter · all recorded events".into()
                 });
@@ -4636,7 +4580,8 @@ impl Workspace {
         let mut sections = keymap::help_sections(context);
         let mut current = Vec::new();
         if context == keymap::Context::CommandCenter {
-            current.push("Counts cover the loaded page. T Today · O History · Tab / Shift+Tab state filter · G grouping · E errors only".into());
+            current.push("Today means updated on the local calendar date. Older open requests remain in History → Attention and Home. O History removes only the time limit.".into());
+            current.push("Chip counts keep the other filters and include folded rows on this page. Tab / Shift+Tab cycles all six states; Y selects To review. E toggles errors. Esc clears a finished search; a resets all roster filters.".into());
             current.push("Last state: an open request takes priority. With incomplete request history, Running or Completed is the last reported lifecycle, not a claim that the agent is working or ready now. A dash (—) means no state to summarize.".into());
             current.push("Mouse: click tabs and filters, click a task to select, double-click to inspect, wheel to scroll. Hold Shift in most terminals to select text, or set AGENTURM_NO_MOUSE=1.".into());
             if let Some(row) = self.agents.current() {
@@ -4986,10 +4931,10 @@ impl Workspace {
             | keymap::id::EVIDENCE_PAGE => {
                 (!history).then_some("Open a retained evidence page first")
             }
-            keymap::id::ACTIVITY_PROMPTS => self
+            keymap::id::ACTIVITY_REQUESTS => self
                 .history
                 .last()
-                .is_none_or(|view| !view.page.ui.activity_prompts_available())
+                .is_none_or(|view| !view.page.ui.activity_requests_available())
                 .then_some("Select the Activity pane first"),
             keymap::id::SEARCH => {
                 let focus = self.focus();
@@ -5097,8 +5042,7 @@ impl Workspace {
             self.agents.subtree_scope = false;
             let identity = self.agents.current().map(session_key);
             self.agents.apply_filters(identity.as_ref());
-            self.message =
-                Some("Session scope cleared · showing all sessions in this time scope".into());
+            self.message = Some("Agent scope cleared · other filters kept".into());
             return;
         }
         let Some(row) = self.agents.catalog.as_ref().and_then(|catalog| {
@@ -5116,10 +5060,8 @@ impl Workspace {
         self.agents.subtree_scope = false;
         self.agents.apply_filters(Some(&identity));
         if self.agents.visible.is_empty() {
-            self.message = Some(
-                "The chosen session is hidden by the active Today/status filters · choose All sessions"
-                    .into(),
-            );
+            self.message =
+                Some("Chosen agent hidden by another roster filter · a resets all".into());
         } else if self.agents.lost_selection {
             self.message =
                 Some("The chosen session left the current page · kept the nearest row".into());
@@ -5138,20 +5080,7 @@ impl Workspace {
         let identity = self.agents.current().map(session_key);
         self.agents.time_scope = scope;
         self.agents.apply_filters(identity.as_ref());
-        let mut message = format!(
-            "Time scope: {} · {} session{} on this page",
-            scope.label(),
-            self.agents.visible.len(),
-            if self.agents.visible.len() == 1 {
-                ""
-            } else {
-                "s"
-            }
-        );
-        if scope == TimeScope::Today && self.agents.visible.is_empty() {
-            message.push_str(" · nothing pending today · O History shows earlier work");
-        }
-        self.message = Some(message);
+        self.message = None;
     }
 
     fn set_filter(&mut self, filter: Filter) {
@@ -5189,7 +5118,7 @@ impl Workspace {
         };
         if self.agents.subtree_unsupported > 0 {
             message.push_str(&format!(
-                " · {} non-delegated or cross-source relationship{} excluded",
+                " · {} unconfirmed relationship{} excluded",
                 self.agents.subtree_unsupported,
                 if self.agents.subtree_unsupported == 1 {
                     ""
@@ -5245,8 +5174,12 @@ impl Workspace {
             self.message = Some(reason.into());
             return false;
         }
-        if let Some(choice) = id.strip_prefix("session|") {
-            self.choose_session(&format!("session|{choice}"));
+        if id.starts_with("session|") {
+            // Picking an owner changes the roster, not the currently open evidence query.
+            // Wait for confirmation before leaving the calling view; Esc stays there.
+            self.work = None;
+            self.navigate(sender, Destination::Agents);
+            self.choose_session(id);
             return false;
         }
         match id {
@@ -5264,10 +5197,10 @@ impl Workspace {
             keymap::id::GO_OPERATIONS => self.switch_view(sender, Destination::Operations),
             keymap::id::GO_USAGE => self.switch_view(sender, Destination::Usage),
             keymap::id::SESSION_CHOOSER => self.open_session_chooser(),
-            keymap::id::SCOPE_TODAY => self.set_time_scope(TimeScope::Today),
-            keymap::id::SCOPE_HISTORY => self.set_time_scope(TimeScope::All),
-            keymap::id::SESSION_ERRORS => self.toggle_errors(),
-            keymap::id::SESSION_SUBTREE => self.toggle_subtree(),
+            keymap::id::SCOPE_TODAY => return self.send_key(sender, plain_key('T')),
+            keymap::id::SCOPE_HISTORY => return self.send_key(sender, plain_key('O')),
+            keymap::id::SESSION_ERRORS => return self.send_key(sender, plain_key('E')),
+            keymap::id::SESSION_SUBTREE => return self.send_key(sender, plain_key('S')),
             keymap::id::SCOPE_SELECTED => {
                 let turn = self.history.last().and_then(|view| match &view.selection {
                     HistorySelection::Turn(turn) => Some(turn.clone()),
@@ -5351,7 +5284,7 @@ impl Workspace {
             keymap::id::HANDOFF_PREVIEW => return self.send_key(sender, plain_key('x')),
             keymap::id::HANDOFF_COPY => return self.send_key(sender, plain_key('c')),
             keymap::id::EVIDENCE_FILTER => return self.send_key(sender, plain_key('/')),
-            keymap::id::ACTIVITY_PROMPTS => return self.send_key(sender, plain_key('F')),
+            keymap::id::ACTIVITY_REQUESTS => return self.send_key(sender, plain_key('F')),
             keymap::id::EVIDENCE_HOME_END => {
                 return self.send_key(sender, plain_code(KeyCode::Home));
             }
@@ -5434,7 +5367,11 @@ impl Workspace {
             let identity = self.agents.current().map(session_key);
             match key {
                 KeyCode::Enter | KeyCode::Esc => self.agents.editing = false,
-                KeyCode::Char(c) if self.agents.search.len() < 128 => self.agents.search.push(c),
+                KeyCode::Char(c)
+                    if !c.is_control() && self.agents.search.len() + c.len_utf8() <= 128 =>
+                {
+                    self.agents.search.push(c)
+                }
                 KeyCode::Backspace => {
                     self.agents.search.pop();
                 }
@@ -5465,6 +5402,12 @@ impl Workspace {
         }
         match key {
             KeyCode::Char('q') => return true,
+            KeyCode::Esc if !self.agents.search.is_empty() => {
+                let identity = self.agents.current().map(session_key);
+                self.agents.search.clear();
+                self.agents.apply_filters(identity.as_ref());
+                self.message = None;
+            }
             KeyCode::Esc if self.cancel_foreground_read() => {
                 self.message = None;
             }
@@ -5480,24 +5423,23 @@ impl Workspace {
             }
             KeyCode::Left => self.agents.expand(false),
             KeyCode::Right => self.agents.expand(true),
-            KeyCode::Char('a' | '!') => {
+            KeyCode::Char('!') => self.set_filter(Filter::Attention),
+            KeyCode::Char('a') => {
                 let identity = self.agents.current().map(session_key);
                 self.agents.search.clear();
-                self.agents.filter = if key == KeyCode::Char('!') {
-                    Filter::Attention
-                } else {
-                    Filter::All
-                };
+                self.agents.filter = Filter::All;
+                self.agents.time_scope = TimeScope::History;
+                self.agents.errors_only = false;
+                self.agents.session_scope = None;
+                self.agents.subtree_scope = false;
                 self.agents.apply_filters(identity.as_ref());
+                self.message = None;
             }
             KeyCode::Char('T') => self.set_time_scope(TimeScope::Today),
-            KeyCode::Char('O') => self.set_time_scope(TimeScope::All),
+            KeyCode::Char('O') => self.set_time_scope(TimeScope::History),
             KeyCode::Char('E') => self.toggle_errors(),
             KeyCode::Char('S') => self.toggle_subtree(),
-            KeyCode::Char('Y') => {
-                self.agents.filter = Filter::ToReview;
-                self.agents.apply_filters(None);
-            }
+            KeyCode::Char('Y') => self.set_filter(Filter::ToReview),
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('F') => {
                 self.set_filter(if key == KeyCode::BackTab {
                     self.agents.filter.previous()
@@ -7052,9 +6994,7 @@ mod tests {
             older: None,
             request_continuation: None,
             notice: None,
-            // Fixed far-future boundary: a page test opts into outcomes by
-            // pinning its own day start.
-            day_start_unix_ns: u64::MAX,
+            local_day: 0..0, // Tests that exercise Today supply a calendar interval.
         }
     }
 
@@ -7064,7 +7004,7 @@ mod tests {
             older: None,
             request_continuation: None,
             notice: None,
-            day_start_unix_ns,
+            local_day: day_start_unix_ns..day_start_unix_ns.saturating_add(86_400_000_000_000),
         }
     }
 
@@ -9699,7 +9639,7 @@ mod tests {
         assert_eq!(workspace.agents.filter, Filter::All);
     }
 
-    fn mouse_at(
+    pub(super) fn mouse_at(
         workspace: &mut Workspace,
         sender: &mpsc::Sender<WorkspaceRequest>,
         screen: &str,
@@ -10186,7 +10126,7 @@ mod tests {
                 "O History",
                 click
             ));
-            assert_eq!(workspace.agents.time_scope, TimeScope::All);
+            assert_eq!(workspace.agents.time_scope, TimeScope::History);
             let screen = workspace_text(&mut workspace, width, height);
             assert!(mouse_at(&mut workspace, &sender, &screen, "Ready 1", click));
             assert_eq!(workspace.agents.filter, Filter::Finished);
@@ -10790,11 +10730,12 @@ mod tests {
     #[test]
     fn today_and_session_scope_survive_refresh_without_moving_identity() {
         let mut workspace = Workspace::new();
-        let active = session("harness.codex", "active", "running", None);
+        let mut active = session("harness.codex", "active", "running", None);
+        active.updated_at_unix_ns = 10;
         let old = session("harness.pi", "old", "completed", None);
         workspace
             .agents
-            .update(catalog(vec![old.clone(), active.clone()]));
+            .update(catalog_at(vec![old.clone(), active.clone()], 10));
         let (sender, _requests) = mpsc::channel();
         workspace.run_action(&sender, keymap::id::SCOPE_TODAY);
         assert_eq!(workspace.agents.time_scope, TimeScope::Today);
@@ -10805,12 +10746,14 @@ mod tests {
             &format!("session|{}|{}", active.harness_id, active.session_id),
         );
         assert_eq!(workspace.agents.session_scope, Some(session_key(&active)));
-        workspace.agents.update(catalog(vec![active.clone(), old]));
+        workspace
+            .agents
+            .update(catalog_at(vec![active.clone(), old], 10));
         assert_eq!(workspace.agents.time_scope, TimeScope::Today);
         assert_eq!(workspace.agents.session_scope, Some(session_key(&active)));
         assert_eq!(workspace.agents.current(), Some(&active));
         workspace.run_action(&sender, keymap::id::SCOPE_HISTORY);
-        assert_eq!(workspace.agents.time_scope, TimeScope::All);
+        assert_eq!(workspace.agents.time_scope, TimeScope::History);
         assert_eq!(
             workspace.agents.visible.len(),
             1,
@@ -10979,7 +10922,7 @@ mod tests {
             assert!(text.contains("Esc cancel"), "{width}: {text}");
         }
     }
-    fn pending_request(owner: &RecordedSession) -> RequestEntry {
+    pub(super) fn pending_request(owner: &RecordedSession) -> RequestEntry {
         RequestEntry {
             owner: WorkAnchor::from(owner),
             command: None,
@@ -10997,71 +10940,51 @@ mod tests {
     }
 
     #[test]
-    fn today_scope_uses_the_host_local_boundary_and_keeps_active_work_of_any_age() {
-        let day = 1_700_000_000_000_000_000u64;
-        let mut active = session("harness.codex", "active", "running", None);
-        active.updated_at_unix_ns = day - 10 * 86_400 * 1_000_000_000;
-        let mut pending = session("harness.claude", "pending", "waiting", None);
-        pending.updated_at_unix_ns = day - 10 * 86_400 * 1_000_000_000;
-        pending.pending_requests.push(pending_request(&pending));
-        let mut reviewed_pending = session("harness.claude", "reviewed-input", "waiting", None);
-        reviewed_pending.updated_at_unix_ns = day - 10 * 86_400 * 1_000_000_000;
-        let mut request = pending_request(&reviewed_pending);
-        request.seen = true;
-        reviewed_pending.pending_requests.push(request);
-        let mut outcome_today = session("harness.pi", "outcome-today", "completed", None);
-        outcome_today.updated_at_unix_ns = day + 1;
-        let mut outcome_yesterday = session("harness.pi", "outcome-yesterday", "completed", None);
-        outcome_yesterday.updated_at_unix_ns = day - 1;
-        let mut reviewed_failure = session("harness.pi", "reviewed-failure", "failed", None);
-        reviewed_failure.updated_at_unix_ns = day + 1;
-        reviewed_failure.reviewed = true;
-
+    fn today_uses_only_the_recorded_date_even_for_old_requests_and_reviewed_work() {
+        let day = 1_700_000_000_000_000_000;
+        let mut rows = vec![
+            session("fixture", "old-running", "running", None),
+            session("fixture", "old-open", "waiting", None),
+            session("fixture", "new-reviewed", "completed", None),
+            session("fixture", "new-failure", "failed", None),
+            session("fixture", "future", "running", None),
+        ];
+        let open = pending_request(&rows[1]);
+        rows[1].pending_requests.push(open);
+        rows[2].reviewed = true;
+        for (row, at) in
+            rows.iter_mut()
+                .zip([day - 1, day - 1, day, day + 1, day + 86_400_000_000_000])
+        {
+            row.updated_at_unix_ns = at;
+        }
         let mut agents = AgentList {
-            flat: true,
+            time_scope: TimeScope::Today,
             ..AgentList::default()
         };
-        agents.update(catalog_at(
-            vec![
-                active.clone(),
-                pending.clone(),
-                reviewed_pending,
-                outcome_today.clone(),
-                outcome_yesterday,
-                reviewed_failure,
-            ],
-            day,
-        ));
-        assert_eq!(agents.time_scope, TimeScope::All);
-        agents.time_scope = TimeScope::Today;
+        agents.update(catalog_at(rows, day));
+        let ids = |agents: &AgentList| {
+            agents
+                .visible
+                .iter()
+                .map(|v| {
+                    agents.catalog.as_ref().unwrap().sessions[v.index]
+                        .session_id
+                        .clone()
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            ids(&agents),
+            BTreeSet::from(["new-reviewed".to_owned(), "new-failure".to_owned()])
+        );
+        agents.time_scope = TimeScope::History;
+        agents.filter = Filter::Attention;
         agents.apply_filters(None);
-        let visible = agents
-            .visible
-            .iter()
-            .map(|item| {
-                let row = &agents.catalog.as_ref().unwrap().sessions[item.index];
-                row.session_id.as_str()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(visible.len(), 4);
-        assert_eq!(&visible[..2], ["pending", "reviewed-input"]);
-        assert!(visible.contains(&"active"));
-        assert!(visible.contains(&"outcome-today"));
-        // Selecting the outcome and returning to History keeps exact identity,
-        // and the reviewed failure returns only in History.
-        let selected = outcome_today.clone();
-        let outcome_position = agents.visible.iter().position(|item| {
-            agents.catalog.as_ref().unwrap().sessions[item.index].session_id == selected.session_id
-        });
-        agents.selection.select(outcome_position);
-        agents.time_scope = TimeScope::All;
-        agents.apply_filters(Some(&session_key(&selected)));
-        assert_eq!(agents.current(), Some(&selected));
-        assert_eq!(agents.visible.len(), 6);
-        assert!(!agents.lost_selection);
-        assert_eq!(agents.time_scope, TimeScope::All);
-        // Active work of any age is still Today, not a liveness claim.
-        assert_eq!(active.state.as_deref(), Some("running"));
+        assert_eq!(
+            ids(&agents),
+            BTreeSet::from(["old-open".to_owned(), "new-failure".to_owned()])
+        );
     }
 
     #[test]
@@ -11129,7 +11052,7 @@ mod tests {
         assert_eq!(workspace.agents.subtree_unsupported, 2);
         assert_eq!(workspace.agents.subtree_outside_page, 1);
         let message = workspace.message.clone().unwrap();
-        assert!(message.contains("2 non-delegated or cross-source relationships excluded"));
+        assert!(message.contains("2 unconfirmed relationships excluded"));
         assert!(message.contains("1 delegated parent outside this page"));
 
         // Exact identity survives a subtree refresh with a title change.
@@ -11958,6 +11881,21 @@ mod tests {
         let mut replacement = PageView::new(next, false);
         replacement.inherit_filters(&workspace.history.last().unwrap().page);
         assert_eq!(replacement.ui.evidence_visible(), Some(&[0][..]));
+
+        // At list focus Esc clears the committed query; an open row inspector
+        // gets its own Esc first and must not edit a search behind the detail.
+        press(&mut workspace, &sender, KeyCode::Enter);
+        press(&mut workspace, &sender, KeyCode::Char('/'));
+        press(&mut workspace, &sender, KeyCode::Esc);
+        assert_eq!(
+            workspace.history.last().unwrap().page.ui.evidence_visible(),
+            Some(&[1][..])
+        );
+        press(&mut workspace, &sender, KeyCode::Esc);
+        assert_eq!(
+            workspace.history.last().unwrap().page.ui.evidence_visible(),
+            None
+        );
         let _ = width;
     }
 

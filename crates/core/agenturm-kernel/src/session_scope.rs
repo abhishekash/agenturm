@@ -1,33 +1,24 @@
-//! Neutral session time scope shared by every surface that lists sessions.
-//!
-//! The reference cockpit separates *Today* (current work and today's reported
-//! outcomes) from *History* (everything retained). That policy is presentation
-//! policy over recorded facts, not a storage rule: the store keeps every row in
-//! both scopes. Keeping the boundary here, free of provider or UI vocabulary,
-//! lets the roster, the session chooser and any future evidence query consume
-//! one deterministic rule.
-//!
-//! Two things stay explicit:
-//!
-//! * The calendar boundary is the local day. Callers resolve the local UTC
-//!   offset for the exact instant (including a daylight-saving transition) and
-//!   pass the resulting day start. [`local_day_start_unix_ns`] is the
-//!   arithmetic helper for a caller with a fixed offset.
-//! * A recorded lifecycle state never proves that an operating-system process
-//!   is alive now. `Today` therefore describes *recorded current work*; it is
-//!   not a liveness claim.
+//! The roster time filter is independent of lifecycle, requests and review.
+//! The caller supplies both local calendar boundaries; a day need not be 24h.
+use std::ops::Range;
 
-/// Where a session belongs in the roster's time dimension.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SessionTimeScope {
-    /// Recorded current work, pending input of any age and the current local
-    /// day's reported outcomes.
     Today,
-    /// Every retained session, including reviewed and older outcomes.
+    #[default]
     History,
 }
 
-/// Recorded facts the time scope reads. No field implies current liveness.
+impl SessionTimeScope {
+    pub fn accepts(self, updated_at_unix_ns: u64, local_day: &Range<u64>) -> bool {
+        match self {
+            Self::History => true,
+            Self::Today => updated_at_unix_ns != 0 && local_day.contains(&updated_at_unix_ns),
+        }
+    }
+}
+
+/// Facts accepted by the legacy, start-only work-queue predicate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionScopeFacts<'a> {
     /// Latest recorded lifecycle state, exactly as stored.
@@ -49,10 +40,11 @@ pub const ATTENTION_STATES: &[&str] = &["waiting", "blocked", "failed", "interru
 /// Outcome states that only appear in Today for the current local day.
 pub const OUTCOME_STATES: &[&str] = &["completed", "ended"];
 
-/// Returns whether `facts` belongs to `scope`.
+/// Legacy work-queue rule retained for source compatibility. New roster consumers
+/// should use [`SessionTimeScope::accepts`] with both local calendar boundaries.
 ///
 /// `day_start_unix_ns` is local midnight in Unix nanoseconds. The rule mirrors
-/// the tagged Python cockpit:
+/// the historical Python work queue:
 ///
 /// * current work of any age is in Today;
 /// * pending input of any age is in Today;
@@ -234,5 +226,22 @@ mod tests {
             facts("unrecognised", yesterday, false, false),
             start
         ));
+    }
+
+    #[test]
+    fn today_is_a_half_open_interval_over_recorded_updates_only() {
+        let today = 100..200;
+        for (time, included) in [
+            (0, false),
+            (99, false),
+            (100, true),
+            (199, true),
+            (200, false),
+            (201, false),
+        ] {
+            assert_eq!(SessionTimeScope::Today.accepts(time, &today), included);
+            assert!(SessionTimeScope::History.accepts(time, &today));
+        }
+        assert!(!SessionTimeScope::Today.accepts(0, &(0..200)));
     }
 }

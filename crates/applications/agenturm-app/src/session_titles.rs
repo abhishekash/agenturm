@@ -197,7 +197,7 @@ impl RosterActivity {
         key: &SessionKey,
         session: &SessionSummary,
         snapshot_id: ReadSnapshot,
-        day_start_unix_ns: u64,
+        local_day: &std::ops::Range<u64>,
         unreviewed: bool,
     ) -> HomeEvidence {
         let mut evidence = HomeEvidence::default();
@@ -216,7 +216,7 @@ impl RosterActivity {
                     .and_then(|facts| facts.material_at)
                     .unwrap_or(0)
                     .max(life.observed_at_unix_ns);
-                if changed_at_unix_ns >= day_start_unix_ns {
+                if local_day.contains(&changed_at_unix_ns) {
                     evidence.review = Some(Box::new(HomeReview {
                         turn: RecordedTurn {
                             harness_id: session.harness_id.as_str().to_owned(),
@@ -456,7 +456,7 @@ mod tests {
             &(session.harness_id.clone(), session.session_id.clone()),
             session,
             ReadSnapshot::from(7),
-            100,
+            &(100..u64::MAX),
             unreviewed,
         )
     }

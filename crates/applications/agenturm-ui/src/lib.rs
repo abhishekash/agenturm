@@ -120,7 +120,7 @@ pub struct UiModel {
     evidence_projection: BTreeMap<ExtensionId, Vec<usize>>,
     /// Python's Activity Prompts control, projected from typed NativeRequest
     /// rows and retained while moving among evidence panes.
-    activity_prompts_only: bool,
+    activity_requests_only: bool,
     evidence_inspection: Option<evidence_view::Inspection>,
     selected: usize,
     scroll: usize,
@@ -196,7 +196,7 @@ impl UiModel {
             evidence: EvidenceTables::new(),
             evidence_filter: BTreeMap::new(),
             evidence_projection: BTreeMap::new(),
-            activity_prompts_only: false,
+            activity_requests_only: false,
             evidence_inspection: None,
             selected: 0,
             scroll: 0,
@@ -288,7 +288,7 @@ impl UiModel {
     }
 
     fn refresh_evidence_projection(&mut self, id: &ExtensionId) {
-        let prompts_only = self.activity_prompts_only
+        let requests_only = self.activity_requests_only
             && self
                 .panes
                 .iter()
@@ -297,7 +297,7 @@ impl UiModel {
             .evidence_filter
             .get(id)
             .and_then(pane_filter::Filter::matcher);
-        if !prompts_only && matcher.is_none() {
+        if !requests_only && matcher.is_none() {
             self.evidence_projection.remove(id);
             return;
         }
@@ -309,12 +309,7 @@ impl UiModel {
             .iter()
             .enumerate()
             .filter_map(|(index, row)| {
-                if prompts_only
-                    && !row
-                        .cells
-                        .get(1)
-                        .is_some_and(|kind| kind == "Native request")
-                {
+                if requests_only && !table.native_request_rows.contains(&index) {
                     return None;
                 }
                 matcher
@@ -349,26 +344,25 @@ impl UiModel {
         self.evidence_projection.get(id).map(Vec::as_slice)
     }
 
-    pub(crate) fn activity_prompts_only(&self) -> bool {
-        self.activity_prompts_only && self.selected_title() == Some("Activity")
+    pub(crate) fn activity_requests_only(&self) -> bool {
+        self.activity_requests_only && self.selected_title() == Some("Activity")
     }
 
-    pub(crate) fn activity_prompts_available(&self) -> bool {
+    pub(crate) fn activity_requests_available(&self) -> bool {
         self.selected_title() == Some("Activity")
             && self.selected_evidence().is_some()
             && self.evidence_inspection.is_none()
             && !self.evidence_filter_editing()
     }
 
-    /// Toggles the Activity-only projection. Prompt membership comes from the
-    /// provider-neutral NativeRequest row kind, never from prompt text.
-    pub(crate) fn toggle_activity_prompts(&mut self) -> Option<bool> {
-        if !self.activity_prompts_available() {
+    /// Only a typed native request marks an Activity row, never its visible label or chat text.
+    pub(crate) fn toggle_activity_requests(&mut self) -> Option<bool> {
+        if !self.activity_requests_available() {
             return None;
         }
         let id = self.selected_evidence_id()?;
         let previous = self.evidence_actual_row();
-        self.activity_prompts_only = !self.activity_prompts_only;
+        self.activity_requests_only = !self.activity_requests_only;
         self.refresh_evidence_projection(&id);
         self.scroll = previous
             .and_then(|actual| match self.evidence_visible() {
@@ -377,7 +371,7 @@ impl UiModel {
             })
             .unwrap_or(0);
         self.update_scroll_limit();
-        Some(self.activity_prompts_only)
+        Some(self.activity_requests_only)
     }
 
     fn evidence_actual_row(&self) -> Option<usize> {
@@ -402,15 +396,18 @@ impl UiModel {
             .selected_evidence_id()
             .and_then(|id| self.evidence_filter.get(&id))
             .and_then(pane_filter::Filter::label);
-        match (self.activity_prompts_only(), search) {
-            (true, Some(search)) => Some(format!("User prompts only · {search}")),
-            (true, None) => Some("User prompts only · F all activity".into()),
+        match (self.activity_requests_only(), search) {
+            (true, Some(search)) => Some(format!("Agent requests only · {search}")),
+            (true, None) => Some("Agent requests only · F all activity".into()),
             (false, search) => search,
         }
     }
 
     /// Applies `/`, editing keys and Esc-clear to the selected evidence pane.
     pub(crate) fn evidence_filter_key(&mut self, key: KeyCode) -> bool {
+        if self.evidence_inspection.is_some() {
+            return false;
+        }
         let Some(id) = self.selected_evidence_id() else {
             return false;
         };
@@ -439,7 +436,7 @@ impl UiModel {
     /// exist. A draft is deliberately not carried: only an applied query is
     /// part of the retained page identity.
     fn inherit_evidence_filters(&mut self, previous: &Self) {
-        self.activity_prompts_only = previous.activity_prompts_only;
+        self.activity_requests_only = previous.activity_requests_only;
         for (id, filter) in &previous.evidence_filter {
             if self.evidence.contains_key(id) {
                 self.evidence_filter.insert(id.clone(), filter.committed());
@@ -492,6 +489,9 @@ impl UiModel {
             return false;
         }
         if self.evidence_inspection.is_none() {
+            if key == KeyCode::Esc && self.evidence_filter_key(key) {
+                return true;
+            }
             if key == KeyCode::Enter
                 && let Some(actual) = self.evidence_actual_row()
             {
@@ -516,10 +516,12 @@ impl UiModel {
 
     fn evidence_inspection_bounds(&self) -> (usize, usize) {
         let page = usize::from(self.viewport_height.saturating_sub(6).max(1));
-        let actual = self.evidence_actual_row().unwrap_or_default();
-        let limit = self.selected_evidence().map_or(0, |table| {
-            table.inspection_limit(actual, self.viewport_width, page)
-        });
+        let limit = self
+            .selected_evidence()
+            .zip(self.evidence_actual_row())
+            .map_or(0, |(table, row)| {
+                table.inspection_limit(row, self.viewport_width, page)
+            });
         (page, limit)
     }
 
@@ -1074,7 +1076,7 @@ fn draw_at(
             "↑↓ scroll · PgUp/PgDn page · Esc back"
         } else if table.spec.title == "Activity" {
             table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
-            "↑↓ select · Enter inspect · / filter · F prompts only · ←/→ panes · ? help"
+            "↑↓ select · Enter inspect · / filter · F requests only · ←/→ panes · ? help"
         } else if model
             .selected_trace_operation_targets()
             .is_some_and(|targets| targets.len() == 1)

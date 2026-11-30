@@ -103,12 +103,23 @@ fn run_story(source: &str, with_decision: bool, host: &str, adapter: &str) {
     let home = Scratch(temporary_directory());
     let state = home.0.join(".local/state/agenturm-rust");
     let fixture = home.0.join("fixture");
+    // The fixture's default clock is fixed for protocol tests. Anchor this
+    // calendar-sensitive story when publishing each stage so even a run
+    // crossing local midnight completes on the date it is observed.
+    let dated = |stage: &str| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("{stage}@{}", now.saturating_sub(243_000_000_000))
+    };
+    let waiting = dated("observability=waiting");
     let config = standalone_collection_config(
         &fixture,
         host,
         adapter,
         "agenturm-observations/1",
-        &[(source, "observability=waiting")],
+        &[(source, &waiting)],
     );
     fs::create_dir_all(&state).expect("create isolated state directory");
     fs::rename(fixture.join("plugins.json"), state.join("plugins.json"))
@@ -137,7 +148,7 @@ fn run_story(source: &str, with_decision: bool, host: &str, adapter: &str) {
             format!("observability={next}-without-decision")
         };
         let staged = fixture.join("next-stage");
-        fs::write(&staged, stage).expect("write next fixture stage");
+        fs::write(&staged, dated(&stage)).expect("write next fixture stage");
         fs::rename(staged, fixture.join(source)).expect("publish fixture stage atomically");
         wait_for_cursor(&db, source, cursor);
     };

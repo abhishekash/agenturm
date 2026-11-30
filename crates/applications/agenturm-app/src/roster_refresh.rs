@@ -14,7 +14,7 @@ const METADATA_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 pub(super) struct Revision {
     history: i64,
     sidecars: [Option<(SystemTime, u64)>; 4],
-    day_start: u64,
+    local_day: std::ops::Range<u64>,
     notice: Option<String>,
 }
 
@@ -42,7 +42,7 @@ impl Revision {
         Some(Self {
             history,
             sidecars,
-            day_start: super::local_day_start_unix_ns(),
+            local_day: super::local_day::current(),
             notice,
         })
     }

@@ -12,6 +12,7 @@ SOURCES = (
     "docs/usability/results.md",
     "docs/usability/panel-ledger.md",
     "docs/usability/session-names.md",
+    "docs/usability/filters.md",
     ".agents/skills/agenturm-inspect/SKILL.md",
 )
 CSS = """

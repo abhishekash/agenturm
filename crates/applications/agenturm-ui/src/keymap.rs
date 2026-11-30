@@ -118,7 +118,7 @@ pub(crate) mod id {
     pub(crate) const HANDOFF_PREVIEW: &str = "handoff.preview";
     pub(crate) const HANDOFF_COPY: &str = "handoff.copy";
     pub(crate) const EVIDENCE_FILTER: &str = "evidence.filter";
-    pub(crate) const ACTIVITY_PROMPTS: &str = "activity.prompts-only";
+    pub(crate) const ACTIVITY_REQUESTS: &str = "activity.prompts-only";
     pub(crate) const EVIDENCE_HOME_END: &str = "evidence.home-end";
     pub(crate) const EVIDENCE_PAGE: &str = "evidence.page";
     pub(crate) const PROMPT_READ: &str = "prompt.read";
@@ -350,7 +350,7 @@ pub(crate) const ACTIONS: &[Action] = &[
         id::SESSION_CHOOSER,
         "",
         "Choose agent session",
-        "Search task, project, provider, session and native context",
+        "Choose an exact owner from the loaded page and show it in Agents; keep other roster filters",
         Group::Session,
         &[Context::CommandCenter, Context::History, Context::Workbench],
     ),
@@ -358,7 +358,7 @@ pub(crate) const ACTIONS: &[Action] = &[
         id::SCOPE_TODAY,
         "T",
         "Show Today",
-        "Recorded current work, pending input and today's reported outcomes",
+        "Sessions updated on the current local calendar date, reviewed or not",
         Group::Session,
         &[Context::CommandCenter],
     ),
@@ -366,7 +366,7 @@ pub(crate) const ACTIONS: &[Action] = &[
         id::SCOPE_HISTORY,
         "O",
         "Show History",
-        "All retained sessions, including earlier unreviewed work",
+        "Remove only the time limit; keep other filters on this page",
         Group::Session,
         &[Context::CommandCenter],
     ),
@@ -491,10 +491,10 @@ pub(crate) const ACTIONS: &[Action] = &[
         &[Context::History],
     ),
     action(
-        id::ACTIVITY_PROMPTS,
+        id::ACTIVITY_REQUESTS,
         "F",
-        "User prompts only",
-        "Show typed native request events in Activity; press F again to restore all activity",
+        "Agent requests only",
+        "Show recorded agent requests (approval or user input), not user-authored chat prompts; F restores all activity",
         Group::Search,
         &[Context::History],
     ),
@@ -902,7 +902,7 @@ pub(crate) const ACTIONS: &[Action] = &[
         id::REVIEW_FILTER,
         "Y",
         "To review",
-        "Show completed work that has not been reviewed",
+        "Known unreviewed completed, ended, failed or interrupted runs on this page",
         Group::Session,
         &[Context::CommandCenter],
     ),
@@ -926,7 +926,7 @@ pub(crate) const ACTIONS: &[Action] = &[
         id::RESET,
         "a",
         "Reset roster filters",
-        "Clear search and return to all recorded sessions",
+        "Clear time, state, errors, search and agent/subtree filters on the loaded page; keep grouping",
         Group::Session,
         &[Context::CommandCenter],
     ),

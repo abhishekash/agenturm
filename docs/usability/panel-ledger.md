@@ -14,7 +14,7 @@ A run at each size visited the same 62 states; 55 were ordinary, five were inten
 | Panel and entry | Observed cells | Widths flagged: before → after | Change or keep; how to retest |
 | --- | --- | --- | --- |
 | **Agents / History** · 1 (archive landing) | `Clipboard image` | 60/80/120 → — | Fixed the generated title. The two Checkout reviews now differ by provider before the clipped time. Next: collapse repeated provider text; changing sort order must never change the selected owner. |
-| **Agents / Today** · T from History | `T Today` | 60/80/120 → — | Keep scope and freshness separate: Today may include older active work. With an old pending request, show why it is here; never call an archived row live. |
+| **Agents / Today** · T from History | `T Today` | 60/80/120 → — | At the time of this audit, Today included older active work. The [filter follow-up](filters.html) changed Today to the local date of Updated; look for older open requests in History / Attention or Home. |
 | **Agents / search** · O, /, type a nonexistent task | `No sessions match this search` | — → — | Keep the no-match recovery; distinguish “leave editor” from “clear search.” Esc then reset must recover the prior roster, not silently broaden its scope. |
 | **Help** · ? from roster | `Counts cover the loaded page` | — → — | Lead with three questions: who needs me, what ran, what changed? A new operator should find Home and Tools without reading the whole key list. |
 | **Session chooser** · :Choose agent session ↵ | `Checkout review · 支払い · Claude Code` | 60/80/120 → — | Keep the readable choices and separate All sessions from the result count. Same-provider duplicates need a verified project/time or an explicit ambiguity; never auto-pick the first. |
