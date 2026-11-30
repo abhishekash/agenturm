@@ -1,6 +1,6 @@
 ---
 name: agent-terminal-design
-description: Design, implement, or review keyboard-first terminal UIs for supervising local coding agents. Use for session lists, attention queues, approval or diff views, attached shells, streaming logs, detach/resume flows, or lost focus under live updates. Produces cell-based layouts, key-routing rules, and testable interaction contracts; not for general CLI argument design or choosing an agent model.
+description: Design, implement, or review keyboard-first terminal UIs for local coding agents. Use for session pickers, focus under live updates, approval flows, compact layouts, streaming logs, and session recovery.
 ---
 
 # Design a terminal for supervising coding agents
@@ -9,9 +9,9 @@ A developer is composing a message in session A. Session B asks for permission. 
 
 ## Start with one real task
 
-1. Inspect the current screen, keybindings, session identity, event sources, and who owns actions. Trace one journey from noticing a request through returning to prior work. Name the operator, target, decision, and cost of a mistake. Do not start with a framework or color palette.
+1. Inspect the current screen, keybindings, session identity, event sources, and who owns actions. Trace the journey in the prompt, from the operator’s first action to a visible outcome. Name the operator, target, decision, and cost of a mistake. Do not start with a framework or color palette.
 2. Determine what the product can **observe**, **open**, and **change**. In a read-only viewer, offer *Inspect* or *Open original session*, never a decorative *Approve*. A local UI does not imply local model inference, ownership of child processes, or permission to change a worktree.
-3. Choose the output for the request. **Design:** show the smallest viable layout and its interaction contract. **Implement:** change the existing input, state, and rendering owners; add the tests this flow needs. **Review:** reproduce a failure and give the smallest repair and regression test. Do not build a new app to review an existing one.
+3. Choose the output for the request. **Design:** show the smallest viable layout and its interaction contract. **Implement:** change the existing input, state, and rendering owners; add the tests this flow needs. **Review:** exercise the highest-risk interaction the user asked about, within the capabilities of the existing product.
 
 ## Make four decisions before drawing
 
@@ -32,8 +32,12 @@ A developer is composing a message in session A. Session B asks for permission. 
 
 ## Deliver and verify
 
-For a design or implementation, leave (1) a compact screen and its wide-screen change, (2) a mode/key map including back, (3) state → evidence → permitted action for the focal task, and (4) acceptance results. For a review, lead with the most consequential observed failure: **reproduction → expected vs. actual → impact → repair → retest**. Label checks *observed*, *failed*, *not run*, or *not applicable*; do not pass a behavior from a screenshot alone.
+For a design or implementation, leave (1) a compact screen and its wide-screen change, (2) a mode/key map including back, (3) state → evidence → permitted action for the focal task, and (4) acceptance results. For a review, report the outcome the evidence supports:
+
+- **Failed:** Give the shortest reproduction, expected vs. actual behavior, impact, and a regression check for the smallest repair.
+- **Passed:** Name the tested interaction, the boundary where you observed it, and the result. “Only A’s input recorder received the draft” is stronger than “focus looked right.” If all relevant checks pass, stop there.
+- **Not run:** Say what is visible, what remains unknown, and what would settle it. A screenshot can show A’s focus marker; it cannot show which session received a key. Use **not applicable** for a capability the product intentionally does not offer.
 
 - Use the [worked design](references/worked-design.md) for a cell layout, a focus map, a recovery decision, and an example review finding. Adapt the choices; do not copy its keys over established bindings.
-- Run the [field tests](references/field-tests.md) against a disposable workspace or a prototype with synthetic sessions. Start with test 1; select the remaining tests based on the feature. Treat wrong-target input or an unverified approval as a release blocker.
+- Choose the field test by the question: [key routing or approvals](references/field-tests.md#1-three-session-interruption-drill), [compact layout](references/field-tests.md#2-small-colorless-and-similarly-named), [stale state](references/field-tests.md#3-lost-signal-is-not-completion), [scrollback](references/field-tests.md#4-the-reader-outruns-the-renderer), [recovery or retrieval](references/field-tests.md#5-disconnect-restart-retrieve), or [empty and unavailable views](references/field-tests.md#6-empty-filtered-and-unavailable). Run only the relevant paths. Treat wrong-target input or an approval shown as successful without confirmation as a release blocker.
 - Use the [project notes](references/project-notes.md) to trace a pattern to its source and see when not to borrow it. The skill itself needs no network access.
