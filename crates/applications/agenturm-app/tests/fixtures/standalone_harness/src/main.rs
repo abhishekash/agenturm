@@ -80,6 +80,21 @@ fn usage_records(
 ) -> Result<Vec<ObservationRecord>, Box<dyn Error>> {
     match cursor {
         Some("") => {
+            if source == "provider-failure" {
+                let failure =
+                    agenturm_protocol::provider_failure::ProviderHttpFailure::new(429, Some(90000))
+                        .unwrap();
+                return Ok(vec![ObservationRecord {
+                    event_id: "fixture-failure".into(),
+                    revision: 0,
+                    time_ns: "9007199254740993".into(),
+                    identity: Some(SessionIdentity::session("standalone-session")),
+                    fact: ObservationFact::Lifecycle(agenturm_protocol::observation::Lifecycle {
+                        state: "failed".into(),
+                        reason_code: Some(failure.reason_code()),
+                    }),
+                }]);
+            }
             let tokens = match source {
                 "malformed" => 1,
                 input => input

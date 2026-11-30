@@ -3,3 +3,5 @@
 
 mod roster;
 pub use roster::SESSION_LABELS;
+
+pub mod tracing_setup;

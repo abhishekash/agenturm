@@ -80,6 +80,22 @@ pub(super) fn decode(input: &[u8]) -> Result<Vec<OtlpSpan>, &'static str> {
         let (1, Field::Bytes(resource)) = resource? else {
             continue;
         };
+        let mut services = Vec::new();
+        for field in fields(resource) {
+            if let (1, Field::Bytes(metadata)) = field? {
+                for attr in fields(metadata) {
+                    if let (1, Field::Bytes(bytes)) = attr?
+                        && let Some(name) = decode_attribute(bytes, |k| k == "service.name")?
+                    {
+                        services.push(name);
+                        if services.len() > 1 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let alias = super::service_alias(&services);
         for scope in fields(resource) {
             let (2, Field::Bytes(scope)) = scope? else {
                 continue;
@@ -91,14 +107,16 @@ pub(super) fn decode(input: &[u8]) -> Result<Vec<OtlpSpan>, &'static str> {
                 if spans.len() == MAX_EXPORT_SPANS {
                     return Err("OTLP export exceeds 1024 spans");
                 }
-                spans.push(decode_span(span)?);
+                let mut span = decode_span(span, alias)?;
+                super::normalize_session_alias(&mut span, alias);
+                spans.push(span);
             }
         }
     }
     Ok(spans)
 }
 
-fn decode_span(input: &[u8]) -> Result<OtlpSpan, &'static str> {
+fn decode_span(input: &[u8], alias: Option<&str>) -> Result<OtlpSpan, &'static str> {
     let mut span = OtlpSpan {
         trace_id: String::new(),
         span_id: String::new(),
@@ -118,7 +136,9 @@ fn decode_span(input: &[u8]) -> Result<OtlpSpan, &'static str> {
             (7, Field::Fixed64(time)) => span.start_time_unix_nano = Timestamp::Number(time),
             (8, Field::Fixed64(time)) => span.end_time_unix_nano = Timestamp::Number(time),
             (9, Field::Bytes(value)) => {
-                if let Some(attribute) = decode_attribute(value, span_attribute_key)? {
+                if let Some(attribute) =
+                    decode_attribute(value, |k| span_attribute_key(k) || Some(k) == alias)?
+                {
                     if span.attributes.len() == 64 {
                         return Err(MALFORMED);
                     }
@@ -157,7 +177,7 @@ fn span_attribute_key(key: &str) -> bool {
 
 pub(crate) fn decode_attribute(
     input: &[u8],
-    retain: fn(&str) -> bool,
+    retain: impl Fn(&str) -> bool,
 ) -> Result<Option<Attribute>, &'static str> {
     let mut key = None;
     let mut value = None;

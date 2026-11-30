@@ -500,6 +500,38 @@ pub(super) fn collector_port() -> Result<u16, String> {
     }
 }
 
+/// Verify a trace-only destination before persisting it in a harness. An
+/// unscoped span is deliberately discarded by the collector, including older
+/// bundled collectors. Its OTLP partial-success reply identifies this receiver.
+pub(super) fn check_setup_receiver(port: u16) -> Result<(), String> {
+    use std::net::{Ipv4Addr, SocketAddr};
+    let probe = || -> Option<bool> {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let timeout = Duration::from_millis(750);
+        let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+        stream.set_write_timeout(Some(timeout)).ok()?;
+        stream.set_read_timeout(Some(timeout)).ok()?;
+        let body=br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000001","spanId":"0000000000000001","startTimeUnixNano":"1","endTimeUnixNano":"1"}]}]}]}"#;
+        write!(stream,"POST /v1/traces HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).ok()?;
+        stream.write_all(body).ok()?;
+        let mut reply = String::new();
+        stream.take(4096).read_to_string(&mut reply).ok()?;
+        let (head, body) = reply.split_once("\r\n\r\n")?;
+        let result: serde_json::Value = serde_json::from_str(body).ok()?;
+        Some(
+            head.starts_with("HTTP/1.1 200 ")
+                && result["partialSuccess"]["errorMessage"]
+                    == "Span lacks an explicit session identity"
+                && result["partialSuccess"]["rejectedSpans"] == "1",
+        )
+    };
+    if probe() == Some(true) {
+        Ok(())
+    } else {
+        Err(format!("Agenturm collector unavailable on port {port}"))
+    }
+}
+
 /// An admitted export is acknowledged only after the lease owner responds.
 /// A full queue or a slow writer is retryable; a timed-out commit may have
 /// succeeded, so producers can replay the same export.

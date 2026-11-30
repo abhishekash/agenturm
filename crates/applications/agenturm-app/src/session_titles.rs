@@ -70,6 +70,7 @@ pub(super) fn review_title(
 pub(super) struct RosterActivity {
     pub captions: BTreeMap<SessionKey, String>,
     turns: BTreeMap<SessionKey, TurnActivity>,
+    pub permission: BTreeMap<SessionKey, Box<str>>,
 }
 
 #[derive(Default)]
@@ -104,8 +105,74 @@ pub(super) fn roster_activity(store: &impl HistoryReader, page: &SessionPage) ->
         .collect();
     RosterActivity {
         captions: activity_captions(&keys, &evidence.observations),
+        permission: recent_decisions(&page.sessions, &evidence.observations),
         turns: turn_activity(&page.sessions, &evidence.observations, evidence.has_more),
     }
+}
+
+fn recent_decisions(
+    sessions: &[SessionSummary],
+    observations: &[Observation],
+) -> BTreeMap<SessionKey, Box<str>> {
+    use agenturm_kernel::permission::PermissionDecisionKind;
+    let workers: BTreeMap<_, _> = sessions
+        .iter()
+        .map(|s| {
+            (
+                (&s.harness_id, s.session_id.as_str()),
+                s.lifecycle
+                    .as_ref()
+                    .and_then(|life| life.worker_id.as_deref()),
+            )
+        })
+        .collect();
+    let mut latest = BTreeMap::new();
+    // A correction can replace a decision with a different kind of event.
+    for row in observations {
+        let slot = latest
+            .entry((&row.harness_id, row.event_id.as_str()))
+            .or_insert(row);
+        if row.revision > slot.revision {
+            *slot = row;
+        }
+    }
+    let mut decisions = BTreeMap::new();
+    for row in latest.into_values() {
+        let ObservationKind::PermissionDecision(decision) = &row.kind else {
+            continue;
+        };
+        let Some(session) = row.identity.session_id.as_deref() else {
+            continue;
+        };
+        if row.identity.scope != ObservationScope::Session
+            || workers.get(&(&row.harness_id, session)) != Some(&row.identity.worker_id.as_deref())
+        {
+            continue;
+        }
+        let label = match decision.decision {
+            PermissionDecisionKind::Allowed => "Allowed",
+            PermissionDecisionKind::Denied => "Denied",
+        };
+        let scope = super::session_evidence::scope_label(decision.scope);
+        let summary = if row.identity.worker_id.is_none() {
+            format!(
+                "{label} · {} · {} · {scope}",
+                decision.capability, decision.target
+            )
+        } else {
+            format!("{label} · {scope}")
+        };
+        let entry = decisions
+            .entry((row.harness_id.clone(), session.to_owned()))
+            .or_insert((0, Box::from("")));
+        if row.observed_at_unix_ns >= entry.0 {
+            *entry = (row.observed_at_unix_ns, Box::from(summary));
+        }
+    }
+    decisions
+        .into_iter()
+        .map(|(key, (_, label))| (key, label))
+        .collect()
 }
 
 fn turn_activity(
@@ -445,6 +512,46 @@ mod tests {
             observed_at_unix_ns: at,
             kind,
         }
+    }
+
+    #[test]
+    fn recent_permission_uses_explicit_decisions_and_respects_worker_disclosure() {
+        use agenturm_kernel::permission::{
+            PermissionDecision, PermissionDecisionKind, PermissionOrigin, PermissionScope,
+        };
+        let mut session = summary("running", 100);
+        let mut decision = event(
+            &session,
+            101,
+            ObservationKind::PermissionDecision(PermissionDecision {
+                request_id: None,
+                decision: PermissionDecisionKind::Allowed,
+                capability: "shell".into(),
+                target: "cargo test".into(),
+                scope: PermissionScope::Once,
+                origin: PermissionOrigin::User,
+            }),
+        );
+        let labels = |s: &SessionSummary, rows: &[Observation]| {
+            recent_decisions(std::slice::from_ref(s), rows)
+                .into_values()
+                .next()
+        };
+        assert_eq!(
+            labels(&session, std::slice::from_ref(&decision)).as_deref(),
+            Some("Allowed · once")
+        );
+        session.lifecycle.as_mut().unwrap().worker_id = None;
+        assert!(labels(&session, std::slice::from_ref(&decision)).is_none());
+        decision.identity.worker_id = None;
+        assert_eq!(
+            labels(&session, std::slice::from_ref(&decision)).as_deref(),
+            Some("Allowed · shell · cargo test · once")
+        );
+        let mut correction = decision.clone();
+        correction.revision += 1;
+        correction.kind = ObservationKind::SessionStarted;
+        assert!(labels(&session, &[decision, correction]).is_none());
     }
 
     fn home(session: &SessionSummary, events: &[Observation], unreviewed: bool) -> HomeEvidence {

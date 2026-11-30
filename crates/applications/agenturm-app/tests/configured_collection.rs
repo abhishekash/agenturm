@@ -197,6 +197,38 @@ fn standalone_harness_commits_without_admitting_malformed_or_failed_sources() {
     fs::remove_dir_all(root).expect("remove standalone fixture directory");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_provider_failure_reaches_selected_task() {
+    let Some((host, adapter)) = standalone_harness_paths() else {
+        return;
+    };
+    let root = temporary_directory();
+    let config = standalone_collection_config(
+        &root,
+        &host,
+        &adapter,
+        "agenturm-observations/1",
+        &[("fixture.unrelated", "provider-failure")],
+    );
+    let db = root.join("history.sqlite");
+    assert!(collect_once(&config, &db).status.success());
+    let rows = execute_inspect(&db).unwrap().observations;
+    assert!(rows.iter().any(|row|matches!(&row.kind,agenturm_kernel::ObservationKind::Lifecycle{reason_code:Some(code),..} if code=="provider_http_429_retry_ms_90000")));
+    if std::env::var_os("AGENTURM_TEST_PYTHON").is_some() {
+        let mut ui =
+            cockpit_pty::Cockpit::launch(env!("CARGO_BIN_EXE_agenturm"), &root, Some(&db), 140, 36);
+        ui.wait(
+            &[
+                "Provider rate limit (HTTP 429)",
+                "Retry delay at failure: 1m 30s",
+            ],
+            &["Execution reported an error"],
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn standalone_harness_admits_observability_story_with_or_without_decision() {

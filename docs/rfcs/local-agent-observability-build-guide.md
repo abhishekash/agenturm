@@ -111,6 +111,17 @@ Make the new layout reachable from the existing palette as “Home” and keep t
 
 **Verify** the same fixture at 120×32, 80×24 and 60×18 in color and monochrome, including a long command, CJK and a combining character. The first request begins by row three. The frame fits. Update the compact-navigation RFC for Home and retain its full-roster checks.
 
+#### 05a · Offer local tracing on first launch
+
+1. In the interactive local cockpit, render Home immediately and display “Enable local tracing for your agents?” with **Enable** and **Skip**. Remember a completed choice locally. Archives, remote sessions, services and noninteractive CLI reads should stay read-only with respect to onboarding.
+2. **Enable** opens a per-harness checklist. Discover installed or configured harnesses asynchronously. A stale transcript alone cannot establish an installed harness. Use display names and show current settings. Start newly discovered harnesses off. Space or click toggles a draft, Enter applies changes, and Esc discards the draft. With an empty inventory show “No harnesses detected” and a return to Home.
+3. Have each qualified harness integration describe detection, supported versions, how to read its tracing setting, and the exact reversible change for local trace export. The host applies only selected, supported settings to the local receiver. Preserve unrelated config, existing destinations and secrets. If an existing destination conflicts, explain the conflict on that row. Unsupported versions remain visible with the reason. Avoid enabling unrelated signals by copying the whole environment from `trace_run.rs`.
+4. Report the result for each harness. Use “Configured · next session” if a restart is needed, and “Receiving traces” only after attributed trace data arrives. Keep partial failures retryable. “Manage local tracing” reopens the same checklist, including after Skip. Turning a row off removes only Agenturm-owned settings.
+
+Qualify every exporter against the [OpenTelemetry protocol](https://opentelemetry.io/docs/specs/otlp/) and the local receiver. Use the [harness support table](../usage.md#choose-which-agents-send-local-traces) for verified versions and integration sources for Pi, OpenCode, Claude Code and Codex. Extend the trusted harness registration to add another integration. Record a session-attributed export against a temporary receiver before admitting a new version.
+
+**Verify** first launch → Enable → select one of two detected harnesses → Apply → Home → restart → Manage local tracing → turn it off. Test Skip, Esc, no harnesses, unsupported versions, per-row write failure, existing exporter settings and a real trace from one supported harness against a temporary local receiver. Keep all test configuration in temporary homes.
+
 #### 06 · Make Enter and Esc reversible
 
 Give the workspace history stack a request-detail route carrying the original `RequestEntry` and proof. In `ui/workspace.rs` save the caller’s subject, filter and scroll. When launched from Workflow, suspend its workbench overlay before showing detail and restore it on return. In `ui/workbench.rs` route Open to inspection and leave Mark seen as a separate explicit action. Use the same open action for row click, Enter and palette.

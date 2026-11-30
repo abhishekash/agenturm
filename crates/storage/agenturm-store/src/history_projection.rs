@@ -64,6 +64,7 @@ pub(super) fn selection(projection: &HistoryProjection) -> (Option<&'static str>
         HistoryProjection::Relationships => ("relationships", None),
         HistoryProjection::WorkflowAlerts => ("workflow_alerts", None),
         HistoryProjection::RequestTransitions => ("request_transitions", None),
+        HistoryProjection::Permissions => ("permissions", None),
     };
     (Some(name), filter)
 }
@@ -87,10 +88,9 @@ pub(super) const WORKFLOW_ALERTS_FILTER: &str = "
           AND retired.revision>observation.revision
     )";
 
-pub(super) const REQUEST_TRANSITIONS_FILTER: &str = "
-    observation.scope='session'
-    AND json_extract(observation.kind_json,'$.kind') IN ('lifecycle','native_request','permission_decision')
-    AND NOT EXISTS (
+macro_rules! retained_session_facts {
+    ($kinds:literal) => {
+        concat!("observation.scope='session' AND (", $kinds, ") ", "AND NOT EXISTS (
         SELECT 1 FROM agenturm_observations correction
         JOIN agenturm_history_batches correction_batch
           ON correction_batch.request_id=correction.request_id
@@ -101,7 +101,18 @@ pub(super) const REQUEST_TRANSITIONS_FILTER: &str = "
         SELECT 1 FROM agenturm_retired_observations retired
         WHERE retired.source_id=observation.source_id AND retired.event_id=observation.event_id
           AND retired.revision>observation.revision
-    )";
+    )")
+    };
+}
+
+pub(super) const REQUEST_TRANSITIONS_FILTER: &str = retained_session_facts!(
+    "json_extract(observation.kind_json,'$.kind') IN ('lifecycle','native_request','permission_decision')"
+);
+pub(super) const PERMISSIONS_FILTER: &str = retained_session_facts!(
+    "json_extract(observation.kind_json,'$.kind')='permission_decision'
+     OR (json_extract(observation.kind_json,'$.kind')='native_request'
+         AND json_extract(observation.kind_json,'$.request_kind')='approval')"
+);
 
 pub(super) fn require_cursor(
     connection: &Connection,
@@ -130,6 +141,7 @@ pub(super) fn require_cursor(
     let workflow_filter = match projection {
         HistoryProjection::WorkflowAlerts => WORKFLOW_ALERTS_FILTER,
         HistoryProjection::RequestTransitions => REQUEST_TRANSITIONS_FILTER,
+        HistoryProjection::Permissions => PERMISSIONS_FILTER,
         _ => "1",
     };
     let sql = format!(
@@ -172,6 +184,10 @@ pub(super) fn require_cursor(
 fn matches_projection(kind: &ObservationKind, projection: &HistoryProjection) -> bool {
     match (kind, projection) {
         (ObservationKind::HostSample(_), _) => false,
+        (ObservationKind::PermissionDecision(_), HistoryProjection::Permissions) => true,
+        (ObservationKind::NativeRequest(request), HistoryProjection::Permissions) => {
+            request.request_kind == agenturm_kernel::native_review::NativeRequestKind::Approval
+        }
         (
             ObservationKind::Lifecycle { .. }
             | ObservationKind::NativeRequest(_)

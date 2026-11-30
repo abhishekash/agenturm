@@ -1,12 +1,17 @@
 # Changelog
 
-## Unreleased
+## Rust 0.3.19 — attention, permissions and local tracing
+
+- Open recorded permission history with **M**. OpenCode provider failures show a recognized HTTP error and retry delay when available.
+- On first interactive live launch, choose which supported local harnesses send OpenTelemetry traces. Reopen setup from the command palette.
 
 - The terminal cockpit now distinguishes selected rows, active tabs and filters without relying on color. Panes share a divider, task titles and ages line up, fields keep the editing cursor visible, and footer shortcuts fit as complete key/verb pairs. [See the before/after gallery and qualification results](docs/cockpit-visual-system.html).
 
 - In Agents, **Today** now means updated on the current local calendar date. Older open requests remain in History / Attention and Home. Filter counts reflect the other active filters, Tab reaches To review, and reset clears the roster filters. Empty evidence lists no longer preview a hidden row. [Cockpit filter guide and test results](docs/usability/filters.html)
 - Show the running version in the cockpit header and Help. In Agents, show the last reported lifecycle when request coverage is incomplete, and a dash rather than a repeated “Unknown” when there is no state to summarize. [Roster guide](docs/usability/session-names.html#reading-the-cockpit-header-and-last-state)
 - Discover Kiro sessions from `$KIRO_HOME/sessions` (default `~/.kiro`): prompts, replies, shell commands with their recorded exit codes, file edits, MCP calls, turn outcomes and errors. Kiro tool approvals become waiting requests until answered. Delegated workers link to the session or worker that spawned them and take their outcome from it. List Kiro MCP servers from user and workspace `mcp.json`, and offer `kiro-cli chat --resume-id` for top-level sessions. Show Kiro-reported credits for each run, each session and all stored history, where other runtimes show tokens. List the tool-approval answers recorded in each Kiro session in the inspector, with rule-blocked calls, the standing user, workspace and agent rules that apply, and the folders trusted in Kiro.
+
+[Rust 0.3.19 release notes](docs/releases/rust-0.3.19.html)
 
 ## Rust 0.3.18 — session names and recorded actions
 

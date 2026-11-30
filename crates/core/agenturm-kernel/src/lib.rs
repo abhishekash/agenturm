@@ -13,7 +13,7 @@
 
 #![forbid(unsafe_code)]
 
-pub use agenturm_protocol::permission;
+pub use agenturm_protocol::{permission, provider_failure};
 
 mod read_snapshot;
 pub use read_snapshot::{ReadIncarnation, ReadSnapshot};

@@ -65,7 +65,7 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
                 edits.push((row.observed_at_unix_ns, count));
             }
             ObservationKind::Lifecycle { .. } if turn_end(row).is_some() => {
-                terminal = turn_end(row).map(|(_, state, _)| (index, state));
+                terminal = turn_end(row).map(|(_, state, reason)| (index, state, reason));
             }
             ObservationKind::PullRequestRaised { .. }
             | ObservationKind::Tool { .. }
@@ -108,14 +108,19 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
     } else {
         format!("{} · no check recorded", changes(&edits))
     };
-    if let Some((_, state)) = terminal {
+    if let Some((_, state, reason)) = terminal {
         let prefix = match state {
             "failed" => Some("Turn failed"),
             "interrupted" => Some("Turn interrupted"),
             "completed" if latest_check.is_none() && edits.is_empty() => Some("Turn completed"),
             _ => None,
         };
-        if let Some(prefix) = prefix {
+        if state == "failed"
+            && let Some(failure) =
+                reason.and_then(agenturm_kernel::provider_failure::ProviderHttpFailure::from_reason)
+        {
+            summary = format!("{failure} · {summary}");
+        } else if let Some(prefix) = prefix {
             summary = format!("{prefix} · {summary}");
         }
     }
@@ -135,7 +140,7 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
     } else {
         latest_edit.max(latest_check.map(|(index, _, _)| index))
     }
-    .or(terminal.map(|(index, _)| index))
+    .or(terminal.map(|(index, ..)| index))
     .or_else(|| entries.len().checked_sub(1));
 
     Review {

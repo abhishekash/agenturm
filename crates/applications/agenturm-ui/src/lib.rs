@@ -20,6 +20,7 @@ mod palette;
 mod pane_filter;
 mod permission_timeline;
 mod theme;
+pub mod tracing_setup;
 pub mod usage_chart;
 #[cfg(test)]
 mod visual_fixture;
@@ -69,7 +70,7 @@ pub use workspace::{
     ProjectOrigin, RecordedSession, RequestContinuation, ReviewVersion, RosterWakeSignal,
     SessionCatalog, SessionCursor, SessionView, WorkspaceRequest, WorkspaceResponse,
     WorkspaceSource, WorkspaceView, run_workspace, run_workspace_with_readers,
-    run_workspace_with_roster_signal, run_workspace_with_stop,
+    run_workspace_with_roster_signal, run_workspace_with_stop, run_workspace_with_tracing,
 };
 
 use agenturm_kernel::ReadSnapshot;

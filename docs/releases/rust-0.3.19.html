@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agenturm Rust 0.3.19</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Agenturm Rust 0.3.19</h1>
+<h2 id="see-which-session-needs-you">See which session needs you</h2>
+<p>The Agents view shows pending requests first in the status field. When permission coverage is partial, the selected task shows its last reported lifecycle state. A dash means the archive has no recognized lifecycle state for that session. Today uses your local calendar date, and the filter counts follow your selection. The cockpit header now shows the running version.</p>
+<p>Press <strong>M</strong> on a session to see its recorded approval requests, decisions and closures. Ordinary tool executions stay in activity. The task preview shows the latest decision in recent evidence when available. For OpenCode provider failures, the preview can show the HTTP status, a recognized quota limit and the provider’s reported retry delay.</p>
+<h2 id="choose-which-harnesses-send-traces">Choose which harnesses send traces</h2>
+<p>Run <strong>agenturm</strong> in a terminal to see the local tracing prompt on first interactive launch. Press <strong>E</strong> to open setup, <strong>Space</strong> to toggle a harness and <strong>Enter</strong> to apply. Press <strong>S</strong> to skip. Reopen setup from <strong>Ctrl+P → Manage local tracing</strong>. Start a new harness session after applying and open <strong>Traces</strong> to see received spans.</p>
+<p>Setup supports qualified versions of Claude Code, Codex, OpenCode and Pi. Kiro appears read-only when detected. Opening a database explicitly with <strong>--db</strong> opens its history directly. <a href="https://github.com/abhishekash/agenturm/blob/rust-v0.3.19/docs/usage.md#choose-which-agents-send-local-traces">Harness versions and settings</a></p>
+<h2 id="upgrade">Upgrade</h2>
+<p>Quit the old cockpit, update, and run <code>agenturm --version</code> to confirm <strong>0.3.19</strong>. The history schema remains at 32 for upgrades from 0.3.18. Linux x86-64 and ARM64 require glibc 2.39 or newer. The Apple Silicon archive requires macOS 13 or newer.</p>
+<footer><a href="rust-0.3.19.md">Markdown source</a></footer></main></body></html>
