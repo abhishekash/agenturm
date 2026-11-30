@@ -1,0 +1,18 @@
+# Where the patterns come from
+
+These are observations from project documentation at the linked revisions, not a feature audit or a recommendation to copy a keybinding. The design rule in the right column is our inference. No project is claimed to pass the field tests.
+
+| Source | What to look at | What to borrow, and its limit |
+|---|---|---|
+| [Agent of Empires](https://github.com/agent-of-empires/agent-of-empires/blob/689436e23dfd5b985679f6cdede5ffd901e1bd90/README.md) | Agent-aware status, persistent sessions, optional worktrees, and diff review across a TUI and web view. | Put the task and its workspace beside the diff. Do not assume every session has a worktree or that display access grants write access. |
+| [Codeg](https://github.com/spacering-net/codeg/blob/c38fc4d0e21dc0db7d9dd5ce62767d693f2984b3/README.md) | Import, search, and resume histories across agents. | Let people retrieve work by its subject. Finding a conversation is not proof that the original process is alive. |
+| [herdr](https://github.com/herdrdev/herdr/blob/e8d7d9705a7a2c89cef4dd42079379f05685af87/README.md) | Detaching a client leaves the server running; after a restart it can restore layout or resume supported sessions, not preserve the old processes. | Name the recovery operation precisely. Do not promise reattachment from a saved layout. |
+| [cmux](https://github.com/manaflow-ai/cmux/blob/84fe362c22ae7539d8d55cd44480f7cd876a62b6/README.md) | Workspace sidebar, pane notifications, and jumping to unread items. | Separate notifying from navigating. Its colored highlights and macOS shortcuts need text and terminal-native equivalents in a TUI. |
+| [TUIOS](https://github.com/Gaurav-Gosain/tuios/blob/d08ae7cc7af964fc2036341bd2df6482fff5df2b/docs/AGENT_STATE.md) | Per-agent state sources, fallback evidence, and an inbox for approvals and questions. | Preserve evidence quality and response capability. A heuristic “needs input” marker does not authorize a reply. |
+| [Claude Squad](https://github.com/smtg-ai/claude-squad/blob/070eb9387cda2be2e64aa1a32ee81be160c457a1/README.md) | One roster, a preview/diff switch, tmux sessions, and isolated worktrees. | Offer detail without losing the selected task. Do not claim file isolation for agents that share a checkout. |
+| [Vibe Kanban](https://github.com/BloopAI/vibe-kanban/blob/399a8580329e4832a136423c1a6507f7cda584d9/README.md) | Issue, workspace, branch, and review appear in the same workflow. | Label rows by the work a human recognizes. Keep the task title distinct from branch and session identity. |
+| [Paradev](https://github.com/ParadevAI/Paradev/blob/d58c017d6cb1c32953f0d8cb66eba89da5adb713/README.md) | Parallel tasks have their own branch, worktree, and terminal; work can run locally or remotely. | Include machine or repo in the target when ambiguous. A local view need not mean the process runs here. |
+| [Gas Town](https://github.com/gastownhall/gastown/blob/94cc82289d2ead275a62e1db4ef1d4ada4a1f98e/README.md) | Persistent work tracking and handoffs between agents. | Show who owns the next step after a handoff. Work outliving a process is not that process continuing. |
+| [OpenRig](https://github.com/mvschwarz/openrig/blob/dbf9a3ad28e2ca768d15f392e455167740b774cc/README.md) | Teams give different agents persistent roles and responsibilities. | Show a role when it helps identify who should act; a role label alone cannot identify a particular run. |
+
+For conflicts between precedents, use the product’s authority and target terminal as the tie-breaker. For example, a rich desktop workspace can afford a permanent sidebar; a text terminal should sacrifice that sidebar before hiding the scope of a decision.
