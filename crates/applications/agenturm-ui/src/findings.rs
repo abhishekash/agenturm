@@ -316,11 +316,11 @@ impl Browser {
             summary,
         );
         let body = if matches!(self.level, Level::Groups)
-            && let Some(label) = self.filter.label()
+            && let Some(field) = self.filter.field("Filter page:", body.width)
         {
             let [query, rest] =
                 Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(body);
-            frame.render_widget(Paragraph::new(label).style(label_style()), query);
+            frame.render_widget(Paragraph::new(field), query);
             rest
         } else {
             body
@@ -344,7 +344,7 @@ impl Browser {
             return;
         }
         let [list, info] = if area.width >= 96 {
-            Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)]).areas(area)
+            crate::components::columns(frame, area, Constraint::Percentage(62))
         } else {
             Layout::vertical([Constraint::Min(4), Constraint::Length(3)]).areas(area)
         };
@@ -354,7 +354,7 @@ impl Browser {
                 Cell::from(visible_text(&group.severity)).style(theme::status(&group.severity)),
                 Cell::from(group.kind),
                 Cell::from(visible_text(&group.signal)),
-                Cell::from(group.occurrences.len().to_string()),
+                Cell::from(Line::from(group.occurrences.len().to_string()).right_aligned()),
             ])
             .style(theme::row(index))
         });

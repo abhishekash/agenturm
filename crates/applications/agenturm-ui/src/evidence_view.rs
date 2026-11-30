@@ -2,13 +2,12 @@
 
 use super::TraceOperationTarget;
 use super::{draw_view_bar, heading_style, label_style, panel, selection_style};
-use super::{surface, visible_text, wrap_display_width};
+use super::{visible_text, wrap_display_width};
 use crate::theme;
 use agenturm_kernel::{ExtensionId, MetricRow};
 use crossterm::event::KeyCode;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, HighlightSpacing, Paragraph, Row, Table, TableState};
 use std::collections::BTreeMap;
@@ -83,7 +82,7 @@ pub(super) fn loading(frame: &mut Frame, area: Rect, title: &str, inspector: &st
         Paragraph::new(format!(" Agenturm / {title}")).style(heading_style()),
         brand,
     );
-    let (list, detail) = panes(body);
+    let (list, detail) = panes(frame, body);
     frame.render_widget(Paragraph::new("Loading history…").block(panel(title)), list);
     frame.render_widget(
         Paragraph::new("Waiting for recorded evidence").block(panel(inspector)),
@@ -91,9 +90,9 @@ pub(super) fn loading(frame: &mut Frame, area: Rect, title: &str, inspector: &st
     );
 }
 
-fn panes(area: Rect) -> (Rect, Rect) {
+fn panes(frame: &mut Frame, area: Rect) -> (Rect, Rect) {
     let [list, inspector] = if area.width >= 96 {
-        Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(area)
+        crate::components::columns(frame, area, Constraint::Percentage(58))
     } else {
         Layout::vertical([
             Constraint::Min(3),
@@ -227,7 +226,7 @@ impl EvidenceTable {
         let selected = visible.map_or(Some(selected_position), |rows| {
             rows.get(selected_position).copied()
         });
-        let (list, inspector) = panes(area);
+        let (list, inspector) = panes(frame, area);
         self.draw_list_filtered(frame, list, visible, selected_position);
         let width = inspector.width.saturating_sub(2).max(1);
         let height = usize::from(inspector.height.saturating_sub(2));
@@ -250,8 +249,7 @@ impl EvidenceTable {
                 } else {
                     "… widen the terminal for more detail"
                 };
-                *last = Line::from(hint)
-                    .style(surface(theme::palette().canvas).add_modifier(Modifier::DIM));
+                *last = Line::from(hint).style(theme::muted());
             }
         }
         frame.render_widget(
@@ -341,22 +339,35 @@ fn detail_lines<'a>(
 ) -> impl Iterator<Item = Line<'static>> {
     details.flat_map(move |detail| {
         let label = visible_text(&detail.label);
-        let formatted = format!("{label}  {}", visible_text(&detail.value));
-        wrap_display_width(&formatted, usize::from(width))
+        // Hang continuation lines at the value, not underneath the label.
+        // Long labels get their own row rather than starving the evidence.
+        let width = usize::from(width.max(1));
+        let indent = Span::raw(&label).width() + 2;
+        let mut lines = Vec::new();
+        let separate = indent + 12 > width;
+        if separate {
+            lines.extend(
+                wrap_display_width(&label, width)
+                    .into_iter()
+                    .map(|l| Line::styled(l, label_style())),
+            );
+        }
+        let indent = if separate { 0 } else { indent };
+        for (i, value) in wrap_display_width(&detail.value, width - indent)
             .into_iter()
             .enumerate()
-            .map(move |(index, text)| {
-                if index == 0
-                    && let Some(value) = text.strip_prefix(&label)
-                {
-                    Line::from(vec![
-                        Span::styled(label.clone(), label_style()),
-                        Span::raw(value.to_owned()),
-                    ])
-                } else {
-                    Line::from(text)
-                }
-            })
+        {
+            let prefix = if i == 0 && !separate {
+                format!("{label}  ")
+            } else {
+                " ".repeat(indent)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(prefix, label_style()),
+                Span::raw(value),
+            ]));
+        }
+        lines
     })
 }
 

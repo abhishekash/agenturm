@@ -6,7 +6,7 @@ repository root:
 
 Read the [workspace and plugin architecture guide](docs/rust-workspace-architecture.html)
 before adding a crate; it describes where host contracts, providers, storage,
-and test-only fixtures belong.
+and test-only fixtures belong. For cockpit rendering, use the [visual component sheet and capture recipes](docs/cockpit-visual-system.html).
 
 ```sh
 cargo fmt --all -- --check

@@ -477,14 +477,17 @@ impl OperationList {
             area
         };
         let content = if !self.expanded
-            && let Some(label) = self.search.label_with(if self.is_mcp() {
-                "Search retained MCP"
-            } else {
-                "Filter page"
-            }) {
+            && let Some(field) = self.search.field(
+                if self.is_mcp() {
+                    "Search retained MCP:"
+                } else {
+                    "Filter page:"
+                },
+                content.width,
+            ) {
             let [query, rest] =
                 Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(content);
-            frame.render_widget(Paragraph::new(label).style(label_style()), query);
+            frame.render_widget(Paragraph::new(field), query);
             rest
         } else {
             content
@@ -493,8 +496,7 @@ impl OperationList {
             (Rect::default(), content)
         } else if content.width >= 96 {
             let [left, right] =
-                Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
-                    .areas(content);
+                crate::components::columns(frame, content, Constraint::Percentage(58));
             (left, right)
         } else {
             (content, Rect::default())

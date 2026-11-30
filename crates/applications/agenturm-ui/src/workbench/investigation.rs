@@ -11,7 +11,6 @@ use ratatui::{
     text::{Line, Span},
     widgets::{List, ListItem, ListState, Paragraph, Wrap},
 };
-use unicode_width::UnicodeWidthChar;
 
 pub const MAX_INVESTIGATION_QUERY_BYTES: usize = 4096;
 
@@ -299,21 +298,11 @@ impl Investigation {
         } else {
             "Select a session or turn for private searches".into()
         };
-        let query = if kind.is_private() && !self.query.is_empty() {
-            // Keep the tail of the bounded single-line editor visible.
-            let query = visible_text(&self.query);
-            let mut cells = usize::from(area.width.saturating_sub(9));
-            let mut start = query.len();
-            for (index, ch) in query.char_indices().rev() {
-                let Some(remaining) = cells.checked_sub(ch.width().unwrap_or(0)) else {
-                    break;
-                };
-                cells = remaining;
-                start = index;
-            }
-            format!("Query  {}▏", &query[start..])
+        // This is the source-search editor itself, not metadata or a capture.
+        let query = if kind.is_private() {
+            crate::components::field("Query", &self.query, kind.hint(), true, area.width)
         } else {
-            kind.hint().to_owned()
+            Line::styled(kind.hint(), label_style())
         };
         frame.render_widget(
             Paragraph::new(vec![
@@ -323,7 +312,7 @@ impl Investigation {
                     Span::raw("  ·  Tab mode"),
                 ]),
                 Line::from(scope),
-                Line::from(query),
+                query,
             ])
             .style(surface(theme::palette().surface)),
             header,
@@ -432,11 +421,12 @@ impl Investigation {
         } else {
             "Enter search"
         };
+        let keys = format!("{enter}{scope_hint}{paging} · Esc back");
         frame.render_widget(
             Paragraph::new(vec![
-                Line::from(status),
-                Line::from(format!("{enter}{scope_hint}{paging} · Esc back")),
-                Line::from(snapshot),
+                Line::styled(status, crate::theme::muted()),
+                crate::components::legend(&keys, footer),
+                Line::styled(snapshot, crate::theme::muted()),
             ])
             .wrap(Wrap { trim: true }),
             footer,

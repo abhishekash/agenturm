@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod components;
 mod display_title;
 mod evidence_view;
 mod findings;
@@ -20,6 +21,8 @@ mod pane_filter;
 mod permission_timeline;
 mod theme;
 pub mod usage_chart;
+#[cfg(test)]
+mod visual_fixture;
 mod workbench;
 mod workspace;
 pub use display_title::human_task_title;
@@ -71,6 +74,7 @@ pub use workspace::{
 
 use agenturm_kernel::ReadSnapshot;
 use agenturm_kernel::{ExtensionId, MetricRow, ObservationPosition, Snapshot};
+use components::pane as panel;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -79,7 +83,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use std::collections::BTreeMap;
 use std::io;
-use unicode_width::UnicodeWidthChar;
+use theme::wrap_cells as wrap_display_width;
 
 const VERSION_BADGE: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const MIN_WIDTH: u16 = 38;
@@ -391,6 +395,7 @@ impl UiModel {
             .is_some_and(pane_filter::Filter::editing)
     }
 
+    #[cfg(test)]
     pub(crate) fn evidence_filter_label(&self) -> Option<String> {
         let search = self
             .selected_evidence_id()
@@ -1093,10 +1098,28 @@ fn draw_at(
             table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
             "↑↓ select · Enter inspect · / filter · ←/→ panes · ? help"
         };
-        let keys = model
-            .evidence_filter_label()
-            .map_or_else(|| keys.to_owned(), |label| format!("{label} · {keys}"));
-        frame.render_widget(Paragraph::new(keys), foot);
+        let [state, controls] =
+            Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(foot);
+        let active_filter = model
+            .selected_evidence_id()
+            .and_then(|id| model.evidence_filter.get(&id));
+        let label = if model.activity_requests_only() {
+            "Agent requests only · Filter page:"
+        } else {
+            "Filter page:"
+        };
+        if let Some(field) = active_filter.and_then(|f| f.field(label, state.width)) {
+            frame.render_widget(Paragraph::new(field), state);
+        } else if model.activity_requests_only() {
+            frame.render_widget(
+                Paragraph::new("Agent requests only · F all activity").style(theme::muted()),
+                state,
+            );
+        }
+        let keys = active_filter
+            .and_then(pane_filter::Filter::keys)
+            .unwrap_or(keys);
+        frame.render_widget(Paragraph::new(components::legend(keys, controls)), controls);
         return;
     }
 
@@ -1127,7 +1150,11 @@ fn draw_at(
         ));
     }
     frame.render_widget(
-        Paragraph::new(Line::from(header)).block(Block::default().borders(Borders::BOTTOM)),
+        Paragraph::new(Line::from(header)).block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(theme::foreground(theme::palette().border_subtle)),
+        ),
         rows[0],
     );
 
@@ -1151,7 +1178,7 @@ fn draw_at(
         history_keys(model, has_newer_page)
     };
     frame.render_widget(
-        Paragraph::new(footer).style(theme::muted()).centered(),
+        Paragraph::new(components::legend(&footer, rows[2])).centered(),
         rows[2],
     );
 }
@@ -1227,12 +1254,7 @@ fn draw_view_bar(
     let mut used = 0;
     let mut first = 0;
     for (index, pane) in model.panes.iter().enumerate() {
-        let style = if index == model.selected {
-            selection_style()
-        } else {
-            Style::default()
-        };
-        let tab = Span::styled(format!(" {} ", pane.title), style);
+        let tab = components::tab(format!(" {} ", pane.title), index == model.selected);
         if index > model.selected && used + tab.width() > usize::from(area.width) {
             break;
         }
@@ -1328,11 +1350,11 @@ fn surface(background: Color) -> Style {
 }
 
 fn heading_style() -> Style {
-    surface(theme::palette().panel).add_modifier(Modifier::BOLD)
+    theme::foreground(theme::palette().text).add_modifier(Modifier::BOLD)
 }
 
 fn label_style() -> Style {
-    theme::foreground(theme::palette().secondary)
+    theme::muted()
 }
 
 fn selection_style() -> Style {
@@ -1345,14 +1367,6 @@ fn selection_style() -> Style {
     }
 }
 
-fn panel<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
-    Block::bordered()
-        .title(title)
-        .style(surface(theme::palette().surface))
-        .title_style(label_style().add_modifier(Modifier::BOLD))
-        .border_style(theme::foreground(theme::palette().border_subtle))
-}
-
 fn visible_text(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     for character in text.chars() {
@@ -1363,25 +1377,6 @@ fn visible_text(text: &str) -> String {
         }
     }
     output
-}
-
-fn wrap_display_width(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    let mut line_width = 0;
-    for character in text.chars() {
-        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-        if line_width + character_width > width && !line.is_empty() {
-            lines.push(std::mem::take(&mut line));
-            line_width = 0;
-        }
-        line.push(character);
-        line_width += character_width;
-    }
-    if !line.is_empty() || lines.is_empty() {
-        lines.push(line);
-    }
-    lines
 }
 
 #[cfg(test)]

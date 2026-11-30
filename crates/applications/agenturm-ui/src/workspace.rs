@@ -6151,7 +6151,13 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             .areas(full);
             navigator.draw(frame, body);
             frame.render_widget(Paragraph::new(navigator.status_line()), status);
-            frame.render_widget(Paragraph::new(navigator.hints_for(full.width)), keys);
+            frame.render_widget(
+                Paragraph::new(crate::components::legend(
+                    &navigator.hints_for(full.width),
+                    keys,
+                )),
+                keys,
+            );
         }
         return;
     }
@@ -6390,7 +6396,10 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 .active_findings()
                 .expect("selected findings browser exists");
             browser.draw(frame, body);
-            frame.render_widget(Paragraph::new(browser.hints()), keys);
+            frame.render_widget(
+                Paragraph::new(crate::components::legend(browser.hints(), keys)),
+                keys,
+            );
         } else if !view.page.ui.help
             && view.page.turn_picker.is_none()
             && area.width >= MIN_WIDTH
@@ -6498,7 +6507,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
             } else {
                 table.key_hint()
             };
-            frame.render_widget(Paragraph::new(hint), keys);
+            frame.render_widget(Paragraph::new(crate::components::legend(hint, keys)), keys);
         } else {
             draw_at(
                 frame,
@@ -6755,24 +6764,7 @@ fn recorded_state(row: &RecordedSession) -> &str {
 }
 
 fn roster_cell(text: &str, width: u16) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    if text.cell_width() <= width {
-        return text.into();
-    }
-    let mut output = String::new();
-    let mut remaining = width - 1;
-    for grapheme in Span::raw(text).styled_graphemes(Style::default()) {
-        let width = grapheme.symbol.cell_width();
-        if width > remaining {
-            break;
-        }
-        output.push_str(grapheme.symbol);
-        remaining -= width;
-    }
-    output.push('…');
-    output
+    theme::clip_cells(text, usize::from(width))
 }
 
 pub(super) fn age(nanos: u64) -> String {
@@ -8748,7 +8740,7 @@ mod tests {
                     "{width}x{height}: {expected}: {text}"
                 );
             }
-            assert!(!text.contains('●'), "{width}x{height}: {text}");
+            assert!(text.contains("● Working"), "{width}x{height}: {text}");
             assert!(!text.contains('○'), "{width}x{height}: {text}");
             assert!(!text.contains("! "), "{width}x{height}: {text}");
             assert!(
@@ -9217,7 +9209,7 @@ mod tests {
             let agents = frame(&mut workspace);
 
             assert!(!press(&mut workspace, KeyCode::F(1)));
-            assert!(visible(&frame(&mut workspace)).contains(HELP_CLOSE_HINT));
+            assert!(visible(&frame(&mut workspace)).contains("Esc, F1 or ? close help"));
             assert!(!press(&mut workspace, KeyCode::Up));
             assert!(!press(&mut workspace, KeyCode::Esc));
             assert_eq!(workspace.agents.current(), Some(&selected));
@@ -9277,7 +9269,7 @@ mod tests {
             let inspector = frame(&mut workspace);
 
             assert!(!press(&mut workspace, KeyCode::F(1)));
-            assert!(visible(&frame(&mut workspace)).contains(HELP_CLOSE_HINT));
+            assert!(visible(&frame(&mut workspace)).contains("Esc, F1 or ? close help"));
             assert!(!press(&mut workspace, KeyCode::Left));
             assert!(!press(&mut workspace, KeyCode::Esc));
             assert_eq!(workspace.history.len(), 1);

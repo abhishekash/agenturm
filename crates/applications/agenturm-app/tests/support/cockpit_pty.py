@@ -120,7 +120,13 @@ def main(binary, home, width, height, archive=None):
                     if pump(min(0.04, remaining)):
                         continue
                     text = visible()
-                    if (all(s in text for s in command["present"])
+                    underline = command.get("underlined")
+                    active = (underline is None or any(
+                        underline in "".join(row[x].data if row[x].underscore else " "
+                                             for x in range(screen.columns))
+                        for row in screen.buffer.values()
+                    ))
+                    if (active and all(s in text for s in command["present"])
                             and not any(s in text for s in command["absent"])):
                         reply(ok=text)
                         break

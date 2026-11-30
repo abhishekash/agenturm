@@ -83,11 +83,23 @@ impl Filter {
         &self.query
     }
 
-    pub(super) fn label(&self) -> Option<String> {
-        self.label_with("Filter page")
+    pub(super) fn field(&self, label: &str, width: u16) -> Option<ratatui::text::Line<'static>> {
+        let value = self
+            .draft
+            .as_deref()
+            .or_else(|| self.active().then_some(self.query.as_str()))?;
+        Some(crate::components::field(
+            label,
+            value,
+            "type to search…",
+            self.editing(),
+            width,
+        ))
     }
 
-    pub(super) fn label_with(&self, title: &str) -> Option<String> {
+    #[cfg(test)]
+    pub(super) fn label(&self) -> Option<String> {
+        let title = "Filter page";
         if let Some(draft) = &self.draft {
             Some(format!("{title}: {}▏", super::visible_text(draft)))
         } else if self.active() {

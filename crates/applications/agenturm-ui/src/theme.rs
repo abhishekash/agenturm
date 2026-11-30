@@ -16,7 +16,6 @@ pub(super) struct Palette {
     pub text: Color,
     pub muted: Color,
     pub primary: Color,
-    pub secondary: Color,
     pub success: Color,
     pub info: Color,
     pub error: Color,
@@ -25,7 +24,6 @@ pub(super) struct Palette {
     pub cursor: Color,
     pub on_cursor: Color,
     pub row_alt: Color,
-    pub footer_key: Color,
 }
 
 const PALETTES: [Palette; 5] = [
@@ -37,7 +35,6 @@ const PALETTES: [Palette; 5] = [
         text: Color::Rgb(237, 241, 231),
         muted: Color::Rgb(171, 180, 165),
         primary: Color::Rgb(220, 235, 90),
-        secondary: Color::Rgb(197, 173, 255),
         success: Color::Rgb(134, 227, 181),
         info: Color::Rgb(134, 217, 237),
         error: Color::Rgb(255, 135, 153),
@@ -46,7 +43,6 @@ const PALETTES: [Palette; 5] = [
         cursor: Color::Rgb(43, 52, 41),
         on_cursor: Color::Rgb(237, 241, 231),
         row_alt: Color::Rgb(25, 31, 27),
-        footer_key: Color::Rgb(41, 53, 42),
     },
     // Current
     Palette {
@@ -56,7 +52,6 @@ const PALETTES: [Palette; 5] = [
         text: Color::Rgb(243, 241, 237),
         muted: Color::Rgb(166, 164, 184),
         primary: Color::Rgb(255, 189, 105),
-        secondary: Color::Rgb(197, 173, 255),
         success: Color::Rgb(134, 227, 181),
         info: Color::Rgb(134, 217, 237),
         error: Color::Rgb(255, 135, 153),
@@ -65,7 +60,6 @@ const PALETTES: [Palette; 5] = [
         cursor: Color::Rgb(41, 39, 53),
         on_cursor: Color::Rgb(255, 247, 235),
         row_alt: Color::Rgb(21, 21, 30),
-        footer_key: Color::Rgb(59, 45, 76),
     },
     // Bright
     Palette {
@@ -75,7 +69,6 @@ const PALETTES: [Palette; 5] = [
         text: Color::Rgb(24, 32, 47),
         muted: Color::Rgb(77, 88, 112),
         primary: Color::Rgb(128, 80, 0),
-        secondary: Color::Rgb(89, 64, 149),
         success: Color::Rgb(32, 101, 64),
         info: Color::Rgb(7, 91, 121),
         error: Color::Rgb(172, 36, 68),
@@ -84,7 +77,6 @@ const PALETTES: [Palette; 5] = [
         cursor: Color::Rgb(212, 221, 240),
         on_cursor: Color::Rgb(24, 32, 47),
         row_alt: Color::Rgb(236, 239, 246),
-        footer_key: Color::Rgb(221, 226, 238),
     },
     // Dark
     Palette {
@@ -94,7 +86,6 @@ const PALETTES: [Palette; 5] = [
         text: Color::Rgb(237, 242, 247),
         muted: Color::Rgb(170, 184, 202),
         primary: Color::Rgb(142, 203, 255),
-        secondary: Color::Rgb(197, 176, 255),
         success: Color::Rgb(125, 224, 166),
         info: Color::Rgb(129, 219, 232),
         error: Color::Rgb(255, 145, 163),
@@ -103,7 +94,6 @@ const PALETTES: [Palette; 5] = [
         cursor: Color::Rgb(44, 70, 99),
         on_cursor: Color::Rgb(255, 255, 255),
         row_alt: Color::Rgb(21, 30, 42),
-        footer_key: Color::Rgb(38, 53, 75),
     },
     // Solarized
     Palette {
@@ -111,9 +101,8 @@ const PALETTES: [Palette; 5] = [
         surface: Color::Rgb(7, 54, 66),
         panel: Color::Rgb(11, 64, 77),
         text: Color::Rgb(253, 246, 227),
-        muted: Color::Rgb(147, 161, 161),
+        muted: Color::Rgb(156, 171, 171),
         primary: Color::Rgb(225, 185, 0),
-        secondary: Color::Rgb(166, 164, 232),
         success: Color::Rgb(179, 195, 76),
         info: Color::Rgb(86, 195, 209),
         error: Color::Rgb(255, 128, 110),
@@ -122,7 +111,6 @@ const PALETTES: [Palette; 5] = [
         cursor: Color::Rgb(40, 89, 103),
         on_cursor: Color::Rgb(253, 246, 227),
         row_alt: Color::Rgb(10, 60, 72),
-        footer_key: Color::Rgb(27, 75, 88),
     },
 ];
 
@@ -162,7 +150,7 @@ pub(super) fn row(index: usize) -> Style {
 }
 
 pub(super) fn footer() -> Style {
-    surface(palette().footer_key)
+    surface(palette().canvas)
 }
 
 /// Single-line overlay text is escaped before measuring. Ratatui's grapheme
@@ -439,8 +427,8 @@ impl Picker {
             width,
             height,
         );
-        frame.render_widget(Clear, popup);
-        let block = panel(" Appearance ").border_style(foreground(palette().primary));
+        crate::components::open_overlay(frame, area, popup);
+        let block = crate::components::dialog(" Appearance ", popup.width);
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
         let [names, help] =
@@ -456,27 +444,46 @@ impl Picker {
         });
         frame.render_widget(List::new(items).style(surface(palette().focus)), names);
         let width = usize::from(help.width);
-        let lines = if let Some(error) = &self.error {
-            vec![
-                clip_cells(
-                    if width < 24 {
-                        "Esc cancel · Enter"
-                    } else {
-                        "Esc cancel · Enter retry"
-                    },
-                    width,
-                ),
+        let mut lines = Vec::new();
+        if let Some(error) = &self.error {
+            lines.push(crate::components::hints(
+                help,
+                &[
+                    ("Esc", "cancel"),
+                    ("Enter", if width < 24 { "" } else { "retry" }),
+                ],
+                |_, _| {},
+            ));
+            lines.push(Line::styled(
                 clip_cells(error, width),
-            ]
-        } else if width < 24 {
-            vec!["Esc cancel".into(), "Enter apply · ↑↓".into()]
+                foreground(palette().error),
+            ));
+        } else if width < 42 {
+            lines.push(crate::components::hints(
+                help,
+                &[("Esc", "cancel")],
+                |_, _| {},
+            ));
+            lines.push(crate::components::hints(
+                help,
+                &[
+                    ("Enter", "apply"),
+                    ("↑↓", if width < 24 { "" } else { "preview" }),
+                ],
+                |_, _| {},
+            ));
         } else {
-            wrap_cells("Esc cancel · Enter/Space apply · ↑↓ preview", width)
-        };
-        frame.render_widget(
-            Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>()).style(muted()),
-            help,
-        );
+            lines.push(crate::components::hints(
+                help,
+                &[
+                    ("Esc", "cancel"),
+                    ("Enter/Space", "apply"),
+                    ("↑↓", "preview"),
+                ],
+                |_, _| {},
+            ));
+        }
+        frame.render_widget(Paragraph::new(lines), help);
     }
 }
 
@@ -534,7 +541,24 @@ mod tests {
             (a.max(b) + 0.05) / (a.min(b) + 0.05)
         };
         for (name, palette) in NAMES.iter().zip(PALETTES) {
-            for background in [palette.canvas, palette.surface, palette.panel] {
+            for background in [
+                palette.canvas,
+                palette.surface,
+                palette.panel,
+                palette.row_alt,
+            ] {
+                for role in [
+                    palette.muted,
+                    palette.primary,
+                    palette.info,
+                    palette.error,
+                    palette.success,
+                ] {
+                    assert!(
+                        contrast(role, background) >= 4.5,
+                        "{name}: {role:?} on {background:?}"
+                    );
+                }
                 assert!(
                     contrast(palette.text, background) >= 4.5,
                     "{name}: body/search text"

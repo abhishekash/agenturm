@@ -133,7 +133,7 @@ def replay_evidence(fixture):
         key("F")
         wait("session_discovered")
         key("/no-match-fixture\r")
-        wait("Filter page: no-match-fixture", "No matching row selected.", absent=["session_discovered"])
+        wait("Filter page:  no-match-fixture", "No matching row selected.", absent=["session_discovered"])
         key("\x1b")
         wait("session_discovered", absent=["Filter page:"])
         key("3")
