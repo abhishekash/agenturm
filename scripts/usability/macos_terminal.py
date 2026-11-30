@@ -20,25 +20,31 @@ def require(condition, reason):
         raise RuntimeError(reason)
 
 
-def underlined_text(attributed):
-    """Keep only underlined typography from WezTerm's UTF-8/SGR screen export."""
-    on, result = False, []
+def screen_styles(attributed):
+    """Read underline, reverse and RGB backgrounds from WezTerm's attributed screen export."""
+    underline = reverse = False
+    underlined, reversed_text, backgrounds = [], [], set()
     for part in re.split(r"(\x1b\[[0-9;:]*m)", attributed):
-        if not part.startswith("\x1b[") or not part.endswith("m"):
-            result.append(part if on else " ")
+        if not re.fullmatch(r"\x1b\[[0-9;:]*m", part):
+            underlined.append(part if underline else " ")
+            reversed_text.append(part if reverse else " ")
             continue
         codes = iter(part[2:-1].split(";"))
         for code in codes:
-            n = int(code.split(":")[0] or 0)
-            if n in (0, 24):
-                on = False
-            elif n == 4:
-                on = code != "4:0"
-            elif n in (38, 48, 58) and ":" not in code:
-                style = next(codes, "")
-                for _ in range({"2": 3, "5": 1}.get(style, 0)):
-                    next(codes, None)
-    return "".join(result)
+            n, *sub = code.split(":")
+            if n in ("", "0"):
+                underline = reverse = False
+            elif n in ("4", "24"):
+                underline = n == "4" and sub != ["0"]
+            elif n in ("7", "27"):
+                reverse = n == "7"
+            elif n in ("38", "48", "58"):
+                kind = sub[0] if sub else next(codes, "")
+                count = {"2": 3, "5": 1}.get(kind, 0)
+                color = sub[-count:] if sub else [next(codes, "") for _ in range(count)]
+                if n == "48" and kind == "2":
+                    backgrounds.add(tuple(map(int, color)))
+    return "".join(underlined), "".join(reversed_text), backgrounds
 
 
 def until(read, predicate, label, timeout=15):
@@ -128,9 +134,14 @@ return { font = w.font 'Menlo', font_size = 12.0, front_end = 'Software',
         if cols == 120:
             require("Selected task" in text, "wide preview missing")
         selected = next(i for i, row in enumerate(text.splitlines(), 1) if "›" in row and "Checkout review" in row)
-        styled = screen(styled=True)
+        underlined, reversed_text, backgrounds = screen_styles(screen(styled=True))
         if arm == "after":
-            require("1 Agents" in underlined_text(styled), "destination lost its underline in the native emulator")
+            require("1 Agents" in underlined and "2 Activity" not in underlined, "incorrect native destination styling")
+            if appearance == "Mono":
+                require(not backgrounds and "Checkout review" in reversed_text, "monochrome selection lost its reverse")
+            else:
+                canvas = (255, 255, 255) if appearance == "Bright" else (21, 26, 23)
+                require(canvas in backgrounds, f"{appearance} canvas missing from attributed screen")
             require("◇ Ready" in text and "[1 Agents]" not in text, "state and destination cues conflated")
         else:
             require("[1 Agents]" in text, "baseline is not the previous renderer")
@@ -143,8 +154,9 @@ return { font = w.font 'Menlo', font_size = 12.0, front_end = 'Software',
             frames.append(save("palette", palette))
             key("\x1b")
             restored = until(screen, roster, slug + " roster restoration")
-            require(restored.splitlines()[selected - 1] == text.splitlines()[selected - 1],
-                    "overlay dismissal changed the selected task")
+            def identity_line(value):
+                return re.sub(r"\b\d+[smh] ago\b", "<age>", value.splitlines()[selected - 1])
+            require(identity_line(restored) == identity_line(text), "overlay dismissal changed the selected task")
         key("q")
         return {"arm": arm, "appearance": appearance, "cols": cols, "rows": rows,
                 "selected_row": selected, "frames": frames}
