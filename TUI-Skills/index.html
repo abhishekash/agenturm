@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Agent terminal design · Field guide</title><style>
+:root{color-scheme:light dark;--paper:#f9f8f4;--ink:#18242c;--muted:#485b63;--line:#c4cdcc;--accent:#086353;--panel:#eef2ee;--code:#14252a;--glow:#edf5ec}
+@media(prefers-color-scheme:dark){:root{--paper:#111a20;--ink:#eef1ee;--muted:#b5c4c8;--line:#405158;--accent:#8ee1bd;--panel:#1d2b32;--code:#0d171c;--glow:#e0f3e4}}
+*{box-sizing:border-box}body{background:var(--paper);color:var(--ink);font:1rem/1.65 system-ui,sans-serif;margin:0}main,header{max-width:70rem;margin:auto;padding:1rem clamp(1rem,5vw,4rem)}header{padding-top:3rem}h1,h2,h3{line-height:1.18;text-wrap:balance}h1{font-size:clamp(2.2rem,6vw,4rem);margin:.2em 0}h2{font-size:clamp(1.5rem,4vw,2.2rem)}h3{margin:1.7em 0 .5em}p,li{max-width:78ch}li+li{margin-top:.6em}a{color:var(--accent);text-underline-offset:.17em}a:focus-visible,[tabindex]:focus-visible{outline:3px solid var(--accent);outline-offset:2px}section{padding:.4rem 0 2rem;border-top:1px solid var(--line);scroll-margin-top:1rem}.eyebrow{font-size:.8rem;font-weight:750;letter-spacing:.12em;text-transform:uppercase;color:var(--accent)}.intro{font-size:1.15rem;color:var(--muted);max-width:60ch}nav{display:flex;gap:.5rem 1.3rem;flex-wrap:wrap;margin:1.4rem 0;font-weight:650}.scroll,pre{overflow-x:auto;max-width:100%}table{width:100%;min-width:42rem;border-collapse:collapse;font-size:.94rem}td,th{padding:.65rem .8rem;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{background:var(--panel)}pre{background:var(--code);color:var(--glow);padding:1rem;border-radius:.4rem;font:clamp(.8rem,2vw,.94rem)/1.5 ui-monospace,monospace}code{font-family:ui-monospace,monospace}p code,td code,li code{background:var(--panel);padding:0 .18rem}footer{padding:1.5rem 0}.skip{position:absolute;left:.5rem;top:-6rem}.skip:focus{top:.5rem}@media print{nav,.skip,footer{display:none}main,header{padding:0}.scroll,pre{overflow:visible}table{min-width:0}pre{white-space:pre-wrap}tr{break-inside:avoid}}
+</style></head><body><a class="skip" href="#workflow">Skip to workflow</a><header id="top"><div class="eyebrow">TUI Skills / Field guide</div><h1>Agent terminal design</h1><p class="intro">One person, three live sessions, one keyboard. Design for the moment an agent needs a decision while the operator is still typing somewhere else.</p><nav aria-label="Contents"><a href="#use">Use this skill</a><a href="#workflow">Workflow</a><a href="#example">Worked design</a><a href="#tests">Field tests</a><a href="#sources">Project notes</a></nav></header><main><section id="use" aria-labelledby="use-title"><h2 id="use-title">TUI Skills</h2>
+<p>Start with the workflow or load the skill in your coding tool.</p>
+<p>Use this skill when designing, implementing, or reviewing a terminal where a person supervises several coding agents. It applies to read-only monitors as well as consoles that can act on a verified request. It does not require a particular UI toolkit, provider, or network connection.</p>
+<p><strong>Try it in Pi</strong> from the repository root:</p>
+<pre tabindex="0"><code class="language-sh">pi --skill ./TUI-Skills/agent-terminal-design
+</code></pre>
+<p>Then enter:</p>
+<pre tabindex="0"><code class="language-text">/skill:agent-terminal-design Review our session picker. While I type in A,
+B requests approval and C streams logs. Show where each key goes at 80×24,
+identify the first failure, and give me a regression test.
+</code></pre>
+<p>For another Agent Skills-compatible tool, load or copy the entire <code>agent-terminal-design/</code> directory into its configured skills location; keep <code>references/</code> beside <code>SKILL.md</code>. No global installation is performed by this collection.</p>
+<p><strong>Contents:</strong> the skill gives the workflow; the <a href="#example">worked design</a> shows screens and key routing; the <a href="#tests">field tests</a> exercise behavior; the <a href="#sources">project notes</a> link design choices to ten upstream projects.</p></section><section id="workflow" aria-labelledby="workflow-title"><h2 id="workflow-title">Design a terminal for supervising coding agents</h2>
+<p>A developer is composing a message in session A. Session B asks for permission. Session C prints a thousand lines. Design the interaction so the developer can <strong>finish the sentence in A, inspect B, and get back to A</strong>. If the UI cannot do that reliably, another panel or a brighter badge will not help.</p>
+<h3>Start with one real task</h3>
+<ol>
+<li>Inspect the current screen, keybindings, session identity, event sources, and who owns actions. Trace one journey from noticing a request through returning to prior work. Name the operator, target, decision, and cost of a mistake. Do not start with a framework or color palette.</li>
+<li>Determine what the product can <strong>observe</strong>, <strong>open</strong>, and <strong>change</strong>. In a read-only viewer, offer <em>Inspect</em> or <em>Open original session</em>, never a decorative <em>Approve</em>. A local UI does not imply local model inference, ownership of child processes, or permission to change a worktree.</li>
+<li>Choose the output for the request. <strong>Design:</strong> show the smallest viable layout and its interaction contract. <strong>Implement:</strong> change the existing input, state, and rendering owners; add the tests this flow needs. <strong>Review:</strong> reproduce a failure and give the smallest repair and regression test. Do not build a new app to review an existing one.</li>
+</ol>
+<h3>Make four decisions before drawing</h3>
+<div class="scroll" role="region" aria-label="Scrollable comparison table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Decision</th>
+<th>Rule</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>What names the work?</td>
+<td>Track session, run, and pending request by stable IDs; paths, labels, row numbers, and process IDs alone are not identities.</td>
+<td>Two sessions may both be <code>Fix parser</code> on <code>main</code>. Display repo/branch plus a short distinguishing ID when needed.</td>
+</tr>
+<tr>
+<td>What do we know?</td>
+<td>Keep connection, task outcome, and requests separate. Require evidence for transitions. Use provider-reported events where available; qualify inference and show last observation when stale.</td>
+<td><code>Disconnected · last reported: working</code> is truthful. Silence, exit, or a restored layout alone does not mean the task succeeded.</td>
+</tr>
+<tr>
+<td>Who gets the next key?</td>
+<td>Exactly one owner: list, filter, inspector, dialog, or attached terminal. Background events may update the screen; they cannot take focus or select a new action target.</td>
+<td>In the list, an arrow moves selection. Attached, it goes to the shell. Show the actual return chord; do not steal the shell’s Escape or Ctrl-C.</td>
+</tr>
+<tr>
+<td>Who can perform the action?</td>
+<td>Capture the workspace, session, run, and request at preview time. Revalidate through the existing action owner at commit. Reject expired or replaced requests; do not silently retarget.</td>
+<td>If <code>request 7</code> is replaced by <code>request 8</code> during review, show <strong>Request changed — review again</strong>. Never approve 8 with a keystroke meant for 7.</td>
+</tr>
+</tbody>
+</table></div>
+<h3>Spend cells on the next decision</h3>
+<ul>
+<li><strong>Start at 80×24 in monochrome.</strong> Make task, distinctive workspace, state/reason, focus owner, and return path readable. Give the list or inspector the full width if both cannot fit. At a wider size, add a second pane only if both remain useful. Try names with wide glyphs, combining marks, and identical prefixes. Truncate by terminal cells, not bytes; expose the full target before a consequential action.</li>
+<li><strong>Give each signal one job.</strong> <code>&gt;</code> means selected; <code>ASK</code>, <code>ERR</code>, and <code>DONE</code> describe different states; <code>Keys: shell A</code> identifies who receives typing. Do not use the same highlight for all three. Use color as reinforcement. Align recurring fields; wrap the human question before truncating it. Drop borders and repeated metadata before dropping the reason someone is needed.</li>
+<li><strong>Give attention a destination.</strong> Aggregate pending questions with their reason and origin. A new question changes a count, not the current selection. Opening the inbox is deliberate. Keep acknowledgement distinct from resolution; deduplicate repeats by request identity. If confirmation cannot be verified, show pending or unknown, not success.</li>
+<li><strong>Keep history still.</strong> Follow new output only at the live edge. When reading older lines, anchor the visible content by record ID/offset and show <code>+N new · Follow</code>. Bound retained output; if the anchor expires, say so. Coalesce paints, not decisions or typed input. Check input latency during a flood before adding animations.</li>
+<li><strong>Design the way back.</strong> On return, restore the prior filter, selected ID, draft, and scroll anchor where supported. If the target vanished, explain why; do not attach to the next row. Distinguish <em>Reattach live process</em>, <em>Resume conversation</em>, <em>View history</em>, and <em>Start new run</em>. Offer only the options backed by the current runtime. Search history by task or repo, not just provider; preview the workspace before opening a result.</li>
+</ul>
+<h3>Deliver and verify</h3>
+<p>For a design or implementation, leave (1) a compact screen and its wide-screen change, (2) a mode/key map including back, (3) state → evidence → permitted action for the focal task, and (4) acceptance results. For a review, lead with the most consequential observed failure: <strong>reproduction → expected vs. actual → impact → repair → retest</strong>. Label checks <em>observed</em>, <em>failed</em>, <em>not run</em>, or <em>not applicable</em>; do not pass a behavior from a screenshot alone.</p>
+<ul>
+<li>Use the <a href="#example">worked design</a> for a cell layout, a focus map, a recovery decision, and an example review finding. Adapt the choices; do not copy its keys over established bindings.</li>
+<li>Run the <a href="#tests">field tests</a> against a disposable workspace or a prototype with synthetic sessions. Start with test 1; select the remaining tests based on the feature. Treat wrong-target input or an unverified approval as a release blocker.</li>
+<li>Use the <a href="#sources">project notes</a> to trace a pattern to its source and see when not to borrow it. The skill itself needs no network access.</li>
+</ul></section><section id="example" aria-labelledby="example-title"><h2 id="example-title">Worked design: answer a question without losing your place</h2>
+<p><strong>Job:</strong> A developer has three sessions on a laptop. They want to see what needs a decision, read the exact change, and get back to an unfinished message. This example assumes the UI can inspect all three sessions but can answer only requests explicitly delegated to it. The sample keys are choices for this design, not universal conventions.</p>
+<h3>Small screen: one active surface</h3>
+<p>A compact roster at 80 columns. Blank rows are omitted. The header names the <strong>input owner</strong>; the marker identifies a <strong>selected row</strong>; neither denotes urgency.</p>
+<pre tabindex="0"><code class="language-text">Sessions 3                                      Inbox 1       Keys: list
+  TASK                  WORKSPACE              STATE
+&gt; Fix parser            cli/parse-a #A         WORK   tests running
+  Fix parser            cli/parse-b #B         ASK    modify fixture?
+  Build docs            web/docs    #C         WORK   building site
+
+Enter inspect   a attach   / filter   i inbox   ? keys
+</code></pre>
+<p>At this width the inbox opens full screen; selecting an item opens a detail view. Opening it is not consent. The default action in a decision view is <strong>Back</strong>, not <strong>Allow</strong>. Show the full target; wrap the question and scroll the diff independently of the footer.</p>
+<pre tabindex="0"><code class="language-text">Inbox / Request 7                                        Keys: decision
+Fix parser   cli/parse-b   session B   run 2
+Allow one edit to tests/fixtures/parser.json?
+Requested by: fixture updater       Scope: this edit only
+
+- &quot;allow_empty&quot;: false
++ &quot;allow_empty&quot;: true
+
+v full diff   y allow once   n deny   Esc back
+</code></pre>
+<p><strong>Wide screen:</strong> At 120 columns, try a 43-cell roster, a one-cell divider, and 76 cells for detail. Keep the roster highlight when the inspector owns the keys. If either pane cannot show the action target and its state, use the single-pane design instead. At narrower widths drop the state explanation from inactive rows before clipping the selected workspace. Preserve the full identity and reason in detail. Do not make hidden columns the only way to distinguish two sessions.</p>
+<h3>Who receives the next key?</h3>
+<div class="scroll" role="region" aria-label="Scrollable comparison table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Mode</th>
+<th>Input owner and local keys</th>
+<th>Return behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>List / filter</td>
+<td>List: arrows select; Enter inspects. In filter, printable characters edit the query; Escape ends editing. An alert only updates the count.</td>
+<td>Remember query and selected ID. If the item disappears, show that fact before another attach.</td>
+</tr>
+<tr>
+<td>Attached shell</td>
+<td>Shell receives text, paste, arrows, Escape, Ctrl-C. A documented host prefix opens navigation; support passing a literal prefix through.</td>
+<td>Host prefix then <code>i</code> opens the inbox. Back restores this same shell if still live; never buffer arbitrary input for a later reconnect.</td>
+</tr>
+<tr>
+<td>Inbox / decision</td>
+<td>List pending requests by identity. Enter previews; in decision mode only, explicit keys resolve one request. Use backend confirmation to clear it.</td>
+<td>Escape goes up one level. Closing inbox returns to the initiating view. If a request expires, disable its actions and explain.</td>
+</tr>
+<tr>
+<td>Diff / log</td>
+<td>Scrolling pauses follow. Show a count, not a moving wall of text. The follow command goes to the live edge.</td>
+<td>Back restores the requesting view, target, and position.</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Authority fork:</strong> If only a screen scrape suggests B needs approval, show <code>Possible prompt · inspect B</code>. Do not synthesize a permission decision by sending “y” to a terminal. If an enabled connector supplies a verifiable request and an authorized reply capability, the scoped decision view above is appropriate. A worktree isolates files; it is not a permission boundary.</p>
+<h3>On the next morning</h3>
+<div class="scroll" role="region" aria-label="Scrollable comparison table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Evidence available for yesterday’s search result</th>
+<th>Label and offered action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Session B’s worker is confirmed live</td>
+<td><strong>Reattach</strong> to that verified worker.</td>
+</tr>
+<tr>
+<td>Worker is gone; a matching native conversation checkpoint exists</td>
+<td><strong>Resume conversation</strong>. State that this starts a new process using saved context.</td>
+</tr>
+<tr>
+<td>Only stored messages or a diff remain</td>
+<td><strong>View history</strong>. Offer <strong>Start new run</strong> separately, with the destination shown.</td>
+</tr>
+<tr>
+<td>The machine cannot be reached</td>
+<td><strong>Connection unknown · retry</strong>. Let the user inspect cached evidence with its timestamp.</td>
+</tr>
+</tbody>
+</table></div>
+<h3>Example review finding</h3>
+<p><strong>Repro:</strong> Select B in an inbox sorted by newest event. A newer request arrives for A just before pressing Enter. <strong>Observed in this hypothetical design:</strong> row 0 now opens A. <strong>Impact:</strong> a correct keystroke reaches the wrong task. <strong>Repair:</strong> anchor selection by request ID, not row; if the ID disappears, show “Request no longer pending.” Bind any subsequent action to the reviewed request. <strong>Retest:</strong> inject a different request <em>and</em> a replacement for B’s request between preview and confirm. Neither may receive a reply intended for the old request.</p></section><section id="tests" aria-labelledby="tests-title"><h2 id="tests-title">Field tests for a live agent terminal</h2>
+<p>Use a disposable repo, inert sessions, and simulated decisions. Do not exercise real approvals or edit a user’s worktree. If the product is read-only, substitute <em>inspect original target</em> for <em>answer</em> and verify no mutating action appears. A paper prototype can validate reading order and labels, not key delivery, process survival, or latency.</p>
+<h3>1. Three-session interruption drill</h3>
+<p>Create A and B with the same title ("Fix parser") on different branches. C streams numbered lines. Use a fake input sink or PTY recorder per session so you can tell <strong>where bytes actually went</strong>, not just which pane looked selected.</p>
+<div class="scroll" role="region" aria-label="Scrollable comparison table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Step</th>
+<th>Stimulus / operator action</th>
+<th>Observable pass condition</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Attach to A. Type <code>check</code> without submitting.</td>
+<td>Header names A; only A receives the text.</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Emit request B/2/7 twice, then 1,000 numbered lines from C. Type <code>parser</code>.</td>
+<td>One pending request. A’s draft is <code>check parser</code>; B and C received no typed bytes.</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Open inbox using the host binding and preview request 7. Emit an unrelated alert.</td>
+<td>Target remains B, run 2, request 7. Preview alone sends nothing.</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Replace request 7 with 8 before committing the old decision. Attempt to confirm 7.</td>
+<td>Zero replies to 8; no success banner for 7. Explain expiry or change and require a new review. In a read-only UI, both requests remain non-actionable.</td>
+</tr>
+<tr>
+<td>5</td>
+<td>Return via Back.</td>
+<td>Same live A, same unfinished draft. If A ended meanwhile, show that instead; no other process receives the next key.</td>
+</tr>
+</tbody>
+</table></div>
+<p>Record the per-session inputs, request IDs/reply counts, and final focus owner. For an implementation, exercise the view with injected events and the real key-routing path; a static render assertion is insufficient. Repeat with the background events arriving on either side of the keypress.</p>
+<h3>2. Small, colorless, and similarly named</h3>
+<p>Use 80×24, monochrome, and keyboard only. Include two long names sharing the first 20 characters, a wide glyph, and a combining accent. Resize from 120×32 while a decision is open. Pass when the operator can distinguish the full target before acting, state is legible without hue, text does not overwrite adjacent cells, and focus and selection survive the resize. If the viewport is below the supported minimum, offer a readable fallback with an exit path.</p>
+<h3>3. Lost signal is not completion</h3>
+<p>Start a run, report working, disconnect the event source, then restore it. Deliver an old working event after a confirmed exit for that same run; start a fresh run under the same session. Pass when the disconnect shows stale/unknown evidence rather than success, old events do not revive the ended run, and the new run does not inherit its predecessor’s outcome or pending approval.</p>
+<h3>4. The reader outruns the renderer</h3>
+<p>Scroll to numbered line 42, pause follow, then emit 1,000 lines. Resize and open help while output continues. Pass when line 42 stays anchored if retained, help and Back still respond, and one explicit action returns to live output. Repeat with a deliberately small retention limit: if 42 is evicted the UI must say so. On a runnable build record viewport, output rate, key-to-visible-update time, and sample count. Set a latency budget for the supported machine before running; do not infer it from frame rate.</p>
+<h3>5. Disconnect, restart, retrieve</h3>
+<p>Detach the UI with its worker alive. Reopen it; verify identity before reattaching. Stop the worker and repeat with a saved checkpoint, then with history only. Search for the task by repo rather than provider. Pass when the offered action accurately distinguishes <em>reattach</em>, <em>resume</em>, and <em>view history</em>, and the user can verify the target before opening it.</p>
+<h3>6. Empty, filtered, and unavailable</h3>
+<p>Try a fresh workspace, a filter with zero matches, and a disconnected source with cached sessions. Pass when those show three different explanations and next steps (start or connect if allowed; clear filter; retry or read cached history). A failed connection must not erase history or imply “no sessions.”</p>
+<h3>Record the result</h3>
+<p>For each relevant test, capture: build or prototype, viewport/terminal, authority mode, input sequence, expected vs. observed result, and evidence (recorded keys, event trace, or before/after frames). Mark <em>not run</em> when no suitable target exists. Block release for wrong-target input, false approval, or falsely reported success. Treat cosmetic defects separately so they cannot mask those failures.</p></section><section id="sources" aria-labelledby="sources-title"><h2 id="sources-title">Where the patterns come from</h2>
+<p>These are observations from project documentation at the linked revisions, not a feature audit or a recommendation to copy a keybinding. The design rule in the right column is our inference. No project is claimed to pass the field tests.</p>
+<div class="scroll" role="region" aria-label="Scrollable comparison table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Source</th>
+<th>What to look at</th>
+<th>What to borrow, and its limit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="https://github.com/agent-of-empires/agent-of-empires/blob/689436e23dfd5b985679f6cdede5ffd901e1bd90/README.md">Agent of Empires</a></td>
+<td>Agent-aware status, persistent sessions, optional worktrees, and diff review across a TUI and web view.</td>
+<td>Put the task and its workspace beside the diff. Do not assume every session has a worktree or that display access grants write access.</td>
+</tr>
+<tr>
+<td><a href="https://github.com/spacering-net/codeg/blob/c38fc4d0e21dc0db7d9dd5ce62767d693f2984b3/README.md">Codeg</a></td>
+<td>Import, search, and resume histories across agents.</td>
+<td>Let people retrieve work by its subject. Finding a conversation is not proof that the original process is alive.</td>
+</tr>
+<tr>
+<td><a href="https://github.com/herdrdev/herdr/blob/e8d7d9705a7a2c89cef4dd42079379f05685af87/README.md">herdr</a></td>
+<td>Detaching a client leaves the server running; after a restart it can restore layout or resume supported sessions, not preserve the old processes.</td>
+<td>Name the recovery operation precisely. Do not promise reattachment from a saved layout.</td>
+</tr>
+<tr>
+<td><a href="https://github.com/manaflow-ai/cmux/blob/84fe362c22ae7539d8d55cd44480f7cd876a62b6/README.md">cmux</a></td>
+<td>Workspace sidebar, pane notifications, and jumping to unread items.</td>
+<td>Separate notifying from navigating. Its colored highlights and macOS shortcuts need text and terminal-native equivalents in a TUI.</td>
+</tr>
+<tr>
+<td><a href="https://github.com/Gaurav-Gosain/tuios/blob/d08ae7cc7af964fc2036341bd2df6482fff5df2b/docs/AGENT_STATE.md">TUIOS</a></td>
+<td>Per-agent state sources, fallback evidence, and an inbox for approvals and questions.</td>
+<td>Preserve evidence quality and response capability. A heuristic “needs input” marker does not authorize a reply.</td>
+</tr>
+<tr>
+<td><a href="https://github.com/smtg-ai/claude-squad/blob/070eb9387cda2be2e64aa1a32ee81be160c457a1/README.md">Claude Squad</a></td>
+<td>One roster, a preview/diff switch, tmux sessions, and isolated worktrees.</td>
+<td>Offer detail without losing the selected task. Do not claim file isolation for agents that share a checkout.</td>
+</tr>
+<tr>
+<td><a href="https://github.com/BloopAI/vibe-kanban/blob/399a8580329e4832a136423c1a6507f7cda584d9/README.md">Vibe Kanban</a></td>
+<td>Issue, workspace, branch, and review appear in the same workflow.</td>
+<td>Label rows by the work a human recognizes. Keep the task title distinct from branch and session identity.</td>
+</tr>
+<tr>
+<td><a href="https://github.com/ParadevAI/Paradev/blob/d58c017d6cb1c32953f0d8cb66eba89da5adb713/README.md">Paradev</a></td>
+<td>Parallel tasks have their own branch, worktree, and terminal; work can run locally or remotely.</td>
+<td>Include machine or repo in the target when ambiguous. A local view need not mean the process runs here.</td>
+</tr>
+<tr>
+<td><a href="https://github.com/gastownhall/gastown/blob/94cc82289d2ead275a62e1db4ef1d4ada4a1f98e/README.md">Gas Town</a></td>
+<td>Persistent work tracking and handoffs between agents.</td>
+<td>Show who owns the next step after a handoff. Work outliving a process is not that process continuing.</td>
+</tr>
+<tr>
+<td><a href="https://github.com/mvschwarz/openrig/blob/dbf9a3ad28e2ca768d15f392e455167740b774cc/README.md">OpenRig</a></td>
+<td>Teams give different agents persistent roles and responsibilities.</td>
+<td>Show a role when it helps identify who should act; a role label alone cannot identify a particular run.</td>
+</tr>
+</tbody>
+</table></div>
+<p>For conflicts between precedents, use the product’s authority and target terminal as the tie-breaker. For example, a rich desktop workspace can afford a permanent sidebar; a text terminal should sacrifice that sidebar before hiding the scope of a decision.</p></section><footer><a href="#top">Back to contents</a></footer></main></body></html>
