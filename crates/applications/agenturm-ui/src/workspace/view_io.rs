@@ -536,7 +536,7 @@ mod tests {
             older: None,
             request_continuation: None,
             notice: None,
-            day_start_unix_ns: 0,
+            local_day: 0..u64::MAX,
         });
         let (sender, receiver) = mpsc::channel();
         let key = |code| event::KeyEvent::new(code, KeyModifiers::NONE);

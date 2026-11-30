@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cockpit filters: what is included?</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Cockpit filters: what is included?</h1>
+<p><strong>Agents → Today means the session’s recorded Updated time falls on the current local calendar date.</strong> It is not “last 24 hours,” “still running” or “not yet reviewed.” An approval left open on Friday does not make an otherwise untouched session a Monday update. Press <strong>O</strong> for History, then <strong>!</strong> for Attention to find that approval; <strong>Home → Needs you</strong> lists open requests independently of roster filters.</p>
+<h2 id="agents-read-the-chips-together">Agents: read the chips together</h2>
+<p>Start in <strong>1 Agents</strong>. The brackets mark the selected time and state. Each count answers <strong>“How many sessions on this loaded page would match if I changed only this control?”</strong> The count includes matching folded descendants. The bottom of the task list distinguishes shown and folded rows; scrolling a short terminal does not change either count. <strong>History is not an archive-wide count.</strong> More sessions may be available with <strong>]</strong>.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Control</th>
+<th>Includes</th>
+<th>Does not mean</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>T Today</strong></td>
+<td>Any session updated from local midnight (inclusive) to the next local midnight (exclusive), including reviewed or unnamed rows. Uses the same timestamp as <strong>Updated</strong>.</td>
+<td>A lifecycle or open request cannot bypass the date. Missing time and dates outside the interval are excluded.</td>
+</tr>
+<tr>
+<td><strong>O History</strong></td>
+<td>Removes the time limit only. Includes older sessions and sessions without a known update time.</td>
+<td>Does not clear state, search, errors or agent scope, and does not load every page.</td>
+</tr>
+<tr>
+<td><strong>All</strong></td>
+<td>Every state that passes the other filters, including missing, unrecognized and generic waiting states.</td>
+<td>Not the same as resetting the roster.</td>
+</tr>
+<tr>
+<td><strong>Attention · !</strong></td>
+<td>Any open request (including a seen-but-unanswered one), or a last lifecycle of blocked, failed or interrupted.</td>
+<td>Generic waiting alone is not evidence that a person needs to respond.</td>
+</tr>
+<tr>
+<td><strong>Working</strong></td>
+<td>Recorded running, started or restored, with known request coverage and no outstanding request.</td>
+<td>Not a process-liveness check. A partial row labeled <strong>Last reported: Running</strong> is not promoted to Working.</td>
+</tr>
+<tr>
+<td><strong>Ready</strong></td>
+<td>Completed or ended with known request coverage and no outstanding request.</td>
+<td>Does not imply the work passed checks, or that a person reviewed it.</td>
+</tr>
+<tr>
+<td><strong>Inactive</strong></td>
+<td>Paused, idle, stopped, cancelled/canceled or closed, with known request coverage and no outstanding request.</td>
+<td>A missing lifecycle or timestamp does not establish inactivity.</td>
+</tr>
+<tr>
+<td><strong>To review · Y</strong></td>
+<td>A completed, ended, failed or interrupted session whose current review version is known and not acknowledged.</td>
+<td>Independent of success and request coverage. This overlaps other states; don’t add the chip counts.</td>
+</tr>
+<tr>
+<td><strong>E Errors</strong></td>
+<td>Last lifecycle failed or interrupted; can be combined with any state. The count is the number that would pass with Errors <strong>on</strong>.</td>
+<td>A failed tool or check in a session is not by itself a failed session. A zero chip may be hidden when off; E still toggles it.</td>
+</tr>
+<tr>
+<td><strong>/ Search</strong></td>
+<td>Live, case-insensitive substring on the loaded page: displayed task/owner label, provider, project, recorded action, state and related identity metadata. <strong>Enter</strong> or <strong>Esc</strong> finishes typing; <strong>Esc</strong> again clears just the search.</td>
+<td>Not a search of private prompt bodies, and not the word-by-word evidence filter. A shortcut typed into the editor is text.</td>
+</tr>
+<tr>
+<td><strong>: Choose agent session</strong> / <strong>S</strong></td>
+<td>Pins an exact source and session. <strong>S</strong> adds verified delegated descendants with a unique parent on this page. <strong>All sessions</strong> clears only the owner/subtree.</td>
+<td>A matching native ID in a different source is not enough. Ambiguous parents, forks and missing parents do not establish descent.</td>
+</tr>
+<tr>
+<td><strong>a Reset roster filters</strong></td>
+<td>Returns to History + All; clears errors, search and agent/subtree scope.</td>
+<td>Does not change page, grouping, tree presentation, pause state or any review decision.</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Click or use the keyboard.</strong> Tab cycles <strong>All → Attention → Working → Ready → Inactive → To review</strong>; Shift+Tab reverses it. All six are reachable even when only <strong>Tab change</strong> fits. A filter change keeps the same source/session if visible, otherwise selects a remaining row; an empty result has no selected task to inspect. A scoped agent can legitimately match zero sessions. <strong>G</strong> regroups; <strong>f</strong> changes tree/flat presentation; neither expands the filter. Home’s request, review and working sections use their own evidence rules.</p>
+<p>The cockpit host resolves both day boundaries for the page read (including 23- and 25-hour days); it falls back to UTC if local zone data are unavailable. Normal refresh re-evaluates the calendar even when the store is unchanged. Pausing or browsing cached pages holds the page; <strong>R</strong> reads the latest page. Changing the time filter does not edit history or acknowledge a request.</p>
+<h2 id="other-cockpit-filters">Other cockpit filters</h2>
+<p>The same key can mean something different in another view. In particular, roster <strong>T</strong> does not time-filter Activity, Metrics or Usage.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Where</th>
+<th>What the control changes</th>
+<th>Verification</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Activity</strong> and evidence tables, including <strong>Traces</strong></td>
+<td><strong>/</strong> then <strong>Enter</strong> applies every query word across the selected table’s cells, details and page context. Esc cancels a draft or clears a committed search at list focus; inside an inspector it returns to the list first. Committed filters follow compatible pages. Activity <strong>F</strong> shows only recorded <strong>agent requests</strong> (approval/input events), not chat prompts. <strong>P</strong> from the selected session is the separate prompt reader. Zero matches have no selected-row detail; page context may remain.</td>
+<td>Real terminal: request with a known owner, no requests, unmatched text, clear, and no hidden row-zero preview. Pane inheritance and inspector precedence also tested in Rust.</td>
+</tr>
+<tr>
+<td><strong>Operations / Tools</strong></td>
+<td><strong>/</strong> searches the loaded operations’ metadata, including tool, result and recorded activity fields. It does not search captured payloads.</td>
+<td>Real terminal: <code>shell failed</code> leaves the failed shell operation, not its successful retry; Esc restores both.</td>
+</tr>
+<tr>
+<td><strong>MCP</strong></td>
+<td><strong>f</strong> cycles exact server names on the page and back to All servers. <strong>/</strong> can query retained calls at a pinned, authorized workspace, session or turn scope; if an exact wider read is unavailable, filtering remains page-local. Inventory is not a health filter.</td>
+<td>Real terminal: select/clear server, submit a no-match retained search, return to the call. Store tests cover cursor, worker scope and access checks.</td>
+</tr>
+<tr>
+<td><strong>Findings</strong></td>
+<td><strong>/</strong> filters <strong>groups</strong> by kind, signal, severity, source or supported occurrence identity. Opening a matching group shows its occurrences; it is not a separate occurrence-level search.</td>
+<td>Real terminal: no matching groups, then clear. Component tests cover opening and returning to an exact occurrence.</td>
+</tr>
+<tr>
+<td><strong>Metrics</strong></td>
+<td><strong>/</strong> searches the <em>retained series catalog</em> before pagination, at the displayed authorized scope; selecting a series retrieves its own points. Opening Metrics from a session does not automatically attribute every metric to that session.</td>
+<td>Real terminal: missing series, clear, original series restored. Store tests cover literal search and cursor/scope binding.</td>
+</tr>
+<tr>
+<td><strong>Usage</strong></td>
+<td><strong>s</strong> cycles combined/native/span/trace/log evidence; <strong>t</strong> chooses the token counter, <strong>n</strong> the measure and <strong>C</strong> the currency when showing cost. <strong>v</strong> changes chart/list, not the data window. The chart uses seven <strong>UTC</strong> dates.</td>
+<td>Real terminal: native reports and output tokens. Component tests cover partial days, missing versus zero, currency and source modes.</td>
+</tr>
+<tr>
+<td><strong>Saved tasks</strong> / <strong>Host processes</strong></td>
+<td><strong>/</strong> filters the loaded task page (title, note, revision and owner fields), or the processes in the selected sample (runtime, PID/parent, displayed directory and state). It cannot establish that a historical process is alive.</td>
+<td>Tasks: real terminal, no-match/clear. Host: populated synthetic component tests for selection and PID reuse; the terminal archive fixture has no host sample.</td>
+</tr>
+<tr>
+<td><strong>Session / turn / permission evidence</strong></td>
+<td>Opening a session or turn scopes evidence to that recorded owner. <strong>Scope evidence to this session</strong> and <strong>Clear evidence scope</strong> open scoped or workspace Activity; they do not change Agents’ date filter. A permission timeline distinguishes an observed request, decision and execution result; a scope change is not a permission grant. Prompt navigation can switch to the main session only when that relationship is verified.</td>
+<td>Existing real-terminal request/permission and turn stories; exact-scope, stale-read and content-grant tests.</td>
+</tr>
+<tr>
+<td><strong>Investigate retained history</strong></td>
+<td><strong>Tab</strong> changes failures/instruction/path/command/failed-command mode and resets the query/pages. <strong>s</strong> widens a failures inquiry to authorized sources. Private phrase/path searches stay owner-scoped and require the applicable grant. A mode change never grants access.</td>
+<td>Real terminal: exact failures scope → all sources → owner-scoped instruction mode. Request/cursor tests cover private queries; no operator content was opened.</td>
+</tr>
+<tr>
+<td><strong>Workflow incidents</strong></td>
+<td><strong>h</strong> includes/hides completion incidents older than ten elapsed days. Other incidents are not removed by that age toggle. <strong>Tab</strong> switches between incidents and open requests.</td>
+<td>Real terminal: toggle in both directions. A populated component fixture checks old completions versus recent completions and failures.</td>
+</tr>
+<tr>
+<td><strong>Internal reviews / receiver</strong></td>
+<td>Where supported, <strong>v</strong> changes visibility of recorded internal-review metadata, not the roster’s To review decision. In Usage, <strong>v</strong> is chart/list instead. The separate receiver cockpit can scope activity/traces to a selected owner; it does not have the archive roster’s Today controls.</td>
+<td>Component tests: preference reopen, filtered older-page continuation, receiver selection across hide/show. Not a live remote deployment test.</td>
+</tr>
+<tr>
+<td><strong>Palette and choosers</strong></td>
+<td><strong>:</strong> or <strong>Ctrl+P</strong> searches available actions. The session chooser searches its loaded owners. Text and Esc belong to the chooser; confirming a session shows the resulting Agents scope. Turn selection, inspector tabs, and next/previous prompt navigation select an evidence owner, section or occurrence; they are not date or state filters.</td>
+<td>Component tests cover literal keys, fuzzy command matching, empty results and exact owner identity; real terminal tests exercise palette navigation.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="what-the-review-found">What the review found</h2>
+<ul>
+<li><strong>The click worked; the predicate was wrong for its label.</strong> In the first read-only local archive comparison, click and <strong>O → T</strong> both showed <strong>14 Today / 200 History</strong>, including <strong>11</strong> visible rows with day-old timestamps. With the date rule, both routes showed <strong>3 / 200</strong>, none days old. A later paired check found <strong>16 → 4</strong>, again <strong>11 → 0</strong> days-old rows. The archive was not frozen between runs. These are aggregate viewport observations, not a count of every session in history.</li>
+<li><strong>Counts and rows used different constraints.</strong> Time and state chips now use the same search, exact owner/subtree and other active filters as the roster. Folded matches are identified. To review participates in the state cycle; Reset clears all roster filters rather than silently leaving Errors or an agent scope on.</li>
+<li><strong>A blank evidence list could still preview row zero.</strong> Activity and Traces no longer present a filtered-out row as selected. Esc now clears evidence search before leaving the view. Activity’s request toggle is labeled for what it shows and uses admitted request type, not a string in a display column.</li>
+</ul>
+<h2 id="reproduce-without-personal-history">Reproduce without personal history</h2>
+<p>Build the workspace binaries with <code>cargo build --workspace --bins --locked</code>. In a Python environment with <code>pyte==0.8.2</code>, run <code>python scripts/usability/filters.py --bin-dir target/debug</code>. It creates and removes its own archives; do not supply a real database. The roster story checks chips <strong>and actual rows</strong> at <strong>60×18, 80×24 and 120×36</strong>, including refresh and empty results; other terminal routes use 120×36. <code>cargo test --locked -p agenturm-ui roster_filter_tests</code> checks an independent 48-combination matrix, same-ID ambiguity, folded descendants, empty-page continuation and calendar rollover. These are automated local Linux checks, not a human accessibility study or a cross-platform/remote qualification.</p>
+<footer><a href="filters.md">Markdown source</a></footer></main></body></html>

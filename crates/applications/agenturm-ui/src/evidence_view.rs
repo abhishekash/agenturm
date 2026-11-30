@@ -20,6 +20,8 @@ pub struct EvidenceTable {
     pub spec: EvidenceSpec,
     pub rows: Vec<EvidenceRow>,
     pub context: Vec<MetricRow>,
+    /// Sparse Activity projection from admitted NativeRequest facts, not rendered cell text.
+    pub native_request_rows: std::collections::BTreeSet<usize>,
     /// Exact operation identities reported by each trace group, aligned with
     /// `rows`. Other evidence tables leave these lists empty.
     pub operation_targets: Vec<Vec<TraceOperationTarget>>,
@@ -46,6 +48,7 @@ impl EvidenceSpec {
             operation_targets: vec![Vec::new(); rows.len()],
             rows,
             context: Vec::new(),
+            native_request_rows: Default::default(),
         }
     }
 }
@@ -176,12 +179,15 @@ impl EvidenceTable {
         selected_position: usize,
         inspection: &Inspection,
     ) {
-        let selected = visible
-            .and_then(|rows| rows.get(selected_position).copied())
-            .unwrap_or(selected_position);
+        let selected = visible.map_or(Some(selected_position), |rows| {
+            rows.get(selected_position).copied()
+        });
         let width = area.width.saturating_sub(2).max(1);
         let height = usize::from(area.height.saturating_sub(2));
-        let lines = self.detail_view(selected, width);
+        let lines = selected.map_or_else(
+            || self.no_match_detail(width),
+            |row| self.detail_view(row, width),
+        );
         let offset = inspection.offset.min(lines.len().saturating_sub(height));
         frame.render_widget(
             Paragraph::new(
@@ -218,31 +224,28 @@ impl EvidenceTable {
         selected_position: usize,
         expandable: bool,
     ) {
-        let selected = visible
-            .and_then(|rows| rows.get(selected_position).copied())
-            .unwrap_or(selected_position);
+        let selected = visible.map_or(Some(selected_position), |rows| {
+            rows.get(selected_position).copied()
+        });
         let (list, inspector) = panes(area);
         self.draw_list_filtered(frame, list, visible, selected_position);
         let width = inspector.width.saturating_sub(2).max(1);
         let height = usize::from(inspector.height.saturating_sub(2));
-        let mut lines = if self.has_detail(selected) {
-            self.detail_view(selected, width)
-                .into_iter()
-                .take(height.saturating_add(1))
-                .collect::<Vec<_>>()
-        } else {
-            vec![
+        let mut lines = match selected {
+            None => self.no_match_detail(width),
+            Some(selected) if self.has_detail(selected) => self.detail_view(selected, width),
+            Some(_) => vec![
                 Line::from("No recorded detail for this selected row."),
                 Line::styled(
                     "Select another row or press Enter for the recorded evidence.",
                     theme::muted(),
                 ),
-            ]
+            ],
         };
         if lines.len() > height {
             lines.truncate(height);
             if let Some(last) = lines.last_mut() {
-                let hint = if expandable {
+                let hint = if expandable && selected.is_some() {
                     "… Enter to read the full detail"
                 } else {
                     "… widen the terminal for more detail"
@@ -255,6 +258,12 @@ impl EvidenceTable {
             Paragraph::new(lines).block(panel(self.spec.inspector)),
             inspector,
         );
+    }
+
+    fn no_match_detail(&self, width: u16) -> Vec<Line<'static>> {
+        std::iter::once(Line::from("No matching row selected."))
+            .chain(detail_lines(self.context.iter(), width))
+            .collect()
     }
 
     #[allow(dead_code)]
@@ -273,7 +282,7 @@ impl EvidenceTable {
         if count == 0 {
             frame.render_widget(
                 Paragraph::new(if visible.is_some() {
-                    "No loaded row matches this page filter · Esc clears"
+                    "No loaded row matches these filters."
                 } else {
                     self.spec.empty
                 })
@@ -452,6 +461,38 @@ mod tests {
             text.contains("No recorded detail for this selected row"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn empty_projection_never_renders_an_unmatched_rows_detail() {
+        let table = table(vec![MetricRow {
+            label: "Only on row zero".into(),
+            value: "hidden evidence".into(),
+        }]);
+        for expanded in [false, true] {
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal
+                .draw(|f| {
+                    if expanded {
+                        table.draw_expanded_filtered(
+                            f,
+                            f.area(),
+                            Some(&[]),
+                            0,
+                            &Inspection::default(),
+                        );
+                    } else {
+                        table.draw_with_inspector_filtered(f, f.area(), Some(&[]), 0, true);
+                    }
+                })
+                .unwrap();
+            let text = terminal.backend().to_string();
+            assert!(
+                text.contains("No matching row selected.") && text.contains("harness.fixture"),
+                "{text}"
+            );
+            assert!(!text.contains("hidden evidence"), "{text}");
+        }
     }
 
     #[test]

@@ -1372,8 +1372,11 @@ fn activity_table(evidence: &[&Observation]) -> EvidenceTable {
     // The Activity table projects one row per observation, in the same order.
     // Keep exact keys in the explicit inspector, not in the visible action cell.
     let mut table = table::activity(evidence);
-    for (display, observation) in table.rows.iter_mut().zip(evidence) {
+    for (index, (display, observation)) in table.rows.iter_mut().zip(evidence).enumerate() {
         match &observation.kind {
+            ObservationKind::NativeRequest(_) => {
+                table.native_request_rows.insert(index);
+            }
             ObservationKind::FileChange(change) => {
                 display.details.push(metric("Digest", &change.digest));
             }

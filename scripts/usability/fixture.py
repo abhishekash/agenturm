@@ -75,7 +75,10 @@ def empty_archive(root, binaries):
 
 def seed(root, binaries):
     f = Fixture(root, binaries)
-    start = datetime.now(UTC) - timedelta(minutes=3)
+    now = datetime.now(UTC)
+    start = now - timedelta(minutes=3)
+    if start.astimezone().date() != now.astimezone().date():
+        start = now  # Keep the Today/review fixture on the cockpit host's local date.
 
     def stamp(i):
         return (start + timedelta(seconds=i)).isoformat(timespec="milliseconds").replace("+00:00", "Z")

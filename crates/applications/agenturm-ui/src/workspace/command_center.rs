@@ -7,14 +7,6 @@ use std::{collections::BTreeMap, ops::Range};
 
 pub(in crate::workspace) mod home;
 
-const FILTERS: [Filter; 6] = [
-    Filter::All,
-    Filter::Attention,
-    Filter::Active,
-    Filter::Finished,
-    Filter::Inactive,
-    Filter::ToReview,
-];
 const COMMAND_CENTER_MIN_WIDTH: u16 = 60;
 const COMMAND_CENTER_MIN_HEIGHT: u16 = 18;
 
@@ -513,7 +505,7 @@ impl HomeSections {
                 && !row.reviewed
                 && let Some(review) = &row.home_evidence.review
                 && review.changed_at_unix_ns > 0
-                && review.changed_at_unix_ns >= catalog.day_start_unix_ns
+                && catalog.local_day.contains(&review.changed_at_unix_ns)
                 && review.turn.harness_id == row.harness_id
                 && review.turn.session_id == row.session_id
                 && review.turn.snapshot_id == row.snapshot_id
@@ -599,11 +591,47 @@ fn request_key(request: &RequestEntry) -> (AnchorKey<'_>, &str, u32) {
 }
 
 #[derive(Default)]
-struct FilterCounts {
+pub(super) struct FilterCounts {
     today: usize,
     history: usize,
-    filters: [usize; FILTERS.len()],
+    filters: [usize; Filter::ORDER.len()],
     errors: usize,
+}
+
+impl FilterCounts {
+    /// A chip counts matches if *only that dimension* changes. Count owners
+    /// before folding the tree; the same pass produces the actual table input.
+    pub(super) fn project(agents: &AgentList, catalog: &SessionCatalog) -> (Self, Vec<usize>) {
+        let mut counts = Self::default();
+        let mut matching = Vec::new();
+        let query = agents.search.trim().to_lowercase();
+        for (index, row) in catalog.sessions.iter().enumerate() {
+            if !agents.in_identity_scope(row) || !agents.matches_search(row, &query) {
+                continue;
+            }
+            let today = TimeScope::Today.accepts(row.updated_at_unix_ns, &catalog.local_day);
+            let state = agents.filter.accepts(row);
+            let error = errors_only(row);
+            let errors_match = !agents.errors_only || error;
+            if state && errors_match {
+                counts.history += 1;
+                counts.today += usize::from(today);
+            }
+            if agents.time_scope == TimeScope::Today && !today {
+                continue;
+            }
+            counts.errors += usize::from(state && error);
+            if errors_match {
+                for filter in Filter::ORDER {
+                    counts.filters[filter as usize] += usize::from(filter.accepts(row));
+                }
+                if state {
+                    matching.push(index);
+                }
+            }
+        }
+        (counts, matching)
+    }
 }
 
 #[derive(Default)]
@@ -635,25 +663,14 @@ impl DisplayRow {
 
 impl Roster {
     /// Rebuild only when the roster inputs change, never on scroll or resize.
-    pub(super) fn new(agents: &AgentList) -> Self {
-        let mut roster = Self::default();
+    pub(super) fn new(agents: &AgentList, counts: FilterCounts) -> Self {
+        let mut roster = Self {
+            counts,
+            ..Self::default()
+        };
         let Some(catalog) = &agents.catalog else {
             return roster;
         };
-        for row in &catalog.sessions {
-            if !agents.in_identity_scope(row) {
-                continue;
-            }
-            let today = TimeScope::Today.accepts(row, catalog.day_start_unix_ns);
-            roster.counts.today += usize::from(today);
-            roster.counts.history += 1;
-            if today || agents.time_scope == TimeScope::All {
-                for filter in FILTERS {
-                    roster.counts.filters[filter as usize] += usize::from(filter.accepts(row));
-                }
-                roster.counts.errors += usize::from(errors_only(row));
-            }
-        }
         let tasks = agents
             .visible
             .iter()
@@ -703,7 +720,7 @@ impl Roster {
                 height,
             });
         }
-        if catalog.older.is_some() {
+        if catalog.older.is_some() && !agents.visible.is_empty() {
             roster.rows.push(DisplayRow::More);
         }
         roster
@@ -783,7 +800,7 @@ fn filter_lines(agents: &AgentList, area: Rect, pointer: &mut Pointer) -> [Line<
     let history = time_chip(
         "O History",
         counts.history,
-        agents.time_scope == TimeScope::All,
+        agents.time_scope == TimeScope::History,
     );
     let group = control(&format!("G Group: {}", agents.grouping.label()), false);
     pointer.span(area, area.x + 1, &today, Target::Key(KeyCode::Char('T')));
@@ -814,8 +831,7 @@ fn filter_lines(agents: &AgentList, area: Rect, pointer: &mut Pointer) -> [Line<
         spans.push(span);
         spans.push(Span::raw(gap));
     };
-    let visible = &FILTERS[..5 + usize::from(agents.filter == Filter::ToReview)];
-    let chips = visible
+    let mut chips = Filter::ORDER
         .iter()
         .map(|filter| {
             let label = format!(
@@ -839,13 +855,16 @@ fn filter_lines(agents: &AgentList, area: Rect, pointer: &mut Pointer) -> [Line<
         }
         span
     });
-    let full_width = 7
-        + chips
-            .iter()
-            .map(|(span, _)| span.width() + gap.len())
-            .sum::<usize>()
-        + errors.as_ref().map_or(0, Span::width);
-    if full_width <= usize::from(area.width) {
+    let fits = |chips: &[(Span<'_>, Target)]| {
+        7 + chips.iter().map(|(span, _)| span.width()).sum::<usize>()
+            + gap.len() * (chips.len() - usize::from(errors.is_none()))
+            + errors.as_ref().map_or(0, Span::width)
+            <= usize::from(area.width)
+    };
+    if !fits(&chips) && agents.filter != Filter::ToReview {
+        chips.pop(); // Y and the Tab cycle still reach To review at the compact breakpoint.
+    }
+    if fits(&chips) {
         for (span, target) in chips {
             add(span, target);
         }
@@ -875,14 +894,23 @@ fn control(label: &str, active: bool) -> Span<'static> {
     }
 }
 
-enum RosterStatus {
+pub(super) enum RosterStatus {
     Badge(&'static str),
     /// A lifecycle was observed, but outstanding requests haven't been ruled out.
     LastReported(&'static str),
     NoSummary,
 }
 
-fn status(row: &RecordedSession) -> RosterStatus {
+impl RosterStatus {
+    pub(super) fn label(&self) -> Option<&'static str> {
+        match self {
+            Self::Badge(label) | Self::LastReported(label) => Some(label),
+            Self::NoSummary => None,
+        }
+    }
+}
+
+pub(super) fn status(row: &RecordedSession) -> RosterStatus {
     use RosterStatus::{Badge, LastReported, NoSummary};
     if !row.pending_requests.is_empty() {
         let approvals = row
@@ -1152,19 +1180,41 @@ fn draw_with_window(
         .as_ref()
         .is_some_and(|catalog| catalog.older.is_some());
     let mixed_providers = agents.catalog_labels.mixed_providers;
-    let roster_title = sessions
+    let mut roster_title = String::from(" Tasks");
+    if agents.session_scope.is_some() {
+        roster_title.push_str(if agents.subtree_scope {
+            " · agent + subtree"
+        } else {
+            " · selected agent"
+        });
+    }
+    if let Some(row) = sessions
         .and_then(|rows| rows.first())
         .filter(|_| !mixed_providers)
-        .map_or_else(
-            || " Tasks ".to_owned(),
-            |row| format!(" Tasks · {} ", provider(row)),
-        );
+    {
+        roster_title.push_str(" · ");
+        roster_title.push_str(provider(row));
+    }
+    roster_title.push(' ');
+    let matches = agents.roster.counts.filters[agents.filter as usize];
+    let folded = matches.saturating_sub(agents.visible.len());
     let roster_panel = contour(&roster_title).title_bottom(Line::styled(
         if agents.editing || !agents.search.is_empty() {
             format!(
-                " / {}{} ",
+                " / {}{} · {} shown{} ",
                 visible_text(&agents.search),
-                if agents.editing { "▏" } else { "" }
+                if agents.editing { "▏" } else { "" },
+                agents.visible.len(),
+                if folded == 0 {
+                    String::new()
+                } else {
+                    format!(" · {folded} folded")
+                },
+            )
+        } else if folded > 0 {
+            format!(
+                " {} shown · {folded} folded · recorded states ",
+                agents.visible.len()
             )
         } else {
             format!(
@@ -1185,7 +1235,7 @@ fn draw_with_window(
     let task_width = table_area.width.saturating_sub(fixed_width);
     let roster = &agents.roster;
     let selected_display = if agents.show_more_selected && has_more {
-        Some(roster.rows.len() - 1)
+        roster.rows.len().checked_sub(1)
     } else {
         agents
             .selection
@@ -1294,14 +1344,19 @@ fn draw_with_window(
         None if pending => "Loading session evidence…",
         None => "Session history unavailable · R retry",
         Some([]) => "No sessions collected yet · R refresh",
-        Some(_) if !agents.search.is_empty() => {
-            "No sessions match this search · Enter / Esc keeps it · a resets"
+        Some(_) if agents.editing && !agents.search.is_empty() => {
+            "No sessions match this search · edit or Enter to keep"
         }
-        Some(_) if agents.errors_only => "No recorded failures on this page · E clears",
-        Some(_) if agents.time_scope == TimeScope::Today => {
-            "Nothing pending today · O History shows earlier work"
+        Some(_) if !agents.search.is_empty() => "No sessions match this search · Esc clears search",
+        Some(_) if agents.errors_only => "No matching failures on this page · E clears errors",
+        Some(_)
+            if agents.time_scope == TimeScope::Today
+                && agents.filter == Filter::All
+                && agents.session_scope.is_none() =>
+        {
+            "No sessions updated today on this page · O History"
         }
-        Some(_) => "No tasks match this filter · a reset",
+        Some(_) => "No sessions match these filters on this page · a reset",
     });
     if let Some(empty) = empty_state {
         frame.render_widget(
@@ -1313,6 +1368,15 @@ fn draw_with_window(
                 table_area.height.saturating_sub(2),
             ),
         );
+        if has_more && table_area.height > 4 {
+            let older = Span::styled("] Older page", label_style());
+            let line = Rect::new(table_area.x, table_area.y + 4, table_area.width, 1);
+            pointer.span(line, line.x + 1, &older, Target::Key(keymap::OLDER));
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![Span::raw(" "), older])),
+                line,
+            );
+        }
     }
     if let Some(detail_area) = detail_area {
         let detail_session = (!agents.show_more_selected)
@@ -1350,7 +1414,7 @@ fn draw_with_window(
     } else {
         format!(
             "{} · {loaded} loaded{}",
-            agents.time_scope.label(),
+            time_label(agents.time_scope),
             if has_more { " · more available" } else { "" }
         )
     };
@@ -1392,7 +1456,7 @@ fn draw_with_window(
     {
         "Enter inspect   L locate terminal   / search   ? help"
     } else if !agents.search.is_empty() {
-        "Enter inspect   / edit search   a reset   ? help"
+        "Enter inspect   / edit   Esc clear search   a reset all"
     } else if area.width >= 80 {
         "↑↓ select   Enter inspect   / search   Tab filter   : commands   ? help"
     } else {

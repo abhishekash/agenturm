@@ -27,6 +27,7 @@ mod host_cli;
 mod inspector_activity;
 mod investigate_cli;
 mod local_collector;
+mod local_day;
 mod mcp_inventory;
 mod metric_history;
 mod native_session_context;
@@ -2332,7 +2333,7 @@ fn basic_session_catalog(
         older,
         request_continuation: None,
         notice: None,
-        day_start_unix_ns: local_day_start_unix_ns(),
+        local_day: local_day::current(),
     }
 }
 
@@ -2605,48 +2606,10 @@ fn enrich_session_catalog(
             &session_key,
             session,
             page.snapshot_id,
-            catalog.day_start_unix_ns,
+            &catalog.local_day,
             row.review_status_known && !row.reviewed,
         );
     }
-}
-
-/// The host resolves the local calendar boundary once per catalog read. The
-/// UI and kernel never assume UTC. Resolve the offset at the read instant and
-/// then at local midnight so a daylight-saving transition is reflected, and
-/// fall back to UTC with a deterministic boundary if the platform cannot
-/// report an offset.
-fn local_day_start_unix_ns() -> u64 {
-    let now_ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let fallback = agenturm_kernel::session_scope::local_day_start_unix_ns(
-        u64::try_from(now_ns).unwrap_or(u64::MAX),
-        0,
-    );
-    let Ok(now) = time::OffsetDateTime::from_unix_timestamp_nanos(now_ns as i128) else {
-        return fallback;
-    };
-    let Ok(offset) = time::UtcOffset::local_offset_at(now) else {
-        return fallback;
-    };
-    let date = now.to_offset(offset).date();
-    // Interpret local midnight with the offset in effect at midnight. Repeat
-    // once because the offset used for the guess can cross a DST boundary.
-    let mut midnight = date.midnight().assume_offset(offset);
-    for _ in 0..2 {
-        let Ok(resolved) = time::UtcOffset::local_offset_at(midnight) else {
-            break;
-        };
-        let next = date.midnight().assume_offset(resolved);
-        if next == midnight {
-            break;
-        }
-        midnight = next;
-    }
-    let start = midnight.unix_timestamp_nanos();
-    u64::try_from(start.max(0)).unwrap_or(fallback)
 }
 
 trait HistoryReader: ObservationStore {

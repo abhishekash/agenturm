@@ -7,6 +7,7 @@ use agenturm_protocol::permission::{
     PermissionDecision, PermissionDecisionKind, PermissionOrigin, PermissionScope,
 };
 
+const FIXED_BASE_NS: u64 = 1_800_000_000_000_000_000;
 const WAITING: &str = "c-6e1b";
 const RESUMED: &str = "c-77f3";
 const COMPLETED: &str = "c-139a";
@@ -34,7 +35,7 @@ fn record(
     ObservationRecord {
         event_id: event_id.into(),
         revision: 0,
-        time_ns: (1_800_000_000_000_000_000 + seconds * 1_000_000_000).to_string(),
+        time_ns: (FIXED_BASE_NS + seconds * 1_000_000_000).to_string(),
         identity: Some(SessionIdentity {
             session_id: session.into(),
             worker_id: worker.map(str::to_owned),
@@ -134,6 +135,31 @@ fn waiting_records() -> Vec<ObservationRecord> {
 // Rewrite the configured input between polls to advance the story. The cursor keeps
 // earlier events immutable, including whether a permission decision was observed.
 pub fn poll(
+    input: &str,
+    cursor: Option<&str>,
+) -> Result<(&'static str, Vec<ObservationRecord>), &'static str> {
+    // A calendar-sensitive cockpit story supplies its clock in the fixture,
+    // not the adapter environment. Replays of the same bytes are identical.
+    if let Some((scenario, at)) = input.split_once('@') {
+        let base = at.parse::<u64>().map_err(|_| "invalid scenario time")?;
+        let (next, mut records) = fixed_scenario(scenario, cursor)?;
+        for row in &mut records {
+            let offset = row
+                .time_ns
+                .parse::<u64>()
+                .map_err(|_| "invalid fixture time")?
+                - FIXED_BASE_NS;
+            row.time_ns = base
+                .checked_add(offset)
+                .ok_or("scenario time overflow")?
+                .to_string();
+        }
+        return Ok((next, records));
+    }
+    fixed_scenario(input, cursor)
+}
+
+fn fixed_scenario(
     input: &str,
     cursor: Option<&str>,
 ) -> Result<(&'static str, Vec<ObservationRecord>), &'static str> {
