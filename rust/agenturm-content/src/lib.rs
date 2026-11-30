@@ -240,7 +240,22 @@ fn operation_definition(
         (Harness::Claude, OperationDetailKind::Command) => {
             Err("Command detail preview requires a supported pinned Codex source".into())
         }
-        _ => Err("Operation details require a supported pinned Codex or Claude source".into()),
+        (Harness::OpenCode, OperationDetailKind::Edit) => Ok(OperationDefinition {
+            grant: ContentKind::OpenCodeEditDetail,
+            fingerprint_domain: b"agenturm.opencode-edit-detail/1",
+            event_suffix: ":file-change",
+            native_kind: "patch",
+            description: "file edit",
+            unavailable: "The selected OpenCode file change has no verified detail",
+            label: "OpenCode",
+        }),
+        (Harness::OpenCode, OperationDetailKind::Mcp) => {
+            Err("MCP payload preview requires a supported pinned Codex source".into())
+        }
+        (Harness::OpenCode, OperationDetailKind::Command) => {
+            Err("Command detail preview requires a supported pinned Codex source".into())
+        }
+        _ => Err("Operation details require a supported pinned Codex, Claude, or OpenCode source".into()),
     }
 }
 
@@ -531,11 +546,18 @@ fn with_verified_operation<T>(
                     .ok_or_else(|| operation.unavailable.to_owned())
             };
             let evidence = select(&source.scope)?;
-            let prefix = source.verified_prefix(&evidence.cursor)?;
-            let payload = prefix.operation_payload(kind, &operation, selection, &evidence)?;
+            let payload = if source.harness == Harness::OpenCode {
+                source.opencode_edit_payload(&operation, selection, &evidence)?
+            } else {
+                let prefix = source.verified_prefix(&evidence.cursor)?;
+                prefix.operation_payload(kind, &operation, selection, &evidence)?
+            };
             let fresh = source.recheck(resolver, source_id)?;
             if select(&fresh.scope)? != evidence {
                 return Err("The selected operation changed".into());
+            }
+            if source.harness == Harness::OpenCode {
+                source.verify_additional_checkpoint()?;
             }
             consume(&operation, payload, evidence, grant.binding_fingerprint())
         })
@@ -695,9 +717,12 @@ impl BoundSource {
                 return Err("Prompt preview requires a supported pinned source".into());
             }
         };
-        if operation_kind.is_some() && !matches!(harness, Harness::Codex | Harness::Claude) {
+        if operation_kind.is_some()
+            && !matches!(harness, Harness::Codex | Harness::Claude | Harness::OpenCode)
+        {
             return Err(
-                "Operation details require a supported pinned Codex or Claude source".into(),
+                "Operation details require a supported pinned Codex, Claude, or OpenCode source"
+                    .into(),
             );
         }
         let artifact = source
@@ -835,6 +860,82 @@ impl BoundSource {
         kind: OperationDetailKind,
     ) -> Result<OperationDefinition, String> {
         operation_definition(self.harness, kind)
+    }
+
+    /// Verifies the exact native OpenCode patch part behind the selected
+    /// file-change occurrence and extracts its bounded edited-path list. The
+    /// pinned database is re-read in a read-only transaction; the part and
+    /// message identity, the observed timestamp, the producer digest, and the
+    /// file count must all match the retained observation exactly before any
+    /// path is disclosed. Paths are truncated to the shared edit-text bound
+    /// and screened; unsafe text withholds the entire payload.
+    fn opencode_edit_payload(
+        &mut self,
+        operation: &OperationDefinition,
+        selection: &CodexOperationSelection<'_>,
+        evidence: &CodexOperationEvidence,
+    ) -> Result<OperationPayload, String> {
+        let unavailable = operation.unavailable;
+        let (Some(digest), Some(files)) = (evidence.digest.as_deref(), evidence.files) else {
+            return Err(unavailable.into());
+        };
+        let proven = agenturm_opencode_harness::prove_patch_part(
+            &self.source_path,
+            &evidence.cursor,
+            &agenturm_opencode_harness::PatchPartEvidence {
+                event_id: selection.event_id,
+                operation_id: selection.operation_id,
+                turn_id: &evidence.turn_id,
+                session_id: selection.session_id,
+                observed_at_unix_ns: evidence.observed_at_unix_ns,
+                digest,
+                files,
+            },
+        )
+        .map_err(|error| {
+            // The harness reports a changed pinned source with its own exact
+            // message; every other failure is an unavailable detail.
+            if error.to_string()
+                == "OpenCode edit source changed or no longer matches the committed checkpoint"
+            {
+                SOURCE_CHANGED.to_owned()
+            } else {
+                unavailable.to_owned()
+            }
+        })?;
+        self.opencode_stamp = Some(proven.stamp);
+        // Each native path is truncated to the shared 512-byte edit-path
+        // bound on a character boundary; any path that is still unsafe
+        // withholds the entire payload rather than disclosing a neighbor.
+        const MAX_PATH_BYTES: usize = 512;
+        let mut paths = Vec::new();
+        let mut truncated = false;
+        let mut bytes = 0usize;
+        for path in proven.files {
+            let (prefix, cut) = if path.len() <= MAX_PATH_BYTES {
+                (path.as_str(), false)
+            } else {
+                let mut end = MAX_PATH_BYTES;
+                while end > 0 && !path.is_char_boundary(end) {
+                    end -= 1;
+                }
+                (&path[..end], true)
+            };
+            if !edit_path(prefix) {
+                return Err(unavailable.into());
+            }
+            if bytes + prefix.len() > MAX_ROW {
+                truncated = true;
+                break;
+            }
+            bytes += prefix.len();
+            truncated |= cut;
+            paths.push(prefix.to_owned());
+        }
+        Ok(OperationPayload::OpenCodeEdit(OpenCodeEditDetail {
+            files: paths,
+            truncated,
+        }))
     }
 
     fn verify_additional_checkpoint(&self) -> Result<(), String> {
@@ -1577,6 +1678,7 @@ enum OperationPayload {
         confirmed_failure: bool,
     },
     ClaudeEdit(ClaudeEditDetail),
+    OpenCodeEdit(OpenCodeEditDetail),
 }
 
 impl OperationPayload {
@@ -1596,6 +1698,7 @@ impl OperationPayload {
                 ..
             } => serde_json::to_string(recorded_invocation).map_err(|_| ())?,
             Self::ClaudeEdit(edit) => edit.display(),
+            Self::OpenCodeEdit(edit) => edit.display(),
         };
         serde_json::to_string(&display).map_err(|_| ())
     }
@@ -1655,6 +1758,32 @@ impl ClaudeEditDetail {
         }
         if self.truncated {
             text.push_str("\n(edited detail was truncated)");
+        }
+        text
+    }
+}
+
+/// One verified native OpenCode patch, bounded for disclosure. Each revealed
+/// path is a truncated prefix of at most `MAX_EDIT_TEXT_BYTES` with an
+/// explicit marker; credential-shaped or otherwise unsafe text withholds the
+/// entire payload.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct OpenCodeEditDetail {
+    files: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
+}
+
+impl OpenCodeEditDetail {
+    fn display(&self) -> String {
+        let mut text = format!("Changed {} files", self.files.len());
+        for path in &self.files {
+            text.push('\n');
+            text.push_str(path);
+        }
+        if self.truncated {
+            text.push_str("\n(file list was truncated)");
         }
         text
     }

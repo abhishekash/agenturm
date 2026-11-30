@@ -913,6 +913,10 @@ pub(super) fn describe_observation(kind: &ObservationKind) -> (&'static str, Str
             .join(" · ");
             ("File edit", summary)
         }
+        ObservationKind::FileChange(change) => (
+            "File change",
+            format!("{} files · digest {}", change.files, change.digest),
+        ),
         ObservationKind::McpCall {
             server,
             tool,
