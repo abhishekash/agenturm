@@ -398,11 +398,20 @@ pub(super) fn decode_json(
     let export: Export =
         serde_json::from_slice(bytes).map_err(|_| "invalid OTLP JSON trace export".to_owned())?;
     project_payloads(
-        export
-            .resource_spans
-            .into_iter()
-            .flat_map(|resource| resource.scope_spans)
-            .flat_map(|scope| scope.spans),
+        export.resource_spans.into_iter().flat_map(|resource| {
+            let alias = resource
+                .resource
+                .as_ref()
+                .and_then(|r| service_alias(&r.attributes));
+            resource
+                .scope_spans
+                .into_iter()
+                .flat_map(|scope| scope.spans)
+                .map(move |mut span| {
+                    normalize_session_alias(&mut span, alias);
+                    span
+                })
+        }),
         source_id,
         launch_session,
         payload_binding,
@@ -710,8 +719,40 @@ struct Export {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ResourceSpans {
+    resource: Option<Resource>,
     #[serde(default)]
     scope_spans: Vec<ScopeSpans>,
+}
+
+#[derive(Deserialize)]
+struct Resource {
+    #[serde(default)]
+    attributes: Vec<Attribute>,
+}
+
+fn service_alias(attributes: &[Attribute]) -> Option<&'static str> {
+    let mut services = attributes.iter().filter(|a| a.key == "service.name");
+    let service = services.next()?.value.as_ref()?.string_value.as_str()?;
+    if services.next().is_some() {
+        return None;
+    }
+    crate::tracing_setup::session_alias(service)
+}
+
+fn normalize_session_alias(span: &mut OtlpSpan, alias: Option<&str>) {
+    if let Some(alias) = alias {
+        for attr in &mut span.attributes {
+            if attr.key == alias
+                && attr
+                    .value
+                    .as_ref()
+                    .and_then(|v| v.string_value.as_str())
+                    .is_some_and(valid_session_id)
+            {
+                attr.key = "session.id".into();
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -842,6 +883,25 @@ mod tests {
             export.to_string().as_bytes(),
             &ExtensionId::parse("otlp.synthetic").unwrap(),
         )
+    }
+
+    #[test]
+    fn harness_identity_alias_is_scoped_to_its_otel_resource() {
+        let mut span = fixture();
+        span["attributes"] = json!([{"key":"thread_id","value":{"stringValue":"native-session"}}]);
+        for (service, expected) in [("codex_exec", Some("native-session")), ("other", None)] {
+            let export = json!({"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":service}}]},"scopeSpans":[{"spans":[span]}]}]});
+            let (rows, skipped) = prepare(
+                export.to_string().as_bytes(),
+                &ExtensionId::parse("otlp.fixture").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                rows.first().and_then(|r| r.identity.session_id.as_deref()),
+                expected
+            );
+            assert_eq!(skipped, usize::from(expected.is_none()));
+        }
     }
 
     #[test]

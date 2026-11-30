@@ -31,6 +31,8 @@ pub enum HistoryProjection {
     WorkflowAlerts,
     /// Latest admitted request, resolution, and lifecycle facts in the exact scope.
     RequestTransitions,
+    /// Explicit approval requests, closures and allow/deny decisions.
+    Permissions,
 }
 
 impl HistoryProjection {

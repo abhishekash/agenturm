@@ -65,6 +65,10 @@ its architectural role; it does **not** mean every provider is dynamically
 loaded, sandboxed, or covered by a stable third-party ABI. Follow the existing
 registry, manifest, and protocol for the extension type being changed.
 
+### Local tracing setup
+
+Each bundled harness can contribute a tracing setup descriptor with its discovery files, qualified executable version, conflicting environment variables and reversible settings edit. The edit works on text in memory. The application registers descriptors, checks the local receiver and applies selected edits. The terminal picker consumes the same typed rows for every harness. The synthetic registration test exercises detection, conflicts and reversal through that boundary. [Descriptor](../crates/core/agenturm-protocol/src/tracing_setup.rs) · [Registration and tests](../crates/applications/agenturm-app/src/tracing_setup.rs)
+
 ## Adding a provider
 
 1. Put a harness, capability, or connector in its corresponding

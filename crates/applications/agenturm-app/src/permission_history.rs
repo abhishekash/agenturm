@@ -31,7 +31,7 @@ pub(super) fn timeline(
         {
             return Err(CHANGED.into());
         }
-        let original = read_window(store, &route.owner, Some(request.proof.snapshot_id))?;
+        let original = read_window(store, &route.owner, Some(request.proof.snapshot_id), false)?;
         let retained = original
             .rows
             .iter()
@@ -50,7 +50,8 @@ pub(super) fn timeline(
     }
 
     let pinned = (!route.live).then_some(opening.snapshot_id);
-    let window = read_window(store, &route.owner, pinned)?;
+    let permissions_only = route.owner.turn.is_none() && route.request.is_none();
+    let window = read_window(store, &route.owner, pinned, permissions_only)?;
     if !same_history_range(opening.snapshot_id, window.snapshot) {
         return Err(CHANGED.into());
     }
@@ -71,12 +72,23 @@ pub(super) fn timeline(
         history_identity: opening.history_identity.clone(),
     };
     let evidence = window.rows.iter().collect::<Vec<_>>();
-    let events = session_evidence::permissions::project(
+    let mut events = session_evidence::permissions::project(
         &evidence,
         &route.owner,
         route.request.as_ref(),
         &proof,
     );
+    // The roster opens a history of consent, newest first. In a request or
+    // turn drill-down an outcome is supporting evidence only with an exact link.
+    if permissions_only {
+        events.reverse();
+    } else {
+        events.retain(|event| {
+            event.kind != agenturm_ui::PermissionEventKind::Outcome
+                || event.linked_request.is_some()
+                || event.linked_decision.is_some()
+        });
+    }
     Ok(metadata_page(
         PermissionTimeline {
             events,
@@ -94,7 +106,15 @@ pub(super) fn event(
 ) -> Result<HistoryPage, String> {
     let proof = &reference.proof;
     verify_history(store, db, proof)?;
-    let window = read_window(store, &reference.owner, Some(proof.snapshot_id))?;
+    let mut window = read_window(store, &reference.owner, Some(proof.snapshot_id), false)?;
+    if window.partial
+        && !window
+            .rows
+            .iter()
+            .any(|row| row.event_id == reference.event_id && row.revision == reference.revision)
+    {
+        window = read_window(store, &reference.owner, Some(proof.snapshot_id), true)?;
+    }
     let row = window
         .rows
         .iter()
@@ -171,12 +191,24 @@ fn scoped_page(
     store: &impl HistoryReader,
     owner: &WorkAnchor,
     query: &ObservationQuery,
+    permissions_only: bool,
 ) -> Result<ObservationPage, String> {
-    let page = match owner.turn.as_deref() {
-        Some(turn) => store.query_worker_turn_observations(query, turn, owner.worker.as_deref()),
-        // The session projection can also display wider grants from another
-        // worker. Ticket 15 handles that scope; the UI receives metadata only.
-        None => store.query_observations(query),
+    let page = if permissions_only {
+        store.query_projected_history(
+            query,
+            &agenturm_kernel::retained_history::HistoryProjection::Permissions,
+            owner.turn.as_deref(),
+            owner.turn.as_ref().map(|_| owner.worker.as_deref()),
+        )
+    } else {
+        match owner.turn.as_deref() {
+            Some(turn) => {
+                store.query_worker_turn_observations(query, turn, owner.worker.as_deref())
+            }
+            // The session projection can also display wider grants from another
+            // worker. Ticket 15 handles that scope; the UI receives metadata only.
+            None => store.query_observations(query),
+        }
     }
     .map_err(|_| UNAVAILABLE)?;
     if query
@@ -207,7 +239,7 @@ fn check_snapshot(
     owner: &WorkAnchor,
     snapshot: ReadSnapshot,
 ) -> Result<(), String> {
-    scoped_page(store, owner, &scoped_query(owner, Some(snapshot), 1)).map(|_| ())
+    scoped_page(store, owner, &scoped_query(owner, Some(snapshot), 1), false).map(|_| ())
 }
 
 struct Window {
@@ -220,11 +252,12 @@ fn read_window(
     store: &impl HistoryReader,
     owner: &WorkAnchor,
     pinned: Option<ReadSnapshot>,
+    permissions_only: bool,
 ) -> Result<Window, String> {
     let mut query = scoped_query(owner, pinned, PAGE_SIZE);
     let mut rows = Vec::new();
     for index in 0..MAX_PAGES {
-        let page = scoped_page(store, owner, &query)?;
+        let page = scoped_page(store, owner, &query, permissions_only)?;
         let next = page.older_position();
         let snapshot = page.snapshot_id;
         if page.has_more && (next.is_none() || next == query.before) {

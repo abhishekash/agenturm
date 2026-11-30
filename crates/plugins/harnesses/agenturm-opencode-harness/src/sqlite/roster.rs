@@ -36,7 +36,10 @@ fn committed(path: &Path, raw: &str) -> Option<Cursor> {
         }
     }
     let (epoch, signature) = fingerprint(path).ok()?;
-    (cursor.epoch == epoch && cursor.signature == signature).then_some(cursor)
+    (cursor.epoch == epoch
+        && (cursor.signature == signature
+            || cursor.signature == super::failure_projection_signature(&signature)))
+    .then_some(cursor)
 }
 
 fn read(request: LabelRead<'_>, admitted: &mut OwnerEventLookup<'_>) -> Option<Labels> {

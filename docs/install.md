@@ -1,6 +1,6 @@
 # Install Agenturm
 
-Agenturm 0.3.18 is a native Rust application. The installer detects your system,
+Agenturm 0.3.19 is a native Rust application. The installer detects your system,
 fetches the matching release, verifies its pinned SHA-256, and installs the
 `agenturm` command. No compiler or runtime is required.
 
@@ -43,7 +43,7 @@ See the [usage guide](usage.md) or [privacy notes](privacy.md).
 
 Open an agent and choose Prompts (or press P from the agent list). The latest request opens automatically; use [ and ] to browse. Local prompt reading has no enable step, display timeout or acknowledgement, even if content access was revoked earlier. Tool payload permissions remain separate. See [local prompt history and privacy boundaries](default-prompt-history.html).
 
-## Upgrading to 0.3.18
+## Upgrading to 0.3.19
 
 Quit older cockpits and stop older collectors. Before opening history with a new writer, use the old executable to back up the workspace (choose a new destination):
 
@@ -51,6 +51,6 @@ Quit older cockpits and stop older collectors. Before opening history with a new
 agenturm backup --db /absolute/path/to/history.sqlite --bundle /absolute/path/to/new-backup
 ```
 
-The first 0.3.18 writer upgrades a stock 0.3.17 history from schema 30 to 32. The old binary cannot open the upgraded database. To go back, restore the pre-upgrade bundle to a new directory rather than pointing the old writer at the upgraded store. If you pinned embedded collection through a `sources.json` file beside the database, use `live-sources.json` for that selection.
+Versions 0.3.18 and 0.3.19 use history schema 32. Upgrading from stock 0.3.17 migrates schema 30 to 32. The old binary cannot open the upgraded database. To go back, restore the pre-upgrade bundle to a new directory rather than pointing the old writer at the upgraded store. If you pinned embedded collection through a `sources.json` file beside the database, use `live-sources.json` for that selection.
 
-Confirm `agenturm --version` reports `agenturm 0.3.18`, then start a new cockpit. For the roster changes and their Linux scope, see the [0.3.18 release notes](releases/rust-0.3.18.html).
+Confirm `agenturm --version` reports `agenturm 0.3.19`, then start a new cockpit. See the [0.3.19 release notes](releases/rust-0.3.19.html) for the permission history and tracing shortcuts.

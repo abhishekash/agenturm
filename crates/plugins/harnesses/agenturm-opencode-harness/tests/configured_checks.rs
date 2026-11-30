@@ -140,10 +140,15 @@ fn verify_idle_correction(source: &Path, collect: &mut Command, query: &mut Comm
     native
         .execute(
             "UPDATE session_message SET data=?1, time_updated=time_updated+1 WHERE id='msg_idle'",
-            [r#"{"outcome":"failed"}"#],
+            [r#"{"outcome":"failed","error":{"type":"provider.go-limit","status":429,"retryAfterMs":395936000,"message":"private text","response":{"body":"{\"error\":{\"type\":\"GoUsageLimitError\"},\"metadata\":{\"limitName\":\"monthly\"}}"}}}"#],
         )
         .unwrap();
-    let corrected = collect_lifecycle(collect, query, "failed", "opencode_idle_failed");
+    let corrected = collect_lifecycle(
+        collect,
+        query,
+        "failed",
+        "provider_http_429_monthly_limit_retry_ms_395936000",
+    );
     assert_eq!(corrected["event_id"], completed["event_id"]);
     assert!(corrected["revision"].as_u64().unwrap() > completed["revision"].as_u64().unwrap());
     assert_eq!(corrected["identity"]["session_id"], "ses_schema_fixture");

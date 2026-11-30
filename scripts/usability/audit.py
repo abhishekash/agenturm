@@ -250,9 +250,13 @@ def replay(f, width, height, save_cells, check_fixed):
             )
             key("\x1b")
             wait("Tool / method", underlined="Tools")  # wide layouts also retain a detail preview
-        sample("Permission timeline", "\t", "Permission history", "Allowed now: unknown", "Execution failed")
-        sample("Permission event", "\r", "Permission event", "metadata only")
-        key("\x1b")
+        # These Pi executions have no recorded approval.
+        sample(
+            "Permission timeline", "\t", "Permission history", "Allowed now: unknown",
+            "No permission requests or decisions", absent=("Execution failed", "Execution succeeded"),
+        )
+        key("\r")
+        wait("Permission history", absent=("Permission event",))
         key("\x1b")
         roster()
         sample("Prompt reader", "P", "Inspect the checkout screenshot", mode="source-reader")

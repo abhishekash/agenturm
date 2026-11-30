@@ -57,6 +57,7 @@ mod trace_import;
 mod trace_progress;
 mod trace_receiver;
 mod trace_run;
+mod tracing_setup;
 mod usage_history;
 mod view_export;
 mod workflow_alerts;
@@ -1921,7 +1922,7 @@ pub fn execute_cockpit_with_extensions(
     let mut roster_store = archive;
     let mut roster_revision = None;
     let mut first_roster = true;
-    agenturm_ui::run_workspace_with_readers(
+    agenturm_ui::run_workspace_with_tracing(
         |request| commands(request, Arc::clone(&ui_stop)),
         foreground,
         |request, cancel, publish| {
@@ -2003,6 +2004,13 @@ pub fn execute_cockpit_with_extensions(
         } else {
             agenturm_ui::WorkspaceSource::Live
         },
+        (db.is_none()
+            && std::io::IsTerminal::is_terminal(&std::io::stdin())
+            && std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        .then(|| {
+            Box::<tracing_setup::LocalSetup>::default()
+                as Box<dyn agenturm_ui::tracing_setup::Setup>
+        }),
     )
     .map_err(|error| error.to_string())
 }
@@ -2579,18 +2587,21 @@ fn enrich_session_catalog(
                 )
             })
             .map(String::into_boxed_str);
-        let native_context = if metadata.is_some() || last_activity.is_some() {
-            let metadata = metadata.unwrap_or_default();
-            Some(Box::new(NativeSessionContext {
-                agent_name: metadata.agent_name.map(String::into_boxed_str),
-                agent_role: metadata.agent_role.map(String::into_boxed_str),
-                agent_path: metadata.agent_path.map(String::into_boxed_str),
-                model_provider: metadata.model_provider.map(String::into_boxed_str),
-                last_activity,
-            }))
-        } else {
-            None
-        };
+        let recent_permission = activity.permission.remove(&session_key);
+        let native_context =
+            if metadata.is_some() || last_activity.is_some() || recent_permission.is_some() {
+                let metadata = metadata.unwrap_or_default();
+                Some(Box::new(NativeSessionContext {
+                    agent_name: metadata.agent_name.map(String::into_boxed_str),
+                    agent_role: metadata.agent_role.map(String::into_boxed_str),
+                    agent_path: metadata.agent_path.map(String::into_boxed_str),
+                    model_provider: metadata.model_provider.map(String::into_boxed_str),
+                    last_activity,
+                    recent_permission,
+                }))
+            } else {
+                None
+            };
         row.project_origin = project_origin;
         row.project_path = project_path;
         row.task_title = task_title;
