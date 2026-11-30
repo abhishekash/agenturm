@@ -1,0 +1,72 @@
+name: macOS cockpit visual check
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/cockpit-macos-visual.yml"
+      - "scripts/usability/macos_*"
+      - "scripts/usability/fixture.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-cockpit-visual-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  visual:
+    name: Compare release frames in native WezTerm
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      BASELINE: 36206ccabdd59205d47c08d319dfa1d29ecf014d
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BASELINE }}
+          path: reference
+          persist-credentials: false
+      - name: Fetch the pinned macOS emulator distribution
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -m) == arm64 ]]
+          tag=20240203-110809-5046fc22
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --silent --show-error \
+            "https://github.com/wezterm/wezterm/releases/download/$tag/WezTerm-macos-$tag.zip" -o wezterm.zip
+          echo 'e77388cad55f2e9da95a220a89206a6c58f865874a629b7c3ea3c162f5692224  wezterm.zip' | shasum -a 256 --check
+          ditto -x -k wezterm.zip emulator
+          echo "WEZTERM_BIN=$RUNNER_TEMP/emulator/WezTerm-macos-$tag/WezTerm.app/Contents/MacOS" >> "$GITHUB_ENV"
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - name: Build both renderers and the synthetic source adapters
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/build"
+          (cd reference && cargo build --release --locked --bin agenturm)
+          cp "$CARGO_TARGET_DIR/release/agenturm" "$RUNNER_TEMP/before"
+          cargo build --release --locked --bin agenturm --bin agenturm-plugin-host --bin agenturm-claude-harness --bin agenturm-pi-harness
+          swiftc scripts/usability/macos_window.swift -o "$RUNNER_TEMP/capture-window"
+      - name: Exercise the native GUI on a fresh synthetic archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/usability/macos_terminal.py "$RUNNER_TEMP/before" "$RUNNER_TEMP/build/release" \
+            --wezterm-bin "$WEZTERM_BIN" --capture-window "$RUNNER_TEMP/capture-window" --output "$RUNNER_TEMP/frames"
+          git rev-parse HEAD > "$RUNNER_TEMP/frames/candidate-revision.txt"
+          git -C reference rev-parse HEAD > "$RUNNER_TEMP/frames/baseline-revision.txt"
+          git rev-parse HEAD:crates/applications/agenturm-ui > "$RUNNER_TEMP/frames/candidate-ui-tree.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-cockpit-frames
+          path: ${{ runner.temp }}/frames/
+          if-no-files-found: error
+          retention-days: 30

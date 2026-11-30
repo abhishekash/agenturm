@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Exercise two release binaries in real, private WezTerm GUI windows on Apple Silicon."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import tempfile
+import time
+
+from fixture import CANARY, seed
+
+
+def require(condition, reason):
+    if not condition:
+        raise RuntimeError(reason)
+
+
+def underlined_text(attributed):
+    """Keep only underlined typography from WezTerm's UTF-8/SGR screen export."""
+    on, result = False, []
+    for part in re.split(r"(\x1b\[[0-9;:]*m)", attributed):
+        if not part.startswith("\x1b[") or not part.endswith("m"):
+            result.append(part if on else " ")
+            continue
+        codes = iter(part[2:-1].split(";"))
+        for code in codes:
+            n = int(code.split(":")[0] or 0)
+            if n in (0, 24):
+                on = False
+            elif n == 4:
+                on = code != "4:0"
+            elif n in (38, 48, 58) and ":" not in code:
+                style = next(codes, "")
+                for _ in range({"2": 3, "5": 1}.get(style, 0)):
+                    next(codes, None)
+    return "".join(result)
+
+
+def until(read, predicate, label, timeout=15):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        value = read()
+        if predicate(value):
+            return value
+        time.sleep(0.08)
+    raise RuntimeError("native terminal did not show " + label)
+
+
+def capture(args, fixture, scratch, arm, binary, cols, rows, appearance):
+    slug = f"{arm}-{appearance.lower()}-{cols}x{rows}"
+    private = scratch / slug
+    private.mkdir(mode=0o700)
+    env = dict(fixture.env, LANG="en_US.UTF-8", TERM="xterm-256color", COLORTERM="truecolor")
+    for key, name in [("XDG_CONFIG_HOME", "cfg"), ("XDG_RUNTIME_DIR", "run"), ("XDG_CACHE_HOME", "cache"),
+                      ("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state"), ("TMPDIR", "tmp")]:
+        directory = private / name
+        directory.mkdir(mode=0o700)
+        env[key] = str(directory)
+    prefs = Path(env["XDG_CONFIG_HOME"]) / "agenturm-rust"
+    prefs.mkdir()
+    (prefs / "ui.json").write_text(json.dumps({"theme": "Observation" if appearance == "Mono" else appearance}))
+    if appearance == "Mono":
+        env["NO_COLOR"] = "1"
+
+    config = private / "wezterm.lua"
+    config.write_text("""local w = require 'wezterm'
+w.on('format-window-title', function() return 'Agenturm synthetic fixture' end)
+return { font = w.font 'Menlo', font_size = 12.0, front_end = 'Software',
+  enable_tab_bar = false, window_decorations = 'NONE', check_for_updates = false,
+  window_padding = {left=0,right=0,top=0,bottom=0}, scrollback_lines = 0,
+  exit_behavior = 'Close', initial_cols = %d, initial_rows = %d }
+""" % (cols, rows))
+    handoff = private / "pane"
+    # Accept only the socket and pane reported from inside our own GUI's initial child.
+    start = 'umask 077; printf "%s\\n%s\\n" "$WEZTERM_UNIX_SOCKET" "$WEZTERM_PANE" > "$1"; shift; exec "$@"'
+    cmd = [args.wezterm_bin / "wezterm-gui", "--config-file", config, "start", "--always-new-process",
+           "--no-auto-connect", "--cwd", fixture.home, "--", "/bin/sh", "-c", start, "fixture", handoff,
+           "/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), binary, "cockpit", "--db", fixture.db]
+    gui = subprocess.Popen(cmd, cwd=fixture.home, env=env, stdin=subprocess.DEVNULL)
+    try:
+        def identity():
+            require(gui.poll() is None, f"{slug}: native GUI exited ({gui.returncode})")
+            return handoff.read_text().splitlines() if handoff.is_file() else []
+
+        socket, pane = until(identity, lambda values: len(values) == 2, slug + " private GUI pane", 30)
+        require(Path(socket).name == f"gui-sock-{gui.pid}" and Path(socket).is_socket() and pane.isdecimal(),
+                "unexpected GUI socket or pane; refusing to attach")
+        cli_env = dict(env, WEZTERM_UNIX_SOCKET=socket, WEZTERM_PANE=pane)
+        cli = [args.wezterm_bin / "wezterm", "--config-file", config, "cli", "--no-auto-start"]
+
+        def control(*params, keys=None):
+            return subprocess.run([*cli, *params], input=keys, check=True, capture_output=True,
+                                  env=cli_env, text=True, timeout=5).stdout
+
+        def screen(styled=False):
+            text = control("get-text", "--pane-id", pane, *(["--escapes"] if styled else []))
+            require(CANARY not in text, "private fixture canary visible; refusing capture")
+            return text
+
+        def key(value):
+            control("send-text", "--pane-id", pane, "--no-paste", keys=value)
+
+        def roster(text):
+            return ("Checkout review" in text and "Loading task details" not in text and
+                    "Command palette" not in text and any("›" in row and "Checkout review" in row for row in text.splitlines()))
+
+        until(screen, roster, slug + " selected fixture task")
+        panes = json.loads(control("list", "--format", "json"))
+        require(len(panes) == 1 and str(panes[0]["pane_id"]) == pane, "unexpected mux topology")
+        size = panes[0]["size"]
+        require((size["cols"], size["rows"]) == (cols, rows), f"native grid {size} != {cols}x{rows}")
+
+        def save(view, text):
+            path = args.output / f"{slug}-{view}.png"
+            pixels = subprocess.check_output([args.capture_window, str(gui.pid), str(cols), str(rows), path],
+                                             text=True, timeout=10).strip()
+            (args.output / f"{slug}-{view}.txt").write_text(text)
+            return {"view": view, "png": path.name, "pixels": pixels,
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+        text = screen()
+        require("[All 5]" in text and "支払い" in text and "Ready" in text, "scope, Unicode or lifecycle missing")
+        if cols == 120:
+            require("Selected task" in text, "wide preview missing")
+        selected = next(i for i, row in enumerate(text.splitlines(), 1) if "›" in row and "Checkout review" in row)
+        styled = screen(styled=True)
+        if arm == "after":
+            require("1 Agents" in underlined_text(styled), "destination lost its underline in the native emulator")
+            require("◇ Ready" in text and "[1 Agents]" not in text, "state and destination cues conflated")
+        else:
+            require("[1 Agents]" in text, "baseline is not the previous renderer")
+        if cols == 80:
+            require(selected == (8 if arm == "after" else 9), f"{slug}: first task painted on row {selected}")
+        frames = [save("agents", text)]
+        if (cols, rows) == (80, 24):
+            key(":")
+            palette = until(screen, lambda t: "Command palette" in t and "Search" in t, slug + " palette")
+            frames.append(save("palette", palette))
+            key("\x1b")
+            restored = until(screen, roster, slug + " roster restoration")
+            require(restored.splitlines()[selected - 1] == text.splitlines()[selected - 1],
+                    "overlay dismissal changed the selected task")
+        key("q")
+        return {"arm": arm, "appearance": appearance, "cols": cols, "rows": rows,
+                "selected_row": selected, "frames": frames}
+    finally:
+        if gui.poll() is None:
+            gui.terminate()
+            try:
+                gui.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                gui.kill()
+                gui.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("baseline", type=Path)
+    parser.add_argument("candidate_bin_dir", type=Path)
+    parser.add_argument("--wezterm-bin", type=Path, required=True)
+    parser.add_argument("--capture-window", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    require(platform.system() == "Darwin" and platform.machine() == "arm64", "requires native Apple Silicon macOS")
+    args.output.mkdir(parents=True, exist_ok=True)
+    require(not any(args.output.iterdir()), "output directory must be empty")
+    args.wezterm_bin = args.wezterm_bin.resolve(strict=True)
+    args.capture_window = args.capture_window.resolve(strict=True)
+    bins = args.candidate_bin_dir.resolve(strict=True)
+    arms = [("before", args.baseline.resolve(strict=True)), ("after", bins / "agenturm")]
+    results = []
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="ag-viz-") as work:
+        root = Path(work)
+        home = root / "archive"
+        home.mkdir()
+        fixture = seed(home, bins)
+        for cols, rows, theme in [(80, 24, "Observation"), (60, 18, "Observation"), (120, 24, "Observation"),
+                                  (80, 24, "Bright"), (80, 24, "Mono")]:
+            for arm, binary in arms:
+                print(f"{arm} {theme} {cols}x{rows}", flush=True)
+                results.append(capture(args, fixture, root, arm, binary, cols, rows, theme))
+            require(results[-1]["frames"][0]["sha256"] != results[-2]["frames"][0]["sha256"], "identical before/after raster")
+    receipt = {"macOS": platform.mac_ver()[0], "arch": platform.machine(), "font": "Menlo 12",
+               "emulator": subprocess.check_output([args.wezterm_bin / "wezterm", "--version"], text=True).strip(),
+               "captures": results}
+    (args.output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()
