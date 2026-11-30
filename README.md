@@ -21,7 +21,7 @@ Agenturm brings supported coding-agent sessions and OpenTelemetry data into one 
 
 <p align="center"><sub>Real terminal UI · synthetic records · no visitor or local machine data in the demo</sub></p>
 
-<p align="center"><a href="https://www.agenturm.dev/#demo">Explore the interactive walkthrough</a></p>
+<p align="center"><a href="https://www.agenturm.dev/#demo">Explore the interactive walkthrough</a> · <a href="docs/cockpit-visual-system.html">See the current cockpit frames</a></p>
 
 ## Why Agenturm?
 

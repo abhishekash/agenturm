@@ -1,6 +1,6 @@
 # Agenturm: a visual system for the terminal cockpit
 
-**Implementation plan · baseline `916ca045` · proposed, not shipped.** [Open the illustrated plan](cockpit-visual-system-plan.html). The aim is to give every Agenturm surface the finish of Agent of Empires without making Agenturm look like a copy. Keep Rust, Ratatui, Crossterm, existing actions and the five saved themes. Change the drawing, not the job the product does.
+**Implementation plan · baseline `916ca045` · original proposal.** [Implemented component sheet, paired captures and results](cockpit-visual-system.html). [Open the illustrated plan](cockpit-visual-system-plan.html). The aim is to give every Agenturm surface the finish of Agent of Empires without making Agenturm look like a copy. Keep Rust, Ratatui, Crossterm, existing actions and the five saved themes. Change the drawing, not the job the product does.
 
 ## 1. The visual decision
 
