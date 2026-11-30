@@ -4,11 +4,11 @@
 //! never mutates the underlying view, so drafts, selections and scroll survive
 //! `F1` and return to the exact same control.
 
-use crate::{HELP_CLOSE_HINT, heading_style, label_style, panel, surface, theme, visible_text};
+use crate::{heading_style, surface, theme, visible_text};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -170,7 +170,7 @@ impl Help {
             theme::muted(),
         );
         let fits = title.width() + version.width() + 3 <= usize::from(body.width);
-        let mut block = panel(title).border_style(theme::foreground(theme::palette().primary));
+        let mut block = crate::components::dialog(title, body.width);
         if fits {
             block = block.title_top(version.right_aligned());
         }
@@ -201,17 +201,19 @@ impl Help {
             inner,
         );
         frame.render_widget(
-            Paragraph::new(if footer.width >= 56 {
-                Line::from(vec![
-                    Span::styled("↑↓ / PgUp/PgDn Read", label_style()),
-                    Span::raw("  ·  "),
-                    Span::styled(HELP_CLOSE_HINT, theme::muted()),
-                ])
-            } else if footer.width >= 26 {
-                Line::from("Esc / F1 close · ↑↓ read")
-            } else {
-                Line::from("Esc / F1 close")
-            })
+            Paragraph::new(crate::components::hints(
+                footer,
+                if footer.width >= 56 {
+                    &[
+                        ("↑↓ / PgUp/PgDn", "read"),
+                        ("Esc, F1 or ?", "close help"),
+                        ("q", "quit"),
+                    ]
+                } else {
+                    &[("Esc / F1", "close"), ("↑↓", "read")]
+                },
+                |_, _| {},
+            ))
             .centered(),
             footer,
         );
@@ -257,7 +259,10 @@ mod tests {
             terminal.draw(|frame| help.draw(frame)).unwrap();
             // At the tiny help floor, keep the context title instead of colliding with it.
             assert_eq!(text(&terminal).contains(crate::VERSION_BADGE), width >= 60);
-            assert_eq!(help.viewport_width, usize::from(width - 2));
+            assert_eq!(
+                help.viewport_width,
+                usize::from(width - if width >= 28 { 4 } else { 2 })
+            );
             assert_eq!(help.viewport_height, usize::from(height - 3));
             help.key(key(KeyCode::End));
             terminal.draw(|frame| help.draw(frame)).unwrap();
@@ -385,7 +390,7 @@ mod tests {
                 .map(|cell| cell.symbol())
                 .collect();
             assert!(text.contains("Help · Session inspector"), "{width}: {text}");
-            assert!(text.contains("↑↓ / PgUp/PgDn Read"), "{width}: {text}");
+            assert!(text.contains("↑↓ / PgUp/PgDn read"), "{width}: {text}");
             assert!(text.contains("F1 or ? close help"), "{width}: {text}");
         }
     }

@@ -1501,7 +1501,7 @@ impl PromptNavigator {
     fn draw_wide(&mut self, frame: &mut Frame, area: Rect) {
         let index_width = 34.min(area.width.saturating_sub(12)).max(10);
         let [index, reader] =
-            Layout::horizontal([Constraint::Length(index_width), Constraint::Min(10)]).areas(area);
+            crate::components::columns(frame, area, Constraint::Length(index_width));
         self.draw_index(frame, index);
         self.draw_reader(frame, reader);
     }
@@ -1589,14 +1589,23 @@ impl PromptNavigator {
         }
         for index in self.index_offset..last {
             let request = &self.requests[index];
-            let marker = if index == self.selected { "›" } else { " " };
+            let focused = self.focus == PromptFocus::Navigator;
+            let marker = if index != self.selected {
+                " "
+            } else if focused {
+                "›"
+            } else {
+                "·"
+            };
             let text = roster_cell(
                 &format!("{marker}{:02} {}", index + 1, request.label()),
                 u16::try_from(width).unwrap_or(u16::MAX),
             );
             let line = Line::from(text);
-            lines.push(if index == self.selected {
+            lines.push(if index == self.selected && focused {
                 line.style(selection_style())
+            } else if index == self.selected {
+                line.style(heading_style())
             } else {
                 line
             });
@@ -1709,7 +1718,7 @@ impl PromptNavigator {
             .min(area.height.saturating_sub(1))
             .max(3);
         let popup = centered(area, width, height);
-        frame.render_widget(ratatui::widgets::Clear, popup);
+        crate::components::open_overlay(frame, area, popup);
         let items = self.requests.iter().enumerate().map(|(index, request)| {
             ListItem::new(roster_cell(
                 &format!("{:02} {}", index + 1, request.label()),
@@ -1722,7 +1731,7 @@ impl PromptNavigator {
         *state.offset_mut() = self.chooser.highlighted.saturating_sub(rows - 1);
         frame.render_stateful_widget(
             List::new(items)
-                .block(panel("Requests"))
+                .block(crate::components::dialog(" Requests ", popup.width))
                 .highlight_symbol("› ")
                 .highlight_style(selection_style()),
             popup,

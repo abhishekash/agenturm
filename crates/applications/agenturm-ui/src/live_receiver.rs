@@ -476,16 +476,7 @@ impl LiveView {
         ]
         .into_iter()
         .filter(|(tab, _)| *tab != Tab::Findings || self.findings_supported)
-        .map(|(tab, label)| {
-            Span::styled(
-                format!(" {label} "),
-                if self.tab == tab {
-                    selection_style()
-                } else {
-                    Style::default()
-                },
-            )
-        })
+        .map(|(tab, label)| crate::components::tab(format!(" {label} "), self.tab == tab))
         .collect::<Vec<_>>();
         let scope = if self.tab == Tab::Findings {
             "Receiver-wide findings".to_owned()
@@ -539,7 +530,7 @@ impl LiveView {
             return;
         }
         let [list, info] = if area.width >= 84 {
-            Layout::horizontal([Constraint::Percentage(61), Constraint::Percentage(39)]).areas(body)
+            crate::components::columns(frame, body, Constraint::Percentage(61))
         } else {
             Layout::vertical([
                 Constraint::Min(1),
@@ -669,12 +660,15 @@ impl LiveView {
                 } else {
                     status
                 }),
-                Line::from(keys),
-                Line::from(if self.paused {
-                    "p resume · R refresh · F1 help · q quit"
-                } else {
-                    "p pause · R refresh · F1 help · q quit"
-                }),
+                crate::components::legend(keys, footer),
+                crate::components::legend(
+                    if self.paused {
+                        "p resume · R refresh · F1 help · q quit"
+                    } else {
+                        "p pause · R refresh · F1 help · q quit"
+                    },
+                    footer,
+                ),
             ]),
             footer,
         );
@@ -1308,9 +1302,10 @@ mod tests {
             findings_supported: false,
             findings: Findings::default(),
         };
-        for (width, height) in [(120, 32), (60, 18)] {
+        for (width, height) in [(120, 32), (80, 24), (60, 18)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| view.draw(frame)).unwrap();
+            crate::visual_fixture::capture("receiver-offline", terminal.backend().buffer());
             let text: String = terminal
                 .backend()
                 .buffer()

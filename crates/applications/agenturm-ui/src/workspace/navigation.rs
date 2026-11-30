@@ -63,7 +63,7 @@ pub(super) fn view_bar(
 ) {
     let full = area.width >= 78;
     let compact = area.width >= 60;
-    let prefix = if full { " Views  " } else { "" };
+    let prefix = " ";
     let mut x = area.x + prefix.len() as u16;
     let mut spans = vec![Span::styled(prefix, theme::muted())];
     for ((key, destination, label), (short, tiny)) in keymap::NAVIGATION.iter().zip([
@@ -82,14 +82,7 @@ pub(super) fn view_bar(
         } else {
             tiny
         };
-        let span = if *destination == selected {
-            Span::styled(format!("[{key} {label}]"), super::selection_style())
-        } else {
-            Span::styled(
-                format!("{key} {label}"),
-                theme::foreground(theme::palette().text),
-            )
-        };
+        let span = crate::components::tab(format!("{key} {label}"), *destination == selected);
         pointer.span(area, x, &span, Target::View(*destination));
         x += span.width() as u16 + if full { 2 } else { 1 };
         spans.push(span);
@@ -151,7 +144,7 @@ impl Workspace {
                 self.pointer.task_click = None;
                 self.agents.scroll_roster(
                     event.kind == MouseEventKind::ScrollDown,
-                    self.pointer.roster.height.saturating_sub(2),
+                    self.pointer.roster.height.saturating_sub(1),
                 )
             }
             MouseEventKind::Down(MouseButton::Left) => {

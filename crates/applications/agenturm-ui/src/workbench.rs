@@ -2393,8 +2393,13 @@ impl Workbench {
                 Paragraph::new(vec![
                     Line::from(format!("Format {format}")),
                     Line::from(""),
-                    Line::from("New directory:"),
-                    Line::from(visible_text(directory)),
+                    crate::components::field(
+                        "New directory:",
+                        directory,
+                        "destination path",
+                        true,
+                        body.width.saturating_sub(2),
+                    ),
                     Line::from(""),
                     Line::from(
                         "Writes handoff.md and handoff.html; an existing destination is refused.",
@@ -2595,8 +2600,13 @@ impl Workbench {
             return;
         }
         if let Some(draft) = &self.draft {
-            let (title, lines) = draft_text(draft, labels);
-            frame.render_widget(Paragraph::new(title), header);
+            let (title, lines) = draft_text(draft, labels, body.width.saturating_sub(2));
+            let style = if matches!(draft, Draft::Delete { .. }) {
+                theme::foreground(theme::palette().error).add_modifier(Modifier::BOLD)
+            } else {
+                heading_style()
+            };
+            frame.render_widget(Paragraph::new(title).style(style), header);
             let paragraph = if matches!(draft, Draft::ReviewNote { .. }) {
                 let lines = wrap_review_note(lines, body);
                 let scroll = note_scroll_limit(lines.len(), body);
@@ -2647,7 +2657,7 @@ impl Workbench {
         if let WorkResult::HostNow(capture) = &self.data {
             let view = host::current_present(capture.as_deref(), &self.host_filter);
             let body = if self.host_inspection.is_none()
-                && let Some(label) = self.host_filter.label()
+                && let Some(label) = self.host_filter.field("Filter page:", body.width)
             {
                 let [query, rest] =
                     Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
@@ -2682,7 +2692,7 @@ impl Workbench {
                 matches!(self.data, WorkResult::HostInventory(_)),
             );
             let body = if matches!(self.host_level, host::HostLevel::Processes(_))
-                && let Some(label) = self.host_filter.label()
+                && let Some(label) = self.host_filter.field("Filter page:", body.width)
             {
                 let [query, rest] =
                     Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
@@ -2920,8 +2930,16 @@ impl Workbench {
             Paragraph::new(format!(" Agenturm / {title}")).style(heading_style()),
             header,
         );
-        let [list, detail] = if body.width >= 96 {
-            Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)]).areas(body)
+        let body = if let Some(field) = self.task_search.field("Filter page:", body.width) {
+            let [query, rest] =
+                Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
+            frame.render_widget(Paragraph::new(field), query);
+            rest
+        } else {
+            body
+        };
+        let [list, detail] = if body.width >= 96 && !options.is_empty() {
+            crate::components::columns(frame, body, Constraint::Percentage(52))
         } else {
             Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(body)
         };
@@ -2973,12 +2991,7 @@ impl Workbench {
                 detail,
             );
         }
-        let keys = if let Some(label) = self.task_search.label() {
-            format!("{label} · {keys}")
-        } else {
-            keys.to_owned()
-        };
-        draw_footer(frame, footer, &keys, pending, status);
+        draw_footer(frame, footer, keys, pending, status);
     }
 }
 
@@ -2997,17 +3010,16 @@ fn note_scroll_limit(rows: usize, area: Rect) -> u16 {
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, keys: &str, pending: bool, status: Option<&str>) {
-    let status = status.map(visible_text).unwrap_or_else(|| {
-        if pending {
-            "Loading…".into()
-        } else {
-            "↑↓ select · q quit".into()
-        }
-    });
+    let status = status.map(visible_text);
+    let notice = match status.as_deref() {
+        Some(message) => Line::styled(message, theme::muted()),
+        None if pending => Line::styled("Loading…", theme::muted()),
+        None => crate::components::legend("↑↓ select · q quit", area),
+    };
     let lines = keys
         .lines()
-        .map(Line::from)
-        .chain([Line::from(status)])
+        .map(|line| crate::components::legend(line, area))
+        .chain([notice])
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(lines).style(theme::footer()), area);
 }
@@ -3074,6 +3086,7 @@ fn anchor_details(
 fn draft_text(
     draft: &Draft,
     labels: &command_center::CatalogLabels,
+    width: u16,
 ) -> (&'static str, Vec<Line<'static>>) {
     match draft {
         Draft::ReviewNote { session, note } => {
@@ -3092,12 +3105,15 @@ fn draft_text(
             ..
         } => {
             let mut lines = vec![
-                Line::from(format!(
-                    "{} Title  {}",
-                    if *editing_note { " " } else { "›" },
-                    visible_text(title)
-                )),
-                Line::from(format!("{} Notes", if *editing_note { "›" } else { " " })),
+                crate::components::field("Title", title, "task title", !*editing_note, width),
+                Line::styled(
+                    if *editing_note {
+                        "› Notes"
+                    } else {
+                        "  Notes"
+                    },
+                    label_style(),
+                ),
             ];
             lines.extend(note.lines().map(|line| Line::from(visible_text(line))));
             (" Saved task", lines)
@@ -3105,7 +3121,7 @@ fn draft_text(
         Draft::Capture { directory, .. } => (
             " Capture Git workspace",
             vec![
-                Line::from(format!("› Directory  {}", visible_text(directory))),
+                crate::components::field("Directory", directory, "repository path", true, width),
                 Line::from("Capture reads the selected Git repository."),
             ],
         ),

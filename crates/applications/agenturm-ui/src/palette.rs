@@ -5,12 +5,12 @@
 //! shell generic and lets the command-center, inspector and workflow lanes add
 //! commands without touching the input loop.
 
-use crate::{panel, selection_style, surface, theme};
+use crate::{selection_style, surface, theme};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -274,12 +274,12 @@ impl Palette {
             width,
             height,
         );
-        frame.render_widget(Clear, popup);
+        crate::components::open_overlay(frame, area, popup);
         let title = match self.kind {
             Some(Kind::Sessions) => " Choose agent session ",
             _ => " Command palette ",
         };
-        let block = panel(title).border_style(theme::foreground(theme::palette().primary));
+        let block = crate::components::dialog(title, popup.width);
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
         let [search, count, list, detail, hint] = Layout::vertical([
@@ -291,19 +291,18 @@ impl Palette {
         ])
         .areas(inner);
 
-        let search_line = if self.query.is_empty() {
-            theme::clip_cells(" Search  type to search…", usize::from(search.width))
-        } else if private_query {
-            theme::clip_cells(" Search  [private reference]", usize::from(search.width))
-        } else {
-            format!(
-                " Search  {}▏",
-                theme::tail_cells(&self.query, usize::from(search.width.saturating_sub(10)))
-            )
-        };
-        frame.render_widget(
-            Paragraph::new(search_line).style(surface(theme::palette().panel)),
+        let redacted = private_query && !self.query.is_empty();
+        crate::components::draw_field(
+            frame,
             search,
+            "Search",
+            if redacted {
+                "[private reference]"
+            } else {
+                &self.query
+            },
+            "type to search…",
+            !redacted,
         );
         let session_count = self
             .entries
@@ -404,14 +403,23 @@ impl Palette {
                 .style(theme::foreground(theme::palette().text)),
             detail,
         );
+        let hints: &[(&str, &str)] = match (self.kind, hint.width) {
+            (_, 0..=35) => &[("Esc", "cancel"), ("Enter", ""), ("↑↓", "")],
+            (Some(Kind::Sessions), _) => &[
+                ("Esc", "cancel"),
+                ("Enter", "apply"),
+                ("↑↓", "browse"),
+                ("F1", "help"),
+            ],
+            _ => &[
+                ("Esc", "cancel"),
+                ("Enter", "run"),
+                ("↑↓", "choose"),
+                ("F1", "help"),
+            ],
+        };
         frame.render_widget(
-            Paragraph::new(match (self.kind, hint.width) {
-                (_, 0..=35) => "Esc cancel · Enter · ↑↓",
-                (Some(Kind::Sessions), _) => "Esc cancel · Enter apply · ↑↓ browse · F1 help",
-                _ => "Esc cancel · Enter run · ↑↓ choose · F1 help",
-            })
-            .style(theme::muted())
-            .centered(),
+            Paragraph::new(crate::components::hints(hint, hints, |_, _| {})).centered(),
             hint,
         );
     }

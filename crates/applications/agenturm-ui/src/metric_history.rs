@@ -689,7 +689,7 @@ impl MetricBrowser {
         let status = status.map(visible_text);
         frame.render_widget(
             Paragraph::new(vec![
-                Line::from(hint).style(label_style()),
+                crate::components::legend(&hint, footer),
                 Line::from(status.unwrap_or_else(|| {
                     if pending || self.pending.is_some() {
                         "Reading pinned metric history…".into()
@@ -702,7 +702,7 @@ impl MetricBrowser {
                         .into()
                     }
                 })),
-                Line::from("B evidence · c copy · x export · q quit").style(label_style()),
+                crate::components::legend("B evidence · c copy · x export · q quit", footer),
             ]),
             footer,
         );
@@ -725,7 +725,7 @@ impl MetricBrowser {
                 self.detail.as_mut().map(|detail| &mut detail.scroll),
             );
         } else if let Some(history) = &mut self.history {
-            let (list, preview) = split(body);
+            let (list, preview) = split(frame, body);
             let page = &mut history.pages.current;
             let items = page.rows.iter().map(|row| {
                 ListItem::new(format!(
@@ -773,19 +773,22 @@ impl MetricBrowser {
             );
         } else {
             let query = if let Some(PendingRead::Search(needle)) = &self.pending {
-                Some(format!("Search catalog · {} …", visible_text(needle)))
+                Some(Line::styled(
+                    format!("Search catalog · {} …", visible_text(needle)),
+                    label_style(),
+                ))
             } else {
-                self.filter.label_with("Search catalog")
+                self.filter.field("Search catalog:", body.width)
             };
             let body = if let Some(label) = query {
                 let [query, rest] =
                     Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
-                frame.render_widget(Paragraph::new(label).style(label_style()), query);
+                frame.render_widget(Paragraph::new(label), query);
                 rest
             } else {
                 body
             };
-            let (list, preview) = split(body);
+            let (list, preview) = split(frame, body);
             let page = &mut self.catalog.current;
             let items = page.rows.iter().map(|row| {
                 ListItem::new(Line::from(vec![
@@ -901,10 +904,9 @@ fn trace_lines(trace: Option<&MetricExemplarTrace>) -> Vec<String> {
     }
 }
 
-fn split(area: Rect) -> (Rect, Option<Rect>) {
+fn split(frame: &mut Frame, area: Rect) -> (Rect, Option<Rect>) {
     if area.width >= 100 {
-        let [list, preview] =
-            Layout::horizontal([Constraint::Percentage(54), Constraint::Min(1)]).areas(area);
+        let [list, preview] = crate::components::columns(frame, area, Constraint::Percentage(54));
         (list, Some(preview))
     } else {
         (area, None)

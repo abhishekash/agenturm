@@ -209,22 +209,20 @@ impl Settings {
             .enumerate()
             .map(|(index, (label, value))| {
                 let selected = index == self.cursor;
-                let caret = if selected && (1..=3).contains(&index) {
-                    "▏"
+                let text_field = (1..=3).contains(&index);
+                let label = format!("{} {label:<21}", if selected { "›" } else { " " });
+                let line = crate::components::field(
+                    &label,
+                    value,
+                    "",
+                    selected && text_field,
+                    body.width.saturating_sub(2),
+                );
+                if selected && !text_field {
+                    line.style(selection_style())
                 } else {
-                    ""
-                };
-                Line::styled(
-                    format!(
-                        "{} {label:<22} {value}{caret}",
-                        if selected { "›" } else { " " }
-                    ),
-                    if selected {
-                        selection_style()
-                    } else {
-                        Style::default()
-                    },
-                )
+                    line
+                }
             })
             .collect::<Vec<_>>();
         frame.render_widget(
@@ -235,12 +233,15 @@ impl Settings {
         );
         frame.render_widget(
             Paragraph::new(vec![
-                Line::from(if self.dirty() {
-                    "Tab fields · Enter change · Ctrl+S save · Esc discard"
-                } else {
-                    "Tab fields · Enter change · Ctrl+S save thresholds"
-                }),
-                Line::from("Del clear field · z snooze/end · Esc inbox"),
+                crate::components::legend(
+                    if self.dirty() {
+                        "Tab fields · Enter change · Ctrl+S save · Esc discard"
+                    } else {
+                        "Tab fields · Enter change · Ctrl+S save thresholds"
+                    },
+                    footer,
+                ),
+                crate::components::legend("Del clear field · z snooze/end · Esc inbox", footer),
                 Line::from(self.notice.or(status).map(visible_text).unwrap_or_else(|| {
                     if pending {
                         "Reading Workflow policy…".into()

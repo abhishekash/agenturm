@@ -10,7 +10,7 @@
 use super::command_center;
 use super::navigation::{Pointer, Target};
 use super::{HistorySelection, HistoryView, RecordedSession, SessionView, age};
-use crate::{MIN_HEIGHT, MIN_WIDTH, label_style, selection_style, theme, visible_text};
+use crate::{MIN_HEIGHT, MIN_WIDTH, label_style, theme, visible_text};
 use ratatui::Frame;
 use ratatui::buffer::CellWidth;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -187,7 +187,8 @@ pub(super) fn draw(
     if !pages.is_empty() {
         pages.push_str("l latest · ");
     }
-    footer_lines.push(Line::from(format!("{pages}{hints}")).style(theme::muted()));
+    let keys = format!("{pages}{hints}");
+    footer_lines.push(crate::components::legend(&keys, footer));
     frame.render_widget(
         Paragraph::new(footer_lines).wrap(Wrap { trim: true }),
         footer,
@@ -242,11 +243,12 @@ pub(super) fn draw_prompts(
         lines.push(Line::styled("Loading this prompt page…", label_style()));
     }
     let hints = navigator.hints_for(area.width);
-    lines.push(Line::from(if browsing {
+    let keys = if browsing {
         format!("Tab sections · {hints}")
     } else {
         hints
-    }));
+    };
+    lines.push(crate::components::legend(&keys, footer));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), footer);
 }
 
@@ -281,7 +283,11 @@ fn draw_header(
                 },
             ),
         ]))
-        .block(Block::default().borders(Borders::BOTTOM)),
+        .block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(theme::foreground(theme::palette().border_subtle)),
+        ),
         head,
     );
 }
@@ -295,11 +301,7 @@ fn draw_tabs(frame: &mut Frame, area: Rect, current: Tab, mut pointer: Option<&m
         .zip(["Over", "Prompt", "Info", "Act", "MCP", "Tools", "Perm"])
     {
         let label = if full { tab.label() } else { compact };
-        let span = if tab == current {
-            Span::styled(format!("[{label}]"), selection_style())
-        } else {
-            Span::styled(label, theme::foreground(theme::palette().text))
-        };
+        let span = crate::components::tab(label, tab == current);
         if let Some(pointer) = pointer.as_deref_mut() {
             pointer.span(area, x, &span, Target::Section(tab));
         }
@@ -335,8 +337,17 @@ mod tests {
             terminal
                 .draw(|frame| draw_tabs(frame, frame.area(), tab, None))
                 .unwrap();
-            let text = terminal.backend().to_string();
-            assert!(text.contains('[') && text.contains(']'), "{text}");
+            let label: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .filter(|cell| cell.modifier.contains(Modifier::UNDERLINED))
+                .map(|cell| cell.symbol())
+                .collect();
+            let expected = ["Over", "Prompt", "Info", "Act", "MCP", "Tools", "Perm"]
+                [Tab::ORDER.iter().position(|t| *t == tab).unwrap()];
+            assert_eq!(label.trim_start_matches('>'), expected);
         }
     }
 }

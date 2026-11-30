@@ -112,17 +112,17 @@ def replay(f, width, height, save_cells, check_fixed):
                 # A following byte in the same PTY read can mean Alt+key, not Esc then key.
                 send("wait", present=[], absent=[])
 
-        def wait(*tokens, absent=()):
+        def wait(*tokens, absent=(), underlined=None):
             try:
-                return send("wait", present=tokens, absent=absent)
+                return send("wait", present=tokens, absent=absent, underlined=underlined)
             except ValueError as error:
                 raise ValueError(f"waiting for {tokens}, excluding {absent}: {error}") from error
 
-        def sample(label, keys, *tokens, absent=(), mode="ordinary"):
+        def sample(label, keys, *tokens, absent=(), mode="ordinary", tab=None):
             for k in keys:
                 key(k)
             try:
-                cells = wait(*tokens, absent=absent)
+                cells = wait(*tokens, absent=absent, underlined=tab)
             except ValueError as error:
                 raise ValueError(f"{width}×{height} {label}: {error}") from error
             require(CANARY not in cells, f"{label}: private argument/result canary visible")
@@ -220,18 +220,18 @@ def replay(f, width, height, save_cells, check_fixed):
         sample("Usage chart", "U", "Input tokens", "7 UTC days")
         sample("Usage list", "v", "COVERAGE", "120")
         roster()
-        sample("Inspector overview", "\r", "[Overview]", "Recorded state")
-        sample("Inspector prompts", "\t", "[Prompts]", "User prompt")
-        sample("Inspector details", "\t", "[Details]", "Session details")
-        sample("Inspector activity", "\t", "[Activity]", "session_discovered")
+        sample("Inspector overview", "\r", "Recorded state", tab="Overview")
+        sample("Inspector prompts", "\t", "User prompt", tab="Prompts")
+        sample("Inspector details", "\t", "Session details", tab="Details")
+        sample("Inspector activity", "\t", "session_discovered", tab="Activity")
         sample(
             "Inspector MCP (no foreign calls)",
             "\t",
-            "[MCP]",
             "No recorded operations",
+            tab="MCP",
             absent=("search_code",),
         )
-        sample("Inspector tools", "\t", "[Tools]", "succeeded")
+        sample("Inspector tools", "\t", "succeeded", tab="Tools")
         # Newest first: change started, retry succeeded, check failed, file operation succeeded.
         # Check the selected result in the expanded view, not a different row on the list.
         for name, outcome in [
@@ -242,14 +242,14 @@ def replay(f, width, height, save_cells, check_fixed):
             sample(
                 name,
                 ["j", "\r"],
-                "[Tools]",
                 "Operation detail",
                 "Observed",
                 outcome,
+                tab="Tools",
                 absent=("Tool / method",),
             )
             key("\x1b")
-            wait("[Tools]", "Tool / method")  # wide layouts also retain a detail preview
+            wait("Tool / method", underlined="Tools")  # wide layouts also retain a detail preview
         sample("Permission timeline", "\t", "Permission history", "Allowed now: unknown", "Execution failed")
         sample("Permission event", "\r", "Permission event", "metadata only")
         key("\x1b")
@@ -274,7 +274,7 @@ def replay(f, width, height, save_cells, check_fixed):
         sample("Original prompt", "z", "Inspect the checkout screenshot", mode="source-reader")
         key("\x1b")
         roster()
-        sample("Workspace overview", "g", "┌Overview", "Tool observations")
+        sample("Workspace overview", "g", " Overview ", "Tool observations")
         key("\x1b")
         roster()
         sample("Metrics from session", "K", "OTLP series", "checkout.latency")
@@ -285,7 +285,7 @@ def replay(f, width, height, save_cells, check_fixed):
         roster()
         sample("Unlinked session traces", "t", "No trace evidence explicitly linked")
         roster()
-        sample("Session review", "\x12", "┌Review", "Check")
+        sample("Session review", "\x12", " Review ", "Check")
         sample("Turn chooser", "T", "Turns on this page")
         sample("Turn activity", "\r", "Turn activity", "Turn owner")
         roster()

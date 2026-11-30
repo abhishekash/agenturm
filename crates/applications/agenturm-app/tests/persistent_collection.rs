@@ -100,6 +100,28 @@ impl Drop for Fixture {
     }
 }
 
+// Ignore rendition changes between adjacent glyphs, but never concatenate
+// text across a cursor movement. This test watches the populated native row.
+fn without_rendition(output: &[u8]) -> Vec<u8> {
+    let mut text = Vec::with_capacity(output.len());
+    let mut rest = output;
+    while let Some((&byte, tail)) = rest.split_first() {
+        if let Some(parameters) = rest.strip_prefix(b"\x1b[") {
+            let n = parameters
+                .iter()
+                .take_while(|b| matches!(b, b'0'..=b'9' | b';' | b':'))
+                .count();
+            if parameters.get(n) == Some(&b'm') {
+                rest = &parameters[n + 1..];
+                continue;
+            }
+        }
+        text.push(byte);
+        rest = tail;
+    }
+    text
+}
+
 struct Cockpit {
     process: Daemon,
     terminal: fs::File,
@@ -162,8 +184,7 @@ impl Cockpit {
     fn wait_for(&mut self, needle: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut buffer = [0; 4096];
-        while !self
-            .output
+        while !without_rendition(&self.output)
             .windows(needle.len())
             .any(|window| window == needle.as_bytes())
         {

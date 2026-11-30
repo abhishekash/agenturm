@@ -779,7 +779,7 @@ mod observability_demo {
             18,
         );
         cockpit.wait(
-            &["Agenturm command center", "[1 Agents]", "Invoice rounding"],
+            &["Agenturm command center", "1 Agents", "Invoice rounding"],
             &["Needs you"],
         );
         cockpit.key(":");

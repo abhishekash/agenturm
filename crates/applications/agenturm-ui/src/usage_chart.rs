@@ -479,7 +479,7 @@ impl UsageChart {
         } else {
             "v chart   s combined / native / spans / traces / logs   t tokens   n totals"
         };
-        rows.push(Line::from(controls).style(label_style()));
+        rows.push(crate::components::legend(controls, block.inner(area)));
         frame.render_widget(Paragraph::new(rows).block(block), area);
     }
 
@@ -504,8 +504,10 @@ impl UsageChart {
             .max("Unreported".len());
         let max_bar = width.saturating_sub(digits + 18).min(56);
         let mode = self.mode.label();
-        let mut rows =
-            vec![Line::from(format!("{}  ·  {mode}", self.label(currency))).style(label_style())];
+        let mut rows = vec![Line::from(vec![
+            Span::styled(self.label(currency), crate::heading_style()),
+            Span::styled(format!("  ·  {mode}"), label_style()),
+        ])];
         rows.extend(
             wrap_display_width(&visible_text(&self.data.scope), width)
                 .into_iter()
@@ -533,16 +535,14 @@ impl UsageChart {
             } else {
                 " "
             };
-            rows.push(
-                Line::from(vec![
-                    Span::raw(format!(
-                        "{}{}{} {:>digits$}  ",
-                        self.data.dates[index], today, marker, amount
-                    )),
-                    Span::styled(bar, label_style()),
-                ])
-                .style(theme::row(index)),
-            );
+            rows.push(Line::from(vec![
+                Span::styled(
+                    format!("{}{}{} ", self.data.dates[index], today, marker),
+                    label_style(),
+                ),
+                Span::raw(format!("{amount:>digits$}  ")),
+                Span::styled(bar, theme::foreground(theme::palette().primary)),
+            ]));
         }
         rows.push(Line::from(""));
         let coverage = match (
@@ -567,7 +567,7 @@ impl UsageChart {
         } else {
             "v list   s combined / native / spans / traces / logs   t tokens   n totals"
         };
-        rows.push(Line::from(controls).style(label_style()));
+        rows.push(crate::components::legend(controls, block.inner(area)));
         frame.render_widget(Paragraph::new(rows).block(block), area);
     }
 }
@@ -783,6 +783,7 @@ mod tests {
             let screen = render(&mut terminal, &chart);
             assert!(screen.contains("Native usage reports"));
             assert!(screen.contains("2026-11-06            0"));
+            crate::visual_fixture::capture("usage-native", terminal.backend().buffer());
             assert!(chart.key(KeyCode::Char('t')));
             let screen = render(&mut terminal, &chart);
             assert!(screen.contains("Output tokens"));

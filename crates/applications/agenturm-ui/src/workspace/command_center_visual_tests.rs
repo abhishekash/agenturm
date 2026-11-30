@@ -5,9 +5,9 @@
 //! scripts/render_rust_command_center.py renders those cells for visual review.
 
 use super::*;
+use crate::visual_fixture::capture;
 use agenturm_kernel::{FileChange, Observation, ObservationIdentity, ObservationKind};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
-use serde_json::{Value, json};
 
 fn task(id: &str, title: &str, state: &str, project: &str, minutes: u64) -> RecordedSession {
     let now = SystemTime::now()
@@ -507,63 +507,6 @@ fn glyph_lines(buffer: &Buffer) -> Vec<String> {
         .collect()
 }
 
-fn color(color: Color) -> Value {
-    match color {
-        Color::Reset => Value::Null,
-        Color::Rgb(r, g, b) => json!([r, g, b]),
-        Color::Indexed(index) => json!({"indexed": index}),
-        other => json!(format!("{other:?}")),
-    }
-}
-
-fn capture(name: &str, buffer: &Buffer) {
-    let Some(directory) = std::env::var_os("AGENTURM_UI_CAPTURE_DIR") else {
-        return;
-    };
-    let directory = std::path::Path::new(&directory);
-    std::fs::create_dir_all(directory).unwrap();
-    let cells = buffer
-        .content()
-        .iter()
-        .map(|cell| {
-            json!({
-                "symbol": cell.symbol(),
-                "fg": color(cell.fg),
-                "bg": color(cell.bg),
-                "bold": cell.modifier.contains(Modifier::BOLD),
-                "reverse": cell.modifier.contains(Modifier::REVERSED),
-                "underline": cell.modifier.contains(Modifier::UNDERLINED),
-            })
-        })
-        .collect::<Vec<_>>();
-    let profile = if colors() { "color" } else { "no-color" };
-    let appearance =
-        std::env::var("AGENTURM_UI_CAPTURE_THEME").unwrap_or_else(|_| "Observation".into());
-    let suffix = if appearance == "Observation" {
-        String::new()
-    } else {
-        format!("-{}", appearance.to_ascii_lowercase())
-    };
-    let path = directory.join(format!(
-        "{name}-{}x{}-{profile}{suffix}.json",
-        buffer.area.width, buffer.area.height
-    ));
-    std::fs::write(
-        path,
-        serde_json::to_vec_pretty(&json!({
-            "name": name,
-            "profile": profile,
-            "theme": appearance,
-            "width": buffer.area.width,
-            "height": buffer.area.height,
-            "cells": cells,
-            "text": lines(buffer).join("\n"),
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-}
-
 #[test]
 fn last_state_keeps_requests_and_lifecycle_separate_from_tool_results() {
     let mut catalog = attention_fixture(AttentionVariant::Base).catalog;
@@ -598,20 +541,20 @@ fn last_state_keeps_requests_and_lifecycle_separate_from_tool_results() {
             "Completed",
             "Last reported: Completed  ·  Pilot",
         ),
-        (Some("completed"), true, false, "Ready", "Ready  ·  Pilot"),
-        (Some("failed"), false, false, "Failed", "Failed  ·  Pilot"),
+        (Some("completed"), true, false, "◇ Ready", "Ready  ·  Pilot"),
+        (Some("failed"), false, false, "× Failed", "Failed  ·  Pilot"),
         (
             Some("interrupted"),
             false,
             false,
-            "Interrupt",
+            "× Interrupt",
             "Interrupt  ·  Pilot",
         ),
         (
             Some("completed"),
             false,
             true,
-            "Approval",
+            "! Approval",
             "Approval  ·  Pilot",
         ),
     ] {
@@ -629,7 +572,7 @@ fn last_state_keeps_requests_and_lifecycle_separate_from_tool_results() {
             .0
             .cell_width();
         let y = rows.iter().position(|line| line.contains('›')).unwrap() as u16;
-        let value: String = (x..x + 10).map(|x| buffer[(x, y)].symbol()).collect();
+        let value: String = (x..x + 11).map(|x| buffer[(x, y)].symbol()).collect();
         assert_eq!(value.trim(), cell, "{rows:?}");
         assert!(
             rows.iter()
@@ -654,6 +597,103 @@ fn last_state_keeps_requests_and_lifecycle_separate_from_tool_results() {
             "{split:?}"
         );
     }
+}
+
+#[test]
+fn palette_repaints_without_moving_the_underlying_task_through_resize() {
+    let mut agents = fixture();
+    let identity = session_key(agents.current().unwrap());
+    let mut menu = crate::palette::Palette::default();
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let paint = |term: &mut Terminal<TestBackend>,
+                 agents: &mut AgentList,
+                 menu: &crate::palette::Palette| {
+        term.draw(|frame| {
+            frame.render_widget(
+                Block::default().style(surface(theme::palette().canvas)),
+                frame.area(),
+            );
+            draw_agents(frame, agents, false, None);
+            menu.draw(frame);
+        })
+        .unwrap();
+    };
+    paint(&mut term, &mut agents, &menu);
+    let baseline = term.backend().buffer().clone();
+    menu.open_commands(vec![
+        crate::palette::Entry::command(
+            "sessions",
+            "Session history",
+            "Browse recorded sessions.",
+            "History",
+        ),
+        crate::palette::Entry::command(
+            "prompts",
+            "Prompt history",
+            "Read the selected session’s prompts.",
+            "History",
+        ),
+        crate::palette::Entry::unavailable(
+            "source",
+            "Open source",
+            "No source selected.",
+            "Evidence",
+        ),
+    ]);
+    for (width, height) in [(80, 24), (120, 24), (60, 18), (80, 24)] {
+        term.backend_mut().resize(width, height);
+        term.resize(Rect::new(0, 0, width, height)).unwrap();
+        paint(&mut term, &mut agents, &menu);
+        let buf = term.backend().buffer();
+        assert!(
+            glyph_lines(buf)
+                .iter()
+                .any(|l| l.contains("▏type to search"))
+        );
+        assert_eq!(menu.selected().unwrap().key, "sessions");
+        assert!(
+            !buf.content()
+                .chunks(usize::from(width))
+                .next_back()
+                .unwrap()
+                .iter()
+                .any(|cell| cell.modifier.contains(Modifier::BOLD)),
+            "inactive roster shortcuts must not compete with the chooser"
+        );
+        capture("commands", buf);
+    }
+    for (query, label) in [("hist", "commands-edited"), ("zzz", "commands-empty")] {
+        for ch in query.chars() {
+            menu.key(plain_code(KeyCode::Char(ch)));
+        }
+        paint(&mut term, &mut agents, &menu);
+        let buf = term.backend().buffer();
+        assert!(
+            glyph_lines(buf)
+                .iter()
+                .any(|l| l.contains(&format!("{query}▏")))
+        );
+        if label == "commands-empty" {
+            assert!(glyph_lines(buf).iter().any(|l| l.contains("No matches")));
+        }
+        capture(label, buf);
+    }
+    menu.key(plain_code(KeyCode::Esc));
+    paint(&mut term, &mut agents, &menu);
+    // A terminal never paints the trailing cell of a wide glyph. TestBackend
+    // can retain its old style there; compare the cells a person actually sees.
+    for y in 0..baseline.area.height {
+        let mut x = 0;
+        while x < baseline.area.width {
+            assert_eq!(
+                term.backend().buffer()[(x, y)],
+                baseline[(x, y)],
+                "stale cell at {x},{y}"
+            );
+            x += baseline[(x, y)].symbol().cell_width().max(1);
+        }
+    }
+    assert_eq!(session_key(agents.current().unwrap()), identity);
 }
 
 #[test]
@@ -734,6 +774,38 @@ fn command_center_pinned_frames_keep_tasks_and_controls_readable() {
                 "selection remains visible without color"
             );
         }
+        let find = |y: u16, label: &str| -> u16 {
+            glyph_lines(&buffer)[usize::from(y)]
+                .split_once(label)
+                .unwrap()
+                .0
+                .cell_width()
+        };
+        let nav = &buffer[(find(1, "1 Agents"), 1)];
+        let filter = &buffer[(find(3, "[All"), 3)];
+        assert!(nav.modifier.contains(Modifier::BOLD | Modifier::UNDERLINED));
+        assert!(
+            !filter
+                .modifier
+                .intersects(Modifier::UNDERLINED | Modifier::REVERSED)
+        );
+        if colors() {
+            assert_ne!(filter.bg, theme::palette().cursor);
+        }
+        for y in 5..height - 2 {
+            let seams = (0..width)
+                .filter(|&x| buffer[(x, y)].symbol() == "│")
+                .count();
+            assert_eq!(
+                seams,
+                usize::from(width >= 120),
+                "only the preview owns a seam: row {y}"
+            );
+        }
+        let foot = height - 1;
+        let enter = find(foot, "Enter inspect");
+        assert!(buffer[(enter, foot)].modifier.contains(Modifier::BOLD));
+        assert!(!buffer[(enter + 6, foot)].modifier.contains(Modifier::BOLD));
         capture("tasks", &buffer);
     }
 }
@@ -1342,6 +1414,8 @@ fn command_center_pinned_frames_keep_home_readable() {
         if colors() {
             assert_eq!(buffer[(0, 2)].bg, theme::palette().cursor);
             assert_eq!(buffer[(right - 1, 3)].bg, theme::palette().cursor);
+            assert!(buffer[(2, 2)].modifier.contains(Modifier::BOLD));
+            assert!(!buffer[(2, 3)].modifier.contains(Modifier::BOLD));
             assert_ne!(buffer[(0, 4)].bg, buffer[(0, 2)].bg);
         } else {
             assert!(
@@ -1566,7 +1640,7 @@ fn command_center_navigation_is_one_row_and_preserves_task_screen_budget() {
         let rendered = lines(&render(&mut agents, width, height, false, None));
         let navigation = &rendered[1];
         assert!(
-            navigation.contains("[1 Agents]")
+            navigation.contains("1 Agents")
                 && navigation.contains("2 Activity")
                 && navigation.contains("3 MCP"),
             "primary navigation remains discoverable at {width}×{height}: {navigation}"
@@ -1669,7 +1743,7 @@ fn command_center_pinned_frames_preserve_unicode_graphemes_when_filtered() {
         }
         assert_eq!(session_key(agents.current().unwrap()), selected);
         assert!(
-            lines(&buffer).join("\n").contains("/ Cafe"),
+            lines(&buffer).join("\n").contains("/  Cafe"),
             "active search stays visible at every width"
         );
         capture("unicode-search", &buffer);

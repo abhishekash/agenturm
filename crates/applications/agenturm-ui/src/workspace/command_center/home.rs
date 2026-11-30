@@ -2,7 +2,7 @@
 use super::{HomeRow, HomeSections, RequestCoverage, fallback_name, project, request_label};
 use crate::workspace::navigation::{Pointer, Target};
 use crate::workspace::{AgentList, Frame, RequestEntry, age};
-use crate::{selection_style, surface, theme, visible_text};
+use crate::{surface, theme, visible_text};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
@@ -96,36 +96,23 @@ pub(in crate::workspace) fn draw(
         full.width
     };
     let list = Rect::new(body.x, body.y, list_width, body.height);
-    let controls = if sections.rows().next().is_some() {
-        " ↑↓ move  Enter inspect  "
+    let full_strip = [
+        ("↑↓", "move"),
+        ("Enter", "inspect"),
+        (":", "palette"),
+        ("?", "help"),
+    ];
+    let hints = if sections.rows().next().is_some() {
+        &full_strip[..]
     } else {
-        " "
+        &full_strip[2..]
     };
-    let palette_hint = Span::raw(": palette");
-    let help_hint = Span::raw("? help");
-    let palette_x = footer.x + controls.width() as u16;
-    pointer.span(
-        footer,
-        palette_x,
-        &palette_hint,
-        Target::Key(crate::KeyCode::Char(':')),
-    );
-    pointer.span(
-        footer,
-        palette_x + palette_hint.width() as u16 + 2,
-        &help_hint,
-        Target::Key(crate::KeyCode::F(1)),
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::raw(controls),
-            palette_hint,
-            Span::raw("  "),
-            help_hint,
-        ]))
-        .style(theme::footer()),
-        footer,
-    );
+    let strip = crate::components::hints(footer, hints, |i, hit| match hints[i].0 {
+        ":" => pointer.add(hit, Target::Key(crate::KeyCode::Char(':'))),
+        "?" => pointer.add(hit, Target::Key(crate::KeyCode::F(1))),
+        _ => {}
+    });
+    frame.render_widget(Paragraph::new(strip).style(theme::footer()), footer);
 
     let coverage = match sections.request_coverage {
         RequestCoverage::Checking => Some("Checking requests"),
@@ -233,11 +220,7 @@ pub(in crate::workspace) fn draw(
             .and_then(|&(_, row)| Entry::new(agents, row))
     {
         let divider = Rect::new(list.right(), body.y, 1, body.height);
-        frame.render_widget(
-            Paragraph::new(vec![Line::from("│"); usize::from(divider.height)])
-                .style(theme::foreground(palette.border_subtle)),
-            divider,
-        );
+        crate::components::seam(frame, divider);
         let preview = Rect::new(
             divider.right() + 1,
             body.y,
@@ -392,7 +375,7 @@ fn metadata(entry: &Entry<'_>, width: usize) -> String {
 
 fn draw_entry(frame: &mut Frame, area: Rect, entry: &Entry<'_>, focused: bool) {
     let style = if focused {
-        selection_style()
+        crate::components::rich_selection()
     } else {
         Style::default()
     };

@@ -888,7 +888,10 @@ fn filter_lines(agents: &AgentList, area: Rect, pointer: &mut Pointer) -> [Line<
 
 fn control(label: &str, active: bool) -> Span<'static> {
     if active {
-        Span::styled(format!("[{label}]"), selection_style())
+        Span::styled(
+            format!("[{label}]"),
+            theme::foreground(theme::palette().text).add_modifier(Modifier::BOLD),
+        )
     } else {
         Span::styled(label.to_owned(), theme::foreground(theme::palette().text))
     }
@@ -1120,27 +1123,12 @@ fn draw_with_window(
     .areas(area);
     let [identity, appearance] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(17)]).areas(brand);
-    frame.render_widget(
-        Paragraph::new("F2 Themes  ? Help")
-            .right_aligned()
-            .style(theme::muted()),
-        appearance,
-    );
     frame.render_widget(Paragraph::new(brand_line(" command center")), identity);
-    let theme_link = Span::styled("F2 Themes", theme::muted());
-    let help_link = Span::styled("? Help", theme::muted());
-    pointer.span(
-        appearance,
-        appearance.right() - 17,
-        &theme_link,
-        Target::Key(KeyCode::F(2)),
-    );
-    pointer.span(
-        appearance,
-        appearance.right() - 6,
-        &help_link,
-        Target::Key(KeyCode::F(1)),
-    );
+    let links = [("F2", "Themes"), ("?", "Help")];
+    let strip = crate::components::hints(appearance, &links, |i, hit| {
+        pointer.add(hit, Target::Key(KeyCode::F(if i == 0 { 2 } else { 1 })));
+    });
+    frame.render_widget(Paragraph::new(strip), appearance);
     navigation::view_bar(frame, navigation, Destination::Agents, pointer);
     frame.render_widget(
         Paragraph::new(Vec::from(filter_lines(agents, filters, pointer)))
@@ -1165,12 +1153,13 @@ fn draw_with_window(
         .as_ref()
         .map(|catalog| catalog.sessions.as_slice());
     let (roster_area, detail_area) = if show_task_detail {
-        let [roster, _, detail] = Layout::horizontal([
+        let [roster, divider, detail] = Layout::horizontal([
             Constraint::Fill(2),
             Constraint::Length(1),
             Constraint::Fill(1),
         ])
         .areas(body);
+        crate::components::seam(frame, divider);
         (roster, Some(detail))
     } else {
         (body, None)
@@ -1198,40 +1187,44 @@ fn draw_with_window(
     roster_title.push(' ');
     let matches = agents.roster.counts.filters[agents.filter as usize];
     let folded = matches.saturating_sub(agents.visible.len());
-    let roster_panel = contour(&roster_title).title_bottom(Line::styled(
-        if agents.editing || !agents.search.is_empty() {
-            format!(
-                " / {}{} · {} shown{} ",
-                visible_text(&agents.search),
-                if agents.editing { "▏" } else { "" },
-                agents.visible.len(),
-                if folded == 0 {
-                    String::new()
-                } else {
-                    format!(" · {folded} folded")
-                },
-            )
-        } else if folded > 0 {
-            format!(
-                " {} shown · {folded} folded · recorded states ",
-                agents.visible.len()
-            )
-        } else {
-            format!(
-                " {} shown{} · recorded states ",
-                agents.visible.len(),
-                if has_more { " · more available" } else { "" }
-            )
-        },
-        theme::muted(),
-    ));
+    let roster_panel = panel(roster_title);
     let table_area = roster_panel.inner(roster_area);
     frame.render_widget(roster_panel, roster_area);
+    let summary = Rect::new(table_area.x, roster_area.bottom() - 1, table_area.width, 1);
+    let folded_note = if folded == 0 {
+        String::new()
+    } else {
+        format!(" · {folded} folded")
+    };
+    let shown = format!("{} shown{folded_note}", agents.visible.len());
+    if agents.editing || !agents.search.is_empty() {
+        let count_width = shown.cell_width().saturating_add(2).min(summary.width);
+        let [input, count] =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Length(count_width)])
+                .areas(summary);
+        crate::components::draw_field(
+            frame,
+            input,
+            "/",
+            &agents.search,
+            "Search sessions",
+            agents.editing,
+        );
+        frame.render_widget(
+            Paragraph::new(shown).right_aligned().style(theme::muted()),
+            count,
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(format!("{shown} · recorded states")).style(theme::muted()),
+            summary,
+        );
+    }
     let show_provider = mixed_providers;
     // In a narrow mixed-provider list, identity wins over recency. The exact
     // update time remains available in the task inspector.
     let show_updated = !mixed_providers || table_area.width >= 72;
-    let fixed_width = 13 + if show_provider { 11 } else { 0 } + if show_updated { 9 } else { 0 };
+    let fixed_width = 14 + if show_provider { 11 } else { 0 } + if show_updated { 9 } else { 0 };
     let task_width = table_area.width.saturating_sub(fixed_width);
     let roster = &agents.roster;
     let selected_display = if agents.show_more_selected && has_more {
@@ -1242,12 +1235,12 @@ fn draw_with_window(
             .selected()
             .and_then(|i| roster.task_rows.get(i).copied())
     };
-    // The one-line column header has a one-line bottom margin.
+    // The single header row is also the origin for pointer targets.
     let range = window(
         roster,
         agents.display_offset,
         selected_display.filter(|_| !agents.wheel_scrolling),
-        table_area.height.saturating_sub(2),
+        table_area.height.saturating_sub(1),
     );
     let start = range.start;
     let row_limit = range.end;
@@ -1297,7 +1290,7 @@ fn draw_with_window(
         widths.push(Constraint::Length(10));
         headings.push("Agent");
     }
-    widths.push(Constraint::Length(10));
+    widths.push(Constraint::Length(11));
     headings.push("Last state");
     if show_updated {
         widths.push(Constraint::Length(8));
@@ -1305,20 +1298,24 @@ fn draw_with_window(
     }
     frame.render_stateful_widget(
         Table::new(rows, widths)
-            .header(Row::new(headings).style(theme::muted()).bottom_margin(1))
+            .header(Row::new(headings).style(theme::muted()))
             .column_spacing(1)
             .highlight_spacing(if selected_display.is_some() {
                 HighlightSpacing::Always
             } else {
                 HighlightSpacing::Never
             })
-            .highlight_symbol("› ")
-            .row_highlight_style(selection_style()),
+            .highlight_symbol(if agents.editing { "· " } else { "› " })
+            .row_highlight_style(if agents.editing {
+                theme::muted()
+            } else {
+                crate::components::rich_selection()
+            }),
         table_area,
         &mut selection,
     );
     agents.display_offset = start + selection.offset();
-    let mut y = table_area.y + 2;
+    let mut y = table_area.y + 1;
     for display in &roster.rows[agents.display_offset..row_limit] {
         let height = display.height().min(table_area.bottom().saturating_sub(y));
         if height == 0 {
@@ -1359,8 +1356,18 @@ fn draw_with_window(
         Some(_) => "No sessions match these filters on this page · a reset",
     });
     if let Some(empty) = empty_state {
+        let (subject, explanation) = empty.split_once(" · ").unwrap_or((empty, ""));
+        let title_style = if sessions.is_none() && !pending {
+            theme::foreground(theme::palette().error).add_modifier(Modifier::BOLD)
+        } else {
+            heading_style()
+        };
         frame.render_widget(
-            Paragraph::new(empty).wrap(Wrap { trim: false }),
+            Paragraph::new(vec![
+                Line::styled(subject, title_style),
+                Line::styled(explanation, theme::muted()),
+            ])
+            .wrap(Wrap { trim: false }),
             Rect::new(
                 table_area.x + 1,
                 table_area.y + 2,
@@ -1447,35 +1454,43 @@ fn draw_with_window(
             roster_cell(&brief, area.width.saturating_sub(13))
         )
     });
-    let hints = if agents.editing {
-        "Enter / Esc keep search   Backspace edit"
+    let hints: &[(&str, &str)] = if agents.editing {
+        &[("Enter / Esc", "keep search"), ("Backspace", "edit")]
     } else if agents
         .current()
         .and_then(super::locatable_request)
         .is_some()
     {
-        "Enter inspect   L locate terminal   / search   ? help"
+        &[
+            ("Enter", "inspect"),
+            ("L", "locate terminal"),
+            ("/", "search"),
+            ("?", "help"),
+        ]
     } else if !agents.search.is_empty() {
-        "Enter inspect   / edit   Esc clear search   a reset all"
-    } else if area.width >= 80 {
-        "↑↓ select   Enter inspect   / search   Tab filter   : commands   ? help"
+        &[
+            ("Enter", "inspect"),
+            ("/", "edit"),
+            ("Esc", "clear search"),
+            ("a", "reset all"),
+        ]
     } else {
-        "↑↓ select  Enter inspect  / search  Tab filter  ? help"
+        &[
+            ("↑↓", "select"),
+            ("Enter", "inspect"),
+            ("/", "search"),
+            ("Tab", "filter"),
+            (":", "commands"),
+            ("?", "help"),
+        ]
     };
     frame.render_widget(
         Paragraph::new(vec![
             Line::styled(roster_cell(&status_line, area.width), theme::muted()),
-            Line::from(hints),
+            crate::components::hints(footer, hints, |_, _| {}),
         ]),
         footer,
     );
-}
-
-/// One contour per region. There is deliberately no outer application frame.
-fn contour(title: &str) -> Block<'_> {
-    panel(title)
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .title_style(theme::muted())
 }
 
 fn task_row(
@@ -1509,7 +1524,7 @@ fn task_row(
     let text = format!("{indent}{marker} {primary}");
     let mut title = vec![Line::styled(
         roster_cell(&text, task_width),
-        theme::foreground(theme::palette().text),
+        heading_style(),
     )];
     let attention = attention_context(row);
     let outcome = if attention.is_none() && show_roster_outcome(row) {
@@ -1536,17 +1551,29 @@ fn task_row(
         cells.push(Text::styled(roster_cell(provider(row), 10), theme::muted()));
     }
     cells.push(match status(row) {
-        RosterStatus::Badge(label @ ("Ready" | "Inactive")) | RosterStatus::LastReported(label) => {
-            Text::styled(label, theme::muted())
+        RosterStatus::Badge(label) => {
+            let mark = match label {
+                "Approval" | "Input" | "Request" | "Blocked" | "Waiting" => "!",
+                "Failed" | "Interrupt" => "×",
+                "Working" => "●",
+                "Ready" => "◇",
+                _ => "·",
+            };
+            let style = if matches!(label, "Ready" | "Inactive") {
+                theme::muted()
+            } else {
+                status_style(row)
+            };
+            Text::styled(format!("{mark} {label}"), style)
         }
-        RosterStatus::Badge(label) => Text::styled(label, status_style(row)),
-        RosterStatus::NoSummary => Text::styled("—", theme::muted()),
+        RosterStatus::LastReported(label) => Text::styled(format!("  {label}"), theme::muted()),
+        RosterStatus::NoSummary => Text::styled("  —", theme::muted()),
     });
     if show_updated {
-        cells.push(Text::styled(
-            roster_cell(&age(row.updated_at_unix_ns), 8),
-            theme::muted(),
-        ));
+        cells.push(
+            Text::styled(roster_cell(&age(row.updated_at_unix_ns), 8), theme::muted())
+                .right_aligned(),
+        );
     }
     Row::new(cells)
         .height(height)
@@ -1616,7 +1643,7 @@ fn draw_task_detail(
         return;
     };
 
-    let block = contour(" Selected task ");
+    let block = panel(" Selected task ");
     let inner = block.inner(area).inner(ratatui::layout::Margin::new(1, 0));
     frame.render_widget(block, area);
     let [summary, actions] =
@@ -1714,10 +1741,7 @@ fn draw_task_detail(
 
 fn action_hint(key: &str, label: &str) -> Line<'static> {
     Line::from(vec![
-        Span::styled(
-            format!("{key:<7}"),
-            theme::foreground(theme::palette().text).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(label.to_owned(), theme::muted()),
+        Span::styled(format!("{key:<7}"), crate::components::key()),
+        Span::styled(label.to_owned(), theme::foreground(theme::palette().text)),
     ])
 }
