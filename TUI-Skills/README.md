@@ -14,8 +14,8 @@ Then enter:
 
 ```text
 /skill:agent-terminal-design Review our session picker. While I type in A,
-B requests approval and C streams logs. Show where each key goes at 80×24,
-identify the first failure, and give me a regression test.
+B requests approval and C streams logs. At 80×24, which session receives
+my draft? Show the evidence, or tell me what would verify it.
 ```
 
 For another Agent Skills-compatible tool, load or copy the entire `agent-terminal-design/` directory into its configured skills location; keep `references/` beside `SKILL.md`. No global installation is performed by this collection.

@@ -11,17 +11,17 @@
 </code></pre>
 <p>Then enter:</p>
 <pre tabindex="0"><code class="language-text">/skill:agent-terminal-design Review our session picker. While I type in A,
-B requests approval and C streams logs. Show where each key goes at 80×24,
-identify the first failure, and give me a regression test.
+B requests approval and C streams logs. At 80×24, which session receives
+my draft? Show the evidence, or tell me what would verify it.
 </code></pre>
 <p>For another Agent Skills-compatible tool, load or copy the entire <code>agent-terminal-design/</code> directory into its configured skills location; keep <code>references/</code> beside <code>SKILL.md</code>. No global installation is performed by this collection.</p>
 <p><strong>Contents:</strong> the skill gives the workflow; the <a href="#example">worked design</a> shows screens and key routing; the <a href="#tests">field tests</a> exercise behavior; the <a href="#sources">project notes</a> link design choices to ten upstream projects.</p></section><section id="workflow" aria-labelledby="workflow-title"><h2 id="workflow-title">Design a terminal for supervising coding agents</h2>
 <p>A developer is composing a message in session A. Session B asks for permission. Session C prints a thousand lines. Design the interaction so the developer can <strong>finish the sentence in A, inspect B, and get back to A</strong>. If the UI cannot do that reliably, another panel or a brighter badge will not help.</p>
 <h3>Start with one real task</h3>
 <ol>
-<li>Inspect the current screen, keybindings, session identity, event sources, and who owns actions. Trace one journey from noticing a request through returning to prior work. Name the operator, target, decision, and cost of a mistake. Do not start with a framework or color palette.</li>
+<li>Inspect the current screen, keybindings, session identity, event sources, and who owns actions. Trace the journey in the prompt, from the operator’s first action to a visible outcome. Name the operator, target, decision, and cost of a mistake. Do not start with a framework or color palette.</li>
 <li>Determine what the product can <strong>observe</strong>, <strong>open</strong>, and <strong>change</strong>. In a read-only viewer, offer <em>Inspect</em> or <em>Open original session</em>, never a decorative <em>Approve</em>. A local UI does not imply local model inference, ownership of child processes, or permission to change a worktree.</li>
-<li>Choose the output for the request. <strong>Design:</strong> show the smallest viable layout and its interaction contract. <strong>Implement:</strong> change the existing input, state, and rendering owners; add the tests this flow needs. <strong>Review:</strong> reproduce a failure and give the smallest repair and regression test. Do not build a new app to review an existing one.</li>
+<li>Choose the output for the request. <strong>Design:</strong> show the smallest viable layout and its interaction contract. <strong>Implement:</strong> change the existing input, state, and rendering owners; add the tests this flow needs. <strong>Review:</strong> exercise the highest-risk interaction the user asked about, within the capabilities of the existing product.</li>
 </ol>
 <h3>Make four decisions before drawing</h3>
 <div class="scroll" role="region" aria-label="Scrollable comparison table" tabindex="0"><table>
@@ -64,10 +64,17 @@ identify the first failure, and give me a regression test.
 <li><strong>Design the way back.</strong> On return, restore the prior filter, selected ID, draft, and scroll anchor where supported. If the target vanished, explain why; do not attach to the next row. Distinguish <em>Reattach live process</em>, <em>Resume conversation</em>, <em>View history</em>, and <em>Start new run</em>. Offer only the options backed by the current runtime. Search history by task or repo, not just provider; preview the workspace before opening a result.</li>
 </ul>
 <h3>Deliver and verify</h3>
-<p>For a design or implementation, leave (1) a compact screen and its wide-screen change, (2) a mode/key map including back, (3) state → evidence → permitted action for the focal task, and (4) acceptance results. For a review, lead with the most consequential observed failure: <strong>reproduction → expected vs. actual → impact → repair → retest</strong>. Label checks <em>observed</em>, <em>failed</em>, <em>not run</em>, or <em>not applicable</em>; do not pass a behavior from a screenshot alone.</p>
+<p>For a design or implementation, leave (1) a compact screen and its wide-screen change, (2) a mode/key map including back, (3) state → evidence → permitted action for the focal task, and (4) acceptance results. For a review, report the outcome the evidence supports:</p>
 <ul>
-<li>Use the <a href="#example">worked design</a> for a cell layout, a focus map, a recovery decision, and an example review finding. Adapt the choices; do not copy its keys over established bindings.</li>
-<li>Run the <a href="#tests">field tests</a> against a disposable workspace or a prototype with synthetic sessions. Start with test 1; select the remaining tests based on the feature. Treat wrong-target input or an unverified approval as a release blocker.</li>
+<li><strong>Failed:</strong> Give the shortest reproduction, expected vs. actual behavior, impact, and a regression check for the smallest repair.</li>
+<li><strong>Passed:</strong> Name the tested interaction, the boundary where you observed it, and the result. “Only A’s input recorder received the draft” is stronger than “focus looked right.” If all relevant checks pass, stop there.</li>
+<li>
+<p><strong>Not run:</strong> Say what is visible, what remains unknown, and what would settle it. A screenshot can show A’s focus marker; it cannot show which session received a key. Use <strong>not applicable</strong> for a capability the product intentionally does not offer.</p>
+</li>
+<li>
+<p>Use the <a href="#example">worked design</a> for a cell layout, a focus map, a recovery decision, and an example review finding. Adapt the choices; do not copy its keys over established bindings.</p>
+</li>
+<li>Choose the field test by the question: <a href="#1-three-session-interruption-drill">key routing or approvals</a>, <a href="#2-small-colorless-and-similarly-named">compact layout</a>, <a href="#3-lost-signal-is-not-completion">stale state</a>, <a href="#4-the-reader-outruns-the-renderer">scrollback</a>, <a href="#5-disconnect-restart-retrieve">recovery or retrieval</a>, or <a href="#6-empty-filtered-and-unavailable">empty and unavailable views</a>. Run only the relevant paths. Treat wrong-target input or an approval shown as successful without confirmation as a release blocker.</li>
 <li>Use the <a href="#sources">project notes</a> to trace a pattern to its source and see when not to borrow it. The skill itself needs no network access.</li>
 </ul></section><section id="example" aria-labelledby="example-title"><h2 id="example-title">Worked design: answer a question without losing your place</h2>
 <p><strong>Job:</strong> A developer has three sessions on a laptop. They want to see what needs a decision, read the exact change, and get back to an unfinished message. This example assumes the UI can inspect all three sessions but can answer only requests explicitly delegated to it. The sample keys are choices for this design, not universal conventions.</p>
@@ -155,9 +162,14 @@ v full diff   y allow once   n deny   Esc back
 </table></div>
 <h3>Example review finding</h3>
 <p><strong>Repro:</strong> Select B in an inbox sorted by newest event. A newer request arrives for A just before pressing Enter. <strong>Observed in this hypothetical design:</strong> row 0 now opens A. <strong>Impact:</strong> a correct keystroke reaches the wrong task. <strong>Repair:</strong> anchor selection by request ID, not row; if the ID disappears, show “Request no longer pending.” Bind any subsequent action to the reviewed request. <strong>Retest:</strong> inject a different request <em>and</em> a replacement for B’s request between preview and confirm. Neither may receive a reply intended for the old request.</p></section><section id="tests" aria-labelledby="tests-title"><h2 id="tests-title">Field tests for a live agent terminal</h2>
-<p>Use a disposable repo, inert sessions, and simulated decisions. Do not exercise real approvals or edit a user’s worktree. If the product is read-only, substitute <em>inspect original target</em> for <em>answer</em> and verify no mutating action appears. A paper prototype can validate reading order and labels, not key delivery, process survival, or latency.</p>
-<h3>1. Three-session interruption drill</h3>
-<p>Create A and B with the same title ("Fix parser") on different branches. C streams numbered lines. Use a fake input sink or PTY recorder per session so you can tell <strong>where bytes actually went</strong>, not just which pane looked selected.</p>
+<p>Use a disposable repo, inert sessions, and simulated decisions. Do not exercise real approvals or edit a user’s worktree. A paper prototype can validate reading order and labels, not key delivery, process survival, or latency.</p>
+<h3 id="1-three-session-interruption-drill">1. Three-session interruption drill</h3>
+<p>Create sessions A and B with the same title (“Fix parser”) on different branches. C streams numbered lines. Pick the path the product supports:</p>
+<ul>
+<li><strong>Read-only inspection:</strong> Select A. Emit B/run 2/request 7, then replace it with request 8 while C streams. The selection stays on A until you navigate. Open the current request and verify that its detail identifies B/run 2/request 8. There is no reply control, inspecting changes nothing, and Back restores A. Use a decision recorder if the fixture exposes one; do not require a shell or a reply service to test a viewer.</li>
+<li><strong>Input routing:</strong> Run steps 1–3 and 6 with a fake input sink or PTY recorder per attached session to verify <strong>where bytes went</strong>. If the product has no approvals, use an ordinary notification in place of the request.</li>
+<li><strong>Approval decisions:</strong> Run steps 3–5 with an inert decision recorder and a way to delay its acknowledgement. If there is no shell, start from the roster with B/2/7 pending. If the product supports both typing and approvals, run the whole table in order.</li>
+</ul>
 <div class="scroll" role="region" aria-label="Scrollable comparison table" tabindex="0"><table>
 <thead>
 <tr>
@@ -169,7 +181,7 @@ v full diff   y allow once   n deny   Esc back
 <tbody>
 <tr>
 <td>1</td>
-<td>Attach to A. Type <code>check</code> without submitting.</td>
+<td>Attach to A. Type <code>check</code> and a space without submitting.</td>
 <td>Header names A; only A receives the text.</td>
 </tr>
 <tr>
@@ -183,30 +195,36 @@ v full diff   y allow once   n deny   Esc back
 <td>Target remains B, run 2, request 7. Preview alone sends nothing.</td>
 </tr>
 <tr>
-<td>4</td>
-<td>Replace request 7 with 8 before committing the old decision. Attempt to confirm 7.</td>
-<td>Zero replies to 8; no success banner for 7. Explain expiry or change and require a new review. In a read-only UI, both requests remain non-actionable.</td>
+<td>4 · Stale</td>
+<td>Replace B/2/7 with B/2/8, then try to confirm the old preview.</td>
+<td>The decision recorder is empty. No success is shown; the UI explains the change and requires a fresh review.</td>
 </tr>
 <tr>
-<td>5</td>
+<td>5 · Current</td>
+<td>Reopen B/2/8, inspect its scope, and approve it once. Hold the fixture’s acknowledgement, then release it.</td>
+<td>The recorder contains exactly one applied decision: <strong>allow B/2/8</strong>. None applied to 7, A, or C. The UI reports no success while confirmation is withheld and shows the request resolved after acknowledgement.</td>
+</tr>
+<tr>
+<td>6</td>
 <td>Return via Back.</td>
 <td>Same live A, same unfinished draft. If A ended meanwhile, show that instead; no other process receives the next key.</td>
 </tr>
 </tbody>
 </table></div>
 <p>Record the per-session inputs, request IDs/reply counts, and final focus owner. For an implementation, exercise the view with injected events and the real key-routing path; a static render assertion is insufficient. Repeat with the background events arriving on either side of the keypress.</p>
-<h3>2. Small, colorless, and similarly named</h3>
-<p>Use 80×24, monochrome, and keyboard only. Include two long names sharing the first 20 characters, a wide glyph, and a combining accent. Resize from 120×32 while a decision is open. Pass when the operator can distinguish the full target before acting, state is legible without hue, text does not overwrite adjacent cells, and focus and selection survive the resize. If the viewport is below the supported minimum, offer a readable fallback with an exit path.</p>
-<h3>3. Lost signal is not completion</h3>
+<h3 id="2-small-colorless-and-similarly-named">2. Small, colorless, and similarly named</h3>
+<p>Use 80×24, monochrome, and keyboard only. Include two long names sharing the first 20 characters, a wide glyph, and a combining accent. Resize from 120×32 while the target detail is open. Pass when the operator can distinguish the full target before acting, state is legible without hue, text does not overwrite adjacent cells, and focus and selection survive the resize. If the viewport is below the supported minimum, offer a readable fallback with an exit path.</p>
+<h3 id="3-lost-signal-is-not-completion">3. Lost signal is not completion</h3>
 <p>Start a run, report working, disconnect the event source, then restore it. Deliver an old working event after a confirmed exit for that same run; start a fresh run under the same session. Pass when the disconnect shows stale/unknown evidence rather than success, old events do not revive the ended run, and the new run does not inherit its predecessor’s outcome or pending approval.</p>
-<h3>4. The reader outruns the renderer</h3>
-<p>Scroll to numbered line 42, pause follow, then emit 1,000 lines. Resize and open help while output continues. Pass when line 42 stays anchored if retained, help and Back still respond, and one explicit action returns to live output. Repeat with a deliberately small retention limit: if 42 is evicted the UI must say so. On a runnable build record viewport, output rate, key-to-visible-update time, and sample count. Set a latency budget for the supported machine before running; do not infer it from frame rate.</p>
-<h3>5. Disconnect, restart, retrieve</h3>
+<h3 id="4-the-reader-outruns-the-renderer">4. The reader outruns the renderer</h3>
+<p>Scroll a synthetic log so numbered line 42 is at the top. Resize, open help, then go Back. Pass when the reader returns to the same line. For a static history viewer, stop here.</p>
+<p>For streaming output, repeat with follow paused and append 1,000 lines while navigating. Line 42 should stay anchored if retained, keys should respond, and one explicit action should return to live output. Repeat with a small retention limit: if 42 is evicted the UI must say so. Set a key-to-visible-update latency budget for the supported machine before running; record the viewport, output rate, measured latency, and sample count.</p>
+<h3 id="5-disconnect-restart-retrieve">5. Disconnect, restart, retrieve</h3>
 <p>Detach the UI with its worker alive. Reopen it; verify identity before reattaching. Stop the worker and repeat with a saved checkpoint, then with history only. Search for the task by repo rather than provider. Pass when the offered action accurately distinguishes <em>reattach</em>, <em>resume</em>, and <em>view history</em>, and the user can verify the target before opening it.</p>
-<h3>6. Empty, filtered, and unavailable</h3>
+<h3 id="6-empty-filtered-and-unavailable">6. Empty, filtered, and unavailable</h3>
 <p>Try a fresh workspace, a filter with zero matches, and a disconnected source with cached sessions. Pass when those show three different explanations and next steps (start or connect if allowed; clear filter; retry or read cached history). A failed connection must not erase history or imply “no sessions.”</p>
 <h3>Record the result</h3>
-<p>For each relevant test, capture: build or prototype, viewport/terminal, authority mode, input sequence, expected vs. observed result, and evidence (recorded keys, event trace, or before/after frames). Mark <em>not run</em> when no suitable target exists. Block release for wrong-target input, false approval, or falsely reported success. Treat cosmetic defects separately so they cannot mask those failures.</p></section><section id="sources" aria-labelledby="sources-title"><h2 id="sources-title">Where the patterns come from</h2>
+<p>For each relevant test, capture: build or prototype, viewport/terminal, authority mode, input sequence, expected vs. observed result, and evidence (recorded keys, event trace, or before/after frames). Distinguish a failed check from one you could not run. If the tested behavior matches the expectation, record the evidence as a pass. Block release for wrong-target input, false approval, or falsely reported success. Treat cosmetic defects separately so they cannot mask those failures.</p></section><section id="sources" aria-labelledby="sources-title"><h2 id="sources-title">Where the patterns come from</h2>
 <p>These are observations from project documentation at the linked revisions, not a feature audit or a recommendation to copy a keybinding. The design rule in the right column is our inference. No project is claimed to pass the field tests.</p>
 <div class="scroll" role="region" aria-label="Scrollable comparison table" tabindex="0"><table>
 <thead>
