@@ -1491,8 +1491,8 @@ fn draw_with_window(
             ("↑↓", "select"),
             ("Enter", "inspect"),
             ("/", "search"),
-            ("M", "permissions"),
             ("Tab", "filter"),
+            ("M", "permissions"),
             (":", "commands"),
             ("?", "help"),
         ]

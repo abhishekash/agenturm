@@ -896,7 +896,7 @@ mod observability_demo {
         assert!(
             selected
                 .lines()
-                .any(|line| line.starts_with("› Decision") && line.ends_with("Allowed")),
+                .any(|line| line.starts_with("› Decision") && line.contains("Allowed · shell")),
             "{selected}"
         );
 
@@ -906,7 +906,7 @@ mod observability_demo {
         assert!(
             updated
                 .lines()
-                .any(|line| line.starts_with("› Decision") && line.ends_with("Allowed")),
+                .any(|line| line.starts_with("› Decision") && line.contains("Allowed · shell")),
             "{updated}"
         );
         exact_attention(&database, &[worker]);

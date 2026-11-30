@@ -314,7 +314,8 @@ impl Filter {
         match self {
             Self::All => true,
             Self::Active => {
-                !Self::Attention.accepts(session)
+                session.pending_status_known
+                    && !Self::Attention.accepts(session)
                     && matches!(state, Some("running" | "started" | "restored"))
             }
             Self::Attention => {
@@ -322,10 +323,13 @@ impl Filter {
                     || matches!(state, Some("failed" | "interrupted" | "blocked"))
             }
             Self::Finished => {
-                !Self::Attention.accepts(session) && matches!(state, Some("completed" | "ended"))
+                session.pending_status_known
+                    && !Self::Attention.accepts(session)
+                    && matches!(state, Some("completed" | "ended"))
             }
             Self::Inactive => {
-                !Self::Attention.accepts(session)
+                session.pending_status_known
+                    && !Self::Attention.accepts(session)
                     && matches!(
                         state,
                         Some("paused" | "idle" | "stopped" | "cancelled" | "canceled" | "closed")
@@ -9612,7 +9616,7 @@ mod tests {
         }
     }
     #[test]
-    fn partial_request_coverage_preserves_recorded_states_and_filter_counts() {
+    fn partial_request_coverage_exposes_last_state_without_claiming_current_status() {
         for (state, filter) in [
             ("running", Filter::Active),
             ("completed", Filter::Finished),
@@ -9620,7 +9624,11 @@ mod tests {
         ] {
             let mut row = session("fixture.reader", "one", state, None);
             row.pending_status_known = false;
-            assert!(filter.accepts(&row));
+            assert!(matches!(
+                command_center::status(&row),
+                command_center::RosterStatus::LastReported(_)
+            ));
+            assert!(!filter.accepts(&row));
             row.pending_requests.push(pending_request(&row));
             assert!(!filter.accepts(&row));
         }

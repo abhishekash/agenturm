@@ -88,6 +88,7 @@ jobs:
           cargo test --locked -p agenturm-app --test attention -- --ignored --exact observability_demo::attention_demo_release_story_through_cockpit
           cargo test --locked -p agenturm-app --test attention -- --ignored --exact observability_demo::attention_demo_degraded_story_through_cockpit
           cargo test --locked -p agenturm-app --test configured_collection -- --ignored --exact configured_cockpit::standalone_configured_cockpit_release_story
+          cargo test --locked -p agenturm-app --test configured_collection -- --ignored --exact configured_cockpit::first_live_launch_offers_tracing_then_lists_detected_harnesses
           "$AGENTURM_TEST_PYTHON" scripts/usability/audit.py --bin-dir target/debug --check-fixed
           "$AGENTURM_TEST_PYTHON" scripts/usability/filters.py --bin-dir target/debug
           "$AGENTURM_TEST_PYTHON" scripts/usability/roster_names.py --bin-dir target/debug --fixture-adapter "$AGENTURM_RUNTIME_STANDALONE_ADAPTER"
