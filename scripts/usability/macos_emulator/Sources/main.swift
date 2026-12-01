@@ -115,7 +115,7 @@ func run() throws {
             let samples = Array(stride(from: h / 4, to: 3 * h / 4, by: 3))
             let aligned = (Int(floor(CGFloat(col) * cellWidth))..<Int(ceil(CGFloat(col + 1) * cellWidth))).contains { x in
                 samples.filter { y in
-                    guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                    guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), c.alphaComponent > 0.9 else { return false }
                     return abs(c.redComponent - ink.0) < 0.035 && abs(c.greenComponent - ink.1) < 0.035 && abs(c.blueComponent - ink.2) < 0.035
                 }.count * 4 > samples.count * 3
             }

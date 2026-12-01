@@ -1,6 +1,6 @@
 # Which cockpit would you use?
 
-[Open the offline ballot](index.html) or open each image below at actual size. Both arms use the same synthetic archive, Linux VTE, font, and cell size. Each pair puts A above B; letters keep the same identities throughout.
+[Open the offline ballot](index.html) or open each image below at actual size. The first four pairs are from Linux VTE; the last three are from native SwiftTerm on macOS. Both arms of each pair use the same synthetic archive, font and grid. Each pair puts A above B; letters keep the same identities throughout.
 
 1. Choose **A, B, or neither** before looking at revision labels. Give one reason tied to a specific row, edge, or control.
 2. In monochrome, identify the active view, active filter and task Enter would open. What does “Ready” tell you?
@@ -22,3 +22,15 @@
 ### Command palette · 80×24
 
 ![A above B, at native size](menu.webp)
+
+### macOS · Bright roster · 80×24
+
+![A above B, at native size](mac-bright.webp)
+
+### macOS · Monochrome roster · 80×24
+
+![A above B, at native size](mac-mono.webp)
+
+### macOS · List and preview · 120×24
+
+![A above B, at native size](mac-wide.webp)

@@ -1,0 +1,246 @@
+{
+  "macOS": "15.8.2",
+  "arch": "arm64",
+  "font": "Menlo 12",
+  "emulator": "SwiftTerm 1.20.0 · AppKit LocalProcessTerminalView",
+  "captures": [
+    {
+      "arm": "before",
+      "appearance": "Observation",
+      "cols": 80,
+      "rows": 24,
+      "selected_row": 9,
+      "frames": [
+        {
+          "view": "agents",
+          "png": "before-observation-80x24-agents.png",
+          "pixels": [
+            576,
+            336
+          ],
+          "sha256": "5d98398b1c6e358b825de153c7f572f23fb1a52a1a023133daccce1313fe1271"
+        },
+        {
+          "view": "palette",
+          "png": "before-observation-80x24-palette.png",
+          "pixels": [
+            576,
+            336
+          ],
+          "sha256": "343f50121a040b0e64fd2874158ba872cfc100c759ab1add259e3b58318371cf"
+        }
+      ]
+    },
+    {
+      "arm": "after",
+      "appearance": "Observation",
+      "cols": 80,
+      "rows": 24,
+      "selected_row": 8,
+      "frames": [
+        {
+          "view": "agents",
+          "png": "after-observation-80x24-agents.png",
+          "pixels": [
+            576,
+            336
+          ],
+          "sha256": "88834edb6179242cd973b3d542be51d25205e708bb5a2c41f5b43dcc0158f453"
+        },
+        {
+          "view": "palette",
+          "png": "after-observation-80x24-palette.png",
+          "pixels": [
+            576,
+            336
+          ],
+          "sha256": "4c832ec797b06bab93e27d8c4d2420e020b46bf7460191cc8103a40dd50b6d50"
+        }
+      ]
+    },
+    {
+      "arm": "before",
+      "appearance": "Observation",
+      "cols": 60,
+      "rows": 18,
+      "selected_row": 9,
+      "frames": [
+        {
+          "view": "agents",
+          "png": "before-observation-60x18-agents.png",
+          "pixels": [
+            436,
+            252
+          ],
+          "sha256": "3ada524fde28172bbb8c79cd2ff0b7fbef72242aca2c7b82e00a7826a7977fae"
+        }
+      ]
+    },
+    {
+      "arm": "after",
+      "appearance": "Observation",
+      "cols": 60,
+      "rows": 18,
+      "selected_row": 8,
+      "frames": [
+        {
+          "view": "agents",
+          "png": "after-observation-60x18-agents.png",
+          "pixels": [
+            436,
+            252
+          ],
+          "sha256": "1f3b2f7a2efd06c8e9d83965f1b6b531be57bac9316b02bb0224d60e7e25ac3f"
+        }
+      ]
+    },
+    {
+      "arm": "before",
+      "appearance": "Observation",
+      "cols": 120,
+      "rows": 24,
+      "selected_row": 9,
+      "frames": [
+        {
+          "view": "agents",
+          "png": "before-observation-120x24-agents.png",
+          "pixels": [
+            856,
+            336
+          ],
+          "sha256": "e2daed4938b5b8fd9079bc2cda1ffa09929a41786cc29f582f8bb35bd01f5c0f"
+        }
+      ]
+    },
+    {
+      "arm": "after",
+      "appearance": "Observation",
+      "cols": 120,
+      "rows": 24,
+      "selected_row": 8,
+      "frames": [
+        {
+          "view": "agents",
+          "png": "after-observation-120x24-agents.png",
+          "pixels": [
+            856,
+            336
+          ],
+          "sha256": "91a2341c00bfa1fc29814017f231b36d9462a4b18b0b1b7b7fba3fbf9ceaf9e2"
+        }
+      ]
+    },
+    {
+      "arm": "before",
+      "appearance": "Bright",
+      "cols": 80,
+      "rows": 24,
+      "selected_row": 9,
+      "frames": [
+        {
+          "view": "agents",
+          "png": "before-bright-80x24-agents.png",
+          "pixels": [
+            576,
+            336
+          ],
+          "sha256": "93fddcb487e9ebfb973da8582b53b6a212b5c3da12da89a3c69b710724793af4"
+        },
+        {
+          "view": "palette",
+          "png": "before-bright-80x24-palette.png",
+          "pixels": [
+            576,
+            336
+          ],
+          "sha256": "0cea7a93964cc95035aeb0fa109378cc20ce81c1343f67a82cc47e2af799342b"
+        }
+      ]
+    },
+    {
+      "arm": "after",
+      "appearance": "Bright",
+      "cols": 80,
+      "rows": 24,
+      "selected_row": 8,
+      "frames": [
+        {
+          "view": "agents",
+          "png": "after-bright-80x24-agents.png",
+          "pixels": [
+            576,
+            336
+          ],
+          "sha256": "0c11343182ff57decc1e40cf8e1867a048d2194a1c65c9d9f132aab0666c3c92"
+        },
+        {
+          "view": "palette",
+          "png": "after-bright-80x24-palette.png",
+          "pixels": [
+            576,
+            336
+          ],
+          "sha256": "7c3c39528a0f506ad0281fa3bca3c6e08590f4f11f70fcb0797612766eabf946"
+        }
+      ]
+    },
+    {
+      "arm": "before",
+      "appearance": "Mono",
+      "cols": 80,
+      "rows": 24,
+      "selected_row": 9,
+      "frames": [
+        {
+          "view": "agents",
+          "png": "before-mono-80x24-agents.png",
+          "pixels": [
+            576,
+            336
+          ],
+          "sha256": "8d8f9dc47435b7a9ca6066e04a94abeeeacfc748776c08f3e9c9943203d81417"
+        },
+        {
+          "view": "palette",
+          "png": "before-mono-80x24-palette.png",
+          "pixels": [
+            576,
+            336
+          ],
+          "sha256": "729779fc5ceb19dc4ceee3750c4b0b5e0b3618b578cf7bd97ccec166a57019d4"
+        }
+      ]
+    },
+    {
+      "arm": "after",
+      "appearance": "Mono",
+      "cols": 80,
+      "rows": 24,
+      "selected_row": 8,
+      "frames": [
+        {
+          "view": "agents",
+          "png": "after-mono-80x24-agents.png",
+          "pixels": [
+            576,
+            336
+          ],
+          "sha256": "3c836cfde9121b1d5b8e289e484862e77d8d096d4accf4c20fa84f7b72f1245b"
+        },
+        {
+          "view": "palette",
+          "png": "after-mono-80x24-palette.png",
+          "pixels": [
+            576,
+            336
+          ],
+          "sha256": "70e7582c5ecdd2b050a680ae34012be4c29e65a18897f64580801b7824d4ddb3"
+        }
+      ]
+    }
+  ],
+  "baseline_revision": "36206ccabdd59205d47c08d319dfa1d29ecf014d",
+  "candidate_revision": "92efbec86aba0f3a33e16a781c3b75829dae942d",
+  "candidate_ui_tree": "4a5277c1b801b2d0acbfb74f4c3570adbef73e71",
+  "workflow_run": "https://github.com/abhishekash/agenturm/actions/runs/46720847832"
+}

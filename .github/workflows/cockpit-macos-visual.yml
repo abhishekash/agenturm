@@ -70,7 +70,7 @@ jobs:
           prepare reference 46367692999 8c7613a63c8b0421c790de7a06db787033aa5762cb6ff5b9c1a513efcd2db1af
           prepare candidate 46485808867 46878a4794309d65e4be12edf1d1cf2ab0aa227727f06bee8314e01354028b5a
       - name: Build the native AppKit terminal host
-        run: swift build --package-path scripts/usability/macos_emulator --scratch-path "$RUNNER_TEMP/view" -c release
+        run: swift build --only-use-versions-from-resolved-file --package-path scripts/usability/macos_emulator --scratch-path "$RUNNER_TEMP/view" -c release
       - name: Exercise real cockpits on a fresh synthetic archive
         shell: bash
         run: |
