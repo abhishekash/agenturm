@@ -5,7 +5,7 @@ import PackageDescription
 let package = Package(
     name: "MacCockpitCapture", platforms: [.macOS(.v13)],
     dependencies: [.package(url: "https://github.com/migueldeicaza/SwiftTerm.git",
-                            revision: "5c83a9d214e7354697624c11deb4e488bdcfabad")], // v1.10.1
+                            revision: "5d14406844143538cd8f8851d2d8a67c1fe443e5")], // v1.20.0
     targets: [.executableTarget(name: "MacCockpitCapture", dependencies: [
         .product(name: "SwiftTerm", package: "SwiftTerm")
     ], path: "Sources")]

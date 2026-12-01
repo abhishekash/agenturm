@@ -30,8 +30,13 @@ func run() throws {
     view.nativeForegroundColor = .white
     view.nativeBackgroundColor = .black
     window.contentView = view
+    // Ask the view for its real cell advance; the scrollbar or side gutter is not a cell.
+    view.resize(cols: cols + 1, rows: rows)
+    let wider = view.getOptimalFrameSize().width
     view.resize(cols: cols, rows: rows)
     let size = view.getOptimalFrameSize().size
+    let cellWidth = wider - size.width
+    try require(cellWidth >= 5, "invalid native cell width")
     window.setContentSize(size)
     view.setFrameSize(size)
     let terminal = view.getTerminal()
@@ -95,6 +100,27 @@ func run() throws {
             }
         }
         try require(bright > 30 && dark > 30, "empty native raster")
+        if args[5].hasPrefix("after-") && (cols == 120 || name == "palette") {
+            // A cell export can be correct even if the native renderer draws its box
+            // glyph over the preceding age column. Look for its ink INSIDE its own cell.
+            let row = rows / 2
+            guard let col = (0..<cols).last(where: { terminal.getCharacter(col: $0, row: row) == "│" }),
+                  let data = terminal.getCharData(col: col, row: row) else { throw Failure("native separator missing") }
+            let ink: (CGFloat, CGFloat, CGFloat)
+            switch data.attribute.fg {
+            case let .trueColor(r, g, b): ink = (CGFloat(r)/255, CGFloat(g)/255, CGFloat(b)/255)
+            case .defaultColor, .defaultInvertedColor: ink = (1, 1, 1)
+            default: throw Failure("unexpected separator color")
+            }
+            let samples = Array(stride(from: h / 4, to: 3 * h / 4, by: 3))
+            let aligned = (Int(floor(CGFloat(col) * cellWidth))..<Int(ceil(CGFloat(col + 1) * cellWidth))).contains { x in
+                samples.filter { y in
+                    guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                    return abs(c.redComponent - ink.0) < 0.035 && abs(c.greenComponent - ink.1) < 0.035 && abs(c.blueComponent - ink.2) < 0.035
+                }.count * 4 > samples.count * 3
+            }
+            try require(aligned, "vertical rule painted outside column \(col + 1) in the \(name) raster")
+        }
         guard let png = bitmap.representation(using: .png, properties: [:]) else { throw Failure("PNG encode failed") }
         let base = args[5] + "-" + name
         try png.write(to: dir.appendingPathComponent(base + ".png"), options: .withoutOverwriting)

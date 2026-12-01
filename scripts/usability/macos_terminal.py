@@ -73,7 +73,7 @@ def main():
                 if a["pixels"] != b["pixels"] or a["sha256"] == b["sha256"]:
                     raise RuntimeError("native pair has different geometry or identical pixels")
     receipt = {"macOS": platform.mac_ver()[0], "arch": platform.machine(), "font": "Menlo 12",
-               "emulator": "SwiftTerm 1.10.1 · AppKit LocalProcessTerminalView",
+               "emulator": "SwiftTerm 1.20.0 · AppKit LocalProcessTerminalView",
                "captures": results}
     (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
