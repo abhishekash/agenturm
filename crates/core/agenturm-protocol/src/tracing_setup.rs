@@ -36,3 +36,31 @@ pub fn extension_script(hooks: &str, port: u16) -> String {
         include_str!("local-span.ts").replace("__PORT__", &port.to_string())
     )
 }
+
+/// Measurement supplied by the registered hook at the same time as its span.
+pub enum HookMetric {
+    Duration,
+    Count,
+}
+
+pub fn measured_extension(
+    content: Option<&str>,
+    hooks: &str,
+    port: u16,
+    enable: bool,
+    metric: HookMetric,
+) -> Result<Option<String>, &'static str> {
+    let metric = match metric {
+        HookMetric::Duration => "true",
+        HookMetric::Count => "false",
+    };
+    let exporter = include_str!("local-observation.ts")
+        .replace("__PORT__", &port.to_string())
+        .replace("__MEASURE_DURATION__", metric);
+    let next = format!("{exporter}\n{hooks}");
+    // Only the exact prior bundled exporter can be upgraded or removed.
+    if content.is_some_and(|text| text == extension_script(hooks, port)) {
+        return Ok(enable.then_some(next));
+    }
+    extension(content, next, enable)
+}

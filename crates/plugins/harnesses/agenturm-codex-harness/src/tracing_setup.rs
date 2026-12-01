@@ -20,6 +20,9 @@ pub const HARNESS: Harness = Harness {
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
         "OTEL_EXPORTER_OTLP_HEADERS",
         "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+        "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
     ],
 };
 
@@ -34,42 +37,56 @@ fn edit(content: Option<&str>, port: u16, enable: bool) -> Result<Option<String>
     let block = format!(
         "\n{marker}\n[otel.trace_exporter.otlp-http]\nendpoint = \"http://127.0.0.1:{port}/v1/traces\"\nprotocol = \"binary\"\nheaders = {{}}\n# End Agenturm local trace export\n"
     );
-    let exporter = |d: &toml_edit::DocumentMut| {
-        d.get("otel")
-            .and_then(|t| t.get("trace_exporter"))
-            .is_some()
-    };
-    if let Some(index) = original.find(&block) {
-        let mut restored = original.to_owned();
-        restored.replace_range(index..index + block.len(), "");
-        let fields = doc
-            .get("otel")
-            .and_then(|x| x.get("trace_exporter"))
-            .and_then(|x| x.as_table_like());
-        if !fields.is_some_and(|x| {
-            x.len() == 1
-                && x.get("otlp-http")
-                    .and_then(|x| x.as_table_like())
-                    .is_some_and(|x| x.len() == 3)
-        }) || exporter(&parse(&restored)?)
-        {
+    let metric_marker = "# Agenturm local metrics export";
+    let metrics = format!(
+        "\n{metric_marker}\n[otel.metrics_exporter.otlp-http]\nendpoint = \"http://127.0.0.1:{port}/v1/metrics\"\nprotocol = \"binary\"\nheaders = {{}}\n# End Agenturm local metrics export\n"
+    );
+    let mut updated = original.to_owned();
+    for (field, marker, managed) in [
+        ("trace_exporter", marker, &block),
+        ("metrics_exporter", metric_marker, &metrics),
+    ] {
+        let exporter = doc.get("otel").and_then(|otel| otel.get(field));
+        if original.contains(managed) {
+            let restored = updated.replacen(managed, "", 1);
+            // A marker inside a string, or extra fields added to our table, is not ours.
+            let exact = exporter.and_then(|x| x.as_table_like()).is_some_and(|x| {
+                x.len() == 1
+                    && x.get("otlp-http")
+                        .and_then(|x| x.as_table_like())
+                        .is_some_and(|x| x.len() == 3)
+            });
+            if !exact
+                || parse(&restored)?
+                    .get("otel")
+                    .and_then(|t| t.get(field))
+                    .is_some()
+            {
+                return Err("Exporter was edited");
+            }
+            if !enable {
+                updated = restored;
+            }
+        } else if original.contains(marker) {
             return Err("Exporter was edited");
+        } else if enable {
+            if exporter.is_some() {
+                return Err("Existing telemetry exporter");
+            }
+            updated.push_str(managed);
         }
-        return Ok(Some(if enable {
-            original.to_owned()
-        } else {
-            restored
-        }));
     }
-    if original.contains(marker) || exporter(&doc) {
-        return Err("Existing trace exporter");
+    let parsed = parse(&updated)?;
+    if enable
+        && !["trace_exporter", "metrics_exporter"]
+            .iter()
+            .all(|field| parsed.get("otel").and_then(|t| t.get(*field)).is_some())
+    {
+        return Err("Cannot add telemetry exporters");
     }
-    if !enable {
-        return Ok(content.map(str::to_owned));
-    }
-    let updated = format!("{original}{block}");
-    if !exporter(&parse(&updated)?) {
-        return Err("Cannot add trace exporter");
-    }
-    Ok(Some(updated))
+    Ok(if updated == original {
+        content.map(str::to_owned)
+    } else {
+        Some(updated)
+    })
 }

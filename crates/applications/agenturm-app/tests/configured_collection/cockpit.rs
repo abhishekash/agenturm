@@ -154,7 +154,9 @@ fn run_story(source: &str, with_decision: bool, host: &str, adapter: &str) {
     };
 
     let mut cockpit = Cockpit::launch(APP, &home.0, None, 132, 38);
-    cockpit.wait(&["Agents"], &[]);
+    cockpit.wait(&["Enable local OpenTelemetry tracing"], &[]);
+    cockpit.key("S");
+    cockpit.wait(&["Agents"], &["Local tracing"]);
     cockpit.key(":");
     cockpit.key("Home");
     cockpit.wait(&["Open requests, recent results and recorded work"], &[]);
@@ -299,6 +301,16 @@ fn first_live_launch_offers_tracing_then_lists_detected_harnesses() {
     fs::write(pi.join("settings.json"), "{}").unwrap();
     let offer = "Enable local OpenTelemetry tracing";
     let mut screen = Cockpit::launch(APP, &home.0, None, 100, 28);
+    screen.wait(&[offer], &[]);
+    screen.key("j");
+    screen.wait(&[offer], &[]);
+    // A click outside the centered dialog must not answer the tracing question.
+    screen.key("\x1b[<0;1;1M\x1b[<0;1;1m");
+    screen.wait(&[offer], &[]);
+    screen.key("\x1b");
+    screen.wait(&["Agents"], &[offer]);
+    drop(screen);
+    let mut screen = Cockpit::launch(APP, &home.0, None, 60, 18);
     screen.wait(&[offer], &[]);
     screen.key("E");
     screen.wait(&["Choose harnesses for local traces", "Pi"], &[offer]);

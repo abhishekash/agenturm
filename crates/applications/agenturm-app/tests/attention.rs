@@ -778,6 +778,9 @@ mod observability_demo {
             60,
             18,
         );
+        cockpit.wait(&["Enable local OpenTelemetry tracing"], &[]);
+        cockpit.key("S");
+        cockpit.wait(&["Agents"], &["Local tracing"]);
         cockpit.wait(
             &["Agenturm command center", "1 Agents", "Invoice rounding"],
             &["Needs you"],

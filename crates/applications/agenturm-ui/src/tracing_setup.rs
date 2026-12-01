@@ -9,6 +9,7 @@ pub struct HarnessRow {
     pub id: String,
     pub name: String,
     pub enabled: bool,
+    pub upgrade: bool,
     pub available: bool,
     pub status: String,
 }
@@ -51,6 +52,7 @@ pub(crate) struct Picker {
     message: Option<String>,
     saved: bool,
     generation: u64,
+    select_available: bool,
 }
 impl Picker {
     pub(crate) fn start<'s>(scope: &'s std::thread::Scope<'s, '_>, setup: Box<dyn Setup>) -> Self {
@@ -65,14 +67,19 @@ impl Picker {
                     Command::List(gen_id) => Reply::Rows(gen_id, setup.list()),
                     Command::Skip => Reply::Skipped(setup.remember()),
                     Command::Apply(changes) => {
-                        let results = changes
+                        let results: Vec<_> = changes
                             .into_iter()
                             .map(|(id, desired)| {
                                 let result = setup.apply(&id, desired);
                                 (id, result)
                             })
                             .collect();
-                        Reply::Applied(results, setup.remember())
+                        let preference = if results.iter().all(|(_, result)| result.is_ok()) {
+                            setup.remember()
+                        } else {
+                            Ok(())
+                        };
+                        Reply::Applied(results, preference)
                     }
                 };
                 if send.send(reply).is_err() {
@@ -91,6 +98,7 @@ impl Picker {
             message: None,
             saved: false,
             generation: 0,
+            select_available: false,
         }
     }
     pub(crate) fn active(&self) -> bool {
@@ -100,6 +108,7 @@ impl Picker {
         self.message = None;
         self.cursor = 0;
         self.first = 0;
+        self.select_available = self.page == Page::Offer;
         self.page = Page::Loading;
         self.generation = self.generation.wrapping_add(1);
         self.saved = false;
@@ -118,7 +127,7 @@ impl Picker {
                 self.rows = rows
                     .into_iter()
                     .map(|row| {
-                        let desired = row.enabled;
+                        let desired = row.enabled || (self.select_available && row.available);
                         (row, desired)
                     })
                     .collect();
@@ -149,7 +158,7 @@ impl Picker {
                 self.message = Some(match preference {
                     Err(err) => err,
                     Ok(()) if failed => "Check rows below · Enter to retry".into(),
-                    Ok(()) => "Saved · new sessions use these settings".into(),
+                    Ok(()) => "Saved · restart selected harnesses for traces and metrics".into(),
                 });
                 self.page = Page::List;
             }
@@ -165,7 +174,7 @@ impl Picker {
         let changes: Vec<_> = self
             .rows
             .iter()
-            .filter(|(row, desired)| row.enabled != *desired)
+            .filter(|(row, desired)| row.enabled != *desired || (row.upgrade && *desired))
             .map(|(row, desired)| (row.id.clone(), *desired))
             .collect();
         if changes.is_empty() && self.saved {
@@ -188,34 +197,18 @@ impl Picker {
             self.message = None;
         }
     }
-    pub(crate) fn handles_key(&mut self, key: KeyEvent) -> bool {
-        if key
+    pub(crate) fn handles_key(&self, key: KeyEvent) -> bool {
+        let interrupt = key
             .modifiers
             .contains(crossterm::event::KeyModifiers::CONTROL)
-            && key.code == KeyCode::Char('c')
-        {
-            return false;
-        }
-        if self.page == Page::Offer
-            && !matches!(
-                key.code,
-                KeyCode::Char('e' | 'E' | 's' | 'S')
-                    | KeyCode::Left
-                    | KeyCode::Right
-                    | KeyCode::Tab
-                    | KeyCode::Enter
-                    | KeyCode::Esc
-            )
-        {
-            // Keep the normal Home shortcuts available on the very first launch.
-            self.page = Page::Closed;
-            return false;
-        }
-        self.active()
+            && key.code == KeyCode::Char('c');
+        let quit = self.page == Page::Offer && key.code == KeyCode::Char('q');
+        self.active() && !interrupt && !quit
     }
     pub(crate) fn key(&mut self, key: KeyEvent) {
         match (&self.page, key.code) {
-            (Page::Offer, KeyCode::Char('s' | 'S') | KeyCode::Esc) => self.skip(),
+            (Page::Offer, KeyCode::Char('s' | 'S')) => self.skip(),
+            (Page::Offer, KeyCode::Esc) => self.page = Page::Closed,
             (Page::Offer, KeyCode::Left | KeyCode::Right | KeyCode::Tab) => {
                 self.cursor = 1 - self.cursor
             }
@@ -234,19 +227,6 @@ impl Picker {
             (Page::List, KeyCode::Enter) => self.apply(),
             _ => {}
         }
-    }
-    pub(crate) fn handles_mouse(&mut self, event: MouseEvent) -> bool {
-        if self.page == Page::Offer
-            && matches!(
-                event.kind,
-                MouseEventKind::Down(_) | MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
-            )
-            && !self.bounds.contains((event.column, event.row).into())
-        {
-            self.page = Page::Closed;
-            return false;
-        }
-        self.active()
     }
     pub(crate) fn mouse(&mut self, event: MouseEvent) {
         if event.kind != MouseEventKind::Down(MouseButton::Left)
@@ -297,11 +277,7 @@ impl Picker {
         });
         let area = Rect::new(
             (screen.width - width) / 2,
-            if self.page == Page::Offer {
-                screen.height.saturating_sub(height + 1)
-            } else {
-                (screen.height - height) / 2
-            },
+            (screen.height - height) / 2,
             width,
             height,
         );
@@ -326,7 +302,7 @@ impl Picker {
                     focus,
                 ));
                 lines.push(Line::from(
-                    "Choose which agents send traces to this computer.",
+                    "Agenturm can set up local traces and metrics for you.",
                 ));
                 lines.push(Line::styled(self.message.as_deref().unwrap_or(""), muted));
                 lines.push(Line::from(vec![
@@ -347,7 +323,7 @@ impl Picker {
                             muted
                         },
                     ),
-                    Span::styled("    q Quit", muted),
+                    Span::styled("    Esc Later   q Quit", muted),
                 ]));
             }
             Page::Loading => lines.push(Line::from("Looking for local harnesses…")),
@@ -356,7 +332,7 @@ impl Picker {
                 lines.push(Line::styled(
                     self.message
                         .as_deref()
-                        .unwrap_or("Choose harnesses for local traces"),
+                        .unwrap_or("Choose harnesses for local traces and metrics"),
                     focus,
                 ));
                 let visible = usize::from(height.saturating_sub(4));
@@ -376,7 +352,9 @@ impl Picker {
                     };
                     let status = if row.enabled != *desired && row.status == "Off" {
                         "Enable on apply"
-                    } else if row.enabled != *desired && row.status.starts_with("Configured") {
+                    } else if row.enabled != *desired
+                        && (row.status.starts_with("Configured") || row.upgrade)
+                    {
                         "Disable on apply"
                     } else {
                         &row.status
@@ -438,6 +416,7 @@ mod tests {
                 message: None,
                 saved: false,
                 generation: 0,
+                select_available: false,
             },
             requests,
             send,
@@ -451,6 +430,7 @@ mod tests {
             id: id.into(),
             name: id.into(),
             enabled: false,
+            upgrade: false,
             available: true,
             status: "Off".into(),
         }
@@ -494,6 +474,41 @@ mod tests {
         key(&mut p, KeyCode::Esc);
         assert!(requests.try_recv().is_err());
     }
+    #[test]
+    fn enable_offers_supported_harnesses_and_applies_only_the_selected_rows() {
+        let (mut picker, requests, replies) = fixture();
+        replies.send(Reply::Offer).unwrap();
+        picker.poll();
+        key(&mut picker, KeyCode::Char('E'));
+        let Command::List(id) = requests.recv().unwrap() else {
+            panic!()
+        };
+        let mut unavailable = row("unavailable");
+        unavailable.available = false;
+        replies
+            .send(Reply::Rows(
+                id,
+                vec![row("first"), row("second"), unavailable],
+            ))
+            .unwrap();
+        picker.poll();
+        assert!(requests.try_recv().is_err());
+        assert_eq!(
+            picker
+                .rows
+                .iter()
+                .map(|(_, selected)| *selected)
+                .collect::<Vec<_>>(),
+            [true, true, false]
+        );
+        key(&mut picker, KeyCode::Char(' '));
+        key(&mut picker, KeyCode::Enter);
+        let Command::Apply(changes) = requests.recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(changes, [("second".into(), true)]);
+    }
+
     #[test]
     fn apply_retries_only_failed_rows_and_discards_unapplied_changes() {
         let (mut p, requests, send) = fixture();

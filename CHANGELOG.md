@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- At startup, choose **Enable** to configure local traces and metrics for detected harnesses. Review the selected harnesses and press **Enter** to apply. **Esc** defers setup until your next launch. [Telemetry setup](docs/usage.md#choose-which-agents-send-local-traces)
+
 ## Rust 0.3.19 — attention, permissions and local tracing
 
 - Open recorded permission history with **M**. OpenCode provider failures show a recognized HTTP error and retry delay when available.

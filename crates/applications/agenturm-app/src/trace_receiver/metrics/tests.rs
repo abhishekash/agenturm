@@ -96,6 +96,26 @@ fn sdk_wire_forms_preserve_metric_shapes_dimensions_exemplars_and_presence() {
     }
 }
 
+#[test]
+fn explicit_histogram_admits_large_sdk_distributions_with_a_bounded_limit() {
+    let source = ExtensionId::parse("otlp.fixture").unwrap();
+    let export = |bucket_count: usize| {
+        let bounds: Vec<_> = (1..bucket_count).collect();
+        let counts = vec![1; bucket_count];
+        serde_json::to_vec(&json!({"resourceMetrics":[{"scopeMetrics":[{"metrics":[
+            {"name":"synthetic.distribution","histogram":{"aggregationTemporality":1,"dataPoints":[
+                {"timeUnixNano":"17","count":bucket_count,"bucketCounts":counts,"explicitBounds":bounds}
+            ]}}
+        ]}]}]})).unwrap()
+    };
+    for count in [514, MAX_EXPLICIT_HISTOGRAM_BUCKETS] {
+        let rows = decode_json(&export(count), &source).unwrap();
+        assert!(matches!(&rows[0].kind, ObservationKind::MetricPoint(point)
+            if matches!(&point.data, MetricData::Histogram { bucket_counts, .. } if bucket_counts.len() == count)));
+    }
+    assert!(decode_json(&export(MAX_EXPLICIT_HISTOGRAM_BUCKETS + 1), &source).is_err());
+}
+
 fn gauge_export(points: Vec<Value>) -> Vec<u8> {
     serde_json::to_vec(&json!({"resourceMetrics":[{"scopeMetrics":[{"metrics":[
         {"name":"test.gauge","gauge":{"dataPoints":points}}
