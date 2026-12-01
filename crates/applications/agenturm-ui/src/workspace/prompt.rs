@@ -694,6 +694,9 @@ pub(crate) struct PromptNavigator {
     index_offset: usize,
     wide: bool,
     page_size: usize,
+    pointer_rows: Vec<(Rect, usize)>,
+    pointer_reader: Rect,
+    pointer_chooser: Rect,
 }
 
 impl PromptNavigator {
@@ -728,6 +731,9 @@ impl PromptNavigator {
             index_offset: 0,
             wide: true,
             page_size: 0,
+            pointer_rows: Vec::new(),
+            pointer_reader: Rect::ZERO,
+            pointer_chooser: Rect::ZERO,
         }
     }
 
@@ -1309,7 +1315,7 @@ impl PromptNavigator {
     }
 
     pub(super) fn section_navigation_available(&self) -> bool {
-        self.focus != PromptFocus::Reader && !self.chooser.open
+        !self.chooser.open
     }
 
     pub(crate) fn chooser_open(&self) -> bool {
@@ -1471,7 +1477,52 @@ impl PromptNavigator {
         }
     }
 
+    /// Pointer regions are recorded by the renderer, never inferred from text.
+    pub(super) fn mouse(&mut self, event: crossterm::event::MouseEvent) -> Option<KeyCode> {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let position = (event.column, event.row).into();
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((_, index)) = self
+                    .pointer_rows
+                    .iter()
+                    .find(|(area, _)| area.contains(position))
+                {
+                    self.selected = *index;
+                    self.chooser.open = false;
+                    // Read this exact row; compact chooser focus would treat
+                    // Enter as opening the menu again rather than reading it.
+                    self.focus = PromptFocus::Navigator;
+                    return Some(KeyCode::Enter);
+                }
+                if self.pointer_chooser.contains(position) {
+                    self.focus = PromptFocus::Chooser;
+                    return Some(KeyCode::Enter);
+                }
+                None
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if !self.chooser.open && self.pointer_reader.contains(position) =>
+            {
+                self.focus = PromptFocus::Reader;
+                Some(if event.kind == MouseEventKind::ScrollDown {
+                    KeyCode::Down
+                } else {
+                    KeyCode::Up
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn clear_pointer(&mut self) {
+        self.pointer_rows.clear();
+        self.pointer_reader = Rect::ZERO;
+        self.pointer_chooser = Rect::ZERO;
+    }
+
     pub(crate) fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        self.clear_pointer();
         if area.width < crate::MIN_WIDTH || area.height < crate::MIN_HEIGHT {
             frame.render_widget(
                 Paragraph::new("Terminal too small · resize · Esc back").centered(),
@@ -1588,6 +1639,15 @@ impl PromptNavigator {
             lines.push(Line::from(self.empty_label()));
         }
         for index in self.index_offset..last {
+            self.pointer_rows.push((
+                Rect::new(
+                    inner.x,
+                    inner.y + (index - self.index_offset) as u16,
+                    inner.width,
+                    1,
+                ),
+                index,
+            ));
             let request = &self.requests[index];
             let focused = self.focus == PromptFocus::Navigator;
             let marker = if index != self.selected {
@@ -1628,6 +1688,7 @@ impl PromptNavigator {
     }
 
     fn draw_reader(&mut self, frame: &mut Frame, area: Rect) {
+        self.pointer_reader = area;
         let title = if self.requests.is_empty() {
             "Prompt".to_owned()
         } else {
@@ -1703,6 +1764,7 @@ impl PromptNavigator {
         if self.focus == PromptFocus::Chooser {
             line = line.style(selection_style());
         }
+        self.pointer_chooser = chooser;
         frame.render_widget(Paragraph::new(line), chooser);
         self.draw_reader(frame, body);
     }
@@ -1737,6 +1799,22 @@ impl PromptNavigator {
             popup,
             &mut state,
         );
+        self.pointer_rows.clear();
+        self.pointer_reader = Rect::ZERO;
+        for row in 0..popup.height.saturating_sub(2) {
+            let index = state.offset() + usize::from(row);
+            if index < self.requests.len() {
+                self.pointer_rows.push((
+                    Rect::new(
+                        popup.x + 1,
+                        popup.y + 1 + row,
+                        popup.width.saturating_sub(2),
+                        1,
+                    ),
+                    index,
+                ));
+            }
+        }
     }
 }
 

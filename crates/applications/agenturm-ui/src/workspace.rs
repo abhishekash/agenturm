@@ -3260,8 +3260,37 @@ impl Workspace {
             }
             return true;
         }
-        // Granted and pending inline readers own keys before help, palette,
-        // export, filtering and navigation, just like the full-screen reader.
+        // Explicit shell navigation must remain available while an inline
+        // prompt is loading or displayed. Navigation closes the reader and
+        // cancels its pending delivery before changing the section/view.
+        if self.prompt.is_none()
+            && !self.help.is_open()
+            && !self.palette.is_open()
+            && self
+                .prompt_nav
+                .as_ref()
+                .is_some_and(|nav| !nav.chooser_open())
+        {
+            let code = keymap::plain(key).unwrap_or(KeyCode::Null);
+            if self.inspector_session().is_some() {
+                if matches!(code, KeyCode::Tab | KeyCode::BackTab) {
+                    self.move_inspector_tab(sender, code == KeyCode::Tab);
+                    return false;
+                }
+                if key.modifiers == KeyModifiers::CONTROL
+                    && matches!(key.code, KeyCode::Left | KeyCode::Right)
+                {
+                    self.move_inspector_tab(sender, key.code == KeyCode::Right);
+                    return false;
+                }
+            }
+            if let Some(destination) = keymap::destination(code) {
+                self.switch_view(sender, destination);
+                return false;
+            }
+        }
+        // Inline readers still own content keys before help, palette, export
+        // and filtering, just like the full-screen reader.
         if self
             .prompt_nav
             .as_ref()
@@ -3345,27 +3374,6 @@ impl Workspace {
         if self.prompt.is_none() && self.prompt_nav.is_some() {
             if code == KeyCode::Char('q') {
                 return true;
-            }
-            if self
-                .prompt_nav
-                .as_ref()
-                .is_some_and(prompt::PromptNavigator::section_navigation_available)
-                && self.inspector_session().is_some()
-            {
-                if matches!(code, KeyCode::Tab | KeyCode::BackTab) {
-                    self.move_inspector_tab(sender, code == KeyCode::Tab);
-                    return false;
-                }
-                if key.modifiers == KeyModifiers::CONTROL
-                    && matches!(key.code, KeyCode::Left | KeyCode::Right)
-                {
-                    self.move_inspector_tab(sender, key.code == KeyCode::Right);
-                    return false;
-                }
-                if let Some(destination) = keymap::destination(code) {
-                    self.switch_view(sender, destination);
-                    return false;
-                }
             }
             self.prompt_nav_key(sender, key);
             return false;
@@ -6103,6 +6111,9 @@ fn private_session_query(workspace: &Workspace) -> bool {
 
 fn draw_workspace(frame: &mut Frame, workspace: &mut Workspace) {
     workspace.pointer.clear_frame();
+    if let Some(nav) = &mut workspace.prompt_nav {
+        nav.clear_pointer();
+    }
     draw_workspace_base(frame, workspace);
     if workspace.help.is_open() || workspace.palette.is_open() {
         workspace.pointer.clear_frame();
@@ -12175,6 +12186,119 @@ mod tests {
             workspace.acknowledge_redaction();
             assert!(ack.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn prompt_reader_keeps_keyboard_and_pointer_section_navigation_available() {
+        for (width, height) in [(60, 24), (80, 24), (120, 32)] {
+            for action in 0..6 {
+                let (mut workspace, _, _) = inline_private_fixture();
+                workspace.history.push(HistoryView::new(
+                    HistorySelection::Session(
+                        session("harness.fixture", "private-session", "running", None),
+                        SessionView::Overview,
+                    ),
+                    session_history_page(&["Session overview", "Session details"]),
+                ));
+                let (sender, requests) = mpsc::channel();
+                let screen = workspace_text(&mut workspace, width, height);
+                assert!(screen.contains("PRIVATE_FIRST_LINE_MARKER"));
+                match action {
+                    0 => {
+                        press(&mut workspace, &sender, KeyCode::Tab);
+                    }
+                    1 => {
+                        press(&mut workspace, &sender, KeyCode::BackTab);
+                    }
+                    2 => {
+                        workspace.key(
+                            &sender,
+                            event::KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL),
+                        );
+                    }
+                    3 => {
+                        press(&mut workspace, &sender, KeyCode::Char('1'));
+                    }
+                    4 | 5 => {
+                        assert!(mouse_at(
+                            &mut workspace,
+                            &sender,
+                            &screen,
+                            if action == 4 { "Details" } else { "1 Ag" },
+                            event::MouseEventKind::Down(event::MouseButton::Left)
+                        ));
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(
+                    workspace.prompt_nav.is_none(),
+                    "action {action}, width {width}"
+                );
+                assert!(
+                    !workspace_text(&mut workspace, width, height)
+                        .contains("PRIVATE_FIRST_LINE_MARKER")
+                );
+                if matches!(action, 3 | 5) {
+                    assert!(workspace.history.is_empty());
+                } else {
+                    assert!(
+                        matches!(requests.try_recv(), Ok(WorkspaceRequest::History { .. }))
+                            || workspace.inspector_tab() == inspector::Tab::Overview
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_prompt_chooser_accepts_clicks_without_clicking_through_modals() {
+        let (mut workspace, _, _) = inline_private_fixture();
+        let (sender, requests) = mpsc::channel();
+        let click = event::MouseEventKind::Down(event::MouseButton::Left);
+        let screen = workspace_text(&mut workspace, 80, 24);
+        assert!(mouse_at(
+            &mut workspace,
+            &sender,
+            &screen,
+            "Request 2 of 2",
+            click
+        ));
+        assert!(workspace.prompt_nav.as_ref().unwrap().chooser_open());
+        let screen = workspace_text(&mut workspace, 80, 24);
+        assert!(mouse_at(&mut workspace, &sender, &screen, "01 ", click));
+        assert!(!workspace.prompt_nav.as_ref().unwrap().chooser_open());
+        assert!(matches!(requests.try_recv(),
+            Ok(WorkspaceRequest::Work(WorkCommand::RevealPrompt(entry, _))) if entry.event_id == "older-prompt"));
+
+        let (mut workspace, _, _) = inline_private_fixture();
+        let screen = workspace_text(&mut workspace, 120, 32);
+        workspace.open_help();
+        assert!(!mouse_at(&mut workspace, &sender, &screen, "02 ", click));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn prompt_pointer_selects_the_rendered_request_and_scrolls_the_reader() {
+        let (mut workspace, _, _) = inline_private_fixture();
+        let (sender, requests) = mpsc::channel();
+        let screen = workspace_text(&mut workspace, 120, 32);
+        assert!(mouse_at(
+            &mut workspace,
+            &sender,
+            &screen,
+            "PRIVATE_FIRST_LINE_MARKER",
+            event::MouseEventKind::ScrollDown
+        ));
+        assert!(mouse_at(
+            &mut workspace,
+            &sender,
+            &screen,
+            "02 ",
+            event::MouseEventKind::Down(event::MouseButton::Left)
+        ));
+        assert!(matches!(requests.try_recv(),
+            Ok(WorkspaceRequest::Work(WorkCommand::RevealPrompt(entry, _))) if entry.event_id == "prompt-event"));
+        assert!(!workspace_text(&mut workspace, 120, 32).contains("PRIVATE_FIRST_LINE_MARKER"));
     }
 
     #[test]
