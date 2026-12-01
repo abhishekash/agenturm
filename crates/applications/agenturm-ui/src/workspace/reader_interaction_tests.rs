@@ -1,8 +1,74 @@
-use super::tests::{catalog, press, prompt_page, session, session_history_page, workspace_text};
+use super::tests::{
+    catalog, mouse_at, press, prompt_page, session, session_history_page, workspace_text,
+};
 use super::*;
 use std::io::Write;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[test]
+fn section_navigation_cancels_pending_prompt_text_and_rejects_late_delivery() {
+    for pointer in [false, true] {
+        let (entered, started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (sent, delivered) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut workspace = with_readers(
+                scope,
+                move |request, cancel| match request {
+                    WorkspaceRequest::Work(WorkCommand::Prompts(owner)) => Ok(
+                        WorkspaceResponse::Work(WorkResult::PromptHistory(prompt_page(owner))),
+                    ),
+                    WorkspaceRequest::Work(WorkCommand::RevealPrompt(_, mut delivery)) => {
+                        entered.send(cancel).unwrap();
+                        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                        let result = reveal(&mut delivery, "LATE PROMPT MUST NOT DISPLAY");
+                        sent.send(result.is_ok()).unwrap();
+                        result
+                    }
+                    WorkspaceRequest::History { .. } => {
+                        Ok(WorkspaceResponse::History(session_history_page(&[
+                            "Session details",
+                        ])))
+                    }
+                    _ => panic!("unexpected read"),
+                },
+                |_, _| panic!("no scheduled refresh"),
+            );
+            let row = workspace.agents.current().unwrap().clone();
+            workspace.history.push(HistoryView::new(
+                HistorySelection::Session(row.clone(), SessionView::Overview),
+                session_history_page(&["Session overview"]),
+            ));
+            let (sender, _) = mpsc::channel();
+            workspace.show_prompts(&sender, WorkAnchor::from(&row), false);
+            finish_read(&mut workspace, &sender);
+            press(&mut workspace, &sender, KeyCode::Enter);
+            let cancelled = started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let screen = workspace_text(&mut workspace, 80, 24);
+            assert!(screen.contains("Loading prompt"));
+            if pointer {
+                assert!(mouse_at(
+                    &mut workspace,
+                    &sender,
+                    &screen,
+                    "Details",
+                    event::MouseEventKind::Down(event::MouseButton::Left),
+                ));
+            } else {
+                press(&mut workspace, &sender, KeyCode::Tab);
+            }
+            assert!(workspace.prompt_nav.is_none());
+            assert!(cancelled.load(Ordering::Acquire));
+            release.send(()).unwrap();
+            assert!(!delivered.recv_timeout(Duration::from_secs(5)).unwrap());
+            finish_read(&mut workspace, &sender);
+            let screen = workspace_text(&mut workspace, 80, 24);
+            assert!(screen.contains("Session details value"));
+            assert!(!screen.contains("LATE PROMPT"));
+        });
+    }
+}
 
 fn with_readers<'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,

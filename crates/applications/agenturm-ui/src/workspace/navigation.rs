@@ -137,6 +137,18 @@ impl Workspace {
             return false;
         }
         let position = ratatui::layout::Position::new(event.column, event.row);
+        // Prompt content has its own rendered row/reader bounds. Modal help
+        // and palettes must not click through to those underlying regions.
+        if self.prompt.is_none()
+            && !self.help.is_open()
+            && !self.palette.is_open()
+            && let Some(nav) = &mut self.prompt_nav
+            && let Some(code) = nav.mouse(event)
+        {
+            self.prompt_nav_key(sender, plain_code(code));
+            self.reconcile_reads();
+            return true;
+        }
         match event.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                 if self.pointer.roster.contains(position) =>
