@@ -1,0 +1,88 @@
+name: macOS cockpit visual check
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/cockpit-macos-visual.yml"
+      - "scripts/usability/macos_terminal.py"
+      - "scripts/usability/macos_emulator/**"
+      - "scripts/usability/fixture.py"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: macos-cockpit-visual-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  visual:
+    name: Compare release frames in native AppKit terminal
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      BASELINE: 36206ccabdd59205d47c08d319dfa1d29ecf014d
+      CANDIDATE: 92efbec86aba0f3a33e16a781c3b75829dae942d
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BASELINE }}
+          path: reference
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+          persist-credentials: false
+      - name: Prepare both pinned native binaries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ $(uname -m) == arm64 ]]
+          prepare() {
+            local arm=$1 run=$2 digest=$3 root="$RUNNER_TEMP/$1" archive=agenturm-0.3.18-macos-aarch64.tar.gz
+            mkdir "$root"
+            if gh run download "$run" -n agenturm-rust-macos-aarch64-candidate -D "$root"; then
+              # Never use an archive on digest or revision mismatch.
+              [[ $(<"$root/source-commit.txt") == "$(git -C "$arm" rev-parse HEAD)" ]]
+              (cd "$root"; echo "$digest  $archive" | shasum -a 256 --check; tar -xzf "$archive")
+              bin="$root/${archive%.tar.gz}/bin"
+            else
+              # Artifacts expire. A rerun still works without cross-workflow artifact access.
+              rustup toolchain install 1.100.0 --profile minimal
+              (cd "$arm" && cargo build --release --locked --target-dir "$root/build" --bin agenturm \
+                --bin agenturm-plugin-host --bin agenturm-claude-harness --bin agenturm-pi-harness)
+              bin="$root/build/release"
+            fi
+            [[ $(lipo -archs "$bin/agenturm") == arm64 ]]
+            echo "${arm}_bin=$bin" >> "$GITHUB_ENV"
+          }
+          prepare reference 46367692999 8c7613a63c8b0421c790de7a06db787033aa5762cb6ff5b9c1a513efcd2db1af
+          prepare candidate 46485808867 46878a4794309d65e4be12edf1d1cf2ab0aa227727f06bee8314e01354028b5a
+      - name: Build the native AppKit terminal host
+        run: swift build --only-use-versions-from-resolved-file --package-path scripts/usability/macos_emulator --scratch-path "$RUNNER_TEMP/view" -c release
+      - name: Exercise real cockpits on a fresh synthetic archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/usability/macos_terminal.py "$reference_bin/agenturm" "$candidate_bin" \
+            --native-view "$RUNNER_TEMP/view/release/MacCockpitCapture" --output "$RUNNER_TEMP/frames"
+          git -C candidate rev-parse HEAD > "$RUNNER_TEMP/frames/candidate-revision.txt"
+          git -C reference rev-parse HEAD > "$RUNNER_TEMP/frames/baseline-revision.txt"
+          git -C candidate rev-parse HEAD:crates/applications/agenturm-ui > "$RUNNER_TEMP/frames/candidate-ui-tree.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-cockpit-frames
+          path: ${{ runner.temp }}/frames/
+          if-no-files-found: error
+          retention-days: 30
