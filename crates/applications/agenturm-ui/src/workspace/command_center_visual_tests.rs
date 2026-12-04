@@ -600,6 +600,56 @@ fn last_state_keeps_requests_and_lifecycle_separate_from_tool_results() {
 }
 
 #[test]
+fn mixed_provider_roster_shows_each_agent_name_in_full() {
+    let project = "/work/agenturm";
+    let codex = task(
+        "codex-opaque",
+        "Repair retry handling",
+        "running",
+        project,
+        1,
+    );
+    let mut claude = task(
+        "claude-opaque",
+        "Review release notes",
+        "completed",
+        project,
+        2,
+    );
+    claude.harness_id = "harness.claude".into();
+    let mut agents = AgentList::default();
+    agents.update(SessionCatalog {
+        sessions: vec![codex, claude],
+        request_continuation: None,
+        older: None,
+        notice: None,
+        local_day: 1..u64::MAX,
+    });
+    // Below the master/detail breakpoint the agent name only appears in the
+    // roster column, so this proves the column itself is wide enough.
+    let buffer = render(&mut agents, 100, 24, false, None);
+    let rows = glyph_lines(&buffer);
+    let header = rows
+        .iter()
+        .find(|line| line.contains("Last state"))
+        .unwrap();
+    let x = header.split_once("Agent").unwrap().0.cell_width();
+    for (title, name) in [
+        ("Repair retry handling", "Codex"),
+        ("Review release notes", "Claude Code"),
+    ] {
+        let y = rows
+            .iter()
+            .position(|line| line.contains(title))
+            .unwrap_or_else(|| panic!("missing {title}: {rows:?}")) as u16;
+        let cell: String = (x..x + command_center::AGENT_COLUMN_WIDTH)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect();
+        assert_eq!(cell.trim(), name, "{rows:?}");
+    }
+}
+
+#[test]
 fn palette_repaints_without_moving_the_underlying_task_through_resize() {
     let mut agents = fixture();
     let identity = session_key(agents.current().unwrap());
