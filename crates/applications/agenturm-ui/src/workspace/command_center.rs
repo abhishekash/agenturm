@@ -10,6 +10,13 @@ pub(in crate::workspace) mod home;
 const COMMAND_CENTER_MIN_WIDTH: u16 = 60;
 const COMMAND_CENTER_MIN_HEIGHT: u16 = 18;
 
+/// Agent names are observed labels, not fixed identifiers. "Claude Code" is
+/// eleven cells, so give the column that plus a trailing cell instead of
+/// truncating a recognizable agent to "Claude Co…". The extra cell is the
+/// widest that still leaves a mixed-provider roster legible at the minimum
+/// supported terminal width.
+pub(super) const AGENT_COLUMN_WIDTH: u16 = 12;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum Grouping {
     #[default]
@@ -1236,7 +1243,12 @@ fn draw_with_window(
     // In a narrow mixed-provider list, identity wins over recency. The exact
     // update time remains available in the task inspector.
     let show_updated = !mixed_providers || table_area.width >= 72;
-    let fixed_width = 14 + if show_provider { 11 } else { 0 } + if show_updated { 9 } else { 0 };
+    let fixed_width =
+        14 + if show_provider {
+            AGENT_COLUMN_WIDTH + 1
+        } else {
+            0
+        } + if show_updated { 9 } else { 0 };
     let task_width = table_area.width.saturating_sub(fixed_width);
     let roster = &agents.roster;
     let selected_display = if agents.show_more_selected && has_more {
@@ -1299,7 +1311,7 @@ fn draw_with_window(
     let mut widths = vec![Constraint::Fill(1)];
     let mut headings = vec![" Task"];
     if show_provider {
-        widths.push(Constraint::Length(10));
+        widths.push(Constraint::Length(AGENT_COLUMN_WIDTH));
         headings.push("Agent");
     }
     widths.push(Constraint::Length(11));
@@ -1561,7 +1573,10 @@ fn task_row(
     let height = title.len() as u16;
     let mut cells = vec![Text::from(title)];
     if show_provider {
-        cells.push(Text::styled(roster_cell(provider(row), 10), theme::muted()));
+        cells.push(Text::styled(
+            roster_cell(provider(row), AGENT_COLUMN_WIDTH),
+            theme::muted(),
+        ));
     }
     cells.push(match status(row) {
         RosterStatus::Badge(label) => {
