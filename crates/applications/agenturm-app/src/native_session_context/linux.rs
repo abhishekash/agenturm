@@ -392,8 +392,24 @@ struct ClaudeRow {
     #[serde(default, deserialize_with = "present_claude_identifier")]
     agent_id: Option<String>,
     custom_title: Option<String>,
+    ai_title: Option<String>,
     agent_name: Option<String>,
     cwd: Option<String>,
+}
+
+/// The two titles Claude Code records for one session. A rename
+/// (`custom-title`) is explicit operator intent and outlives later
+/// `ai-title` updates, so resolve it first regardless of file order.
+#[derive(Default)]
+struct ClaudeTitles {
+    custom: Option<String>,
+    ai: Option<String>,
+}
+
+impl ClaudeTitles {
+    fn resolve(self) -> Option<String> {
+        self.custom.or(self.ai)
+    }
 }
 
 fn present_claude_identifier<'de, D: Deserializer<'de>>(
@@ -502,7 +518,14 @@ fn claude_metadata(
     *budget -= proof.offset;
     let agent = first.agent_id.clone();
     let mut metadata = NativeContext::default();
-    update_claude(&mut metadata, first, &session, agent.as_deref());
+    let mut titles = ClaudeTitles::default();
+    update_claude(
+        &mut metadata,
+        &mut titles,
+        first,
+        &session,
+        agent.as_deref(),
+    );
     loop {
         let bytes = match next_line(&mut reader, &mut line, MAX_RECORD_BYTES) {
             Some(bytes) => bytes,
@@ -515,19 +538,30 @@ fn claude_metadata(
         count += bytes as u64;
         digest.update(&line);
         if let Ok(row) = serde_json::from_slice(&line) {
-            update_claude(&mut metadata, row, &session, agent.as_deref());
+            update_claude(&mut metadata, &mut titles, row, &session, agent.as_deref());
         }
     }
-    (count == proof.offset && format!("{:x}", digest.finalize()) == proof.digest)
-        .then_some((session, metadata))
+    if count == proof.offset && format!("{:x}", digest.finalize()) == proof.digest {
+        metadata.title = titles.resolve();
+        Some((session, metadata))
+    } else {
+        None
+    }
 }
 
-fn update_claude(metadata: &mut NativeContext, row: ClaudeRow, session: &str, agent: Option<&str>) {
+fn update_claude(
+    metadata: &mut NativeContext,
+    titles: &mut ClaudeTitles,
+    row: ClaudeRow,
+    session: &str,
+    agent: Option<&str>,
+) {
     if row.session_id.as_deref() != Some(session) || row.agent_id.as_deref() != agent {
         return;
     }
     match row.kind.as_deref() {
-        Some("custom-title") => metadata.title = label(row.custom_title.as_deref()),
+        Some("custom-title") => titles.custom = label(row.custom_title.as_deref()),
+        Some("ai-title") => titles.ai = label(row.ai_title.as_deref()),
         Some("agent-name") => metadata.agent_name = label(row.agent_name.as_deref()),
         _ => {}
     }
@@ -1169,6 +1203,62 @@ mod tests {
         )
         .unwrap();
         assert!(load(Some(&store), &db, &page, Some(&authority)).is_empty());
+    }
+
+    #[test]
+    fn claude_ai_title_names_the_session_and_an_explicit_rename_wins() {
+        let scratch = Scratch::new();
+        let db = scratch.0.join("history.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let user = concat!(
+            r#"{"type":"user","sessionId":"exact","cwd":"/work/titled","message":{"content":"Private prompt"}}"#,
+            "\n",
+        );
+        let ai = concat!(
+            r#"{"type":"ai-title","sessionId":"exact","aiTitle":"Trace navigation latency"}"#,
+            "\n",
+        );
+        let renamed = concat!(
+            r#"{"type":"custom-title","sessionId":"exact","customTitle":"Agents column padding"}"#,
+            "\n",
+        );
+        let ai_only = seed(
+            &mut store,
+            scratch.0.join("ai-title.jsonl"),
+            CLAUDE,
+            "harness.claude.ai",
+            "exact",
+            &format!("{user}{ai}"),
+        );
+        // The AI title may be rewritten after an explicit rename; the rename
+        // still owns the displayed name.
+        let renamed_after = seed(
+            &mut store,
+            scratch.0.join("renamed.jsonl"),
+            CLAUDE,
+            "harness.claude.renamed",
+            "exact",
+            &format!("{user}{renamed}{ai}"),
+        );
+        let authority = SourceAuthority {
+            sources: vec![ai_only, renamed_after],
+            codex_home: None,
+            follow: None,
+            roster_formats: Default::default(),
+            provider_display_names: Default::default(),
+        };
+        let page = store.query_sessions(&SessionQuery::latest(20)).unwrap();
+        let projected = load(Some(&store), &db, &page, Some(&authority));
+        let title = |source: &str| {
+            projected[&(ExtensionId::parse(source).unwrap(), "exact".into())]
+                .title
+                .as_deref()
+        };
+        assert_eq!(title("harness.claude.ai"), Some("Trace navigation latency"));
+        assert_eq!(
+            title("harness.claude.renamed"),
+            Some("Agents column padding")
+        );
     }
 
     #[test]
