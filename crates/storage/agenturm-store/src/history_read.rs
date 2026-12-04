@@ -19,6 +19,24 @@ const INDEXES: [&str; 3] = [
      WHERE json_extract(kind_json, '$.kind') IN ('lifecycle', 'relationship')",
 ];
 
+/// Sparse workspace projections (traces and MCP calls) have the same order as
+/// the recent-history index but only a small slice of the store. Without a
+/// partial index an empty projection walks every retained observation before
+/// it can conclude that nothing matches.
+pub(super) const PROJECTION_INDEX_NAMES: &[&str] = &[
+    "agenturm_trace_observations_by_time",
+    "agenturm_mcp_observations_by_time",
+];
+
+const PROJECTION_INDEXES: [&str; 2] = [
+    "CREATE INDEX agenturm_trace_observations_by_time ON agenturm_observations(
+        observed_at_unix_ns DESC, source_id DESC, event_id DESC, revision DESC)
+     WHERE json_extract(kind_json, '$.kind') IN ('trace_span', 'span_token_usage', 'trace_progress')",
+    "CREATE INDEX agenturm_mcp_observations_by_time ON agenturm_observations(
+        observed_at_unix_ns DESC, source_id DESC, event_id DESC, revision DESC)
+     WHERE json_extract(kind_json, '$.kind')='mcp_call'",
+];
+
 pub(super) fn create_indexes(connection: &Connection) -> Result<()> {
     for sql in INDEXES {
         connection.execute_batch(sql)?;
@@ -26,18 +44,37 @@ pub(super) fn create_indexes(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_indexes(connection: &Connection) -> Result<()> {
-    for (name, expected) in INDEX_NAMES.iter().zip(INDEXES) {
+pub(super) fn create_projection_indexes(connection: &Connection) -> Result<()> {
+    for sql in PROJECTION_INDEXES {
+        connection.execute_batch(sql)?;
+    }
+    Ok(())
+}
+
+fn validate_named_indexes(
+    connection: &Connection,
+    names: &[&str],
+    expected_sql: &[&str],
+) -> Result<()> {
+    for (name, expected) in names.iter().zip(expected_sql) {
         let sql: String = connection.query_row(
             "SELECT sql FROM sqlite_schema WHERE type='index' AND name=?1",
             [name],
             |row| row.get(0),
         )?;
-        if sql != expected {
+        if sql != *expected {
             return Err(StoreError::UnrecognizedDatabase);
         }
     }
     Ok(())
+}
+
+pub(super) fn validate_indexes(connection: &Connection) -> Result<()> {
+    validate_named_indexes(connection, INDEX_NAMES, &INDEXES)
+}
+
+pub(super) fn validate_projection_indexes(connection: &Connection) -> Result<()> {
+    validate_named_indexes(connection, PROJECTION_INDEX_NAMES, &PROJECTION_INDEXES)
 }
 
 #[cfg(test)]
@@ -49,7 +86,7 @@ pub(super) fn drop_indexes(connection: &Connection) {
              DROP TABLE agenturm_session_catalog_state; DROP TABLE agenturm_session_summaries;",
         )
         .unwrap();
-    for name in INDEX_NAMES {
+    for name in INDEX_NAMES.iter().chain(PROJECTION_INDEX_NAMES) {
         connection
             .execute_batch(&format!("DROP INDEX {name}"))
             .unwrap();
@@ -275,6 +312,75 @@ mod tests {
         assert!(absent.is_none());
         assert_eq!(statement.get_status(StatementStatus::FullscanStep), 0);
         assert!(statement.get_status(StatementStatus::VmStep) < 100);
+    }
+
+    #[test]
+    fn sparse_workspace_projections_use_partial_indexes() {
+        use agenturm_kernel::retained_history::HistoryProjection;
+        let fixture = Fixture::new();
+        let mut store = Store::open(fixture.db()).unwrap();
+        seed(&mut store, 50_000);
+        for projection in [
+            HistoryProjection::Traces { trace_id: None },
+            HistoryProjection::Mcp { query: None },
+        ] {
+            let page = store
+                .query_projected_history(
+                    &ObservationQuery::latest(64),
+                    &projection,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(page.observations.is_empty());
+            let (scans, sorts, steps) = LAST_WORK.get();
+            assert_eq!(sorts, 0, "projection must not build a temporary sort");
+            assert!(
+                scans <= 64,
+                "absent projection scanned retained non-matching rows: {scans}"
+            );
+            assert!(steps < 50_000, "projection VM steps: {steps}");
+        }
+    }
+
+    #[test]
+    fn v32_writer_upgrade_adds_sparse_projection_indexes_without_changing_history() {
+        use agenturm_kernel::retained_history::HistoryProjection;
+        let fixture = Fixture::new();
+        let mut store = Store::open(fixture.db()).unwrap();
+        seed(&mut store, 2_000);
+        let expected = store.observation_page(64).unwrap();
+        store
+            .connection
+            .execute_batch(
+                "DROP INDEX agenturm_trace_observations_by_time;
+                 DROP INDEX agenturm_mcp_observations_by_time;
+                 UPDATE agenturm_store_meta SET value='agenturm.observation-store.v32'
+                 WHERE key='format';
+                 PRAGMA user_version=32;",
+            )
+            .unwrap();
+        drop(store);
+        validate_marked_shape(&Store::open_read_only(fixture.db()).unwrap().connection, 32)
+            .unwrap();
+        let upgraded = Store::open(fixture.db()).unwrap();
+        validate_marked_shape(&upgraded.connection, crate::SCHEMA_VERSION).unwrap();
+        assert_eq!(upgraded.observation_page(64).unwrap(), expected);
+        let page = upgraded
+            .query_projected_history(
+                &ObservationQuery::latest(64),
+                &HistoryProjection::Traces { trace_id: None },
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(page.observations.is_empty());
+        assert!(
+            LAST_WORK.get().0 <= 64,
+            "upgraded store must use the sparse trace index"
+        );
     }
 
     #[test]

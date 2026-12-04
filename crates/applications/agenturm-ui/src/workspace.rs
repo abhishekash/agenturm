@@ -5981,6 +5981,7 @@ fn pending_evidence_titles(selection: &HistorySelection) -> Option<(&'static str
         }
         HistorySelection::All(WorkspaceView::Activity)
         | HistorySelection::Session(_, SessionView::Activity) => Some(("Activity", "Event detail")),
+        HistorySelection::All(WorkspaceView::Mcp) => Some(("MCP", "Tool call")),
         HistorySelection::All(WorkspaceView::Findings) => Some(("Findings", "Evidence inspector")),
         HistorySelection::All(WorkspaceView::Host) => Some(("Host now", "Collection status")),
         HistorySelection::All(WorkspaceView::Usage)
@@ -6257,11 +6258,18 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
     if workspace.history.is_empty()
         && full.width >= MIN_WIDTH
         && full.height >= MIN_HEIGHT
-        && let Some(Change::Open(selection)) = &workspace.pending
+        && let Some(Change::Open(selection) | Change::Navigate(selection)) = &workspace.pending
         && let Some((title, inspector)) = pending_evidence_titles(selection)
     {
-        let area =
-            navigation::history_bar(frame, full, Destination::Agents, &mut workspace.pointer);
+        // A destination change must show its own highlighted tab and loading
+        // state immediately. Falling back to the roster for the whole read
+        // makes a click or keypress look ignored on a large store.
+        let area = navigation::history_bar(
+            frame,
+            full,
+            navigation::destination(selection),
+            &mut workspace.pointer,
+        );
         evidence_view::loading(frame, area, title, inspector);
         return;
     }
@@ -10280,6 +10288,43 @@ mod tests {
             assert!(workspace.history.is_empty());
             assert_eq!(workspace.agents.current(), Some(&target));
         }
+    }
+
+    #[test]
+    fn pending_workspace_navigation_shows_the_destination_loading_state() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (sender, receiver) = mpsc::channel();
+        let click = MouseEventKind::Down(MouseButton::Left);
+        let mut workspace = Workspace::new();
+        workspace.agents.update(catalog(vec![session(
+            "harness.codex",
+            "first",
+            "running",
+            None,
+        )]));
+        let roster = workspace_text(&mut workspace, 120, 32);
+        assert!(roster.contains("command center"), "{roster}");
+        assert!(mouse_at(
+            &mut workspace,
+            &sender,
+            &roster,
+            "4 Traces",
+            click
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WorkspaceRequest::History {
+                selection: HistorySelection::All(WorkspaceView::Traces),
+                ..
+            })
+        ));
+        // The click must visibly select Traces and show its loading panes
+        // instead of leaving the roster in place for the whole read.
+        let pending = workspace_text(&mut workspace, 120, 32);
+        assert!(!pending.contains("command center"), "{pending}");
+        assert!(pending.contains("Agenturm / Traces"), "{pending}");
+        assert!(pending.contains("Loading history"), "{pending}");
+        assert!(pending.contains("Execution tree"), "{pending}");
     }
 
     #[test]

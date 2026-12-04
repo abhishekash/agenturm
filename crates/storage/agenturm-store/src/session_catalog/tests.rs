@@ -121,6 +121,12 @@ fn downgrade(connection: &Connection, version: i64) {
             .execute_batch("DROP TABLE agenturm_session_summaries")
             .unwrap();
     }
+    // Older versions never carried the sparse projection indexes.
+    for name in crate::history_read::PROJECTION_INDEX_NAMES {
+        connection
+            .execute_batch(&format!("DROP INDEX IF EXISTS {name}"))
+            .unwrap();
+    }
     connection
         .execute(
             "UPDATE agenturm_store_meta SET value=?1 WHERE key='format'",

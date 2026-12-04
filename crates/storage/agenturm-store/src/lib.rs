@@ -107,7 +107,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 32;
+const SCHEMA_VERSION: i64 = 33;
 pub const MAX_HOST_HISTORY_PAGE: usize = 64;
 const MAX_BATCH_EVENTS: usize = 2_048;
 pub const MAX_OTLP_BATCH_SPANS: usize = 1_024;
@@ -139,7 +139,8 @@ const STORE_MARKER_V28: &str = "agenturm.observation-store.v28";
 const STORE_MARKER_V29: &str = "agenturm.observation-store.v29";
 const STORE_MARKER_V30: &str = "agenturm.observation-store.v30";
 const STORE_MARKER_V31: &str = "agenturm.observation-store.v31";
-const STORE_MARKER: &str = "agenturm.observation-store.v32";
+const STORE_MARKER_V32: &str = "agenturm.observation-store.v32";
+const STORE_MARKER: &str = "agenturm.observation-store.v33";
 const STORE_MARKER_V9: &str = "agenturm.observation-store.v9";
 const STORE_MARKER_V8: &str = "agenturm.observation-store.v8";
 const STORE_MARKER_V7: &str = "agenturm.observation-store.v7";
@@ -689,6 +690,12 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
     if version >= 32 {
         expected.push(("index".into(), "agenturm_request_index_by_age".into()));
     }
+    if version >= 33 {
+        for name in history_read::PROJECTION_INDEX_NAMES {
+            expected.push(("index".into(), (*name).into()));
+        }
+        history_read::validate_projection_indexes(connection)?;
+    }
     expected.sort();
     if objects != expected {
         return Err(StoreError::UnrecognizedDatabase);
@@ -731,6 +738,7 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
         29 => STORE_MARKER_V29,
         30 => STORE_MARKER_V30,
         31 => STORE_MARKER_V31,
+        32 => STORE_MARKER_V32,
         SCHEMA_VERSION => STORE_MARKER,
         _ => return Err(StoreError::UnrecognizedDatabase),
     };
@@ -1258,6 +1266,7 @@ impl Store {
             usage_history::create_index(&transaction)?;
             native_attention::create_schema(&transaction)?;
             history_read::create_indexes(&transaction)?;
+            history_read::create_projection_indexes(&transaction)?;
             session_catalog::backfill::install(&transaction)?;
             request_index::install(&transaction, true)?;
             initialize_history_identity(&transaction)?;
@@ -1675,13 +1684,24 @@ impl Store {
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version: i64 =
                 transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            if (30..SCHEMA_VERSION).contains(&version) {
+            if (30..=31).contains(&version) {
                 validate_marked_shape(&transaction, version)?;
                 if version == 30 {
                     request_index::install(&transaction, false)?;
                 } else {
                     request_index::upgrade_v31(&transaction)?;
                 }
+                transaction.execute(
+                    "UPDATE agenturm_store_meta SET value=?1 WHERE key='format'",
+                    [STORE_MARKER_V32],
+                )?;
+                transaction.pragma_update(None, "user_version", 32)?;
+            }
+            let version: i64 =
+                transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if version == 32 {
+                validate_marked_shape(&transaction, 32)?;
+                history_read::create_projection_indexes(&transaction)?;
                 transaction.execute(
                     "UPDATE agenturm_store_meta SET value=?1 WHERE key='format'",
                     [STORE_MARKER],
@@ -2297,6 +2317,18 @@ impl Store {
             Some("permissions") => history_projection::PERMISSIONS_FILTER,
             _ => "1",
         };
+        // Trace and MCP pages are sparse in most stores. Bind their kind set as
+        // a top-level predicate (not only inside the projection CASE) so the
+        // planner can use the matching partial index and stop immediately when
+        // nothing matches instead of walking every retained row.
+        let projection_kind_filter = match projection {
+            Some("traces") if filter.is_none() => {
+                "json_extract(observation.kind_json,'$.kind')
+                    IN ('trace_span','span_token_usage','trace_progress')"
+            }
+            Some("mcp") => "json_extract(observation.kind_json,'$.kind')='mcp_call'",
+            _ => "1",
+        };
         // Keep exact scopes and keyset boundaries visible to SQLite's planner.
         // Nullable-parameter ORs prevent an indexed session seek and make an
         // older page walk all newer rows before reaching its cursor.
@@ -2342,6 +2374,7 @@ impl Store {
              WHERE history_batch.sequence <= ?1
                AND ({source_filter})
                AND {session_filter}
+               AND ({projection_kind_filter})
                AND (?12 = 0 OR EXISTS (
                     SELECT 1
                     FROM agenturm_observations AS anchor
