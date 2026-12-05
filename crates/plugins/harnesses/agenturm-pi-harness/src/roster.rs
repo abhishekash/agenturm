@@ -71,7 +71,31 @@ fn inferred_title(content: &serde_json::Value) -> Option<String> {
             character
         });
     }
-    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    while title.ends_with(['?', '.', '!', ' ']) {
+        title.pop();
+    }
+    for prefix in [
+        "are there ",
+        "is there ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "please ",
+        "where are we with ",
+        "how do i ",
+        "how do we ",
+        "help me ",
+    ] {
+        if title.to_ascii_lowercase().starts_with(prefix) && title.len() > prefix.len() {
+            title = title[prefix.len()..].trim_start().to_owned();
+            break;
+        }
+    }
+    let mut characters = title.chars();
+    if let Some(first) = characters.next() {
+        title = first.to_uppercase().collect::<String>() + characters.as_str();
+    }
     (!title.is_empty()).then_some(title)
 }
 
@@ -269,6 +293,18 @@ mod tests {
         assert_eq!(
             inferred.title.as_deref(),
             Some("Fix sparse trace navigation")
+        );
+        let question = read(&format!(
+            "{header}{}",
+            concat!(
+                r#"{"type":"message","message":{"role":"user","content":"are there uncommitted changes in main ?"}}"#,
+                "\n",
+            )
+        ))
+        .unwrap();
+        assert_eq!(
+            question.title.as_deref(),
+            Some("Uncommitted changes in main")
         );
 
         let named = read(&format!(

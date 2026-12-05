@@ -142,11 +142,11 @@ def story(root, binaries, fixture_adapter):
         collect()
         # No saved tasks or content grants. The same session ID belongs to three sources.
         for size in SIZES:
-            cells = screen(["Fix tax rounding", "Check refunds", "Review receipts", "Last: Tests failed"], size=size)
+            cells = screen(["Fix tax rounding", "Check refunds", "Review receipts", "Pi session"], size=size)
             require(f"v{version}" in cells.splitlines()[0], "cockpit header must match the running CLI version")
             require("Unknown" not in cells, "roster or selected task showed a placeholder status")
-            require(any("Last: Tests failed" in line and "Pi" in line for line in cells.splitlines()),
-                    "action and result must lead the unnamed Pi row, not appear only in details")
+            require(any("Pi" in line and "Pi session" in line for line in cells.splitlines()),
+                    "the unnamed Pi row keeps a stable one-line fallback name")
         # Also run the default cockpit, with no --db and no saved tasks. It must recover
         # members from the configured follow roots, not from archive sources.json.
         live_root = f.home / ".pi/agent/sessions"
@@ -182,7 +182,7 @@ def story(root, binaries, fixture_adapter):
         with terminal(f, 120, 36) as send:
             send("wait", present=["Fix tax rounding", "Review receipts"], absent=[CANARY])
             send("key", key="/tests failed")
-            cells = send("wait", present=["Last: Tests failed", "Session name unavailable"], absent=["Fix tax rounding", CANARY])
+            cells = send("wait", present=["Session name unavailable"], absent=["Fix tax rounding", CANARY])
             require("b then n: add a task title" in cells, "missing unnamed-session guidance")
             send("key", key="\r")
             send("key", key="b")
@@ -261,7 +261,7 @@ def main():
     print(
         "Native roster names passed: Pi, OpenCode WAL and an independent configured reader; "
         "three sizes, no-argument follow discovery, interactive naming, rename, stale/replaced source, "
-        "mid-sweep prior vs new owners, epoch replacement, unnamed action/results, missing format and saved-title precedence."
+        "mid-sweep prior vs new owners, epoch replacement, one-line unnamed fallback, missing format and saved-title precedence."
     )
 
 

@@ -17,6 +17,10 @@ const COMMAND_CENTER_MIN_HEIGHT: u16 = 18;
 /// supported terminal width.
 pub(super) const AGENT_COLUMN_WIDTH: u16 = 12;
 
+/// Keep every task title scannable on one line, even on a very wide terminal.
+/// The full title remains in the selected-task pane.
+const TASK_TITLE_CELLS: u16 = 64;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum Grouping {
     #[default]
@@ -155,11 +159,6 @@ pub(super) fn roster_activity(row: &RecordedSession) -> Option<&str> {
         .filter(|v| !v.trim().is_empty())
 }
 
-fn show_roster_outcome(row: &RecordedSession) -> bool {
-    (row.reason.is_some() || row.state.as_deref() == Some("interrupted"))
-        && row.state.as_deref().and_then(outcome_label).is_some()
-}
-
 pub(super) fn group(row: &RecordedSession, grouping: Grouping) -> &str {
     match grouping {
         Grouping::Project => project(row),
@@ -273,10 +272,6 @@ impl CatalogLabels {
                 .and_then(|_| self.projects.get(project(row)).cloned())
         });
         add_distinguishing_labels(&mut self.names, |key| Some(provider(rows[key]).to_owned()));
-        add_distinguishing_labels(&mut self.names, |key| {
-            let row = rows[key];
-            recorded_name(row).and_then(|_| recorded_time(row.updated_at_unix_ns))
-        });
         for (label, keys) in label_groups(&self.names) {
             if keys.len() > 1 || self.numbers.contains_key(&label) {
                 let numbers = self.numbers.entry(label).or_default();
@@ -363,20 +358,6 @@ fn add_distinguishing_labels(
             }
         }
     }
-}
-
-fn recorded_time(nanos: u64) -> Option<String> {
-    if nanos == 0 {
-        return None;
-    }
-    let timestamp = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos)).ok()?;
-    Some(format!(
-        "{} {:02}:{:02}:{:02} UTC",
-        timestamp.date(),
-        timestamp.hour(),
-        timestamp.minute(),
-        timestamp.second()
-    ))
 }
 
 /// A selectable Home row, indexed into the exact catalog from which it was built.
@@ -671,16 +652,10 @@ impl Roster {
                     .push(DisplayRow::Group(format!(" {label} · {}", groups[key])));
                 previous = Some(key);
             }
-            // Named rows stay on one line; the selected-task pane owns the
-            // supporting metadata. A second line is reserved for something the
-            // operator must act on: an open request, a failed/interrupted run,
-            // or the last action of a session with no usable name.
-            let attention = attention_context(row).is_some();
-            let height = 1 + u16::from(
-                attention
-                    || (!attention && show_roster_outcome(row))
-                    || (recorded_name(row).is_none() && roster_activity(row).is_some()),
-            );
+            // The roster is a scanning surface: one line per task. Agent
+            // context, open requests, outcomes and recent activity live in the
+            // selected-task pane and the Last state column.
+            let height = 1;
             roster.task_rows.push(roster.rows.len());
             roster.rows.push(DisplayRow::Task { position, height });
         }
@@ -1488,42 +1463,12 @@ fn task_row(
         " "
     };
     let indent = "  ".repeat(item.depth.min(4));
-    // A caption describes a retained action, not the name of a task. Keep the
-    // stable owner label visible and keep actionable requests ahead of captions.
     let name = visible_text(&agents.catalog_labels.session_name(row));
-    let named = recorded_name(row).is_some();
-    let (primary, secondary) = match roster_activity(row) {
-        Some(last) if !named && row.pending_requests.is_empty() => {
-            (format!("Last: {}", visible_text(last)), Some(name))
-        }
-        activity => (name, activity.map(visible_text)),
-    };
-    let text = format!("{indent}{marker} {primary}");
-    let mut title = vec![Line::styled(
-        roster_cell(&text, task_width),
+    let text = format!("{indent}{marker} {name}");
+    let title = vec![Line::styled(
+        roster_cell(&text, task_width.min(TASK_TITLE_CELLS)),
         heading_style(),
     )];
-    let attention = attention_context(row);
-    let has_attention = attention.is_some();
-    let outcome = if !has_attention && show_roster_outcome(row) {
-        outcome_context(row)
-    } else {
-        None
-    };
-    let mut support = Vec::new();
-    if let Some(attention) = attention {
-        support.push(attention);
-    } else if !named && let Some(secondary) = secondary {
-        support.push(secondary);
-    }
-    support.extend(outcome);
-    let supporting = support.join(" · ");
-    if !supporting.is_empty() {
-        title.push(Line::styled(
-            roster_cell(&format!("{indent}  {supporting}"), task_width),
-            theme::muted(),
-        ));
-    }
     let height = title.len() as u16;
     let mut cells = vec![Text::from(title)];
     if show_provider {

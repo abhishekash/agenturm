@@ -11507,19 +11507,14 @@ mod tests {
                 text.contains("Codex worker · payments-api"),
                 "{width}: {text}"
             );
+            // One line per task: the recorded action stays in the detail pane.
             assert!(
-                text.contains("Last: Checking budget race"),
+                !text.contains("Last: Checking budget race"),
                 "{width}: {text}"
             );
             assert!(!text.contains("w-1"), "{width}: {text}");
             assert!(text.contains("payments-helper"), "{width}: {text}");
             assert!(!text.contains("Name unavailable"), "{width}: {text}");
-            if width < 120 {
-                assert!(
-                    !text.contains("Codex · Checking budget race"),
-                    "{width}: {text}"
-                );
-            }
         }
     }
 
