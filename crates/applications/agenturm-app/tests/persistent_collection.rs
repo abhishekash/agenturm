@@ -411,10 +411,8 @@ fn watch_collects_with_no_cockpit_and_retains_receipts_across_restart() {
     let mut second = Cockpit::launch(fixture.command());
     for reader in [&mut first, &mut second] {
         reader.wait_for(NATIVE_ROSTER_ROW);
-        // This unnamed owner's trace leads its row. Ratatui can reuse cells
-        // from "Agent session", so the full label isn't contiguous on the wire.
-        reader.wait_for("Last:");
-        reader.wait_for("trace");
+        // The roster stays one line per task; trace evidence lives in the
+        // selected-task pane and the retained-store assertions below.
     }
     let calls = wait_until(|| {
         let calls = fs::read_to_string(fixture.0.join("systemctl.calls")).unwrap();
