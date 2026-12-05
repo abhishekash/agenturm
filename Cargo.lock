@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agenturm-app"
-version = "0.3.21"
+version = "0.3.22"
 dependencies = [
  "agenturm-claude-harness",
  "agenturm-codex-harness",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "agenturm-ui"
-version = "0.3.21"
+version = "0.3.22"
 dependencies = [
  "agenturm-kernel",
  "agenturm-lifecycle-extension-fixture",

@@ -460,15 +460,42 @@ fn check_result(item: &Value) -> Option<&'static str> {
 fn task_completion(payload: &Value) -> Option<(&'static str, &'static str)> {
     match payload.get("error") {
         None | Some(Value::Null) => Some(("completed", "codex_task_complete")),
-        Some(error)
-            if error
-                .get("message")
-                .and_then(Value::as_str)
-                .is_some_and(|message| !message.is_empty()) =>
-        {
-            Some(("failed", "codex_task_failed"))
+        Some(error) => {
+            let message = error.get("message").and_then(Value::as_str)?;
+            if message.is_empty() {
+                return None;
+            }
+            Some(("failed", failure_reason(message)))
         }
-        _ => None,
+    }
+}
+
+/// Classify a provider error without retaining its text. Raw messages can
+/// contain prompts, paths or credentials; only this closed code is stored.
+fn failure_reason(message: &str) -> &'static str {
+    let message = message.to_ascii_lowercase();
+    if message.contains("network permission was revoked") {
+        "codex_network_permission_revoked"
+    } else if message.contains("access token")
+        || message.contains("authentication")
+        || message.contains("unauthorized")
+        || message.contains("credential")
+    {
+        "codex_authentication_failed"
+    } else if message.contains("rate limit")
+        || message.contains("quota")
+        || message.contains("too many requests")
+        || message.contains(" 429")
+    {
+        "codex_rate_limited"
+    } else if message.contains("context") && message.contains("limit") {
+        "codex_context_limit"
+    } else if message.contains("sandbox") || message.contains("permission denied") {
+        "codex_sandbox_denied"
+    } else if message.contains("network") || message.contains("connection") {
+        "codex_network_error"
+    } else {
+        "codex_task_failed"
     }
 }
 
@@ -1197,6 +1224,20 @@ mod tests {
             !serde_json::to_string(&facts)
                 .unwrap()
                 .contains("private provider failure")
+        );
+        let (classified, _) = translate(
+            json!({"type":"task_complete","turn_id":"turn-1","error":{
+                "message":"Fatal error: application network permission was revoked"}}),
+            &running,
+        );
+        assert_eq!(
+            classified[0]["payload"],
+            json!({"state":"failed","reason_code":"codex_network_permission_revoked"})
+        );
+        assert!(
+            !serde_json::to_string(&classified)
+                .unwrap()
+                .contains("network permission was revoked")
         );
         let (ambiguous, _) = translate(
             json!({"type":"task_complete","turn_id":"turn-1","error":{"unexpected":true}}),

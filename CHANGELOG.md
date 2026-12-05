@@ -1,5 +1,11 @@
 # Changelog
 
+## Rust 0.3.22 — recorded failure causes
+
+- Show why a Codex run failed without retaining provider error text. `task_complete` errors are classified as network permission, authentication, rate limit, context limit, sandbox, or network failures; the selected task shows the cause instead of **Failure cause not recorded**. Raw messages are never stored. [Session names](docs/usability/session-names.md)
+
+[Rust 0.3.22 release notes](docs/releases/rust-0.3.22.html)
+
 ## Rust 0.3.21 — archived roster ordering
 
 - Keep an explicit archive's roster ordered by retained activity. Native file clocks now affect **Updated** only while live follow collection is active, so copied or restored transcripts with fresh mtimes cannot jump ahead of the recorded order. [Session names](docs/usability/session-names.md)

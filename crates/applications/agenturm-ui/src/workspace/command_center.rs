@@ -1023,6 +1023,12 @@ fn display_reason(reason: &str) -> Option<&'static str> {
     // legacy values only; the observed run state is enough for other sources.
     Some(match reason {
         "codex_approval_request" | "native_approval_request" | "approval" => "Approval requested",
+        "codex_network_permission_revoked" => "Network permission revoked",
+        "codex_authentication_failed" => "Provider authentication failed",
+        "codex_rate_limited" => "Provider rate limit",
+        "codex_context_limit" => "Context limit reached",
+        "codex_sandbox_denied" => "Sandbox permission denied",
+        "codex_network_error" => "Network error",
         "codex_user_input_request"
         | "native_user_input_request"
         | "kiro_interaction_pending"
