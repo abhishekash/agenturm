@@ -12,7 +12,6 @@ use super::navigation::{Pointer, Target};
 use super::{HistorySelection, HistoryView, RecordedSession, SessionView, age};
 use crate::{MIN_HEIGHT, MIN_WIDTH, label_style, theme, visible_text};
 use ratatui::Frame;
-use ratatui::buffer::CellWidth;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -130,7 +129,7 @@ pub(super) fn draw(
         return;
     }
     let [head, tabs, body, footer] = Layout::vertical([
-        Constraint::Length(2),
+        Constraint::Length(3),
         Constraint::Length(1),
         Constraint::Min(1),
         Constraint::Length(3),
@@ -220,7 +219,7 @@ pub(super) fn draw_prompts(
         return;
     }
     let [head, tabs, body, footer] = Layout::vertical([
-        Constraint::Length(2),
+        Constraint::Length(3),
         Constraint::Length(1),
         Constraint::Min(1),
         Constraint::Length(3),
@@ -260,29 +259,26 @@ fn draw_header(
 ) {
     let name = visible_text(&labels.session_name(session));
     let project = project_label(session);
-    let state_label = session.state.as_deref().unwrap_or("unknown");
-    let context = format!(
-        " {} · {} · recorded {} · {}",
-        visible_text(session.provider_label()),
-        visible_text(&project),
-        visible_text(state_label),
-        age(session.updated_at_unix_ns),
-    );
+    let provider = visible_text(session.provider_label());
+    let state = visible_text(session.state.as_deref().unwrap_or("unknown"));
+    let updated = age(session.updated_at_unix_ns);
+    let context = if head.width < 100 {
+        format!(" {state} · updated {updated} · {provider} · {project}")
+    } else {
+        let mut context = format!(" {provider} · {project} · recorded {state} · {updated}");
+        if let Some(worker) = session.worker_id.as_deref() {
+            context.push_str(&format!(" · worker {}", visible_text(worker)));
+        }
+        context
+    };
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
+        Paragraph::new(vec![
+            Line::styled(
                 format!(" Session · {name}"),
                 theme::foreground(theme::palette().text).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                format!("   {context}"),
-                if context.cell_width() + name.cell_width() + 14 <= head.width {
-                    label_style()
-                } else {
-                    theme::muted()
-                },
-            ),
-        ]))
+            Line::styled(context, label_style()),
+        ])
         .block(
             Block::default()
                 .borders(Borders::BOTTOM)
@@ -330,6 +326,40 @@ mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
 
+    fn session() -> RecordedSession {
+        use super::super::{HomeEvidence, ProjectOrigin, ReviewVersion};
+
+        RecordedSession {
+            harness_id: "harness.codex".into(),
+            provider_display_name: None,
+            session_id: "opaque-session-id".into(),
+            worker_id: Some("worker-123".into()),
+            task_title: Some(
+                "A deliberately long task title that would hide the session context".into(),
+            ),
+            native_context: None,
+            project_path: Some("/home/user/projects/agenturm".into()),
+            project_origin: Some(ProjectOrigin::NativeRecordedWorkspace),
+            updated_at_unix_ns: 0,
+            snapshot_id: 42.into(),
+            state: Some("waiting".into()),
+            reason: None,
+            turn_id: None,
+            parent_session_id: None,
+            relationship_kind: None,
+            review_version: ReviewVersion {
+                receipt_sequence: 1,
+                retained_observations: 1,
+            },
+            reviewed: false,
+            review_status_known: true,
+            pending_status_known: true,
+            history_identity: None,
+            pending_requests: Vec::new(),
+            home_evidence: HomeEvidence::default(),
+        }
+    }
+
     #[test]
     fn active_inspector_section_stays_visible_at_the_minimum_width() {
         for tab in Tab::ORDER {
@@ -349,5 +379,26 @@ mod tests {
                 [Tab::ORDER.iter().position(|t| *t == tab).unwrap()];
             assert_eq!(label.trim_start_matches('>'), expected);
         }
+    }
+
+    #[test]
+    fn compact_inspector_keeps_session_state_visible_below_a_long_title() {
+        let session = session();
+        let mut labels = command_center::CatalogLabels::default();
+        labels.update(std::slice::from_ref(&session));
+        let mut terminal = Terminal::new(TestBackend::new(60, 3)).unwrap();
+
+        terminal
+            .draw(|frame| draw_header(frame, frame.area(), &session, &labels))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let context: String = buffer.content()[60..120]
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(context.starts_with(" waiting · updated "));
+        assert!(context.contains("Codex"));
+        assert!(context.contains("agenturm"));
     }
 }
