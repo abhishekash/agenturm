@@ -2551,6 +2551,15 @@ fn enrich_session_catalog(
     for ((row, session), key) in catalog.sessions.iter_mut().zip(&page.sessions).zip(keys) {
         let session_key = (session.harness_id.clone(), session.session_id.clone());
         let metadata = native.remove(&session_key);
+        if let Some(native_at) = metadata
+            .as_ref()
+            .and_then(|row| row.native_updated_at_unix_ns)
+        {
+            // Recency is the native source clock, not how far the collector
+            // has backfilled. A running session stays visibly current while
+            // its transcript backlog is still being ingested.
+            row.updated_at_unix_ns = row.updated_at_unix_ns.max(native_at);
+        }
         let task_title = titles
             .remove(&session_key)
             .or_else(|| metadata.as_ref().and_then(|row| row.title.clone()))

@@ -290,15 +290,23 @@ fn start_collection(directory: &Path, db: &Path, live: &Arc<LiveStartup>) -> Res
     if live.stop.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let store = match Store::open_collector(db) {
-        Ok(store) => store,
-        Err(StoreError::WriterLease(error)) if error.kind() == ErrorKind::WouldBlock => {
-            live.set_notice(
-                "Opened shared history while another process owned the writer lease.".into(),
-            );
+    // A second cockpit must not stay read-only forever because the first one
+    // has not exited yet. Keep retrying the lease so collection resumes as soon
+    // as the other owner closes, without requiring another app restart.
+    let store = loop {
+        if live.stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        Err(error) => return Err(format!("open cockpit database failed: {error}")),
+        match Store::open_collector(db) {
+            Ok(store) => break store,
+            Err(StoreError::WriterLease(error)) if error.kind() == ErrorKind::WouldBlock => {
+                live.set_notice(
+                    "Saved history · another Agenturm window is collecting; retrying…".into(),
+                );
+                thread::sleep(Duration::from_secs(2));
+            }
+            Err(error) => return Err(format!("open cockpit database failed: {error}")),
+        }
     };
     let mut collector = ConfiguredCollector::with_local_store_deferred(
         config,

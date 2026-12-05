@@ -21,6 +21,10 @@ pub(super) const AGENT_COLUMN_WIDTH: u16 = 12;
 /// The full title remains in the selected-task pane.
 const TASK_TITLE_CELLS: u16 = 64;
 
+/// A running lifecycle with no recorded activity for this long is shown as a
+/// last-reported state, not current work. Long builds still refresh their turn.
+const WORKING_STALE_AFTER_NS: u64 = 2 * 60 * 60 * 1_000_000_000;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum Grouping {
     #[default]
@@ -859,8 +863,27 @@ impl RosterStatus {
     }
 }
 
+pub(super) fn stale_working(row: &RecordedSession) -> bool {
+    matches!(
+        row.state.as_deref(),
+        Some("running" | "started" | "restored")
+    ) && row.updated_at_unix_ns != 0
+        && SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .try_into()
+            .ok()
+            .is_some_and(|now: u64| {
+                now.saturating_sub(row.updated_at_unix_ns) > WORKING_STALE_AFTER_NS
+            })
+}
+
 pub(super) fn status(row: &RecordedSession) -> RosterStatus {
     use RosterStatus::{Badge, LastReported, NoSummary};
+    if stale_working(row) {
+        return LastReported("Running");
+    }
     if !row.pending_requests.is_empty() {
         let approvals = row
             .pending_requests

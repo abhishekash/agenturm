@@ -316,6 +316,7 @@ impl Filter {
             Self::Active => {
                 session.pending_status_known
                     && !Self::Attention.accepts(session)
+                    && !command_center::stale_working(session)
                     && matches!(state, Some("running" | "started" | "restored"))
             }
             Self::Attention => {
@@ -8821,6 +8822,11 @@ mod tests {
         let mut second = first.clone();
         second.session_id = "opaque-two".into();
         second.native_context.as_mut().unwrap().agent_name = Some("Sol".into());
+        first.updated_at_unix_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        second.updated_at_unix_ns = first.updated_at_unix_ns;
         let mut agents = AgentList::default();
         agents.update(catalog(vec![first, second]));
         for (width, height) in [(120, 32), (80, 24), (60, 18)] {
@@ -9664,11 +9670,36 @@ mod tests {
     }
 
     #[test]
+    fn stale_running_lifecycle_is_last_reported_and_leaves_active_work() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let mut row = session("fixture.reader", "old", "running", None);
+        row.updated_at_unix_ns = now.saturating_sub(3 * 60 * 60 * 1_000_000_000);
+        assert!(matches!(
+            command_center::status(&row),
+            command_center::RosterStatus::LastReported("Running")
+        ));
+        assert!(!Filter::Active.accepts(&row));
+        row.updated_at_unix_ns = now.saturating_sub(5 * 60 * 1_000_000_000);
+        assert!(matches!(
+            command_center::status(&row),
+            command_center::RosterStatus::Badge("Working")
+        ));
+        assert!(Filter::Active.accepts(&row));
+    }
+
+    #[test]
     fn command_center_groups_projects_and_counts_only_evidenced_states() {
         let mut first = session("harness.codex", "a-session", "running", None);
         first.task_title = Some("Implement checkpoint ordering".into());
         first.project_path = Some("/projects/alpha".into());
         first.project_origin = Some(ProjectOrigin::OperatorTaskWorkspace);
+        first.updated_at_unix_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
         let mut second = session("harness.pi", "b-session", "completed", None);
         second.project_path = Some("/projects/beta".into());
         second.project_origin = Some(ProjectOrigin::OperatorTaskWorkspace);
@@ -11362,7 +11393,11 @@ mod tests {
 
     #[test]
     fn inspector_sections_navigate_enter_and_return_with_the_same_roster_state() {
-        let selected = session("harness.codex", "selected", "running", None);
+        let mut selected = session("harness.codex", "selected", "running", None);
+        selected.updated_at_unix_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
         let mut workspace = Workspace::new();
         workspace.agents.update(catalog(vec![
             session("harness.pi", "other", "completed", None),

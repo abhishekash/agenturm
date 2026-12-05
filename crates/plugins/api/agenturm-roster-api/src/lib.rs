@@ -10,6 +10,8 @@ pub struct SessionLabel {
     pub title: Option<String>,
     pub workspace: Option<String>,
     pub partial_title: bool,
+    /// Native source's last-update clock when the provider exposes one.
+    pub updated_at_unix_ns: Option<u64>,
 }
 
 pub type Labels = BTreeMap<String, SessionLabel>;

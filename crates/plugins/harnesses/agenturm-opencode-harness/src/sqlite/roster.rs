@@ -117,7 +117,7 @@ fn read(request: LabelRead<'_>, admitted: &mut OwnerEventLookup<'_>) -> Option<L
     };
     let select_sql = |bound: bool| {
         format!(
-            "SELECT {},{} FROM main.session_v2 WHERE id=?1 AND CAST(id AS BLOB)=CAST(?1 AS BLOB){}",
+            "SELECT {},{},time_updated FROM main.session_v2 WHERE id=?1 AND CAST(id AS BLOB)=CAST(?1 AS BLOB){}",
             field(title, "title"),
             field(directory, "directory"),
             if bound {
@@ -166,6 +166,10 @@ fn read(request: LabelRead<'_>, admitted: &mut OwnerEventLookup<'_>) -> Option<L
                     title: row.get(0)?,
                     workspace: row.get(1)?,
                     partial_title: false,
+                    updated_at_unix_ns: row
+                        .get::<_, Option<i64>>(2)?
+                        .and_then(|ms| u64::try_from(ms).ok())
+                        .and_then(|ms| ms.checked_mul(1_000_000)),
                 })
             }),
             None => select_current.query_row(params![id], |row| {
@@ -173,6 +177,10 @@ fn read(request: LabelRead<'_>, admitted: &mut OwnerEventLookup<'_>) -> Option<L
                     title: row.get(0)?,
                     workspace: row.get(1)?,
                     partial_title: false,
+                    updated_at_unix_ns: row
+                        .get::<_, Option<i64>>(2)?
+                        .and_then(|ms| u64::try_from(ms).ok())
+                        .and_then(|ms| ms.checked_mul(1_000_000)),
                 })
             }),
         };
