@@ -11,7 +11,7 @@ th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;pad
 li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
 @media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
 </style></head><body><main><h1>Install Agenturm</h1>
-<p>Agenturm 0.3.20 is a native Rust application. The installer detects your system,
+<p>Agenturm 0.3.21 is a native Rust application. The installer detects your system,
 fetches the matching release, verifies its pinned SHA-256, and installs the
 <code>agenturm</code> command. No compiler or runtime is required.</p>
 <h2 id="supported-systems">Supported systems</h2>
@@ -40,10 +40,10 @@ discovers supported local Codex, Claude Code, OpenCode, Pi, and Kiro records.
 See the <a href="usage.md">usage guide</a> or <a href="privacy.md">privacy notes</a>.</p>
 <h2 id="prompt-history-on-linux">Prompt history on Linux</h2>
 <p>Open an agent and choose Prompts (or press P from the agent list). The latest request opens automatically; use [ and ] to browse. Local prompt reading has no enable step, display timeout or acknowledgement, even if content access was revoked earlier. Tool payload permissions remain separate. See <a href="default-prompt-history.html">local prompt history and privacy boundaries</a>.</p>
-<h2 id="upgrading-to-0-3-20">Upgrading to 0.3.20</h2>
+<h2 id="upgrading-to-0-3-21">Upgrading to 0.3.21</h2>
 <p>Quit older cockpits and stop older collectors. Before opening history with a new writer, use the old executable to back up the workspace (choose a new destination):</p>
 <pre><code class="language-sh">agenturm backup --db /absolute/path/to/history.sqlite --bundle /absolute/path/to/new-backup
 </code></pre>
-<p>The first 0.3.20 writer upgrades history from schema 32 to 33. Versions 0.3.18 and 0.3.19 used schema 32, and upgrading from stock 0.3.17 migrates schema 30 to 33. The old binary cannot open the upgraded database. To go back, restore the pre-upgrade bundle to a new directory rather than pointing the old writer at the upgraded store. If you pinned embedded collection through a <code>sources.json</code> file beside the database, use <code>live-sources.json</code> for that selection.</p>
-<p>Confirm <code>agenturm --version</code> reports <code>agenturm 0.3.20</code>, then start a new cockpit. See the <a href="releases/rust-0.3.20.html">0.3.20 release notes</a> for logical task names, native recency and the faster trace pages.</p>
+<p>Versions 0.3.20 and 0.3.21 use history schema 33. Upgrading from 0.3.19 migrates schema 32 to 33, and upgrading from stock 0.3.17 migrates schema 30 to 33. The old binary cannot open the upgraded database. To go back, restore the pre-upgrade bundle to a new directory rather than pointing the old writer at the upgraded store. If you pinned embedded collection through a <code>sources.json</code> file beside the database, use <code>live-sources.json</code> for that selection.</p>
+<p>Confirm <code>agenturm --version</code> reports <code>agenturm 0.3.21</code>, then start a new cockpit. See the <a href="releases/rust-0.3.21.html">0.3.21 release notes</a> for the archive ordering fix.</p>
 <footer><a href="install.md">Markdown source</a></footer></main></body></html>

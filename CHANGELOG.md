@@ -1,5 +1,11 @@
 # Changelog
 
+## Rust 0.3.21 — archived roster ordering
+
+- Keep an explicit archive's roster ordered by retained activity. Native file clocks now affect **Updated** only while live follow collection is active, so copied or restored transcripts with fresh mtimes cannot jump ahead of the recorded order. [Session names](docs/usability/session-names.md)
+
+[Rust 0.3.21 release notes](docs/releases/rust-0.3.21.html)
+
 ## Rust 0.3.20 — logical task names and live roster
 
 - At startup, choose **Enable** to configure local traces and metrics for detected harnesses. Review the selected harnesses and press **Enter** to apply. **Esc** defers setup until your next launch. [Telemetry setup](docs/usage.md#choose-which-agents-send-local-traces)
