@@ -5010,7 +5010,7 @@ impl Workspace {
                 palette::Entry::command(
                     "manage-local-tracing",
                     "Manage local tracing",
-                    "Choose which harnesses export traces",
+                    "Choose which harnesses export local traces and metrics",
                     "Settings",
                 )
             }))
@@ -5941,7 +5941,7 @@ fn run_workspace_internal(
                         Event::Mouse(event) if !appearance.active() => {
                             if tracing_visible
                                 && let Some(t) = tracing.as_mut()
-                                && t.handles_mouse(event)
+                                && t.active()
                             {
                                 t.mouse(event);
                                 dirty = true;

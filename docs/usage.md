@@ -17,20 +17,20 @@ those agents. Press **F1** in the monitor for keyboard help.
 
 ## Choose which agents send local traces
 
-On the first interactive local launch, press **E** to choose harnesses or **S** to skip. The cockpit remembers your choice. Press **Ctrl+P** and search for **Manage local tracing** to open the picker again.
+On the first interactive local launch, press **E** to set up OpenTelemetry traces and metrics or **S** to skip future prompts. Press **Esc** to decide on your next launch. Press **Ctrl+P** and search for **Manage local tracing** to open the picker again.
 
-Use **↑/↓** to select a harness and **Space** to toggle it. Press **Enter** to apply or **Esc** to discard the draft. Each row reports its own result. Start a new harness session after applying. Keep the cockpit or its collector running while using that session. **Configured · next session** records a settings change. Open **Traces** to inspect received spans.
+The first-run picker selects detected, supported harnesses. Use **↑/↓** to select a row and **Space** to include or exclude it. Press **Enter** to apply or **Esc** to discard the draft. Each row reports its own result. Start a new harness session after applying. Keep the cockpit or its collector running while using that session. **Configured · next session** records a settings change. Open **Traces** to inspect received spans and **Metrics** to inspect received measurements. In **Manage local tracing**, an older managed trace-only setup shows **Add metrics on apply** when an upgrade is available.
 
 | Harness | Verified version | What enabling changes |
 | --- | --- | --- |
-| Claude Code | 2.1.331 | Enables native beta tracing in user settings and points the trace exporter at the local collector. [Claude Code monitoring](https://code.claude.com/docs/en/monitoring-usage) |
-| Codex | 0.172.0 | Adds the native OTLP/HTTP trace exporter to the user configuration. [Codex configuration](https://developers.openai.com/codex/config-reference/) |
-| OpenCode | 2.2.5 | Adds a local server plugin that records prompt admission with its session ID. [OpenCode server hooks](https://opencode.ai/docs/build/plugins/server) |
-| Pi | 1.7.0 | Adds a local extension that records the duration of each agent run, with its session ID. [Pi extensions](https://docs.pi.dev/latest/extensions) |
+| Claude Code | 2.1.331 | Enables native beta tracing in user settings and points the trace and metrics exporters at the local collector. [Claude Code monitoring](https://code.claude.com/docs/en/monitoring-usage) |
+| Codex | 0.172.0 | Adds native OTLP/HTTP trace and metrics exporters to the user configuration. [Codex configuration](https://developers.openai.com/codex/config-reference/) |
+| OpenCode | 2.2.5 | Adds a local server plugin that records prompt admission and a prompt count with its session ID. [OpenCode server hooks](https://opencode.ai/docs/build/plugins/server) |
+| Pi | 1.7.0 | Adds a local extension that records a span and a duration measurement for each completed agent run with its session ID. [Pi extensions](https://docs.pi.dev/latest/extensions) |
 
-Pi and OpenCode send structural spans without prompt text, arguments, or tool results. Turning either off removes its Agenturm extension. For Claude Code and Codex, turning tracing off removes Agenturm’s exporter settings. The picker leaves conflicting settings in place and explains disabled rows. The picker checks the local receiver when enabling a harness. Codex batches exports and a short-lived session can exit before a batch arrives. Other versions require qualification. Kiro appears read-only when detected.
+Pi and OpenCode send structural spans and measurements without prompt text, arguments, or tool results. Turning either off removes its Agenturm extension. For Claude Code and Codex, turning tracing off removes Agenturm’s exporter settings. The picker leaves conflicting settings in place and explains disabled rows. The picker checks the local receiver when enabling a harness. Codex batches exports and a short-lived session can exit before a batch arrives. Other versions require qualification. Kiro appears read-only when detected.
 
-The collector accepts OTLP/HTTP on loopback, using the trace-specific path `/v1/traces`. The embedded collector defaults to port `14318`; `AGENTURM_OTLP_PORT` selects a different local port. [OpenTelemetry OTLP specification](https://opentelemetry.io/docs/specs/otlp/)
+The collector accepts OTLP/HTTP on loopback at `/v1/traces` and `/v1/metrics`. The embedded collector defaults to port `14318`; `AGENTURM_OTLP_PORT` selects a different local port. [OpenTelemetry OTLP specification](https://opentelemetry.io/docs/specs/otlp/)
 
 ## Prompt history
 

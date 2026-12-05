@@ -5,6 +5,8 @@ use std::fmt;
 
 pub const MAX_METRIC_POINTS_PER_BATCH: usize = 1_024;
 pub const MAX_METRIC_BUCKETS: usize = 64;
+/// Explicit SDK histograms can use hundreds of boundaries for one point.
+pub const MAX_EXPLICIT_HISTOGRAM_BUCKETS: usize = 1_024;
 pub const MAX_METRIC_EXEMPLARS: usize = 16;
 pub const MAX_METRIC_NAME_BYTES: usize = 255;
 pub const MAX_METRIC_LABEL_BYTES: usize = 128;
@@ -315,8 +317,8 @@ impl MetricData {
                 bucket_counts,
                 ..
             } => {
-                explicit_bounds.len() < MAX_METRIC_BUCKETS
-                    && bucket_counts.len() <= MAX_METRIC_BUCKETS
+                explicit_bounds.len() < MAX_EXPLICIT_HISTOGRAM_BUCKETS
+                    && bucket_counts.len() <= MAX_EXPLICIT_HISTOGRAM_BUCKETS
                     && (bucket_counts.is_empty()
                         || bucket_counts.len() == explicit_bounds.len() + 1)
                     && explicit_bounds.iter().all(|bound| bound.get().is_finite())

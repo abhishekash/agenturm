@@ -14,9 +14,11 @@ pub const HARNESS: Harness = Harness {
 };
 
 fn edit(content: Option<&str>, port: u16, enable: bool) -> Result<Option<String>, &'static str> {
-    let script = agenturm_protocol::tracing_setup::extension_script(
+    agenturm_protocol::tracing_setup::measured_extension(
+        content,
         include_str!("agenturm-tracing.ts"),
         port,
-    );
-    agenturm_protocol::tracing_setup::extension(content, script, enable)
+        enable,
+        agenturm_protocol::tracing_setup::HookMetric::Count,
+    )
 }

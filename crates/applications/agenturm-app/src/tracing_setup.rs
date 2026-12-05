@@ -206,6 +206,7 @@ impl LocalSetup {
             id: h.executable.into(),
             name: h.name.into(),
             enabled: false,
+            upgrade: false,
             available: false,
             status: String::new(),
         };
@@ -240,37 +241,62 @@ impl LocalSetup {
                 }
             };
             row.enabled = off != before;
-            // Owned settings remain reversible after a harness upgrade or removal.
-            if !row.enabled {
-                let exe = exe.ok_or("Executable unavailable")?;
-                if !qualified(&exe, h.qualified_version) {
-                    return Err(format!("Verified with {}", h.qualified_version));
+            // The provider proves ownership with its inverse. A different forward plan
+            // identifies an older, trace-only setup, which still permits removal.
+            let forward = if owned_port != port {
+                edit(off.as_deref(), port, true)
+            } else {
+                edit(before.as_deref(), port, true)
+            };
+            row.upgrade = row.enabled && forward.as_ref().is_ok_and(|plan| plan != &before);
+            if change != Some(false) && (!row.enabled || row.upgrade) {
+                let ready = || {
+                    let exe = exe.as_ref().ok_or("Executable unavailable")?;
+                    if !qualified(exe, h.qualified_version) {
+                        return Err(format!("Verified with {}", h.qualified_version));
+                    }
+                    if h.conflicting_env
+                        .iter()
+                        .any(|key| env::var_os(key).is_some())
+                    {
+                        return Err("Existing telemetry environment".into());
+                    }
+                    Ok(())
+                };
+                if let Err(reason) = ready() {
+                    if row.enabled && change.is_none() {
+                        row.available = true;
+                        row.upgrade = false;
+                    }
+                    return Err(reason);
                 }
-                if h.conflicting_env
-                    .iter()
-                    .any(|key| env::var_os(key).is_some())
-                {
-                    return Err("Existing telemetry environment".into());
-                }
-                edit(before.as_deref(), port, true)?;
+            }
+            if change == Some(false) {
+                write(&path, before.as_deref(), off.as_deref())?;
+                row.enabled = false;
+                row.upgrade = false;
+            } else if change == Some(true) {
+                let updated = forward?;
+                write(&path, before.as_deref(), updated.as_deref())?;
+                owned_port = port;
+                row.enabled = true;
+                row.upgrade = false;
+            } else if let Err(reason) = forward {
+                row.available = row.enabled; // allow removal of owned settings
+                return Err(reason.into());
             }
             row.available = true;
-            if let Some(enable) = change
-                && enable != row.enabled
-            {
-                let updated = edit(
-                    before.as_deref(),
-                    if enable { port } else { owned_port },
-                    enable,
-                )?;
-                write(&path, before.as_deref(), updated.as_deref())?;
-                row.enabled = enable;
-            }
             if row.enabled && owned_port != port {
-                row.status = format!("Configured on port {owned_port}");
+                row.status = if row.upgrade {
+                    format!("Move to port {port} on apply")
+                } else {
+                    format!("Configured on port {owned_port}")
+                };
                 return Ok(());
             }
-            row.status = if row.enabled {
+            row.status = if row.upgrade {
+                "Add metrics on apply"
+            } else if row.enabled {
                 "Configured · next session"
             } else {
                 "Off"
@@ -348,7 +374,11 @@ mod tests {
         port: u16,
         on: bool,
     ) -> Result<Option<String>, &'static str> {
-        agenturm_protocol::tracing_setup::extension(before, format!("127.0.0.1:{port}"), on)
+        let current = format!("127.0.0.1:{port}");
+        if before == Some("fixture-legacy-traces") {
+            return Ok(on.then_some(current));
+        }
+        agenturm_protocol::tracing_setup::extension(before, current, on)
     }
     static FIXTURE: Harness = Harness {
         name: "Another agent",
@@ -411,6 +441,11 @@ mod tests {
         let path = home.join(".fixture/settings");
         assert!(setup.apply(&row.id, true).unwrap().enabled);
         assert_eq!(fs::read_to_string(&path).unwrap(), "127.0.0.1:14318");
+        fs::write(&path, "fixture-legacy-traces").unwrap();
+        assert!(setup.list()[0].upgrade);
+        assert!(setup.apply(&row.id, true).unwrap().enabled);
+        assert!(!setup.list()[0].upgrade);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "127.0.0.1:14318");
         fs::write(&path, "user-owned").unwrap();
         assert!(setup.apply(&row.id, false).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "user-owned");
@@ -426,6 +461,16 @@ mod tests {
         let edit = codex.edit.unwrap();
         let before = "# comment\n[otel]\nlog_user_prompt = false\n";
         let on = edit(Some(before), 1234, true).unwrap().unwrap();
+        assert!(on.contains("[otel.metrics_exporter.otlp-http]"));
+        let legacy = on
+            .split("\n# Agenturm local metrics export")
+            .next()
+            .unwrap();
+        assert_eq!(
+            edit(Some(legacy), 1234, true).unwrap().as_deref(),
+            Some(on.as_str())
+        );
+        assert!(edit(Some("[otel]\nmetrics_exporter = 'none'"), 1234, true).is_err());
         assert_eq!(
             edit(Some(&on), 1234, false).unwrap().as_deref(),
             Some(before)
@@ -437,6 +482,20 @@ mod tests {
             .unwrap();
         let before = r#"{"env":{"MY_SETTING":"secret"},"model":"keep"}"#;
         let on = edit(Some(before), 1234, true).unwrap().unwrap();
+        let mut legacy: serde_json::Value = serde_json::from_str(&on).unwrap();
+        let env = legacy["env"].as_object_mut().unwrap();
+        assert_eq!(
+            env["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"],
+            "http://127.0.0.1:1234/v1/metrics"
+        );
+        env.retain(|key, _| !key.contains("METRICS"));
+        env.insert("AGENTURM_MANAGED_LOCAL_TRACING".into(), "v1".into());
+        assert_eq!(
+            edit(Some(&legacy.to_string()), 1234, true)
+                .unwrap()
+                .as_deref(),
+            Some(on.as_str())
+        );
         let off = edit(Some(&on), 1234, false).unwrap().unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&off).unwrap(),

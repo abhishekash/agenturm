@@ -174,6 +174,9 @@ def story(root, binaries, fixture_adapter):
             },
         )
         with terminal(f, 120, 36, live=True) as send:
+            send("wait", present=["Enable local OpenTelemetry tracing"], absent=[])
+            send("key", key="S")
+            send("wait", present=["Agents"], absent=["Local tracing"])
             send("wait", present=["Balance stock", "Check refunds"], absent=[CANARY, "Fix tax rounding"])
         # Name an actually unnamed session without opening private prompts or typing an ID.
         with terminal(f, 120, 36) as send:

@@ -298,7 +298,7 @@ fn packed_fixed64<T>(
     convert: impl Fn(u64) -> T,
 ) -> DecodeResult<()> {
     let (chunks, remainder) = bytes.as_chunks::<8>();
-    if !remainder.is_empty() || list.len() + chunks.len() > MAX_METRIC_BUCKETS {
+    if !remainder.is_empty() || list.len() + chunks.len() > MAX_EXPLICIT_HISTOGRAM_BUCKETS {
         return Err(MALFORMED);
     }
     list.extend(
@@ -316,13 +316,17 @@ fn histogram(input: &[u8]) -> DecodeResult<MetricData> {
         match field? {
             (4, Field::Fixed64(value)) => set(&mut count, value)?,
             (5, Field::Fixed64(value)) => set(&mut sum, float(value))?,
-            (6, Field::Fixed64(value)) => append(&mut bucket_counts, value, MAX_METRIC_BUCKETS)?,
+            (6, Field::Fixed64(value)) => {
+                append(&mut bucket_counts, value, MAX_EXPLICIT_HISTOGRAM_BUCKETS)?
+            }
             (6, Field::Bytes(values)) => {
                 packed_fixed64(&mut bucket_counts, values, std::convert::identity)?
             }
-            (7, Field::Fixed64(value)) => {
-                append(&mut explicit_bounds, float(value), MAX_METRIC_BUCKETS)?
-            }
+            (7, Field::Fixed64(value)) => append(
+                &mut explicit_bounds,
+                float(value),
+                MAX_EXPLICIT_HISTOGRAM_BUCKETS,
+            )?,
             (7, Field::Bytes(values)) => packed_fixed64(&mut explicit_bounds, values, float)?,
             (11, Field::Fixed64(value)) => set(&mut min, float(value))?,
             (12, Field::Fixed64(value)) => set(&mut max, float(value))?,

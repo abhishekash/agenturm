@@ -6,10 +6,10 @@ mod proto;
 mod tests;
 
 use agenturm_kernel::metric::{
-    ExponentialBuckets, MAX_METRIC_BUCKETS, MAX_METRIC_EXEMPLARS, MAX_METRIC_POINTS_PER_BATCH,
-    MetricData, MetricDescriptor, MetricExemplar, MetricFloat, MetricKind, MetricNumber,
-    MetricPoint, MetricQuantile, MetricSeries, MetricTemporality, is_metric_label, is_metric_name,
-    is_metric_source, is_metric_unit,
+    ExponentialBuckets, MAX_EXPLICIT_HISTOGRAM_BUCKETS, MAX_METRIC_BUCKETS, MAX_METRIC_EXEMPLARS,
+    MAX_METRIC_POINTS_PER_BATCH, MetricData, MetricDescriptor, MetricExemplar, MetricFloat,
+    MetricKind, MetricNumber, MetricPoint, MetricQuantile, MetricSeries, MetricTemporality,
+    is_metric_label, is_metric_name, is_metric_source, is_metric_unit,
 };
 use agenturm_kernel::{ExtensionId, Observation, ObservationIdentity, ObservationKind};
 use agenturm_store::metric_history::{metric_descriptor_event_id, valid_metric_description};
@@ -510,8 +510,18 @@ fn json_point(series: &MetricSeries, raw: &Value) -> DecodeResult<(u64, MetricPo
             sum: sum()?,
             min: value(raw, "min", json_float)?,
             max: value(raw, "max", json_float)?,
-            explicit_bounds: json_array(raw, "explicitBounds", MAX_METRIC_BUCKETS - 1, json_float)?,
-            bucket_counts: json_array(raw, "bucketCounts", MAX_METRIC_BUCKETS, json_u64)?,
+            explicit_bounds: json_array(
+                raw,
+                "explicitBounds",
+                MAX_EXPLICIT_HISTOGRAM_BUCKETS - 1,
+                json_float,
+            )?,
+            bucket_counts: json_array(
+                raw,
+                "bucketCounts",
+                MAX_EXPLICIT_HISTOGRAM_BUCKETS,
+                json_u64,
+            )?,
         },
         MetricKind::ExponentialHistogram => MetricData::ExponentialHistogram {
             count: count()?,
