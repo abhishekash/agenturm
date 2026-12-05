@@ -155,6 +155,7 @@ impl Group {
                     title,
                     workspace,
                     partial_title: fields.partial_title,
+                    native_updated_at_unix_ns: fields.updated_at_unix_ns,
                     ..NativeContext::default()
                 },
             );

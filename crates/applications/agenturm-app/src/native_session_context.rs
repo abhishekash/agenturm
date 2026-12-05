@@ -15,12 +15,17 @@ type SessionKey = (ExtensionId, String);
 #[derive(Default)]
 pub(super) struct NativeContext {
     pub(super) title: Option<String>,
+    /// Optional local first-request label, used only when no explicit title is
+    /// recorded and `AGENTURM_INFER_TASK_NAMES=1` is set.
+    pub(super) inferred_title: Option<String>,
     pub(super) agent_name: Option<String>,
     pub(super) agent_role: Option<String>,
     pub(super) agent_path: Option<String>,
     pub(super) model_provider: Option<String>,
     pub(super) workspace: Option<String>,
     pub(super) partial_title: bool,
+    /// Native source's last-update clock, displayed independently of ingestion.
+    pub(super) native_updated_at_unix_ns: Option<u64>,
 }
 
 pub(super) fn load(

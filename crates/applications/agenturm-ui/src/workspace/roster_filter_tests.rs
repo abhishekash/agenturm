@@ -6,19 +6,24 @@ use crossterm::event::{MouseButton, MouseEventKind};
 #[test]
 fn rendered_facets_predict_membership_with_other_filters_in_force() {
     use Filter::*;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
     // Expected state memberships are explicit: an old open request is not
     // Working; a reviewed completion is Ready but not To review; incomplete
-    // request coverage cannot promote a completion to Ready.
+    // request coverage cannot promote a completion to Ready. Active cases stay
+    // inside the two-hour freshness window.
     let cases: &[(&str, &str, u64, &[Filter])] = &[
-        ("Café compile", "running", 99, &[Active]),
-        ("Café approval", "waiting", 99, &[Attention]),
-        ("Café shipped", "completed", 100, &[Finished]),
-        ("Café failure", "failed", 199, &[Attention, ToReview]),
-        ("Café cancelled", "canceled", 110, &[Inactive]),
-        ("Import restored", "restored", 120, &[Active]),
-        ("Import ended", "ended", 130, &[ToReview]),
-        ("Import waiting", "waiting", 140, &[]),
-        ("Future stop", "interrupted", 200, &[Attention]),
+        ("Café compile", "running", now - 9, &[Active]),
+        ("Café approval", "waiting", now - 8, &[Attention]),
+        ("Café shipped", "completed", now - 7, &[Finished]),
+        ("Café failure", "failed", now - 6, &[Attention, ToReview]),
+        ("Café cancelled", "canceled", now - 5, &[Inactive]),
+        ("Import restored", "restored", now - 4, &[Active]),
+        ("Import ended", "ended", now - 3, &[ToReview]),
+        ("Import waiting", "waiting", now - 2, &[]),
+        ("Future stop", "interrupted", now - 1, &[Attention]),
         ("Missing time", "extension-state", 0, &[]),
     ];
     let rows = cases
@@ -38,7 +43,8 @@ fn rendered_facets_predict_membership_with_other_filters_in_force() {
         })
         .collect();
     let mut page = catalog(rows);
-    page.local_day = 100..200;
+    let day = (now - 60)..(now + 60);
+    page.local_day = day.clone();
     let mut ws = Workspace::new();
     ws.agents.update(page);
     for scope in [TimeScope::Today, TimeScope::History] {
@@ -54,7 +60,7 @@ fn rendered_facets_predict_membership_with_other_filters_in_force() {
                         cases
                             .iter()
                             .filter(|(name, lifecycle, at, buckets)| {
-                                (time == TimeScope::History || (100..200).contains(at))
+                                (time == TimeScope::History || day.contains(at))
                                     && (state == All || buckets.contains(&state))
                                     && (!errors || matches!(*lifecycle, "failed" | "interrupted"))
                                     && (query.is_empty() || name.starts_with("Café"))

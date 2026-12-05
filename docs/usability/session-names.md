@@ -6,13 +6,17 @@ On Linux, the **Task** column uses a linked, operator-saved task title first. Wi
 
 - **Pi:** The last committed `session_info.name` for the session (and the exact worker, if present). A later empty name clears an earlier name. An available, verified header `cwd` supplies the project, not the title. With `AGENTURM_INFER_TASK_NAMES=1`, a session without an explicit name uses one bounded, single-line label from its first user request; conversational lead-ins such as “are there” and trailing question marks are removed for display.
 - **OpenCode:** The `title` on the matching `session_v2` row; `directory` supplies the project. A generated slug, message body or tool argument isn't a substitute. An older schema without a title can still supply a recorded directory. A title is still shown after the database advanced beyond the collection checkpoint when the retained history proves the exact session and the database file identity is unchanged.
-- **Codex and Claude Code:** Existing verified native title and nickname readers still apply. A provider display name, like **Pi**, is not a session name.
+- **Codex and Claude Code:** Existing verified native title and nickname readers still apply. A provider display name, like **Pi**, is not a session name. With `AGENTURM_INFER_TASK_NAMES=1`, a Claude session or worker without an explicit title uses its first real user request, with instruction/environment envelopes skipped. Codex keeps native thread names and nicknames.
 
 ## Reading the cockpit header and last state
 
 The version beside **Agenturm command center** is the version of the executable running this terminal, the same one it prints with `--version`. It also appears in **Home** and in **? Help** when there's room. Installing another binary doesn't change an open cockpit; quit and relaunch the intended one.
 
 In **Agents**, **Last state** shows an open approval or input request first. If request history is incomplete but the session reported a lifecycle, the row can still say **Running** or **Completed**. The selected task labels that fact **Last reported**. It does not mean the agent is working now, has no open requests, or is ready for review. With no recognized state, the cell shows a muted **—**, and the selected task shows just the agent on that line. A tool call that succeeded does not fill in a missing session outcome.
+
+A running lifecycle with no recorded activity for more than two hours is shown as a muted **Running**, not **Working**, and is excluded from the **Working** count. Ten-day-old rows cannot claim current work merely because their last lifecycle said running.
+
+**Updated** uses the native source's last-update clock when it exposes one — OpenCode's `session_v2.time_updated`, the Codex thread state, or the Claude/Pi transcript mtime. That keeps an actively written session visibly current while its message backlog is still being ingested. **Recent activity** in **Selected task** remains the last recorded observation, so a large backfill can still lag there.
 
 ## What changes on screen
 

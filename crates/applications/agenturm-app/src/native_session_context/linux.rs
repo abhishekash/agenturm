@@ -29,6 +29,76 @@ const MAX_INDEX_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_INDEX_RECORD_BYTES: usize = 4096;
 const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 
+fn inference_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_INFER.with(std::cell::Cell::get) {
+        return true;
+    }
+    std::env::var_os("AGENTURM_INFER_TASK_NAMES").is_some_and(|value| value == "1")
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_INFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A bounded, single-line local label from the first real user request.
+fn inferred_prompt_title(content: &serde_json::Value) -> Option<String> {
+    let text = match content {
+        serde_json::Value::String(text) => text.as_str(),
+        serde_json::Value::Array(blocks) => blocks.iter().find_map(|block| {
+            let block_type = block.get("type").and_then(serde_json::Value::as_str);
+            (block_type.is_none_or(|kind| kind == "text" || kind == "input_text"))
+                .then(|| block.get("text").and_then(serde_json::Value::as_str))
+                .flatten()
+                .filter(|text| !text.trim_start().starts_with('<'))
+                .filter(|text| !text.trim_start().starts_with("# AGENTS"))
+        })?,
+        _ => return None,
+    };
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && line.chars().any(char::is_alphanumeric))?;
+    if line.starts_with('<') || line.starts_with("# AGENTS") {
+        return None;
+    }
+    let mut title = String::new();
+    for character in line.chars().take(80) {
+        title.push(if character.is_control() {
+            ' '
+        } else {
+            character
+        });
+    }
+    let mut title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    while title.ends_with(['?', '.', '!', ' ']) {
+        title.pop();
+    }
+    for prefix in [
+        "are there ",
+        "is there ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "please ",
+        "where are we with ",
+        "how do i ",
+        "how do we ",
+        "help me ",
+    ] {
+        if title.to_ascii_lowercase().starts_with(prefix) && title.len() > prefix.len() {
+            title = title[prefix.len()..].trim_start().to_owned();
+            break;
+        }
+    }
+    let mut characters = title.chars();
+    if let Some(first) = characters.next() {
+        title = first.to_uppercase().collect::<String>() + characters.as_str();
+    }
+    (!title.is_empty()).then_some(title)
+}
+
 pub(super) fn load(
     store: Option<&Store>,
     history: &Path,
@@ -193,6 +263,8 @@ fn load_bound(
                     label(row.model_provider.as_deref()).or(candidate.metadata.model_provider);
                 candidate.metadata.workspace =
                     workspace(row.cwd.as_deref()).or(candidate.metadata.workspace);
+                candidate.metadata.native_updated_at_unix_ns =
+                    millis_ns(row.updated_at_ms).or(candidate.metadata.native_updated_at_unix_ns);
             }
             // The index supplies ID only. Reject a duplicate configured
             // thread or a conflicting live state row with a different path.
@@ -238,6 +310,7 @@ fn load_bound(
                 metadata.agent_path = label(row.agent_path.as_deref());
                 metadata.model_provider = label(row.model_provider.as_deref());
                 metadata.workspace = workspace(row.cwd.as_deref());
+                metadata.native_updated_at_unix_ns = millis_ns(row.updated_at_ms);
             }
             // The index supplies a thread name without a path. Use it only when
             // the session ID is unambiguous on this page and the bound state
@@ -326,11 +399,12 @@ fn candidate<'a>(
     {
         return None;
     }
-    let (session, metadata) = if source.plugin_id == CODEX {
+    let (session, mut metadata) = if source.plugin_id == CODEX {
         codex_header(&mut file, &proof)?
     } else {
         claude_metadata(&mut file, &proof, &id, keys, claude_budget)?
     };
+    metadata.native_updated_at_unix_ns = modified_ns(&stamp);
     if source.plugin_id == CLAUDE && !same_stamp(&file, &stamp) {
         return None;
     }
@@ -403,6 +477,21 @@ fn open_member(path: &Path) -> Option<File> {
         directory = openat(&directory, name, directories, Mode::empty()).ok()?;
     }
     None
+}
+
+fn millis_ns(value: Option<i64>) -> Option<u64> {
+    value
+        .and_then(|ms| u64::try_from(ms).ok())
+        .and_then(|ms| ms.checked_mul(1_000_000))
+}
+
+fn modified_ns(metadata: &Metadata) -> Option<u64> {
+    metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
 }
 
 fn same_stamp(file: &File, expected: &Metadata) -> bool {
@@ -488,6 +577,13 @@ struct ClaudeRow {
     ai_title: Option<String>,
     agent_name: Option<String>,
     cwd: Option<String>,
+    message: Option<ClaudeMessage>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeMessage {
+    role: Option<String>,
+    content: Option<serde_json::Value>,
 }
 
 /// The two titles Claude Code records for one session. A rename
@@ -610,6 +706,7 @@ fn claude_metadata(
     }
     *budget -= proof.offset;
     let agent = first.agent_id.clone();
+    let infer = inference_enabled();
     let mut metadata = NativeContext::default();
     let mut titles = ClaudeTitles::default();
     update_claude(
@@ -618,6 +715,7 @@ fn claude_metadata(
         first,
         &session,
         agent.as_deref(),
+        infer,
     );
     loop {
         let bytes = match next_line(&mut reader, &mut line, MAX_RECORD_BYTES) {
@@ -631,11 +729,18 @@ fn claude_metadata(
         count += bytes as u64;
         digest.update(&line);
         if let Ok(row) = serde_json::from_slice(&line) {
-            update_claude(&mut metadata, &mut titles, row, &session, agent.as_deref());
+            update_claude(
+                &mut metadata,
+                &mut titles,
+                row,
+                &session,
+                agent.as_deref(),
+                infer,
+            );
         }
     }
     if count == proof.offset && format!("{:x}", digest.finalize()) == proof.digest {
-        metadata.title = titles.resolve();
+        metadata.title = titles.resolve().or(metadata.inferred_title.take());
         Some((session, metadata))
     } else {
         None
@@ -648,9 +753,19 @@ fn update_claude(
     row: ClaudeRow,
     session: &str,
     agent: Option<&str>,
+    infer: bool,
 ) {
     if row.session_id.as_deref() != Some(session) || row.agent_id.as_deref() != agent {
         return;
+    }
+    if infer
+        && metadata.inferred_title.is_none()
+        && row.kind.as_deref() == Some("user")
+        && let Some(message) = row.message.as_ref()
+        && message.role.as_deref() == Some("user")
+        && let Some(content) = message.content.as_ref()
+    {
+        metadata.inferred_title = inferred_prompt_title(content);
     }
     match row.kind.as_deref() {
         Some("custom-title") => titles.custom = label(row.custom_title.as_deref()),
@@ -1220,6 +1335,49 @@ mod tests {
         fs::rename(member("bound"), member("old")).unwrap();
         fs::copy(member("old"), member("bound")).unwrap();
         assert!(!load(Some(&store), &db, &page, Some(&authority)).contains_key(&exact));
+    }
+
+    #[test]
+    fn claude_first_request_is_only_an_opt_in_label_and_explicit_titles_win() {
+        let scratch = Scratch::new();
+        let db = scratch.0.join("history.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let source = seed(
+            &mut store,
+            scratch.0.join("claude-inferred.jsonl"),
+            CLAUDE,
+            "harness.claude.inferred",
+            "exact",
+            "{\"type\":\"user\",\"sessionId\":\"exact\",\"cwd\":\"/work/task\",\"message\":{\"role\":\"user\",\"content\":\"are there uncommitted changes in main ?\"}}\n",
+        );
+        let authority = SourceAuthority {
+            sources: vec![source],
+            codex_home: None,
+            follow: None,
+            roster_formats: Default::default(),
+            provider_display_names: Default::default(),
+        };
+        let page = store.query_sessions(&SessionQuery::latest(20)).unwrap();
+        let key = (
+            ExtensionId::parse("harness.claude.inferred").unwrap(),
+            "exact".into(),
+        );
+        let hidden = load(Some(&store), &db, &page, Some(&authority));
+        assert!(hidden[&key].title.is_none());
+        TEST_INFER.set(true);
+        assert_eq!(
+            inferred_prompt_title(&serde_json::json!(
+                "are there uncommitted changes in main ?"
+            ))
+            .as_deref(),
+            Some("Uncommitted changes in main")
+        );
+        let shown = load(Some(&store), &db, &page, Some(&authority));
+        assert_eq!(
+            shown[&key].title.as_deref(),
+            Some("Uncommitted changes in main")
+        );
+        TEST_INFER.set(false);
     }
 
     #[test]

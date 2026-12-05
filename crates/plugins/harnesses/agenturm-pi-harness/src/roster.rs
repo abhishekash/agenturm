@@ -157,6 +157,11 @@ fn read(request: LabelRead<'_>) -> Option<(String, SessionLabel)> {
 
     let mut label = SessionLabel {
         workspace: header.cwd,
+        updated_at_unix_ns: stamp
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok()),
         ..Default::default()
     };
     let rest = proof.offset.checked_sub(header_bytes)?;
