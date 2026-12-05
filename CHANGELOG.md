@@ -5,7 +5,7 @@
 - At startup, choose **Enable** to configure local traces and metrics for detected harnesses. Review the selected harnesses and press **Enter** to apply. **Esc** defers setup until your next launch. [Telemetry setup](docs/usage.md#choose-which-agents-send-local-traces)
 - In Agents, show OpenCode session titles even while OpenCode keeps writing its database, and read Codex thread names and subagent nicknames from its state database for retained sessions outside the recent follow window. [Session names](docs/usability/session-names.md)
 - Optionally name a native session without an explicit title from its first user request. Set `AGENTURM_INFER_TASK_NAMES=1` before launching; the label is one bounded, sanitized line and may reveal prompt text in the roster and exports. Off by default. [Prompt privacy](docs/privacy.md#native-prompt-history)
-- Keep the Agents roster to one line per task. Agent and role context moves to **Selected task**; a second line appears only for an open request, a failed or interrupted run, or the last action of a session with no usable name. Empty state buckets are hidden from the state line. [Session names](docs/usability/session-names.md)
+- Keep the Agents roster to exactly one line per task. Open requests, failures, agent and role context, recent activity and the full title live in **Selected task** and the **Last state** column. Titles are capped at 64 cells; first-request labels drop conversational filler and trailing question marks; duplicate labels use short session numbers instead of UTC timestamps. Empty state buckets are hidden from the state line. [Session names](docs/usability/session-names.md)
 
 ## Rust 0.3.19 — attention, permissions and local tracing
 

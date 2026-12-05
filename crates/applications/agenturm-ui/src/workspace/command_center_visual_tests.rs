@@ -579,7 +579,8 @@ fn last_state_keeps_requests_and_lifecycle_separate_from_tool_results() {
         );
         assert!(!rows.join("\n").contains("Unknown"));
         if !open {
-            assert!(rows[usize::from(y)].contains("Last: Tool call succeeded"));
+            // The roster stays one line; tool activity lives in the detail.
+            assert!(!rows[usize::from(y)].contains("Last: Tool call succeeded"));
         }
     }
     let row = &mut catalog.sessions[0];
@@ -1643,7 +1644,10 @@ fn command_center_ordinary_views_do_not_echo_fixture_keys() {
             assert!(!text.contains(private), "{width}: {text}");
         }
         assert!(text.contains("Invoice rounding"), "{width}: {text}");
-        assert!(text.contains("Request open"), "{width}: {text}");
+        assert!(
+            text.contains("Approval") || text.contains("Input") || text.contains("Request"),
+            "{width}: {text}"
+        );
     }
 }
 
@@ -1664,10 +1668,8 @@ fn attention_demo_rows_name_codex_approval_kiro_input_and_quiet_activity() {
     for expected in [
         "Invoice rounding",
         "Approval",
-        "Approval requested",
         "Changelog",
         "Input",
-        "Input requested",
         "Route cleanup",
         "Install guide",
         "Working",

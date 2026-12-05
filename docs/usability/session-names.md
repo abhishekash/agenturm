@@ -4,7 +4,7 @@ On Linux, the **Task** column uses a linked, operator-saved task title first. Wi
 
 ## Where a name comes from
 
-- **Pi:** The last committed `session_info.name` for the session (and the exact worker, if present). A later empty name clears an earlier name. An available, verified header `cwd` supplies the project, not the title. With `AGENTURM_INFER_TASK_NAMES=1`, a session without an explicit name uses one bounded, single-line label from its first user request.
+- **Pi:** The last committed `session_info.name` for the session (and the exact worker, if present). A later empty name clears an earlier name. An available, verified header `cwd` supplies the project, not the title. With `AGENTURM_INFER_TASK_NAMES=1`, a session without an explicit name uses one bounded, single-line label from its first user request; conversational lead-ins such as “are there” and trailing question marks are removed for display.
 - **OpenCode:** The `title` on the matching `session_v2` row; `directory` supplies the project. A generated slug, message body or tool argument isn't a substitute. An older schema without a title can still supply a recorded directory. A title is still shown after the database advanced beyond the collection checkpoint when the retained history proves the exact session and the database file identity is unchanged.
 - **Codex and Claude Code:** Existing verified native title and nickname readers still apply. A provider display name, like **Pi**, is not a session name.
 
@@ -22,13 +22,14 @@ In **Agents**, press **O** for **History** to include older sessions. These are 
 | --- | --- | --- |
 | OpenCode is rescanning messages; this session was admitted on an earlier pass | OpenCode session | Check refunds |
 | OpenCode advanced its database after the collection checkpoint | OpenCode session | Check refunds |
-| Unnamed Pi session with an explicitly failed test check | Pi session · storefront | Last: Tests failed |
+| Unnamed Pi session with an explicitly failed test check | Pi session · storefront | Pi session · storefront |
 | Unnamed Pi session, first-request labels enabled | Pi session · storefront | Fix tax rounding |
+| First-request label phrased as a question | Pi session · storefront | Uncommitted changes in main |
 | No verified name or usable recent action | Pi session · storefront | Pi session · storefront |
 
-**Last:** describes recorded work, not the task's name or the outcome of the whole session. When it leads a row, the stable session or worker label stays on the second line. Press **/** and type an action or result such as **tests failed** to filter by a displayed caption. A named row keeps its title; an open request keeps priority over its owner's activity. The **Updated** column is the row's recency, not necessarily the time of the specific action.
+**Last:** describes recorded work, not the task's name or the outcome of the whole session. It appears under **Recent activity** in **Selected task**; the roster itself stays one line. Press **/** and type an action or result such as **tests failed** to filter by that recorded activity even when it is not displayed. An open request keeps priority over its owner's activity. The **Updated** column is the row's recency, not necessarily the time of the specific action.
 
-Named rows stay on one line. Agent name, role, project, permissions and recent activity live in **Selected task**. A second line is reserved for an open request, a failed or interrupted run, or the last action of a session with no usable name. Empty state buckets such as **Inactive 0** are omitted; **Tab** and the command palette still reach them.
+Every task row is one line, capped at 64 cells; the full title is in **Selected task**. Agent name, role, project, permissions, open requests, failures and recent activity live in the selected-task pane and the **Last state** column. Empty state buckets such as **Inactive 0** are omitted; **Tab** and the command palette still reach them.
 
 Captions use only admitted structural events for the exact source, session and worker: for example, **File operation succeeded** does not say which file was touched, or whether it was written. A later reported change supersedes an earlier check. Lookup is bounded: beyond the newest 256 observations overall, the local reader can sample the last 24 session observations for up to 32 otherwise unnamed rows on a page. No caption does **not** mean no work happened.
 
