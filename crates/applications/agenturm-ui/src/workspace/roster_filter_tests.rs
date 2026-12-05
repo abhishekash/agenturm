@@ -82,12 +82,20 @@ fn rendered_facets_predict_membership_with_other_filters_in_force() {
                         );
                     }
                     for filter in Filter::ORDER {
-                        chip(
-                            controls[3],
-                            filter.label(),
-                            expected(scope, filter, errors).len(),
-                            filter == state,
-                        );
+                        let count = expected(scope, filter, errors).len();
+                        if count > 0 || filter == state {
+                            chip(controls[3], filter.label(), count, filter == state);
+                        } else {
+                            // Empty, inactive buckets are hidden to keep the
+                            // state line scannable; Tab and the palette still
+                            // reach them.
+                            assert!(
+                                !controls[3].contains(&format!("{} {count}", filter.label())),
+                                "{}: {}",
+                                filter.label(),
+                                controls[3]
+                            );
+                        }
                     }
                     let error_count = expected(scope, state, true).len();
                     if error_count > 0 || errors {

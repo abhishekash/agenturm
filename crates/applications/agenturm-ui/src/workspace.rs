@@ -8835,11 +8835,21 @@ mod tests {
                 .iter()
                 .map(|cell| cell.symbol())
                 .collect::<String>();
-            for expected in ["Release checks", "Mira", "Sol", "agenturm", "Same name"] {
+            for expected in ["Release checks", "Session 1", "Session 2", "agenturm"] {
                 assert!(
                     text.contains(expected),
                     "{width}x{height}: {expected}: {text}"
                 );
+            }
+            assert!(
+                text.matches("Release checks").count() >= 2,
+                "{width}x{height}: duplicate rows must both render: {text}"
+            );
+            assert!(!text.contains("Same name"), "{width}x{height}: {text}");
+            if width >= 120 {
+                // Worker context moved from a second roster line into the
+                // selected-task pane so the roster stays one line per task.
+                assert!(text.contains("Agent Mira"), "{width}x{height}: {text}");
             }
             assert!(text.contains("● Working"), "{width}x{height}: {text}");
             assert!(!text.contains('○'), "{width}x{height}: {text}");
@@ -9698,9 +9708,10 @@ mod tests {
                 );
             }
             if width >= 120 {
-                for count in ["Attention 0", "Working 1", "Ready 1", "Inactive 1"] {
+                for count in ["Working 1", "Ready 1", "Inactive 1"] {
                     assert!(text.contains(count), "{text}");
                 }
+                assert!(!text.contains("Attention 0"), "{text}");
                 for group in ["beta · 1", "No recorded project"] {
                     assert!(text.contains(group), "{text}");
                 }

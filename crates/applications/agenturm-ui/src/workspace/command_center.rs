@@ -155,35 +155,6 @@ pub(super) fn roster_activity(row: &RecordedSession) -> Option<&str> {
         .filter(|v| !v.trim().is_empty())
 }
 
-fn supporting_parts(
-    row: &RecordedSession,
-    grouping: Grouping,
-    duplicate: bool,
-) -> impl Iterator<Item = &str> {
-    let context = row.native_context.as_deref();
-    let title = row.task_title.as_deref().filter(|v| usable_name(row, v));
-    let agent = context
-        .and_then(|c| c.agent_name.as_deref())
-        .filter(|v| usable_name(row, v));
-    let has_name = title.is_some() || agent.is_some_and(|v| !v.trim().is_empty());
-    [
-        agent.filter(|v| !v.is_empty() && title.is_some_and(|title| title != *v)),
-        duplicate.then_some("Same name"),
-        context
-            .and_then(|c| c.agent_role.as_deref())
-            .filter(|v| has_name && usable_name(row, v)),
-        (has_name && grouping != Grouping::Project && row.project_origin.is_some()).then(|| {
-            let path = project(row);
-            std::path::Path::new(path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(path)
-        }),
-    ]
-    .into_iter()
-    .flatten()
-}
-
 fn show_roster_outcome(row: &RecordedSession) -> bool {
     (row.reason.is_some() || row.state.as_deref() == Some("interrupted"))
         && row.state.as_deref().and_then(outcome_label).is_some()
@@ -651,11 +622,7 @@ pub(super) struct Roster {
 
 enum DisplayRow {
     Group(String),
-    Task {
-        position: usize,
-        duplicate: bool,
-        height: u16,
-    },
+    Task { position: usize, height: u16 },
     More,
 }
 
@@ -683,12 +650,8 @@ impl Roster {
             .iter()
             .map(|item| &catalog.sessions[item.index]);
         let mut groups = HashMap::new();
-        let mut titles = HashMap::new();
         for row in tasks.clone() {
             *groups.entry(group(row, agents.grouping)).or_insert(0usize) += 1;
-            if let Some(title) = &row.task_title {
-                *titles.entry(title.to_ascii_lowercase()).or_insert(0usize) += 1;
-            }
         }
         let mut previous = None;
         for (position, row) in tasks.enumerate() {
@@ -708,24 +671,18 @@ impl Roster {
                     .push(DisplayRow::Group(format!(" {label} · {}", groups[key])));
                 previous = Some(key);
             }
-            let duplicate = row
-                .task_title
-                .as_ref()
-                .is_some_and(|title| titles[&title.to_ascii_lowercase()] > 1);
+            // Named rows stay on one line; the selected-task pane owns the
+            // supporting metadata. A second line is reserved for something the
+            // operator must act on: an open request, a failed/interrupted run,
+            // or the last action of a session with no usable name.
+            let attention = attention_context(row).is_some();
             let height = 1 + u16::from(
-                !row.pending_requests.is_empty()
-                    || show_roster_outcome(row)
-                    || roster_activity(row).is_some()
-                    || supporting_parts(row, agents.grouping, duplicate)
-                        .next()
-                        .is_some(),
+                attention
+                    || (!attention && show_roster_outcome(row))
+                    || (recorded_name(row).is_none() && roster_activity(row).is_some()),
             );
             roster.task_rows.push(roster.rows.len());
-            roster.rows.push(DisplayRow::Task {
-                position,
-                duplicate,
-                height,
-            });
+            roster.rows.push(DisplayRow::Task { position, height });
         }
         if catalog.older.is_some() && !agents.visible.is_empty() {
             roster.rows.push(DisplayRow::More);
@@ -840,6 +797,13 @@ fn filter_lines(agents: &AgentList, area: Rect, pointer: &mut Pointer) -> [Line<
     };
     let mut chips = Filter::ORDER
         .iter()
+        // A zero bucket carries no decision. Keep All, the active filter and
+        // every non-empty state; Tab and the palette still reach hidden ones.
+        .filter(|filter| {
+            **filter == Filter::All
+                || **filter == agents.filter
+                || counts.filters[**filter as usize] > 0
+        })
         .map(|filter| {
             let label = format!(
                 "{} {}",
@@ -1290,22 +1254,10 @@ fn draw_with_window(
         ])
         .style(theme::muted().add_modifier(Modifier::BOLD)),
         DisplayRow::More => Row::new(["  Show more · Enter / ]", "", ""]).style(label_style()),
-        DisplayRow::Task {
-            position,
-            duplicate,
-            ..
-        } => {
+        DisplayRow::Task { position, .. } => {
             let item = &agents.visible[*position];
             let row = &sessions.expect("visible tasks have a catalog")[item.index];
-            task_row(
-                agents,
-                row,
-                item,
-                *duplicate,
-                task_width,
-                show_provider,
-                show_updated,
-            )
+            task_row(agents, row, item, task_width, show_provider, show_updated)
         }
     });
     let mut widths = vec![Constraint::Fill(1)];
@@ -1522,7 +1474,6 @@ fn task_row(
     agents: &AgentList,
     row: &RecordedSession,
     item: &AgentRow,
-    duplicate: bool,
     task_width: u16,
     show_provider: bool,
     show_updated: bool,
@@ -1540,8 +1491,9 @@ fn task_row(
     // A caption describes a retained action, not the name of a task. Keep the
     // stable owner label visible and keep actionable requests ahead of captions.
     let name = visible_text(&agents.catalog_labels.session_name(row));
+    let named = recorded_name(row).is_some();
     let (primary, secondary) = match roster_activity(row) {
-        Some(last) if recorded_name(row).is_none() && row.pending_requests.is_empty() => {
+        Some(last) if !named && row.pending_requests.is_empty() => {
             (format!("Last: {}", visible_text(last)), Some(name))
         }
         activity => (name, activity.map(visible_text)),
@@ -1552,18 +1504,20 @@ fn task_row(
         heading_style(),
     )];
     let attention = attention_context(row);
-    let outcome = if attention.is_none() && show_roster_outcome(row) {
+    let has_attention = attention.is_some();
+    let outcome = if !has_attention && show_roster_outcome(row) {
         outcome_context(row)
     } else {
         None
     };
-    let supporting = attention
-        .into_iter()
-        .chain(secondary)
-        .chain(outcome)
-        .chain(supporting_parts(row, agents.grouping, duplicate).map(visible_text))
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let mut support = Vec::new();
+    if let Some(attention) = attention {
+        support.push(attention);
+    } else if !named && let Some(secondary) = secondary {
+        support.push(secondary);
+    }
+    support.extend(outcome);
+    let supporting = support.join(" · ");
     if !supporting.is_empty() {
         title.push(Line::styled(
             roster_cell(&format!("{indent}  {supporting}"), task_width),
@@ -1687,7 +1641,7 @@ fn draw_task_detail(
         })
         .collect::<Vec<_>>();
     lines.push(Line::from(""));
-    let provider = Span::styled(
+    let provider_label = Span::styled(
         roster_cell(provider(session), summary.width),
         theme::muted(),
     );
@@ -1702,19 +1656,39 @@ fn draw_task_detail(
     let separator = Span::styled("  ·  ", theme::muted());
     match state {
         Some(state)
-            if state.width() + separator.width() + provider.width()
+            if state.width() + separator.width() + provider_label.width()
                 <= usize::from(summary.width) =>
         {
-            lines.push(Line::from(vec![state, separator, provider]));
+            lines.push(Line::from(vec![state, separator, provider_label]));
         }
-        Some(state) => lines.extend([Line::from(state), Line::from(provider)]),
-        None => lines.push(Line::from(provider)),
+        Some(state) => lines.extend([Line::from(state), Line::from(provider_label)]),
+        None => lines.push(Line::from(provider_label)),
     }
     if session.updated_at_unix_ns != 0 {
         lines.push(Line::styled(
             format!("Updated {}", age(session.updated_at_unix_ns)),
             theme::muted(),
         ));
+    }
+    if let Some(context) = session.native_context.as_deref() {
+        let agent = context
+            .agent_name
+            .as_deref()
+            .filter(|name| usable_name(session, name) && *name != provider(session));
+        if let Some(agent) = agent {
+            let mut label = format!("Agent {agent}");
+            if let Some(role) = context
+                .agent_role
+                .as_deref()
+                .filter(|role| usable_name(session, role))
+            {
+                label.push_str(&format!(" · {role}"));
+            }
+            lines.push(Line::styled(
+                roster_cell(&label, summary.width),
+                theme::muted(),
+            ));
+        }
     }
     let attention = attention_context(session);
     let outcome = if attention.is_none() || session.state.as_deref() == Some("failed") {
