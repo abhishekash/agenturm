@@ -40,6 +40,15 @@ revoked earlier. `agenturm content revoke --db <history.sqlite> --source-id
 tool payloads, but does not disable local prompt reading or erase native logs or
 stored history.
 
+The Agents roster is metadata-only by default. On Linux, an operator can opt in
+to first-request labels for native sessions that record no explicit name by
+setting `AGENTURM_INFER_TASK_NAMES=1` before launching the cockpit. The first
+user request then supplies one bounded line (at most 80 characters) as the task
+label. That label is read from the existing native source and shown only in the
+local cockpit and its explicit exports; it may appear in screenshots. Explicit
+native names and saved task titles always win. Tool-payload, command, edit and
+telemetry permissions remain separate.
+
 Tool payloads, commands, edits, telemetry and evaluations keep their separate
 permissions. Exact session/worker, committed-checkpoint, snapshot and
 history-identity checks still apply to selected prompts. The reader stays open

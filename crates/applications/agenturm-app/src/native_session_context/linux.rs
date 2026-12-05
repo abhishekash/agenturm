@@ -125,12 +125,12 @@ fn load_bound(
     }
 
     let label_groups = registered::collect(&current, page, label_sources);
-    let allowed_home = authority.codex_home.as_ref().filter(|home| {
-        candidates.iter().any(|candidate| {
-            candidate.plugin == CODEX && candidate.path.starts_with(home.join("sessions"))
-        })
-    });
-    let ids = candidates
+    let allowed_home = authority.codex_home.as_deref();
+    // Codex records thread names and subagent nicknames in its own state
+    // database, independently of which transcripts discovery still follows.
+    // Read those labels for every Codex row on the page, not only the recent
+    // candidates, while binding each row to this exact source path.
+    let mut ids: BTreeSet<String> = candidates
         .iter()
         .filter(|candidate| {
             candidate.plugin == CODEX
@@ -139,8 +139,20 @@ fn load_bound(
         })
         .map(|candidate| candidate.key.1.clone())
         .collect();
+    if allowed_home.is_some() {
+        ids.extend(
+            page.sessions
+                .iter()
+                .filter(|session| codex_source(session.harness_id.as_str()))
+                .map(|session| session.session_id.clone()),
+        );
+    }
     let state = allowed_home.map_or_else(BTreeMap::new, |home| read_codex_state(home, &ids));
     let index = allowed_home.map_or_else(BTreeMap::new, |home| read_codex_index(home, &ids));
+    let mut page_scopes = BTreeMap::<&str, usize>::new();
+    for session in &page.sessions {
+        *page_scopes.entry(session.session_id.as_str()).or_default() += 1;
+    }
 
     let current = Store::open_read_only(history).ok()?;
     if current.history_identity().ok()? != identity {
@@ -197,7 +209,88 @@ fn load_bound(
         }
         result.insert(candidate.key, candidate.metadata);
     }
+    if let Some(home) = allowed_home {
+        let sessions_root = home.join("sessions");
+        for session in &page.sessions {
+            if !codex_source(session.harness_id.as_str()) {
+                continue;
+            }
+            let key = (session.harness_id.clone(), session.session_id.clone());
+            if result.contains_key(&key) {
+                continue;
+            }
+            let bound = state.get(&session.session_id).filter(|row| {
+                row.rollout_path.as_deref().is_some_and(|path| {
+                    Path::new(path).starts_with(&sessions_root)
+                        && codex_source_id(path) == session.harness_id.as_str()
+                        && codex_source_current(
+                            &current,
+                            session.harness_id.as_str(),
+                            Path::new(path),
+                        )
+                })
+            });
+            let mut metadata = NativeContext::default();
+            if let Some(row) = bound {
+                metadata.title = label(row.name.as_deref()).or_else(|| label(row.title.as_deref()));
+                metadata.agent_name = label(row.agent_nickname.as_deref());
+                metadata.agent_role = label(row.agent_role.as_deref());
+                metadata.agent_path = label(row.agent_path.as_deref());
+                metadata.model_provider = label(row.model_provider.as_deref());
+                metadata.workspace = workspace(row.cwd.as_deref());
+            }
+            // The index supplies a thread name without a path. Use it only when
+            // the session ID is unambiguous on this page and the bound state
+            // row did not already carry a task label.
+            if metadata.title.is_none()
+                && bound.is_some()
+                && page_scopes.get(session.session_id.as_str()) == Some(&1)
+                && let Some((_, title)) = index.get(&session.session_id)
+            {
+                metadata.title = Some(title.clone());
+            }
+            if metadata.title.is_some()
+                || metadata.agent_name.is_some()
+                || metadata.workspace.is_some()
+            {
+                result.insert(key, metadata);
+            }
+        }
+    }
     Some(result)
+}
+
+fn codex_source(source: &str) -> bool {
+    source.starts_with("harness.codex.")
+}
+
+fn codex_source_id(path: &str) -> String {
+    format!("harness.codex.{}", &hash(path.as_bytes())[..32])
+}
+
+/// A retained Codex source can still supply metadata only while the exact
+/// transcript at the recorded rollout path is the same file whose header was
+/// committed. A moved, replaced or vanished transcript withholds every label.
+fn codex_source_current(store: &Store, source: &str, path: &Path) -> bool {
+    let Ok(Some(cursor)) = store.source_cursor(source) else {
+        return false;
+    };
+    let Ok(Some(proof)) = cursor_proof(&cursor) else {
+        return false;
+    };
+    if proof.version != 2 || proof.offset == 0 {
+        return false;
+    }
+    let Some(mut file) = open_member(path) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    metadata.dev() == proof.device
+        && metadata.ino() == proof.inode
+        && proof.offset <= metadata.len()
+        && read_verified_header(&mut file, &proof).is_some()
 }
 
 struct Candidate<'a> {
@@ -885,6 +978,99 @@ mod tests {
         // Same inode and header, and an equally long rewritten prefix.
         fs::write(&source.source_root, raw.replace("New label", "Bad label")).unwrap();
         assert!(read("owner", Some("child"), 4096).is_empty());
+    }
+
+    #[test]
+    fn codex_state_names_retained_sessions_outside_the_followed_sources() {
+        let scratch = Scratch::new();
+        let db = scratch.0.join("history.sqlite");
+        let mut writer = Store::open_collector(&db).unwrap();
+        let home = scratch.0.join("codex");
+        let sources = home.join("sessions");
+        fs::create_dir_all(&sources).unwrap();
+        let transcript = |session: &str| {
+            format!(
+                r#"{{"type":"session_meta","payload":{{"id":"{session}","cwd":"/work/{session}","source":"cli"}}}}"#,
+            ) + "\n"
+        };
+        let seed_codex = |writer: &mut Store, name: &str, session: &str| {
+            let path = sources.join(format!("{name}.jsonl"));
+            let source = format!(
+                "harness.codex.{}",
+                &hash(path.to_str().unwrap().as_bytes())[..32]
+            );
+            let authorized = seed(writer, path, CODEX, &source, session, &transcript(session));
+            (source, authorized)
+        };
+        let (newer_source, newer) = seed_codex(&mut writer, "newer", "newer");
+        let (older_source, older) = seed_codex(&mut writer, "older", "older");
+        let (index_source, index) = seed_codex(&mut writer, "index", "index");
+        // Only the newest source is authorized. The older rows remain in saved
+        // history and must still receive the labels Codex already recorded.
+        assert_eq!(&newer.source_id, &newer_source);
+        assert_eq!(older.source_root, sources.join("older.jsonl"));
+        assert_eq!(index.source_root, sources.join("index.jsonl"));
+        let state = home.join("state_5.sqlite");
+        {
+            let native = rusqlite::Connection::open(&state).unwrap();
+            native
+                .execute_batch(
+                    "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT,
+                       title TEXT, name TEXT, cwd TEXT, agent_nickname TEXT, agent_role TEXT,
+                       agent_path TEXT, model_provider TEXT, updated_at_ms INTEGER,
+                       first_user_message TEXT);",
+                )
+                .unwrap();
+            native
+                .execute(
+                    "INSERT INTO threads VALUES
+                       ('older', ?1, 'Retained background fix', NULL, '/work/older',
+                        'Faraday', NULL, NULL, 'local', 1000, 'private body'),
+                       ('newer', ?2, 'Current task', NULL, '/work/newer',
+                        'Sartre', NULL, NULL, 'local', 2000, 'private body'),
+                       ('index', ?3, 'private body', NULL, NULL,
+                        NULL, NULL, NULL, NULL, 3000, 'private body')",
+                    rusqlite::params![
+                        older.source_root.to_str().unwrap(),
+                        newer.source_root.to_str().unwrap(),
+                        index.source_root.to_str().unwrap(),
+                    ],
+                )
+                .unwrap();
+        }
+        fs::write(
+            home.join("session_index.jsonl"),
+            concat!(
+                r#"{"id":"older","thread_name":"Stale duplicate","updated_at":"2026-11-23T10:00:00Z"}"#,
+                "\n",
+                r#"{"id":"index","thread_name":"Renamed from the native index","updated_at":"2026-11-23T10:00:00Z"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        drop(writer);
+
+        let store = Store::open_read_only(&db).unwrap();
+        let page = store.query_sessions(&SessionQuery::latest(20)).unwrap();
+        let authority = SourceAuthority {
+            sources: vec![newer],
+            codex_home: Some(home),
+            follow: None,
+            provider_display_names: Default::default(),
+            roster_formats: Default::default(),
+        };
+        let loaded = load(Some(&store), &db, &page, Some(&authority));
+
+        let older = &loaded[&(ExtensionId::parse(older_source).unwrap(), "older".into())];
+        assert_eq!(older.title.as_deref(), Some("Retained background fix"));
+        assert_eq!(older.agent_name.as_deref(), Some("Faraday"));
+        assert_eq!(older.workspace.as_deref(), Some("/work/older"));
+        // The index name wins only where no displayable state title exists.
+        let index = &loaded[&(ExtensionId::parse(index_source).unwrap(), "index".into())];
+        assert_eq!(
+            index.title.as_deref(),
+            Some("Renamed from the native index")
+        );
     }
 
     #[test]

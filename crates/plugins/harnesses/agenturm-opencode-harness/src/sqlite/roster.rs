@@ -20,7 +20,7 @@ pub const SESSION_ROSTER: Registration = Registration {
     witnessed: Some(|request, admitted| read(request, admitted).unwrap_or_default()),
 };
 
-fn committed(path: &Path, raw: &str) -> Option<Cursor> {
+fn committed(path: &Path, raw: &str) -> Option<(Cursor, bool)> {
     let cursor = Cursor::parse(raw).ok()??;
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar = path.as_os_str().to_owned();
@@ -36,21 +36,27 @@ fn committed(path: &Path, raw: &str) -> Option<Cursor> {
         }
     }
     let (epoch, signature) = fingerprint(path).ok()?;
-    (cursor.epoch == epoch
-        && (cursor.signature == signature
-            || cursor.signature == super::failure_projection_signature(&signature)))
-    .then_some(cursor)
+    if cursor.epoch != epoch {
+        return None;
+    }
+    // The epoch binds the same database file. A changed signature only means
+    // the database grew or advanced after collection; explicit session titles
+    // read by exact ID from that same file remain valid, provided retained
+    // history still proves the exact session.
+    let stale = cursor.signature != signature
+        && cursor.signature != super::failure_projection_signature(&signature);
+    Some((cursor, stale))
 }
 
 fn read(request: LabelRead<'_>, admitted: &mut OwnerEventLookup<'_>) -> Option<Labels> {
-    let cursor = committed(request.path, request.cursor)?;
+    let (cursor, stale) = committed(request.path, request.cursor)?;
     let visited = match cursor.phase {
         'd' => cursor.session_max,
         's' => cursor.rowid.min(cursor.session_max),
         'm' | 'p' => 0,
         _ => return None,
     };
-    if cursor.session_max == 0 {
+    if cursor.session_max == 0 && !stale {
         return None;
     }
     preflight_header(request.path, request.file).ok()?;
@@ -109,12 +115,20 @@ fn read(request: LabelRead<'_>, admitted: &mut OwnerEventLookup<'_>) -> Option<L
             String::from("NULL")
         }
     };
-    let sql = format!(
-        "SELECT {},{} FROM main.session_v2 WHERE id=?1 AND CAST(id AS BLOB)=CAST(?1 AS BLOB) AND rowid BETWEEN 1 AND ?2",
-        field(title, "title"),
-        field(directory, "directory")
-    );
-    let mut select = db.prepare(&sql).ok()?;
+    let select_sql = |bound: bool| {
+        format!(
+            "SELECT {},{} FROM main.session_v2 WHERE id=?1 AND CAST(id AS BLOB)=CAST(?1 AS BLOB){}",
+            field(title, "title"),
+            field(directory, "directory"),
+            if bound {
+                " AND rowid BETWEEN 1 AND ?2"
+            } else {
+                ""
+            },
+        )
+    };
+    let mut select = db.prepare(&select_sql(true)).ok()?;
+    let mut select_current = db.prepare(&select_sql(false)).ok()?;
     let mut labels = Labels::new();
     for (id, worker) in request.owners {
         if worker.is_some() {
@@ -127,28 +141,42 @@ fn read(request: LabelRead<'_>, admitted: &mut OwnerEventLookup<'_>) -> Option<L
         // admission of this exact session-level event from the SAME database epoch
         // proves membership even while the new sweep is still processing messages.
         // The title itself must still come from the current committed DB/WAL image.
-        let bound = if visited < cursor.session_max
+        let bound = if stale {
+            // The database advanced after collection. The retained-history proof
+            // for this exact session is what authorizes its explicit current title;
+            // the old row boundary is no longer meaningful.
+            admitted(id, &wire_id(&cursor.epoch, "session", id, id, "lifecycle")).then_some(None)
+        } else if visited < cursor.session_max
             && cursor.proofs
             && admitted(id, &wire_id(&cursor.epoch, "session", id, id, "lifecycle"))
         {
-            cursor.session_max
+            Some(Some(cursor.session_max))
         } else {
-            visited
+            Some(Some(visited))
         };
-        if bound == 0 {
+        let Some(bound) = bound else {
+            continue;
+        };
+        if bound == Some(0) {
             continue;
         }
-        if let Some(label) = select
-            .query_row(params![id, bound], |row| {
+        let label = match bound {
+            Some(bound) => select.query_row(params![id, bound], |row| {
                 Ok(SessionLabel {
                     title: row.get(0)?,
                     workspace: row.get(1)?,
                     partial_title: false,
                 })
-            })
-            .optional()
-            .ok()?
-        {
+            }),
+            None => select_current.query_row(params![id], |row| {
+                Ok(SessionLabel {
+                    title: row.get(0)?,
+                    workspace: row.get(1)?,
+                    partial_title: false,
+                })
+            }),
+        };
+        if let Some(label) = label.optional().ok()? {
             *request.byte_budget -= (label.title.as_deref().map_or(0, str::len)
                 + label.workspace.as_deref().map_or(0, str::len))
                 as u64;
@@ -156,4 +184,79 @@ fn read(request: LabelRead<'_>, admitted: &mut OwnerEventLookup<'_>) -> Option<L
         }
     }
     Some(labels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agenturm_roster_api::LabelRead;
+    use rusqlite::Connection;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn advanced_database_still_labels_an_admitted_session_by_exact_id() {
+        let directory = std::env::temp_dir().join(format!(
+            "agenturm-opencode-roster-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let scratch = Scratch(directory);
+        let path = scratch.0.join("opencode.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session_v2(id TEXT PRIMARY KEY, title TEXT, directory TEXT,
+               time_created INTEGER, time_updated INTEGER);
+             INSERT INTO session_v2 VALUES('ses_title','Traces navigation responsiveness',
+               '/work/agenturm',1,1);",
+        )
+        .unwrap();
+        let (epoch, signature) = super::fingerprint(&path).unwrap();
+        let cursor = format!(
+            "oc5:{epoch}:{signature}:{}:1:d:0:0:0:1:0:0:1",
+            "0".repeat(64)
+        );
+        // OpenCode rewrites its database after the ingestion cursor was saved.
+        db.execute(
+            "UPDATE session_v2 SET title='Uncommitted changes on main'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let read = |admit: bool| {
+            let owners = BTreeMap::from([("ses_title".to_owned(), None)]);
+            let mut file = fs::File::open(&path).unwrap();
+            let mut budget = u64::MAX;
+            (SESSION_ROSTER.witnessed.unwrap())(
+                LabelRead {
+                    path: &path,
+                    file: &mut file,
+                    cursor: &cursor,
+                    owners: &owners,
+                    byte_budget: &mut budget,
+                },
+                &mut |id, _| admit && id == "ses_title",
+            )
+        };
+
+        assert_eq!(
+            read(true)["ses_title"].title.as_deref(),
+            Some("Uncommitted changes on main")
+        );
+        // Without retained-history proof for this exact session, the current
+        // title is not borrowed across unknown native rows.
+        assert!(read(false).is_empty());
+    }
 }

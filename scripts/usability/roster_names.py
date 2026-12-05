@@ -213,7 +213,12 @@ def story(root, binaries, fixture_adapter):
               json.dumps({"text": CANARY})) for i in range(2, 12)],
         )
         db.commit()
-        screen(["Fix tax rounding", "Review receipts"], ["Audit tax rules", "Check refunds", "Audit returns"])
+        # The admitted OpenCode session's explicit title updates live; the Pi
+        # rename still waits for its committed prefix to be collected.
+        screen(
+            ["Fix tax rounding", "Review receipts", "Audit returns"],
+            ["Audit tax rules", "Check refunds"],
+        )
         collect()  # six prompt proofs fill the first page, still in the message phase
         new_rows = f.data("query", "--harness-id", "harness.opencode", "--session-id", "new-owner")["observations"]
         require({r["observation"]["kind"] for r in new_rows} == {"message"}, "fixture didn't stop mid-sweep")
