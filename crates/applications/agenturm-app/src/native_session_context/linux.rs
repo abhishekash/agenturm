@@ -111,9 +111,16 @@ pub(super) fn load(
     if page.sessions.is_empty() {
         return BTreeMap::new();
     }
-    let Some(result) = load_bound(store, history, page, authority) else {
+    let Some(mut result) = load_bound(store, history, page, authority) else {
         return BTreeMap::new();
     };
+    // Native file clocks are live-collection evidence. An explicit archive
+    // must keep its retained ordering even when copied files have fresh mtimes.
+    if authority.follow.is_none() {
+        for context in result.values_mut() {
+            context.native_updated_at_unix_ns = None;
+        }
+    }
     result
 }
 
