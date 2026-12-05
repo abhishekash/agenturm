@@ -4,8 +4,8 @@ On Linux, the **Task** column uses a linked, operator-saved task title first. Wi
 
 ## Where a name comes from
 
-- **Pi:** The last committed `session_info.name` for the session (and the exact worker, if present). A later empty name clears an earlier name. An available, verified header `cwd` supplies the project, not the title.
-- **OpenCode:** The `title` on the matching `session_v2` row; `directory` supplies the project. A generated slug, message body or tool argument isn't a substitute. An older schema without a title can still supply a recorded directory.
+- **Pi:** The last committed `session_info.name` for the session (and the exact worker, if present). A later empty name clears an earlier name. An available, verified header `cwd` supplies the project, not the title. With `AGENTURM_INFER_TASK_NAMES=1`, a session without an explicit name uses one bounded, single-line label from its first user request.
+- **OpenCode:** The `title` on the matching `session_v2` row; `directory` supplies the project. A generated slug, message body or tool argument isn't a substitute. An older schema without a title can still supply a recorded directory. A title is still shown after the database advanced beyond the collection checkpoint when the retained history proves the exact session and the database file identity is unchanged.
 - **Codex and Claude Code:** Existing verified native title and nickname readers still apply. A provider display name, like **Pi**, is not a session name.
 
 ## Reading the cockpit header and last state
@@ -21,7 +21,9 @@ In **Agents**, press **O** for **History** to include older sessions. These are 
 | Case | Previously, first line of Task | Now, first line of Task |
 | --- | --- | --- |
 | OpenCode is rescanning messages; this session was admitted on an earlier pass | OpenCode session | Check refunds |
+| OpenCode advanced its database after the collection checkpoint | OpenCode session | Check refunds |
 | Unnamed Pi session with an explicitly failed test check | Pi session · storefront | Last: Tests failed |
+| Unnamed Pi session, first-request labels enabled | Pi session · storefront | Fix tax rounding |
 | No verified name or usable recent action | Pi session · storefront | Pi session · storefront |
 
 **Last:** describes recorded work, not the task's name or the outcome of the whole session. When it leads a row, the stable session or worker label stays on the second line. Press **/** and type an action or result such as **tests failed** to filter by a displayed caption. A named row keeps its title; an open request keeps priority over its owner's activity. The **Updated** column is the row's recency, not necessarily the time of the specific action.
@@ -32,13 +34,15 @@ Otherwise identical unnamed rows get short numbers rather than timestamps in the
 
 **Name it in Pi:** In the Pi session itself, enter a command such as `/name Fix tax rounding`. Once Agenturm collects that name, it replaces the fallback without needing a saved task.
 
-**Give an unnamed session an Agenturm-only title:** Select its row, press **b** (Saved tasks), then **n** (new task linked to the selection). Type a title and press **Ctrl+S**. This names the session in Agenturm, not in the native application. Use a session row: a link limited to a worker or turn does not name its whole session. To read the prompt yourself instead, press **P** on the row. Agenturm never silently uses that prompt as a title.
+**Give an unnamed session an Agenturm-only title:** Select its row, press **b** (Saved tasks), then **n** (new task linked to the selection). Type a title and press **Ctrl+S**. This names the session in Agenturm, not in the native application. Use a session row: a link limited to a worker or turn does not name its whole session. To read the prompt yourself instead, press **P** on the row.
+
+**Opt in to first-request labels:** Agenturm does not use prompt text as a title by default. Set `AGENTURM_INFER_TASK_NAMES=1` before launching the cockpit to name sessions that have no explicit native title from their first user request. The label is one bounded line of at most 80 characters, read from the existing native source. It may therefore show private project text or secrets in the roster, exports and screenshots. Explicit names and saved titles still win, and turning the option off returns every row to metadata-only naming.
 
 ## Why a native name can be unavailable
 
 Names are read-only display metadata, not new observations stored in the archive. The local history must still match its configured, pinned source and committed collection checkpoint. A detached backup, a moved or replaced source, a rename not yet collected, an unsupported format, or an unsafe title may have no usable native name. No migration or reimport is required for an existing compatible checkpoint.
 
-Pi verifies the committed prefix, with a 1 MiB line limit, a 16 MiB post-header limit per transcript, and a shared 32 MiB post-header budget per roster read (newest sources first). If the scan is too large, Agenturm can still use a verified header project and reports partial name coverage. OpenCode opens a read-only SQLite snapshot for the matching source and looks up indexed rows only. A sweep visits messages and parts before session rows. During that sweep, a session row not yet revisited can supply a title **only** if its session-level lifecycle event from this same database identity was already admitted for the exact owner at the roster's snapshot. The host checks membership, not event contents. A newly discovered message alone cannot supply that proof. A replacement database must establish its own ownership; if the database or WAL no longer matches the committed signature, labels are withheld.
+Pi verifies the committed prefix, with a 1 MiB line limit, a 16 MiB post-header limit per transcript, and a shared 32 MiB post-header budget per roster read (newest sources first). If the scan is too large, Agenturm can still use a verified header project and reports partial name coverage. OpenCode opens a read-only SQLite snapshot for the matching source and looks up indexed rows only. A sweep visits messages and parts before session rows. During that sweep, a session row not yet revisited can supply a title **only** if its session-level lifecycle event from this same database identity was already admitted for the exact owner at the roster's snapshot. The host checks membership, not event contents. A newly discovered message alone cannot supply that proof. Once the database has advanced beyond the checkpoint, a current title is still read by exact session ID when that retained membership proof and the same database file identity both hold. A replacement database must establish its own ownership; a different file identity withholds every label.
 
 ## Configured adapters and replay
 

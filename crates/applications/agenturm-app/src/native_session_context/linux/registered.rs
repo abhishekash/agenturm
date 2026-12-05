@@ -99,7 +99,12 @@ pub(super) fn collect(
                 }
             };
             labels.retain(|id, _| sessions.contains_key(id));
-            if labels.is_empty() || !same_stamp(&file, &stamp) {
+            // Providers with a current-file checker (the live SQLite roster)
+            // validate the same database epoch at delivery instead of freezing
+            // the file stamp, which changes on every native write.
+            if labels.is_empty()
+                || (registration.reader.companions_current.is_none() && !same_stamp(&file, &stamp))
+            {
                 return None;
             }
             Some(Group {
@@ -124,17 +129,20 @@ fn clean_field(raw: Option<String>) -> Option<String> {
 
 impl Group {
     pub(super) fn deliver(self, current: &Store, out: &mut BTreeMap<SessionKey, NativeContext>) {
-        if current
-            .source_cursor(self.source.as_str())
-            .ok()
-            .flatten()
-            .as_deref()
-            != Some(&self.cursor)
-            || !open_member(&self.path).is_some_and(|f| same_stamp(&f, &self.stamp))
-            || self
-                .reader
-                .companions_current
-                .is_some_and(|check| !check(&self.path, &self.cursor))
+        let stored = current.source_cursor(self.source.as_str()).ok().flatten();
+        if stored.is_none() {
+            return;
+        }
+        if self.reader.companions_current.is_none()
+            && (stored.as_deref() != Some(&self.cursor)
+                || !open_member(&self.path).is_some_and(|f| same_stamp(&f, &self.stamp)))
+        {
+            return;
+        }
+        if self
+            .reader
+            .companions_current
+            .is_some_and(|check| !check(&self.path, &self.cursor))
         {
             return;
         }
