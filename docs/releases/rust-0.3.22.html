@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agenturm Rust 0.3.22</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Agenturm Rust 0.3.22</h1>
+<h2 id="see-why-a-codex-run-failed">See why a Codex run failed</h2>
+<p>Codex records a structured error when a turn ends in <code>task_complete</code>. Agenturm now classifies that error into a closed failure cause: network permission revoked, provider authentication, provider rate limit, context limit, sandbox permission, or network failure.</p>
+<p>The selected task shows the cause, for example <strong>Run failed · Network permission revoked</strong>, instead of <strong>Failure cause not recorded</strong>. Classification happens from the provider message but only the closed code is retained; raw error text can contain prompts, paths or credentials and is never stored.</p>
+<h2 id="upgrade">Upgrade</h2>
+<p>Quit older cockpits and stop older collectors. Back up history with the previous executable before opening it with 0.3.22:</p>
+<pre><code>agenturm backup --db /absolute/path/to/history.sqlite --bundle /absolute/path/to/new-backup</code></pre>
+<p>Versions 0.3.20 through 0.3.22 use history schema 33. Upgrading from 0.3.19 migrates schema 32 to 33, and upgrading from stock 0.3.17 migrates schema 30 to 33. Older binaries cannot open the upgraded database. To go back, restore the pre-upgrade bundle to a new directory rather than pointing an old writer at the upgraded store.</p>
+<p>Linux x86-64 and ARM64 require glibc 2.39 or newer. The Apple Silicon archive requires macOS 13 or newer. Confirm <code>agenturm --version</code> reports <strong>0.3.22</strong>, then start a new cockpit.</p>
+<footer><a href="rust-0.3.22.md">Markdown source</a></footer></main></body></html>

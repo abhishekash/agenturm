@@ -9670,6 +9670,21 @@ mod tests {
     }
 
     #[test]
+    fn failed_codex_session_shows_its_classified_cause() {
+        let mut row = session("harness.codex.failed", "failed", "failed", None);
+        row.reason = Some("codex_network_permission_revoked".into());
+        assert_eq!(
+            command_center::outcome_context(&row).as_deref(),
+            Some("Run failed · Network permission revoked")
+        );
+        row.reason = Some("codex_task_failed".into());
+        assert_eq!(
+            command_center::outcome_context(&row).as_deref(),
+            Some("Failure cause not recorded")
+        );
+    }
+
+    #[test]
     fn stale_running_lifecycle_is_last_reported_and_leaves_active_work() {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
