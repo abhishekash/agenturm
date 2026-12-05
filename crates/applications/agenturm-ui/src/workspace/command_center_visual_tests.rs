@@ -369,9 +369,10 @@ fn roster_render_facts_refresh_with_visibility_and_catalog() {
         text.contains("primary/项目 · 1") && text.contains("other/项目 · 1"),
         "{text}"
     );
+    assert!(text.contains("Errors 1"), "{text}");
     assert!(
-        text.contains("Same name") && text.contains("Errors 1"),
-        "{text}"
+        text.matches("修复 retained task").count() >= 2,
+        "both duplicate rows stay visible without a duplicate caption: {text}"
     );
 
     agents.filter = Filter::Finished;
@@ -381,10 +382,7 @@ fn roster_render_facts_refresh_with_visibility_and_catalog() {
         text.contains("primary/项目 · 1") && text.contains("[Ready 1]"),
         "{text}"
     );
-    assert!(
-        !text.contains("Same name") && !text.contains("Errors 1"),
-        "{text}"
-    );
+    assert!(!text.contains("Errors 1"), "{text}");
     let identity = agents.current().map(session_key).unwrap();
     let mut row = agents.current().unwrap().clone();
     row.task_title = Some("修复 enriched task".into());

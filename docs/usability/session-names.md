@@ -28,6 +28,8 @@ In **Agents**, press **O** for **History** to include older sessions. These are 
 
 **Last:** describes recorded work, not the task's name or the outcome of the whole session. When it leads a row, the stable session or worker label stays on the second line. Press **/** and type an action or result such as **tests failed** to filter by a displayed caption. A named row keeps its title; an open request keeps priority over its owner's activity. The **Updated** column is the row's recency, not necessarily the time of the specific action.
 
+Named rows stay on one line. Agent name, role, project, permissions and recent activity live in **Selected task**. A second line is reserved for an open request, a failed or interrupted run, or the last action of a session with no usable name. Empty state buckets such as **Inactive 0** are omitted; **Tab** and the command palette still reach them.
+
 Captions use only admitted structural events for the exact source, session and worker: for example, **File operation succeeded** does not say which file was touched, or whether it was written. A later reported change supersedes an earlier check. Lookup is bounded: beyond the newest 256 observations overall, the local reader can sample the last 24 session observations for up to 32 otherwise unnamed rows on a page. No caption does **not** mean no work happened.
 
 Otherwise identical unnamed rows get short numbers rather than timestamps in the title. The wide **Selected task** panel says **Session name unavailable** when Agenturm has no usable name; that does not mean the native session was definitely never named.
