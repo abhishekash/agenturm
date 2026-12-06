@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep Codex thread names, worker nicknames and workspaces in the Agents roster after Codex moves or deletes the original rollout. The read-only native state must still match the retained session ID and source path. [Session names](docs/usability/session-names.md)
+
 ## Rust 0.3.22 — recorded failure causes
 
 - Show why a Codex run failed without retaining provider error text. `task_complete` errors are classified as network permission, authentication, rate limit, context limit, sandbox, or network failures; the selected task shows the cause instead of **Failure cause not recorded**. Raw messages are never stored. [Session names](docs/usability/session-names.md)

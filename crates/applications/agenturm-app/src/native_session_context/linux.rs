@@ -302,11 +302,6 @@ fn load_bound(
                 row.rollout_path.as_deref().is_some_and(|path| {
                     Path::new(path).starts_with(&sessions_root)
                         && codex_source_id(path) == session.harness_id.as_str()
-                        && codex_source_current(
-                            &current,
-                            session.harness_id.as_str(),
-                            Path::new(path),
-                        )
                 })
             });
             let mut metadata = NativeContext::default();
@@ -346,31 +341,6 @@ fn codex_source(source: &str) -> bool {
 
 fn codex_source_id(path: &str) -> String {
     format!("harness.codex.{}", &hash(path.as_bytes())[..32])
-}
-
-/// A retained Codex source can still supply metadata only while the exact
-/// transcript at the recorded rollout path is the same file whose header was
-/// committed. A moved, replaced or vanished transcript withholds every label.
-fn codex_source_current(store: &Store, source: &str, path: &Path) -> bool {
-    let Ok(Some(cursor)) = store.source_cursor(source) else {
-        return false;
-    };
-    let Ok(Some(proof)) = cursor_proof(&cursor) else {
-        return false;
-    };
-    if proof.version != 2 || proof.offset == 0 {
-        return false;
-    }
-    let Some(mut file) = open_member(path) else {
-        return false;
-    };
-    let Ok(metadata) = file.metadata() else {
-        return false;
-    };
-    metadata.dev() == proof.device
-        && metadata.ino() == proof.inode
-        && proof.offset <= metadata.len()
-        && read_verified_header(&mut file, &proof).is_some()
 }
 
 struct Candidate<'a> {
@@ -1171,6 +1141,8 @@ mod tests {
         )
         .unwrap();
         drop(writer);
+        // Codex keeps thread metadata after it moves or removes the rollout.
+        fs::remove_file(&older.source_root).unwrap();
 
         let store = Store::open_read_only(&db).unwrap();
         let page = store.query_sessions(&SessionQuery::latest(20)).unwrap();
@@ -1196,7 +1168,7 @@ mod tests {
     }
 
     #[test]
-    fn restart_recovers_retained_metadata_before_collection_and_denies_replacement() {
+    fn codex_state_metadata_survives_missing_rollout_and_rejects_mismatched_source() {
         let scratch = Scratch::new();
         let db = scratch.0.join("history.sqlite");
         let mut writer = Store::open_collector(&db).unwrap();
@@ -1220,12 +1192,32 @@ mod tests {
             ),
         )
         .unwrap();
+        let state = home.join("state_5.sqlite");
+        {
+            let native = rusqlite::Connection::open(&state).unwrap();
+            native
+                .execute_batch(
+                    "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT,
+                       title TEXT, name TEXT, cwd TEXT, agent_nickname TEXT, agent_role TEXT,
+                       agent_path TEXT, model_provider TEXT, updated_at_ms INTEGER,
+                       first_user_message TEXT);",
+                )
+                .unwrap();
+            native
+                .execute(
+                    "INSERT INTO threads VALUES
+                       ('exact', ?1, NULL, 'Retained native task', '/work/retained',
+                        'Faraday', NULL, NULL, 'local', 1000, NULL)",
+                    [member.to_str().unwrap()],
+                )
+                .unwrap();
+        }
         drop(writer);
 
         let store = Store::open_read_only(&db).unwrap();
         let page = store.query_sessions(&SessionQuery::latest(20)).unwrap();
         let follow = serde_json::from_value(serde_json::json!({
-            "codex_root": sources,
+            "codex_root": sources.clone(),
             "pi_root": scratch.0.join("pi"),
             "sessions_per_harness": 1,
         }))
@@ -1241,11 +1233,27 @@ mod tests {
         let key = (ExtensionId::parse(id).unwrap(), "exact".into());
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[&key].title.as_deref(), Some("Retained native task"));
+        assert_eq!(loaded[&key].agent_name.as_deref(), Some("Faraday"));
         assert_eq!(loaded[&key].workspace.as_deref(), Some("/work/retained"));
 
         fs::rename(&member, scratch.0.join("original.jsonl")).unwrap();
         fs::write(member, transcript).unwrap();
-        assert!(load(Some(&store), &db, &page, Some(&authority)).is_empty());
+        let retained = load(Some(&store), &db, &page, Some(&authority));
+        assert_eq!(
+            retained[&key].title.as_deref(),
+            Some("Retained native task")
+        );
+        assert_eq!(retained[&key].workspace.as_deref(), Some("/work/retained"));
+
+        let native = rusqlite::Connection::open(&state).unwrap();
+        native
+            .execute(
+                "UPDATE threads SET rollout_path=?1 WHERE id='exact'",
+                [sources.join("different.jsonl").to_str().unwrap()],
+            )
+            .unwrap();
+        drop(native);
+        assert!(!load(Some(&store), &db, &page, Some(&authority)).contains_key(&key));
     }
 
     #[test]
