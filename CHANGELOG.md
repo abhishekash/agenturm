@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## Rust 0.3.23 — Codex names after rollout cleanup
 
 - Keep Codex thread names, worker nicknames and workspaces in the Agents roster after Codex moves or deletes the original rollout. The read-only native state must still match the retained session ID and source path. [Session names](docs/usability/session-names.md)
+
+[Rust 0.3.23 release notes](docs/releases/rust-0.3.23.html)
 
 ## Rust 0.3.22 — recorded failure causes
 
