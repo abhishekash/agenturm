@@ -136,6 +136,256 @@ fn rendered_facets_predict_membership_with_other_filters_in_force() {
     }
 }
 
+fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+}
+
+fn projected(mut row: RecordedSession, project: &str, at: u64) -> RecordedSession {
+    row.project_path = Some(project.into());
+    row.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
+    row.updated_at_unix_ns = at;
+    row
+}
+
+fn visible_ids(agents: &AgentList) -> Vec<String> {
+    agents
+        .visible
+        .iter()
+        .map(|item| {
+            agents.catalog.as_ref().unwrap().sessions[item.index]
+                .session_id
+                .clone()
+        })
+        .collect()
+}
+
+#[test]
+fn status_bands_precede_group_recency_in_every_grouping() {
+    let now = now_ns();
+    let rows = vec![
+        projected(
+            session("harness.alpha", "a-working", "running", None),
+            "/work/alpha",
+            now - 5_000_000_000,
+        ),
+        projected(
+            session("harness.alpha", "a-idle", "idle", None),
+            "/work/alpha",
+            now - 1_000_000_000,
+        ),
+        projected(
+            session("harness.alpha", "a-ready", "completed", None),
+            "/work/alpha",
+            now - 3_000_000_000,
+        ),
+        projected(
+            session("harness.beta", "b-working", "running", None),
+            "/work/beta",
+            now - 6_000_000_000,
+        ),
+        projected(
+            session("harness.beta", "b-ready", "completed", None),
+            "/work/beta",
+            now - 4_000_000_000,
+        ),
+    ];
+    let expected = ["a-working", "b-working", "a-ready", "b-ready", "a-idle"];
+    for grouping in [
+        command_center::Grouping::Project,
+        command_center::Grouping::Source,
+        command_center::Grouping::None,
+    ] {
+        let mut agents = AgentList {
+            grouping,
+            ..AgentList::default()
+        };
+        agents.update(catalog(rows.clone()));
+        assert_eq!(visible_ids(&agents), expected, "{grouping:?}");
+    }
+}
+
+#[test]
+fn status_sections_order_their_own_rows_newest_first() {
+    let now = now_ns();
+    let rows = vec![
+        projected(
+            session("harness.alpha", "a-work-old", "running", None),
+            "/work/alpha",
+            now - 1_000_000_000,
+        ),
+        projected(
+            session("harness.alpha", "a-work-new", "running", None),
+            "/work/alpha",
+            now - 5_000_000_000,
+        ),
+        projected(
+            session("harness.beta", "b-work", "running", None),
+            "/work/beta",
+            now - 3_000_000_000,
+        ),
+        projected(
+            session("harness.alpha", "a-ready-old", "completed", None),
+            "/work/alpha",
+            now - 2_000_000_000,
+        ),
+        projected(
+            session("harness.alpha", "a-ready-new", "completed", None),
+            "/work/alpha",
+            now - 6_000_000_000,
+        ),
+        projected(
+            session("harness.beta", "b-ready", "completed", None),
+            "/work/beta",
+            now - 4_000_000_000,
+        ),
+        projected(
+            session("harness.charlie", "c-idle", "idle", None),
+            "/work/charlie",
+            now - 500_000_000,
+        ),
+    ];
+    let mut agents = AgentList::default();
+    agents.update(catalog(rows));
+    assert_eq!(
+        visible_ids(&agents),
+        [
+            "a-work-old",
+            "a-work-new",
+            "b-work",
+            "a-ready-old",
+            "a-ready-new",
+            "b-ready",
+            "c-idle",
+        ]
+    );
+}
+
+#[test]
+fn status_rank_uses_filter_coverage_and_current_freshness() {
+    let now = now_ns();
+    let mut requested = session("harness.fixture", "requested", "completed", None);
+    requested.updated_at_unix_ns = now - 7_000_000_000;
+    requested.pending_requests.push(pending_request(&requested));
+    let mut active = session("harness.fixture", "active", "running", None);
+    active.updated_at_unix_ns = now - 1_000_000_000;
+    let mut ready = session("harness.fixture", "ready", "completed", None);
+    ready.updated_at_unix_ns = now - 2_000_000_000;
+    let mut unknown_running = session("harness.fixture", "unknown-running", "running", None);
+    unknown_running.updated_at_unix_ns = now - 5_000_000_000;
+    unknown_running.pending_status_known = false;
+    let mut idle = session("harness.fixture", "idle", "idle", None);
+    idle.updated_at_unix_ns = now - 4_000_000_000;
+    let mut unknown_completed = session("harness.fixture", "unknown-completed", "completed", None);
+    unknown_completed.updated_at_unix_ns = now - 6_000_000_000;
+    unknown_completed.pending_status_known = false;
+    let mut stale = session("harness.fixture", "stale-running", "running", None);
+    stale.updated_at_unix_ns = now - 3 * 60 * 60 * 1_000_000_000;
+    let mut agents = AgentList {
+        grouping: command_center::Grouping::None,
+        ..AgentList::default()
+    };
+    agents.update(catalog(vec![
+        stale,
+        unknown_completed,
+        idle,
+        unknown_running,
+        ready,
+        active,
+        requested,
+    ]));
+    assert_eq!(
+        visible_ids(&agents),
+        [
+            "requested",
+            "active",
+            "ready",
+            "idle",
+            "unknown-running",
+            "unknown-completed",
+            "stale-running",
+        ]
+    );
+}
+
+#[test]
+fn status_change_repeats_group_headings_with_section_counts() {
+    let now = now_ns();
+    let rows = vec![
+        projected(
+            session("harness.alpha", "alpha-working", "running", None),
+            "/work/alpha",
+            now - 1_000_000_000,
+        ),
+        projected(
+            session("harness.alpha", "alpha-ready", "completed", None),
+            "/work/alpha",
+            now - 2_000_000_000,
+        ),
+        projected(
+            session("harness.beta", "beta-ready", "completed", None),
+            "/work/beta",
+            now - 3_000_000_000,
+        ),
+    ];
+    let mut workspace = Workspace::new();
+    workspace.agents.update(catalog(rows));
+    workspace.agents.grouping = command_center::Grouping::Project;
+    workspace.agents.apply_filters(None);
+    let screen = workspace_text(&mut workspace, 120, 36);
+    assert!(screen.contains("alpha · 1 · Working"), "{screen}");
+    assert!(screen.contains("alpha · 1 · Ready"), "{screen}");
+    assert!(screen.contains("beta · 1 · Ready"), "{screen}");
+
+    workspace.agents.grouping = command_center::Grouping::None;
+    workspace.agents.apply_filters(None);
+    let screen = workspace_text(&mut workspace, 120, 36);
+    assert!(screen.contains("All tasks · 3"), "{screen}");
+    assert!(!screen.contains("All tasks · 3 ·"), "{screen}");
+}
+
+#[test]
+fn equal_status_sections_and_rows_have_deterministic_ties() {
+    let now = now_ns();
+    let rows = vec![
+        projected(
+            session("harness.fixture", "z", "idle", None),
+            "/work/alpha",
+            now,
+        ),
+        projected(
+            session("harness.fixture", "a", "idle", None),
+            "/work/alpha",
+            now,
+        ),
+        projected(
+            session("harness.other", "a", "idle", None),
+            "/work/alpha",
+            now,
+        ),
+    ];
+    let mut agents = AgentList::default();
+    agents.update(catalog(rows));
+    let owners = agents
+        .visible
+        .iter()
+        .map(|item| {
+            let row = &agents.catalog.as_ref().unwrap().sessions[item.index];
+            (row.harness_id.as_str(), row.session_id.as_str())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        owners,
+        [
+            ("harness.fixture", "a"),
+            ("harness.fixture", "z"),
+            ("harness.other", "a"),
+        ]
+    );
+}
+
 #[test]
 fn empty_page_keeps_paging_and_no_hidden_selected_task() {
     let old = session("fixture", "old", "running", None);

@@ -23,6 +23,8 @@ Start in **1 Agents**. The brackets mark the selected time and state. Each count
 
 **Click or use the keyboard.** Tab cycles **All → Attention → Working → Ready → Inactive → To review**; Shift+Tab reverses it. All six are reachable even when only **Tab change** fits. A filter change keeps the same source/session if visible, otherwise selects a remaining row; an empty result has no selected task to inspect. A scoped agent can legitimately match zero sessions. **G** regroups; **f** changes tree/flat presentation; neither expands the filter. Home’s request, review and working sections use their own evidence rules.
 
+**Roster ordering.** Every grouping mode uses the same status bands: open requests, current Working, current Ready, other recorded attention or wait states, then everything else. Status always beats recency, so a newer Ready or inactive row never appears above an older Working row. Within a band, the newest status/group section comes first, followed by newest rows inside that section; with grouping off, rows are newest-first across the whole band. Folded descendants do not promote their parent or project into a higher band. Grouped headings name the status band and count only that section, so the same project can appear under both Working and Ready.
+
 The cockpit host resolves both day boundaries for the page read (including 23- and 25-hour days); it falls back to UTC if local zone data are unavailable. Normal refresh re-evaluates the calendar even when the store is unchanged. Pausing or browsing cached pages holds the page; **R** reads the latest page. Changing the time filter does not edit history or acknowledge a request.
 
 ## Other cockpit filters
