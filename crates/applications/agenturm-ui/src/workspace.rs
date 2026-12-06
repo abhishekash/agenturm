@@ -353,6 +353,7 @@ struct AgentRow {
     index: usize,
     depth: usize,
     has_children: bool,
+    status_rank: u8,
 }
 
 #[derive(Default)]
@@ -610,52 +611,26 @@ impl AgentList {
             agent_rows(&catalog.sessions, &matching, self.flat, &self.collapsed)
         });
         if let Some(catalog) = &self.catalog {
-            let mut newest = std::collections::BTreeMap::<&str, u64>::new();
-            let mut group_status = std::collections::BTreeMap::<&str, u8>::new();
-            for index in matching {
-                let row = &catalog.sessions[index];
-                let key = command_center::group(row, self.grouping);
+            let mut newest = std::collections::BTreeMap::<(u8, &str), u64>::new();
+            for item in &self.visible {
+                let row = &catalog.sessions[item.index];
+                let key = (item.status_rank, command_center::group(row, self.grouping));
                 newest
                     .entry(key)
                     .and_modify(|time| *time = (*time).max(row.updated_at_unix_ns))
                     .or_insert(row.updated_at_unix_ns);
-                group_status
-                    .entry(key)
-                    .and_modify(|rank| *rank = (*rank).max(session_status_rank(row)))
-                    .or_insert_with(|| session_status_rank(row));
             }
             self.visible.sort_by(|a, b| {
                 let left = &catalog.sessions[a.index];
                 let right = &catalog.sessions[b.index];
                 let left_group = command_center::group(left, self.grouping);
                 let right_group = command_center::group(right, self.grouping);
-                let left_rank = if self.grouping == command_center::Grouping::None {
-                    session_status_rank(left)
-                } else {
-                    group_status[left_group]
-                };
-                let right_rank = if self.grouping == command_center::Grouping::None {
-                    session_status_rank(right)
-                } else {
-                    group_status[right_group]
-                };
-                right_rank
-                    .cmp(&left_rank)
-                    .then_with(|| {
-                        if self.grouping == command_center::Grouping::None {
-                            right.updated_at_unix_ns.cmp(&left.updated_at_unix_ns)
-                        } else {
-                            newest[right_group].cmp(&newest[left_group])
-                        }
-                    })
+                let left_section = (a.status_rank, left_group);
+                let right_section = (b.status_rank, right_group);
+                b.status_rank
+                    .cmp(&a.status_rank)
+                    .then_with(|| newest[&right_section].cmp(&newest[&left_section]))
                     .then_with(|| left_group.cmp(right_group))
-                    // Promote open requests within the owning group. Keep
-                    // workers subordinate in tree view rather than moving
-                    // them ahead of their parent.
-                    .then_with(|| {
-                        (b.depth == 0 && !right.pending_requests.is_empty())
-                            .cmp(&(a.depth == 0 && !left.pending_requests.is_empty()))
-                    })
                     .then_with(|| right.updated_at_unix_ns.cmp(&left.updated_at_unix_ns))
                     .then_with(|| a.depth.cmp(&b.depth))
                     .then_with(|| left.harness_id.cmp(&right.harness_id))
@@ -801,12 +776,18 @@ impl AgentList {
 
 fn session_status_rank(row: &RecordedSession) -> u8 {
     if !row.pending_requests.is_empty() {
-        return 3;
-    }
-    match row.state.as_deref() {
-        Some("running" | "started" | "restored") => 2,
-        Some("waiting" | "blocked" | "interrupted" | "failed") => 1,
-        _ => 0,
+        4
+    } else if Filter::Active.accepts(row) {
+        3
+    } else if Filter::Finished.accepts(row) {
+        2
+    } else if matches!(
+        row.state.as_deref(),
+        Some("waiting" | "blocked" | "interrupted" | "failed")
+    ) {
+        1
+    } else {
+        0
     }
 }
 
@@ -950,6 +931,7 @@ fn agent_rows(
             index,
             depth: 0,
             has_children: false,
+            status_rank: session_status_rank(&sessions[index]),
         }));
         return rows;
     }
@@ -985,6 +967,7 @@ fn agent_rows(
                     index,
                     depth,
                     has_children,
+                    status_rank: session_status_rank(&sessions[index]),
                 });
             }
             let show_children =
@@ -1005,6 +988,7 @@ fn agent_rows(
                 index,
                 depth: 0,
                 has_children: false,
+                status_rank: session_status_rank(&sessions[index]),
             }),
     );
     rows
@@ -8487,10 +8471,14 @@ mod tests {
     fn numeric_shortcuts_route_recorded_views_and_return_to_the_same_agent() {
         let mut workspace = Workspace::new();
         let selected = session("harness.pi", "selected", "completed", None);
-        workspace.agents.update(catalog(vec![
-            session("harness.codex", "other", "running", None),
-            selected.clone(),
-        ]));
+        let mut other = session("harness.codex", "other", "running", None);
+        other.updated_at_unix_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        workspace
+            .agents
+            .update(catalog(vec![other, selected.clone()]));
         let (sender, requests) = mpsc::channel();
         assert!(!press(&mut workspace, &sender, KeyCode::Down));
         for (key, expected) in [
@@ -9003,6 +8991,10 @@ mod tests {
     fn task_titles_inherit_the_same_row_background_as_status_and_context() {
         let mut alpha = session("harness.codex", "alpha", "running", None);
         alpha.task_title = Some("First task".into());
+        alpha.updated_at_unix_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
         let mut beta = session("harness.codex", "beta", "completed", None);
         beta.task_title = Some("Second task".into());
         beta.native_context = Some(Box::new(NativeSessionContext {
@@ -9025,9 +9017,12 @@ mod tests {
                         .contains("Second task")
                 })
                 .expect("the second task is visible");
+            let row_text = (0..width)
+                .map(|x| buffer[(x, row)].symbol())
+                .collect::<String>();
             let status = (0..width)
                 .find(|&x| buffer[(x, row)].symbol() == "R")
-                .unwrap();
+                .unwrap_or_else(|| panic!("no Ready status at {width}x{height}: {row_text:?}"));
             assert_eq!(buffer[(8, row)].bg, buffer[(status, row)].bg);
             assert_eq!(buffer[(8, row)].bg, buffer[(8, row + 1)].bg);
         }
@@ -9083,20 +9078,22 @@ mod tests {
     }
 
     #[test]
-    fn working_status_precedes_recency_and_delegated_agents_start_collapsed() {
-        let mut parent = session("harness.codex", "parent", "failed", None);
-        parent.updated_at_unix_ns = 10;
-        parent.project_path = Some("/work/older-name".into());
+    fn status_bands_precede_group_recency_and_collapsed_delegates_do_not_promote() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let mut parent = session("harness.codex", "parent", "completed", None);
+        parent.updated_at_unix_ns = now - 100_000_000_000;
+        parent.project_path = Some("/work/alpha".into());
         parent.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
-        let mut child = parent.clone();
-        child.session_id = "child".into();
-        child.parent_session_id = Some("parent".into());
-        child.relationship_kind = Some(RelationshipKind::Delegated);
-        child.updated_at_unix_ns = 100;
-        child.state = Some("running".into());
-        let mut other = session("harness.pi", "other", "completed", None);
-        other.updated_at_unix_ns = 50;
-        other.project_path = Some("/work/alphabetically-first".into());
+        let mut child = session("harness.codex", "child", "running", Some("parent"));
+        child.updated_at_unix_ns = now - 20_000_000_000;
+        child.project_path = parent.project_path.clone();
+        child.project_origin = parent.project_origin;
+        let mut other = session("harness.pi", "other", "running", None);
+        other.updated_at_unix_ns = now - 50_000_000_000;
+        other.project_path = Some("/work/beta".into());
         other.project_origin = Some(ProjectOrigin::NativeRecordedWorkspace);
         let mut agents = AgentList::default();
         agents.update(catalog(vec![parent.clone(), other.clone(), child.clone()]));
@@ -9111,22 +9108,27 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        // A collapsed working delegate promotes its project group.
-        assert_eq!(ids(&agents), ["parent", "other"]);
+        // The folded Working child does not promote its Ready parent.
+        assert_eq!(ids(&agents), ["other", "parent"]);
         assert!(agents.collapsed.contains(&session_key(&parent)));
         let identity = session_key(&other);
         agents.grouping = command_center::Grouping::None;
         agents.apply_filters(Some(&identity));
-        assert_eq!(ids(&agents), ["parent", "other"]);
-        // Working status ranks ahead of recency inside an ungrouped view.
-        let mut active = session("harness.codex", "active", "running", None);
-        active.updated_at_unix_ns = 1;
-        let ready = session("harness.pi", "ready", "completed", None);
-        agents.update(catalog(vec![ready.clone(), active.clone()]));
-        assert_eq!(ids(&agents), ["active", "ready"]);
-        active.updated_at_unix_ns = 500;
-        agents.update(catalog(vec![ready, active]));
-        assert_eq!(ids(&agents), ["active", "ready"]);
+        assert_eq!(ids(&agents), ["other", "parent"]);
+        agents.collapsed.remove(&session_key(&parent));
+        agents.apply_filters(Some(&identity));
+        assert_eq!(ids(&agents), ["child", "other", "parent"]);
+        assert_eq!(session_key(agents.current().unwrap()), identity);
+
+        agents.grouping = command_center::Grouping::Source;
+        agents.apply_filters(Some(&identity));
+        assert_eq!(agents.current().unwrap().session_id, "other");
+
+        let mut reprioritized = other;
+        reprioritized.updated_at_unix_ns = now;
+        reprioritized.state = Some("completed".into());
+        agents.update(catalog(vec![child, reprioritized, parent]));
+        assert_eq!(agents.current().unwrap().session_id, "other");
     }
 
     #[test]
@@ -9317,10 +9319,14 @@ mod tests {
                     .collect::<String>()
             };
             let selected = session("harness.codex", "selected", "completed", None);
-            workspace.agents.update(catalog(vec![
-                session("harness.codex", "first", "running", None),
-                selected.clone(),
-            ]));
+            let mut first = session("harness.codex", "first", "running", None);
+            first.updated_at_unix_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64;
+            workspace
+                .agents
+                .update(catalog(vec![first, selected.clone()]));
             assert!(!press(&mut workspace, KeyCode::Down));
             assert_eq!(workspace.agents.current(), Some(&selected));
             let agents = frame(&mut workspace);
@@ -9446,12 +9452,18 @@ mod tests {
     fn tree_collapses_only_explicit_unambiguous_children() {
         let child_source = format!("harness.codex.{}", "a".repeat(32));
         let parent_source = format!("harness.codex.{}", "b".repeat(32));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let mut child = session(&child_source, "child", "running", Some("parent"));
+        child.updated_at_unix_ns = now;
+        let mut parent = session(&parent_source, "parent", "running", None);
+        parent.updated_at_unix_ns = now;
+        let mut other_parent = session("harness.pi", "parent", "running", None);
+        other_parent.updated_at_unix_ns = now;
         let mut agents = AgentList::default();
-        agents.update(catalog(vec![
-            session(&child_source, "child", "running", Some("parent")),
-            session(&parent_source, "parent", "running", None),
-            session("harness.pi", "parent", "failed", None),
-        ]));
+        agents.update(catalog(vec![child, parent, other_parent]));
         assert_eq!(
             agents
                 .visible
@@ -11195,8 +11207,14 @@ mod tests {
 
     #[test]
     fn errors_and_subtree_scopes_publish_unsupported_relationships_and_keep_identity() {
-        let root = session("harness.codex", "root", "running", None);
-        let child = session("harness.codex", "child", "running", Some("root"));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let mut root = session("harness.codex", "root", "running", None);
+        root.updated_at_unix_ns = now;
+        let mut child = session("harness.codex", "child", "running", Some("root"));
+        child.updated_at_unix_ns = now;
         let grandchild = session("harness.codex", "grandchild", "completed", Some("child"));
         let mut forked = session("harness.codex", "forked", "completed", Some("root"));
         forked.relationship_kind = Some(RelationshipKind::Forked);

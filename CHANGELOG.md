@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep Agents in the same status order in every grouping mode: open requests, current Working, current Ready, other recorded attention, then everything else. Status beats recency, grouped headings identify repeated status sections, and folded delegates do not promote their parent. [Cockpit filters](docs/usability/filters.md)
+
 ## Rust 0.3.23 — Codex names after rollout cleanup
 
 - Keep Codex thread names, worker nicknames and workspaces in the Agents roster after Codex moves or deletes the original rollout. The read-only native state must still match the retained session ID and source path. [Session names](docs/usability/session-names.md)

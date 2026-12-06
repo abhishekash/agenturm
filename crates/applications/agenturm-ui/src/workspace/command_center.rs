@@ -171,6 +171,16 @@ pub(super) fn group(row: &RecordedSession, grouping: Grouping) -> &str {
     }
 }
 
+fn status_band_label(rank: u8) -> &'static str {
+    match rank {
+        4 => "Requests",
+        3 => "Working",
+        2 => "Ready",
+        1 => "Attention",
+        _ => "Other",
+    }
+}
+
 type OwnerKey = (String, String, Option<String>);
 
 fn owner_key(row: &RecordedSession) -> OwnerKey {
@@ -630,30 +640,40 @@ impl Roster {
         let Some(catalog) = &agents.catalog else {
             return roster;
         };
-        let tasks = agents
-            .visible
-            .iter()
-            .map(|item| &catalog.sessions[item.index]);
+        let heading_rank =
+            |item: &AgentRow| (agents.grouping != Grouping::None).then_some(item.status_rank);
         let mut groups = HashMap::new();
-        for row in tasks.clone() {
-            *groups.entry(group(row, agents.grouping)).or_insert(0usize) += 1;
+        for item in &agents.visible {
+            let row = &catalog.sessions[item.index];
+            let key = (heading_rank(item), group(row, agents.grouping));
+            *groups.entry(key).or_insert(0usize) += 1;
         }
         let mut previous = None;
-        for (position, row) in tasks.enumerate() {
-            let key = group(row, agents.grouping);
+        for (position, item) in agents.visible.iter().enumerate() {
+            let row = &catalog.sessions[item.index];
+            let key = (heading_rank(item), group(row, agents.grouping));
             if previous != Some(key) {
                 let label = match agents.grouping {
-                    Grouping::Project => {
-                        agents.catalog_labels.projects.get(key).map(String::as_str)
-                    }
+                    Grouping::Project => agents
+                        .catalog_labels
+                        .projects
+                        .get(key.1)
+                        .map(String::as_str),
                     Grouping::Source => Some(provider(row)),
                     Grouping::None => None,
                 };
                 let label =
-                    label.map_or_else(|| visible_text(key).into(), std::borrow::Cow::Borrowed);
-                roster
-                    .rows
-                    .push(DisplayRow::Group(format!(" {label} · {}", groups[key])));
+                    label.map_or_else(|| visible_text(key.1).into(), std::borrow::Cow::Borrowed);
+                let heading = if agents.grouping == Grouping::None {
+                    format!(" {label} · {}", groups[&key])
+                } else {
+                    format!(
+                        " {label} · {} · {}",
+                        groups[&key],
+                        status_band_label(item.status_rank)
+                    )
+                };
+                roster.rows.push(DisplayRow::Group(heading));
                 previous = Some(key);
             }
             // The roster is a scanning surface: one line per task. Agent

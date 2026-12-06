@@ -220,6 +220,15 @@ def replay(f, width, height, save_cells, check_fixed):
         sample("Usage chart", "U", "Input tokens", "7 UTC days")
         sample("Usage list", "v", "COVERAGE", "120")
         roster()
+        # Two providers share this synthetic native session ID. Select the Pi
+        # source explicitly so inspector evidence remains deterministic.
+        key("/")
+        for character in PI:
+            key(character)
+        wait("1 shown")
+        key("\r")
+        key("\x1b")
+        wait("Checkout review")
         sample("Inspector overview", "\r", "Recorded state", tab="Overview")
         sample("Inspector prompts", "\t", "User prompt", tab="Prompts")
         sample("Inspector details", "\t", "Session details", tab="Details")
