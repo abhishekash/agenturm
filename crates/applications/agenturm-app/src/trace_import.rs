@@ -177,9 +177,6 @@ pub(super) fn commit(
     }
     let mut store =
         Store::open_collector(db).map_err(|error| format!("open history failed: {error}"))?;
-    store
-        .apply_current_automatic_retention()
-        .map_err(|_| "Automatic retention could not run")?;
     commit_with_store(&mut store, source_id, observations)
 }
 
@@ -247,9 +244,6 @@ pub(super) fn commit_payloads(
     }
     let mut store =
         Store::open_collector(db).map_err(|error| format!("open history failed: {error}"))?;
-    store
-        .apply_current_automatic_retention()
-        .map_err(|_| "Automatic retention could not run")?;
     let batch = prepare_payload_batch(&store, binding, rows)?;
     let result = if is_log_export(rows) {
         store.commit_telemetry_log_batch(&batch, &binding.into(), payloads)

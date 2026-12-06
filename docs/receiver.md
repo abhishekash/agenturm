@@ -54,16 +54,8 @@ agenturm migrate-db ./observatory.db
 
 Migration uses SQLite backup, includes committed WAL data, checks integrity, refuses existing targets/sidecars, and leaves the source in place. A copy gets a new receiver namespace plus source provenance. To keep the old namespace and acknowledgement identity, stop the old receiver first and use `--preserve-identity --stopped-receiver`; that flag attests the old receiver will stay stopped. Do not run both copies with the same identity.
 
-Only a genuinely new database created at the managed default location automatically receives **14-day retention**. An existing or explicitly selected database is not newly enrolled, including after relocation. Explicit retention persists in database metadata and runs in both cockpit-owned and standalone receivers. SQLite history migration happens in resumable background batches; authenticated health reports indexing stage/progress, and data endpoints return 503 until the initial projection is ready. Stop older receiver versions before upgrading a shared database. Source-change triggers queue compatible older-writer invalidations rather than returning stale indexed text.
-
-
-```bash
-agenturm serve --retention-days 30
-agenturm prune --older-than-days 30
-```
+Managed histories retain evidence indefinitely. Starting collection disables age policies carried forward by older collectors and preserves any cutoff already applied. Standalone receivers and imports leave retained evidence in place. The recent-session backfill window controls which native sessions Agenturm reads for new evidence.
 
 For the process-launcher workflow, see the [usage guide](usage.md).
-
-Retention deletes whole inactive traces according to their latest recorded activity and older unlinked telemetry. It is an age policy, not a hard byte cap or secure erasure. SQLite can retain allocated free pages after deletion; it does not automatically compact an existing database. Saved tasks and workflow receipts have separate storage/retention.
 
 `cockpit --once` waits up to 15 seconds for initial discovery/index readiness. Exit 0 means a ready snapshot, including a known empty store; 2 means an input/read failure; 3 means the readiness deadline expired; 130 means interruption. Non-ready output does not print false zero totals. A large first upgrade can take longer than this deadline; the receiver reports progress and resumes interrupted work.

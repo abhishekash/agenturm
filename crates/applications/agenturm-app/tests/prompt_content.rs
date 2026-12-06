@@ -1829,6 +1829,15 @@ fn opencode_patch_paths_require_committed_content_and_separate_approval() {
          INSERT INTO part VALUES('prt_edit','msg_edit','ses_fixture',20,20,
            '{\"type\":\"patch\",\"files\":[\"fixture/private-a.rs\",\"fixture/private-b.rs\"],\"hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}');"
     ).unwrap();
+    native
+        .execute(
+            "UPDATE session_v2 SET time_updated=?1",
+            [std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64],
+        )
+        .unwrap();
     drop(native);
     fs::write(
         &catalog,
@@ -1994,6 +2003,9 @@ fn opencode_patch_paths_require_committed_content_and_separate_approval() {
             [],
         )
         .unwrap();
+    native
+        .execute("UPDATE session_v2 SET time_updated=time_updated+1", [])
+        .unwrap();
     drop(native);
     denied(reveal(&second), "no verified detail");
     collect();
@@ -2012,6 +2024,9 @@ fn opencode_patch_paths_require_committed_content_and_separate_approval() {
             [json!({"type":"patch","files":[long_path],"hash":"a".repeat(40)}).to_string()],
         )
         .unwrap();
+    native
+        .execute("UPDATE session_v2 SET time_updated=time_updated+1", [])
+        .unwrap();
     drop(native);
     collect();
     let long = select_change(&history());
@@ -2027,6 +2042,9 @@ fn opencode_patch_paths_require_committed_content_and_separate_approval() {
                     .to_string(),
             ],
         )
+        .unwrap();
+    native
+        .execute("UPDATE session_v2 SET time_updated=time_updated+1", [])
         .unwrap();
     drop(native);
     collect();

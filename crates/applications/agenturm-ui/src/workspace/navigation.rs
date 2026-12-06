@@ -22,6 +22,7 @@ pub(super) enum Target {
 pub(crate) struct Pointer {
     hits: Vec<(Rect, Target)>,
     roster: Rect,
+    pub(super) backfilling: bool,
     task_click: Option<((String, String), Instant)>,
 }
 
@@ -82,7 +83,16 @@ pub(super) fn view_bar(
         } else {
             tiny
         };
-        let span = crate::components::tab(format!("{key} {label}"), *destination == selected);
+        let text = if *destination == Destination::Activity && pointer.backfilling {
+            if full {
+                "2 Activity · Backfilling".to_owned()
+            } else {
+                "2 Backfilling".to_owned()
+            }
+        } else {
+            format!("{key} {label}")
+        };
+        let span = crate::components::tab(text, *destination == selected);
         pointer.span(area, x, &span, Target::View(*destination));
         x += span.width() as u16 + if full { 2 } else { 1 };
         spans.push(span);

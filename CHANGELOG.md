@@ -1,5 +1,11 @@
 # Changelog
 
+## Rust 0.3.25 — recent backfill and unlimited history
+
+- Backfill the latest 10 sessions per runtime updated within 48 hours. OpenCode publishes session state and relationships before reading detailed evidence. Activity shows progress and supports cancellation. History keeps previously collected evidence indefinitely. [Recent backfill and saved history](docs/usage.md#recent-backfill-and-saved-history)
+
+[Rust 0.3.25 release notes](docs/releases/rust-0.3.25.html)
+
 ## Rust 0.3.24 — stable roster status bands
 
 - Keep Agents in the same status order in every grouping mode: open requests, current Working, current Ready, other recorded attention, then everything else. Status beats recency, grouped headings identify repeated status sections, and folded delegates do not promote their parent. [Cockpit filters](docs/usability/filters.md)

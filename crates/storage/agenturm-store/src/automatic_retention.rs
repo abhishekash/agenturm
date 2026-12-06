@@ -1,36 +1,13 @@
-//! Persisted age policy. The process holding the writer lease runs the policy.
+//! Compatibility for persisted age policies and explicit retention commands.
 
 use crate::{Result, RetentionOutcome, Store, StoreError, retention};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_RETENTION_AGE_NS: u64 = 14 * 86_400 * 1_000_000_000;
+/// Retained evidence is not age-pruned by default.
+pub const DEFAULT_RETENTION_AGE_NS: Option<u64> = None;
 const POLICY_KEY: &str = "automatic_retention";
-
-/// The process owning the writer lease checks age policy at most once a minute.
-pub struct AutomaticRetentionSchedule {
-    next_run: Instant,
-}
-
-impl Default for AutomaticRetentionSchedule {
-    fn default() -> Self {
-        Self {
-            next_run: Instant::now(),
-        }
-    }
-}
-
-impl AutomaticRetentionSchedule {
-    pub fn tick(&mut self, store: &mut Store) -> Result<Option<RetentionOutcome>> {
-        let now = Instant::now();
-        if now < self.next_run {
-            return Ok(None);
-        }
-        self.next_run = now + Duration::from_secs(60);
-        store.apply_current_automatic_retention()
-    }
-}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -92,14 +69,14 @@ impl Store {
         Ok(())
     }
 
-    /// Only a file created by this open can receive the managed default.
-    /// Existing histories, empty existing files, and restored histories keep
-    /// their current policy, including an explicit disabled policy.
+    /// Disable age policies from earlier collectors without moving their cutoff.
     pub fn initialize_managed_retention(&mut self) -> Result<()> {
-        if self.created_new && self.automatic_retention_status()?.policy.is_none() {
-            self.set_automatic_retention(AutomaticRetentionPolicy {
-                max_age_ns: Some(DEFAULT_RETENTION_AGE_NS),
-            })?;
+        if self
+            .automatic_retention_status()?
+            .policy
+            .is_some_and(|policy| policy.max_age_ns.is_some())
+        {
+            self.set_automatic_retention(AutomaticRetentionPolicy { max_age_ns: None })?;
         }
         Ok(())
     }
@@ -189,22 +166,16 @@ mod tests {
     }
 
     #[test]
-    fn managed_default_only_enrolls_a_file_created_by_this_open() {
+    fn managed_retention_is_unlimited_across_restarts() {
         let root = Scratch::new();
         let path = root.0.join("new.sqlite");
         let mut store = Store::open(&path).unwrap();
         store.initialize_managed_retention().unwrap();
-        assert_eq!(
-            store
-                .automatic_retention_status()
-                .unwrap()
-                .policy
-                .unwrap()
-                .max_age_ns,
-            Some(DEFAULT_RETENTION_AGE_NS)
-        );
+        assert!(store.automatic_retention_status().unwrap().policy.is_none());
         store
-            .set_automatic_retention(AutomaticRetentionPolicy { max_age_ns: None })
+            .set_automatic_retention(AutomaticRetentionPolicy {
+                max_age_ns: Some(14 * 86_400 * 1_000_000_000),
+            })
             .unwrap();
         drop(store);
         let mut reopened = Store::open(&path).unwrap();

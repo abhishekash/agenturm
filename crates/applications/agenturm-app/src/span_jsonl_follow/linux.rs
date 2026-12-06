@@ -370,9 +370,6 @@ impl Follower {
             generation,
         };
         let next = checkpoint.encode(&self.input.fingerprint);
-        store
-            .apply_current_automatic_retention()
-            .map_err(|_| COMMIT_ERROR)?;
         let inserted = match (&options.payload_binding, prepared.payloads.is_empty()) {
             (Some(binding), false) => {
                 let batch = ObservationBatch::from_observations(

@@ -187,10 +187,9 @@ pub fn execute_trace_run(options: &TraceRunOptions) -> Result<ExitCode, String> 
     } else {
         None
     };
-    execute_with_maintenance(
+    execute_with_commit(
         &options.invocation,
         token,
-        Some(db.clone()),
         move |source, rows, payloads| match &payload {
             Some(binding) => commit_payloads(&db, binding, &rows, &payloads).map(|_| ()),
             None => commit(&db, source, &rows).map(|_| ()),
@@ -209,21 +208,6 @@ pub(super) fn execute_with_commit(
     + Send
     + 'static,
 ) -> Result<ExitCode, String> {
-    execute_with_maintenance(invocation, token, None, commit)
-}
-
-fn execute_with_maintenance(
-    invocation: &TraceInvocation,
-    token: Option<ProducerToken>,
-    maintenance_db: Option<PathBuf>,
-    commit: impl FnMut(
-        &ExtensionId,
-        Vec<Observation>,
-        Vec<TelemetryPayloadRecord>,
-    ) -> Result<(), String>
-    + Send
-    + 'static,
-) -> Result<ExitCode, String> {
     let signals = RunSignals::new()?;
     let launch_session = launch_session()?;
     let receiver = TraceReceiver::bind_ephemeral(
@@ -231,8 +215,7 @@ fn execute_with_maintenance(
         launch_session.clone(),
         token.clone(),
         invocation.payload_binding.clone(),
-    )?
-    .with_local_maintenance(maintenance_db);
+    )?;
     let address = receiver.address();
     let receiver = ReceiverTask::start(receiver, commit)?;
     let status = supervise_program(

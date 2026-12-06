@@ -4,10 +4,12 @@
 
 #![forbid(unsafe_code)]
 
+use agenturm_jsonl_source::{BACKFILL_MAX_AGE, BACKFILL_SESSION_LIMIT};
 use std::collections::BTreeMap;
 use std::fs;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use agenturm_jsonl_source::SourceFormat;
 use agenturm_source_process::{Poller, Result};
@@ -316,6 +318,18 @@ where
         }
         Err(error) => return Err(error),
     };
+    let cutoff = SystemTime::now() - BACKFILL_MAX_AGE;
+    let mut ranked = discovered
+        .iter()
+        .filter_map(|(id, path)| {
+            let modified = path.metadata().ok()?.modified().ok()?;
+            (modified >= cutoff).then_some((std::cmp::Reverse(modified), path, id))
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_unstable();
+    ranked.truncate(BACKFILL_SESSION_LIMIT);
+    let mut order: Vec<_> = ranked.into_iter().map(|(_, _, id)| id).collect();
+    order.sort_unstable();
     if members.len() > MAX_MEMBERS {
         return Err(invalid("too many durable discovery members"));
     }
@@ -326,6 +340,10 @@ where
         let Some(path) = discovered.get(&last) else {
             return member_gap_batch::<F>(source_id, cursor, sequence, &last, max_bytes);
         };
+        if order.binary_search(&&last).is_err() {
+            return Ok(json!({"type":"batch","protocol":1,"source_id":source_id,
+                "cursor":format!("d1:{sequence}:{last}"),"records":[]}));
+        }
         let local_limit = max_bytes
             .checked_sub(1024)
             .ok_or("frame budget too small")?;
@@ -361,7 +379,6 @@ where
     if let Some(member) = members.keys().find(|id| !discovered.contains_key(*id)) {
         return member_gap_batch::<F>(source_id, cursor, sequence, member, max_bytes);
     }
-    let mut order: Vec<_> = discovered.keys().collect();
     let start = order.partition_point(|id| id.as_str() <= last.as_str());
     let count = order.len();
     if count != 0 {

@@ -6,6 +6,8 @@
 #![forbid(unsafe_code)]
 
 use agenturm_protocol::MAX_FRAME_BYTES;
+pub use agenturm_protocol::observation::{BACKFILL_MAX_AGE, BACKFILL_SESSION_LIMIT};
+use agenturm_protocol::observation::{BackfillPhase, BackfillProgress, BackfillState};
 use agenturm_source_process::Poller;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -706,7 +708,55 @@ impl<F: SourceFormat> Poller for JsonlPoller<F> {
         max_records: usize,
         max_bytes: usize,
     ) -> Result<Value> {
-        poll::<F>(path, source_id, cursor, max_records, max_bytes)
+        let metadata = match path.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && cursor.is_empty() => {
+                return Ok(batch(source_id, cursor, &[]));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let cutoff = std::time::SystemTime::now() - BACKFILL_MAX_AGE;
+        if metadata.modified()? < cutoff {
+            return Ok(batch(source_id, cursor, &[]));
+        }
+        let legacy = std::env::var_os("AGENTURM_PLUGIN_LEGACY_ADMISSION").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        if legacy {
+            return poll::<F>(path, source_id, cursor, max_records, max_bytes);
+        }
+        let mut response = poll::<F>(
+            path,
+            source_id,
+            cursor,
+            max_records,
+            max_bytes.saturating_sub(128),
+        )?;
+        let advanced = response["cursor"]
+            .as_str()
+            .is_some_and(|next| next != cursor);
+        let offset = Cursor::parse(response["cursor"].as_str().ok_or("missing source cursor")?)?
+            .map_or(0, |checkpoint| checkpoint.offset);
+        let (state, phase) = if offset >= metadata.len() {
+            (
+                if advanced {
+                    BackfillState::Completed
+                } else {
+                    BackfillState::Idle
+                },
+                None,
+            )
+        } else if advanced {
+            (BackfillState::Running, Some(BackfillPhase::Transcript))
+        } else {
+            // An uncommitted trailing line can become readable on a later poll.
+            (BackfillState::Paused, None)
+        };
+        response["backfill"] = serde_json::to_value(BackfillProgress {
+            state,
+            phase,
+            selected_sessions: 1,
+        })?;
+        Ok(response)
     }
 }
 

@@ -54,6 +54,40 @@ impl FromStr for ObservationFormat {
     }
 }
 
+pub const BACKFILL_SESSION_LIMIT: usize = 10;
+pub const BACKFILL_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(48 * 60 * 60);
+
+/// A finite source backfill, reported independently of the size of its page.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackfillState {
+    #[default]
+    Idle,
+    Running,
+    Paused,
+    Failed,
+    Cancelling,
+    Cancelled,
+    Completed,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackfillPhase {
+    Sessions,
+    Messages,
+    Parts,
+    Transcript,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackfillProgress {
+    pub state: BackfillState,
+    pub phase: Option<BackfillPhase>,
+    pub selected_sessions: u8,
+}
+
 /// A version 1 poll response.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +98,8 @@ pub struct ObservationBatch {
     pub source_id: String,
     pub cursor: String,
     pub records: Vec<ObservationRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill: Option<BackfillProgress>,
 }
 
 impl ObservationBatch {
@@ -78,6 +114,7 @@ impl ObservationBatch {
             source_id: source_id.into(),
             cursor: cursor.into(),
             records,
+            backfill: None,
         }
     }
 

@@ -32,6 +32,12 @@ Pi and OpenCode send structural spans and measurements without prompt text, argu
 
 The collector accepts OTLP/HTTP on loopback at `/v1/traces` and `/v1/metrics`. The embedded collector defaults to port `14318`; `AGENTURM_OTLP_PORT` selects a different local port. [OpenTelemetry OTLP specification](https://opentelemetry.io/docs/specs/otlp/)
 
+## Recent backfill and saved history
+
+Agenturm backfills up to the 10 most recently updated native sessions per runtime, within the last 48 hours. Older and out-of-cap sessions remain readable in History wherever Agenturm already holds evidence. Opening saved history leaves collection scope unchanged. There is no older-backfill override.
+
+Open **2 Activity** for backfill state and the current phase. Press **C** while the Activity table is focused to cancel a running backfill. The collector stops at a page boundary and keeps the evidence and checkpoint already committed. Agenturm retains collected evidence indefinitely and reads native sources without modifying them.
+
 ## Prompt history
 
 On Linux, press **P** from the agent list or choose **Prompts** in the inspector.

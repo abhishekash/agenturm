@@ -287,10 +287,9 @@ pub fn execute_trace_receiver(options: &TraceReceiverOptions) -> Result<(), Stri
     } else {
         None
     };
-    execute_with_maintenance(
+    execute_receiver(
         &options.settings,
         token,
-        Some(options.db.clone()),
         |source, rows, payloads| match &options.settings.payload_binding {
             Some(binding) => commit_payloads(&options.db, binding, &rows, &payloads).map(|_| ()),
             None => commit(&options.db, source, &rows).map(|_| ()),
@@ -313,13 +312,12 @@ pub(super) fn execute_with_commit(
         &NativeAttentionCapture,
     ) -> Result<NativeAttentionReceipt, String>,
 ) -> Result<(), String> {
-    execute_with_maintenance(settings, token, None, commit, Some(&mut admit_native))
+    execute_receiver(settings, token, commit, Some(&mut admit_native))
 }
 
-fn execute_with_maintenance(
+fn execute_receiver(
     settings: &TraceReceiverSettings,
     token: Option<ProducerToken>,
-    maintenance_db: Option<PathBuf>,
     commit: impl FnMut(
         &ExtensionId,
         Vec<Observation>,
@@ -329,8 +327,7 @@ fn execute_with_maintenance(
 ) -> Result<(), String> {
     let stop = Arc::new(AtomicBool::new(false));
     let _signals = crate::WatchSignalRegistrations::new(Arc::clone(&stop))?;
-    let receiver =
-        TraceReceiver::bind(settings.clone(), None, token)?.with_local_maintenance(maintenance_db);
+    let receiver = TraceReceiver::bind(settings.clone(), None, token)?;
     println!(
         "Listening for OTLP traces at http://{}/v1/traces",
         receiver.address()
@@ -353,7 +350,6 @@ fn execute_with_maintenance(
 }
 
 pub(super) struct TraceReceiver {
-    maintenance: Option<super::retention_cli::LocalRetentionMaintenance>,
     listener: TcpListener,
     address: SocketAddr,
     source: ExtensionId,
@@ -386,7 +382,6 @@ impl TraceReceiver {
             .map_err(|error| error.to_string())?;
         let address = listener.local_addr().map_err(|error| error.to_string())?;
         Ok(Self {
-            maintenance: None,
             listener,
             address,
             source: settings.source,
@@ -435,11 +430,6 @@ impl TraceReceiver {
         self.address
     }
 
-    pub(super) fn with_local_maintenance(mut self, db: Option<PathBuf>) -> Self {
-        self.maintenance = db.map(super::retention_cli::LocalRetentionMaintenance::new);
-        self
-    }
-
     pub(super) fn serve_with(
         self,
         stop: &AtomicBool,
@@ -461,7 +451,7 @@ impl TraceReceiver {
     }
 
     fn serve_with_admission(
-        mut self,
+        self,
         stop: &AtomicBool,
         mut store: impl FnMut(
             &ExtensionId,
@@ -471,9 +461,6 @@ impl TraceReceiver {
         mut admit_native: Option<&mut NativeAttentionAdmission<'_>>,
     ) -> Result<(), String> {
         while !stop.load(Ordering::Relaxed) {
-            if let Some(maintenance) = self.maintenance.as_mut() {
-                maintenance.tick();
-            }
             match self.listener.accept() {
                 Ok((stream, peer)) if peer.ip().is_loopback() => {
                     handle(stream, &self, &mut store, &mut admit_native)

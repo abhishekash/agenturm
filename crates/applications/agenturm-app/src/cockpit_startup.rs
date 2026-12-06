@@ -308,17 +308,13 @@ fn start_collection(directory: &Path, db: &Path, live: &Arc<LiveStartup>) -> Res
             Err(error) => return Err(format!("open cockpit database failed: {error}")),
         }
     };
-    let mut collector = ConfiguredCollector::with_local_store_deferred(
+    let collector = ConfiguredCollector::with_local_store_deferred(
         config,
         db.to_owned(),
         store,
         Some(&live.stop),
     )?;
     collector.check_telemetry_source_available()?;
-    collector
-        .store
-        .initialize_managed_retention()
-        .map_err(|error| format!("initialize managed retention failed: {error}"))?;
     let embedded = if explicitly_managed {
         format!("Embedded collection · user service unavailable\n{service_error}")
     } else {
