@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## Rust 0.3.24 — stable roster status bands
 
 - Keep Agents in the same status order in every grouping mode: open requests, current Working, current Ready, other recorded attention, then everything else. Status beats recency, grouped headings identify repeated status sections, and folded delegates do not promote their parent. [Cockpit filters](docs/usability/filters.md)
+
+[Rust 0.3.24 release notes](docs/releases/rust-0.3.24.html)
 
 ## Rust 0.3.23 — Codex names after rollout cleanup
 
