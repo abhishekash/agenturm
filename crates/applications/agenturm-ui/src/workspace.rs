@@ -5694,27 +5694,15 @@ pub fn run_workspace_with_readers(
 }
 
 #[derive(Default)]
-pub struct WorkspaceControls {
+pub struct WorkspaceControls<'a> {
     pub tracing: Option<Box<dyn crate::tracing_setup::Setup>>,
-    pub backfill: Option<Arc<BackfillDisplay>>,
+    pub backfill: Option<Box<dyn Fn(bool) -> BackfillProgress + Send + 'a>>,
 }
 
 #[derive(Default)]
-pub struct BackfillDisplay {
+struct BackfillDisplay {
     progress: Mutex<BackfillProgress>,
     cancel: AtomicBool,
-}
-
-impl BackfillDisplay {
-    pub fn publish(&self, progress: BackfillProgress) {
-        if let Ok(mut current) = self.progress.lock() {
-            *current = progress;
-        }
-    }
-
-    pub fn take_cancel(&self) -> bool {
-        self.cancel.swap(false, Ordering::AcqRel)
-    }
 }
 
 pub fn run_workspace_with_tracing(
@@ -5729,7 +5717,7 @@ pub fn run_workspace_with_tracing(
     stop: Arc<AtomicBool>,
     roster_changed: Option<Arc<RosterWakeSignal>>,
     source: WorkspaceSource,
-    controls: WorkspaceControls,
+    controls: WorkspaceControls<'_>,
 ) -> io::Result<()> {
     run_workspace_internal(
         load,
@@ -5747,7 +5735,7 @@ fn run_workspace_internal(
     stop: Arc<AtomicBool>,
     roster_changed: Option<Arc<RosterWakeSignal>>,
     source: WorkspaceSource,
-    controls: WorkspaceControls,
+    controls: WorkspaceControls<'_>,
 ) -> io::Result<()> {
     // Timing is opt-in and never writes over the terminal's alternate screen.
     let timings = std::env::var_os("AGENTURM_TIMINGS").is_some()
@@ -5773,6 +5761,21 @@ fn run_workspace_internal(
             foreground: reader::Reader::spawn(scope, read),
             refresh: reader::Reader::spawn_progressive(scope, refresh),
         });
+        let backfill = controls.backfill.map(|read| {
+            let display = Arc::new(BackfillDisplay::default());
+            let worker = Arc::clone(&display);
+            let stop = Arc::clone(&stop);
+            scope.spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let progress = read(worker.cancel.swap(false, Ordering::AcqRel));
+                    if let Ok(mut current) = worker.progress.lock() {
+                        *current = progress;
+                    }
+                    std::thread::park_timeout(Duration::from_millis(250));
+                }
+            });
+            display
+        });
         let stop_on_exit = StopWorkspaceLoader(&stop);
         let terminal_result = ratatui::run(|terminal| {
             let _mouse = navigation::MouseCapture::start()?;
@@ -5790,10 +5793,9 @@ fn run_workspace_internal(
             let mut result_poll = idle_poll;
             loop {
                 let mut roster_wake_render_at = None;
-                if let Some(display) = &controls.backfill {
+                if let Some(display) = &backfill {
                     if std::mem::take(&mut workspace.cancel_backfill) {
                         display.cancel.store(true, Ordering::Release);
-                        workspace.refresh_after = Instant::now();
                     }
                     let progress = display.progress.try_lock().ok().map(|value| *value);
                     if let Some(progress) =

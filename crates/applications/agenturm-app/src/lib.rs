@@ -1832,9 +1832,6 @@ pub fn execute_cockpit_with_extensions(
         .map(Store::open_read_only)
         .transpose()
         .map_err(|error| format!("open store failed: {error}"))?;
-    let backfill_display =
-        (db.is_none()).then(|| Arc::new(agenturm_ui::BackfillDisplay::default()));
-    let roster_backfill = backfill_display.clone();
     let roster_changed = Arc::new(agenturm_ui::RosterWakeSignal::default());
     // Share startup and the watcher, not a history connection or loader queue.
     let startup = std::sync::OnceLock::new();
@@ -1936,10 +1933,6 @@ pub fn execute_cockpit_with_extensions(
                 _ => return Err("Roster worker received an unexpected request".into()),
             };
             let startup = open()?;
-            if let Some(display) = &roster_backfill {
-                display.publish(backfill::cockpit_status(&startup.db, display.take_cancel()));
-            }
-
             if cancel.load(Ordering::Acquire) {
                 return Err("Roster read cancelled".into());
             }
@@ -2013,7 +2006,18 @@ pub fn execute_cockpit_with_extensions(
             agenturm_ui::WorkspaceSource::Live
         },
         agenturm_ui::WorkspaceControls {
-            backfill: backfill_display,
+            backfill: if db.is_none() {
+                Some(Box::new(|cancel| {
+                    startup
+                        .get()
+                        .and_then(|result| result.as_ref().ok())
+                        .map_or_else(agenturm_kernel::BackfillProgress::default, |live| {
+                            backfill::cockpit_status(&live.db, cancel)
+                        })
+                }))
+            } else {
+                None
+            },
             tracing: (db.is_none()
                 && std::io::IsTerminal::is_terminal(&std::io::stdin())
                 && std::io::IsTerminal::is_terminal(&std::io::stdout()))
