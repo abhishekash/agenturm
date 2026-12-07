@@ -15,7 +15,7 @@ from audit import ROOT, SIZES, require, terminal
 from fixture import Fixture
 
 OWNER = "ses_shared_owner"
-# A managed live store can expire old fixtures; keep observations inside retention.
+# Use a timestamp inside the native backfill window.
 NOW = datetime.now(UTC)
 DAY = NOW.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 CANARY = "private-prompt-not-a-title"
@@ -195,9 +195,9 @@ def story(root, binaries, fixture_adapter):
         screen(["Check cart totals", "Check refunds", "Fix tax rounding", "Review receipts"])
         with pi.open("a") as file:
             file.write(json.dumps(info("Audit tax rules")) + "\n")
-        # An existing owner's lifecycle was admitted in the previous sweep. A new
-        # owner's message is admitted in the next poll, but its session row isn't.
-        db.execute("UPDATE session_v2 SET title='Audit returns'")
+        # A current title is readable for the previously admitted owner. The new
+        # owner becomes readable in the first eligible page, before detail catches up.
+        db.execute("UPDATE session_v2 SET title='Audit returns',time_updated=time_updated+1")
         db.execute(
             """INSERT INTO session_v2(id,project_id,slug,directory,title,version,time_created,time_updated)
                SELECT 'new-owner',project_id,'new-slug',directory,'New owner title',version,time_created,time_updated
@@ -219,10 +219,14 @@ def story(root, binaries, fixture_adapter):
             ["Fix tax rounding", "Review receipts", "Audit returns"],
             ["Audit tax rules", "Check refunds"],
         )
-        collect()  # six prompt proofs fill the first page, still in the message phase
+        collect()
         new_rows = f.data("query", "--harness-id", "harness.opencode", "--session-id", "new-owner")["observations"]
-        require({r["observation"]["kind"] for r in new_rows} == {"message"}, "fixture didn't stop mid-sweep")
-        screen(["Audit tax rules", "Audit returns", "Review receipts"], ["Fix tax rounding", "New owner title"])
+        require(any(r["observation"]["kind"] == "lifecycle" for r in new_rows),
+                "first backfill page did not publish the new eligible owner")
+        detail = f.data("query", "--harness-id", "harness.opencode", "--session-id", OWNER)["observations"]
+        require(sum(r["observation"]["kind"] == "message" for r in detail) < 10,
+                "fixture did not leave detail for a later backfill page")
+        screen(["Audit tax rules", "Audit returns", "Review receipts", "New owner title"], ["Fix tax rounding"])
         collect()
         screen(["Audit returns", "New owner title"])
         # No current source proof: don't reuse a label across the replacement.
@@ -245,7 +249,6 @@ def story(root, binaries, fixture_adapter):
             new_db.execute("UPDATE session_v2 SET title='Replacement title' WHERE id='new-owner'")
             new_db.commit()
     replacement.replace(database)
-    collect()
     screen(["Recheck refunds"], ["New owner title", "Replacement title"])
     collect()
     screen(["Replacement title", "Recheck refunds"])
@@ -261,7 +264,7 @@ def main():
     print(
         "Native roster names passed: Pi, OpenCode WAL and an independent configured reader; "
         "three sizes, no-argument follow discovery, interactive naming, rename, stale/replaced source, "
-        "mid-sweep prior vs new owners, epoch replacement, one-line unnamed fallback, missing format and saved-title precedence."
+        "metadata-first discovery during detail backfill, epoch replacement, one-line unnamed fallback, missing format and saved-title precedence."
     )
 
 
