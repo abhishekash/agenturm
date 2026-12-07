@@ -845,6 +845,68 @@ mod tests {
     }
 
     #[test]
+    fn pi_failure_and_abort_remain_distinct_findings_on_the_exact_worker_turn() {
+        let failed = row(
+            "harness.pi",
+            "pi-stop-error",
+            "pi-worker",
+            0,
+            ObservationKind::Lifecycle {
+                state: "failed".into(),
+                reason_code: Some("pi_stop_error".into()),
+            },
+        );
+        let interrupted = row(
+            "harness.codex",
+            "codex-abort",
+            "codex-worker",
+            0,
+            ObservationKind::Lifecycle {
+                state: "interrupted".into(),
+                reason_code: Some("codex_turn_aborted".into()),
+            },
+        );
+        let page = project(&Snapshot {
+            history_snapshot_id: 51.into(),
+            observations: vec![failed, interrupted],
+            ..Snapshot::default()
+        });
+        let failure = page
+            .groups
+            .iter()
+            .find(|group| group.signal == "pi_stop_error")
+            .unwrap();
+        assert_eq!(failure.kind, "Lifecycle");
+        assert_eq!(failure.severity, "error");
+        assert_eq!(failure.source_id.as_str(), "harness.pi");
+        assert_eq!(
+            failure.occurrences[0].identity.worker_id.as_deref(),
+            Some("pi-worker")
+        );
+        assert_eq!(
+            failure.occurrences[0].identity.turn_id.as_deref(),
+            Some("shared-turn")
+        );
+
+        let abort = page
+            .groups
+            .iter()
+            .find(|group| group.signal == "codex_turn_aborted")
+            .unwrap();
+        assert_eq!(abort.kind, "Lifecycle");
+        assert_eq!(abort.severity, "interrupted");
+        assert_eq!(abort.source_id.as_str(), "harness.codex");
+        assert_eq!(
+            abort.occurrences[0].identity.worker_id.as_deref(),
+            Some("codex-worker")
+        );
+        assert_eq!(
+            abort.occurrences[0].identity.turn_id.as_deref(),
+            Some("shared-turn")
+        );
+    }
+
+    #[test]
     fn native_exact_companions_do_not_double_count_or_merge_other_sources() {
         let tool_id = "codex:shared-native-record:tool";
         let mcp_id = "codex:shared-native-record:mcp-call";

@@ -269,6 +269,83 @@ fn failure_candidates_page_retained_metadata_at_one_snapshot() {
     assert!(!scratch.0.join("history.sqlite.workspace.sqlite").exists());
 }
 
+#[test]
+fn pi_failure_and_codex_abort_are_both_investigable_with_exact_identity() {
+    use agenturm_kernel::{
+        ExtensionId, Observation, ObservationIdentity, ObservationKind, ObservationStore,
+    };
+    use agenturm_store::Store;
+
+    let scratch = Scratch::new();
+    let db = scratch.0.join("history.sqlite");
+    let mut store = Store::open(&db).unwrap();
+    for (source, event, session, worker, turn, state, reason) in [
+        (
+            "harness.pi",
+            "pi-stop-error",
+            "pi-session",
+            "pi-worker",
+            "pi-turn",
+            "failed",
+            "pi_stop_error",
+        ),
+        (
+            "harness.codex",
+            "codex-abort",
+            "codex-session",
+            "codex-worker",
+            "codex-turn",
+            "interrupted",
+            "codex_turn_aborted",
+        ),
+    ] {
+        let source_id = ExtensionId::parse(source).unwrap();
+        let mut identity = ObservationIdentity::session(session);
+        identity.worker_id = Some(worker.into());
+        identity.turn_id = Some(turn.into());
+        let observation = Observation {
+            harness_id: source_id.clone(),
+            event_id: event.into(),
+            revision: 0,
+            identity,
+            observed_at_unix_ns: 10,
+            kind: ObservationKind::Lifecycle {
+                state: state.into(),
+                reason_code: Some(reason.into()),
+            },
+        };
+        ObservationStore::commit(&mut store, source_id.as_str(), None, "one", &[observation])
+            .unwrap();
+    }
+    let args = [
+        "investigate",
+        "failures",
+        "--db",
+        db.to_str().unwrap(),
+        "--kind",
+        "lifecycle",
+        "--limit",
+        "10",
+    ];
+    let rows = records(run(&args));
+    let pi = rows
+        .iter()
+        .find(|row| row["position"]["event_id"] == "pi-stop-error")
+        .unwrap();
+    assert_eq!(pi["source_id"], "harness.pi");
+    assert_eq!(pi["reported_result"], "failed");
+    assert_eq!(pi["identity"]["worker_id"], "pi-worker");
+    assert_eq!(pi["identity"]["turn_id"], "pi-turn");
+    let codex = rows
+        .iter()
+        .find(|row| row["position"]["event_id"] == "codex-abort")
+        .unwrap();
+    assert_eq!(codex["source_id"], "harness.codex");
+    assert_eq!(codex["reported_result"], "interrupted");
+    assert_eq!(codex["identity"]["worker_id"], "codex-worker");
+    assert_eq!(codex["identity"]["turn_id"], "codex-turn");
+}
+
 fn cockpit_reads_revoked_prompt_without_an_extra_key(db: &str, config: &str) {
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd};

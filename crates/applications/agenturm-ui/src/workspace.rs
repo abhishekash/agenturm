@@ -9847,6 +9847,24 @@ mod tests {
     }
 
     #[test]
+    fn worker_interruption_is_attention_and_keeps_its_distinct_label() {
+        let mut row = session("harness.pi", "parent", "running", None);
+        row.worker_failures.push(WorkerOutcome {
+            worker_id: "worker-pi".into(),
+            turn_id: Some("turn-3".into()),
+            state: "interrupted".into(),
+            reason: Some("pi_stop_aborted".into()),
+        });
+        assert_eq!(row.state.as_deref(), Some("running"));
+        assert!(Filter::Attention.accepts(&row));
+        assert!(errors_only(&row));
+        assert_eq!(
+            command_center::outcome_context(&row).as_deref(),
+            Some("Worker interrupted · worker-pi · turn turn-3")
+        );
+    }
+
+    #[test]
     fn stale_running_lifecycle_is_last_reported_and_leaves_active_work() {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
