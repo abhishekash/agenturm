@@ -2312,7 +2312,13 @@ fn basic_recorded_session(
         project_path: None,
         task_title: None,
         native_context: None,
-        worker_id: life.and_then(|life| life.worker_id.clone()),
+        worker_id: life.and_then(|life| life.worker_id.clone()).or_else(|| {
+            session
+                .parent_session_id
+                .as_ref()
+                .and_then(|_| session.worker_lifecycles.first())
+                .and_then(|life| life.worker_id.clone())
+        }),
         pending_requests: Vec::new(),
         history_identity: history_identity.map(str::to_owned),
         updated_at_unix_ns: session.observed_at_unix_ns,
