@@ -439,8 +439,9 @@ fn append(
     records.extend(facts);
     let wire = serde_json::to_vec(&batch(source_id, &checkpoint.encode(proofs), records))?;
     if records.len() > max_records
-        || wire.len() > max_bytes
-        || structural_tokens(&wire) > MAX_STRUCTURAL_TOKENS
+        // The final envelope adds progress and can grow the revision field.
+        || wire.len().saturating_add(128) > max_bytes
+        || structural_tokens(&wire) + 32 > MAX_STRUCTURAL_TOKENS
     {
         records.truncate(before);
         if before == 0 {
@@ -560,6 +561,9 @@ mod tests {
             "0".repeat(64)
         );
         let page = |cursor| poll(&path, "fixture.source", cursor, 10, 64 * 1024, true).unwrap();
+        let large_page = poll(&path, "fixture.source", &legacy, 256, 96 * 1024, true).unwrap();
+        assert_eq!(large_page["backfill"]["state"], "running");
+        assert!(large_page["records"].as_array().unwrap().len() > 10);
         let first = page(&legacy);
         let cursor = first["cursor"].as_str().unwrap();
         assert_eq!(first["backfill"]["state"], "running");

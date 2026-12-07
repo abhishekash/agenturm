@@ -208,7 +208,11 @@ fn collect_lifecycle(
             .unwrap()
             .iter()
             .rev()
-            .find(|row| row["observation"]["kind"] == "lifecycle")
+            .find(|row| {
+                row["observation"]["kind"] == "lifecycle"
+                    && row["identity"]["session_id"] == "ses_schema_fixture"
+                    && row["identity"]["turn_id"].is_null()
+            })
             && row["observation"] == expected
         {
             return row.clone();
@@ -492,6 +496,7 @@ fn opencode_turns_and_prompts_are_source_proven_without_grants() {
         mutate_on(&Connection::open(&source).unwrap(), id, data);
     };
     mutate("msg_end", r#"{"outcome":"interrupted"}"#);
+    bump_session(&Connection::open(&source).unwrap());
     assert!(prove_legacy().is_err());
     assert_eq!(run(&mut preview).trim(), r#""review fixture scenario""#);
     assert_eq!(

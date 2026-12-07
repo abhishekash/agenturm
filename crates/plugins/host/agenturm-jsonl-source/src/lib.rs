@@ -724,12 +724,14 @@ impl<F: SourceFormat> Poller for JsonlPoller<F> {
         if legacy {
             return poll::<F>(path, source_id, cursor, max_records, max_bytes);
         }
-        let mut response = poll::<F>(
+        let mut response = poll_inner::<F>(
             path,
             source_id,
             cursor,
             max_records,
             max_bytes.saturating_sub(128),
+            false,
+            MAX_STRUCTURAL_TOKENS - 32,
         )?;
         let advanced = response["cursor"]
             .as_str()
