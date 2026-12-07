@@ -58,7 +58,7 @@ fn configured_opencode_evidence_survives_ack_reopen_and_restart() {
     let durable = run(&mut query);
     let page: Value = serde_json::from_str(&durable).unwrap();
     let rows = page["observations"].as_array().unwrap();
-    assert_eq!(rows.len(), 6);
+    assert_eq!(rows.len(), 8);
     for (category, result) in [("test", "passed"), ("lint", "failed")] {
         let check = rows
             .iter()
@@ -117,6 +117,7 @@ fn verify_idle_correction(source: &Path, collect: &mut Command, query: &mut Comm
             [r#"{"finish":"stop","cost":0,"time":{"completed":1794650400030}}"#],
         )
         .unwrap();
+    bump_session(&native);
     collect_lifecycle(collect, query, "running", "opencode_latest_assistant");
     let initial_cost = collect_cost(query, "0");
 
@@ -135,6 +136,7 @@ fn verify_idle_correction(source: &Path, collect: &mut Command, query: &mut Comm
             [r#"{"finish":"stop","cost":0.0000123,"time":{"completed":1794650400030},"tokens":{"input":3}}"#],
         )
         .unwrap();
+    bump_session(&native);
     let completed = collect_lifecycle(collect, query, "completed", "opencode_idle_succeeded");
 
     native
@@ -143,6 +145,7 @@ fn verify_idle_correction(source: &Path, collect: &mut Command, query: &mut Comm
             [r#"{"outcome":"failed","error":{"type":"provider.go-limit","status":429,"retryAfterMs":395936000,"message":"private text","response":{"body":"{\"error\":{\"type\":\"GoUsageLimitError\"},\"metadata\":{\"limitName\":\"monthly\"}}"}}}"#],
         )
         .unwrap();
+    bump_session(&native);
     let corrected = collect_lifecycle(
         collect,
         query,
@@ -205,7 +208,11 @@ fn collect_lifecycle(
             .unwrap()
             .iter()
             .rev()
-            .find(|row| row["observation"]["kind"] == "lifecycle")
+            .find(|row| {
+                row["observation"]["kind"] == "lifecycle"
+                    && row["identity"]["session_id"] == "ses_schema_fixture"
+                    && row["identity"]["turn_id"].is_null()
+            })
             && row["observation"] == expected
         {
             return row.clone();
@@ -215,6 +222,36 @@ fn collect_lifecycle(
         "no latest lifecycle {expected} after ten polls: {}",
         run(query)
     );
+}
+
+fn legacy_signature(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path).unwrap();
+    let modified = metadata
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let change = metadata.ctime_nsec() as i128 + metadata.ctime() as i128 * 1_000_000_000;
+    format!(
+        "{:x}",
+        Sha256::digest(format!(
+            "{}:{}:{}:{modified}:{change}|",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len()
+        ))
+    )
+}
+
+fn bump_session(db: &Connection) {
+    db.execute(
+        "UPDATE session_v2 SET time_updated=time_updated+1 WHERE id='ses_schema_fixture'",
+        [],
+    )
+    .unwrap();
 }
 
 fn make_native_fixture(path: &Path) {
@@ -239,8 +276,8 @@ fn make_native_fixture(path: &Path) {
         db.execute(
             "INSERT INTO session_v2
              (id, project_id, slug, directory, version, time_created, time_updated, parent_id, fork_session_id)
-             VALUES (?1,'project','fixture','/synthetic/project','2.2.5',1794650400000,1794650400020,?2,?3)",
-            params![child, delegated, forked],
+             VALUES (?1,'project','fixture','/synthetic/project','2.2.5',1794650400000,?4,?2,?3)",
+            params![child, delegated, forked, SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64],
         )
         .unwrap();
     }
@@ -417,13 +454,10 @@ fn opencode_turns_and_prompts_are_source_proven_without_grants() {
         )
         .unwrap();
     let legacy_cursor = format!(
-        "oc3:{}",
-        committed_cursor
-            .split(':')
-            .skip(1)
-            .take(12)
-            .collect::<Vec<_>>()
-            .join(":")
+        "oc3:{}:{}:{}:0:d:0:9999:9999:9999:0:0:0",
+        committed_cursor.split(':').nth(1).unwrap(),
+        legacy_signature(&source),
+        "0".repeat(64),
     );
     let prove_legacy = || {
         agenturm_opencode_harness::prove_user_prompts(
@@ -462,6 +496,7 @@ fn opencode_turns_and_prompts_are_source_proven_without_grants() {
         mutate_on(&Connection::open(&source).unwrap(), id, data);
     };
     mutate("msg_end", r#"{"outcome":"interrupted"}"#);
+    bump_session(&Connection::open(&source).unwrap());
     assert!(prove_legacy().is_err());
     assert_eq!(run(&mut preview).trim(), r#""review fixture scenario""#);
     assert_eq!(

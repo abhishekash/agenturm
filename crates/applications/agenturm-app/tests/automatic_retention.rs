@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const DAY_NS: u64 = 86_400_000_000_000;
 
 #[test]
-fn standalone_receiver_applies_persisted_age_policy_while_idle_and_respects_disable() {
+fn standalone_receiver_preserves_history_with_a_legacy_age_policy() {
     let root = Scratch::new();
     let db = root.0.join("history.sqlite");
     let mut store = Store::open(&db).unwrap();
@@ -55,8 +55,7 @@ fn standalone_receiver_applies_persisted_age_policy_while_idle_and_respects_disa
         let page = saved
             .query_observations(&ObservationQuery::latest(10))
             .unwrap();
-        assert_eq!(page.observations.len(), 1);
-        assert_eq!(page.observations[0].event_id, "recent");
+        assert_eq!(page.observations.len(), 2);
         assert_eq!(
             saved.source_cursor("harness.test").unwrap().as_deref(),
             Some("one")
@@ -85,7 +84,7 @@ fn standalone_receiver_applies_persisted_age_policy_while_idle_and_respects_disa
                 .unwrap()
                 .observations
                 .len(),
-            1
+            2
         );
     }
 }

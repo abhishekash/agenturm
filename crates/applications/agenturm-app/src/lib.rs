@@ -9,6 +9,7 @@ mod adapter_install;
 mod attention;
 #[cfg(target_os = "linux")]
 mod attention_native;
+mod backfill;
 #[cfg(target_os = "linux")]
 pub use attention_native::NativeOptions as NativeAttentionOptions;
 #[cfg(target_os = "linux")]
@@ -2004,13 +2005,27 @@ pub fn execute_cockpit_with_extensions(
         } else {
             agenturm_ui::WorkspaceSource::Live
         },
-        (db.is_none()
-            && std::io::IsTerminal::is_terminal(&std::io::stdin())
-            && std::io::IsTerminal::is_terminal(&std::io::stdout()))
-        .then(|| {
-            Box::<tracing_setup::LocalSetup>::default()
-                as Box<dyn agenturm_ui::tracing_setup::Setup>
-        }),
+        agenturm_ui::WorkspaceControls {
+            backfill: if db.is_none() {
+                Some(Box::new(|cancel| {
+                    startup
+                        .get()
+                        .and_then(|result| result.as_ref().ok())
+                        .map_or_else(agenturm_kernel::BackfillProgress::default, |live| {
+                            backfill::cockpit_status(&live.db, cancel)
+                        })
+                }))
+            } else {
+                None
+            },
+            tracing: (db.is_none()
+                && std::io::IsTerminal::is_terminal(&std::io::stdin())
+                && std::io::IsTerminal::is_terminal(&std::io::stdout()))
+            .then(|| {
+                Box::<tracing_setup::LocalSetup>::default()
+                    as Box<dyn agenturm_ui::tracing_setup::Setup>
+            }),
+        },
     )
     .map_err(|error| error.to_string())
 }
@@ -3894,7 +3909,6 @@ impl Drop for WatchSignalRegistrations {
     }
 }
 
-type CollectorMaintenance<S> = fn(&mut S) -> Result<(), String>;
 type CatalogMaintenance<S> = fn(&mut S) -> Result<bool, String>;
 
 fn advance_local_history_indexes(store: &mut Store) -> Result<bool, String> {
@@ -3929,13 +3943,15 @@ pub struct ConfiguredCollector<S = Store> {
     defer_source_start: bool,
     plugin_host: PathBuf,
     follow: Option<FollowSources>,
+    native_scope: Option<discovery::FollowDiscovery>,
+    explicit_sources: Vec<ConfiguredSource>,
+    omitted_explicit: usize,
     database: PathBuf,
     #[cfg(target_os = "linux")]
     validate_local_database: bool,
     next_scan: Instant,
-    local_maintenance: Option<CollectorMaintenance<S>>,
-    next_maintenance: Instant,
     catalog_maintenance: Option<CatalogMaintenance<S>>,
+    backfill_jobs: Option<backfill::Jobs>,
     host_capture: Option<host_cli::HostCaptureSchedule>,
 }
 
@@ -3988,14 +4004,11 @@ impl ConfiguredCollector {
     ) -> Result<Self, String> {
         let mut collector = Self::with_store(config, database, store, stop)?;
         collector.catalog_maintenance = Some(advance_local_history_indexes);
-        collector.local_maintenance = Some(|store| {
-            store
-                .apply_current_automatic_retention()
-                .map(|_| ())
-                .map_err(|_| {
-                    "Automatic retention could not run; retained history is still available".into()
-                })
-        });
+        collector.backfill_jobs = stop.map(|_| backfill::Jobs::new(&collector.database));
+        collector
+            .store
+            .initialize_managed_retention()
+            .map_err(|error| format!("disable managed age retention failed: {error}"))?;
         Ok(collector)
     }
 
@@ -4007,14 +4020,11 @@ impl ConfiguredCollector {
     ) -> Result<Self, String> {
         let mut collector = Self::with_store_mode(config, database, store, stop, true)?;
         collector.catalog_maintenance = Some(advance_local_history_indexes);
-        collector.local_maintenance = Some(|store| {
-            store
-                .apply_current_automatic_retention()
-                .map(|_| ())
-                .map_err(|_| {
-                    "Automatic retention could not run; retained history is still available".into()
-                })
-        });
+        collector.backfill_jobs = stop.map(|_| backfill::Jobs::new(&collector.database));
+        collector
+            .store
+            .initialize_managed_retention()
+            .map_err(|error| format!("disable managed age retention failed: {error}"))?;
         Ok(collector)
     }
 }
@@ -4046,18 +4056,27 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             stop_flag: stop.cloned(),
             defer_source_start,
             plugin_host: config.plugin_host,
+            native_scope: config.native_scope,
+            explicit_sources: Vec::new(),
+            omitted_explicit: 0,
             follow: config.follow,
             database,
             #[cfg(target_os = "linux")]
             validate_local_database: true,
             next_scan: Instant::now() + FOLLOW_INTERVAL,
-            local_maintenance: None,
-            next_maintenance: Instant::now(),
             catalog_maintenance: None,
+            backfill_jobs: None,
             host_capture: config.host_capture,
         };
-        for source in config.sources {
-            collector.add_source(source, defer_source_start)?;
+        if collector.follow.is_some() {
+            for source in config.sources {
+                collector.add_source(source, defer_source_start)?;
+            }
+        } else {
+            collector.explicit_sources = config.sources;
+            for source in collector.select_explicit_sources()? {
+                collector.add_source(source, defer_source_start)?;
+            }
         }
         Ok(collector)
     }
@@ -4120,15 +4139,60 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
         Ok(())
     }
 
-    fn rescan_follow_sources(&mut self) -> Result<(), String> {
-        let Some(follow) = &mut self.follow else {
-            return Ok(());
-        };
-        #[cfg(target_os = "linux")]
-        if self.validate_local_database {
-            validate_source_root_isolation(&self.database, follow.selection.roots())?;
+    fn select_explicit_sources(&mut self) -> Result<Vec<ConfiguredSource>, String> {
+        let mut sources = Vec::new();
+        let mut transcripts = BTreeMap::<&str, Vec<_>>::new();
+        let cutoff = std::time::SystemTime::now() - discovery::BACKFILL_WINDOW;
+        for source in &self.explicit_sources {
+            if source
+                .source_root
+                .extension()
+                .is_none_or(|ext| ext != "jsonl")
+            {
+                sources.push(source.clone());
+                continue;
+            }
+            if let Some(scope) = &self.native_scope
+                && !scope.allows_native_transcript(&source.plugin_id, &source.source_root)?
+            {
+                continue;
+            }
+            match source
+                .source_root
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+            {
+                Ok(updated) if updated >= cutoff => transcripts
+                    .entry(&source.plugin_id)
+                    .or_default()
+                    .push((std::cmp::Reverse(updated), &source.source_root, source)),
+                Ok(_) => {}
+                Err(_) => sources.push(source.clone()),
+            }
         }
-        let selected = follow.resolve()?;
+        for members in transcripts.values_mut() {
+            members.sort_unstable_by(|left, right| (&left.0, left.1).cmp(&(&right.0, right.1)));
+            sources.extend(
+                members
+                    .iter()
+                    .take(discovery::DEFAULT_SESSIONS_PER_HARNESS)
+                    .map(|(_, _, source)| (*source).clone()),
+            );
+        }
+        self.omitted_explicit = self.explicit_sources.len().saturating_sub(sources.len());
+        Ok(sources)
+    }
+
+    fn rescan_sources(&mut self) -> Result<(), String> {
+        let selected = if let Some(follow) = &mut self.follow {
+            #[cfg(target_os = "linux")]
+            if self.validate_local_database {
+                validate_source_root_isolation(&self.database, follow.selection.roots())?;
+            }
+            follow.resolve()?
+        } else {
+            self.select_explicit_sources()?
+        };
         let selected_ids = selected
             .iter()
             .map(|source| source.source_id.as_str())
@@ -4156,10 +4220,16 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
     }
 
     pub fn refresh(&mut self) -> CollectionReport {
-        let maintenance_error = if Instant::now() >= self.next_maintenance {
-            self.next_maintenance = Instant::now() + Duration::from_secs(60);
-            self.local_maintenance
-                .and_then(|maintain| maintain(&mut self.store).err())
+        let discovery_failure = if (self.follow.is_some() || !self.explicit_sources.is_empty())
+            && self.stop_flag.is_some()
+            && Instant::now() >= self.next_scan
+            && !self
+                .stop_flag
+                .as_ref()
+                .is_some_and(|stop| stop.load(Ordering::Relaxed))
+        {
+            self.next_scan = Instant::now() + FOLLOW_INTERVAL;
+            self.rescan_sources().err()
         } else {
             None
         };
@@ -4169,6 +4239,9 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
         // Collection reports consume admission statuses and failures only.
         // Avoid reloading the full retained observation window and running
         // extension evaluation on every collector tick.
+        if let Some(jobs) = &mut self.backfill_jobs {
+            jobs.before_poll(&mut self.kernel);
+        }
         let snapshot = self.kernel.admit_with_store(&mut self.store);
         let shutdown_requested = self
             .stop_flag
@@ -4181,36 +4254,17 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
                 .as_mut()
                 .and_then(|capture| capture.capture_due(&mut self.store))
         };
-        let mut report = if self.follow.is_some()
-            && self.stop_flag.is_some()
-            && Instant::now() >= self.next_scan
-            && !shutdown_requested
+        let mut report = build_collection_report_with_discovery(
+            &self.source_ids,
+            &self.startup_failures,
+            &snapshot,
+            shutdown_requested,
+            discovery_failure,
+            host_capture,
+        );
+        if let Some(jobs) = &mut self.backfill_jobs
+            && let Err(message) = jobs.after_poll(&self.source_ids, &snapshot)
         {
-            self.next_scan = Instant::now() + FOLLOW_INTERVAL;
-            // Give each selected source its current poll before replacing it.
-            // Findings from newly selected sources appear in the next cycle.
-            let polled_ids = self.source_ids.clone();
-            let startup_failures = self.startup_failures.clone();
-            let discovery_failure = self.rescan_follow_sources().err();
-            build_collection_report_with_discovery(
-                &polled_ids,
-                &startup_failures,
-                &snapshot,
-                shutdown_requested,
-                discovery_failure,
-                host_capture,
-            )
-        } else {
-            build_collection_report_with_discovery(
-                &self.source_ids,
-                &self.startup_failures,
-                &snapshot,
-                shutdown_requested,
-                None,
-                host_capture,
-            )
-        };
-        if let Some(message) = maintenance_error {
             report.summary.push_str(&format!("{message}\n"));
             report.global_failures.push(message);
         }
@@ -4228,6 +4282,12 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             report.discovery = Some(follow.coverage);
             report.summary.push_str(&follow.coverage.notice());
             report.summary.push('\n');
+        }
+        if self.omitted_explicit > 0 {
+            report.summary.push_str(&format!(
+                "{} transcript(s) outside backfill scope\n",
+                self.omitted_explicit
+            ));
         }
         report
     }
@@ -4433,6 +4493,14 @@ fn build_collection_report_with_discovery(
                 ));
             }
             None => {
+                if snapshot
+                    .backfill
+                    .get(source_id)
+                    .is_some_and(|job| job.state == agenturm_kernel::BackfillState::Cancelled)
+                {
+                    lines.push(format!("{}: backfill cancelled", source_id.as_str()));
+                    continue;
+                }
                 if shutdown_requested {
                     lines.push(format!(
                         "{}: poll cancelled by shutdown",
@@ -4600,7 +4668,7 @@ fn validate_collection_config(
         .iter()
         .filter_map(|(id, adapter)| Some((id.clone(), adapter.display_name.clone()?)))
         .collect();
-    let (sources, follow) = match config.follow {
+    let (sources, follow, native_scope) = match config.follow {
         Some(mut selection) => {
             selection.validate_catalog_targets(&catalog)?;
             if !(1..=discovery::MAX_SESSIONS_PER_HARNESS).contains(&selection.sessions_per_harness)
@@ -4635,11 +4703,20 @@ fn validate_collection_config(
             } else {
                 Vec::new()
             };
-            (sources, Some(follow))
+            (sources, Some(follow), None)
         }
         None => (
             resolve_collection_sources(config.sources, config.version, &catalog, &base)?,
             None,
+            if select_follow_members && catalog.values().any(|adapter| adapter.discovery.is_some())
+            {
+                Some(discovery::FollowDiscovery::from_catalog(
+                    &catalog,
+                    discovery::DEFAULT_SESSIONS_PER_HARNESS,
+                )?)
+            } else {
+                None
+            },
         ),
     };
     if let Some(host) = &host_capture
@@ -4653,6 +4730,7 @@ fn validate_collection_config(
         plugin_host: config.plugin_host,
         sources,
         follow,
+        native_scope,
         host_capture,
         provider_display_names,
         roster_formats,
@@ -5015,6 +5093,7 @@ struct ValidatedCollectionConfig {
     plugin_host: PathBuf,
     sources: Vec<ConfiguredSource>,
     follow: Option<FollowSources>,
+    native_scope: Option<discovery::FollowDiscovery>,
     host_capture: Option<host_cli::HostCaptureSchedule>,
 }
 
@@ -5098,6 +5177,26 @@ impl FollowSources {
 }
 
 pub fn execute_ingest(options: &IngestOptions) -> Result<String, String> {
+    if options
+        .source_root
+        .extension()
+        .is_some_and(|ext| ext == "jsonl")
+        && let Some(root) = options
+            .plugin_host
+            .parent()
+            .and_then(std::path::Path::parent)
+    {
+        let catalog = root.join("agenturm-plugins.json");
+        if catalog.is_file()
+            && !discovery::FollowDiscovery::from_catalog(
+                &load_adapter_catalog(&catalog)?,
+                discovery::DEFAULT_SESSIONS_PER_HARNESS,
+            )?
+            .allows_native_transcript(&options.plugin_id, &options.source_root)?
+        {
+            return Err("Transcript is outside the runtime's recent backfill scope".into());
+        }
+    }
     let source_id = ExtensionId::parse(options.source_id.clone())
         .map_err(|error| format!("invalid source ID: {error}"))?;
     let config = ProcessConfig::new(
@@ -5182,6 +5281,8 @@ pub fn render(command: Command) -> String {
             "       agenturm backup --db <path> --bundle <new-directory>\n",
             "       agenturm restore --bundle <directory> --output <new-directory>\n",
             "       agenturm prune --db <path> --before-unix-ns <ns>\n",
+            "Native backfill follows the latest 10 sessions per runtime updated within 48 hours.\n",
+            "Activity reports progress. History keeps retained evidence indefinitely.\n",
             "       agenturm retention <status|set|disable|run> --db <path> [--max-age-days <days>]\n",
             "       agenturm content <grant|revoke|list|preview> [options]\n",
             "       agenturm serve-traces --listen <loopback-IP:port> --db <path> --source-id otlp.<id> [--payload-scope <standalone|harness-id> --token-file <path>]\n",
@@ -5873,6 +5974,7 @@ mod tests {
             plugin_host: root.join("plugin-host"),
             sources: vec![source],
             host_capture: None,
+            native_scope: None,
             follow: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
@@ -6976,6 +7078,7 @@ mod tests {
             plugin_host: root.join("plugin-host"),
             sources: Vec::new(),
             host_capture: None,
+            native_scope: None,
             follow: Some(FollowSources {
                 selection,
                 catalog: BTreeMap::from([(

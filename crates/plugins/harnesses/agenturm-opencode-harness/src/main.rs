@@ -24,6 +24,10 @@ impl<const LEGACY: bool> Poller for OpenCode<LEGACY> {
             agenturm_opencode_harness::poll(path, source_id, cursor, max_records, max_bytes)?
         };
         if LEGACY {
+            batch
+                .as_object_mut()
+                .expect("batch object")
+                .remove("backfill");
             // The old Python admission contract uses different relationship
             // keys, one session-level lifecycle, and only the generic tool
             // fact accepts an operation ID.

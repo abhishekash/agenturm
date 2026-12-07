@@ -40,8 +40,7 @@ pub mod usage_history;
 mod workspace_ledger;
 
 pub use automatic_retention::{
-    AutomaticRetentionPolicy, AutomaticRetentionSchedule, AutomaticRetentionStatus,
-    DEFAULT_RETENTION_AGE_NS,
+    AutomaticRetentionPolicy, AutomaticRetentionStatus, DEFAULT_RETENTION_AGE_NS,
 };
 pub use backup::BackupError;
 pub use content_grant::{
@@ -1023,7 +1022,6 @@ fn migrate_v7_to_v8(connection: &mut Connection) -> Result<()> {
 pub struct Store {
     connection: Connection,
     latest_session_page: std::cell::RefCell<Option<session_catalog::CachedSessionPage>>,
-    created_new: bool,
     #[cfg(target_os = "linux")]
     writer_lease: Option<agenturm_storage_lease::WriterLease>,
 }
@@ -1051,14 +1049,14 @@ impl Store {
             let path = std::path::absolute(path).map_err(StoreError::WriterLease)?;
             // The lease binds an inode, so make the fresh database file before
             // attempting the lease. SQLite schema writes happen after acquisition.
-            let created_new = match OpenOptions::new()
+            match OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&path)
             {
-                Ok(_) => true,
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(StoreError::WriterLease(error)),
             };
             let lease = agenturm_storage_lease::WriterLease::acquire(&path)
@@ -1069,7 +1067,6 @@ impl Store {
             return Ok(Self {
                 latest_session_page: Default::default(),
                 connection,
-                created_new,
                 writer_lease: Some(lease),
             });
         }
@@ -1080,7 +1077,6 @@ impl Store {
         Ok(Self {
             latest_session_page: Default::default(),
             connection: Self::initialize_writable_connection(connection)?,
-            created_new: false,
             #[cfg(target_os = "linux")]
             writer_lease: None,
         })
@@ -1139,7 +1135,6 @@ impl Store {
         Ok(Self {
             latest_session_page: Default::default(),
             connection,
-            created_new: false,
             #[cfg(target_os = "linux")]
             writer_lease: None,
         })
@@ -1991,6 +1986,26 @@ impl Store {
             let keys =
                 request_index::affected_sessions(&transaction, &batch.source_id, &request_events)?;
             request_index::rebuild(&transaction, &keys, sequence)?;
+        }
+        // A format upgrade can start a different collection scope. Keep the
+        // retired checkpoint in store metadata while its successor becomes
+        // the only active cursor. Checkpoints remain opaque to admission.
+        if let Some(prior) = current_cursor.as_deref()
+            && let Some((family, _)) = prior.split_once(':')
+            && family.len() <= 16
+            && family.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            && batch
+                .next_cursor
+                .split_once(':')
+                .is_some_and(|(next, _)| next != family)
+        {
+            transaction.execute(
+                "INSERT OR IGNORE INTO agenturm_store_meta(key, value) VALUES (?1, ?2)",
+                params![
+                    format!("retired_source_checkpoint:{family}:{}", batch.source_id),
+                    prior
+                ],
+            )?;
         }
         transaction.execute(
             "INSERT INTO agenturm_source_state (source_id, cursor) VALUES (?1, ?2)

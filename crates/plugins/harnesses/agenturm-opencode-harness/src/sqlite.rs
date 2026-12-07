@@ -16,6 +16,7 @@ use std::io::Read;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+mod recent;
 pub(crate) mod roster;
 
 const MAX_ROW_BYTES: i64 = 64 * 1024;
@@ -59,6 +60,9 @@ struct Cursor {
 
 impl Cursor {
     fn parse(raw: &str) -> Result<Option<Self>> {
+        if raw.starts_with("oc6:") {
+            return Ok(Some(recent::Checkpoint::parse(raw)?.projection()));
+        }
         if raw.is_empty() {
             return Ok(None);
         }
@@ -121,30 +125,6 @@ impl Cursor {
             part_count,
             session_count,
         }))
-    }
-
-    fn encode(&self, prompt_proofs: &[String]) -> String {
-        let mut cursor = format!(
-            "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
-            if self.patches { "oc5" } else { "oc4" },
-            self.epoch,
-            self.signature,
-            self.identities,
-            self.revision,
-            self.phase,
-            self.rowid,
-            self.message_max,
-            self.part_max,
-            self.session_max,
-            self.message_count,
-            self.part_count,
-            self.session_count
-        );
-        for proof in prompt_proofs {
-            cursor.push(':');
-            cursor.push_str(proof);
-        }
-        cursor
     }
 }
 
@@ -311,59 +291,6 @@ fn check_schema(db: &Connection) -> Result<SessionRelationshipColumns> {
         fork: session_columns.contains("fork_session_id"),
         native_parts,
     })
-}
-
-fn bounded_count(db: &Connection, table: &str, remaining: i64) -> Result<i64> {
-    let mut stmt = db.prepare(&format!("SELECT 1 FROM {table} LIMIT ?1"))?;
-    let mut rows = stmt.query([remaining + 1])?;
-    let mut count = 0;
-    while rows.next()?.is_some() {
-        count += 1;
-        if count > remaining {
-            return Err(invalid("OpenCode source row ceiling exceeded"));
-        }
-    }
-    Ok(count)
-}
-
-fn identity_digest(db: &Connection, maxima: (i64, i64, i64)) -> Result<String> {
-    // A changed file signature starts a sweep. Counts alone cannot prove that
-    // its rows are the same: DELETE plus INSERT may preserve every count.
-    // SQLite evaluates the length guard before returning variable-length IDs,
-    // so an oversized native identity never crosses this boundary.
-    const MESSAGE: &str = "SELECT rowid,length(CAST(session_id AS BLOB)),CASE WHEN length(CAST(session_id AS BLOB)) BETWEEN 1 AND 256 THEN session_id END,length(CAST(id AS BLOB)),CASE WHEN length(CAST(id AS BLOB)) BETWEEN 1 AND 512 THEN id END,length(CAST(type AS BLOB)),CASE WHEN length(CAST(type AS BLOB)) BETWEEN 1 AND 32 THEN type END,0 FROM session_message WHERE rowid<=?1 ORDER BY rowid LIMIT 50001";
-    const PART: &str = "SELECT rowid,length(CAST(session_id AS BLOB)),CASE WHEN length(CAST(session_id AS BLOB)) BETWEEN 1 AND 256 THEN session_id END,length(CAST(message_id AS BLOB)),CASE WHEN length(CAST(message_id AS BLOB)) BETWEEN 1 AND 512 THEN message_id END,length(CAST(type AS BLOB)),CASE WHEN length(CAST(type AS BLOB)) BETWEEN 1 AND 32 THEN type END,ordinal FROM session_part WHERE rowid<=?1 ORDER BY rowid LIMIT 50001";
-    const SESSION: &str = "SELECT rowid,length(CAST(id AS BLOB)),CASE WHEN length(CAST(id AS BLOB)) BETWEEN 1 AND 256 THEN id END,0,NULL,0,NULL,0 FROM session_v2 WHERE rowid<=?1 ORDER BY rowid LIMIT 50001";
-    let mut hasher = Sha256::new();
-    let mut total = 0usize;
-    for (tag, sql, maximum) in [
-        (b'm', MESSAGE, maxima.0),
-        (b'p', PART, maxima.1),
-        (b's', SESSION, maxima.2),
-    ] {
-        let mut stmt = db.prepare(sql)?;
-        let mut rows = stmt.query([maximum])?;
-        while let Some(row) = rows.next()? {
-            total += 1;
-            if total > MAX_SOURCE_ROWS as usize {
-                return Err(invalid("OpenCode source row ceiling exceeded"));
-            }
-            let rowid: i64 = row.get(0)?;
-            let order: i64 = row.get(7)?;
-            hasher.update([tag]);
-            hasher.update(rowid.to_be_bytes());
-            hasher.update(order.to_be_bytes());
-            for offset in [1, 3, 5] {
-                let length: i64 = row.get(offset)?;
-                let value: Option<String> = row.get(offset + 1)?;
-                hasher.update(length.to_be_bytes());
-                if let Some(value) = value {
-                    hasher.update(value.as_bytes());
-                }
-            }
-        }
-    }
-    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn structural_tokens(raw: &[u8]) -> usize {
@@ -1027,6 +954,7 @@ fn session_fact(
     db: &Connection,
     cursor: &Cursor,
     session: &str,
+    session_updated: i64,
     native_costs: bool,
 ) -> Result<Vec<Value>> {
     if session.is_empty() || session.len() > 256 {
@@ -1035,10 +963,10 @@ fn session_fact(
     let latest: Option<(String,i64,Option<String>)> = db.query_row(
         "SELECT substr(type,1,33),time_updated,CASE WHEN type='idle' AND length(CAST(data AS BLOB))<=65536 AND json_valid(data) THEN data END FROM session_message WHERE session_id=?1 AND rowid<=?2 AND type IN ('user','assistant','idle') ORDER BY seq DESC,id DESC LIMIT 1",
         params![session,cursor.message_max],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-    let Some((role, updated, idle_data)) = latest else {
-        return Ok(Vec::new());
-    };
-    let time_ns = stamp(updated)?;
+    let (role, idle_data) = latest
+        .map(|(role, _, data)| (role, data))
+        .unwrap_or_default();
+    let time_ns = stamp(session_updated)?;
     let scope = FactScope {
         epoch: &cursor.epoch,
         table: "session",
@@ -1057,7 +985,7 @@ fn session_fact(
             .and_then(|data| serde_json::from_str(data).ok())
             .and_then(|raw| known_idle_outcome(&raw, native_costs))
             .unwrap_or(("paused", "opencode_idle_outcome_unknown".into())),
-        _ => return Ok(vec![scope.diagnostic("opencode_latest_role_unknown")]),
+        _ => ("paused", "opencode_latest_role_unknown".into()),
     };
     Ok(vec![scope.record(
         "lifecycle",
@@ -1192,7 +1120,6 @@ pub fn prove_user_prompts(
     check_schema(&db)?;
     let mut live_cursor = cursor.clone();
     if has_digest {
-        bounded_count(&db, "session_message", MAX_SOURCE_ROWS)?;
         live_cursor.message_max = db.query_row(
             "SELECT COALESCE(MAX(rowid),0) FROM session_message",
             [],
@@ -1467,172 +1394,35 @@ fn poll_with_native_costs(
     max_bytes: usize,
     native_costs: bool,
 ) -> Result<Value> {
-    let previous = Cursor::parse(raw_cursor)?;
-    let (epoch, signature) = match fingerprint(path) {
-        Ok(value) => value,
-        Err(error)
-            if previous.is_none()
-                && error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Ok(batch(source_id, raw_cursor, &[]));
-        }
-        Err(_) => return Err(invalid("OpenCode source unavailable")),
-    };
-    // A changed projection must revisit unchanged native rows once. Salt the
-    // sweep signature, keeping cursor layout and event identity compatible in
-    // both directions. An in-progress older sweep still reaches its boundary.
-    let signature = if native_costs {
-        failure_projection_signature(&signature)
-    } else {
-        signature
-    };
-    let replacement = previous.as_ref().is_some_and(|c| c.epoch != epoch);
-    let sweep_finished = previous.as_ref().is_some_and(|c| c.phase == 'd');
-    if sweep_finished
-        && previous.as_ref().is_some_and(|c| {
-            c.signature == signature && !replacement && c.proofs && (!native_costs || c.patches)
-        })
-    {
-        return Ok(batch(source_id, raw_cursor, &[]));
-    }
-    preflight_sidecars(path)?;
-    let db = Connection::open_with_flags(
+    recent::poll(
         path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    db.busy_timeout(std::time::Duration::from_millis(250))?;
-    db.execute_batch("PRAGMA query_only=ON; BEGIN")?;
-    let relationship_columns = check_schema(&db)?;
-    let start_sweep = previous.is_none()
-        || replacement
-        || sweep_finished
-        || previous
-            .as_ref()
-            .is_some_and(|c| !c.proofs || (native_costs && !c.patches));
-    let prior_counts = previous
-        .as_ref()
-        .map(|c| (c.message_count, c.part_count, c.session_count));
-    let lost_prior_identity = if start_sweep {
-        if let Some(prior) = previous.as_ref().filter(|c| !c.legacy && !replacement) {
-            identity_digest(&db, (prior.message_max, prior.part_max, prior.session_max))?
-                != prior.identities
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    let revision = if let Some(previous) = previous.as_ref().filter(|_| start_sweep) {
-        previous
-            .revision
-            .checked_add(1)
-            .filter(|v| *v <= i32::MAX as u32)
-            .ok_or("OpenCode revision exhausted")?
-    } else {
-        previous.as_ref().map_or(0, |c| c.revision)
-    };
-    let mut cursor = if start_sweep {
-        let message_max = db.query_row(
-            "SELECT COALESCE(MAX(rowid),0) FROM session_message",
-            [],
-            |r| r.get(0),
-        )?;
-        let part_max =
-            db.query_row("SELECT COALESCE(MAX(rowid),0) FROM session_part", [], |r| {
-                r.get(0)
-            })?;
-        let session_max =
-            db.query_row("SELECT COALESCE(MAX(rowid),0) FROM session_v2", [], |r| {
-                r.get(0)
-            })?;
-        let message_count = bounded_count(&db, "session_message", MAX_SOURCE_ROWS)?;
-        let part_count = bounded_count(&db, "session_part", MAX_SOURCE_ROWS - message_count)?;
-        let session_count = bounded_count(
-            &db,
-            "session_v2",
-            MAX_SOURCE_ROWS - message_count - part_count,
-        )?;
-        let identities = identity_digest(&db, (message_max, part_max, session_max))?;
-        Cursor {
-            legacy: false,
-            turns: true,
-            proofs: true,
-            patches: native_costs,
-            epoch,
-            signature,
-            identities,
-            revision,
-            phase: 'm',
-            rowid: 0,
-            message_max,
-            part_max,
-            session_max,
-            message_count,
-            part_count,
-            session_count,
-        }
-    } else {
-        previous.clone().ok_or("missing OpenCode cursor")?
-    };
-    let mut records = Vec::new();
-    let mut prompt_proofs = Vec::new();
-    let mut scanned = 0;
-    let loss = start_sweep
-        && (lost_prior_identity
-            || previous.as_ref().is_some_and(|c| c.legacy)
-            || prior_counts.is_some_and(|(m, p, s)| {
-                cursor.message_count < m || cursor.part_count < p || cursor.session_count < s
-            }));
-    if replacement || loss {
-        records.push(diagnostic(
-            &cursor.epoch,
-            "source",
-            "",
-            &cursor.signature,
-            0,
-            "0",
-            "possible_source_gap",
-        ));
-    }
-    while scanned < MAX_SCAN_ROWS
-        && records.len() < max_records
-        && prompt_proofs.len() < MAX_PROMPT_PROOFS
-    {
-        let phase = cursor.phase;
-        // Measure every variable-length source field before transferring it.
-        let next = match phase {
-            'm' => db.query_row("SELECT rowid,seq,time_updated,length(CAST(data AS BLOB)),length(CAST(session_id AS BLOB)),length(CAST(id AS BLOB)),length(CAST(type AS BLOB)) FROM session_message WHERE rowid>?1 AND rowid<=?2 ORDER BY rowid LIMIT 1",
-                params![cursor.rowid,cursor.message_max], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,
-                    r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?))).optional()?,
-            'p' => db.query_row("SELECT rowid,ordinal,time_updated,length(CAST(data AS BLOB)),length(CAST(session_id AS BLOB)),length(CAST(message_id AS BLOB)),length(CAST(type AS BLOB)) FROM session_part WHERE rowid>?1 AND rowid<=?2 ORDER BY rowid LIMIT 1",
-                params![cursor.rowid,cursor.part_max], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,
-                    r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?))).optional()?,
-            's' => db.query_row("SELECT rowid,0,time_updated,0,length(CAST(id AS BLOB)),length(CAST(id AS BLOB)),1 FROM session_v2 WHERE rowid>?1 AND rowid<=?2 ORDER BY rowid LIMIT 1",
-                params![cursor.rowid,cursor.session_max], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,
-                    r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?))).optional()?,
-            _ => return Err(invalid("invalid sweep phase")),
-        };
-        let Some((rowid, seq_or_ordinal, updated, size, session_size, id_size, kind_size)) = next
-        else {
-            cursor.phase = match phase {
-                'm' => 'p',
-                'p' => 's',
-                _ => 'd',
-            };
-            cursor.rowid = 0;
-            if cursor.phase == 'd' {
-                break;
-            }
-            continue;
-        };
-        let time_ns = stamp(updated)?;
-        let malformed_identity = !(1..=256).contains(&session_size)
-            || !(1..=512).contains(&id_size)
-            || !(1..=32).contains(&kind_size);
-        let mut prompt_proof = None;
-        let candidates = if malformed_identity || !(0..=MAX_ROW_BYTES).contains(&size) {
+        source_id,
+        raw_cursor,
+        max_records,
+        max_bytes,
+        native_costs,
+    )
+}
+
+type RowCoordinates = (i64, i64, i64, i64, i64, i64, i64);
+
+fn project_row(
+    db: &Connection,
+    cursor: &Cursor,
+    relationship_columns: &SessionRelationshipColumns,
+    session: &str,
+    phase: char,
+    coordinates: RowCoordinates,
+    native_costs: bool,
+) -> Result<(Vec<Value>, Option<String>)> {
+    let (rowid, seq_or_ordinal, updated, size, session_size, id_size, kind_size) = coordinates;
+    let time_ns = stamp(updated).unwrap_or_else(|_| "0".into());
+    let malformed_identity = !(1..=256).contains(&session_size)
+        || !(1..=512).contains(&id_size)
+        || !(1..=32).contains(&kind_size);
+    let mut prompt_proof = None;
+    let candidates =
+        if malformed_identity || !(0..=MAX_ROW_BYTES).contains(&size) || stamp(updated).is_err() {
             vec![diagnostic(
                 &cursor.epoch,
                 if phase == 'm' {
@@ -1653,17 +1443,13 @@ fn poll_with_native_costs(
                 },
             )]
         } else if phase == 's' {
-            let session: String =
-                db.query_row("SELECT id FROM session_v2 WHERE rowid=?1", [rowid], |r| {
-                    r.get(0)
-                })?;
-            let mut facts = session_fact(&db, &cursor, &session, native_costs)?;
+            let mut facts = session_fact(db, cursor, session, updated, native_costs)?;
             facts.extend(session_relationships(
-                &db,
-                &cursor,
+                db,
+                cursor,
                 rowid,
-                &session,
-                &relationship_columns,
+                session,
+                relationship_columns,
             )?);
             facts
         } else {
@@ -1684,10 +1470,24 @@ fn poll_with_native_costs(
                 updated,
                 data: &data,
             };
+            if serde_json::from_str::<&RawValue>(&data).is_err() || seq_or_ordinal < 0 {
+                return Ok((
+                    vec![diagnostic(
+                        &cursor.epoch,
+                        if phase == 'm' { "message" } else { "part" },
+                        session.as_str(),
+                        &format!("rowid-{rowid}"),
+                        cursor.revision,
+                        &time_ns,
+                        "malformed_opencode_row",
+                    )],
+                    None,
+                ));
+            }
             if phase == 'm' {
                 let facts = message_facts(
-                    &db,
-                    &cursor,
+                    db,
+                    cursor,
                     row,
                     native_costs,
                     relationship_columns.native_parts,
@@ -1709,58 +1509,14 @@ fn poll_with_native_costs(
                 facts
             } else {
                 let turn = if row.kind == "tool" {
-                    part_turn(&db, &cursor, row.session, row.id)?
+                    part_turn(db, cursor, row.session, row.id)?
                 } else {
                     None
                 };
-                part_facts(&cursor, row, turn.as_deref())?
+                part_facts(cursor, row, turn.as_deref())?
             }
         };
-        if candidates.len() > max_records - records.len() {
-            if records.is_empty() {
-                return Err(invalid("OpenCode row exceeds record budget"));
-            }
-            break;
-        }
-        let next_cursor = Cursor {
-            rowid,
-            ..cursor.clone()
-        };
-        let before = records.len();
-        records.extend(candidates);
-        let adds_proof = prompt_proof.is_some();
-        prompt_proofs.extend(prompt_proof);
-        let encoded = serde_json::to_vec(&batch(
-            source_id,
-            &next_cursor.encode(&prompt_proofs),
-            &records,
-        ))?;
-        if encoded.len() > max_bytes || structural_tokens(&encoded) > MAX_STRUCTURAL_TOKENS {
-            records.truncate(before);
-            if adds_proof {
-                prompt_proofs.pop();
-            }
-            if before == 0 {
-                return Err(invalid("OpenCode row exceeds batch budget"));
-            }
-            break;
-        }
-        cursor = next_cursor;
-        scanned += 1;
-    }
-    db.execute_batch("COMMIT")?;
-    // The cursor pins a finite sweep. A concurrent writer changes the next
-    // sweep's signature; it never rewinds this one or starves later rows.
-    if fingerprint(path)?.0 != cursor.epoch {
-        return Err(invalid("OpenCode database path changed during poll"));
-    }
-    let cursor = cursor.encode(&prompt_proofs);
-    let response = batch(source_id, &cursor, &records);
-    let encoded = serde_json::to_vec(&response)?;
-    if encoded.len() > max_bytes || structural_tokens(&encoded) > MAX_STRUCTURAL_TOKENS {
-        return Err(invalid("OpenCode batch budget exceeded"));
-    }
-    Ok(response)
+    Ok((candidates, prompt_proof))
 }
 
 #[cfg(test)]
@@ -2062,12 +1818,24 @@ mod tests {
                   \"hash\":\"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0\"}');",
         )
         .unwrap();
+        db.execute("UPDATE session_v2 SET time_updated=?1", [fixture_now()])
+            .unwrap();
+    }
+
+    fn fixture_now() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
     }
 
     #[test]
     fn settled_oc5_failure_is_enriched_on_replay() {
-        let directory =
-            std::env::temp_dir().join(format!("agenturm-failure-replay-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!(
+            "agenturm-failure-replay-{}-{}",
+            std::process::id(),
+            fixture_now()
+        ));
         fs::create_dir(&directory).unwrap();
         let path = directory.join("source.db");
         fixture_database(&path);
@@ -2079,12 +1847,11 @@ mod tests {
                 [idle.to_string()],
             )
             .unwrap();
-        let page = poll(&path, "fixture.source", "", 256, 1024 * 1024).unwrap();
-        let mut prior = Cursor::parse(page["cursor"].as_str().unwrap())
-            .unwrap()
-            .unwrap();
-        prior.signature = fingerprint(&path).unwrap().1;
-        let old = prior.encode(&[]);
+        let (epoch, signature) = fingerprint(&path).unwrap();
+        let old = format!(
+            "oc5:{epoch}:{signature}:{}:0:m:1000:1000:0:1:1000:0:1",
+            "0".repeat(64)
+        );
         let replay = poll(&path, "fixture.source", &old, 256, 1024 * 1024).unwrap();
         let failures = replay["records"]
             .as_array()
@@ -2120,7 +1887,7 @@ mod tests {
                 .iter()
                 .all(|record| record["kind"] != "file_change")
         );
-        assert!(legacy["cursor"].as_str().unwrap().starts_with("oc4:"));
+        assert!(legacy["cursor"].as_str().unwrap().starts_with("oc6:"));
         // Upgrading a settled old cursor must sweep even with no source write.
         let upgraded = poll(
             &path,
@@ -2130,7 +1897,7 @@ mod tests {
             1024 * 1024,
         )
         .unwrap();
-        assert!(upgraded["cursor"].as_str().unwrap().starts_with("oc5:"));
+        assert!(upgraded["cursor"].as_str().unwrap().starts_with("oc6:"));
         assert!(
             upgraded["records"]
                 .as_array()
@@ -2189,6 +1956,8 @@ mod tests {
             [r#"{"type":"patch","files":["/fixture/rewritten.rs","/fixture/private-b.rs"],"hash":"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"}"#],
         )
         .unwrap();
+        db.execute("UPDATE session_v2 SET time_updated=time_updated+1", [])
+            .unwrap();
         drop(db);
         assert!(prove_patch_part(&path, batch["cursor"].as_str().unwrap(), &evidence).is_err());
         let corrected = poll(

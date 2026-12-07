@@ -251,7 +251,9 @@ pub(super) fn record_receipt_proof(
         .strip_prefix("oc4:")
         .or_else(|| cursor.strip_prefix("oc5:"))
     {
-        sqlite_receipt_proof(native)
+        sqlite_receipt_proof(native, 12)
+    } else if let Some(native) = cursor.strip_prefix("oc6:") {
+        sqlite_receipt_proof(native, 4)
     } else {
         None
     };
@@ -280,8 +282,8 @@ fn jsonl_receipt_proof(native: &str) -> Option<String> {
     Some(format!("v2:{}:", fields[..6].join(":")))
 }
 
-fn sqlite_receipt_proof(native: &str) -> Option<String> {
-    let fields: Vec<_> = native.split(':').skip(12).collect();
+fn sqlite_receipt_proof(native: &str, skip: usize) -> Option<String> {
+    let fields: Vec<_> = native.split(':').skip(skip).collect();
     if !(1..=6).contains(&fields.len()) || fields.iter().any(|value| !valid_digest(value)) {
         return None;
     }
@@ -568,7 +570,7 @@ impl Store {
                    AND o.session_id = ?4 AND o.operation_id = ?5
                    AND o.scope = 'session' AND o.worker_id IS NULL AND o.turn_id IS NOT NULL
                    AND (?6 IS NULL OR o.turn_id = ?6)
-                   AND ((?8 AND state.cursor GLOB 'oc5:*') OR (NOT ?8 AND (proof.cursor GLOB 'v2:*' OR (state.cursor GLOB 'v2:*' AND o.request_id = (
+                   AND ((?8 AND (state.cursor GLOB 'oc5:*' OR state.cursor GLOB 'oc6:*:p:*')) OR (NOT ?8 AND (proof.cursor GLOB 'v2:*' OR (state.cursor GLOB 'v2:*' AND o.request_id = (
                        SELECT newest.request_id FROM agenturm_history_batches AS newest
                        JOIN agenturm_ingest_receipts AS receipt USING (request_id)
                        WHERE receipt.source_id = o.source_id ORDER BY newest.sequence DESC LIMIT 1

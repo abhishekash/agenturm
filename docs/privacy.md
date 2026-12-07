@@ -69,7 +69,7 @@ overwritten. You control whether and where they are shared.
 
 ## Network and retention
 
-The receiver binds to `127.0.0.1` by default. Do not expose it to a network without authentication and a protected TLS/reverse-proxy path. New managed stores default to 14-day retention; existing explicit stores require an opt-in policy. Host/Origin validation applies even with explicit `--no-auth`. The local token is not a sandbox against other processes running as the same OS user. See [receiver setup](receiver.md).
+The receiver binds to `127.0.0.1` by default. Do not expose it to a network without authentication and a protected TLS/reverse-proxy path. Managed collection retains evidence indefinitely and reads native sources without modifying them. Host/Origin validation applies even with explicit `--no-auth`. The local token is not a sandbox against other processes running as the same OS user. See [receiver setup](receiver.md).
 
 Retention performs logical deletion, not guaranteed secure erasure. Deleted
 content may remain in SQLite free pages, journals, filesystem snapshots, or

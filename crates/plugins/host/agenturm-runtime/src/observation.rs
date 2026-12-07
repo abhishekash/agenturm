@@ -5,8 +5,8 @@ use crate::{
     validate_cursor,
 };
 use agenturm_kernel::{
-    ObservationIdentity, ObservationKind, ObservationScope, PreparedSourceBatch, RawObservation,
-    is_anchored_pull_request, is_anchored_worker_launch, is_anchored_worker_spawn,
+    BackfillState, ObservationIdentity, ObservationKind, ObservationScope, PreparedSourceBatch,
+    RawObservation, is_anchored_pull_request, is_anchored_worker_launch, is_anchored_worker_spawn,
     is_file_edit_operation, is_lifecycle_state, is_mcp_operation, is_safe_diagnostic_code,
     is_session_relationship, is_valid_mcp_metadata,
 };
@@ -38,6 +38,21 @@ pub(super) fn parse_source_batch(
         return Err(RuntimeError::new("source batch envelope mismatch"));
     }
     validate_cursor(&batch.cursor)?;
+    if batch.backfill.is_some_and(|job| {
+        job.selected_sessions > 10
+            || !matches!(
+                job.state,
+                BackfillState::Idle
+                    | BackfillState::Running
+                    | BackfillState::Completed
+                    | BackfillState::Paused
+            )
+            || (job.state == BackfillState::Running
+                && (job.phase.is_none() || job.selected_sessions == 0))
+            || (job.state != BackfillState::Running && job.phase.is_some())
+    }) {
+        return Err(RuntimeError::new("source backfill progress is invalid"));
+    }
     let mut observations = Vec::with_capacity(batch.records.len());
     let mut skipped_unprojected_facts = 0;
     for record in batch.records {
@@ -50,6 +65,7 @@ pub(super) fn parse_source_batch(
         next_cursor: batch.cursor,
         observations,
         skipped_unprojected_facts,
+        backfill: batch.backfill,
     })
 }
 
@@ -651,6 +667,7 @@ mod tests {
                     next_cursor: "next".into(),
                     observations: vec![self.1.clone()],
                     skipped_unprojected_facts: 0,
+                    backfill: None,
                 })
             }
             fn ack(&mut self, _: &str) -> std::result::Result<(), String> {

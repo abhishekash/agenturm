@@ -11,8 +11,11 @@ use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-pub(crate) const MAX_SESSIONS_PER_HARNESS: usize = super::MAX_CONFIGURED_SOURCES / 2;
-pub(crate) const DEFAULT_SESSIONS_PER_HARNESS: usize = 4;
+pub(crate) const MAX_SESSIONS_PER_HARNESS: usize =
+    agenturm_protocol::observation::BACKFILL_SESSION_LIMIT;
+pub(crate) const DEFAULT_SESSIONS_PER_HARNESS: usize =
+    agenturm_protocol::observation::BACKFILL_SESSION_LIMIT;
+pub(crate) const BACKFILL_WINDOW: Duration = agenturm_protocol::observation::BACKFILL_MAX_AGE;
 pub(crate) const PI_PLUGIN_ID: &str = "example.rust-pi-harness";
 pub(crate) const CLAUDE_PLUGIN_ID: &str = "example.rust-claude-harness";
 pub(crate) const KIRO_PLUGIN_ID: &str = "example.rust-kiro-harness";
@@ -106,6 +109,8 @@ pub(crate) struct DiscoveryCoverage {
     pub(crate) open_selected: usize,
     pub(crate) open_found: usize,
     pub(crate) excluded_reviews: usize,
+    pub(crate) outside_window: usize,
+    pub(crate) outside_cap: usize,
     pub(crate) selected_reviews: usize,
     pub(crate) scan_partial: bool,
     pub(crate) handles_partial: bool,
@@ -121,7 +126,13 @@ impl DiscoveryCoverage {
         };
         let mut text = format!("{state}: {}/{} selected", self.selected, self.eligible);
         if omitted > 0 {
-            text.push_str(&format!(" · {omitted} queued"));
+            text.push_str(&format!(" · {omitted} omitted"));
+        }
+        if self.outside_window > 0 || self.outside_cap > 0 {
+            text.push_str(&format!(
+                " · {} outside 48 hours · {} outside session cap",
+                self.outside_window, self.outside_cap
+            ));
         }
         if self.open_found > 0 {
             text.push_str(&format!(
@@ -516,6 +527,41 @@ impl FollowDiscovery {
             .flatten()
     }
 
+    pub(crate) fn allows_native_transcript(
+        &self,
+        plugin: &str,
+        path: &Path,
+    ) -> Result<bool, String> {
+        let Ok(path) = path.canonicalize() else {
+            // Let the adapter report an unavailable source using its own contract.
+            return Ok(true);
+        };
+        let Some((namespace, _, root, shape)) =
+            self.targets().into_iter().find(|(_, id, root, shape)| {
+                *id == plugin
+                    && *shape != SourceShape::SqliteFile
+                    && root.canonicalize().is_ok_and(|root| path.starts_with(root))
+            })
+        else {
+            return Ok(true);
+        };
+        let mut coverage = DiscoveryCoverage::default();
+        let candidates = TranscriptScan {
+            harness: namespace,
+            shape,
+            open: &Default::default(),
+            reviews: &Default::default(),
+            next_reviews: &mut BTreeMap::new(),
+            coverage: &mut coverage,
+        }
+        .files(root)?;
+        Ok(
+            recent_transcripts(candidates, DEFAULT_SESSIONS_PER_HARNESS, &mut coverage)
+                .iter()
+                .any(|candidate| candidate.path == path),
+        )
+    }
+
     pub(crate) fn sources(&self) -> Result<Vec<super::CollectionSourceInput>, String> {
         self.select(
             &mut FollowSchedule::default(),
@@ -586,10 +632,16 @@ impl FollowDiscovery {
                 next_reviews: &mut next_reviews,
                 coverage: &mut coverage,
             };
-            for candidate in scan
+            let candidates = scan
                 .files(root)
-                .map_err(|error| format!("scan {kind} sessions failed: {error}"))?
-            {
+                .map_err(|error| format!("scan {kind} sessions failed: {error}"))?;
+            for candidate in candidates {
+                if next_reviews
+                    .get(&candidate.path)
+                    .is_some_and(|stamp| stamp.review)
+                {
+                    continue;
+                }
                 let entry = source_entry(kind, plugin, &candidate.path)?;
                 if wanted.contains(&entry.source_id) {
                     sources.push(AuthorizedSource {
@@ -653,6 +705,11 @@ impl FollowDiscovery {
             }
             .map_err(|error| format!("scan {kind} sessions failed: {error}"))?;
             let mut candidates = candidates;
+            if shape != SourceShape::SqliteFile {
+                candidates =
+                    recent_transcripts(candidates, self.sessions_per_harness, &mut coverage);
+            }
+
             for candidate in &mut candidates {
                 if let Some(stamp) = candidate.stamp.take() {
                     if schedule
@@ -677,6 +734,11 @@ impl FollowDiscovery {
                 key(left).cmp(&key(right)).then(left.path.cmp(&right.path))
             });
             available.extend(candidates.iter().map(|candidate| candidate.path.clone()));
+            candidates.retain(|candidate| {
+                !next_reviews
+                    .get(&candidate.path)
+                    .is_some_and(|stamp| stamp.review)
+            });
             let (opened, historical): (Vec<_>, Vec<_>) =
                 candidates.into_iter().partition(|candidate| candidate.open);
             let (mut updated, historical): (Vec<_>, Vec<_>) = historical
@@ -717,6 +779,9 @@ impl FollowDiscovery {
             )
         });
         for (path, _) in review_paths.into_iter().take(2) {
+            if !available.contains(path) {
+                continue;
+            }
             let Some((namespace, plugin, _, _)) =
                 self.targets().into_iter().find(|(_, _, root, shape)| {
                     *shape == SourceShape::CodexJsonlTree && path.starts_with(root)
@@ -749,6 +814,27 @@ impl FollowDiscovery {
         schedule.reviews = next_reviews;
         Ok((sources, coverage))
     }
+}
+
+fn recent_transcripts(
+    mut candidates: Vec<Candidate>,
+    requested: usize,
+    coverage: &mut DiscoveryCoverage,
+) -> Vec<Candidate> {
+    let cutoff = SystemTime::now() - BACKFILL_WINDOW;
+    let before = candidates.len();
+    candidates.retain(|candidate| candidate.modified >= cutoff);
+    coverage.outside_window += before - candidates.len();
+    candidates.sort_unstable_by(|left, right| {
+        right
+            .modified
+            .cmp(&left.modified)
+            .then(left.path.cmp(&right.path))
+    });
+    let cap = requested.min(DEFAULT_SESSIONS_PER_HARNESS);
+    coverage.outside_cap += candidates.len().saturating_sub(cap);
+    candidates.truncate(cap);
+    candidates
 }
 
 fn allocate(
@@ -924,7 +1010,6 @@ impl TranscriptScan<'_> {
                 )
             {
                 self.coverage.excluded_reviews += 1;
-                continue;
             }
             self.coverage.eligible += 1;
             candidates.push(Candidate {
@@ -1239,6 +1324,7 @@ mod tests {
         let root = directory.join("sessions");
         let nested = root.join("2026/11");
         fs::create_dir_all(&nested).unwrap();
+        let base = SystemTime::now() - Duration::from_secs(60);
         for (file, seconds) in [
             (root.join("older.jsonl"), 1),
             (nested.join("recent.jsonl"), 2),
@@ -1247,10 +1333,7 @@ mod tests {
         ] {
             File::create(file)
                 .unwrap()
-                .set_times(
-                    FileTimes::new()
-                        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)),
-                )
+                .set_times(FileTimes::new().set_modified(base + Duration::from_secs(seconds)))
                 .unwrap();
         }
         #[cfg(unix)]
@@ -1294,168 +1377,82 @@ mod tests {
         assert!(agenturm_kernel::ExtensionId::parse(&first.source_id).is_ok());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn changed_transcripts_use_available_slots_before_historical_rotation() {
+    fn follow_selects_the_same_ten_and_reports_omitted_candidates() {
         let directory =
-            env::temp_dir().join(format!("agenturm-discover-changes-{}", std::process::id()));
-        let pi = directory.join("pi");
-        fs::create_dir_all(&pi).unwrap();
-        let paths = (0..16)
-            .map(|slot| {
-                let path = pi.join(format!("{slot:02}.jsonl"));
-                fs::write(&path, "{}\n").unwrap();
-                path
-            })
-            .collect::<BTreeSet<_>>();
+            env::temp_dir().join(format!("agenturm-discover-cap-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let now = SystemTime::now();
+        for index in 0..13 {
+            File::create(directory.join(format!("{index:02}.jsonl")))
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(if index == 12 {
+                    now - BACKFILL_WINDOW - Duration::from_secs(1)
+                } else {
+                    now
+                }))
+                .unwrap();
+        }
         let selection = FollowDiscovery {
             targets: vec![],
-            codex_root: directory.join("codex"),
-            pi_root: pi,
+            codex_root: directory.join("absent"),
+            pi_root: directory.clone(),
             claude_root: None,
             kiro_root: None,
             opencode_db: None,
-            sessions_per_harness: 4,
+            sessions_per_harness: MAX_SESSIONS_PER_HARNESS,
         };
         let mut schedule = FollowSchedule::default();
-        let open = Default::default();
-        assert_eq!(
-            selection.select(&mut schedule, &open, 16).unwrap().0.len(),
-            4
-        );
-        for path in &paths {
-            fs::write(path, "{}\n{}\n").unwrap();
-        }
-        let mut changed = BTreeSet::new();
         for _ in 0..2 {
-            let (selected, _) = selection.select(&mut schedule, &open, 8).unwrap();
-            assert_eq!(selected.len(), 8);
-            changed.extend(selected.into_iter().map(|source| source.source_root));
+            let (sources, coverage) = selection.follow_sources(&mut schedule, 16).unwrap();
+            let names = sources
+                .into_iter()
+                .map(|source| {
+                    source
+                        .source_root
+                        .file_stem()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap()
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(names, (0..10).collect());
+            assert_eq!(coverage.outside_window, 1);
+            assert_eq!(coverage.outside_cap, 2);
         }
-        assert_eq!(
-            changed, paths,
-            "queued changes must survive a discovery pass"
-        );
-        assert_eq!(
-            selection.select(&mut schedule, &open, 16).unwrap().0.len(),
-            4
-        );
         fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
-    fn follow_keeps_old_open_sessions_and_rotates_around_review_files_and_capacity() {
+    fn old_open_transcripts_do_not_displace_recent_sessions() {
         let directory =
-            env::temp_dir().join(format!("agenturm-discover-rotation-{}", std::process::id()));
-        let codex = directory.join("codex/sessions");
-        let pi = directory.join("pi");
-        fs::create_dir_all(&codex).unwrap();
-        fs::create_dir(&pi).unwrap();
-        let writer = |root: &Path, name: String, seconds, head: &str| {
-            let path = root.join(name);
-            fs::write(&path, format!("{head}\n")).unwrap();
-            File::open(&path)
-                .unwrap()
-                .set_times(
-                    FileTimes::new()
-                        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)),
-                )
-                .unwrap();
-            path
-        };
-        let regular = r#"{"type":"session_meta","payload":{"source":"cli"}}"#;
-        let idle = (0..7)
-            .map(|n| writer(&codex, format!("idle-{n}.jsonl"), n + 1, regular))
-            .collect::<Vec<_>>();
-        let history = (0..6).map(|n| writer(&codex, format!("history-{n}.jsonl"), n + 20,
-            r#"{"type":"session_meta","payload":{"source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}}}}"#)).collect::<Vec<_>>();
-        let review = writer(
-            &codex,
-            "newest-review.jsonl".into(),
-            100,
-            r#"{"type":"session_meta","payload":{"source":{"subagent":{"other":"guardian"}}}}"#,
-        );
-        let mut open_files = idle.clone();
-        open_files.push(review.clone());
-        let open = open_transcripts::OpenTranscripts::from_files("codex", &open_files);
+            env::temp_dir().join(format!("agenturm-discover-open-age-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let old = directory.join("old.jsonl");
+        File::create(&old)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .unwrap();
+        let recent = directory.join("recent.jsonl");
+        File::create(&recent).unwrap();
+        let open = open_transcripts::OpenTranscripts::from_files("pi", &[old]);
         let selection = FollowDiscovery {
             targets: vec![],
-            codex_root: codex.clone(),
-            pi_root: pi.clone(),
+            codex_root: directory.join("absent"),
+            pi_root: directory.clone(),
             claude_root: None,
             kiro_root: None,
             opencode_db: None,
-            sessions_per_harness: 4,
+            sessions_per_harness: DEFAULT_SESSIONS_PER_HARNESS,
         };
-        let mut scheduler = FollowSchedule::default();
-        let mut visited = BTreeSet::new();
-        for _ in 0..2 {
-            let (batch, coverage) = selection.select(&mut scheduler, &open, 10).unwrap();
-            let paths = batch
-                .into_iter()
-                .map(|source| source.source_root)
-                .collect::<BTreeSet<_>>();
-            assert!(idle.iter().all(|path| paths.contains(path)));
-            assert_eq!(coverage.eligible, 13);
-            assert_eq!(coverage.open_selected, 7);
-            assert_eq!(coverage.open_found, 7);
-            assert_eq!(coverage.excluded_reviews, 1);
-            assert_eq!(coverage.selected_reviews, 1);
-            assert!(paths.contains(&review));
-            assert_eq!(coverage.selected, 10);
-            assert!(coverage.notice().contains("3 queued"));
-            visited.extend(paths);
-        }
-        assert!(history.iter().all(|path| visited.contains(path)));
-
-        // When only one catch-up slot remains, another harness still gets a turn.
-        let pi_member = writer(
-            &pi,
-            "pi.jsonl".into(),
-            150,
-            r#"{"type":"session","id":"p"}"#,
-        );
-        let history_batches = (0..2)
-            .flat_map(|_| selection.select(&mut scheduler, &open, 8).unwrap().0)
-            .filter(|source| {
-                !idle.contains(&source.source_root)
-                    && !source.source_id.starts_with("review.codex.")
-            })
-            .map(|source| source.source_root)
-            .collect::<Vec<_>>();
-        assert_eq!(history_batches.len(), 2);
-        assert!(history_batches.contains(&pi_member));
-        assert!(history_batches.iter().any(|path| history.contains(path)));
-
-        // A newly open member competes fairly even when open handles exhaust capacity.
-        let newcomer = writer(&codex, "newcomer.jsonl".into(), 200, regular);
-        open_files.push(newcomer.clone());
-        let open = open_transcripts::OpenTranscripts::from_files("codex", &open_files);
-        let mut seen_open = BTreeSet::new();
-        for _ in 0..2 {
-            let (batch, coverage) = selection.select(&mut scheduler, &open, 4).unwrap();
-            assert_eq!(coverage.open_found, 8);
-            assert_eq!(coverage.open_selected, 4);
-            assert_eq!(coverage.selected, 4);
-            assert!(coverage.notice().contains("4/8 open handles"));
-            seen_open.extend(
-                batch
-                    .into_iter()
-                    .filter(|source| !source.source_id.starts_with("review.codex."))
-                    .map(|source| source.source_root),
-            );
-        }
-        assert_eq!(seen_open.len(), 8);
-        assert!(seen_open.contains(&newcomer));
-        let (after_restart, _) = selection
+        let (sources, coverage) = selection
             .select(&mut FollowSchedule::default(), &open, 10)
             .unwrap();
-        assert!(
-            after_restart
-                .iter()
-                .any(|source| source.source_root == newcomer)
-        );
-        assert_eq!(selection.codex_home(), Some(directory.join("codex")));
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].source_root, recent);
+        assert_eq!(coverage.outside_window, 1);
         fs::remove_dir_all(directory).unwrap();
     }
 }

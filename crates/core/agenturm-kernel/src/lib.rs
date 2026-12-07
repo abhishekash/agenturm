@@ -322,11 +322,12 @@ pub use agenturm_protocol::host::{
 pub use agenturm_protocol::metric;
 pub use agenturm_protocol::metric::{MetricDescriptor, MetricPoint, is_metric_source};
 pub use agenturm_protocol::observation::{
-    FileChange, FileEdit, McpMethod, NANOCREDITS_PER_CREDIT, NANOUNITS_PER_CURRENCY_UNIT,
-    NativeCostBasis, RelationshipKind, ReportedCost, SpanTokenUsage, TraceProgress, TraceSpan,
-    TraceSpanIdentity, TraceStatus, WorkerLaunch, WorkerSpawn, claude_file_edit_summary,
-    is_github_pull_request, is_valid_mcp_metadata, mcp_tool_labels, opencode_patch_change,
-    parse_currency_nanounits, pi_file_change,
+    BackfillPhase, BackfillProgress, BackfillState, FileChange, FileEdit, McpMethod,
+    NANOCREDITS_PER_CREDIT, NANOUNITS_PER_CURRENCY_UNIT, NativeCostBasis, RelationshipKind,
+    ReportedCost, SpanTokenUsage, TraceProgress, TraceSpan, TraceSpanIdentity, TraceStatus,
+    WorkerLaunch, WorkerSpawn, claude_file_edit_summary, is_github_pull_request,
+    is_valid_mcp_metadata, mcp_tool_labels, opencode_patch_change, parse_currency_nanounits,
+    pi_file_change,
 };
 
 pub fn is_mcp_operation(identity: &ObservationIdentity) -> bool {
@@ -502,6 +503,7 @@ pub struct PreparedSourceBatch {
     pub next_cursor: String,
     pub observations: Vec<RawObservation>,
     pub skipped_unprojected_facts: usize,
+    pub backfill: Option<BackfillProgress>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -736,6 +738,7 @@ pub struct Snapshot {
     pub metrics: BTreeMap<ExtensionId, Vec<MetricRow>>,
     pub panes: BTreeMap<ExtensionId, PaneModel>,
     pub admissions: BTreeMap<ExtensionId, AdmissionStatus>,
+    pub backfill: BTreeMap<ExtensionId, BackfillProgress>,
     pub observations_truncated: bool,
     pub history_snapshot_id: ReadSnapshot,
     pub failures: Vec<ExtensionFailure>,
@@ -746,6 +749,7 @@ pub struct Kernel {
     plugins: BTreeSet<ExtensionId>,
     harnesses: BTreeMap<ExtensionId, Box<dyn Harness>>,
     sources: BTreeMap<ExtensionId, Box<dyn SourceAdapter>>,
+    paused_sources: BTreeSet<ExtensionId>,
     capabilities: BTreeMap<ExtensionId, Box<dyn Capability>>,
     observation_extensions: BTreeMap<ExtensionId, Box<dyn ObservationExtension>>,
     ui_contributions: BTreeMap<ExtensionId, Box<dyn UiContribution>>,
@@ -1191,8 +1195,22 @@ impl Kernel {
         }
     }
 
+    pub fn pause_source(&mut self, source: ExtensionId) {
+        self.paused_sources.insert(source);
+    }
+
     fn admit_sources(&mut self, snapshot: &mut Snapshot, store: &mut impl ObservationStore) {
         for (id, source) in &mut self.sources {
+            if self.paused_sources.contains(id) {
+                snapshot.backfill.insert(
+                    id.clone(),
+                    BackfillProgress {
+                        state: BackfillState::Cancelled,
+                        ..BackfillProgress::default()
+                    },
+                );
+                continue;
+            }
             let expected_cursor = match store.source_cursor(id.as_str()) {
                 Ok(cursor) => cursor,
                 Err(message) => {
@@ -1329,6 +1347,9 @@ impl Kernel {
                         false
                     }
                 };
+            if let Some(progress) = prepared.backfill {
+                snapshot.backfill.insert(id.clone(), progress);
+            }
             snapshot.admissions.insert(
                 id.clone(),
                 AdmissionStatus {
@@ -2059,6 +2080,7 @@ mod tests {
             next_cursor: "cursor-1".into(),
             observations: vec![activity(batch_event)],
             skipped_unprojected_facts: 0,
+            backfill: None,
         }
     }
 

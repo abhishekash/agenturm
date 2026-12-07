@@ -6,7 +6,9 @@ use crate::workbench::investigation::{Investigation, InvestigationInput};
 use crate::workbench::{PromptKind, PromptReceiver, WorkInput, Workbench, prompt_channel};
 use agenturm_kernel::session_scope::SessionTimeScope as TimeScope;
 use agenturm_kernel::workflow_notifications::WorkflowNotificationAuthority;
-use agenturm_kernel::{ReadSnapshot, RelationshipKind};
+use agenturm_kernel::{
+    BackfillPhase, BackfillProgress, BackfillState, ReadSnapshot, RelationshipKind,
+};
 use ratatui::buffer::CellWidth;
 use ratatui::widgets::{Row, Table, TableState};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -1307,6 +1309,8 @@ struct Workspace {
     help: help::Help,
     pointer: navigation::Pointer,
     theme_request: bool,
+    backfill: Option<BackfillProgress>,
+    cancel_backfill: bool,
     tracing_available: bool,
     tracing_request: bool,
     pending_task_search: bool,
@@ -1351,6 +1355,8 @@ impl Workspace {
             help: help::Help::default(),
             pointer: navigation::Pointer::default(),
             theme_request: false,
+            backfill: None,
+            cancel_backfill: false,
             tracing_available: false,
             tracing_request: false,
             pending_task_search: false,
@@ -3230,6 +3236,23 @@ impl Workspace {
         sender: &mpsc::Sender<WorkspaceRequest>,
         key: event::KeyEvent,
     ) -> bool {
+        if keymap::plain(key) == Some(KeyCode::Char('C'))
+            && self.history.last().is_some_and(|view| {
+                matches!(
+                    view.selection,
+                    HistorySelection::All(WorkspaceView::Activity)
+                )
+            })
+            && !self.help.is_open()
+            && !self.palette.is_open()
+            && self.focus() == keymap::Focus::HistoryTable
+            && self
+                .backfill
+                .is_some_and(|progress| progress.state == BackfillState::Running)
+        {
+            self.cancel_backfill = true;
+            return false;
+        }
         if keymap::interrupt(key) {
             if self.focus().prompt_reader() || self.help.is_open() || self.palette.is_open() {
                 return true;
@@ -4577,6 +4600,9 @@ impl Workspace {
         };
         let mut sections = keymap::help_sections(context);
         let mut current = Vec::new();
+        if self.backfill.is_some() {
+            current.push("Activity shows recent backfill. Each runtime can backfill its latest 10 sessions updated within 48 hours. C cancels a running backfill from the Activity table. History keeps previously collected evidence indefinitely.".into());
+        }
         if context == keymap::Context::CommandCenter {
             current.push("Today means updated on the local calendar date. Older open requests remain in History → Attention and Home. O History removes only the time limit.".into());
             current.push("Chip counts keep the other filters and include folded rows on this page. Tab / Shift+Tab cycles all six states; Y selects To review. E toggles errors. Esc clears a finished search; a resets all roster filters.".into());
@@ -5620,7 +5646,7 @@ pub fn run_workspace_with_roster_signal(
         stop,
         roster_changed,
         WorkspaceSource::Live,
-        None,
+        WorkspaceControls::default(),
     )
 }
 
@@ -5663,8 +5689,20 @@ pub fn run_workspace_with_readers(
         stop,
         roster_changed,
         source,
-        None,
+        WorkspaceControls::default(),
     )
+}
+
+#[derive(Default)]
+pub struct WorkspaceControls<'a> {
+    pub tracing: Option<Box<dyn crate::tracing_setup::Setup>>,
+    pub backfill: Option<Box<dyn Fn(bool) -> BackfillProgress + Send + 'a>>,
+}
+
+#[derive(Default)]
+struct BackfillDisplay {
+    progress: Mutex<BackfillProgress>,
+    cancel: AtomicBool,
 }
 
 pub fn run_workspace_with_tracing(
@@ -5679,7 +5717,7 @@ pub fn run_workspace_with_tracing(
     stop: Arc<AtomicBool>,
     roster_changed: Option<Arc<RosterWakeSignal>>,
     source: WorkspaceSource,
-    setup: Option<Box<dyn crate::tracing_setup::Setup>>,
+    controls: WorkspaceControls<'_>,
 ) -> io::Result<()> {
     run_workspace_internal(
         load,
@@ -5687,7 +5725,7 @@ pub fn run_workspace_with_tracing(
         stop,
         roster_changed,
         source,
-        setup,
+        controls,
     )
 }
 
@@ -5697,7 +5735,7 @@ fn run_workspace_internal(
     stop: Arc<AtomicBool>,
     roster_changed: Option<Arc<RosterWakeSignal>>,
     source: WorkspaceSource,
-    setup: Option<Box<dyn crate::tracing_setup::Setup>>,
+    controls: WorkspaceControls<'_>,
 ) -> io::Result<()> {
     // Timing is opt-in and never writes over the terminal's alternate screen.
     let timings = std::env::var_os("AGENTURM_TIMINGS").is_some()
@@ -5723,13 +5761,30 @@ fn run_workspace_internal(
             foreground: reader::Reader::spawn(scope, read),
             refresh: reader::Reader::spawn_progressive(scope, refresh),
         });
+        let backfill = controls.backfill.map(|read| {
+            let display = Arc::new(BackfillDisplay::default());
+            let worker = Arc::clone(&display);
+            let stop = Arc::clone(&stop);
+            scope.spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let progress = read(worker.cancel.swap(false, Ordering::AcqRel));
+                    if let Ok(mut current) = worker.progress.lock() {
+                        *current = progress;
+                    }
+                    std::thread::park_timeout(Duration::from_millis(250));
+                }
+            });
+            display
+        });
         let stop_on_exit = StopWorkspaceLoader(&stop);
         let terminal_result = ratatui::run(|terminal| {
             let _mouse = navigation::MouseCapture::start()?;
             let mut workspace = Workspace::new();
             workspace.source = source;
-            workspace.tracing_available = setup.is_some();
-            let mut tracing = setup.map(|s| crate::tracing_setup::Picker::start(scope, s));
+            workspace.tracing_available = controls.tracing.is_some();
+            let mut tracing = controls
+                .tracing
+                .map(|s| crate::tracing_setup::Picker::start(scope, s));
             workspace.readers = readers;
             workspace.include_reviews = include_reviews;
             let mut appearance = theme::Picker::new();
@@ -5738,6 +5793,22 @@ fn run_workspace_internal(
             let mut result_poll = idle_poll;
             loop {
                 let mut roster_wake_render_at = None;
+                if let Some(display) = &backfill {
+                    if std::mem::take(&mut workspace.cancel_backfill) {
+                        display.cancel.store(true, Ordering::Release);
+                    }
+                    let progress = display.progress.try_lock().ok().map(|value| *value);
+                    if let Some(progress) =
+                        progress.filter(|progress| Some(*progress) != workspace.backfill)
+                    {
+                        workspace.backfill = Some(progress);
+                        dirty = true;
+                    }
+                }
+                workspace.pointer.backfilling = workspace
+                    .backfill
+                    .is_some_and(|job| job.state == BackfillState::Running);
+
                 if let Some(t) = tracing.as_mut() {
                     if std::mem::take(&mut workspace.tracing_request) {
                         t.open();
@@ -6113,6 +6184,39 @@ fn draw_workspace(frame: &mut Frame, workspace: &mut Workspace) {
     }
 }
 
+fn draw_backfill(frame: &mut Frame, area: Rect, progress: BackfillProgress) {
+    let state = match progress.state {
+        BackfillState::Idle => "Idle",
+        BackfillState::Running => "Running",
+        BackfillState::Paused => "Paused",
+        BackfillState::Failed => "Failed",
+        BackfillState::Cancelling => "Cancelling",
+        BackfillState::Cancelled => "Cancelled",
+        BackfillState::Completed => "Completed",
+    };
+    let phase = match progress.phase {
+        Some(BackfillPhase::Sessions) => " · Sessions",
+        Some(BackfillPhase::Messages) => " · Messages",
+        Some(BackfillPhase::Parts) => " · Parts",
+        Some(BackfillPhase::Transcript) => " · Transcript",
+        None => "",
+    };
+    let action = if progress.state == BackfillState::Running {
+        " · C Cancel backfill"
+    } else {
+        ""
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(format!("Backfilling recent sessions · {state}{phase}")),
+            Line::from("Latest 10 sessions per runtime updated within 48 hours"),
+            Line::from(format!("Existing history is retained{action}")),
+        ])
+        .style(surface(theme::palette().surface)),
+        area,
+    );
+}
+
 fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
     let full = frame.area();
     frame.render_widget(
@@ -6265,7 +6369,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
         Some(workspace.focus())
     };
     if let Some(view) = workspace.history.last_mut() {
-        let area = if matches!(
+        let mut area = if matches!(
             focus,
             Some(
                 keymap::Focus::HistoryTable
@@ -6282,6 +6386,17 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
         } else {
             full
         };
+        if matches!(
+            view.selection,
+            HistorySelection::All(WorkspaceView::Activity)
+        ) && let Some(progress) = workspace.backfill
+            && area.height >= MIN_HEIGHT + 3
+        {
+            let [status, body] =
+                Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).areas(area);
+            draw_backfill(frame, status, progress);
+            area = body;
+        }
         if focus == Some(keymap::Focus::HistorySearch) {
             workspace.pointer.clear_frame();
         }
