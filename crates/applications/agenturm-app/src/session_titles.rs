@@ -190,7 +190,8 @@ fn turn_activity(
                 (
                     turn,
                     life.worker_id.as_deref(),
-                    matches!(life.state.as_str(), "completed" | "failed"),
+                    matches!(life.state.as_str(), "completed")
+                        || agenturm_kernel::is_failure_outcome(&life.state),
                 ),
             ))
         })
@@ -276,7 +277,7 @@ impl RosterActivity {
         };
         let facts = self.turns.get(key);
         match life.state.as_str() {
-            "completed" | "failed" if unreviewed => {
+            "completed" | "failed" | "interrupted" if unreviewed => {
                 // The session's latest timestamp can be unrelated (e.g. usage).
                 // Only the exact lifecycle and same-turn material facts age review.
                 let changed_at_unix_ns = facts

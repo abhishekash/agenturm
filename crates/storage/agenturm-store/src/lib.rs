@@ -5858,6 +5858,45 @@ mod tests {
     }
 
     #[test]
+    fn session_catalog_drops_superseded_lifecycle_before_native_time_ordering() {
+        let db = TempDb::new();
+        let mut writer = Store::open_collector(&db.0).unwrap();
+        let mut failed = event("corrected-life", "session", 200);
+        failed.identity.operation_id = None;
+        failed.kind = ObservationKind::Lifecycle {
+            state: "failed".into(),
+            reason_code: Some("codex_task_failed".into()),
+        };
+        writer
+            .commit_batch(&batch("lifecycle-rev-zero", vec![failed]))
+            .unwrap();
+        let mut completed = event("corrected-life", "session", 100);
+        completed.revision = 1;
+        completed.identity.operation_id = None;
+        completed.kind = ObservationKind::Lifecycle {
+            state: "completed".into(),
+            reason_code: None,
+        };
+        writer
+            .commit_batch(&batch_after(
+                "lifecycle-rev-one",
+                "cursor-1",
+                "cursor-2",
+                vec![completed],
+            ))
+            .unwrap();
+
+        let page = Store::open_read_only(&db.0)
+            .unwrap()
+            .query_sessions(&SessionQuery::latest(10))
+            .unwrap();
+        assert_eq!(
+            page.sessions[0].lifecycle.as_ref().unwrap().state,
+            "completed"
+        );
+    }
+
+    #[test]
     fn session_catalog_reads_explicit_pins_at_the_same_snapshot_and_with_source_scope() {
         use agenturm_kernel::permission::{
             PermissionDecision, PermissionDecisionKind, PermissionOrigin, PermissionScope,

@@ -1049,6 +1049,8 @@ fn display_reason(reason: &str) -> Option<&'static str> {
         "codex_context_limit" => "Context limit reached",
         "codex_sandbox_denied" => "Sandbox permission denied",
         "codex_network_error" => "Network error",
+        "codex_task_failed" | "claude_error" | "claude_max_tokens" | "pi_stop_error"
+        | "pi_stop_length" => "Unclassified task failure",
         "codex_user_input_request"
         | "native_user_input_request"
         | "kiro_interaction_pending"

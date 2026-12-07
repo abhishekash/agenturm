@@ -9807,7 +9807,7 @@ mod tests {
         row.reason = Some("codex_task_failed".into());
         assert_eq!(
             command_center::outcome_context(&row).as_deref(),
-            Some("Failure cause not recorded")
+            Some("Run failed · Unclassified task failure")
         );
     }
 

@@ -418,15 +418,30 @@ fn signal(row: &Observation) -> Option<Signal<'_>> {
             code.clone(),
             vec![metric("Code", code)],
         ),
-        ObservationKind::Lifecycle { state, reason_code } if state == "failed" => (
-            "Lifecycle",
-            "error",
-            reason_code.as_deref().unwrap_or("Reported failure").into(),
-            reason_code
-                .iter()
-                .map(|reason| metric("Reason", reason))
-                .collect(),
-        ),
+        ObservationKind::Lifecycle { state, reason_code }
+            if agenturm_kernel::is_failure_outcome(state) =>
+        {
+            (
+                "Lifecycle",
+                if state == "failed" {
+                    "error"
+                } else {
+                    "interrupted"
+                },
+                reason_code
+                    .as_deref()
+                    .unwrap_or(if state == "failed" {
+                        "Reported failure"
+                    } else {
+                        "Run interrupted"
+                    })
+                    .into(),
+                reason_code
+                    .iter()
+                    .map(|reason| metric("Reason", reason))
+                    .collect(),
+            )
+        }
         ObservationKind::Tool { category, result } if failure(result) => (
             "Tool",
             severity(result),

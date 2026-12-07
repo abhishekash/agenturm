@@ -514,7 +514,21 @@ fn verified_turn(
     )?;
     let mut rows = statement.query(params![session, cursor.message_max, seq])?;
     let Some(row) = rows.next()? else {
-        return Ok(None);
+        drop(rows);
+        drop(statement);
+        let first_user: Option<Option<String>> = db
+            .query_row(
+                "SELECT CASE WHEN length(CAST(id AS BLOB)) BETWEEN 1 AND 512 THEN id END
+                 FROM session_message WHERE session_id=?1 AND rowid<=?2
+                   AND seq<=?3 AND type='user' ORDER BY seq,id LIMIT 1",
+                params![session, cursor.message_max, seq],
+                |row| row.get(0),
+            )
+            .optional()?;
+        return Ok(first_user
+            .flatten()
+            .filter(|id| id.starts_with("msg_"))
+            .map(|id| opaque(&["opencode-turn", &cursor.epoch, session, &id])));
     };
     let boundary: i64 = row.get(0)?;
     let id: Option<String> = row.get(1)?;
@@ -874,7 +888,7 @@ fn tool_facts(scope: &FactScope<'_>, raw: &Value) -> Result<Vec<Value>> {
     let metadata = state.and_then(|v| v.get("metadata"));
     let exit = metadata.and_then(|v| v.get("exit")).and_then(Value::as_i64);
     let name = raw.get("name").and_then(Value::as_str).unwrap_or("");
-    let shell = matches!(name.to_ascii_lowercase().as_str(), "shell" | "bash");
+    let shell = category(name) == "shell";
     let background = shell
         && metadata
             .and_then(|v| v.get("status"))

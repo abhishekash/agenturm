@@ -886,7 +886,7 @@ pub(crate) fn translate_line(
             }
         }
         match message.get("stop_reason").and_then(Value::as_str) {
-            Some("end_turn") => facts.push(fact(
+            Some("end_turn" | "stop_sequence") => facts.push(fact(
                 format!("{base}:lifecycle"),
                 revision,
                 "lifecycle",
@@ -895,7 +895,7 @@ pub(crate) fn translate_line(
                 None,
                 json!({"state":"completed"}),
             )),
-            Some("tool_use") | None => facts.push(fact(
+            Some("tool_use") => facts.push(fact(
                 format!("{base}:lifecycle"),
                 revision,
                 "lifecycle",
@@ -904,16 +904,43 @@ pub(crate) fn translate_line(
                 None,
                 json!({"state":"running"}),
             )),
-            Some(_) => {
-                facts.push(fact(
-                    format!("{base}:lifecycle"),
-                    revision,
-                    "lifecycle",
-                    &time_ns,
-                    &next,
-                    None,
-                    json!({"state":"running"}),
-                ));
+            Some("max_tokens") => facts.push(fact(
+                format!("{base}:lifecycle"),
+                revision,
+                "lifecycle",
+                &time_ns,
+                &next,
+                None,
+                json!({"state":"failed","reason_code":"claude_max_tokens"}),
+            )),
+            Some("pause") => facts.push(fact(
+                format!("{base}:lifecycle"),
+                revision,
+                "lifecycle",
+                &time_ns,
+                &next,
+                None,
+                json!({"state":"paused","reason_code":"claude_paused"}),
+            )),
+            Some("error" | "refusal") => facts.push(fact(
+                format!("{base}:lifecycle"),
+                revision,
+                "lifecycle",
+                &time_ns,
+                &next,
+                None,
+                json!({"state":"failed","reason_code":"claude_error"}),
+            )),
+            Some("cancelled" | "canceled" | "abort") => facts.push(fact(
+                format!("{base}:lifecycle"),
+                revision,
+                "lifecycle",
+                &time_ns,
+                &next,
+                None,
+                json!({"state":"interrupted","reason_code":"claude_cancelled"}),
+            )),
+            Some(_) | None => {
                 facts.push(json!({"event_id":format!("{base}:unsupported-stop"),
                     "revision":revision,"kind":"diagnostic","time_ns":time_ns,
                     "payload":{"code":"unsupported_claude_stop_reason","severity":"warning"}}));
@@ -1483,22 +1510,20 @@ mod tests {
     }
 
     #[test]
-    fn unknown_stop_and_unhandled_blocks_keep_coverage_visible_without_terminal_claim() {
+    fn max_tokens_is_terminal_and_unhandled_blocks_keep_coverage_visible() {
         let context = header_identity(br#"{"type":"user","sessionId":"session"}"#).unwrap();
         let (facts, _) = translate_line(
             br#"{"type":"assistant","sessionId":"session","uuid":"a","timestamp":"2026-10-24T12:00:01Z","message":{"content":[{"type":"thinking","thinking":"private"}],"stop_reason":"max_tokens"}}"#,
             &context, "origin", 42).unwrap();
-        assert!(
-            facts
-                .iter()
-                .any(|fact| fact["kind"] == "lifecycle" && fact["payload"]["state"] == "running")
-        );
+        assert!(facts.iter().any(|fact| fact["kind"] == "lifecycle"
+            && fact["payload"]["state"] == "failed"
+            && fact["payload"]["reason_code"] == "claude_max_tokens"));
         assert_eq!(
             facts
                 .iter()
                 .filter(|fact| fact["kind"] == "diagnostic")
                 .count(),
-            2
+            1
         );
         assert!(!serde_json::to_string(&facts).unwrap().contains("private"));
     }

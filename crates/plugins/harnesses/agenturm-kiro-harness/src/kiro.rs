@@ -519,7 +519,7 @@ pub(crate) fn translate_line(
                 Some("end_turn") => Some(("completed", None)),
                 Some("cancelled") => Some(("interrupted", Some("kiro_cancelled"))),
                 Some("error") => Some(("failed", Some("kiro_error"))),
-                _ => None,
+                _ => Some(("interrupted", Some("kiro_unknown_stop_reason"))),
             };
             if let Some((state, reason)) = state {
                 let payload = reason.map_or_else(
@@ -535,6 +535,16 @@ pub(crate) fn translate_line(
                     payload,
                     None,
                 ));
+                if reason == Some("kiro_unknown_stop_reason") {
+                    facts.push(diagnostic(
+                        &base,
+                        "unknown-stop",
+                        &time_ns,
+                        &next,
+                        "kiro_unknown_stop_reason",
+                        "warning",
+                    ));
+                }
             } else {
                 facts.push(diagnostic(
                     &base,
@@ -942,7 +952,9 @@ mod tests {
         assert!(translate_line(&result, &context, "generation", 0).is_err());
         let unknown = row("stop", 1, json!({"type":"turn_end","stopReason":"other"}));
         let (facts, _) = translate_line(&unknown, &context, "generation", 0).unwrap();
-        assert_eq!(facts[0]["payload"]["code"], "kiro_unknown_stop_reason");
+        assert_eq!(facts[0]["kind"], "lifecycle");
+        assert_eq!(facts[0]["payload"]["state"], "interrupted");
+        assert_eq!(facts[1]["payload"]["code"], "kiro_unknown_stop_reason");
     }
 
     #[test]

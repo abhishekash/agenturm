@@ -99,6 +99,21 @@ macro_rules! fact_sql {
              WHERE o.session_id = ?1 AND o.source_id = ?2 AND h.sequence <= ?3
                AND json_extract(o.kind_json, '$.kind') IN ('lifecycle', 'relationship')
                AND json_extract(o.kind_json, '$.kind') = ?4
+               AND NOT EXISTS (
+                 SELECT 1 FROM agenturm_observations correction
+                 JOIN agenturm_history_batches correction_batch
+                   ON correction_batch.request_id = correction.request_id
+                 WHERE correction.source_id = o.source_id
+                   AND correction.event_id = o.event_id
+                   AND correction.revision > o.revision
+                   AND correction_batch.sequence <= ?3
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM agenturm_retired_observations retired
+                 WHERE retired.source_id = o.source_id
+                   AND retired.event_id = o.event_id
+                   AND retired.revision > o.revision
+               )
              ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
              LIMIT 1"
         )
