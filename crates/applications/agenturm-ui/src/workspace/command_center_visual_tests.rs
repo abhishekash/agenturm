@@ -28,6 +28,8 @@ fn task(id: &str, title: &str, state: &str, project: &str, minutes: u64) -> Reco
         state: Some(state.into()),
         reason: None,
         turn_id: None,
+        worker_failures: Vec::new(),
+        worker_failures_truncated: false,
         parent_session_id: None,
         relationship_kind: None,
         review_version: ReviewVersion {

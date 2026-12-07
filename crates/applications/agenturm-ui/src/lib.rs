@@ -68,7 +68,7 @@ pub use workspace::command_center::{HomeRow, HomeSections, RequestCoverage};
 pub use workspace::{
     HistorySelection, HomeEvidence, HomeReview, McpSearchScope, NativeSessionContext,
     ProjectOrigin, RecordedSession, RequestContinuation, ReviewVersion, RosterWakeSignal,
-    SessionCatalog, SessionCursor, SessionView, WorkspaceControls, WorkspaceRequest,
+    SessionCatalog, SessionCursor, SessionView, WorkerOutcome, WorkspaceControls, WorkspaceRequest,
     WorkspaceResponse, WorkspaceSource, WorkspaceView, run_workspace, run_workspace_with_readers,
     run_workspace_with_roster_signal, run_workspace_with_stop, run_workspace_with_tracing,
 };

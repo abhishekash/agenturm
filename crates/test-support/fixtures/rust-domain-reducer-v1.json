@@ -107,9 +107,9 @@
             "last_record_ns": 22,
             "metadata_usage": {},
             "native_session_id": "ambiguous",
-            "reason_code": "ambiguous_lifecycle",
-            "reported_state": "unknown",
-            "run_state": "unknown",
+            "reason_code": "error",
+            "reported_state": "failed",
+            "run_state": "failed",
             "session_key": "plugin:55caed9b95c30caa990dcd7ab213b4766e534514c74fd10a2e9d8bda2484e2e0",
             "state_time_ns": 200
           },

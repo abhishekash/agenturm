@@ -91,7 +91,7 @@ const HISTORICAL_PINNED_SQL: &str = "WITH pinned(source_id, session_id) AS (
 macro_rules! fact_sql {
     ($index:literal) => {
         concat!(
-            "SELECT o.kind_json, o.observed_at_unix_ns, o.worker_id, o.turn_id
+            "SELECT o.kind_json, o.observed_at_unix_ns, o.worker_id, o.turn_id, h.sequence
              FROM agenturm_observations AS o ",
             $index,
             "
@@ -99,6 +99,8 @@ macro_rules! fact_sql {
              WHERE o.session_id = ?1 AND o.source_id = ?2 AND h.sequence <= ?3
                AND json_extract(o.kind_json, '$.kind') IN ('lifecycle', 'relationship')
                AND json_extract(o.kind_json, '$.kind') = ?4
+               AND (?4 <> 'lifecycle' OR o.worker_id IS NULL)
+               AND (?4 <> 'lifecycle' OR ?5 IS NULL OR h.sequence>=?5)
                AND NOT EXISTS (
                  SELECT 1 FROM agenturm_observations correction
                  JOIN agenturm_history_batches correction_batch
@@ -114,14 +116,77 @@ macro_rules! fact_sql {
                    AND retired.event_id = o.event_id
                    AND retired.revision > o.revision
                )
+               AND (o.turn_id IS NULL OR NOT EXISTS (
+                 SELECT 1 FROM agenturm_observations newer
+                 JOIN agenturm_history_batches newer_batch
+                   ON newer_batch.request_id = newer.request_id
+                 WHERE newer.source_id = o.source_id
+                   AND newer.session_id = o.session_id
+                   AND newer.worker_id IS NULL
+                   AND newer.turn_id IS NOT NULL
+                   AND newer.turn_id <> o.turn_id
+                   AND json_extract(newer.kind_json, '$.kind') = 'lifecycle'
+                   AND newer_batch.sequence > h.sequence
+                   AND newer_batch.sequence <= ?3
+                   AND (?5 IS NULL OR newer_batch.sequence >= ?5)
+                   AND NOT EXISTS (
+                     SELECT 1 FROM agenturm_observations correction
+                     JOIN agenturm_history_batches correction_batch
+                       ON correction_batch.request_id = correction.request_id
+                     WHERE correction.source_id = newer.source_id
+                       AND correction.event_id = newer.event_id
+                       AND correction.revision > newer.revision
+                       AND correction_batch.sequence <= ?3
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM agenturm_retired_observations retired
+                     WHERE retired.source_id = newer.source_id
+                       AND retired.event_id = newer.event_id
+                       AND retired.revision > newer.revision
+                   )
+               ))
              ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
-             LIMIT 1"
+             LIMIT 2"
         )
     };
 }
 
 pub(super) const LATEST_FACT_SQL: &str = fact_sql!("INDEXED BY agenturm_session_facts_by_kind");
 const LEGACY_FACT_SQL: &str = fact_sql!("");
+const WORKER_LIFECYCLES_SQL: &str = "SELECT o.kind_json, o.observed_at_unix_ns, o.worker_id, o.turn_id
+     FROM agenturm_observations AS o
+     JOIN agenturm_history_batches AS h ON h.request_id=o.request_id
+     WHERE o.session_id=?1 AND o.source_id=?2 AND h.sequence<=?3
+       AND o.worker_id IS NOT NULL
+       AND json_extract(o.kind_json,'$.kind')='lifecycle'
+       AND (?4 IS NULL OR h.sequence>=?4)
+       AND NOT EXISTS (
+         SELECT 1 FROM agenturm_observations correction
+         JOIN agenturm_history_batches correction_batch ON correction_batch.request_id=correction.request_id
+         WHERE correction.source_id=o.source_id AND correction.event_id=o.event_id
+           AND correction.revision>o.revision AND correction_batch.sequence<=?3
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM agenturm_retired_observations retired
+         WHERE retired.source_id=o.source_id AND retired.event_id=o.event_id
+           AND retired.revision>o.revision
+       )
+     ORDER BY o.worker_id, o.turn_id, o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC";
+const SOURCE_GAP_SEQUENCE_SQL: &str = "SELECT MAX(h.sequence)
+     FROM agenturm_observations gap
+     JOIN agenturm_history_batches h ON h.request_id=gap.request_id
+     WHERE gap.source_id=?1 AND gap.scope='source'
+       AND json_extract(gap.kind_json,'$.kind')='diagnostic'
+       AND json_extract(gap.kind_json,'$.code')='possible_source_gap'
+       AND h.sequence<=?2";
+
+fn lifecycle_state(kind_json: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(kind_json)
+        .ok()?
+        .get("state")?
+        .as_str()
+        .map(str::to_owned)
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -184,6 +249,12 @@ pub struct SessionSummary {
     /// Most recent recorded lifecycle fact, regardless of when activity
     /// last arrived. The fact's worker and turn anchors remain explicit.
     pub lifecycle: Option<SessionLifecycle>,
+    /// Latest independent lifecycle for each bounded worker/turn anchor.
+    #[serde(default)]
+    pub worker_lifecycles: Vec<SessionLifecycle>,
+    /// True when more than the retained worker/turn limit was found.
+    #[serde(default)]
+    pub worker_lifecycles_truncated: bool,
     /// Most recent explicit relationship in the retained, pinned source.
     /// The parent is scoped to `harness_id` and may be outside this page.
     pub parent_session_id: Option<String>,
@@ -387,47 +458,119 @@ impl Store {
         } else {
             LEGACY_FACT_SQL
         })?;
+        let mut worker_facts = (version >= 34)
+            .then(|| transaction.prepare_cached(WORKER_LIFECYCLES_SQL))
+            .transpose()?;
+        let mut source_gap = transaction.prepare_cached(SOURCE_GAP_SEQUENCE_SQL)?;
         #[cfg(test)]
         tests::clear_status(&latest_fact);
         let mut sessions = Vec::<SessionSummary>::with_capacity(query.limit);
+        let mut source_gaps = std::collections::BTreeMap::<String, Option<u64>>::new();
         for packed in rows.by_ref().take(query.limit) {
             let (harness_id, session_id, observed_at_unix_ns, review_version) = packed?;
-            let lifecycle = latest_fact
-                .query_row(
-                    params![session_id, harness_id, receipt_watermark, "lifecycle"],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, u64>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                            row.get::<_, Option<String>>(3)?,
-                        ))
-                    },
-                )
-                .optional()?
+            let gap_sequence = if let Some(sequence) = source_gaps.get(&harness_id) {
+                *sequence
+            } else {
+                let sequence = source_gap
+                    .query_row(params![harness_id, receipt_watermark], |row| {
+                        row.get::<_, Option<u64>>(0)
+                    })?;
+                source_gaps.insert(harness_id.clone(), sequence);
+                sequence
+            };
+            let mut lifecycle_rows = latest_fact.query(params![
+                session_id,
+                harness_id,
+                receipt_watermark,
+                "lifecycle",
+                gap_sequence
+            ])?;
+            let mut lifecycle_candidates = Vec::with_capacity(2);
+            while let Some(row) = lifecycle_rows.next()? {
+                lifecycle_candidates.push((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, u64>(4)?,
+                ));
+            }
+            drop(lifecycle_rows);
+            let lifecycle = lifecycle_candidates
+                .first()
+                .filter(|first| {
+                    !lifecycle_candidates.get(1).is_some_and(|second| {
+                        first.1 == second.1 && first.4 == second.4 && lifecycle_state(&first.0) != lifecycle_state(&second.0)
+                    })
+                })
                 .map(
-                    |(kind, observed_at_unix_ns, worker_id, turn_id)| -> Result<SessionLifecycle> {
+                    |(kind, observed_at_unix_ns, worker_id, turn_id, _sequence)| -> Result<SessionLifecycle> {
                         let ObservationKind::Lifecycle { state, reason_code } =
-                            serde_json::from_str(&kind)?
+                            serde_json::from_str(kind)?
                         else {
                             return Err(StoreError::Invalid("invalid stored session lifecycle"));
                         };
                         Ok(SessionLifecycle {
-                            observed_at_unix_ns,
+                            observed_at_unix_ns: *observed_at_unix_ns,
                             state,
                             reason_code,
-                            worker_id,
-                            turn_id,
+                            worker_id: worker_id.clone(),
+                            turn_id: turn_id.clone(),
                         })
                     },
                 )
                 .transpose()?;
             let relationship = latest_fact
                 .query_row(
-                    params![session_id, harness_id, receipt_watermark, "relationship"],
+                    params![
+                        session_id,
+                        harness_id,
+                        receipt_watermark,
+                        "relationship",
+                        gap_sequence
+                    ],
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?;
+            let mut worker_lifecycles = Vec::new();
+            let mut worker_lifecycles_truncated = false;
+            if let Some(worker_facts) = worker_facts.as_mut() {
+                let mut worker_rows = worker_facts.query(params![
+                    session_id,
+                    harness_id,
+                    receipt_watermark,
+                    gap_sequence
+                ])?;
+                let mut seen_workers = BTreeSet::new();
+                while let Some(row) = worker_rows.next()? {
+                    let kind_json: String = row.get(0)?;
+                    let observed_at_unix_ns: u64 = row.get(1)?;
+                    let worker_id: Option<String> = row.get(2)?;
+                    let turn_id: Option<String> = row.get(3)?;
+                    let (Some(worker_id), anchor) = (worker_id, turn_id.clone()) else {
+                        continue;
+                    };
+                    if !seen_workers.insert((worker_id.clone(), anchor)) {
+                        continue;
+                    }
+                    if worker_lifecycles.len() == 64 {
+                        worker_lifecycles_truncated = true;
+                        break;
+                    }
+                    let ObservationKind::Lifecycle { state, reason_code } =
+                        serde_json::from_str(&kind_json)?
+                    else {
+                        return Err(StoreError::Invalid("invalid stored worker lifecycle"));
+                    };
+                    worker_lifecycles.push(SessionLifecycle {
+                        observed_at_unix_ns,
+                        state,
+                        reason_code,
+                        worker_id: Some(worker_id),
+                        turn_id,
+                    });
+                }
+            }
             let (parent_session_id, relationship_kind) = if let Some(kind) = relationship {
                 let ObservationKind::Relationship {
                     relationship_kind,
@@ -446,6 +589,8 @@ impl Store {
                 observed_at_unix_ns,
                 review_version,
                 lifecycle,
+                worker_lifecycles,
+                worker_lifecycles_truncated,
                 parent_session_id,
                 relationship_kind,
             });

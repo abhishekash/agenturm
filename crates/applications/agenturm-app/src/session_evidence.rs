@@ -1844,6 +1844,8 @@ mod tests {
             state: None,
             reason: None,
             turn_id: None,
+            worker_failures: Vec::new(),
+            worker_failures_truncated: false,
             parent_session_id: None,
             relationship_kind: None,
             review_version: agenturm_ui::ReviewVersion {

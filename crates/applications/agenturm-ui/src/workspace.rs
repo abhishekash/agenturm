@@ -74,6 +74,9 @@ pub struct RecordedSession {
     pub state: Option<String>,
     pub reason: Option<String>,
     pub turn_id: Option<String>,
+    /// Bounded child lifecycle evidence; never folded into the parent state.
+    pub worker_failures: Vec<WorkerOutcome>,
+    pub worker_failures_truncated: bool,
     pub parent_session_id: Option<String>,
     pub relationship_kind: Option<RelationshipKind>,
     pub review_version: ReviewVersion,
@@ -84,6 +87,14 @@ pub struct RecordedSession {
     pub pending_requests: Vec<RequestEntry>,
     /// Proof-scoped attention facts, supplied independently of title enrichment.
     pub home_evidence: HomeEvidence,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkerOutcome {
+    pub worker_id: String,
+    pub turn_id: Option<String>,
+    pub state: String,
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -162,6 +173,7 @@ pub struct SessionCatalog {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // Keep the public recorded-session selection inline.
 pub enum HistorySelection {
     All(WorkspaceView),
     Session(RecordedSession, SessionView),
@@ -323,6 +335,8 @@ impl Filter {
             }
             Self::Attention => {
                 !session.pending_requests.is_empty()
+                    || !session.worker_failures.is_empty()
+                    || session.worker_failures_truncated
                     || matches!(state, Some("failed" | "interrupted" | "blocked"))
             }
             Self::Finished => {
@@ -833,7 +847,8 @@ fn session_key(row: &RecordedSession) -> (String, String) {
 /// a claim about unseen errors or current process health; the footer and help
 /// say so.
 fn errors_only(row: &RecordedSession) -> bool {
-    matches!(row.state.as_deref(), Some("failed" | "interrupted"))
+    !row.worker_failures.is_empty()
+        || matches!(row.state.as_deref(), Some("failed" | "interrupted"))
 }
 
 /// Exact-agent membership or an evidence-backed delegated subtree.
@@ -7166,6 +7181,8 @@ mod tests {
             state: Some(state.into()),
             reason: None,
             turn_id: None,
+            worker_failures: Vec::new(),
+            worker_failures_truncated: false,
             parent_session_id: parent.map(str::to_owned),
             relationship_kind: parent.map(|_| RelationshipKind::Delegated),
             review_version: ReviewVersion {
@@ -9808,6 +9825,24 @@ mod tests {
         assert_eq!(
             command_center::outcome_context(&row).as_deref(),
             Some("Run failed · Unclassified task failure")
+        );
+    }
+
+    #[test]
+    fn worker_failure_is_attention_without_changing_parent_lifecycle() {
+        let mut row = session("harness.claude", "parent", "running", None);
+        row.worker_failures.push(WorkerOutcome {
+            worker_id: "worker-1".into(),
+            turn_id: Some("turn-2".into()),
+            state: "failed".into(),
+            reason: Some("claude_error".into()),
+        });
+        assert_eq!(row.state.as_deref(), Some("running"));
+        assert!(Filter::Attention.accepts(&row));
+        assert!(errors_only(&row));
+        assert_eq!(
+            command_center::outcome_context(&row).as_deref(),
+            Some("Worker failed · worker-1 · turn turn-2")
         );
     }
 

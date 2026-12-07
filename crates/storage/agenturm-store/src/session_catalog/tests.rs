@@ -127,6 +127,22 @@ fn downgrade(connection: &Connection, version: i64) {
             .execute_batch(&format!("DROP INDEX IF EXISTS {name}"))
             .unwrap();
     }
+    if version < 34 {
+        connection
+            .execute_batch(&format!(
+                "DROP INDEX IF EXISTS {}",
+                crate::history_read::WORKER_LIFECYCLE_INDEX_NAME
+            ))
+            .unwrap();
+    }
+    if version < 34 {
+        connection
+            .execute_batch(&format!(
+                "DROP INDEX IF EXISTS {}",
+                crate::history_read::WORKER_LIFECYCLE_INDEX_NAME
+            ))
+            .unwrap();
+    }
     connection
         .execute(
             "UPDATE agenturm_store_meta SET value=?1 WHERE key='format'",
@@ -307,7 +323,7 @@ fn check_append(writer: &mut Store, reader: &Store, print_work: bool) {
         "{list:?} {facts:?}"
     );
     assert!(
-        (1..10_000).contains(&list.vm) && (1..20_000).contains(&facts.vm),
+        (1..10_000).contains(&list.vm) && (1..25_000).contains(&facts.vm),
         "{list:?} {facts:?}"
     );
 
@@ -366,7 +382,13 @@ fn check_append(writer: &mut Store, reader: &Store, print_work: bool) {
     let fact_plan = explain(
         reader,
         LATEST_FACT_SQL,
-        params!["session-000", "harness.fixture1", sequence, "lifecycle"],
+        params![
+            "session-000",
+            "harness.fixture1",
+            sequence,
+            "lifecycle",
+            None::<i64>
+        ],
     );
     assert!(
         order.contains(

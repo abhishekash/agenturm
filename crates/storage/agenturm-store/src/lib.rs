@@ -106,7 +106,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 33;
+const SCHEMA_VERSION: i64 = 34;
 pub const MAX_HOST_HISTORY_PAGE: usize = 64;
 const MAX_BATCH_EVENTS: usize = 2_048;
 pub const MAX_OTLP_BATCH_SPANS: usize = 1_024;
@@ -695,6 +695,13 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
         }
         history_read::validate_projection_indexes(connection)?;
     }
+    if version >= 34 {
+        expected.push((
+            "index".into(),
+            history_read::WORKER_LIFECYCLE_INDEX_NAME.into(),
+        ));
+        history_read::validate_worker_lifecycle_index(connection)?;
+    }
     expected.sort();
     if objects != expected {
         return Err(StoreError::UnrecognizedDatabase);
@@ -738,6 +745,7 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
         30 => STORE_MARKER_V30,
         31 => STORE_MARKER_V31,
         32 => STORE_MARKER_V32,
+        33 => STORE_MARKER,
         SCHEMA_VERSION => STORE_MARKER,
         _ => return Err(StoreError::UnrecognizedDatabase),
     };
@@ -1262,6 +1270,7 @@ impl Store {
             native_attention::create_schema(&transaction)?;
             history_read::create_indexes(&transaction)?;
             history_read::create_projection_indexes(&transaction)?;
+            history_read::create_worker_lifecycle_index(&transaction)?;
             session_catalog::backfill::install(&transaction)?;
             request_index::install(&transaction, true)?;
             initialize_history_identity(&transaction)?;
@@ -1701,6 +1710,13 @@ impl Store {
                     "UPDATE agenturm_store_meta SET value=?1 WHERE key='format'",
                     [STORE_MARKER],
                 )?;
+                transaction.pragma_update(None, "user_version", 33)?;
+            }
+            let version: i64 =
+                transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if version == 33 {
+                validate_marked_shape(&transaction, 33)?;
+                history_read::create_worker_lifecycle_index(&transaction)?;
                 transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             validate_marked_shape(&transaction, SCHEMA_VERSION)?;
@@ -5706,6 +5722,7 @@ mod tests {
         let mut writer = Store::open_collector(&db.0).unwrap();
         let lifecycle = |id, timestamp, state: &str| {
             let mut row = event(id, "shared-session", timestamp);
+            row.identity.worker_id = None;
             row.identity.operation_id = None;
             row.kind = ObservationKind::Lifecycle {
                 state: state.into(),
@@ -5831,7 +5848,7 @@ mod tests {
                 observed_at_unix_ns: 10,
                 state: "interrupted".into(),
                 reason_code: Some("example_reason".into()),
-                worker_id: Some("worker-1".into()),
+                worker_id: None,
                 turn_id: Some("turn-1".into()),
             })
         );
@@ -5862,6 +5879,8 @@ mod tests {
         let db = TempDb::new();
         let mut writer = Store::open_collector(&db.0).unwrap();
         let mut failed = event("corrected-life", "session", 200);
+        failed.identity.worker_id = None;
+        failed.identity.worker_id = None;
         failed.identity.operation_id = None;
         failed.kind = ObservationKind::Lifecycle {
             state: "failed".into(),
@@ -5871,6 +5890,7 @@ mod tests {
             .commit_batch(&batch("lifecycle-rev-zero", vec![failed]))
             .unwrap();
         let mut completed = event("corrected-life", "session", 100);
+        completed.identity.worker_id = None;
         completed.revision = 1;
         completed.identity.operation_id = None;
         completed.kind = ObservationKind::Lifecycle {
@@ -5893,6 +5913,217 @@ mod tests {
         assert_eq!(
             page.sessions[0].lifecycle.as_ref().unwrap().state,
             "completed"
+        );
+    }
+
+    #[test]
+    fn session_catalog_equal_time_conflicts_do_not_depend_on_event_id_order() {
+        for (running_id, failed_id) in [("a-running", "z-failed"), ("z-running", "a-failed")] {
+            let db = TempDb::new();
+            let mut writer = Store::open_collector(&db.0).unwrap();
+            let mut running = event(running_id, "session", 100);
+            running.identity.worker_id = None;
+            running.kind = ObservationKind::Lifecycle {
+                state: "running".into(),
+                reason_code: None,
+            };
+            let mut failed = event(failed_id, "session", 100);
+            failed.identity.worker_id = None;
+            failed.kind = ObservationKind::Lifecycle {
+                state: "failed".into(),
+                reason_code: Some("codex_task_failed".into()),
+            };
+            writer
+                .commit_batch(&batch("equal-time-conflict", vec![running, failed]))
+                .unwrap();
+            let page = Store::open_read_only(&db.0)
+                .unwrap()
+                .query_sessions(&SessionQuery::latest(10))
+                .unwrap();
+            assert!(page.sessions[0].lifecycle.is_none());
+        }
+    }
+
+    #[test]
+    fn a_later_admitted_turn_overrides_an_older_turn_terminal() {
+        let db = TempDb::new();
+        let mut writer = Store::open_collector(&db.0).unwrap();
+        let mut failed = event("turn-one-failed", "session", 200);
+        failed.identity.worker_id = None;
+        failed.identity.turn_id = Some("turn-one".into());
+        failed.kind = ObservationKind::Lifecycle {
+            state: "failed".into(),
+            reason_code: Some("codex_task_failed".into()),
+        };
+        writer
+            .commit_batch(&batch("turn-one", vec![failed]))
+            .unwrap();
+        let mut running = event("turn-two-running", "session", 100);
+        running.identity.worker_id = None;
+        running.identity.turn_id = Some("turn-two".into());
+        running.kind = ObservationKind::Lifecycle {
+            state: "running".into(),
+            reason_code: None,
+        };
+        writer
+            .commit_batch(&batch_after(
+                "turn-two",
+                "cursor-1",
+                "cursor-2",
+                vec![running],
+            ))
+            .unwrap();
+        let page = Store::open_read_only(&db.0)
+            .unwrap()
+            .query_sessions(&SessionQuery::latest(10))
+            .unwrap();
+        assert_eq!(
+            page.sessions[0].lifecycle.as_ref().unwrap().state,
+            "running"
+        );
+        assert_eq!(
+            page.sessions[0]
+                .lifecycle
+                .as_ref()
+                .unwrap()
+                .turn_id
+                .as_deref(),
+            Some("turn-two")
+        );
+    }
+
+    #[test]
+    fn ownership_changing_correction_removes_the_old_session_ghost() {
+        let db = TempDb::new();
+        let mut writer = Store::open_collector(&db.0).unwrap();
+        let mut old = event("moved-life", "old-session", 200);
+        old.identity.worker_id = None;
+        old.kind = ObservationKind::Lifecycle {
+            state: "failed".into(),
+            reason_code: Some("codex_task_failed".into()),
+        };
+        writer.commit_batch(&batch("old-owner", vec![old])).unwrap();
+        let mut moved = event("moved-life", "new-session", 100);
+        moved.identity.worker_id = None;
+        moved.revision = 1;
+        moved.kind = ObservationKind::Lifecycle {
+            state: "completed".into(),
+            reason_code: None,
+        };
+        writer
+            .commit_batch(&batch_after(
+                "new-owner",
+                "cursor-1",
+                "cursor-2",
+                vec![moved],
+            ))
+            .unwrap();
+        let page = Store::open_read_only(&db.0)
+            .unwrap()
+            .query_sessions(&SessionQuery::latest(10))
+            .unwrap();
+        let old = page
+            .sessions
+            .iter()
+            .find(|session| session.session_id == "old-session")
+            .unwrap();
+        let new = page
+            .sessions
+            .iter()
+            .find(|session| session.session_id == "new-session")
+            .unwrap();
+        assert!(old.lifecycle.is_none());
+        assert_eq!(new.lifecycle.as_ref().unwrap().state, "completed");
+    }
+
+    #[test]
+    fn session_catalog_keeps_worker_failure_separate_from_running_parent() {
+        let db = TempDb::new();
+        let mut writer = Store::open_collector(&db.0).unwrap();
+        let mut parent = event("parent-running", "shared", 20);
+        parent.identity.worker_id = None;
+        parent.kind = ObservationKind::Lifecycle {
+            state: "running".into(),
+            reason_code: None,
+        };
+        let mut child = event("child-failed", "shared", 30);
+        child.identity.worker_id = Some("worker-claude".into());
+        child.kind = ObservationKind::Lifecycle {
+            state: "failed".into(),
+            reason_code: Some("claude_error".into()),
+        };
+        writer
+            .commit_batch(&batch("worker-lifecycles", vec![parent, child]))
+            .unwrap();
+        let page = Store::open_read_only(&db.0)
+            .unwrap()
+            .query_sessions(&SessionQuery::latest(10))
+            .unwrap();
+        let session = &page.sessions[0];
+        assert_eq!(session.lifecycle.as_ref().unwrap().state, "running");
+        assert_eq!(session.worker_lifecycles.len(), 1);
+        assert_eq!(session.worker_lifecycles[0].state, "failed");
+        assert_eq!(
+            session.worker_lifecycles[0].worker_id.as_deref(),
+            Some("worker-claude")
+        );
+    }
+
+    #[test]
+    fn source_gap_hides_old_generation_lifecycle_until_new_state_is_admitted() {
+        let db = TempDb::new();
+        let mut writer = Store::open_collector(&db.0).unwrap();
+        let mut old = event("old-running", "session", 900);
+        old.identity.worker_id = None;
+        old.kind = ObservationKind::Lifecycle {
+            state: "running".into(),
+            reason_code: None,
+        };
+        writer
+            .commit_batch(&batch("old-generation", vec![old]))
+            .unwrap();
+        let mut gap = event("source-gap", "unused", 1000);
+        gap.identity = ObservationIdentity {
+            scope: StoredScope::Source,
+            session_id: None,
+            worker_id: None,
+            turn_id: None,
+            operation_id: None,
+        };
+        gap.kind = ObservationKind::Diagnostic {
+            code: "possible_source_gap".into(),
+            severity: "warning".into(),
+        };
+        writer
+            .commit_batch(&batch_after(
+                "generation-replaced",
+                "cursor-1",
+                "cursor-2",
+                vec![gap],
+            ))
+            .unwrap();
+        let reader = Store::open_read_only(&db.0).unwrap();
+        let page = reader.query_sessions(&SessionQuery::latest(10)).unwrap();
+        assert!(page.sessions[0].lifecycle.is_none());
+
+        let mut failed = event("new-failed", "session", 50);
+        failed.identity.worker_id = None;
+        failed.kind = ObservationKind::Lifecycle {
+            state: "failed".into(),
+            reason_code: Some("codex_task_failed".into()),
+        };
+        writer
+            .commit_batch(&batch_after(
+                "new-generation-proof",
+                "cursor-2",
+                "cursor-3",
+                vec![failed],
+            ))
+            .unwrap();
+        let recovered = reader.query_sessions(&SessionQuery::latest(10)).unwrap();
+        assert_eq!(
+            recovered.sessions[0].lifecycle.as_ref().unwrap().state,
+            "failed"
         );
     }
 

@@ -1013,6 +1013,22 @@ fn outcome_label(state: &str) -> Option<&'static str> {
 }
 
 pub(super) fn outcome_context(row: &RecordedSession) -> Option<String> {
+    if row.worker_failures_truncated && row.worker_failures.is_empty() {
+        return Some("Additional worker outcomes not shown".into());
+    }
+    if let Some(worker) = row.worker_failures.first() {
+        let label = if worker.state == "failed" {
+            "Worker failed"
+        } else {
+            "Worker interrupted"
+        };
+        let turn = worker
+            .turn_id
+            .as_deref()
+            .map(|turn| format!(" · turn {turn}"))
+            .unwrap_or_default();
+        return Some(format!("{label} · {}{turn}", worker.worker_id));
+    }
     let state = row.state.as_deref()?;
     let label = outcome_label(state)?;
     if state == "failed" {
@@ -1687,7 +1703,10 @@ fn draw_task_detail(
         }
     }
     let attention = attention_context(session);
-    let outcome = if attention.is_none() || session.state.as_deref() == Some("failed") {
+    let outcome = if attention.is_none()
+        || session.state.as_deref() == Some("failed")
+        || !session.worker_failures.is_empty()
+    {
         outcome_context(session)
     } else {
         None

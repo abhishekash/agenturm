@@ -218,7 +218,7 @@ struct ToolCall {
 #[derive(Default)]
 struct SessionFacts {
     last_record_ns: u64,
-    lifecycle: Vec<(u64, String, String)>,
+    lifecycle: Vec<(u64, u64, String, String)>,
     usage: BTreeMap<String, u128>,
     relationships: Vec<(u64, String, String)>,
 }
@@ -559,12 +559,17 @@ fn output_session(
     facts: SessionFacts,
     relationship: Option<(String, String, String)>,
 ) -> Session {
-    let state_time_ns = facts.lifecycle.iter().map(|item| item.0).max().unwrap_or(0);
+    let order = facts
+        .lifecycle
+        .iter()
+        .map(|item| (item.0, item.1))
+        .max()
+        .unwrap_or_default();
     let latest: BTreeSet<_> = facts
         .lifecycle
         .iter()
-        .filter(|item| item.0 == state_time_ns)
-        .map(|item| (&item.1, &item.2))
+        .filter(|item| (item.0, item.1) == order)
+        .map(|item| (&item.2, &item.3))
         .collect();
     let (state, reason) = if latest.is_empty() {
         ("unknown".to_owned(), String::new())
@@ -592,7 +597,7 @@ fn output_session(
         run_state: reported_run_state(&state).to_owned(),
         reported_state: state,
         reason_code: reason,
-        state_time_ns,
+        state_time_ns: order.0,
         last_record_ns: facts.last_record_ns,
         metadata_usage,
         parent_native_session_id: relationship.as_ref().map(|item| item.0.clone()),
@@ -876,16 +881,12 @@ pub fn reduce_json(input: &str) -> Result<Output, ReduceError> {
         }
         let old = latest.get(&row.event_id_hash);
         if old.is_some_and(|old| {
-            old.native_session_id != row.native_session_id
-                || old.native_worker_id != row.native_worker_id
-                || old.native_turn_id != row.native_turn_id
-                || old.native_operation_id != row.native_operation_id
-                || std::mem::discriminant(&old.fact) != std::mem::discriminant(&row.fact)
+            std::mem::discriminant(&old.fact) != std::mem::discriminant(&row.fact)
                 || matches!((&old.fact, &row.fact),
                     (Fact::Activity { kind: left, .. }, Fact::Activity { kind: right, .. })
                     if left != right)
         }) {
-            return Err(invalid("event kind or identity changed across revisions"));
+            return Err(invalid("event kind changed across revisions"));
         }
         if old.is_none_or(|old| row.revision > old.revision) {
             latest.insert(row.event_id_hash.clone(), row);
@@ -942,7 +943,9 @@ pub fn reduce_json(input: &str) -> Result<Output, ReduceError> {
         entry.last_record_ns = entry.last_record_ns.max(row.admitted_ns);
         match row.fact {
             Fact::Lifecycle { state, reason } => {
-                entry.lifecycle.push((row.time_ns, state, reason));
+                entry
+                    .lifecycle
+                    .push((row.time_ns, row.admitted_ns, state, reason));
             }
             Fact::Usage(counters) => {
                 for (key, count) in counters {
@@ -1097,6 +1100,11 @@ mod tests {
             if let Some(expected) = case.get("expected") {
                 let actual = serde_json::to_value(reduced.unwrap()).unwrap();
                 assert_eq!(actual, *expected, "case {}", case["name"]);
+            } else if case["name"] == "changed_identity_across_revisions" {
+                assert!(
+                    reduced.is_ok(),
+                    "ownership correction should replace the old session"
+                );
             } else {
                 assert!(reduced.is_err(), "accepted case {}", case["name"]);
             }
@@ -1116,10 +1124,38 @@ mod tests {
             if let Some(expected) = case.get("expected") {
                 let actual = serde_json::to_value(reduced.unwrap()).unwrap();
                 assert_eq!(actual, *expected, "case {}", case["name"]);
+            } else if case["name"] == "changed_turn_on_revision" {
+                assert!(
+                    reduced.is_ok(),
+                    "ownership correction should replace the old turn"
+                );
             } else {
                 assert!(reduced.is_err(), "accepted case {}", case["name"]);
             }
         }
+    }
+
+    #[test]
+    fn lifecycle_correction_precedes_native_time_and_can_move_ownership() {
+        let event = format!("{:x}", Sha256::digest(b"corrected-lifecycle"));
+        let fixture = serde_json::json!({
+            "schema_version": 1,
+            "receiver_id": "receiver-fixture",
+            "source_id": "source-a",
+            "policy_epoch": 1,
+            "dirty_seq": 2,
+            "rows": [
+                {"event_id_hash":event,"revision":0,"kind":"lifecycle","time_ns":"200",
+                 "admitted_ns":"1","native_session_id":"old","payload":{"state":"failed"}},
+                {"event_id_hash":event,"revision":1,"kind":"lifecycle","time_ns":"100",
+                 "admitted_ns":"2","native_session_id":"new","payload":{"state":"completed"}}
+            ],
+            "invalidated": []
+        });
+        let reduced = reduce_json(&fixture.to_string()).unwrap();
+        assert_eq!(reduced.sessions.len(), 1);
+        assert_eq!(reduced.sessions[0].native_session_id, "new");
+        assert_eq!(reduced.sessions[0].reported_state, "completed");
     }
 
     #[test]

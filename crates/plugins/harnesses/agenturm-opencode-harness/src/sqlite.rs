@@ -1660,6 +1660,36 @@ mod tests {
     }
 
     #[test]
+    fn shell_aliases_share_exit_timeout_signal_and_check_semantics() {
+        for name in ["shell", "bash", "exec", "run"] {
+            for (metadata, expected_result, expected_check) in [
+                (json!({"exit":0}), "succeeded", Some("passed")),
+                (json!({"exit":1}), "failed", Some("failed")),
+                (json!({"exit":0,"timeout":true}), "failed", None),
+                (json!({"exit":0,"signal":"SIGTERM"}), "failed", None),
+            ] {
+                let facts = fixture_part(&json!({
+                    "name": name,
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "pytest tests"},
+                        "metadata": metadata,
+                    },
+                }));
+                assert_eq!(facts[0]["kind"], "tool", "{name}");
+                assert_eq!(facts[0]["payload"]["category"], "shell", "{name}");
+                assert_eq!(facts[0]["payload"]["result"], expected_result, "{name}");
+                if let Some(expected_check) = expected_check {
+                    assert_eq!(facts[1]["kind"], "check", "{name}");
+                    assert_eq!(facts[1]["payload"]["result"], expected_check, "{name}");
+                } else {
+                    assert_eq!(facts.len(), 1, "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn turn_membership_requires_a_retained_idle_boundary_and_exact_assistant_part() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(

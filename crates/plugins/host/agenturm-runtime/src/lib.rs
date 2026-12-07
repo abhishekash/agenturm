@@ -984,6 +984,15 @@ mod tests {
                 severity: "warning".into(),
             }
         );
+        let malformed = response
+            .replace("pi:custom", "pi:malformed")
+            .replace("private_content_in_code", "malformed_opencode_row");
+        let malformed = parse_source_batch(&malformed, "harness.pi").unwrap();
+        assert_eq!(malformed.observations.len(), 2);
+        assert!(malformed.observations.iter().any(|row| matches!(
+            &row.kind,
+            ObservationKind::Diagnostic { code, .. } if code == "malformed_opencode_row"
+        )));
         let added_payload = response.replace(
             "\"severity\":\"warning\"",
             "\"severity\":\"warning\",\"message\":\"private text\"",

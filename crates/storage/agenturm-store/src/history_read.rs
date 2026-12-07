@@ -27,7 +27,10 @@ pub(super) const PROJECTION_INDEX_NAMES: &[&str] = &[
     "agenturm_trace_observations_by_time",
     "agenturm_mcp_observations_by_time",
 ];
-
+pub(super) const WORKER_LIFECYCLE_INDEX_NAME: &str = "agenturm_worker_lifecycles_by_session";
+const WORKER_LIFECYCLE_INDEX: &str = "CREATE INDEX agenturm_worker_lifecycles_by_session ON agenturm_observations(
+    source_id, session_id, worker_id, turn_id, observed_at_unix_ns DESC, event_id DESC, revision DESC)
+    WHERE worker_id IS NOT NULL AND json_extract(kind_json, '$.kind')='lifecycle'";
 const PROJECTION_INDEXES: [&str; 2] = [
     "CREATE INDEX agenturm_trace_observations_by_time ON agenturm_observations(
         observed_at_unix_ns DESC, source_id DESC, event_id DESC, revision DESC)
@@ -49,6 +52,19 @@ pub(super) fn create_projection_indexes(connection: &Connection) -> Result<()> {
         connection.execute_batch(sql)?;
     }
     Ok(())
+}
+
+pub(super) fn create_worker_lifecycle_index(connection: &Connection) -> Result<()> {
+    connection.execute_batch(WORKER_LIFECYCLE_INDEX)?;
+    Ok(())
+}
+
+pub(super) fn validate_worker_lifecycle_index(connection: &Connection) -> Result<()> {
+    validate_named_indexes(
+        connection,
+        &[WORKER_LIFECYCLE_INDEX_NAME],
+        &[WORKER_LIFECYCLE_INDEX],
+    )
 }
 
 fn validate_named_indexes(
@@ -86,7 +102,11 @@ pub(super) fn drop_indexes(connection: &Connection) {
              DROP TABLE agenturm_session_catalog_state; DROP TABLE agenturm_session_summaries;",
         )
         .unwrap();
-    for name in INDEX_NAMES.iter().chain(PROJECTION_INDEX_NAMES) {
+    for name in INDEX_NAMES
+        .iter()
+        .chain(PROJECTION_INDEX_NAMES)
+        .chain([&WORKER_LIFECYCLE_INDEX_NAME])
+    {
         connection
             .execute_batch(&format!("DROP INDEX {name}"))
             .unwrap();
@@ -295,7 +315,13 @@ mod tests {
             .connection
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
             .unwrap();
-        let params = rusqlite::params!["session-000", "harness.fixture", i64::MAX, "relationship"];
+        let params = rusqlite::params![
+            "session-000",
+            "harness.fixture",
+            i64::MAX,
+            "relationship",
+            None::<i64>
+        ];
         let plan = explain
             .query_map(params, |row| row.get::<_, String>(3))
             .unwrap()
@@ -356,6 +382,7 @@ mod tests {
             .execute_batch(
                 "DROP INDEX agenturm_trace_observations_by_time;
                  DROP INDEX agenturm_mcp_observations_by_time;
+                 DROP INDEX agenturm_worker_lifecycles_by_session;
                  UPDATE agenturm_store_meta SET value='agenturm.observation-store.v32'
                  WHERE key='format';
                  PRAGMA user_version=32;",
