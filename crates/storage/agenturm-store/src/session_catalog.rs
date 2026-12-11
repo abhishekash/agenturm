@@ -14,7 +14,7 @@ use agenturm_kernel::ReadSnapshot;
 use agenturm_kernel::{ExtensionId, RelationshipKind};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_SESSION_PAGE_SIZE: usize = 256;
 /// Maximum number of explicit session identities accepted by a pinned read.
@@ -24,7 +24,16 @@ pub(super) const SCHEMA_WITH_READINESS: i64 = 30;
 pub(super) struct CachedSessionPage {
     limit: usize,
     used_catalog: bool,
+    version: i64,
+    read: SessionRead,
     page: SessionPage,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionRead {
+    Exact,
+    Roster,
+    Preview,
 }
 
 fn current_sql(before: bool) -> String {
@@ -193,13 +202,30 @@ const WORKER_LIFECYCLES_SQL: &str = "SELECT o.kind_json, o.observed_at_unix_ns, 
            AND retired.revision>o.revision
        )
      ORDER BY o.worker_id, o.turn_id, o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC";
-const SOURCE_GAP_SEQUENCE_SQL: &str = "SELECT MAX(h.sequence)
-     FROM agenturm_observations gap
-     JOIN agenturm_history_batches h ON h.request_id=gap.request_id
+macro_rules! source_gap_sql {
+    ($index:literal) => {
+        concat!(
+            "SELECT MAX(h.sequence)
+     FROM agenturm_observations gap ",
+            $index,
+            "
+     CROSS JOIN agenturm_history_batches h ON h.request_id=gap.request_id
      WHERE gap.source_id=?1 AND gap.scope='source'
        AND json_extract(gap.kind_json,'$.kind')='diagnostic'
        AND json_extract(gap.kind_json,'$.code')='possible_source_gap'
-       AND h.sequence<=?2";
+       AND h.sequence<=?2"
+        )
+    };
+}
+const SOURCE_GAP_SEQUENCE_SQL: &str = source_gap_sql!("INDEXED BY agenturm_source_gaps");
+const LEGACY_SOURCE_GAP_SEQUENCE_SQL: &str =
+    source_gap_sql!("INDEXED BY agenturm_observations_by_source_time");
+// Older collectors may still own the writer lease. A covering-index probe
+// bounds legacy reads without assuming that an unchecked source has no gaps.
+const LEGACY_SOURCE_GAP_PROBE_SQL: &str = "SELECT NOT EXISTS (
+    SELECT 1 FROM agenturm_observations INDEXED BY agenturm_observations_by_source_time
+    WHERE source_id=?1 LIMIT 1 OFFSET ?2)";
+const LEGACY_SOURCE_GAP_LIMIT: i64 = 256;
 
 fn lifecycle_state(kind_json: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(kind_json)
@@ -258,6 +284,9 @@ pub struct SessionPage {
     pub sessions: Vec<SessionSummary>,
     pub snapshot_id: ReadSnapshot,
     pub next_before: Option<SessionPosition>,
+    /// Local readers could not verify lifecycle coverage on a legacy index.
+    #[serde(skip)]
+    pub lifecycle_coverage_partial: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -295,8 +324,8 @@ pub struct SessionLifecycle {
 impl Store {
     /// A first-screen subset for readers that would otherwise have to group
     /// the entire observation history. Candidate discovery uses a fixed
-    /// window of the time index. Pinned reads supply complete facts/counts
-    /// for those identities. Only the full roster owns a pagination cursor.
+    /// window of the time index. Pinned reads supply retained counts and the
+    /// available lifecycle facts. Only the full roster owns a pagination cursor.
     pub fn recent_sessions_during_catalog_build(&self) -> Result<Option<SessionPage>> {
         let version: i64 = self
             .connection
@@ -329,7 +358,7 @@ impl Store {
         }
         let mut query = SessionQuery::latest(keys.len());
         query.session_keys = Some(keys);
-        self.query_sessions(&query).map(Some)
+        self.query_roster_sessions(&query).map(Some)
     }
 
     /// Reads at most the requested number of source-scoped sessions at a
@@ -337,7 +366,19 @@ impl Store {
     /// An active traversal keeps its ordering and lifecycle evidence when
     /// later collection commits. Pruning expires older snapshots.
     pub fn query_sessions(&self, query: &SessionQuery) -> Result<SessionPage> {
-        self.query_sessions_impl(query, None)
+        self.query_sessions_impl(query, None, SessionRead::Exact)
+    }
+
+    /// Interactive roster reads bound diagnostic work on older stores. If
+    /// coverage cannot be verified, the page omits the affected run states.
+    pub fn query_roster_sessions(&self, query: &SessionQuery) -> Result<SessionPage> {
+        self.query_sessions_impl(query, None, SessionRead::Roster)
+    }
+
+    /// First paint from the ready session catalog, before reading lifecycle
+    /// facts. The returned identities and review versions share a snapshot.
+    pub fn session_roster_preview(&self, limit: usize) -> Result<SessionPage> {
+        self.query_sessions_impl(&SessionQuery::latest(limit), None, SessionRead::Preview)
     }
 
     pub fn query_sessions_from_sources(
@@ -345,13 +386,14 @@ impl Store {
         query: &SessionQuery,
         allowed_sources: &BTreeSet<ExtensionId>,
     ) -> Result<SessionPage> {
-        self.query_sessions_impl(query, Some(allowed_sources))
+        self.query_sessions_impl(query, Some(allowed_sources), SessionRead::Exact)
     }
 
     fn query_sessions_impl(
         &self,
         query: &SessionQuery,
         allowed_sources: Option<&BTreeSet<ExtensionId>>,
+        read: SessionRead,
     ) -> Result<SessionPage> {
         if !(1..=MAX_SESSION_PAGE_SIZE).contains(&query.limit) {
             return Err(StoreError::Invalid("session page limit is invalid"));
@@ -411,9 +453,13 @@ impl Store {
             current && version >= SCHEMA_WITH_READINESS && backfill::is_ready(&transaction)?;
         #[cfg(test)]
         let used_catalog = used_catalog && !tests::legacy_catalog();
+        if read == SessionRead::Preview && !used_catalog {
+            return Ok(SessionPage::default());
+        }
         // Only reuse the unrestricted first page. Resolve its watermark and
         // retention incarnation in this transaction before consulting the cache.
-        let cacheable = allowed_sources.is_none()
+        let cacheable = read != SessionRead::Preview
+            && allowed_sources.is_none()
             && query.harness_id.is_none()
             && query.before.is_none()
             && query.snapshot_id.is_none()
@@ -423,6 +469,8 @@ impl Store {
             && cached.limit == query.limit
             && cached.page.snapshot_id == snapshot_id
             && cached.used_catalog == used_catalog
+            && cached.version == version
+            && cached.read == read
         {
             return Ok(cached.page.clone());
         }
@@ -472,6 +520,32 @@ impl Store {
             )?
         };
 
+        if read == SessionRead::Preview {
+            let sessions = rows
+                .by_ref()
+                .take(query.limit)
+                .map(|packed| {
+                    let (harness_id, session_id, observed_at_unix_ns, review_version) = packed?;
+                    Ok(SessionSummary {
+                        harness_id: parse_harness_id(&harness_id)?,
+                        session_id,
+                        observed_at_unix_ns,
+                        review_version,
+                        lifecycle: None,
+                        worker_lifecycles: Vec::new(),
+                        worker_lifecycles_truncated: false,
+                        parent_session_id: None,
+                        relationship_kind: None,
+                    })
+                })
+                .collect::<Result<_>>()?;
+            return Ok(SessionPage {
+                sessions,
+                snapshot_id,
+                ..SessionPage::default()
+            });
+        }
+
         // Load lifecycle and relationship facts only for these summaries.
         // Modern stores have a sparse index for these two fact kinds.
         let mut latest_fact = transaction.prepare_cached(if version >= 28 {
@@ -487,27 +561,48 @@ impl Store {
         } else {
             LEGACY_LIFECYCLE_ROWS_SQL
         })?;
-        let mut source_gap = transaction.prepare_cached(SOURCE_GAP_SEQUENCE_SQL)?;
+        let mut legacy_gap_probe = (read == SessionRead::Roster && (28..35).contains(&version))
+            .then(|| transaction.prepare_cached(LEGACY_SOURCE_GAP_PROBE_SQL))
+            .transpose()?;
+        let mut source_gap = transaction.prepare_cached(match version {
+            35.. => SOURCE_GAP_SEQUENCE_SQL,
+            28.. => LEGACY_SOURCE_GAP_SEQUENCE_SQL,
+            _ => source_gap_sql!(""),
+        })?;
         #[cfg(test)]
         tests::clear_status(&latest_fact);
         let mut sessions = Vec::<SessionSummary>::with_capacity(query.limit);
-        let mut source_gaps = std::collections::BTreeMap::<String, Option<u64>>::new();
+        let mut source_gaps = BTreeMap::<String, (bool, Option<u64>)>::new();
+        let mut lifecycle_coverage_partial = false;
         for packed in rows.by_ref().take(query.limit) {
             let (harness_id, session_id, observed_at_unix_ns, review_version) = packed?;
-            let gap_sequence = if let Some(sequence) = source_gaps.get(&harness_id) {
-                *sequence
-            } else {
-                let sequence = source_gap
-                    .query_row(params![harness_id, receipt_watermark], |row| {
-                        row.get::<_, Option<u64>>(0)
-                    })?;
-                source_gaps.insert(harness_id.clone(), sequence);
-                sequence
-            };
+            let (coverage_known, gap_sequence) =
+                if let Some(coverage) = source_gaps.get(&harness_id) {
+                    *coverage
+                } else {
+                    let coverage_known = match &mut legacy_gap_probe {
+                        Some(probe) => probe
+                            .query_row(params![harness_id, LEGACY_SOURCE_GAP_LIMIT], |row| {
+                                row.get::<_, bool>(0)
+                            })?,
+                        None => true,
+                    };
+                    let sequence = if coverage_known {
+                        source_gap.query_row(params![harness_id, receipt_watermark], |row| {
+                            row.get::<_, Option<u64>>(0)
+                        })?
+                    } else {
+                        None
+                    };
+                    source_gaps.insert(harness_id.clone(), (coverage_known, sequence));
+                    (coverage_known, sequence)
+                };
+            lifecycle_coverage_partial |= !coverage_known;
             // One sparse pass over this session's lifecycle rows serves
             // both jobs: per-turn maxima (top two turns, for the
             // newer-turn rule) and the lifecycle candidates themselves.
-            let (top_turn, top_sequence, runner_sequence, lifecycle_candidates) = {
+            let (top_turn, top_sequence, runner_sequence, lifecycle_candidates) = if coverage_known
+            {
                 let mut rows = lifecycle_rows_stmt.query(params![
                     session_id,
                     harness_id,
@@ -560,6 +655,8 @@ impl Store {
                     .take(2)
                     .collect::<Vec<_>>();
                 (top_turn_name, top_sequence, runner, candidates)
+            } else {
+                (None, None, None, Vec::new())
             };
             let lifecycle = lifecycle_candidates
                 .first()
@@ -585,24 +682,28 @@ impl Store {
                     },
                 )
                 .transpose()?;
-            let relationship = latest_fact
-                .query_row(
-                    params![
-                        session_id,
-                        harness_id,
-                        receipt_watermark,
-                        "relationship",
-                        gap_sequence,
-                        top_turn.as_deref(),
-                        runner_sequence,
-                        top_sequence
-                    ],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
+            let relationship = if coverage_known {
+                latest_fact
+                    .query_row(
+                        params![
+                            session_id,
+                            harness_id,
+                            receipt_watermark,
+                            "relationship",
+                            gap_sequence,
+                            top_turn.as_deref(),
+                            runner_sequence,
+                            top_sequence
+                        ],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+            } else {
+                None
+            };
             let mut worker_lifecycles = Vec::new();
             let mut worker_lifecycles_truncated = false;
-            if let Some(worker_facts) = worker_facts.as_mut() {
+            if coverage_known && let Some(worker_facts) = worker_facts.as_mut() {
                 let mut worker_rows = worker_facts.query(params![
                     session_id,
                     harness_id,
@@ -682,11 +783,14 @@ impl Store {
             sessions,
             snapshot_id,
             next_before,
+            lifecycle_coverage_partial,
         };
         if cacheable {
             self.latest_session_page.replace(Some(CachedSessionPage {
                 limit: query.limit,
                 used_catalog,
+                version,
+                read,
                 page: page.clone(),
             }));
         }

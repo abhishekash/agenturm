@@ -191,7 +191,7 @@ fn pi_process_uses_injected_decoder_across_commit_retry_and_restart() {
     assert!(snapshot.observations.iter().any(|row| {
         row.kind
             == agenturm_kernel::ObservationKind::Lifecycle {
-                state: "interrupted".into(),
+                state: "failed".into(),
                 reason_code: Some("pi_stop_error".into()),
             }
     }));
@@ -259,7 +259,7 @@ fn pi_process_uses_injected_decoder_across_commit_retry_and_restart() {
     assert!(restored.observations.iter().any(|row| {
         row.kind
             == agenturm_kernel::ObservationKind::Lifecycle {
-                state: "interrupted".into(),
+                state: "failed".into(),
                 reason_code: Some("pi_stop_error".into()),
             }
     }));

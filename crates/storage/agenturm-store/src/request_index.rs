@@ -609,6 +609,7 @@ mod tests {
                 "DROP TABLE agenturm_request_index;
                  DROP TABLE agenturm_request_index_state;
                  DROP INDEX IF EXISTS agenturm_worker_lifecycles_by_session;
+                 DROP INDEX IF EXISTS agenturm_source_gaps;
                  DROP INDEX IF EXISTS agenturm_trace_observations_by_time;
                  DROP INDEX IF EXISTS agenturm_mcp_observations_by_time;
                  UPDATE agenturm_store_meta SET value='agenturm.observation-store.v30'

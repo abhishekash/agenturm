@@ -1,5 +1,12 @@
 # Changelog
 
+## Rust 0.3.29 — open agents while history loads
+
+- The cockpit opens a selectable roster from the session catalog before it loads run states, titles, and attention. A source-gap index keeps status reads from scanning unrelated history; while an older collector holds the writer lease, the cockpit bounds legacy reads and marks unverified run states as unavailable.
+- CI covers indexed and bounded startup reads and opens recorded session evidence in a real terminal while an older writer still holds the history lease.
+
+[Rust 0.3.29 release notes](docs/releases/rust-0.3.29.html)
+
 ## Rust 0.3.28 — roster loading fix
 
 - Fix a severe first-load stall in session loading introduced in 0.3.26: the per-session lifecycle fact query carried a correlated newer-turn scan over the whole source, so the first roster page could take seconds (and far longer on large histories) while the cockpit sat on "Loading session evidence…". Lifecycle facts are now fetched once per session through the sparse index and reduced in Rust, preserving exact correction and newer-turn semantics. On a 200-session telemetry-heavy store the first roster page drops from ~7s to ~0.2s in debug builds. Regression tests for bounded roster loading and crowded session work-log loads now run in CI.

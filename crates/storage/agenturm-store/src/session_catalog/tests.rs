@@ -127,11 +127,11 @@ fn downgrade(connection: &Connection, version: i64) {
             .execute_batch(&format!("DROP INDEX IF EXISTS {name}"))
             .unwrap();
     }
-    if version < 34 {
+    if version < 35 {
         connection
             .execute_batch(&format!(
                 "DROP INDEX IF EXISTS {}",
-                crate::history_read::WORKER_LIFECYCLE_INDEX_NAME
+                crate::history_read::SOURCE_GAP_INDEX_NAME
             ))
             .unwrap();
     }
@@ -481,10 +481,16 @@ fn post_append_catalog_matches_aggregate_with_bounded_work() {
     assert!(!recent_archive.sessions.is_empty() && recent_archive.sessions.len() <= 16);
     assert_eq!(recent_archive.snapshot_id, archive.snapshot_id);
     assert!(recent_archive.next_before.is_none());
+    assert!(recent_archive.lifecycle_coverage_partial);
     for row in &recent_archive.sessions {
         assert!(
-            archive.sessions.contains(row),
-            "recent rows must include their full retained version and facts"
+            archive
+                .sessions
+                .iter()
+                .any(|full| full.harness_id == row.harness_id
+                    && full.session_id == row.session_id
+                    && full.review_version == row.review_version),
+            "recent rows must include their full retained version"
         );
     }
     let mut writer = Store::open(fixture.db()).unwrap();
@@ -498,9 +504,16 @@ fn post_append_catalog_matches_aggregate_with_bounded_work() {
         archive
     );
     assert!(!ROSTER_WORK.get().0);
-    assert_eq!(
-        reader.recent_sessions_during_catalog_build().unwrap(),
-        Some(recent_archive)
+    let recent_upgraded = reader
+        .recent_sessions_during_catalog_build()
+        .unwrap()
+        .unwrap();
+    assert!(!recent_upgraded.lifecycle_coverage_partial);
+    assert!(
+        recent_upgraded
+            .sessions
+            .iter()
+            .all(|row| archive.sessions.contains(row))
     );
     assert_eq!(finish_build(&mut writer, 137).0, 24_000);
     assert_eq!(reader.recent_sessions_during_catalog_build().unwrap(), None);
@@ -1046,6 +1059,109 @@ fn catalog_first_page_load_stays_bounded_on_telemetry_heavy_history() {
         "expected a corrected failed lifecycle on the first page"
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn roster_preview_and_gap_lookup_stay_indexed_during_an_upgrade() {
+    let fixture = Fixture::new();
+    let path = fixture.db();
+    let source = "harness.fixture";
+    let mut store = Store::open(&path).unwrap();
+    let mut lifecycle = event("started", "current-agent", 10);
+    lifecycle.kind = ObservationKind::Lifecycle {
+        state: "running".into(),
+        reason_code: None,
+    };
+    let mut gap = event("gap", "unused", 20);
+    gap.identity = ObservationIdentity {
+        scope: StoredScope::Source,
+        session_id: None,
+        worker_id: None,
+        turn_id: None,
+        operation_id: None,
+    };
+    gap.kind = ObservationKind::Diagnostic {
+        code: "possible_source_gap".into(),
+        severity: "warning".into(),
+    };
+    let noise = (0..2048)
+        .map(|index| event(&format!("noise-{index}"), "archive", 1))
+        .collect();
+    store
+        .commit_batch(&batch(source, None, "noise", noise))
+        .unwrap();
+    store
+        .commit_batch(&batch(source, Some("noise"), "start", vec![lifecycle]))
+        .unwrap();
+    store
+        .commit_batch(&batch(source, Some("start"), "gap", vec![gap]))
+        .unwrap();
+
+    let args = params![source, i64::MAX];
+    let plan = explain(&store, SOURCE_GAP_SEQUENCE_SQL, args);
+    assert!(
+        plan.contains("SEARCH gap USING INDEX agenturm_source_gaps (source_id=?)"),
+        "{plan}"
+    );
+    let mut statement = store.connection.prepare(SOURCE_GAP_SEQUENCE_SQL).unwrap();
+    let gap_sequence: Option<u64> = statement.query_row(args, |row| row.get(0)).unwrap();
+    assert!(gap_sequence.is_some());
+    assert!(work(&statement).vm < 100);
+    drop(statement);
+
+    // Simulate an older process still owning a v34 database. The reader must
+    // present selectable sessions without blocking on migration or scanning
+    // the source, and must not report Running across the unchecked gap.
+    store
+        .connection
+        .execute_batch("DROP INDEX agenturm_source_gaps; PRAGMA user_version=34;")
+        .unwrap();
+    let reader = Store::open_read_only(&path).unwrap();
+    let mut probe = reader
+        .connection
+        .prepare(LEGACY_SOURCE_GAP_PROBE_SQL)
+        .unwrap();
+    let args = params![source, LEGACY_SOURCE_GAP_LIMIT];
+    let plan = explain(&reader, LEGACY_SOURCE_GAP_PROBE_SQL, args);
+    assert!(
+        plan.contains("USING COVERING INDEX agenturm_observations_by_source_time"),
+        "{plan}"
+    );
+    let coverage_known: bool = probe.query_row(args, |row| row.get(0)).unwrap();
+    assert!(!coverage_known);
+    assert!(work(&probe).vm < 2_000);
+    drop(probe);
+    let preview = reader.session_roster_preview(1).unwrap();
+    assert_eq!(preview.sessions[0].session_id, "current-agent");
+    assert!(preview.next_before.is_none());
+    let query = SessionQuery::latest(1);
+    let page = reader.query_roster_sessions(&query).unwrap();
+    assert_eq!(page.snapshot_id, preview.snapshot_id);
+    assert!(page.lifecycle_coverage_partial);
+    assert!(page.sessions[0].lifecycle.is_none());
+    assert!(
+        !reader
+            .query_sessions(&query)
+            .unwrap()
+            .lifecycle_coverage_partial
+    );
+    // Put the interactive page back in cache before the schema-only upgrade.
+    assert!(
+        reader
+            .query_roster_sessions(&query)
+            .unwrap()
+            .lifecycle_coverage_partial
+    );
+
+    drop(store);
+    let _writer = Store::open(&path).unwrap();
+    let page = reader.query_roster_sessions(&query).unwrap();
+    assert_eq!(page.snapshot_id, preview.snapshot_id);
+    assert!(!page.lifecycle_coverage_partial);
+    assert!(
+        page.sessions[0].lifecycle.is_none(),
+        "gap invalidates earlier state"
+    );
 }
 
 fn ms(duration: Duration) -> f64 {

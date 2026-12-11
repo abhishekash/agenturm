@@ -168,6 +168,7 @@ def replay(f, width, height, save_cells, check_fixed):
         sample("Agents / Today", "T", "[T Today", "Checkout review")
         sample("Agents / search", ["O", "/", "absent-checkout-task"], "No sessions match")
         key("\x1b")
+        wait(absent=("Enter / Esc keep search",))
         key("a")
         wait("Checkout review", absent=("No sessions match",))
         sample("Help", "?", "Help · Command center")
@@ -179,12 +180,22 @@ def replay(f, width, height, save_cells, check_fixed):
         sample("Home", [], "No open requests", "For review", "Working")
         sample("Exact-turn review", "\r", "Review · exact turn", "Tool")
         roster()
-        sample("Workspace activity", "2", "session_discovered", "Action")
-        sample("Event inspector", "\r", "Event detail", "Revision", absent=("Time              Type",))
+        sample("Workspace work log", "2", "Work log", "Activity · session_", "Action")
+        sample(
+            "Work log entry", "\r", "Selected operation", "session_discovered", "Retained evidence only"
+        )
         key("\x1b")
-        sample("MCP calls", "3", "search_code", "failed")
-        sample("MCP inventory", "i", "Observed", "github", "Counts cover loaded calls")
+        sample("MCP calls", "3", "Tool / method", "search_code", "failed")
+        inventory = sample(
+            "MCP inventory", "i", "Observed", "github", "Counts cover loaded calls",
+            absent=("Tool / method",),
+        )
+        require(
+            re.search(r"github\s+Observed\b.*\s2\s+1$", inventory, re.MULTILINE),
+            "MCP inventory must show two page calls and one error",
+        )
         key("i")
+        wait("Tool / method", "search_code")
         sample("MCP detail", "\r", "Operation detail", "Observed", absent=("Tool / method",))
         if check_fixed:
             key("#")
@@ -232,7 +243,7 @@ def replay(f, width, height, save_cells, check_fixed):
         sample("Inspector overview", "\r", "Recorded state", tab="Overview")
         sample("Inspector prompts", "\t", "User prompt", tab="Prompts")
         sample("Inspector details", "\t", "Session details", tab="Details")
-        sample("Inspector activity", "\t", "session_discovered", tab="Activity")
+        sample("Inspector work log", "\t", "Activity · session_", tab="Work log")
         sample(
             "Inspector MCP (no foreign calls)",
             "\t",
@@ -337,7 +348,7 @@ def replay(f, width, height, save_cells, check_fixed):
 def empty_screens(f, width, height):
     paths = [
         ("", "No sessions collected yet"),
-        ("2", "No recorded activity on this page"),
+        ("2", "No recorded work on this page"),
         ("3", "No recorded operations"),
         ("4", "No trace evidence on this page"),
         ("5", "No recorded host samples"),
