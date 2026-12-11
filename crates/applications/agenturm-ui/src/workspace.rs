@@ -3178,6 +3178,37 @@ impl Workspace {
             }
             return true;
         }
+        // Developer work-log controls. These never fire while the `/`
+        // draft owns text (work_log_available checks editing state).
+        if view.page.ui.work_log_available() {
+            match key {
+                KeyCode::Char('f') => {
+                    if let Some(filter) = view.page.ui.cycle_work_log_filter() {
+                        self.message = Some(format!(
+                            "Work log · {} · loaded actions only",
+                            filter.label()
+                        ));
+                    }
+                    return true;
+                }
+                KeyCode::Char('#') => {
+                    if let Some(shown) = view.page.ui.toggle_work_log_references() {
+                        self.message = Some(format!(
+                            "Work log references {}",
+                            if shown { "shown" } else { "hidden" }
+                        ));
+                    }
+                    return true;
+                }
+                KeyCode::Char('W') => {
+                    if let Some(status) = view.page.ui.cycle_work_log_worker() {
+                        self.message = Some(status);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if let Some(analytics::HistoryAnalytics::Metrics(browser)) = view.active_analytics_mut()
             && (key == KeyCode::Char('/') || browser.editing_filter())
         {
@@ -4178,6 +4209,36 @@ impl Workspace {
                     return false;
                 };
                 index
+            } else if let Some(detail) = view
+                .page
+                .ui
+                .selected_evidence()
+                .and_then(|table| table.work_log.get(view.page.ui.evidence_actual_row()?))
+                .and_then(|entry| entry.detail.as_ref())
+            {
+                // Work log reveal: preselect the exact occurrence behind
+                // the selected entry (worker included); never fall back
+                // to another operation's detail.
+                let matched = view
+                    .page
+                    .operation_details
+                    .iter()
+                    .filter(|entry| entry.kind == kind)
+                    .position(|entry| {
+                        entry.source_id == detail.source_id
+                            && entry.session_id == detail.session_id
+                            && entry.worker_id == detail.worker_id
+                            && entry.turn_id == detail.turn_id
+                            && entry.operation_id == detail.operation_id
+                            && entry.event_id == detail.event_id
+                            && entry.revision == detail.revision
+                    });
+                let Some(index) = matched else {
+                    self.message =
+                        Some("No permitted detail for the selected work-log operation".into());
+                    return false;
+                };
+                index
             } else {
                 0
             };
@@ -4616,7 +4677,7 @@ impl Workspace {
         let mut sections = keymap::help_sections(context);
         let mut current = Vec::new();
         if self.backfill.is_some() {
-            current.push("Activity shows recent backfill. Each runtime can backfill its latest 10 sessions updated within 48 hours. C cancels a running backfill from the Activity table. History keeps previously collected evidence indefinitely.".into());
+            current.push("Work log shows recent backfill. Each runtime can backfill its latest 10 sessions updated within 48 hours. C cancels a running backfill from the Work log table. History keeps previously collected evidence indefinitely.".into());
         }
         if context == keymap::Context::CommandCenter {
             current.push("Today means updated on the local calendar date. Older open requests remain in History → Attention and Home. O History removes only the time limit.".into());
@@ -6051,7 +6112,7 @@ fn pending_evidence_titles(selection: &HistorySelection) -> Option<(&'static str
             Some(("Session inspector", "Permissions"))
         }
         HistorySelection::All(WorkspaceView::Activity)
-        | HistorySelection::Session(_, SessionView::Activity) => Some(("Activity", "Event detail")),
+        | HistorySelection::Session(_, SessionView::Activity) => Some(("Work log", "Event detail")),
         HistorySelection::All(WorkspaceView::Mcp) => Some(("MCP", "Tool call")),
         HistorySelection::All(WorkspaceView::Findings) => Some(("Findings", "Evidence inspector")),
         HistorySelection::All(WorkspaceView::Host) => Some(("Host now", "Collection status")),
@@ -7582,6 +7643,7 @@ mod tests {
                 kind: OperationDetailKind::Edit,
                 source_id: session.harness_id.clone(),
                 session_id: session.session_id.clone(),
+                worker_id: session.worker_id.clone(),
                 turn_id: turn.into(),
                 event_id: event.into(),
                 revision,
@@ -10503,7 +10565,7 @@ mod tests {
                 &mut workspace,
                 &sender,
                 &screen,
-                "2 Activity",
+                "2 Work log",
                 click
             ));
             assert!(matches!(
@@ -10601,7 +10663,7 @@ mod tests {
             &mut workspace,
             &sender,
             &screen,
-            "2 Activity",
+            "2 Work log",
             MouseEventKind::Down(MouseButton::Left)
         ));
         assert!(receiver.try_recv().is_err());
@@ -11639,7 +11701,7 @@ mod tests {
             "Overview",
             "Prompts",
             "Details",
-            "Activity",
+            "Work log",
             "MCP",
             "Tools",
             "Codex session",
@@ -11684,7 +11746,7 @@ mod tests {
         assert!(!press(&mut workspace, &sender, KeyCode::Enter));
         // The existing Ctrl+Arrow shortcuts also switch sections directly.
         for (mode, title) in [
-            (SessionView::Activity, "Activity"),
+            (SessionView::Activity, "Work log"),
             (SessionView::Mcp, "MCP"),
             (SessionView::Tools, "Operations"),
             (SessionView::Permissions, "Permissions"),
@@ -12011,6 +12073,7 @@ mod tests {
             kind: OperationDetailKind::Edit,
             source_id: turn.harness_id.clone(),
             session_id: turn.session_id.clone(),
+            worker_id: turn.worker_id.clone(),
             turn_id: turn.turn_id.clone(),
             operation_id: "edit-op".into(),
             event_id: "exact-edit".into(),

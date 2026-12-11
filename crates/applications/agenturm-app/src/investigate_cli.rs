@@ -481,13 +481,14 @@ mod linux {
                         event_id: event,
                         revision,
                         session_id: session,
+                        worker_id: scope.worker_id.as_deref(),
                         turn_id: Some(turn),
                         operation_id,
                     };
                     let private = |kind| PrivateEvidenceSelection {
                         source_id: source.clone(),
                         session_id: session.clone(),
-                        worker_id: None,
+                        worker_id: scope.worker_id.clone(),
                         event_id: event.clone(),
                         revision,
                         kind,

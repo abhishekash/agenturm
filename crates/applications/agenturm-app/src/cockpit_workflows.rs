@@ -687,6 +687,7 @@ pub(super) fn execute_prompt_with_config(
                 operation.kind,
                 &agenturm_store::CodexOperationSelection {
                     session_id: &operation.session_id,
+                    worker_id: operation.worker_id.as_deref(),
                     turn_id: Some(&operation.turn_id),
                     operation_id: &operation.operation_id,
                     event_id: &operation.event_id,

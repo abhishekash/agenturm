@@ -47,7 +47,7 @@ impl Tab {
             Self::Overview => "Overview",
             Self::Prompts => "Prompts",
             Self::Details => "Details",
-            Self::Activity => "Activity",
+            Self::Activity => "Work log",
             Self::Mcp => "MCP",
             Self::Tools => "Tools",
             Self::Permissions => "Permissions",
@@ -160,7 +160,14 @@ pub(super) fn draw(
         } else {
             table.draw_with_inspector_filtered(frame, body, visible, ui.scroll, true);
         }
-        Some("↑↓ select · Enter inspect · / filter · Esc back".to_owned())
+        if table.is_work_log() {
+            Some(
+                "↑↓ select · Enter detail · / filter · f kind · # refs · W worker · Esc back"
+                    .to_owned(),
+            )
+        } else {
+            Some("↑↓ select · Enter inspect · / filter · Esc back".to_owned())
+        }
     } else {
         crate::render_selected_pane(frame, ui, body);
         None

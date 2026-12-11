@@ -11,6 +11,7 @@ use agenturm_ui::{
 pub(crate) mod permissions;
 mod table;
 pub(super) mod turn_review;
+pub(crate) mod work_log;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct SessionPaneIds {
@@ -91,13 +92,12 @@ pub(super) fn add_workspace_panes(snapshot: &mut Snapshot) -> WorkspacePaneIds {
     let mut evidence: Vec<_> = snapshot.observations.iter().collect();
     evidence.sort_unstable_by_key(|&row| observation_order(row));
     let scope = ViewScope::Workspace;
-    let activity = rows_or_empty(
-        evidence
-            .iter()
-            .map(|row| activity_row(row, scope))
-            .collect(),
-        "No recorded activity on this page",
+    let work_log = work_log::project_workspace(
+        &evidence,
+        snapshot.history_snapshot_id,
+        snapshot.observations_truncated,
     );
+    let activity = work_log_rows(&work_log, false);
     let (mcp, calls) = mcp_rows(&evidence, scope);
     let mcp = rows_or_empty(mcp, "No recorded MCP tool observations on this page");
     let findings = rows_or_empty(
@@ -113,7 +113,7 @@ pub(super) fn add_workspace_panes(snapshot: &mut Snapshot) -> WorkspacePaneIds {
     let usage = usage_rows(&evidence, scope);
     let (traces, trace_table) = trace_presentation(&evidence, scope);
     let traces = rows_or_empty(traces, "No trace evidence on this page");
-    let activity_table = activity_table(&evidence);
+    let activity_table = work_log::evidence_table(&work_log, false);
     let findings_table = table::findings(&evidence);
     let usage_table = table::usage(&evidence);
     let mcp = insert_pane(snapshot, "app.workspace-mcp", "MCP", mcp);
@@ -123,7 +123,7 @@ pub(super) fn add_workspace_panes(snapshot: &mut Snapshot) -> WorkspacePaneIds {
         "Operations",
         operations,
     );
-    let activity = insert_pane(snapshot, "app.workspace-activity", "Activity", activity);
+    let activity = insert_pane(snapshot, "app.workspace-activity", "Work log", activity);
     let findings = insert_pane(snapshot, "app.workspace-findings", "Findings", findings);
     let usage = insert_pane(snapshot, "app.workspace-usage", "Usage", usage);
     let traces = insert_pane(snapshot, "app.workspace-traces", "Traces", traces);
@@ -175,17 +175,21 @@ pub(super) fn add_session_panes_for_view(
     let mut overview = session_overview_rows(session, &evidence, snapshot.observations_truncated);
     overview.extend(declared_worker_rows(&evidence));
 
-    let activity = rows_or_empty(
-        evidence
-            .iter()
-            .map(|row| activity_row(row, ViewScope::Session))
-            .collect(),
-        "No observations for this session on this page",
+    let session_work_log = work_log::project_session(
+        &evidence,
+        agenturm_ui::WorkAgent {
+            source_id: source_id.to_owned(),
+            session_id: session_id.to_owned(),
+            title: session.task_title.as_ref().map(|title| title.to_string()),
+        },
+        snapshot.history_snapshot_id,
+        snapshot.observations_truncated,
     );
+    let activity = work_log_rows(&session_work_log, true);
     let mut tables = OperationTables::new();
     let (operations, groups) = operation_rows(&evidence);
-    let mut activity_table = activity_table(&evidence);
-    activity_table.spec.empty = "No observations for this session on this page.";
+    let mut activity_table = work_log::evidence_table(&session_work_log, true);
+    activity_table.spec.empty = "No recorded work for this session on this page.";
     let mcp = needs(SessionView::Mcp).then(|| mcp_rows(&evidence, ViewScope::Session));
     let usage = needs(SessionView::Usage).then(|| {
         (
@@ -212,7 +216,7 @@ pub(super) fn add_session_panes_for_view(
         rows_or_empty(operations, "No recorded tool operations on this page"),
     );
     tables.insert(tools.clone(), groups);
-    let activity = insert_pane(snapshot, "app.session-activity", "Activity", activity);
+    let activity = insert_pane(snapshot, "app.session-activity", "Work log", activity);
     let mut evidence_tables = EvidenceTables::from([(activity.clone(), activity_table)]);
     let usage = usage.map(|(rows, table)| {
         let id = insert_pane(snapshot, "app.session-usage", "Usage", rows);
@@ -437,7 +441,7 @@ fn session_overview_rows(
     ));
     rows.push(metric(
         "Open",
-        "s Activity · Ctrl+R Review · t Traces · u Usage · P Prompts",
+        "s Work log · Ctrl+R Review · t Traces · u Usage · P Prompts",
     ));
     rows
 }
@@ -554,7 +558,7 @@ fn failures_summary(evidence: &[&Observation]) -> String {
         "No failures recorded on this page".into()
     } else {
         format!(
-            "{failures} recorded failure signal{} on this page · open Activity or Review for exact evidence",
+            "{failures} recorded failure signal{} on this page · open Work log or Review for exact evidence",
             if failures == 1 { "" } else { "s" }
         )
     }
@@ -798,7 +802,7 @@ fn session_details_rows(
     rows.push(metric(
         "Diagnostics",
         format!(
-            "{failures} recorded failure signal{} on this page · open Findings or Activity for exact evidence",
+            "{failures} recorded failure signal{} on this page · open Findings or Work log for exact evidence",
             if failures == 1 { "" } else { "s" }
         ),
     ));
@@ -1380,45 +1384,33 @@ fn rows_or_empty(rows: Vec<MetricRow>, empty: &str) -> Vec<MetricRow> {
     rows
 }
 
-fn activity_table(evidence: &[&Observation]) -> EvidenceTable {
-    // The Activity table projects one row per observation, in the same order.
-    // Keep exact keys in the explicit inspector, not in the visible action cell.
-    let mut table = table::activity(evidence);
-    for (index, (display, observation)) in table.rows.iter_mut().zip(evidence).enumerate() {
-        match &observation.kind {
-            ObservationKind::NativeRequest(_) => {
-                table.native_request_rows.insert(index);
-            }
-            ObservationKind::FileChange(change) => {
-                display.details.push(metric("Digest", &change.digest));
-            }
-            ObservationKind::WorkerSpawn(_) | ObservationKind::WorkerLaunch(_) => {
-                display.cells[3] = "Child worker".into();
-            }
-            ObservationKind::TraceSpan(span) => {
-                display.cells[3] = "Trace span".into();
-                display.details.push(metric("Trace", &span.trace_id));
-                display.details.push(metric("Span", span_description(span)));
-            }
-            ObservationKind::TraceProgress(progress) => {
-                display.details.push(metric("Trace", &progress.trace_id));
-            }
-            ObservationKind::InternalReview(review) => {
-                display
-                    .details
-                    .push(metric("Review session", &review.session_id));
-            }
-            ObservationKind::Relationship {
-                parent_session_id, ..
-            } => {
-                display
-                    .details
-                    .push(metric("Parent session", parent_session_id));
-            }
-            _ => {}
-        }
+/// Generic pane rows for the work log, used when the pane renders outside
+/// its evidence table. Exact ids stay out of ordinary rows.
+fn work_log_rows(page: &agenturm_ui::WorkLogPage, exact_agent: bool) -> Vec<MetricRow> {
+    if page.entries.is_empty() {
+        return vec![metric(
+            "Evidence",
+            if exact_agent {
+                "No recorded work for this session on this page"
+            } else {
+                "No recorded work on this page"
+            },
+        )];
     }
-    table
+    page.entries
+        .iter()
+        .map(|entry| {
+            metric(
+                &entry.label,
+                format!(
+                    "{} · {} · {}",
+                    agenturm_ui::work_log::clock_label(entry.observed_at_unix_ns),
+                    entry.actor.label(),
+                    entry.result.label()
+                ),
+            )
+        })
+        .collect()
 }
 
 fn with_time(row: &Observation, description: String) -> String {
@@ -1999,25 +1991,32 @@ mod tests {
             ]
         );
         let activity = &panes.evidence[&panes.activity].rows;
-        assert_eq!(activity.len(), 4);
-        assert_eq!(&activity[0].cells[2..], &["declared", "Child worker"]);
-        for (label, value) in [
-            ("Declared child worker", "child-a"),
-            ("Source", source.as_str()),
-            ("Session", "session-a"),
-            ("Parent worker", "parent-a"),
-            ("Turn", "turn-a"),
-            ("Operation", "call-a"),
-            ("Event", "event-1"),
-            ("Revision", "0"),
-        ] {
-            assert!(activity[0].details.contains(&metric(label, value)));
-        }
-        assert!(
-            activity[3]
-                .details
-                .contains(&metric("Parent worker", "Unreported"))
+        // Repeated declarations of one exact operation occurrence are one
+        // work-log entry; exact parent/child identity lives in references.
+        assert_eq!(activity.len(), 3);
+        assert_eq!(
+            &activity[0].cells[2..],
+            &["Child worker declared", "Recorded"]
         );
+        let work_log = &panes.evidence[&panes.activity].work_log;
+        assert_eq!(work_log[0].id.worker_id.as_deref(), Some("parent-a"));
+        assert_eq!(work_log[0].id.turn_id.as_deref(), Some("turn-a"));
+        assert_eq!(work_log[0].id.operation_id.as_deref(), Some("call-a"));
+        assert_eq!(work_log[0].id.invocation.event_id, "event-1");
+        assert!(
+            work_log[0]
+                .reference_lines()
+                .iter()
+                .any(|line| line == "Turn  turn-a")
+        );
+        assert!(
+            !activity[0]
+                .details
+                .iter()
+                .any(|row| row.value.contains("parent-a")),
+            "ordinary details hide exact worker ids"
+        );
+        assert_eq!(work_log[2].id.worker_id, None);
     }
 
     #[test]
@@ -2086,8 +2085,26 @@ mod tests {
         assert!(snapshot.panes[permissions].rows.iter().any(|row| {
             row.label == "Allowed" && row.value.contains("./invoices/ · once · User")
         }));
-        assert!(activity.details.contains(&metric("Digest", &digest)));
-        assert!(activity.details.contains(&metric("Turn", TURN)));
+        // Exact keys are references (`#`), never ordinary detail text.
+        assert!(
+            !activity
+                .details
+                .iter()
+                .any(|row| row.value.contains(&digest) || row.value.contains(TURN))
+        );
+        let entry = &panes.evidence[&panes.activity].work_log[0];
+        assert!(
+            entry
+                .reference_lines()
+                .iter()
+                .any(|line| *line == format!("Turn  {TURN}"))
+        );
+        assert!(
+            entry
+                .reference_lines()
+                .iter()
+                .any(|line| *line == format!("Operation  {digest}"))
+        );
         let target = panes.tables[&panes.tools][0].identity.as_ref().unwrap();
         assert_eq!(target.session_id, SESSION);
         assert_eq!(target.worker_id.as_deref(), Some(WORKER));
@@ -2188,14 +2205,14 @@ mod tests {
                 .map(|row| row.label.as_str())
                 .collect::<Vec<_>>(),
             [
-                "Tool",
-                "Pull request raised",
-                "Lifecycle",
-                "Check",
-                "Lifecycle",
-                "Diagnostic",
-                "Lifecycle",
-                "File edit"
+                "Command not captured",
+                "Opened PR owner/repo#42",
+                "Turn interrupted · codex_task_aborted",
+                "lint · failed",
+                "Turn started",
+                "kiro_error · error",
+                "Turn completed · worker",
+                "Edit · target not captured · 1 added · 2 updated"
             ]
         );
         assert!(
@@ -2299,7 +2316,7 @@ mod tests {
         assert!(
             pane(&empty, "activity").rows[0]
                 .value
-                .starts_with("No observations")
+                .starts_with("No recorded work")
         );
     }
 
@@ -2322,7 +2339,7 @@ mod tests {
         assert_eq!(snapshot.panes[&extension_id], extension);
         assert_eq!(snapshot.panes[&panes.overview].title, "Session overview");
         assert_eq!(snapshot.panes[&panes.details].title, "Session details");
-        assert_eq!(snapshot.panes[&panes.activity].title, "Activity");
+        assert_eq!(snapshot.panes[&panes.activity].title, "Work log");
         assert_eq!(
             snapshot.panes[panes.review.as_ref().unwrap()].title,
             "Review"
@@ -2413,7 +2430,18 @@ mod tests {
             ..Snapshot::default()
         };
         let panes = add_workspace_panes(&mut snapshot);
-        assert_eq!(snapshot.panes[&panes.activity].rows.len(), 8);
+        // Work log: usage, credits and costs produce no rows; the three
+        // tool operations and one diagnostic remain, chronologically.
+        assert_eq!(snapshot.panes[&panes.activity].rows.len(), 4);
+        assert!(
+            panes.evidence[&panes.activity]
+                .work_log
+                .iter()
+                .all(
+                    |entry| !matches!(entry.action, agenturm_ui::WorkLogAction::Diagnostic)
+                        || entry.label.starts_with("possible_source_gap")
+                )
+        );
         assert_eq!(snapshot.panes[&panes.mcp].rows.len(), 2);
         let findings = &snapshot.panes[&panes.findings].rows;
         assert_eq!(findings.len(), 1);

@@ -23,7 +23,7 @@ pub(crate) enum Destination {
 /// The seven Python 0.2.8 root destinations. `1`..`7` never move.
 pub(crate) const NAVIGATION: &[(char, Destination, &str)] = &[
     ('1', Destination::Agents, "Agents"),
-    ('2', Destination::Activity, "Activity"),
+    ('2', Destination::Activity, "Work log"),
     ('3', Destination::Mcp, "MCP"),
     ('4', Destination::Traces, "Traces"),
     ('5', Destination::Host, "Host"),
@@ -119,6 +119,9 @@ pub(crate) mod id {
     pub(crate) const HANDOFF_COPY: &str = "handoff.copy";
     pub(crate) const EVIDENCE_FILTER: &str = "evidence.filter";
     pub(crate) const ACTIVITY_REQUESTS: &str = "activity.prompts-only";
+    pub(crate) const WORK_LOG_KIND: &str = "worklog.kind-filter";
+    pub(crate) const WORK_LOG_REFERENCES: &str = "worklog.references";
+    pub(crate) const WORK_LOG_WORKER: &str = "worklog.worker";
     pub(crate) const EVIDENCE_HOME_END: &str = "evidence.home-end";
     pub(crate) const EVIDENCE_PAGE: &str = "evidence.page";
     pub(crate) const PROMPT_READ: &str = "prompt.read";
@@ -261,8 +264,8 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::GO_ACTIVITY,
         "2",
-        "Activity",
-        "Recorded events across authorized sources. For one session, choose Activity in its inspector",
+        "Work log",
+        "Developer work log across authorized sources. For one exact agent, choose Work log in its inspector",
         Group::Navigate,
         GO_CONTEXTS,
     ),
@@ -496,6 +499,30 @@ pub(crate) const ACTIONS: &[Action] = &[
         "Agent requests only",
         "Show recorded agent requests (approval or user input), not user-authored chat prompts; F restores all activity",
         Group::Search,
+        &[Context::History],
+    ),
+    action(
+        id::WORK_LOG_KIND,
+        "f",
+        "Work log kind filter",
+        "Cycle All, Files, Commands, Checks, MCP and Errors over the loaded work-log actions; the agent scope does not change",
+        Group::Search,
+        &[Context::History],
+    ),
+    action(
+        id::WORK_LOG_REFERENCES,
+        "#",
+        "Work log references",
+        "Show or hide technical source, session, turn, event and revision references for the selected operation",
+        Group::Evidence,
+        &[Context::History],
+    ),
+    action(
+        id::WORK_LOG_WORKER,
+        "W",
+        "Work log worker",
+        "Cycle all loaded workers, main agent only, then each worker derived from the loaded page; partial pages may miss earlier workers",
+        Group::Evidence,
         &[Context::History],
     ),
     action(
@@ -949,8 +976,8 @@ pub(crate) const ACTIONS: &[Action] = &[
     action(
         id::SESSION_ACTIVITY,
         "A / s",
-        "Session activity",
-        "Open recorded Activity for the exact selected session",
+        "Session work log",
+        "Open the recorded developer work log for the exact selected session",
         Group::Review,
         &[Context::CommandCenter, Context::History],
     ),
@@ -998,7 +1025,7 @@ pub(crate) const ACTIONS: &[Action] = &[
         id::INSPECTOR_SECTIONS,
         "Tab / Shift+Tab · ←/→",
         "Switch session section",
-        "Switch between Overview, Prompts, Details, Activity, MCP, Tools and Permissions",
+        "Switch between Overview, Prompts, Details, Work log, MCP, Tools and Permissions",
         Group::Review,
         &[Context::History],
     ),

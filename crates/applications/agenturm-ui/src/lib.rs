@@ -24,6 +24,7 @@ pub mod tracing_setup;
 pub mod usage_chart;
 #[cfg(test)]
 mod visual_fixture;
+pub mod work_log;
 mod workbench;
 mod workspace;
 pub use display_title::human_task_title;
@@ -64,6 +65,10 @@ pub use workbench::{
     WorkflowAlertInbox,
 };
 
+pub use work_log::{
+    WorkActor, WorkAgent, WorkEditCounts, WorkLogAction, WorkLogCoverage, WorkLogEntry,
+    WorkLogEntryId, WorkLogFilter, WorkLogPage, WorkLogResult,
+};
 pub use workspace::command_center::{HomeRow, HomeSections, RequestCoverage};
 pub use workspace::{
     HistorySelection, HomeEvidence, HomeReview, McpSearchScope, NativeSessionContext,
@@ -126,6 +131,13 @@ pub struct UiModel {
     /// Python's Activity Prompts control, projected from typed NativeRequest
     /// rows and retained while moving among evidence panes.
     activity_requests_only: bool,
+    /// Work-log kind filter (`f` cycles All/Files/Commands/Checks/MCP/Errors)
+    /// per work-log pane. Applies to the loaded page only.
+    work_log_filter: BTreeMap<ExtensionId, WorkLogFilter>,
+    /// Work-log worker scope per pane: absent means all admitted workers,
+    /// `Some(None)` means main-agent records only, `Some(Some(id))` one
+    /// exact worker. Derived from loaded evidence (see coverage note).
+    work_log_worker: BTreeMap<ExtensionId, Option<String>>,
     evidence_inspection: Option<evidence_view::Inspection>,
     selected: usize,
     scroll: usize,
@@ -202,6 +214,8 @@ impl UiModel {
             evidence_filter: BTreeMap::new(),
             evidence_projection: BTreeMap::new(),
             activity_requests_only: false,
+            work_log_filter: BTreeMap::new(),
+            work_log_worker: BTreeMap::new(),
             evidence_inspection: None,
             selected: 0,
             scroll: 0,
@@ -294,15 +308,22 @@ impl UiModel {
 
     fn refresh_evidence_projection(&mut self, id: &ExtensionId) {
         let requests_only = self.activity_requests_only
-            && self
-                .panes
-                .iter()
-                .any(|pane| pane.id.as_ref() == Some(id) && pane.title == "Activity");
+            && self.panes.iter().any(|pane| {
+                pane.id.as_ref() == Some(id)
+                    && matches!(pane.title.as_str(), "Activity" | "Work log")
+            });
         let matcher = self
             .evidence_filter
             .get(id)
             .and_then(pane_filter::Filter::matcher);
-        if !requests_only && matcher.is_none() {
+        let kind_filter = self
+            .work_log_filter
+            .get(id)
+            .copied()
+            .unwrap_or(WorkLogFilter::All);
+        let worker_scope = self.work_log_worker.get(id);
+        let work_log_active = kind_filter != WorkLogFilter::All || worker_scope.is_some();
+        if !requests_only && matcher.is_none() && !work_log_active {
             self.evidence_projection.remove(id);
             return;
         }
@@ -316,6 +337,16 @@ impl UiModel {
             .filter_map(|(index, row)| {
                 if requests_only && !table.native_request_rows.contains(&index) {
                     return None;
+                }
+                if work_log_active && let Some(entry) = table.work_log.get(index) {
+                    if !kind_filter.matches(entry) {
+                        return None;
+                    }
+                    if let Some(worker) = worker_scope
+                        && &entry.id.worker_id != worker
+                    {
+                        return None;
+                    }
                 }
                 matcher
                     .as_ref()
@@ -350,11 +381,12 @@ impl UiModel {
     }
 
     pub(crate) fn activity_requests_only(&self) -> bool {
-        self.activity_requests_only && self.selected_title() == Some("Activity")
+        self.activity_requests_only
+            && matches!(self.selected_title(), Some("Activity" | "Work log"))
     }
 
     pub(crate) fn activity_requests_available(&self) -> bool {
-        self.selected_title() == Some("Activity")
+        matches!(self.selected_title(), Some("Activity" | "Work log"))
             && self.selected_evidence().is_some()
             && self.evidence_inspection.is_none()
             && !self.evidence_filter_editing()
@@ -377,6 +409,147 @@ impl UiModel {
             .unwrap_or(0);
         self.update_scroll_limit();
         Some(self.activity_requests_only)
+    }
+
+    /// Work-log controls are available only on a work-log table, outside
+    /// the inspector and outside text entry (filter draft owns letters).
+    pub(crate) fn work_log_available(&self) -> bool {
+        self.evidence_inspection.is_none()
+            && !self.evidence_filter_editing()
+            && self
+                .selected_evidence()
+                .is_some_and(EvidenceTable::is_work_log)
+    }
+
+    /// Footer/status label for the active work-log scope, e.g.
+    /// `Work log · Commands · loaded actions · W worker: all loaded`.
+    pub(crate) fn work_log_scope_label(&self) -> Option<String> {
+        if !self.work_log_available() {
+            return None;
+        }
+        let id = self.selected_evidence_id()?;
+        let kind = self.work_log_filter.get(&id).copied().unwrap_or_default();
+        let worker = match self.work_log_worker.get(&id) {
+            None => "all workers on this page".to_owned(),
+            Some(None) => "main agent only".to_owned(),
+            Some(Some(_)) => "one worker".to_owned(),
+        };
+        let refs = self
+            .selected_evidence()
+            .is_some_and(|table| table.show_references);
+        Some(format!(
+            "Work log · {} · loaded actions · worker: {worker} · # references {}",
+            kind.label(),
+            if refs { "shown" } else { "hidden" }
+        ))
+    }
+
+    fn reselect_after_projection_change(
+        &mut self,
+        id: &ExtensionId,
+        previous_actual: Option<usize>,
+    ) {
+        self.scroll = previous_actual
+            .and_then(|actual| match self.evidence_visible() {
+                Some(visible) => visible.binary_search(&actual).ok(),
+                None => Some(actual),
+            })
+            .unwrap_or(0);
+        let _ = id;
+        self.update_scroll_limit();
+    }
+
+    /// `f`: cycle All → Files → Commands → Checks → MCP → Errors.
+    pub(crate) fn cycle_work_log_filter(&mut self) -> Option<WorkLogFilter> {
+        if !self.work_log_available() {
+            return None;
+        }
+        let id = self.selected_evidence_id()?;
+        let previous = self.evidence_actual_row();
+        let next = self
+            .work_log_filter
+            .get(&id)
+            .copied()
+            .unwrap_or_default()
+            .next();
+        self.work_log_filter.insert(id.clone(), next);
+        self.refresh_evidence_projection(&id);
+        self.reselect_after_projection_change(&id, previous);
+        Some(next)
+    }
+
+    /// `#`: toggle technical source/event/revision references.
+    pub(crate) fn toggle_work_log_references(&mut self) -> Option<bool> {
+        if !self.work_log_available() {
+            return None;
+        }
+        let id = self.selected_evidence_id()?;
+        let table = self.evidence.get_mut(&id)?;
+        table.show_references = !table.show_references;
+        Some(table.show_references)
+    }
+
+    /// Worker options derived from the loaded entries, in first-seen
+    /// order: main agent (`None`) first, then each admitted worker.
+    fn work_log_worker_options(&self, id: &ExtensionId) -> Vec<Option<String>> {
+        let mut options: Vec<Option<String>> = Vec::new();
+        if let Some(table) = self.evidence.get(id) {
+            for entry in &table.work_log {
+                if !options.contains(&entry.id.worker_id) {
+                    options.push(entry.id.worker_id.clone());
+                }
+            }
+        }
+        options
+    }
+
+    /// `W`: cycle all workers → main only → each loaded worker.
+    /// Returns a status line that discloses page-derived coverage.
+    pub(crate) fn cycle_work_log_worker(&mut self) -> Option<String> {
+        if !self.work_log_available() {
+            return None;
+        }
+        let id = self.selected_evidence_id()?;
+        let options = self.work_log_worker_options(&id);
+        if options.len() <= 1 {
+            return Some(
+                "Work log worker · only the main agent appears on this page · workers derived from loaded evidence"
+                    .into(),
+            );
+        }
+        let previous = self.evidence_actual_row();
+        let current = self.work_log_worker.get(&id).cloned();
+        // Cycle: All(None absent) -> options[0] -> options[1] -> ... -> All
+        let mut order: Vec<Option<Option<String>>> = vec![None];
+        order.extend(options.iter().cloned().map(Some));
+        let next = match order.iter().position(|scope| *scope == current) {
+            Some(index) => order[(index + 1) % order.len()].clone(),
+            None => order[0].clone(),
+        };
+        match next {
+            None => {
+                self.work_log_worker.remove(&id);
+            }
+            Some(worker) => {
+                self.work_log_worker.insert(id.clone(), worker);
+            }
+        }
+        self.refresh_evidence_projection(&id);
+        self.reselect_after_projection_change(&id, previous);
+        let partial = self.truncated;
+        let label = match self.work_log_worker.get(&id) {
+            None => "all workers on this page".to_owned(),
+            Some(None) => "main agent only".to_owned(),
+            Some(Some(_)) => "one worker".to_owned(),
+        };
+        Some(format!(
+            "Work log worker · {label} · derived from loaded evidence{}",
+            if partial {
+                " · partial page, earlier workers may be missing"
+            } else {
+                ""
+            }
+        ))
     }
 
     fn evidence_actual_row(&self) -> Option<usize> {
@@ -448,8 +621,48 @@ impl UiModel {
                 self.evidence_filter.insert(id.clone(), filter.committed());
             }
         }
+        for (id, filter) in &previous.work_log_filter {
+            if self.evidence.contains_key(id) {
+                self.work_log_filter.insert(id.clone(), *filter);
+            }
+        }
+        for (id, worker) in &previous.work_log_worker {
+            if self.evidence.contains_key(id) {
+                self.work_log_worker.insert(id.clone(), worker.clone());
+            }
+        }
         for id in self.evidence.keys().cloned().collect::<Vec<_>>() {
             self.refresh_evidence_projection(&id);
+        }
+        // Preserve the selected operation by stable entry identity across
+        // a refresh, never by raw index: a new latest page must not move
+        // the reader to a different operation.
+        if let (Some(previous_id), Some(previous_actual), Some(previous_entry)) = (
+            previous.selected_evidence_id(),
+            previous.evidence_actual_row(),
+            previous
+                .selected_evidence()
+                .and_then(|table| table.work_log.get(previous.evidence_actual_row()?)),
+        ) && previous
+            .selected_evidence()
+            .is_some_and(EvidenceTable::is_work_log)
+            && let Some(table) = self.evidence.get(&previous_id)
+            && table.is_work_log()
+            && let Some(position) = table
+                .work_log
+                .iter()
+                .position(|entry| entry.id == previous_entry.id)
+        {
+            self.selected = self
+                .panes
+                .iter()
+                .position(|pane| pane.id.as_ref() == Some(&previous_id))
+                .unwrap_or(self.selected);
+            self.scroll = match self.evidence_visible() {
+                Some(visible) => visible.binary_search(&position).unwrap_or(0),
+                None => position,
+            };
+            let _ = previous_actual;
         }
         self.update_scroll_limit();
     }
@@ -497,6 +710,17 @@ impl UiModel {
         if self.evidence_inspection.is_none() {
             if key == KeyCode::Esc && self.evidence_filter_key(key) {
                 return true;
+            }
+            // Work-log controls never fire while the `/` draft owns text.
+            if !self.evidence_filter_editing() {
+                match key {
+                    KeyCode::Char('f') if self.cycle_work_log_filter().is_some() => return true,
+                    KeyCode::Char('#') if self.toggle_work_log_references().is_some() => {
+                        return true;
+                    }
+                    KeyCode::Char('W') if self.cycle_work_log_worker().is_some() => return true,
+                    _ => {}
+                }
             }
             if key == KeyCode::Enter
                 && let Some(actual) = self.evidence_actual_row()
@@ -1080,6 +1304,9 @@ fn draw_at(
         let keys = if let Some(inspection) = &model.evidence_inspection {
             table.draw_expanded_filtered(frame, body, rows, model.scroll, inspection);
             "↑↓ scroll · PgUp/PgDn page · Esc back"
+        } else if table.is_work_log() {
+            table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
+            "↑↓ select · Enter detail · / filter · f kind · # refs · W worker · ] older · ? help"
         } else if table.spec.title == "Activity" {
             table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
             "↑↓ select · Enter inspect · / filter · F requests only · ←/→ panes · ? help"
@@ -1116,6 +1343,8 @@ fn draw_at(
                 Paragraph::new("Agent requests only · F all activity").style(theme::muted()),
                 state,
             );
+        } else if let Some(scope) = model.work_log_scope_label() {
+            frame.render_widget(Paragraph::new(scope).style(theme::muted()), state);
         }
         let keys = active_filter
             .and_then(pane_filter::Filter::keys)

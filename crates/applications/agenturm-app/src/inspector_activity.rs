@@ -64,10 +64,12 @@ fn operation_details(snapshot: &Snapshot) -> Vec<OperationDetailEntry> {
         .collect()
 }
 
-fn operation_detail(row: &Observation) -> Option<OperationDetailEntry> {
-    if row.identity.worker_id.is_some() {
-        return None;
-    }
+pub(super) fn operation_detail(row: &Observation) -> Option<OperationDetailEntry> {
+    // Worker occurrences carry their exact worker selector; the store
+    // evidence lookup and broker selection are worker-exact, so a worker
+    // entry can never reveal the main agent's (or a sibling's) detail.
+    // Native verification may still refuse a worker occurrence, which
+    // surfaces as an honest unavailable detail, never borrowed content.
     let (kind, label) = match &row.kind {
         ObservationKind::McpCall { server, tool, .. } if row.event_id.starts_with("codex:") => (
             OperationDetailKind::Mcp,
@@ -110,6 +112,7 @@ fn operation_detail(row: &Observation) -> Option<OperationDetailEntry> {
         kind,
         source_id: row.harness_id.as_str().to_owned(),
         session_id: session.clone(),
+        worker_id: row.identity.worker_id.clone(),
         turn_id: turn.clone(),
         event_id: row.event_id.clone(),
         revision: row.revision,
@@ -305,7 +308,10 @@ mod tests {
             assert_eq!(entry.revision, 2);
             assert_eq!(entry.turn_id, "exact-turn");
             row.identity.worker_id = Some("worker".into());
-            assert!(operation_detail(&row).is_none());
+            let worker_entry =
+                operation_detail(&row).expect("worker occurrences keep their exact selector");
+            assert_eq!(worker_entry.worker_id.as_deref(), Some("worker"));
+            assert_eq!(worker_entry.event_id, entry.event_id);
             row.identity.worker_id = None;
             row.identity.turn_id = None;
             assert!(operation_detail(&row).is_none());
@@ -476,10 +482,18 @@ mod tests {
                 .map(|entry| (entry.turn_id.as_str(), entry.event_id.as_str()))
                 .collect::<Vec<_>>(),
             [
+                ("turn-b", "codex:edit-3:edit"),
                 ("turn-b", "codex:edit-2:edit"),
                 ("turn-a", "codex:edit-1:edit"),
             ]
         );
+        // The worker occurrence keeps its exact worker selector, so it can
+        // never reveal the main agent's edit (and vice versa).
+        assert_eq!(
+            selected.operation_details[0].worker_id.as_deref(),
+            Some("worker")
+        );
+        assert_eq!(selected.operation_details[1].worker_id, None);
         session.history_identity = Some("different-history".into());
         assert!(review_edits(&store, &session, query).is_err());
     }

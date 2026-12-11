@@ -3588,6 +3588,7 @@ mod tests {
             .unwrap();
         let selection = CodexOperationSelection {
             session_id: "session-one",
+            worker_id: None,
             event_id: "patch-event",
             revision: 0,
             operation_id: "operation-one",
@@ -3734,6 +3735,7 @@ mod tests {
             .unwrap();
         let pi_selection = CodexOperationSelection {
             session_id: "session-one",
+            worker_id: None,
             event_id: "pi-edit-event",
             revision: 0,
             operation_id: "pi-operation",
@@ -3741,6 +3743,7 @@ mod tests {
         };
         let claude_selection = CodexOperationSelection {
             session_id: "session-one",
+            worker_id: None,
             event_id: "claude-mcp-event",
             revision: 0,
             operation_id: "claude-operation",

@@ -915,7 +915,7 @@ fn execute_private_cockpit(
                 source_id: ExtensionId::parse(&operation.source_id)
                     .map_err(|error| error.to_string())?,
                 session_id: operation.session_id,
-                worker_id: None,
+                worker_id: operation.worker_id,
                 event_id: operation.event_id,
                 revision: operation.revision,
                 kind,
@@ -939,7 +939,7 @@ fn execute_private_cockpit(
                 source_id: ExtensionId::parse(&operation.source_id)
                     .map_err(|error| error.to_string())?,
                 session_id: operation.session_id,
-                worker_id: None,
+                worker_id: operation.worker_id,
                 event_id: operation.event_id,
                 revision: operation.revision,
                 kind: PrivateEvidenceKind::CodexEditDetail {
