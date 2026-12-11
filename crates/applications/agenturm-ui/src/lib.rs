@@ -1306,7 +1306,7 @@ fn draw_at(
             "↑↓ scroll · PgUp/PgDn page · Esc back"
         } else if table.is_work_log() {
             table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
-            "↑↓ select · Enter detail · / filter · f kind · # refs · W worker · ] older · ? help"
+            "↑↓ select · Enter detail · / filter · f kind · C command · # refs · W worker · ? help"
         } else if table.spec.title == "Activity" {
             table.draw_with_inspector_filtered(frame, body, rows, model.scroll, true);
             "↑↓ select · Enter inspect · / filter · F requests only · ←/→ panes · ? help"

@@ -65,6 +65,7 @@ pub(super) fn selection(projection: &HistoryProjection) -> (Option<&'static str>
         HistoryProjection::WorkflowAlerts => ("workflow_alerts", None),
         HistoryProjection::RequestTransitions => ("request_transitions", None),
         HistoryProjection::Permissions => ("permissions", None),
+        HistoryProjection::WorkLog => ("work_log", None),
     };
     (Some(name), filter)
 }
@@ -114,6 +115,18 @@ pub(super) const PERMISSIONS_FILTER: &str = retained_session_facts!(
          AND json_extract(observation.kind_json,'$.request_kind')='approval')"
 );
 
+/// Work-log kinds only. Mirrors the app work-log projection exclusions:
+/// usage/cost/metrics/host/trace-internal records never become actions,
+/// so they must not consume the bounded page either.
+pub(super) const WORK_LOG_FILTER: &str = "
+    json_extract(observation.kind_json,'$.kind') NOT IN (
+        'usage','credit_usage','reported_cost','span_token_usage',
+        'metric_point','metric_descriptor','host_sample',
+        'trace_span','trace_progress','trace_span_summary',
+        'otlp_activity_log','otlp_error_log',
+        'internal_review','relationship'
+    )";
+
 pub(super) fn require_cursor(
     connection: &Connection,
     query: &ObservationQuery,
@@ -142,6 +155,7 @@ pub(super) fn require_cursor(
         HistoryProjection::WorkflowAlerts => WORKFLOW_ALERTS_FILTER,
         HistoryProjection::RequestTransitions => REQUEST_TRANSITIONS_FILTER,
         HistoryProjection::Permissions => PERMISSIONS_FILTER,
+        HistoryProjection::WorkLog => WORK_LOG_FILTER,
         _ => "1",
     };
     let sql = format!(
@@ -253,6 +267,23 @@ fn matches_projection(kind: &ObservationKind, projection: &HistoryProjection) ->
             | ObservationKind::ReportedCost(_),
             HistoryProjection::WorkflowAlerts,
         ) => true,
+        (_, HistoryProjection::WorkLog) => !matches!(
+            kind,
+            ObservationKind::Usage { .. }
+                | ObservationKind::CreditUsage { .. }
+                | ObservationKind::ReportedCost(_)
+                | ObservationKind::SpanTokenUsage(_)
+                | ObservationKind::MetricPoint(_)
+                | ObservationKind::MetricDescriptor(_)
+                | ObservationKind::HostSample(_)
+                | ObservationKind::TraceSpan(_)
+                | ObservationKind::TraceProgress(_)
+                | ObservationKind::TraceSpanSummary(_)
+                | ObservationKind::OtlpActivityLog(_)
+                | ObservationKind::OtlpErrorLog(_)
+                | ObservationKind::InternalReview(_)
+                | ObservationKind::Relationship { .. }
+        ),
         _ => false,
     }
 }
@@ -951,5 +982,78 @@ mod tests {
             .unwrap();
         assert_eq!(across.observations[0].harness_id, allowed_source);
         assert_eq!(across.observations[0].event_id, "other-session");
+    }
+
+    #[test]
+    fn work_log_projection_excludes_telemetry_before_the_page_limit() {
+        let mut store = Store::open(":memory:").unwrap();
+        let source = ExtensionId::parse("harness.fixture").unwrap();
+        // Newest rows are telemetry; the only work evidence is oldest. A
+        // limit of 1 must still reach the work row, not stop at usage.
+        let work = event(
+            &source,
+            "work",
+            10,
+            KernelObservationKind::Tool {
+                category: "shell".into(),
+                result: "succeeded".into(),
+            },
+        );
+        let usage = event(
+            &source,
+            "usage",
+            20,
+            KernelObservationKind::Usage {
+                input_tokens: Some(1),
+                output_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                total_tokens: None,
+            },
+        );
+        let metric = event(
+            &source,
+            "metric",
+            30,
+            KernelObservationKind::CreditUsage { nanocredits: 7 },
+        );
+        commit(&mut store, &source, &[work.clone(), usage, metric], None, "initial");
+        let query = ObservationQuery {
+            harness_id: Some(source.as_str().into()),
+            session_id: Some("fixture".into()),
+            ..ObservationQuery::latest(1)
+        };
+        let page = store
+            .query_projected_history(&query, &HistoryProjection::WorkLog, None, None, None)
+            .unwrap();
+        assert_eq!(page.observations, vec![work]);
+        assert!(!page.has_more);
+        // Cursor verification rejects a cursor into excluded telemetry.
+        let snapshot = store
+            .query_observations(&ObservationQuery::latest(3))
+            .unwrap()
+            .snapshot_id;
+        let usage_cursor = ObservationQuery {
+            before: Some(agenturm_kernel::ObservationPosition {
+                observed_at_unix_ns: 20,
+                harness_id: source.as_str().into(),
+                event_id: "usage".into(),
+                revision: 0,
+                snapshot_id: snapshot,
+            }),
+            snapshot_id: Some(snapshot),
+            ..ObservationQuery::latest(1)
+        };
+        assert!(
+            store
+                .query_projected_history(
+                    &usage_cursor,
+                    &HistoryProjection::WorkLog,
+                    None,
+                    None,
+                    None
+                )
+                .is_err()
+        );
     }
 }

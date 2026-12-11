@@ -570,6 +570,7 @@ mod linux {
         match kind {
             OperationDetailKind::Mcp => agenturm_content::OperationDetailKind::Mcp,
             OperationDetailKind::Edit => agenturm_content::OperationDetailKind::Edit,
+            OperationDetailKind::Command => agenturm_content::OperationDetailKind::Command,
         }
     }
     fn content_kind(kind: ContentOperationKind) -> agenturm_content::OperationDetailKind {

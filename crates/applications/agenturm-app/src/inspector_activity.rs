@@ -95,6 +95,20 @@ pub(super) fn operation_detail(row: &Observation) -> Option<OperationDetailEntry
                 crate::session_evidence::describe_observation(&row.kind).1,
             )
         }
+        ObservationKind::Tool { category, .. }
+            if category == "shell"
+                && row.event_id.starts_with("codex:")
+                && row.event_id.ends_with(":tool") =>
+        {
+            // Codex command invocation: the retained `:tool` row is the
+            // exact selector the command-detail grant verifies against
+            // the native CommandExecution item. The `:tool-result` row
+            // carries no invocation and never selects detail.
+            (
+                OperationDetailKind::Command,
+                crate::session_evidence::describe_observation(&row.kind).1,
+            )
+        }
         ObservationKind::FileChange(_)
             if row.event_id.starts_with("pi:") || row.event_id.starts_with("oc:") =>
         {
@@ -264,6 +278,41 @@ mod tests {
     };
     use agenturm_store::Store;
     use std::fs;
+
+    #[test]
+    fn codex_shell_invocation_selects_command_detail_but_result_row_does_not() {
+        let mut row = Observation {
+            harness_id: ExtensionId::parse("harness.codex").unwrap(),
+            event_id: "codex:generation:12:tool".into(),
+            revision: 0,
+            identity: ObservationIdentity {
+                turn_id: Some("exact-turn".into()),
+                operation_id: Some("exact-operation".into()),
+                ..ObservationIdentity::session("selected")
+            },
+            observed_at_unix_ns: 1,
+            kind: ObservationKind::Tool {
+                category: "shell".into(),
+                result: "succeeded".into(),
+            },
+        };
+        let entry = operation_detail(&row).expect("invocation row selects command detail");
+        assert_eq!(entry.kind, OperationDetailKind::Command);
+        assert_eq!(entry.event_id, "codex:generation:12:tool");
+        assert_eq!(entry.worker_id, None);
+
+        row.identity.worker_id = Some("worker-a".into());
+        let worker_entry = operation_detail(&row).expect("worker selector is preserved");
+        assert_eq!(worker_entry.worker_id.as_deref(), Some("worker-a"));
+
+        // The result row carries no invocation and must never select it.
+        row.identity.worker_id = None;
+        row.event_id = "codex:generation:12:tool-result".into();
+        assert!(operation_detail(&row).is_none());
+        // Non-Codex shell rows have no supported command-detail proof.
+        row.event_id = "claude:generation:12:tool".into();
+        assert!(operation_detail(&row).is_none());
+    }
 
     #[test]
     fn provider_edit_pickers_keep_exact_occurrences_without_borrowing_mcp_support() {

@@ -33,6 +33,11 @@ pub enum HistoryProjection {
     RequestTransitions,
     /// Explicit approval requests, closures and allow/deny decisions.
     Permissions,
+    /// Developer work-log evidence only: every kind that can become a
+    /// work-log action. Usage, cost, metric, host and trace-internal
+    /// records are excluded before the page limit so telemetry cannot
+    /// crowd retained work out of a bounded page.
+    WorkLog,
 }
 
 impl HistoryProjection {

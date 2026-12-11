@@ -2346,6 +2346,7 @@ impl Store {
             Some("workflow_alerts") => history_projection::WORKFLOW_ALERTS_FILTER,
             Some("request_transitions") => history_projection::REQUEST_TRANSITIONS_FILTER,
             Some("permissions") => history_projection::PERMISSIONS_FILTER,
+            Some("work_log") => history_projection::WORK_LOG_FILTER,
             _ => "1",
         };
         // Trace and MCP pages are sparse in most stores. Bind their kind set as
@@ -2451,6 +2452,7 @@ impl Store {
                    WHEN 'workflow_alerts' THEN ({exact_projection_filter})
                    WHEN 'request_transitions' THEN ({exact_projection_filter})
                    WHEN 'permissions' THEN ({exact_projection_filter})
+                    WHEN 'work_log' THEN ({exact_projection_filter})
                    ELSE ?16 IS NULL
                END
                AND {cursor_filter}

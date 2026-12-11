@@ -89,6 +89,7 @@ pub(crate) mod id {
     pub(crate) const TURN: &str = "view.turn";
     pub(crate) const MCP_PAYLOAD: &str = "view.mcp-payload";
     pub(crate) const FILE_EDITS: &str = "view.file-edits";
+    pub(crate) const COMMAND_PAYLOAD: &str = "view.command-payload";
     pub(crate) const REVIEW_NOTES: &str = "view.review-notes";
     pub(crate) const MARK_REVIEWED: &str = "view.mark-reviewed";
     pub(crate) const COPY: &str = "view.copy";
@@ -658,6 +659,14 @@ pub(crate) const ACTIONS: &[Action] = &[
         "e",
         "File edits",
         "Inspect retained file edits for the current turn or review",
+        Group::Evidence,
+        &[Context::History],
+    ),
+    action(
+        id::COMMAND_PAYLOAD,
+        "C",
+        "Command detail",
+        "Reveal the verified recorded command invocation for the selected work-log operation, where a grant allows",
         Group::Evidence,
         &[Context::History],
     ),

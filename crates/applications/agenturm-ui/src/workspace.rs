@@ -3799,6 +3799,7 @@ impl Workspace {
                         let prompt_kind = match kind {
                             OperationDetailKind::Mcp => PromptKind::Mcp,
                             OperationDetailKind::Edit => PromptKind::Edit,
+                            OperationDetailKind::Command => PromptKind::Command,
                         };
                         let (delivery, receiver) = prompt_channel(prompt_kind);
                         let command = if let Some(session) = review {
@@ -4180,6 +4181,17 @@ impl Workspace {
             KeyCode::Char('M') => Some(OperationDetailKind::Mcp),
             KeyCode::Char('m') if mcp_pane => Some(OperationDetailKind::Mcp),
             KeyCode::Char('e') if view.page.ui.in_turn => Some(OperationDetailKind::Edit),
+            // Command reveal is scoped to the work log; the backfill
+            // cancel on the global log keeps priority while running.
+            KeyCode::Char('C')
+                if view
+                    .page
+                    .ui
+                    .selected_evidence()
+                    .is_some_and(|table| table.is_work_log()) =>
+            {
+                Some(OperationDetailKind::Command)
+            }
             _ => None,
         };
         if !view.page.ui.help
@@ -6596,6 +6608,7 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                     .block(panel(match kind {
                         OperationDetailKind::Mcp => "MCP operations",
                         OperationDetailKind::Edit => "File edits",
+                        OperationDetailKind::Command => "Commands",
                     }))
                     .highlight_style(selection_style()),
                 body,
@@ -6873,6 +6886,11 @@ fn draw_workspace_base(frame: &mut Frame, workspace: &mut Workspace) {
                 format!(
                     "{} · {back_pages}",
                     keymap::hint(&[keymap::id::MCP_PAYLOAD])
+                )
+            } else if has_details(OperationDetailKind::Command) {
+                format!(
+                    "{} · {back_pages}",
+                    keymap::hint(&[keymap::id::COMMAND_PAYLOAD])
                 )
             } else {
                 back_pages

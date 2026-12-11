@@ -335,7 +335,7 @@ impl WorkLogEntry {
             lines.push(format!("Result detail  {reason}"));
         }
         if self.detail.is_some() {
-            lines.push("Private detail  Grant required · e/M reveal".into());
+            lines.push("Private detail  Grant required · C/e/M reveal".into());
         }
         if show_references {
             lines.extend(self.reference_lines());
@@ -442,6 +442,7 @@ pub fn detail_kind_label(kind: OperationDetailKind) -> &'static str {
     match kind {
         OperationDetailKind::Mcp => "MCP detail",
         OperationDetailKind::Edit => "Edit detail",
+        OperationDetailKind::Command => "Command detail",
     }
 }
 

@@ -162,7 +162,7 @@ pub(super) fn draw(
         }
         if table.is_work_log() {
             Some(
-                "↑↓ select · Enter detail · / filter · f kind · # refs · W worker · Esc back"
+                "↑↓ select · Enter detail · / filter · f kind · C command · # refs · W worker · Esc back"
                     .to_owned(),
             )
         } else {

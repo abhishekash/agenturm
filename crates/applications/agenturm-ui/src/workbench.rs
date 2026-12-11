@@ -215,6 +215,7 @@ pub struct TelemetryLogEntry {
 pub enum OperationDetailKind {
     Mcp,
     Edit,
+    Command,
 }
 
 /// The exact review document the shell asks the app to render. The app owns
@@ -289,6 +290,7 @@ pub(super) enum PromptKind {
     User,
     Mcp,
     Edit,
+    Command,
     Telemetry,
     TelemetryLog,
     Evaluation,
@@ -303,6 +305,7 @@ impl PromptKind {
             Self::User => "User prompt",
             Self::Mcp => "Granted MCP payload",
             Self::Edit => "Granted file edit",
+            Self::Command => "Granted command invocation",
             Self::Telemetry => "Producer-captured text",
             Self::TelemetryLog => "Producer-captured log text",
             Self::Evaluation => "Imported evaluation text",
