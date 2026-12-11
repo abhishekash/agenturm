@@ -699,7 +699,7 @@ fn entry_details(entry: &WorkLogEntry) -> Vec<MetricRow> {
     if entry.detail.is_some() {
         details.push(metric(
             "Private detail",
-            "Grant required · e edit / M MCP reveal for this operation",
+            "Grant required · C command / e edit / M MCP reveal for this operation",
         ));
     } else if matches!(entry.action, WorkLogAction::Command) {
         details.push(metric(
@@ -1078,6 +1078,45 @@ mod tests {
             .expect("lifecycle entry");
         assert_eq!(lifecycle.result, WorkLogResult::Completed);
         assert_eq!(lifecycle.label, "Turn completed");
+    }
+
+    #[test]
+    fn codex_shell_segment_links_the_invocation_command_detail() {
+        let mut invocation = row(
+            1,
+            ObservationKind::Tool {
+                category: "shell".into(),
+                result: "succeeded".into(),
+            },
+            None,
+            Some("turn-1"),
+            Some("call-1"),
+        );
+        invocation.event_id = "codex:generation:12:tool".into();
+        let mut result_row = invocation.clone();
+        result_row.event_id = "codex:generation:12:tool-result".into();
+        result_row.observed_at_unix_ns = 2_000_000_000;
+        let page = page(&[invocation, result_row]);
+        assert_eq!(page.entries.len(), 1);
+        let detail = page.entries[0]
+            .detail
+            .as_ref()
+            .expect("codex invocation links command detail");
+        assert_eq!(detail.kind, agenturm_ui::OperationDetailKind::Command);
+        assert_eq!(detail.event_id, "codex:generation:12:tool");
+        assert_eq!(page.entries[0].id.invocation.event_id, detail.event_id);
+        // Metadata still honestly names what retained rows did not capture.
+        let details = super::entry_details(&page.entries[0]);
+        assert!(
+            details
+                .iter()
+                .any(|d| d.label == "Directory" && d.value == "Not captured")
+        );
+        assert!(
+            details
+                .iter()
+                .any(|d| d.label == "Private detail" && d.value.contains("C command"))
+        );
     }
 
     #[test]

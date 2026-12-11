@@ -3212,6 +3212,12 @@ fn load_workspace_history(
                 page.initial_pane = Some(pane);
                 return Ok(page);
             }
+            // The work log swaps in a projection-filtered page below, so
+            // telemetry cannot crowd retained work out of the bound. Kept
+            // beside the unfiltered page: Overview/Details/Tools panes on
+            // this shared inspector page still see the full evidence.
+            let work_query = (view == SessionView::Activity && session.worker_id.is_none())
+                .then(|| query.clone());
             let history = if view == SessionView::Mcp {
                 // Apply the call projection before the page limit, otherwise a
                 // busy session can hide every MCP call behind newer events.
@@ -3247,6 +3253,44 @@ fn load_workspace_history(
             }
             page.operation_tables = std::mem::take(&mut panes.tables);
             page.evidence_tables = std::mem::take(&mut panes.evidence);
+            if view == SessionView::Activity
+                && let Some(work_query) = &work_query
+                && let Ok(retained) = store.query_projected_history(
+                    work_query,
+                    &agenturm_kernel::retained_history::HistoryProjection::WorkLog,
+                    None,
+                    None,
+                )
+                && retained.snapshot_id == page.snapshot.history_snapshot_id
+            {
+                let continuation = retained.older_position();
+                let mut work_snapshot = Snapshot {
+                    observations: retained.observations,
+                    observations_truncated: retained.has_more,
+                    history_snapshot_id: retained.snapshot_id,
+                    ..Snapshot::default()
+                };
+                let work_panes = session_evidence::add_session_panes_for_view(
+                    &mut work_snapshot,
+                    &session,
+                    Some(SessionView::Activity),
+                );
+                if let Some(work_table) = work_panes.evidence.get(&work_panes.activity).cloned()
+                    && let Some(work_rows) = work_snapshot
+                        .panes
+                        .get(&work_panes.activity)
+                        .map(|pane| pane.rows.clone())
+                {
+                    if let Some(pane) = page.snapshot.panes.get_mut(&panes.activity) {
+                        pane.rows = work_rows;
+                    }
+                    page.evidence_tables
+                        .insert(panes.activity.clone(), work_table);
+                    // Older paging continues through projected work rows:
+                    // a telemetry-only tail must not resurrect as a page.
+                    page.features.continuation = continuation.map(Box::new);
+                }
+            }
             if matches!(view, SessionView::Usage) {
                 page.features.usage_history = Some(Box::new(usage_history::load(
                     store,

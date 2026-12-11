@@ -910,6 +910,10 @@ fn execute_private_cockpit(
                     turn_id: operation.turn_id,
                     operation_id: operation.operation_id,
                 },
+                OperationDetailKind::Command => PrivateEvidenceKind::CodexCommandDetail {
+                    turn_id: operation.turn_id,
+                    operation_id: operation.operation_id,
+                },
             };
             let selection = PrivateEvidenceSelection {
                 source_id: ExtensionId::parse(&operation.source_id)
