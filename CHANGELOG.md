@@ -1,5 +1,12 @@
 # Changelog
 
+## Rust 0.3.27 — command detail from the work log
+
+- Press **C** in the Work log to reveal the verified recorded command invocation for the selected Codex shell operation through the existing grant path. Only the exact invocation occurrence can reveal, worker occurrences keep their exact selector, and anything without native proof stays an honest unavailable instead of borrowed content.
+- Session work-log pages now filter retained history to work evidence before the page limit (`HistoryProjection::WorkLog`), so a page full of usage, cost, metric or trace records can no longer crowd the agent's actual work out of the log. Older paging continues through projected rows.
+
+[Rust 0.3.27 release notes](docs/releases/rust-0.3.27.html)
+
 ## Rust 0.3.26 — developer work log
 
 - Activity becomes the per-agent developer **Work log**: a chronological account of the user request, file operations and reported edits, commands and checks with results, MCP calls, worker delegation, permissions, pull requests and turn outcomes. Start/finish records correlate into one operation, unfinished work stays **Started**, and anything retained metadata did not capture is named as not captured instead of inferred. No usage, cost, metric, host or trace rows appear. **Enter** opens the selected operation, **/** filters the loaded actions, **f** cycles Files/Commands/Checks/MCP/Errors, **W** scopes to the main agent or one loaded worker, and **#** toggles technical references. Private payloads keep the existing grant reveal, now worker-exact. [Developer work log](docs/usage.md#developer-work-log)
