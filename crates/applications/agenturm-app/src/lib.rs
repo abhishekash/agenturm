@@ -141,6 +141,9 @@ const MAX_PROCESS_EXTENSION_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CONFIGURED_SOURCES: usize = 16;
 const FOLLOW_INTERVAL: Duration = Duration::from_secs(5);
 const INSPECT_PAGE_SIZE: usize = 500;
+const ROSTER_PAGE_SIZE: usize = 200;
+const PARTIAL_RUN_STATES: &str =
+    "Some run states are unavailable until the history index is upgraded";
 
 #[cfg(target_os = "linux")]
 const SERVICE_STATUS_LINE: &str =
@@ -1961,6 +1964,21 @@ pub fn execute_cockpit_with_extensions(
                         return Ok(WorkspaceResponse::SessionsUnchanged);
                     }
                     let recent = if std::mem::take(&mut first_roster) {
+                        let preview = store
+                            .session_roster_preview(ROSTER_PAGE_SIZE)
+                            .map_err(|error| format!("Read roster preview failed: {error}"))?;
+                        if !preview.sessions.is_empty() {
+                            let mut catalog = basic_session_catalog(store, &preview);
+                            append_roster_notice(
+                                &mut catalog,
+                                "Loading run states and task details…".into(),
+                            );
+                            if !publish(WorkspaceResponse::Sessions(catalog))
+                                || cancel.load(Ordering::Acquire)
+                            {
+                                return Err("Roster read cancelled".into());
+                            }
+                        }
                         store
                             .recent_sessions_during_catalog_build()
                             .map_err(|error| format!("Read recent sessions failed: {error}"))?
@@ -2234,7 +2252,10 @@ fn load_progressive_roster(
         return Ok(WorkspaceResponse::Sessions(catalog));
     }
     let mut initial = catalog.clone();
-    initial.notice = Some("Loading task details and attention status…".into());
+    append_roster_notice(
+        &mut initial,
+        "Loading task details and attention status…".into(),
+    );
     if !publish(WorkspaceResponse::Sessions(initial)) || stop.load(Ordering::Acquire) {
         return Ok(WorkspaceResponse::Sessions(catalog));
     }
@@ -2265,7 +2286,7 @@ fn query_roster_page(
     store: &impl HistoryReader,
     before: Option<SessionCursor>,
 ) -> Result<agenturm_store::SessionPage, String> {
-    let mut query = SessionQuery::latest(200);
+    let mut query = SessionQuery::latest(ROSTER_PAGE_SIZE);
     query.before = before.map(|cursor| SessionPosition {
         observed_at_unix_ns: cursor.updated_at_unix_ns,
         harness_id: cursor.harness_id,
@@ -2274,7 +2295,7 @@ fn query_roster_page(
     });
     query.snapshot_id = query.before.as_ref().map(|cursor| cursor.snapshot_id);
     store
-        .query_sessions(&query)
+        .query_roster_sessions(&query)
         .map_err(|error| format!("Read sessions failed: {error}"))
 }
 
@@ -2375,7 +2396,9 @@ fn basic_session_catalog(
         sessions,
         older,
         request_continuation: None,
-        notice: None,
+        notice: page
+            .lifecycle_coverage_partial
+            .then(|| PARTIAL_RUN_STATES.into()),
         local_day: local_day::current(),
     }
 }
@@ -2399,7 +2422,7 @@ fn more_requests(
     let count = pending.len();
     let mut rows = Vec::new();
     if count != 0 {
-        let exact = store.query_sessions(&SessionQuery {
+        let exact = store.query_roster_sessions(&SessionQuery {
             session_keys: Some(
                 pending
                     .keys()
@@ -2507,12 +2530,15 @@ fn enrich_session_catalog(
                     .collect::<Vec<_>>();
                 let count = keys.len();
                 if count > 0 {
-                    match store.query_sessions(&SessionQuery {
+                    match store.query_roster_sessions(&SessionQuery {
                         session_keys: Some(keys),
                         snapshot_id: Some(page.snapshot_id),
                         ..SessionQuery::latest(count)
                     }) {
                         Ok(pinned) if pinned.snapshot_id == page.snapshot_id => {
+                            if pinned.lifecycle_coverage_partial {
+                                append_roster_notice(catalog, PARTIAL_RUN_STATES.into());
+                            }
                             let history_identity = store.workspace_history_identity();
                             catalog.sessions.extend(pinned.sessions.iter().map(|row| {
                                 basic_recorded_session(
@@ -2748,6 +2774,12 @@ trait HistoryReader: ObservationStore {
         query: &agenturm_kernel::retained_history::UsageHistoryQuery,
     ) -> Result<agenturm_kernel::retained_history::UsageHistoryPage, String>;
     fn query_sessions(&self, query: &SessionQuery) -> Result<agenturm_store::SessionPage, String>;
+    fn query_roster_sessions(
+        &self,
+        query: &SessionQuery,
+    ) -> Result<agenturm_store::SessionPage, String> {
+        self.query_sessions(query)
+    }
     fn query_linked_traces(
         &self,
         query: &ObservationQuery,
@@ -2861,6 +2893,12 @@ impl HistoryReader for Store {
     }
     fn query_sessions(&self, query: &SessionQuery) -> Result<agenturm_store::SessionPage, String> {
         Store::query_sessions(self, query).map_err(|error| error.to_string())
+    }
+    fn query_roster_sessions(
+        &self,
+        query: &SessionQuery,
+    ) -> Result<agenturm_store::SessionPage, String> {
+        Store::query_roster_sessions(self, query).map_err(|error| error.to_string())
     }
     fn query_linked_traces(
         &self,

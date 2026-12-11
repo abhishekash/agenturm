@@ -106,7 +106,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 34;
+const SCHEMA_VERSION: i64 = 35;
 pub const MAX_HOST_HISTORY_PAGE: usize = 64;
 const MAX_BATCH_EVENTS: usize = 2_048;
 pub const MAX_OTLP_BATCH_SPANS: usize = 1_024;
@@ -702,6 +702,10 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
         ));
         history_read::validate_worker_lifecycle_index(connection)?;
     }
+    if version >= 35 {
+        expected.push(("index".into(), history_read::SOURCE_GAP_INDEX_NAME.into()));
+        history_read::validate_source_gap_index(connection)?;
+    }
     expected.sort();
     if objects != expected {
         return Err(StoreError::UnrecognizedDatabase);
@@ -745,8 +749,7 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
         30 => STORE_MARKER_V30,
         31 => STORE_MARKER_V31,
         32 => STORE_MARKER_V32,
-        33 => STORE_MARKER,
-        SCHEMA_VERSION => STORE_MARKER,
+        33..=SCHEMA_VERSION => STORE_MARKER,
         _ => return Err(StoreError::UnrecognizedDatabase),
     };
     if marker.as_deref() != Some(expected_marker) {
@@ -1271,6 +1274,7 @@ impl Store {
             history_read::create_indexes(&transaction)?;
             history_read::create_projection_indexes(&transaction)?;
             history_read::create_worker_lifecycle_index(&transaction)?;
+            history_read::create_source_gap_index(&transaction)?;
             session_catalog::backfill::install(&transaction)?;
             request_index::install(&transaction, true)?;
             initialize_history_identity(&transaction)?;
@@ -1717,7 +1721,12 @@ impl Store {
             if version == 33 {
                 validate_marked_shape(&transaction, 33)?;
                 history_read::create_worker_lifecycle_index(&transaction)?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                transaction.pragma_update(None, "user_version", 34)?;
+            }
+            if matches!(version, 33 | 34) {
+                validate_marked_shape(&transaction, 34)?;
+                history_read::create_source_gap_index(&transaction)?;
+                transaction.pragma_update(None, "user_version", 35)?;
             }
             validate_marked_shape(&transaction, SCHEMA_VERSION)?;
             transaction.commit()?;

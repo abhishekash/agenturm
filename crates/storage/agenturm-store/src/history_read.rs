@@ -28,6 +28,11 @@ pub(super) const PROJECTION_INDEX_NAMES: &[&str] = &[
     "agenturm_mcp_observations_by_time",
 ];
 pub(super) const WORKER_LIFECYCLE_INDEX_NAME: &str = "agenturm_worker_lifecycles_by_session";
+pub(super) const SOURCE_GAP_INDEX_NAME: &str = "agenturm_source_gaps";
+const SOURCE_GAP_INDEX: &str = "CREATE INDEX agenturm_source_gaps ON agenturm_observations(
+    source_id, request_id)
+    WHERE scope='source' AND json_extract(kind_json,'$.kind')='diagnostic'
+      AND json_extract(kind_json,'$.code')='possible_source_gap'";
 const WORKER_LIFECYCLE_INDEX: &str = "CREATE INDEX agenturm_worker_lifecycles_by_session ON agenturm_observations(
     source_id, session_id, worker_id, turn_id, observed_at_unix_ns DESC, event_id DESC, revision DESC)
     WHERE worker_id IS NOT NULL AND json_extract(kind_json, '$.kind')='lifecycle'";
@@ -65,6 +70,15 @@ pub(super) fn validate_worker_lifecycle_index(connection: &Connection) -> Result
         &[WORKER_LIFECYCLE_INDEX_NAME],
         &[WORKER_LIFECYCLE_INDEX],
     )
+}
+
+pub(super) fn create_source_gap_index(connection: &Connection) -> Result<()> {
+    connection.execute_batch(SOURCE_GAP_INDEX)?;
+    Ok(())
+}
+
+pub(super) fn validate_source_gap_index(connection: &Connection) -> Result<()> {
+    validate_named_indexes(connection, &[SOURCE_GAP_INDEX_NAME], &[SOURCE_GAP_INDEX])
 }
 
 fn validate_named_indexes(
@@ -105,7 +119,7 @@ pub(super) fn drop_indexes(connection: &Connection) {
     for name in INDEX_NAMES
         .iter()
         .chain(PROJECTION_INDEX_NAMES)
-        .chain([&WORKER_LIFECYCLE_INDEX_NAME])
+        .chain([&WORKER_LIFECYCLE_INDEX_NAME, &SOURCE_GAP_INDEX_NAME])
     {
         connection
             .execute_batch(&format!("DROP INDEX {name}"))
@@ -386,6 +400,7 @@ mod tests {
                 "DROP INDEX agenturm_trace_observations_by_time;
                  DROP INDEX agenturm_mcp_observations_by_time;
                  DROP INDEX agenturm_worker_lifecycles_by_session;
+                 DROP INDEX agenturm_source_gaps;
                  UPDATE agenturm_store_meta SET value='agenturm.observation-store.v32'
                  WHERE key='format';
                  PRAGMA user_version=32;",

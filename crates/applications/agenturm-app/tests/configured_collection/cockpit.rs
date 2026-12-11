@@ -1,7 +1,9 @@
 use super::{
     cockpit_pty::Cockpit, collect_once, standalone_collection_config, temporary_directory,
 };
-use agenturm_store::Store;
+use agenturm_store::{
+    ObservationBatch, ObservationIdentity, ObservationKind, Store, StoredObservation, StoredScope,
+};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -334,4 +336,88 @@ fn first_live_launch_offers_tracing_then_lists_detected_harnesses() {
     screen.key("\r");
     screen.wait(&["Choose harnesses for local traces", "Pi"], &[offer]);
     assert!(!pi.join("extensions/agenturm-tracing.ts").exists());
+}
+
+#[test]
+#[ignore = "requires AGENTURM_TEST_PYTHON with pyte"]
+fn saved_agents_open_while_an_older_writer_holds_the_history() {
+    let home = Scratch(temporary_directory());
+    let state = home.0.join(".local/state/agenturm-rust");
+    fs::create_dir_all(&state).unwrap();
+    let db = state.join("history.sqlite");
+    let mut writer = Store::open_collector(&db).unwrap();
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let event = |id: String, session: &str, observed_at_unix_ns, kind| StoredObservation {
+        event_id: id,
+        revision: 0,
+        observed_at_unix_ns,
+        identity: ObservationIdentity {
+            scope: StoredScope::Session,
+            session_id: Some(session.into()),
+            worker_id: None,
+            turn_id: None,
+            operation_id: None,
+        },
+        kind,
+    };
+    let mut rows: Vec<_> = (0..1024)
+        .map(|index| {
+            event(
+                format!("archived-{index}"),
+                "archived-session",
+                1,
+                ObservationKind::SessionStarted,
+            )
+        })
+        .collect();
+    rows.push(event(
+        "recent".into(),
+        "recent-session",
+        timestamp,
+        ObservationKind::Tool {
+            category: "shell".into(),
+            result: "succeeded".into(),
+        },
+    ));
+    writer
+        .commit_batch(
+            &ObservationBatch::new_deterministic("harness.fixture", None, "first", rows).unwrap(),
+        )
+        .unwrap();
+    // Keep the collector lease held so the cockpit cannot migrate the store.
+    let schema = rusqlite::Connection::open(&db).unwrap();
+    schema
+        .execute_batch(
+            "DROP INDEX agenturm_source_gaps;
+             DROP INDEX agenturm_worker_lifecycles_by_session;
+             PRAGMA user_version=33;",
+        )
+        .unwrap();
+    let mut screen = Cockpit::launch(APP, &home.0, None, 132, 38);
+    screen.wait(&["Enable local OpenTelemetry tracing"], &[]);
+    screen.key("S");
+    screen.wait(
+        &[
+            "2 shown",
+            "Shell command succeeded",
+            "Some run states are unavailable",
+        ],
+        &["Loading session evidence"],
+    );
+    screen.key("\r");
+    screen.wait(
+        &["Overview", "Recorded state"],
+        &["Loading session evidence"],
+    );
+    assert_eq!(
+        schema
+            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .unwrap(),
+        33
+    );
+    drop(screen);
+    drop(writer);
 }

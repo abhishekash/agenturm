@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agenturm Rust 0.3.29</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:62rem;padding:clamp(1rem,4vw,3rem)}p{max-width:80ch}a{color:var(--link)}
+h1,h2{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}footer{margin-top:2em}
+</style></head><body><main><h1>Agenturm Rust 0.3.29</h1>
+<h2 id="open-agents-while-history-loads">Open agents while history loads</h2>
+<p>The cockpit reads the latest session identities from its compact session catalog and makes those rows selectable before loading run states, titles, and attention. The selected session has its own history reader, so opening it does not wait for roster enrichment to finish.</p>
+<p>The source-gap lookup previously scanned retained observations for each source. Schema 35 adds an index that stores only source-gap diagnostics. When an older collector still owns the writer lease, the cockpit bounds the compatibility read and labels unverified run states as unavailable. Full session queries continue to use exact evidence.</p>
+<p>In two read-only terminal launches against an 8.9 GB history with a 0.3.25 collector, development builds displayed a populated roster in 90–200 ms. Version 0.3.28 did not display a populated roster within 10 seconds on the same history. On the second launch, the selected session overview appeared 171 ms after Enter. These are individual observations, not cold-cache percentiles or measurements of full enrichment or migration.</p>
+<h2 id="upgrade">Upgrade</h2>
+<p>See the <a href="../install.html">installation and upgrade guide</a>. Let the upgraded collector take the writer lease to build the new index; the cockpit can display saved sessions while this runs.</p>
+<footer><a href="rust-0.3.29.md">Markdown source</a></footer></main></body></html>
