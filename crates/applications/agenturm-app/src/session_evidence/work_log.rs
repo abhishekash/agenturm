@@ -1102,15 +1102,16 @@ mod tests {
             .detail
             .as_ref()
             .expect("codex invocation links command detail");
-        assert_eq!(
-            detail.kind,
-            agenturm_ui::OperationDetailKind::Command
-        );
+        assert_eq!(detail.kind, agenturm_ui::OperationDetailKind::Command);
         assert_eq!(detail.event_id, "codex:generation:12:tool");
         assert_eq!(page.entries[0].id.invocation.event_id, detail.event_id);
         // Metadata still honestly names what retained rows did not capture.
         let details = super::entry_details(&page.entries[0]);
-        assert!(details.iter().any(|d| d.label == "Directory" && d.value == "Not captured"));
+        assert!(
+            details
+                .iter()
+                .any(|d| d.label == "Directory" && d.value == "Not captured")
+        );
         assert!(
             details
                 .iter()

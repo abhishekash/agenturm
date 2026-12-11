@@ -1017,7 +1017,13 @@ mod tests {
             30,
             KernelObservationKind::CreditUsage { nanocredits: 7 },
         );
-        commit(&mut store, &source, &[work.clone(), usage, metric], None, "initial");
+        commit(
+            &mut store,
+            &source,
+            &[work.clone(), usage, metric],
+            None,
+            "initial",
+        );
         let query = ObservationQuery {
             harness_id: Some(source.as_str().into()),
             session_id: Some("fixture".into()),
