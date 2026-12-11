@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agenturm Rust 0.3.26</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Agenturm Rust 0.3.26</h1>
+<h2 id="developer-work-log">Developer work log</h2>
+<p>Activity is now the <strong>Work log</strong>: a chronological, per-agent account of what the agent did, built only from retained evidence. Open an agent and press <strong>s</strong> (or <strong>2</strong> for all authorized sources) to read the user request, file operations and reported edits, commands and checks with their results, MCP calls, worker delegation, permission requests, pull requests and the turn outcome in order. Start and finish records for one operation appear as a single row, an unfinished operation stays <strong>Started</strong>, and a failed check stays attached to its operation without failing the turn.</p>
+<p>Where retained metadata did not capture a path, command, directory, exit code or arguments, the row says <strong>not captured</strong> instead of guessing. Usage, cost, metric, host and trace records never appear in the log; they keep their own views. Press <strong>Enter</strong> for the selected operation&rsquo;s recorded detail, <strong>/</strong> to filter the loaded actions, <strong>f</strong> to cycle Files, Commands, Checks, MCP and Errors, <strong>W</strong> to scope the log to the main agent or one worker derived from the loaded page, and <strong>#</strong> to show technical references. Private edit and MCP payloads still load only through the existing grant reveal (<strong>e</strong>/<strong>M</strong>) for the exact selected operation, now with worker-exact proof: a worker&rsquo;s detail can never reveal the main agent&rsquo;s or a sibling worker&rsquo;s payload.</p>
+<p>The same keys and pane ids as before keep working: <strong>2</strong> opens the log, <strong>s</strong> opens it in the session inspector, <strong>]</strong> and <strong>[</strong> page through older and newer retained pages, and <strong>Enter</strong>/<strong>Esc</strong> open and leave the selected operation without losing your place. Refreshing preserves the selected operation by identity.</p>
+<h2 id="upgrade">Upgrade</h2>
+<p>Quit older cockpits and stop older collectors before starting 0.3.26. Existing histories from Rust 0.3.20 through 0.3.26 use schema 33; no schema migration is required for this release. Confirm the new executable with <code>agenturm --version</code> before restarting collection.</p>
+<p>Linux x86-64 and ARM64 require glibc 2.39 or newer. The Apple Silicon archive requires macOS 13 or newer.</p>
+<footer><a href="rust-0.3.26.md">Markdown source</a></footer></main></body></html>

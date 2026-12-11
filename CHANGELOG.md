@@ -1,5 +1,11 @@
 # Changelog
 
+## Rust 0.3.26 — developer work log
+
+- Activity becomes the per-agent developer **Work log**: a chronological account of the user request, file operations and reported edits, commands and checks with results, MCP calls, worker delegation, permissions, pull requests and turn outcomes. Start/finish records correlate into one operation, unfinished work stays **Started**, and anything retained metadata did not capture is named as not captured instead of inferred. No usage, cost, metric, host or trace rows appear. **Enter** opens the selected operation, **/** filters the loaded actions, **f** cycles Files/Commands/Checks/MCP/Errors, **W** scopes to the main agent or one loaded worker, and **#** toggles technical references. Private payloads keep the existing grant reveal, now worker-exact. [Developer work log](docs/usage.md#developer-work-log)
+
+[Rust 0.3.26 release notes](docs/releases/rust-0.3.26.html)
+
 ## Rust 0.3.25 — recent backfill and unlimited history
 
 - Backfill the latest 10 sessions per runtime updated within 48 hours. OpenCode publishes session state and relationships before reading detailed evidence. Activity shows progress and supports cancellation. History keeps previously collected evidence indefinitely. [Recent backfill and saved history](docs/usage.md#recent-backfill-and-saved-history)

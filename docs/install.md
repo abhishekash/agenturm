@@ -1,6 +1,6 @@
 # Install Agenturm
 
-Agenturm 0.3.25 is a native Rust application. The installer detects your system,
+Agenturm 0.3.26 is a native Rust application. The installer detects your system,
 fetches the matching release, verifies its pinned SHA-256, and installs the
 `agenturm` command. No compiler or runtime is required.
 
@@ -43,7 +43,7 @@ See the [usage guide](usage.md) or [privacy notes](privacy.md).
 
 Open an agent and choose Prompts (or press P from the agent list). The latest request opens automatically; use [ and ] to browse. Local prompt reading has no enable step, display timeout or acknowledgement, even if content access was revoked earlier. Tool payload permissions remain separate. See [local prompt history and privacy boundaries](default-prompt-history.html).
 
-## Upgrading to 0.3.25
+## Upgrading to 0.3.26
 
 Quit older cockpits and stop older collectors. Before opening history with a new writer, use the old executable to back up the workspace (choose a new destination):
 
@@ -51,6 +51,6 @@ Quit older cockpits and stop older collectors. Before opening history with a new
 agenturm backup --db /absolute/path/to/history.sqlite --bundle /absolute/path/to/new-backup
 ```
 
-Versions 0.3.20 through 0.3.25 use history schema 33. Upgrading from 0.3.19 migrates schema 32 to 33, and upgrading from stock 0.3.17 migrates schema 30 to 33. The old binary cannot open the upgraded database. To go back, restore the pre-upgrade bundle to a new directory rather than pointing the old writer at the upgraded store. If you pinned embedded collection through a `sources.json` file beside the database, use `live-sources.json` for that selection.
+Versions 0.3.20 through 0.3.26 use history schema 33. Upgrading from 0.3.19 migrates schema 32 to 33, and upgrading from stock 0.3.17 migrates schema 30 to 33. The old binary cannot open the upgraded database. To go back, restore the pre-upgrade bundle to a new directory rather than pointing the old writer at the upgraded store. If you pinned embedded collection through a `sources.json` file beside the database, use `live-sources.json` for that selection.
 
-Confirm `agenturm --version` reports `agenturm 0.3.25`, then start a new cockpit. See the [0.3.25 release notes](releases/rust-0.3.25.html) for the recent backfill policy.
+Confirm `agenturm --version` reports `agenturm 0.3.26`, then start a new cockpit. See the [0.3.26 release notes](releases/rust-0.3.26.html) for the developer work log.
