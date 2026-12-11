@@ -108,6 +108,7 @@ impl PrivateEvidenceSelection {
                 event_id: &self.event_id,
                 revision: self.revision,
                 session_id: &self.session_id,
+                worker_id: self.worker_id.as_deref(),
                 turn_id: Some(turn_id),
                 operation_id,
             },

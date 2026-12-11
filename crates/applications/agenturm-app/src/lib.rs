@@ -120,8 +120,8 @@ use agenturm_store::{
 };
 use agenturm_ui::{
     HistorySelection, McpSearchScope, NativeSessionContext, ProjectOrigin, RecordedSession,
-    ReviewVersion, SessionCatalog, SessionCursor, SessionView, WorkspaceRequest, WorkspaceResponse,
-    WorkspaceView,
+    ReviewVersion, SessionCatalog, SessionCursor, SessionView, WorkerOutcome, WorkspaceRequest,
+    WorkspaceResponse, WorkspaceView,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2312,7 +2312,13 @@ fn basic_recorded_session(
         project_path: None,
         task_title: None,
         native_context: None,
-        worker_id: life.and_then(|life| life.worker_id.clone()),
+        worker_id: life.and_then(|life| life.worker_id.clone()).or_else(|| {
+            session
+                .parent_session_id
+                .as_ref()
+                .and_then(|_| session.worker_lifecycles.first())
+                .and_then(|life| life.worker_id.clone())
+        }),
         pending_requests: Vec::new(),
         history_identity: history_identity.map(str::to_owned),
         updated_at_unix_ns: session.observed_at_unix_ns,
@@ -2320,6 +2326,20 @@ fn basic_recorded_session(
         state: life.map(|life| life.state.clone()),
         reason: life.and_then(|life| life.reason_code.clone()),
         turn_id: life.and_then(|life| life.turn_id.clone()),
+        worker_failures: session
+            .worker_lifecycles
+            .iter()
+            .filter(|life| agenturm_kernel::is_failure_outcome(&life.state))
+            .filter_map(|life| {
+                Some(WorkerOutcome {
+                    worker_id: life.worker_id.clone()?,
+                    turn_id: life.turn_id.clone(),
+                    state: life.state.clone(),
+                    reason: life.reason_code.clone(),
+                })
+            })
+            .collect(),
+        worker_failures_truncated: session.worker_lifecycles_truncated,
         parent_session_id: session.parent_session_id.clone(),
         relationship_kind: session.relationship_kind,
         review_version: ReviewVersion {
@@ -5678,8 +5698,8 @@ mod tests {
         assert_eq!(pinned.pending_requests.len(), 1);
         assert!(pinned.pending_status_known);
         assert_eq!(pinned.snapshot_id, regular_page.snapshot_id);
-        assert_eq!(pinned.state.as_deref(), Some("paused"));
-        assert_eq!(pinned.worker_id.as_deref(), Some("native-worker"));
+        assert_eq!(pinned.state, None);
+        assert_eq!(pinned.worker_id, None);
         let home = agenturm_ui::HomeSections::from_catalog(Some(&catalog));
         let [agenturm_ui::HomeRow::Request { session, request }] = home.needs_you.as_slice() else {
             panic!("the pinned request should appear on Home");

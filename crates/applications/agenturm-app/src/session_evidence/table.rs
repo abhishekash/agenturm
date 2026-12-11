@@ -3,13 +3,6 @@ use agenturm_kernel::{MetricRow, Observation, ObservationKind, TraceSpan};
 use agenturm_ui::{EvidenceRow, EvidenceSpec, EvidenceTable, TraceOperationTarget};
 use std::collections::HashMap;
 
-pub(super) const ACTIVITY: EvidenceSpec = EvidenceSpec {
-    title: "Activity",
-    inspector: "Event detail",
-    columns: &[("Time", 3), ("Type", 2), ("Result", 2), ("Action", 4)],
-    empty: "No recorded activity on this page.",
-};
-
 pub(super) const FINDINGS: EvidenceSpec = EvidenceSpec {
     title: "Findings",
     inspector: "Evidence inspector",
@@ -40,57 +33,6 @@ pub(super) const TRACES: EvidenceSpec = EvidenceSpec {
     ],
     empty: "No trace evidence on this page.",
 };
-
-pub(super) fn activity(evidence: &[&Observation]) -> EvidenceTable {
-    ACTIVITY.table(
-        evidence
-            .iter()
-            .map(|row| {
-                let (kind, description) = describe_observation(&row.kind);
-                let (result, action) = match &row.kind {
-                    ObservationKind::SessionStarted => ("started", "Session started"),
-                    ObservationKind::SessionEnded => ("ended", "Session ended"),
-                    ObservationKind::Tool { category, result }
-                    | ObservationKind::Check { category, result } => {
-                        (result.as_str(), category.as_str())
-                    }
-                    ObservationKind::McpCall { method, result, .. } => {
-                        (result.as_str(), method.as_str())
-                    }
-                    ObservationKind::Lifecycle { state, .. } => (state.as_str(), "Lifecycle"),
-                    ObservationKind::TraceSpan(span) => {
-                        (span.status.as_str(), span.span_id.as_str())
-                    }
-                    ObservationKind::Diagnostic { code, severity } => {
-                        (severity.as_str(), code.as_str())
-                    }
-                    ObservationKind::WorkerSpawn(spawn) => {
-                        ("declared", spawn.child_worker_id.as_str())
-                    }
-                    ObservationKind::WorkerLaunch(launch) => {
-                        ("launched", launch.child_worker_id.as_str())
-                    }
-                    _ => ("—", description.as_str()),
-                };
-                let mut details = vec![match &row.kind {
-                    ObservationKind::WorkerSpawn(spawn) => {
-                        metric("Declared child worker", &spawn.child_worker_id)
-                    }
-                    ObservationKind::WorkerLaunch(launch) => {
-                        metric("Launched child worker", &launch.child_worker_id)
-                    }
-                    _ => metric(kind, description.as_str()),
-                }];
-                details.extend(identity(row));
-                details.push(metric("Time", timestamp(row)));
-                EvidenceRow {
-                    cells: vec![clock(row), kind.into(), result.into(), action.into()],
-                    details,
-                }
-            })
-            .collect(),
-    )
-}
 
 pub(super) fn findings(evidence: &[&Observation]) -> EvidenceTable {
     FINDINGS.table(

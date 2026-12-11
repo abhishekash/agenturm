@@ -418,15 +418,30 @@ fn signal(row: &Observation) -> Option<Signal<'_>> {
             code.clone(),
             vec![metric("Code", code)],
         ),
-        ObservationKind::Lifecycle { state, reason_code } if state == "failed" => (
-            "Lifecycle",
-            "error",
-            reason_code.as_deref().unwrap_or("Reported failure").into(),
-            reason_code
-                .iter()
-                .map(|reason| metric("Reason", reason))
-                .collect(),
-        ),
+        ObservationKind::Lifecycle { state, reason_code }
+            if agenturm_kernel::is_failure_outcome(state) =>
+        {
+            (
+                "Lifecycle",
+                if state == "failed" {
+                    "error"
+                } else {
+                    "interrupted"
+                },
+                reason_code
+                    .as_deref()
+                    .unwrap_or(if state == "failed" {
+                        "Reported failure"
+                    } else {
+                        "Run interrupted"
+                    })
+                    .into(),
+                reason_code
+                    .iter()
+                    .map(|reason| metric("Reason", reason))
+                    .collect(),
+            )
+        }
         ObservationKind::Tool { category, result } if failure(result) => (
             "Tool",
             severity(result),
@@ -826,6 +841,68 @@ mod tests {
                 .occurrences
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn pi_failure_and_abort_remain_distinct_findings_on_the_exact_worker_turn() {
+        let failed = row(
+            "harness.pi",
+            "pi-stop-error",
+            "pi-worker",
+            0,
+            ObservationKind::Lifecycle {
+                state: "failed".into(),
+                reason_code: Some("pi_stop_error".into()),
+            },
+        );
+        let interrupted = row(
+            "harness.codex",
+            "codex-abort",
+            "codex-worker",
+            0,
+            ObservationKind::Lifecycle {
+                state: "interrupted".into(),
+                reason_code: Some("codex_turn_aborted".into()),
+            },
+        );
+        let page = project(&Snapshot {
+            history_snapshot_id: 51.into(),
+            observations: vec![failed, interrupted],
+            ..Snapshot::default()
+        });
+        let failure = page
+            .groups
+            .iter()
+            .find(|group| group.signal == "pi_stop_error")
+            .unwrap();
+        assert_eq!(failure.kind, "Lifecycle");
+        assert_eq!(failure.severity, "error");
+        assert_eq!(failure.source_id.as_str(), "harness.pi");
+        assert_eq!(
+            failure.occurrences[0].identity.worker_id.as_deref(),
+            Some("pi-worker")
+        );
+        assert_eq!(
+            failure.occurrences[0].identity.turn_id.as_deref(),
+            Some("shared-turn")
+        );
+
+        let abort = page
+            .groups
+            .iter()
+            .find(|group| group.signal == "codex_turn_aborted")
+            .unwrap();
+        assert_eq!(abort.kind, "Lifecycle");
+        assert_eq!(abort.severity, "interrupted");
+        assert_eq!(abort.source_id.as_str(), "harness.codex");
+        assert_eq!(
+            abort.occurrences[0].identity.worker_id.as_deref(),
+            Some("codex-worker")
+        );
+        assert_eq!(
+            abort.occurrences[0].identity.turn_id.as_deref(),
+            Some("shared-turn")
         );
     }
 

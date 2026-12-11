@@ -180,21 +180,26 @@ fn turn_activity(
     observations: &[Observation],
     partial: bool,
 ) -> BTreeMap<SessionKey, TurnActivity> {
-    let anchors = sessions
-        .iter()
-        .filter_map(|row| {
-            let life = row.lifecycle.as_ref()?;
-            let turn = life.turn_id.as_deref()?;
-            Some((
-                (&row.harness_id, row.session_id.as_str()),
+    let mut anchors = BTreeMap::new();
+    for row in sessions {
+        for life in row.lifecycle.iter().chain(row.worker_lifecycles.iter()) {
+            let Some(turn) = life.turn_id.as_deref() else {
+                continue;
+            };
+            anchors.insert(
+                (
+                    &row.harness_id,
+                    row.session_id.as_str(),
+                    life.worker_id.as_deref(),
+                ),
                 (
                     turn,
-                    life.worker_id.as_deref(),
-                    matches!(life.state.as_str(), "completed" | "failed"),
+                    matches!(life.state.as_str(), "completed")
+                        || agenturm_kernel::is_failure_outcome(&life.state),
                 ),
-            ))
-        })
-        .collect::<BTreeMap<_, _>>();
+            );
+        }
+    }
     let mut turns = BTreeMap::<_, TurnActivity>::new();
     let mut review_events = BTreeMap::<SessionKey, Vec<&Observation>>::new();
     for observation in observations {
@@ -203,14 +208,14 @@ fn turn_activity(
         else {
             continue;
         };
-        let Some(&(anchored_turn, anchored_worker, is_review)) =
-            anchors.get(&(&observation.harness_id, session.as_str()))
-        else {
+        let Some(&(anchored_turn, is_review)) = anchors.get(&(
+            &observation.harness_id,
+            session.as_str(),
+            identity.worker_id.as_deref(),
+        )) else {
             continue;
         };
-        if identity.scope != ObservationScope::Session
-            || (anchored_turn, anchored_worker) != (turn, identity.worker_id.as_deref())
-        {
+        if identity.scope != ObservationScope::Session || anchored_turn != turn {
             continue;
         }
         if is_review {
@@ -268,6 +273,33 @@ impl RosterActivity {
         unreviewed: bool,
     ) -> HomeEvidence {
         let mut evidence = HomeEvidence::default();
+        if unreviewed
+            && let Some(life) = session
+                .worker_lifecycles
+                .iter()
+                .filter(|life| agenturm_kernel::is_failure_outcome(&life.state))
+                .filter(|life| life.worker_id.is_some() && life.turn_id.is_some())
+                .max_by_key(|life| life.observed_at_unix_ns)
+            && local_day.contains(&life.observed_at_unix_ns)
+        {
+            evidence.review = Some(Box::new(HomeReview {
+                turn: RecordedTurn {
+                    harness_id: session.harness_id.as_str().to_owned(),
+                    session_id: session.session_id.clone(),
+                    turn_id: life.turn_id.clone().unwrap_or_default(),
+                    worker_id: life.worker_id.clone(),
+                    snapshot_id,
+                    lifecycle: Some((life.state.clone(), life.reason_code.clone())),
+                },
+                changed_at_unix_ns: life.observed_at_unix_ns,
+                summary: Some(if life.state == "failed" {
+                    "Worker run failed".into()
+                } else {
+                    "Worker run interrupted".into()
+                }),
+            }));
+            return evidence;
+        }
         let Some(life) = &session.lifecycle else {
             return evidence;
         };
@@ -276,7 +308,7 @@ impl RosterActivity {
         };
         let facts = self.turns.get(key);
         match life.state.as_str() {
-            "completed" | "failed" if unreviewed => {
+            "completed" | "failed" | "interrupted" if unreviewed => {
                 // The session's latest timestamp can be unrelated (e.g. usage).
                 // Only the exact lifecycle and same-turn material facts age review.
                 let changed_at_unix_ns = facts
@@ -493,6 +525,8 @@ mod tests {
                 worker_id: Some("worker".into()),
                 turn_id: Some("current".into()),
             }),
+            worker_lifecycles: Vec::new(),
+            worker_lifecycles_truncated: false,
             parent_session_id: None,
             relationship_kind: None,
         }

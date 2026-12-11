@@ -202,11 +202,17 @@ fn failure_candidates_page_retained_metadata_at_one_snapshot() {
         run(&args)
     };
     let first = records(search(&["--limit", "2"]));
-    assert_eq!(first.len(), 1);
-    assert_eq!(first[0]["observations_examined"], 2);
-    assert_eq!(first[0]["matched"], 0);
-    assert_eq!(first[0]["scope_exhausted"], false);
-    let first_cursor = first[0]["next_cursor"].as_str().unwrap();
+    assert_eq!(
+        first.len(),
+        2,
+        "failed and interrupted runs both need investigation"
+    );
+    assert_eq!(first[0]["kind"], "lifecycle");
+    assert_eq!(first[0]["reported_result"], "interrupted");
+    assert_eq!(first[1]["observations_examined"], 2);
+    assert_eq!(first[1]["matched"], 1);
+    assert_eq!(first[1]["scope_exhausted"], false);
+    let first_cursor = first[1]["next_cursor"].as_str().unwrap();
     denied(
         search(&["--limit", "2", "--kind", "trace", "--cursor", first_cursor]),
         "another query",
@@ -230,7 +236,7 @@ fn failure_candidates_page_retained_metadata_at_one_snapshot() {
     assert_eq!(next[0]["reported_result"], "error");
     assert_eq!(next[0]["span_id"], "bb".repeat(8));
     assert!(next[0].get("source_reference").is_none());
-    assert_eq!(next[1]["snapshot_id"], first[0]["snapshot_id"]);
+    assert_eq!(next[1]["snapshot_id"], first[1]["snapshot_id"]);
     let last = records(search(&[
         "--cursor",
         next[1]["next_cursor"].as_str().unwrap(),
@@ -238,7 +244,7 @@ fn failure_candidates_page_retained_metadata_at_one_snapshot() {
     assert_eq!(last.len(), 2);
     assert_eq!(last[0]["position"]["event_id"], "failed");
     assert_eq!(last[1]["scope_exhausted"], true);
-    assert_eq!(last[1]["snapshot_id"], first[0]["snapshot_id"]);
+    assert_eq!(last[1]["snapshot_id"], first[1]["snapshot_id"]);
     let filtered = records(search(&[
         "--source-id",
         "harness.fixture",
@@ -247,11 +253,12 @@ fn failure_candidates_page_retained_metadata_at_one_snapshot() {
         "--kind",
         "lifecycle",
     ]));
-    assert_eq!(filtered.len(), 3);
-    assert_eq!(filtered[0]["position"]["event_id"], "late-insertion");
-    assert_eq!(filtered[1]["position"]["event_id"], "failed");
+    assert_eq!(filtered.len(), 4);
+    assert_eq!(filtered[0]["position"]["event_id"], "interrupted");
+    assert_eq!(filtered[1]["position"]["event_id"], "late-insertion");
+    assert_eq!(filtered[2]["position"]["event_id"], "failed");
     assert!(
-        filtered[..2]
+        filtered[..3]
             .iter()
             .all(|candidate| candidate["source_id"] == "harness.fixture")
     );
@@ -260,6 +267,83 @@ fn failure_candidates_page_retained_metadata_at_one_snapshot() {
         "Invalid failure candidate kind",
     );
     assert!(!scratch.0.join("history.sqlite.workspace.sqlite").exists());
+}
+
+#[test]
+fn pi_failure_and_codex_abort_are_both_investigable_with_exact_identity() {
+    use agenturm_kernel::{
+        ExtensionId, Observation, ObservationIdentity, ObservationKind, ObservationStore,
+    };
+    use agenturm_store::Store;
+
+    let scratch = Scratch::new();
+    let db = scratch.0.join("history.sqlite");
+    let mut store = Store::open(&db).unwrap();
+    for (source, event, session, worker, turn, state, reason) in [
+        (
+            "harness.pi",
+            "pi-stop-error",
+            "pi-session",
+            "pi-worker",
+            "pi-turn",
+            "failed",
+            "pi_stop_error",
+        ),
+        (
+            "harness.codex",
+            "codex-abort",
+            "codex-session",
+            "codex-worker",
+            "codex-turn",
+            "interrupted",
+            "codex_turn_aborted",
+        ),
+    ] {
+        let source_id = ExtensionId::parse(source).unwrap();
+        let mut identity = ObservationIdentity::session(session);
+        identity.worker_id = Some(worker.into());
+        identity.turn_id = Some(turn.into());
+        let observation = Observation {
+            harness_id: source_id.clone(),
+            event_id: event.into(),
+            revision: 0,
+            identity,
+            observed_at_unix_ns: 10,
+            kind: ObservationKind::Lifecycle {
+                state: state.into(),
+                reason_code: Some(reason.into()),
+            },
+        };
+        ObservationStore::commit(&mut store, source_id.as_str(), None, "one", &[observation])
+            .unwrap();
+    }
+    let args = [
+        "investigate",
+        "failures",
+        "--db",
+        db.to_str().unwrap(),
+        "--kind",
+        "lifecycle",
+        "--limit",
+        "10",
+    ];
+    let rows = records(run(&args));
+    let pi = rows
+        .iter()
+        .find(|row| row["position"]["event_id"] == "pi-stop-error")
+        .unwrap();
+    assert_eq!(pi["source_id"], "harness.pi");
+    assert_eq!(pi["reported_result"], "failed");
+    assert_eq!(pi["identity"]["worker_id"], "pi-worker");
+    assert_eq!(pi["identity"]["turn_id"], "pi-turn");
+    let codex = rows
+        .iter()
+        .find(|row| row["position"]["event_id"] == "codex-abort")
+        .unwrap();
+    assert_eq!(codex["source_id"], "harness.codex");
+    assert_eq!(codex["reported_result"], "interrupted");
+    assert_eq!(codex["identity"]["worker_id"], "codex-worker");
+    assert_eq!(codex["identity"]["turn_id"], "codex-turn");
 }
 
 fn cockpit_reads_revoked_prompt_without_an_extra_key(db: &str, config: &str) {

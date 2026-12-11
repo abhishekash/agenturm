@@ -1198,6 +1198,37 @@ mod observability_demo {
         cockpit.key("q");
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "real cockpit PTY; set AGENTURM_TEST_PYTHON to a Python 3 interpreter with pyte"]
+    fn lifecycle_failure_and_abort_story_through_cockpit() {
+        let (scratch, database, mut store, demo) = setup(Scenario::MetadataOnly);
+        let failed = Owner::new(CODEX, 510, false);
+        let aborted = Owner::new(CODEX, 520, false);
+        commit(
+            &mut store,
+            &failed,
+            530,
+            &[failed.lifecycle(531, demo.at + MINUTE, "failed", Some("process_exit"))],
+        );
+        commit(
+            &mut store,
+            &aborted,
+            540,
+            &[aborted.lifecycle(541, demo.at + 2 * MINUTE, "interrupted", None)],
+        );
+        failed.label(&database, "lifecycle-failed", "Lifecycle failure", demo.at);
+        aborted.label(&database, "lifecycle-aborted", "Lifecycle abort", demo.at);
+
+        let mut cockpit = open_cockpit_home(&scratch);
+        cockpit.key("E");
+        cockpit.wait(
+            &["Errors only", "Lifecycle failure", "Lifecycle abort"],
+            &[],
+        );
+        cockpit.key("q");
+    }
+
     #[test]
     fn attention_demo_keeps_metadata_only_and_hidden_variants_distinct() {
         let (_scratch, _, store, demo) = setup(Scenario::MetadataOnly);

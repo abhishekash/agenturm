@@ -36,7 +36,13 @@ The collector accepts OTLP/HTTP on loopback at `/v1/traces` and `/v1/metrics`. T
 
 Agenturm backfills up to the 10 most recently updated native sessions per runtime, within the last 48 hours. Older and out-of-cap sessions remain readable in History wherever Agenturm already holds evidence. Opening saved history leaves collection scope unchanged. There is no older-backfill override.
 
-Open **2 Activity** for backfill state and the current phase. Press **C** while the Activity table is focused to cancel a running backfill. The collector stops at a page boundary and keeps the evidence and checkpoint already committed. Agenturm retains collected evidence indefinitely and reads native sources without modifying them.
+Open **2 Work log** for backfill state and the current phase. Press **C** while the Work log table is focused to cancel a running backfill. The collector stops at a page boundary and keeps the evidence and checkpoint already committed. Agenturm retains collected evidence indefinitely and reads native sources without modifying them.
+
+## Developer work log
+
+The session inspector's **Work log** (key **s**, or **2** for all authorized sources) is a chronological account of what one agent did: the user request, file operations and reported edits, commands and checks with their results, MCP calls, worker delegation, permission requests, pull requests and the turn outcome. Start and finish records for one operation appear once; an unfinished operation stays **Started**.
+
+The log uses retained evidence only. Where metadata did not capture a path, command, directory, exit code or arguments, the row says so instead of guessing, and no usage, cost, metric, host or trace rows appear (those keep their own views). Press **Enter** for the selected operation's recorded detail, **/** to filter the loaded actions, **f** to cycle Files, Commands, Checks, MCP and Errors, **W** to scope to the main agent or one worker derived from the loaded page, and **#** to show technical references. Private edit/MCP payloads still load only through the existing grant reveal (**e**/**M**) for the exact selected operation.
 
 ## Prompt history
 

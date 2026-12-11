@@ -514,7 +514,21 @@ fn verified_turn(
     )?;
     let mut rows = statement.query(params![session, cursor.message_max, seq])?;
     let Some(row) = rows.next()? else {
-        return Ok(None);
+        drop(rows);
+        drop(statement);
+        let first_user: Option<Option<String>> = db
+            .query_row(
+                "SELECT CASE WHEN length(CAST(id AS BLOB)) BETWEEN 1 AND 512 THEN id END
+                 FROM session_message WHERE session_id=?1 AND rowid<=?2
+                   AND seq<=?3 AND type='user' ORDER BY seq,id LIMIT 1",
+                params![session, cursor.message_max, seq],
+                |row| row.get(0),
+            )
+            .optional()?;
+        return Ok(first_user
+            .flatten()
+            .filter(|id| id.starts_with("msg_"))
+            .map(|id| opaque(&["opencode-turn", &cursor.epoch, session, &id])));
     };
     let boundary: i64 = row.get(0)?;
     let id: Option<String> = row.get(1)?;
@@ -874,7 +888,7 @@ fn tool_facts(scope: &FactScope<'_>, raw: &Value) -> Result<Vec<Value>> {
     let metadata = state.and_then(|v| v.get("metadata"));
     let exit = metadata.and_then(|v| v.get("exit")).and_then(Value::as_i64);
     let name = raw.get("name").and_then(Value::as_str).unwrap_or("");
-    let shell = matches!(name.to_ascii_lowercase().as_str(), "shell" | "bash");
+    let shell = category(name) == "shell";
     let background = shell
         && metadata
             .and_then(|v| v.get("status"))
@@ -963,9 +977,33 @@ fn session_fact(
     let latest: Option<(String,i64,Option<String>)> = db.query_row(
         "SELECT substr(type,1,33),time_updated,CASE WHEN type='idle' AND length(CAST(data AS BLOB))<=65536 AND json_valid(data) THEN data END FROM session_message WHERE session_id=?1 AND rowid<=?2 AND type IN ('user','assistant','idle') ORDER BY seq DESC,id DESC LIMIT 1",
         params![session,cursor.message_max],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-    let (role, idle_data) = latest
+    let (mut role, mut idle_data) = latest
         .map(|(role, _, data)| (role, data))
         .unwrap_or_default();
+    if role == "assistant" {
+        let last_idle: Option<(i64, Option<String>)> = db
+            .query_row(
+                "SELECT seq, CASE WHEN length(CAST(data AS BLOB))<=65536 AND json_valid(data)
+                                 THEN data END
+                 FROM session_message WHERE session_id=?1 AND rowid<=?2 AND type='idle'
+                 ORDER BY seq DESC LIMIT 1",
+                params![session, cursor.message_max],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((idle_seq, data)) = last_idle {
+            let has_new_user: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_message
+                 WHERE session_id=?1 AND rowid<=?2 AND type='user' AND seq>?3)",
+                params![session, cursor.message_max, idle_seq],
+                |row| row.get(0),
+            )?;
+            if !has_new_user {
+                role = "idle".into();
+                idle_data = data;
+            }
+        }
+    }
     let time_ns = stamp(session_updated)?;
     let scope = FactScope {
         epoch: &cursor.epoch,
@@ -1622,6 +1660,36 @@ mod tests {
     }
 
     #[test]
+    fn shell_aliases_share_exit_timeout_signal_and_check_semantics() {
+        for name in ["shell", "bash", "exec", "run"] {
+            for (metadata, expected_result, expected_check) in [
+                (json!({"exit":0}), "succeeded", Some("passed")),
+                (json!({"exit":1}), "failed", Some("failed")),
+                (json!({"exit":0,"timeout":true}), "failed", None),
+                (json!({"exit":0,"signal":"SIGTERM"}), "failed", None),
+            ] {
+                let facts = fixture_part(&json!({
+                    "name": name,
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "pytest tests"},
+                        "metadata": metadata,
+                    },
+                }));
+                assert_eq!(facts[0]["kind"], "tool", "{name}");
+                assert_eq!(facts[0]["payload"]["category"], "shell", "{name}");
+                assert_eq!(facts[0]["payload"]["result"], expected_result, "{name}");
+                if let Some(expected_check) = expected_check {
+                    assert_eq!(facts[1]["kind"], "check", "{name}");
+                    assert_eq!(facts[1]["payload"]["result"], expected_check, "{name}");
+                } else {
+                    assert_eq!(facts.len(), 1, "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn turn_membership_requires_a_retained_idle_boundary_and_exact_assistant_part() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
@@ -1629,6 +1697,8 @@ mod tests {
              INSERT INTO session_message VALUES
              ('msg_first','s','assistant',1),('msg_previous','s','idle',2),
              ('msg_user','s','user',3),('msg_assistant','s','assistant',5),('msg_end','s','idle',8),
+             ('msg_first_user','first','user',1),('msg_first_assistant','first','assistant',2),
+             ('msg_first_end','first','idle',3),
              ('msg_wrong_other_session','other','idle',4);",
         )
         .unwrap();
@@ -1641,6 +1711,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(verified_turn(&db, &cursor, "s", 1).unwrap().is_none());
+        assert!(verified_turn(&db, &cursor, "first", 3).unwrap().is_some());
         let turn = verified_turn(&db, &cursor, "s", 3).unwrap().unwrap();
         assert_eq!(
             part_turn(&db, &cursor, "s", "msg_assistant")
@@ -1672,6 +1743,28 @@ mod tests {
         assert_eq!(facts[0]["payload"]["reason_code"], "opencode_idle_failed");
         let later = verified_turn(&db, &cursor, "s", 9).unwrap().unwrap();
         assert_ne!(later, turn);
+    }
+
+    #[test]
+    fn trailing_assistant_after_failed_idle_keeps_the_terminal_session_outcome() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE session_message(id TEXT,session_id TEXT,type TEXT,seq INTEGER,data TEXT,time_updated INTEGER);
+             INSERT INTO session_message VALUES
+             ('msg_idle','s','idle',2,'{\"outcome\":\"failed\"}',10),
+             ('msg_tail','s','assistant',3,'{}',15);",
+        )
+        .unwrap();
+        let cursor = Cursor::parse(&format!(
+            "oc3:{}:{}:{}:0:m:0:6:1:1:6:1:1",
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64)
+        ))
+        .unwrap()
+        .unwrap();
+        let facts = session_fact(&db, &cursor, "s", 16, true).unwrap();
+        assert_eq!(facts[0]["payload"]["state"], "failed");
     }
 
     #[test]

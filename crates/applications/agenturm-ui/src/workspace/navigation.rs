@@ -69,7 +69,7 @@ pub(super) fn view_bar(
     let mut spans = vec![Span::styled(prefix, theme::muted())];
     for ((key, destination, label), (short, tiny)) in keymap::NAVIGATION.iter().zip([
         ("Agents", "Agts"),
-        ("Activity", "Act"),
+        ("Work log", "Log"),
         ("MCP", "MCP"),
         ("Traces", "Tr"),
         ("Host", "H"),
@@ -85,7 +85,7 @@ pub(super) fn view_bar(
         };
         let text = if *destination == Destination::Activity && pointer.backfilling {
             if full {
-                "2 Activity · Backfilling".to_owned()
+                "2 Work log · Backfilling".to_owned()
             } else {
                 "2 Backfilling".to_owned()
             }

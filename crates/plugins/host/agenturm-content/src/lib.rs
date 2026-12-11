@@ -2849,6 +2849,7 @@ mod cf11_cf12_operation_proof_tests {
     fn pi_selection(generation: &str, operation_id: &str) -> CodexOperationSelection<'static> {
         CodexOperationSelection {
             session_id: "pi-session",
+            worker_id: None,
             event_id: Box::leak(
                 format!("pi:{generation}:assistant-row:file-change-0").into_boxed_str(),
             ),
@@ -2985,6 +2986,7 @@ mod cf11_cf12_operation_proof_tests {
     ) -> CodexOperationSelection<'static> {
         CodexOperationSelection {
             session_id: "pi-session",
+            worker_id: None,
             event_id: Box::leak(format!("pi:{generation}:{row}:tool-{index}").into_boxed_str()),
             revision: 0,
             operation_id: Box::leak(operation_id.to_owned().into_boxed_str()),
@@ -3156,6 +3158,7 @@ mod cf11_cf12_operation_proof_tests {
         let native = hash(uuid.as_bytes())[..32].to_owned();
         CodexOperationSelection {
             session_id: "claude-session",
+            worker_id: None,
             event_id: Box::leak(format!("claude:{generation}:{native}:mcp-use-1").into_boxed_str()),
             revision: offset,
             operation_id: Box::leak(hash(call_id.as_bytes())[..32].to_owned().into_boxed_str()),

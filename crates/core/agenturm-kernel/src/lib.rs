@@ -180,6 +180,7 @@ pub fn is_safe_diagnostic_code(code: &str) -> bool {
             | "kiro_unknown_stop_reason"
             | "unsupported_kiro_row"
             | "opencode_idle_outcome_unknown"
+            | "malformed_opencode_row"
             | "opencode_latest_role_unknown"
             | "opencode_tool_result_unknown"
             | "oversized_opencode_identity"
@@ -189,6 +190,12 @@ pub fn is_safe_diagnostic_code(code: &str) -> bool {
             | "source_root_unavailable"
             | "root_gap"
     )
+}
+
+/// Whether a recorded run outcome belongs in failure and attention views.
+/// The states retain distinct labels at presentation time.
+pub fn is_failure_outcome(state: &str) -> bool {
+    matches!(state, "failed" | "interrupted")
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

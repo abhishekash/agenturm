@@ -610,7 +610,7 @@ pub(crate) fn translate_line(
                     "lifecycle",
                     &time_ns,
                     &next,
-                    json!({"state":"interrupted","reason_code":"pi_stop_error"}),
+                    json!({"state":"failed","reason_code":"pi_stop_error"}),
                     None,
                 )),
                 Some("aborted") => facts.push(fact(
@@ -621,7 +621,15 @@ pub(crate) fn translate_line(
                     json!({"state":"interrupted","reason_code":"pi_stop_aborted"}),
                     None,
                 )),
-                _ => facts.push(fact(
+                Some("length") => facts.push(fact(
+                    format!("{base}:lifecycle"),
+                    "lifecycle",
+                    &time_ns,
+                    &next,
+                    json!({"state":"failed","reason_code":"pi_stop_length"}),
+                    None,
+                )),
+                Some("toolUse") => facts.push(fact(
                     format!("{base}:lifecycle"),
                     "lifecycle",
                     &time_ns,
@@ -629,6 +637,9 @@ pub(crate) fn translate_line(
                     json!({"state":"running"}),
                     None,
                 )),
+                _ => facts.push(json!({"event_id":format!("{base}:unsupported-stop"),
+                    "revision":0,"kind":"diagnostic","time_ns":time_ns,
+                    "payload":{"code":"unsupported_pi_row","severity":"warning"}})),
             }
         }
         "toolResult" => {
@@ -820,7 +831,7 @@ mod tests {
     #[test]
     fn explicit_stop_and_error_are_terminal_but_missing_result_is_not_success() {
         let context = header_identity(br#"{"type":"session","id":"pi-1"}"#).unwrap();
-        for (stop, state) in [("stop", "completed"), ("error", "interrupted")] {
+        for (stop, state) in [("stop", "completed"), ("error", "failed")] {
             let row = format!(
                 r#"{{"type":"message","id":"a","timestamp":"2026-10-24T12:00:00Z","message":{{"role":"assistant","stopReason":"{stop}"}}}}"#
             );

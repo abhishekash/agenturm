@@ -461,11 +461,13 @@ fn task_completion(payload: &Value) -> Option<(&'static str, &'static str)> {
     match payload.get("error") {
         None | Some(Value::Null) => Some(("completed", "codex_task_complete")),
         Some(error) => {
-            let message = error.get("message").and_then(Value::as_str)?;
-            if message.is_empty() {
-                return None;
-            }
-            Some(("failed", failure_reason(message)))
+            let reason = error
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|message| !message.is_empty())
+                .map(failure_reason)
+                .unwrap_or("codex_task_failed");
+            Some(("failed", reason))
         }
     }
 }
@@ -1243,7 +1245,11 @@ mod tests {
             json!({"type":"task_complete","turn_id":"turn-1","error":{"unexpected":true}}),
             &running,
         );
-        assert_eq!(ambiguous[0]["kind"], "diagnostic");
+        assert_eq!(ambiguous[0]["kind"], "lifecycle");
+        assert_eq!(
+            ambiguous[0]["payload"],
+            json!({"state":"failed","reason_code":"codex_task_failed"})
+        );
     }
 
     #[test]

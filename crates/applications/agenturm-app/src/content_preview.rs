@@ -378,6 +378,7 @@ pub(super) fn reveal_review_edit(
             &source,
             &agenturm_store::CodexOperationSelection {
                 session_id: &operation.session_id,
+                worker_id: operation.worker_id.as_deref(),
                 turn_id: Some(&operation.turn_id),
                 operation_id: &operation.operation_id,
                 event_id: &operation.event_id,
@@ -546,6 +547,7 @@ mod linux {
                 content_kind(*kind),
                 &CodexOperationSelection {
                     session_id,
+                    worker_id: None,
                     turn_id: turn_id.as_deref(),
                     operation_id,
                     event_id,

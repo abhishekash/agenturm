@@ -157,6 +157,8 @@ pub struct CodexOperationSelection<'a> {
     pub event_id: &'a str,
     pub revision: u32,
     pub session_id: &'a str,
+    /// Exact worker: `None` is the main agent only, never all workers.
+    pub worker_id: Option<&'a str>,
     pub turn_id: Option<&'a str>,
     pub operation_id: &'a str,
 }
@@ -568,7 +570,7 @@ impl Store {
                  LEFT JOIN agenturm_content_cursor_proofs AS proof ON proof.request_id = o.request_id
                  WHERE o.source_id = ?1 AND o.event_id = ?2 AND o.revision = ?3
                    AND o.session_id = ?4 AND o.operation_id = ?5
-                   AND o.scope = 'session' AND o.worker_id IS NULL AND o.turn_id IS NOT NULL
+                   AND o.scope = 'session' AND ((?10 IS NULL AND o.worker_id IS NULL) OR o.worker_id = ?10) AND o.turn_id IS NOT NULL
                    AND (?6 IS NULL OR o.turn_id = ?6)
                    AND ((?8 AND (state.cursor GLOB 'oc5:*' OR state.cursor GLOB 'oc6:*:p:*')) OR (NOT ?8 AND (proof.cursor GLOB 'v2:*' OR (state.cursor GLOB 'v2:*' AND o.request_id = (
                        SELECT newest.request_id FROM agenturm_history_batches AS newest
@@ -597,6 +599,7 @@ impl Store {
                     observation_kind,
                     matches!(scope.kind, ContentKind::OpenCodeEditDetail),
                     matches!(scope.kind, ContentKind::PiMcpDetail),
+                    selection.worker_id,
                 ],
                 |row| {
                     Ok(CodexOperationEvidence {
@@ -878,6 +881,7 @@ mod tests {
             .unwrap();
         let selection = CodexOperationSelection {
             session_id: "session-one",
+            worker_id: None,
             event_id: "command-event",
             revision: 0,
             operation_id: "command-one",

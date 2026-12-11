@@ -187,6 +187,7 @@ pub(super) struct FailureCandidate<'a> {
 impl FailureCandidate<'_> {
     pub(super) fn label(&self) -> &'static str {
         match (self.kind, self.result) {
+            (Kind::Lifecycle, "interrupted") => "Lifecycle interrupted",
             (Kind::Lifecycle, _) => "Lifecycle failed",
             (Kind::Tool, "denied") => "Tool denied",
             (Kind::Tool, _) => "Tool failed",
@@ -277,8 +278,10 @@ pub(super) fn scan(
     let mut matched = 0;
     for row in page.observations.iter().rev() {
         let (kind, result, category) = match &row.kind {
-            ObservationKind::Lifecycle { state, .. } if state == "failed" => {
-                (Kind::Lifecycle, "failed", None)
+            ObservationKind::Lifecycle { state, .. }
+                if agenturm_kernel::is_failure_outcome(state) =>
+            {
+                (Kind::Lifecycle, state.as_str(), None)
             }
             ObservationKind::Tool { category, result } if reported_tool_failure(row) => {
                 (Kind::Tool, result.as_str(), Some(category.as_str()))

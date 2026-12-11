@@ -573,7 +573,7 @@ mod tests {
         let source = "harness.codex";
         let mut batch = json!({"type":"batch","protocol":1,"source_id":source,"cursor":"verified-header",
             "records":[{"event_id":"header","revision":0,"kind":"session_discovered","time_ns":"100",
-                "identity":{"session_id":"thread-1","worker_id":"thread-1"}, "payload":{}}]});
+                "identity":{"session_id":"thread-1"}, "payload":{}}]});
         let prepared = parse_source_batch(&batch.to_string(), source).unwrap();
         let original = batch["records"][0].clone();
         for (field, invalid) in [

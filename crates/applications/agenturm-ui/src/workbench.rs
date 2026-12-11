@@ -130,11 +130,14 @@ pub struct PromptHistoryPage {
     pub availability: PromptAvailability,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OperationDetailEntry {
     pub kind: OperationDetailKind,
     pub source_id: String,
     pub session_id: String,
+    /// Exact worker selector: `None` is the main agent only, never all
+    /// workers. Worker occurrences reveal only through this exact proof.
+    pub worker_id: Option<String>,
     pub turn_id: String,
     pub event_id: String,
     pub revision: u32,

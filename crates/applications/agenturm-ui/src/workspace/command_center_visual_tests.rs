@@ -28,6 +28,8 @@ fn task(id: &str, title: &str, state: &str, project: &str, minutes: u64) -> Reco
         state: Some(state.into()),
         reason: None,
         turn_id: None,
+        worker_failures: Vec::new(),
+        worker_failures_truncated: false,
         parent_session_id: None,
         relationship_kind: None,
         review_version: ReviewVersion {
@@ -1691,7 +1693,7 @@ fn command_center_navigation_is_one_row_and_preserves_task_screen_budget() {
         let navigation = &rendered[1];
         assert!(
             navigation.contains("1 Agents")
-                && navigation.contains("2 Activity")
+                && navigation.contains("2 Work log")
                 && navigation.contains("3 MCP"),
             "primary navigation remains discoverable at {width}×{height}: {navigation}"
         );

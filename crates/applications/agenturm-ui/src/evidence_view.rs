@@ -1,6 +1,7 @@
 //! Tables for the app's already-scoped, metadata-only evidence projections.
 
 use super::TraceOperationTarget;
+use super::work_log::WorkLogEntry;
 use super::{draw_view_bar, heading_style, label_style, panel, selection_style};
 use super::{visible_text, wrap_display_width};
 use crate::theme;
@@ -8,6 +9,7 @@ use agenturm_kernel::{ExtensionId, MetricRow};
 use crossterm::event::KeyCode;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, HighlightSpacing, Paragraph, Row, Table, TableState};
 use std::collections::BTreeMap;
@@ -24,6 +26,12 @@ pub struct EvidenceTable {
     /// Exact operation identities reported by each trace group, aligned with
     /// `rows`. Other evidence tables leave these lists empty.
     pub operation_targets: Vec<Vec<TraceOperationTarget>>,
+    /// Typed work-log entries aligned with `rows` for the developer work
+    /// log. Empty for every other evidence table.
+    pub work_log: Vec<WorkLogEntry>,
+    /// Technical references (`#` toggle) are appended to the selected
+    /// detail only when true; ordinary rows never show source ids.
+    pub show_references: bool,
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
@@ -48,6 +56,8 @@ impl EvidenceSpec {
             rows,
             context: Vec::new(),
             native_request_rows: Default::default(),
+            work_log: Vec::new(),
+            show_references: false,
         }
     }
 }
@@ -65,14 +75,20 @@ pub(super) fn header(
     } else {
         ""
     };
-    frame.render_widget(
-        Paragraph::new(format!(
+    let heading = if model
+        .selected_evidence()
+        .is_some_and(EvidenceTable::is_work_log)
+    {
+        // The work log is a reading surface, not a counter: never show
+        // event totals here. Coverage stays explicit instead.
+        format!(" Agenturm   ·   Work log{coverage}")
+    } else {
+        format!(
             " Agenturm   ·   {} observations{coverage}",
             model.observations
-        ))
-        .style(heading_style()),
-        brand,
-    );
+        )
+    };
+    frame.render_widget(Paragraph::new(heading).style(heading_style()), brand);
     draw_view_bar(frame, model, tabs, pointer);
 }
 
@@ -126,6 +142,11 @@ impl Inspection {
 }
 
 impl EvidenceTable {
+    /// The developer work log: rows are typed actions, not raw events.
+    pub fn is_work_log(&self) -> bool {
+        self.spec.title == "Work log" || !self.work_log.is_empty()
+    }
+
     fn details(&self, selected: usize) -> impl Iterator<Item = &MetricRow> {
         self.context.iter().chain(
             self.rows
@@ -156,6 +177,22 @@ impl EvidenceTable {
         }
         if let Some(row) = self.rows.get(selected) {
             lines.extend(detail_lines(row.details.iter(), width));
+        }
+        if self.show_references
+            && let Some(entry) = self.work_log.get(selected)
+        {
+            let references: Vec<MetricRow> = entry
+                .reference_lines()
+                .into_iter()
+                .map(|line| {
+                    let (label, value) = line.split_once("  ").unwrap_or((line.as_str(), ""));
+                    MetricRow {
+                        label: label.to_owned(),
+                        value: value.to_owned(),
+                    }
+                })
+                .collect();
+            lines.extend(detail_lines(references.iter(), width));
         }
         lines
     }
@@ -319,7 +356,19 @@ impl EvidenceTable {
                         cell
                     }
                 }))
-                .style(theme::row(index)),
+                .style({
+                    let mut style = theme::row(index);
+                    // User requests and lifecycle turns are reading
+                    // boundaries in the log; keep them visually distinct.
+                    if self
+                        .work_log
+                        .get(index)
+                        .is_some_and(WorkLogEntry::turn_boundary)
+                    {
+                        style = style.add_modifier(Modifier::BOLD);
+                    }
+                    style
+                }),
             )
         });
         let mut cursor = TableState::default().with_selected(Some(selected.saturating_sub(start)));
