@@ -110,7 +110,10 @@ def replay_roster(fixture, size):
             key("2")
             frame("Action")
             key("F")
-            frame("Agent requests only", "Native request", "approval", absent=["task_started", "turn_aborted"])
+            frame(
+                "Agent requests only", "Approval requested", "approval",
+                absent=["Turn started", "Turn interrupted"],
+            )
         require("[All 3]" in today, "time chip did not change the All count")
     print(f"{size[0]}×{size[1]}: Today/History by click and key; all six state filters; errors, refresh, search, reset")
 
