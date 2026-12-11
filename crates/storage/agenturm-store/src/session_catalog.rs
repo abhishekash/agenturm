@@ -88,6 +88,10 @@ const HISTORICAL_PINNED_SQL: &str = "WITH pinned(source_id, session_id) AS (
      ORDER BY latest DESC, o.source_id DESC, o.session_id DESC
      LIMIT ?2";
 
+// Latest lifecycle/relationship facts for one session. Parameters:
+// ?1 session, ?2 source, ?3 receipt watermark, ?4 kind, ?5 gap
+// sequence floor, ?6 top lifecycle turn, ?7 runner-up turn maximum
+// sequence, ?8 top turn maximum sequence (see turn_maxima_sql).
 macro_rules! fact_sql {
     ($index:literal) => {
         concat!(
@@ -116,35 +120,9 @@ macro_rules! fact_sql {
                    AND retired.event_id = o.event_id
                    AND retired.revision > o.revision
                )
-               AND (o.turn_id IS NULL OR NOT EXISTS (
-                 SELECT 1 FROM agenturm_observations newer
-                 JOIN agenturm_history_batches newer_batch
-                   ON newer_batch.request_id = newer.request_id
-                 WHERE newer.source_id = o.source_id
-                   AND newer.session_id = o.session_id
-                   AND newer.worker_id IS NULL
-                   AND newer.turn_id IS NOT NULL
-                   AND newer.turn_id <> o.turn_id
-                   AND json_extract(newer.kind_json, '$.kind') = 'lifecycle'
-                   AND newer_batch.sequence > h.sequence
-                   AND newer_batch.sequence <= ?3
-                   AND (?5 IS NULL OR newer_batch.sequence >= ?5)
-                   AND NOT EXISTS (
-                     SELECT 1 FROM agenturm_observations correction
-                     JOIN agenturm_history_batches correction_batch
-                       ON correction_batch.request_id = correction.request_id
-                     WHERE correction.source_id = newer.source_id
-                       AND correction.event_id = newer.event_id
-                       AND correction.revision > newer.revision
-                       AND correction_batch.sequence <= ?3
-                   )
-                   AND NOT EXISTS (
-                     SELECT 1 FROM agenturm_retired_observations retired
-                     WHERE retired.source_id = newer.source_id
-                       AND retired.event_id = newer.event_id
-                       AND retired.revision > newer.revision
-                   )
-               ))
+               AND (o.turn_id IS NULL
+                    OR (CASE WHEN o.turn_id = ?6 THEN ?7 ELSE ?8 END) IS NULL
+                    OR h.sequence >= (CASE WHEN o.turn_id = ?6 THEN ?7 ELSE ?8 END))
              ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
              LIMIT 2"
         )
@@ -153,6 +131,49 @@ macro_rules! fact_sql {
 
 pub(super) const LATEST_FACT_SQL: &str = fact_sql!("INDEXED BY agenturm_session_facts_by_kind");
 const LEGACY_FACT_SQL: &str = fact_sql!("");
+
+/// All eligible main-agent lifecycle rows for one session, newest first.
+/// The caller reduces these rows in Rust: per-turn maximum sequences
+/// (for the newer-turn rule `fact_sql` still applies to relationship
+/// facts via ?6/?7/?8) and the top-two lifecycle candidates. Fetching
+/// the sparse lifecycle set once replaces a correlated newer-turn scan
+/// per candidate, which cost seconds per roster page at scale.
+macro_rules! lifecycle_rows_sql {
+    ($index:literal) => {
+        concat!(
+            "SELECT o.kind_json, o.observed_at_unix_ns, o.worker_id, o.turn_id, h.sequence
+             FROM agenturm_observations AS o ",
+            $index,
+            "
+             CROSS JOIN agenturm_history_batches AS h ON h.request_id = o.request_id
+             WHERE o.session_id = ?1 AND o.source_id = ?2 AND h.sequence <= ?3
+               AND json_extract(o.kind_json, '$.kind') IN ('lifecycle', 'relationship')
+               AND json_extract(o.kind_json, '$.kind') = 'lifecycle'
+               AND o.worker_id IS NULL
+               AND (?4 IS NULL OR h.sequence >= ?4)
+               AND NOT EXISTS (
+                 SELECT 1 FROM agenturm_observations correction
+                 JOIN agenturm_history_batches correction_batch
+                   ON correction_batch.request_id = correction.request_id
+                 WHERE correction.source_id = o.source_id
+                   AND correction.event_id = o.event_id
+                   AND correction.revision > o.revision
+                   AND correction_batch.sequence <= ?3
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM agenturm_retired_observations retired
+                 WHERE retired.source_id = o.source_id
+                   AND retired.event_id = o.event_id
+                   AND retired.revision > o.revision
+               )
+             ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC"
+        )
+    };
+}
+
+const LATEST_LIFECYCLE_ROWS_SQL: &str =
+    lifecycle_rows_sql!("INDEXED BY agenturm_session_facts_by_kind");
+const LEGACY_LIFECYCLE_ROWS_SQL: &str = lifecycle_rows_sql!("");
 const WORKER_LIFECYCLES_SQL: &str = "SELECT o.kind_json, o.observed_at_unix_ns, o.worker_id, o.turn_id
      FROM agenturm_observations AS o
      JOIN agenturm_history_batches AS h ON h.request_id=o.request_id
@@ -461,6 +482,11 @@ impl Store {
         let mut worker_facts = (version >= 34)
             .then(|| transaction.prepare_cached(WORKER_LIFECYCLES_SQL))
             .transpose()?;
+        let mut lifecycle_rows_stmt = transaction.prepare_cached(if version >= 28 {
+            LATEST_LIFECYCLE_ROWS_SQL
+        } else {
+            LEGACY_LIFECYCLE_ROWS_SQL
+        })?;
         let mut source_gap = transaction.prepare_cached(SOURCE_GAP_SEQUENCE_SQL)?;
         #[cfg(test)]
         tests::clear_status(&latest_fact);
@@ -478,24 +504,63 @@ impl Store {
                 source_gaps.insert(harness_id.clone(), sequence);
                 sequence
             };
-            let mut lifecycle_rows = latest_fact.query(params![
-                session_id,
-                harness_id,
-                receipt_watermark,
-                "lifecycle",
-                gap_sequence
-            ])?;
-            let mut lifecycle_candidates = Vec::with_capacity(2);
-            while let Some(row) = lifecycle_rows.next()? {
-                lifecycle_candidates.push((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, u64>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, u64>(4)?,
-                ));
-            }
-            drop(lifecycle_rows);
+            // One sparse pass over this session's lifecycle rows serves
+            // both jobs: per-turn maxima (top two turns, for the
+            // newer-turn rule) and the lifecycle candidates themselves.
+            let (top_turn, top_sequence, runner_sequence, lifecycle_candidates) = {
+                let mut rows = lifecycle_rows_stmt.query(params![
+                    session_id,
+                    harness_id,
+                    receipt_watermark,
+                    gap_sequence
+                ])?;
+                let mut all = Vec::new();
+                while let Some(row) = rows.next()? {
+                    all.push((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, u64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ));
+                }
+                drop(rows);
+                let mut top: Option<(String, i64)> = None;
+                let mut runner: Option<i64> = None;
+                for (_, _, _, turn_id, sequence) in &all {
+                    let Some(turn) = turn_id else { continue };
+                    match &top {
+                        None => top = Some((turn.clone(), *sequence)),
+                        Some((_, top_sequence)) if *sequence > *top_sequence => {
+                            runner = Some(*top_sequence);
+                            top = Some((turn.clone(), *sequence));
+                        }
+                        Some(_) => {
+                            if runner.is_none_or(|current| *sequence > current) {
+                                runner = Some(*sequence);
+                            }
+                        }
+                    }
+                }
+                let top_turn_name = top.as_ref().map(|(turn, _)| turn.clone());
+                let top_sequence = top.as_ref().map(|(_, sequence)| *sequence);
+                let candidates = all
+                    .into_iter()
+                    .filter(|(_, _, _, turn_id, sequence)| {
+                        let Some(turn) = turn_id else {
+                            return true;
+                        };
+                        let floor = if Some(turn.as_str()) == top_turn_name.as_deref() {
+                            runner
+                        } else {
+                            top_sequence
+                        };
+                        floor.is_none_or(|floor| *sequence >= floor)
+                    })
+                    .take(2)
+                    .collect::<Vec<_>>();
+                (top_turn_name, top_sequence, runner, candidates)
+            };
             let lifecycle = lifecycle_candidates
                 .first()
                 .filter(|first| {
@@ -527,7 +592,10 @@ impl Store {
                         harness_id,
                         receipt_watermark,
                         "relationship",
-                        gap_sequence
+                        gap_sequence,
+                        top_turn.as_deref(),
+                        runner_sequence,
+                        top_sequence
                     ],
                     |row| row.get::<_, String>(0),
                 )

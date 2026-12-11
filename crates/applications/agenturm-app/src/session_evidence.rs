@@ -1386,7 +1386,7 @@ fn rows_or_empty(rows: Vec<MetricRow>, empty: &str) -> Vec<MetricRow> {
 
 /// Generic pane rows for the work log, used when the pane renders outside
 /// its evidence table. Exact ids stay out of ordinary rows.
-fn work_log_rows(page: &agenturm_ui::WorkLogPage, exact_agent: bool) -> Vec<MetricRow> {
+pub(super) fn work_log_rows(page: &agenturm_ui::WorkLogPage, exact_agent: bool) -> Vec<MetricRow> {
     if page.entries.is_empty() {
         return vec![metric(
             "Evidence",
