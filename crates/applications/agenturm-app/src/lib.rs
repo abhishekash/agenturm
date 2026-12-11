@@ -3275,10 +3275,7 @@ fn load_workspace_history(
                     &session,
                     Some(SessionView::Activity),
                 );
-                if let Some(work_table) = work_panes
-                    .evidence
-                    .get(&work_panes.activity)
-                    .cloned()
+                if let Some(work_table) = work_panes.evidence.get(&work_panes.activity).cloned()
                     && let Some(work_rows) = work_snapshot
                         .panes
                         .get(&work_panes.activity)
