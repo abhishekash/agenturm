@@ -39,7 +39,7 @@ type GroupKey<'a> = (
 /// Project one exact session page. `worker_id = None` on the session means
 /// its retained page already scopes the evidence; entries keep their own
 /// worker identity regardless.
-pub(super) fn project_session(
+pub(crate) fn project_session(
     evidence: &[&Observation],
     agent: WorkAgent,
     snapshot_id: ReadSnapshot,
@@ -562,7 +562,7 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
 /// metadata only: private command/output/diff content is loaded lazily
 /// through the existing grant reveal for the selected operation, never
 /// while listing rows.
-pub(super) fn evidence_table(page: &WorkLogPage, exact_agent: bool) -> EvidenceTable {
+pub(crate) fn evidence_table(page: &WorkLogPage, exact_agent: bool) -> EvidenceTable {
     let mut table = WORK_LOG.table(
         page.entries
             .iter()

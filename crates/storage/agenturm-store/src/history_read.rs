@@ -320,6 +320,9 @@ mod tests {
             "harness.fixture",
             i64::MAX,
             "relationship",
+            None::<i64>,
+            None::<String>,
+            None::<i64>,
             None::<i64>
         ];
         let plan = explain

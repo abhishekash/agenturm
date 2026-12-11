@@ -3264,32 +3264,30 @@ fn load_workspace_history(
                 && retained.snapshot_id == page.snapshot.history_snapshot_id
             {
                 let continuation = retained.older_position();
-                let mut work_snapshot = Snapshot {
-                    observations: retained.observations,
-                    observations_truncated: retained.has_more,
-                    history_snapshot_id: retained.snapshot_id,
-                    ..Snapshot::default()
-                };
-                let work_panes = session_evidence::add_session_panes_for_view(
-                    &mut work_snapshot,
-                    &session,
-                    Some(SessionView::Activity),
+                // Project the work log directly: rebuilding every pane
+                // for the projected page would double the load cost this
+                // swap exists to avoid.
+                let refs: Vec<&Observation> = retained.observations.iter().collect();
+                let work_page = session_evidence::work_log::project_session(
+                    &refs,
+                    agenturm_ui::WorkAgent {
+                        source_id: session.harness_id.clone(),
+                        session_id: session.session_id.clone(),
+                        title: session.task_title.as_ref().map(|title| title.to_string()),
+                    },
+                    retained.snapshot_id,
+                    retained.has_more,
                 );
-                if let Some(work_table) = work_panes.evidence.get(&work_panes.activity).cloned()
-                    && let Some(work_rows) = work_snapshot
-                        .panes
-                        .get(&work_panes.activity)
-                        .map(|pane| pane.rows.clone())
-                {
-                    if let Some(pane) = page.snapshot.panes.get_mut(&panes.activity) {
-                        pane.rows = work_rows;
-                    }
-                    page.evidence_tables
-                        .insert(panes.activity.clone(), work_table);
-                    // Older paging continues through projected work rows:
-                    // a telemetry-only tail must not resurrect as a page.
-                    page.features.continuation = continuation.map(Box::new);
+                let mut work_table = session_evidence::work_log::evidence_table(&work_page, true);
+                work_table.spec.empty = "No recorded work for this session on this page.";
+                if let Some(pane) = page.snapshot.panes.get_mut(&panes.activity) {
+                    pane.rows = session_evidence::work_log_rows(&work_page, true);
                 }
+                page.evidence_tables
+                    .insert(panes.activity.clone(), work_table);
+                // Older paging continues through projected work rows:
+                // a telemetry-only tail must not resurrect as a page.
+                page.features.continuation = continuation.map(Box::new);
             }
             if matches!(view, SessionView::Usage) {
                 page.features.usage_history = Some(Box::new(usage_history::load(
@@ -6008,6 +6006,149 @@ mod tests {
         ));
         let pane = page.initial_pane.as_ref().unwrap();
         assert_eq!(page.evidence_tables[pane].rows.len(), 1);
+        assert!(page.features.continuation.is_none());
+    }
+
+    #[test]
+    fn session_work_log_surfaces_work_despite_newer_telemetry_crowding() {
+        // Regression guard: a session page whose newest rows are all
+        // usage telemetry must still surface the older work entries.
+        // The unfiltered latest page contains only usage rows; the
+        // WorkLog projection is applied before the page limit.
+        let mut store = Store::open(":memory:").unwrap();
+        let source = ExtensionId::parse("harness.fixture").unwrap();
+        let row = |event_id: &str, ts: u64, kind: ObservationKind, operation: Option<&str>| {
+            let mut identity = agenturm_kernel::ObservationIdentity::session("busy-session");
+            identity.turn_id = Some("turn-1".into());
+            identity.operation_id = operation.map(str::to_owned);
+            Observation {
+                harness_id: source.clone(),
+                event_id: event_id.into(),
+                revision: 0,
+                identity,
+                observed_at_unix_ns: ts,
+                kind,
+            }
+        };
+        let mut rows = vec![
+            row(
+                "user-1",
+                10,
+                ObservationKind::Message {
+                    role: "user".into(),
+                },
+                None,
+            ),
+            row(
+                "shell-start",
+                11,
+                ObservationKind::Tool {
+                    category: "shell".into(),
+                    result: "started".into(),
+                },
+                Some("call-1"),
+            ),
+            row(
+                "shell-done",
+                12,
+                ObservationKind::Tool {
+                    category: "shell".into(),
+                    result: "succeeded".into(),
+                },
+                Some("call-1"),
+            ),
+            row(
+                "life-end",
+                13,
+                ObservationKind::Lifecycle {
+                    state: "completed".into(),
+                    reason_code: None,
+                },
+                None,
+            ),
+        ];
+        for index in 0..(INSPECT_PAGE_SIZE + 50) {
+            rows.push(row(
+                &format!("usage-{index:04}"),
+                100 + index as u64,
+                ObservationKind::Usage {
+                    input_tokens: Some(1),
+                    output_tokens: None,
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
+                    total_tokens: Some(1),
+                },
+                None,
+            ));
+        }
+        ObservationStore::commit(&mut store, source.as_str(), None, "crowded-batch", &rows)
+            .unwrap();
+        let snapshot_id = store
+            .query_observations(&ObservationQuery::latest(1))
+            .unwrap()
+            .snapshot_id;
+        let session = RecordedSession {
+            harness_id: "harness.fixture".into(),
+            provider_display_name: None,
+            session_id: "busy-session".into(),
+            worker_id: None,
+            task_title: None,
+            native_context: None,
+            project_path: None,
+            project_origin: None,
+            updated_at_unix_ns: 1_000,
+            snapshot_id,
+            state: None,
+            reason: None,
+            turn_id: None,
+            worker_failures: Vec::new(),
+            worker_failures_truncated: false,
+            parent_session_id: None,
+            relationship_kind: None,
+            review_version: agenturm_ui::ReviewVersion {
+                receipt_sequence: 0,
+                retained_observations: 0,
+            },
+            reviewed: false,
+            review_status_known: true,
+            pending_status_known: true,
+            history_identity: None,
+            pending_requests: Vec::new(),
+            home_evidence: Default::default(),
+        };
+
+        let mut app = AgenturmApp::empty_composition();
+        let start = std::time::Instant::now();
+        let page = load_workspace_history(
+            &mut app,
+            &store,
+            std::path::Path::new("unused.sqlite"),
+            HistorySelection::Session(session, SessionView::Activity),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "crowded session work-log load took {:?}",
+            start.elapsed()
+        );
+        let pane = page.initial_pane.as_ref().unwrap();
+        let table = &page.evidence_tables[pane];
+        assert!(table.is_work_log());
+        let labels = table
+            .work_log
+            .iter()
+            .map(|entry| entry.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels,
+            [
+                "User request · text not captured here",
+                "Command not captured",
+                "Turn completed"
+            ]
+        );
         assert!(page.features.continuation.is_none());
     }
 

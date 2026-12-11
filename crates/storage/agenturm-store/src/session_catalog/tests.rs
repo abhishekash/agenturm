@@ -387,6 +387,9 @@ fn check_append(writer: &mut Store, reader: &Store, print_work: bool) {
             "harness.fixture1",
             sequence,
             "lifecycle",
+            None::<i64>,
+            None::<String>,
+            None::<i64>,
             None::<i64>
         ],
     );
@@ -951,6 +954,98 @@ fn benchmark_million_observation_roster() {
         "added_commit_p50_ms={added:.4} added_commit_p50_percent={:.2}",
         100.0 * added / prior
     );
+}
+
+#[test]
+fn catalog_first_page_load_stays_bounded_on_telemetry_heavy_history() {
+    // Regression guard for the 0.3.26/0.3.27 roster stall: per-session
+    // lifecycle fact queries carried a correlated newer-turn scan over
+    // the whole source, making the first (uncached) roster page cost
+    // ~7s on this fixture (0.3.25: ~10ms). The bound below is generous
+    // for debug CI while still catching that order-of-magnitude blowup.
+    let dir = std::env::temp_dir().join(format!("agenturm-catalog-budget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("history.sqlite");
+    {
+        let mut store = Store::open(&path).unwrap();
+        let tx = store.connection.transaction().unwrap();
+        for source in 0..4 {
+            tx.execute(
+                "INSERT INTO agenturm_ingest_receipts SELECT 'seed-'||?1,'harness.fixture'||?1,'synthetic',1",
+                [source],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO agenturm_history_batches(request_id, admitted_at_unix_ns) VALUES ('seed-'||?1,1)",
+                [source],
+            )
+            .unwrap();
+        }
+        // Per session (148 rows): 100 usage, 28 lifecycle turns, one
+        // corrected lifecycle event, 9 later failed lifecycles, 8 worker
+        // lifecycles, 2 tool rows.
+        tx.execute_batch(
+            r#"WITH RECURSIVE numbers(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM numbers WHERE n+1 < 200*148),
+               classified AS (
+                 SELECT n,
+                   n % 4 AS source,
+                   (n / 4) / 148 % 50 AS session,
+                   ((n / 4) % 148) AS slot
+                 FROM numbers
+               )
+               INSERT INTO agenturm_observations
+                 (source_id, event_id, revision, request_id, event_digest, scope,
+                  session_id, worker_id, turn_id, observed_at_unix_ns, kind_json)
+               SELECT 'harness.fixture'||source,
+                      CASE WHEN slot=0 OR slot=128 THEN 's'||session||'-corr-target'
+                           WHEN slot=1 THEN 's'||session||'-life-end'
+                           ELSE 's'||session||'-event-'||slot END,
+                      CASE WHEN slot=128 THEN 1 ELSE 0 END,
+                      'seed-'||source, 'synthetic', 'session',
+                      'session-'||session,
+                      CASE WHEN slot>=138 THEN 'worker-'||(slot-138) END,
+                      CASE WHEN slot>=100 AND slot<128 THEN 'turn-'||(slot-100)
+                           ELSE 'turn-main' END,
+                      1700000000000 + n*1000,
+                      CASE
+                        WHEN slot<100 THEN '{"kind":"usage","input_tokens":10,"output_tokens":5,"cache_read_tokens":null,"cache_write_tokens":null,"total_tokens":15}'
+                        WHEN slot<128 THEN '{"kind":"lifecycle","state":"completed","reason_code":null}'
+                        WHEN slot<138 THEN '{"kind":"lifecycle","state":"failed","reason_code":"boom"}'
+                        WHEN slot<146 THEN '{"kind":"lifecycle","state":"completed","reason_code":null}'
+                        ELSE '{"kind":"tool","category":"shell","result":"succeeded"}'
+                      END
+               FROM classified"#,
+        )
+        .unwrap();
+        downgrade(&tx, 28);
+        tx.commit().unwrap();
+        checkpoint(&store);
+    }
+    {
+        let mut store = Store::open(&path).unwrap();
+        finish_build(&mut store, 4096);
+        checkpoint(&store);
+    }
+    let reader = Store::open_read_only(&path).unwrap();
+    let start = Instant::now();
+    let page = reader.query_sessions(&SessionQuery::latest(200)).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(page.sessions.len(), 200);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "first roster page took {elapsed:?} on a 200-session telemetry-heavy store"
+    );
+    // Correction semantics survive the fast path: the latest main-agent
+    // lifecycle facts for these sessions are the failed corrections.
+    assert!(
+        page.sessions.iter().any(|session| session
+            .lifecycle
+            .as_ref()
+            .is_some_and(|lifecycle| lifecycle.state == "failed")),
+        "expected a corrected failed lifecycle on the first page"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 fn ms(duration: Duration) -> f64 {
