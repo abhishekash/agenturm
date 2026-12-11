@@ -1,5 +1,11 @@
 # Changelog
 
+## Rust 0.3.28 — roster loading fix
+
+- Fix a severe first-load stall in session loading introduced in 0.3.26: the per-session lifecycle fact query carried a correlated newer-turn scan over the whole source, so the first roster page could take seconds (and far longer on large histories) while the cockpit sat on "Loading session evidence…". Lifecycle facts are now fetched once per session through the sparse index and reduced in Rust, preserving exact correction and newer-turn semantics. On a 200-session telemetry-heavy store the first roster page drops from ~7s to ~0.2s in debug builds. Regression tests for bounded roster loading and crowded session work-log loads now run in CI.
+
+[Rust 0.3.28 release notes](docs/releases/rust-0.3.28.html)
+
 ## Rust 0.3.27 — command detail from the work log
 
 - Press **C** in the Work log to reveal the verified recorded command invocation for the selected Codex shell operation through the existing grant path. Only the exact invocation occurrence can reveal, worker occurrences keep their exact selector, and anything without native proof stays an honest unavailable instead of borrowed content.
