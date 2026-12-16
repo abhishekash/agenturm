@@ -3,12 +3,16 @@ use agenturm_kernel::ObservationQuery;
 use agenturm_lifecycle_extension_fixture::LifecycleExtensionPlugin;
 use agenturm_store::Store;
 use agenturm_ui::UiModel;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::BufRead;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "linux")]
 #[path = "support/cockpit_pty.rs"]
@@ -31,6 +35,473 @@ fn temporary_directory() -> PathBuf {
         "agenturm-app-collect-e2e-{}-{nonce}",
         std::process::id()
     ))
+}
+
+#[cfg(unix)]
+fn write_discovery_fixture(path: &Path, content: &str) {
+    fs::create_dir_all(path.parent().expect("fixture path has parent"))
+        .expect("create discovery fixture directory");
+    fs::write(path, content).expect("write discovery fixture");
+}
+
+#[cfg(unix)]
+fn packaged_discovery_descriptor(name: &str) -> serde_json::Value {
+    match name {
+        "codex" => serde_json::json!({
+            "namespace": "codex",
+            "root_env": "CODEX_HOME",
+            "default_root": ".codex/sessions",
+            "env_suffix": "sessions",
+            "shape": "codex_jsonl_tree"
+        }),
+        "pi" => serde_json::json!({
+            "namespace": "pi",
+            "root_env": "PI_CODING_AGENT_DIR",
+            "default_root": ".pi/agent/sessions",
+            "env_suffix": "sessions",
+            "shape": "jsonl_tree"
+        }),
+        "claude" => serde_json::json!({
+            "namespace": "claude",
+            "root_env": "CLAUDE_CONFIG_DIR",
+            "default_root": ".claude/projects",
+            "env_suffix": "projects",
+            "shape": "jsonl_tree"
+        }),
+        "kiro" => serde_json::json!({
+            "namespace": "kiro",
+            "root_env": "KIRO_HOME",
+            "default_root": ".kiro/sessions",
+            "env_suffix": "sessions",
+            "shape": "kiro_jsonl_tree"
+        }),
+        "opencode" => serde_json::json!({
+            "namespace": "opencode",
+            "root_env": "OPENCODE_DB",
+            "default_root": ".local/share/opencode/opencode.db",
+            "macos_default_root": "Library/Application Support/opencode/opencode.db",
+            "fallback_base_env": "XDG_DATA_HOME",
+            "fallback_suffix": "opencode/opencode.db",
+            "shape": "sqlite_file"
+        }),
+        _ => unreachable!("unknown packaged discovery provider"),
+    }
+}
+
+#[cfg(unix)]
+fn discovery_bundle(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bundle = root.join("bundle");
+    let bin = bundle.join("bin");
+    fs::create_dir_all(&bin).expect("create bundle bin directory");
+    let app = bin.join("agenturm");
+    fs::copy(env!("CARGO_BIN_EXE_agenturm"), &app)
+        .expect("copy agenturm binary into fixture bundle");
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o755))
+        .expect("make fixture bundle binary executable");
+    fs::write(
+        bin.join("agenturm-plugin-host"),
+        b"synthetic plugin host placeholder",
+    )
+    .expect("write synthetic plugin host placeholder");
+    let plugins = ["codex", "pi", "claude", "kiro", "opencode"]
+        .into_iter()
+        .map(|name| {
+            let relative = format!("bin/agenturm-{name}-harness");
+            let adapter = bundle.join(&relative);
+            fs::write(&adapter, format!("synthetic {name} adapter"))
+                .expect("write synthetic adapter");
+            let digest = format!("{:x}", Sha256::digest(fs::read(&adapter).unwrap()));
+            serde_json::json!({
+                "plugin_id": format!("example.rust-{name}-harness"),
+                "adapter": relative,
+                "sha256": digest,
+                "protocol": 1,
+                "features": ["source-adapter/1", "configured-root/1"],
+                "observation_format": "agenturm-observations/1",
+                "discovery": packaged_discovery_descriptor(name),
+            })
+        })
+        .collect::<Vec<_>>();
+    fs::write(
+        bundle.join("agenturm-plugins.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "plugins": plugins,
+        }))
+        .unwrap(),
+    )
+    .expect("write synthetic plugin catalog");
+    let home = root.join("home");
+    fs::create_dir_all(&home).expect("create disposable home");
+    let state = root.join("state");
+    fs::create_dir_all(&state).expect("create disposable state directory");
+    (app, home, state)
+}
+
+#[cfg(unix)]
+fn run_discover(
+    app: &Path,
+    home: &Path,
+    arguments: &[&str],
+    environment: &[(&str, &str)],
+) -> std::process::Output {
+    let mut command = Command::new(app);
+    command
+        .args(arguments)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "");
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+    command.output().expect("run fixture bundle discovery")
+}
+
+#[cfg(unix)]
+fn parsed_discovery(output: &std::process::Output) -> serde_json::Value {
+    assert!(
+        output.status.success(),
+        "discovery failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("discovery output is JSON")
+}
+
+#[cfg(unix)]
+fn discovery_sources_by_plugin(config: &serde_json::Value) -> BTreeMap<String, Vec<PathBuf>> {
+    let mut sources = BTreeMap::<String, Vec<PathBuf>>::new();
+    for source in config["sources"]
+        .as_array()
+        .expect("discovery config contains sources")
+    {
+        sources
+            .entry(source["plugin_id"].as_str().unwrap().to_owned())
+            .or_default()
+            .push(PathBuf::from(source["source_root"].as_str().unwrap()));
+    }
+    sources
+}
+
+#[cfg(unix)]
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).expect("canonicalize existing discovery fixture")
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_cli_resolves_platform_defaults_overrides_and_stable_source_ids() {
+    let root = temporary_directory();
+    let (app, home, _) = discovery_bundle(&root);
+    let codex = home.join(".codex/sessions/2026/11/20/session.jsonl");
+    let pi = home.join(".pi/agent/sessions/project/session.jsonl");
+    let claude = home.join(".claude/projects/example/session.jsonl");
+    let kiro = home.join(".kiro/sessions/example/sess_fixture/messages.jsonl");
+    let opencode_linux = home.join(".local/share/opencode/opencode.db");
+    let opencode_macos = home.join("Library/Application Support/opencode/opencode.db");
+    write_discovery_fixture(
+        &codex,
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"fixture\"}}\n",
+    );
+    write_discovery_fixture(&pi, "{\"type\":\"session\",\"id\":\"fixture\"}\n");
+    write_discovery_fixture(&claude, "{\"type\":\"user\",\"sessionId\":\"fixture\"}\n");
+    write_discovery_fixture(&kiro, "{\"id\":\"fixture\"}\n");
+    write_discovery_fixture(&opencode_linux, "synthetic sqlite fixture\n");
+    write_discovery_fixture(&opencode_macos, "synthetic macos sqlite fixture\n");
+    let unrelated = home.join("Library/Application Support/Unrelated/secret.jsonl");
+    write_discovery_fixture(&unrelated, "{}\n");
+
+    let first_output = run_discover(
+        &app,
+        &home,
+        &["discover", "--sessions-per-harness", "8"],
+        &[],
+    );
+    let first = parsed_discovery(&first_output);
+    assert_eq!(first["version"], 2);
+    assert!(first.get("follow").is_none());
+    let default_expected = [
+        ("example.rust-claude-harness", canonical(&claude)),
+        ("example.rust-codex-harness", canonical(&codex)),
+        ("example.rust-kiro-harness", canonical(&kiro)),
+        (
+            "example.rust-opencode-harness",
+            canonical(if cfg!(target_os = "macos") {
+                &opencode_macos
+            } else {
+                &opencode_linux
+            }),
+        ),
+        ("example.rust-pi-harness", canonical(&pi)),
+    ];
+    let default_sources = discovery_sources_by_plugin(&first);
+    assert_eq!(default_sources.len(), 5, "{first}");
+    for (plugin, expected) in &default_expected {
+        assert_eq!(
+            default_sources.get(*plugin),
+            Some(&vec![expected.clone()]),
+            "{plugin}: {first}"
+        );
+    }
+    let source_ids = first["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|source| source["source_id"].as_str().unwrap().to_owned())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(source_ids.len(), 5);
+    let second = parsed_discovery(&run_discover(
+        &app,
+        &home,
+        &["discover", "--sessions-per-harness", "8"],
+        &[],
+    ));
+    assert_eq!(first, second, "source IDs and ordering must be stable");
+
+    let follow_output = run_discover(
+        &app,
+        &home,
+        &["discover", "--follow", "--sessions-per-harness", "8"],
+        &[],
+    );
+    let follow = parsed_discovery(&follow_output);
+    assert_eq!(follow["follow"]["sessions_per_harness"], 8);
+    let targets = follow["follow"]["targets"]
+        .as_array()
+        .expect("follow config contains targets");
+    assert_eq!(targets.len(), 5);
+    let default_follow_expected = [
+        (
+            "example.rust-claude-harness",
+            canonical(&home.join(".claude/projects")),
+        ),
+        (
+            "example.rust-codex-harness",
+            canonical(&home.join(".codex/sessions")),
+        ),
+        (
+            "example.rust-kiro-harness",
+            canonical(&home.join(".kiro/sessions")),
+        ),
+        (
+            "example.rust-opencode-harness",
+            canonical(if cfg!(target_os = "macos") {
+                &opencode_macos
+            } else {
+                &opencode_linux
+            }),
+        ),
+        (
+            "example.rust-pi-harness",
+            canonical(&home.join(".pi/agent/sessions")),
+        ),
+    ];
+    let follow_roots = targets
+        .iter()
+        .map(|target| {
+            (
+                target["plugin_id"].as_str().unwrap().to_owned(),
+                canonical(Path::new(target["root"].as_str().unwrap())),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    for (plugin, expected) in &default_follow_expected {
+        assert_eq!(
+            follow_roots.get(*plugin),
+            Some(expected),
+            "{plugin}: {follow}"
+        );
+    }
+    let second_follow = parsed_discovery(&run_discover(
+        &app,
+        &home,
+        &["discover", "--follow", "--sessions-per-harness", "8"],
+        &[],
+    ));
+    assert_eq!(follow, second_follow, "follow targets must be stable");
+
+    let custom = root.join("custom root ü");
+    let codex_home = custom.join("codex home");
+    let pi_home = custom.join("pi home");
+    let claude_home = custom.join("claude home");
+    let kiro_home = custom.join("kiro home");
+    let opencode_db = custom.join("opencode data/opencode.db");
+    let override_files = [
+        (
+            "example.rust-claude-harness",
+            claude_home.join("projects/override.jsonl"),
+            "CLAUDE_CONFIG_DIR",
+            claude_home.to_str().unwrap().to_owned(),
+        ),
+        (
+            "example.rust-codex-harness",
+            codex_home.join("sessions/override.jsonl"),
+            "CODEX_HOME",
+            codex_home.to_str().unwrap().to_owned(),
+        ),
+        (
+            "example.rust-kiro-harness",
+            kiro_home.join("sessions/example/sess_override/messages.jsonl"),
+            "KIRO_HOME",
+            kiro_home.to_str().unwrap().to_owned(),
+        ),
+        (
+            "example.rust-opencode-harness",
+            opencode_db.clone(),
+            "OPENCODE_DB",
+            opencode_db.to_str().unwrap().to_owned(),
+        ),
+        (
+            "example.rust-pi-harness",
+            pi_home.join("sessions/override.jsonl"),
+            "PI_CODING_AGENT_DIR",
+            pi_home.to_str().unwrap().to_owned(),
+        ),
+    ];
+    for (_, path, _, _) in &override_files {
+        write_discovery_fixture(path, "{}\n");
+    }
+    let override_environment = override_files
+        .iter()
+        .map(|(_, _, name, value)| (*name, value.as_str()))
+        .collect::<Vec<_>>();
+    let overridden = parsed_discovery(&run_discover(
+        &app,
+        &home,
+        &["discover", "--sessions-per-harness", "8"],
+        &override_environment,
+    ));
+    let override_sources = discovery_sources_by_plugin(&overridden);
+    assert_eq!(override_sources.len(), 5, "{overridden}");
+    for (plugin, path, _, _) in &override_files {
+        assert_eq!(
+            override_sources.get(*plugin),
+            Some(&vec![canonical(path)]),
+            "{plugin}: {overridden}"
+        );
+    }
+    assert!(
+        override_sources
+            .values()
+            .flatten()
+            .all(|path| *path != canonical(&codex)
+                && *path != canonical(&pi)
+                && *path != canonical(&claude)
+                && *path != canonical(&kiro)
+                && *path != canonical(&opencode_linux)
+                && *path != canonical(&opencode_macos)),
+        "overrides must suppress default roots: {overridden}"
+    );
+
+    let fallback_base = custom.join("xdg data");
+    let fallback_opencode = fallback_base.join("opencode/opencode.db");
+    write_discovery_fixture(&fallback_opencode, "synthetic xdg fixture\n");
+    let fallback = parsed_discovery(&run_discover(
+        &app,
+        &home,
+        &["discover", "--sessions-per-harness", "8"],
+        &[
+            ("CODEX_HOME", ""),
+            ("OPENCODE_DB", ""),
+            ("XDG_DATA_HOME", fallback_base.to_str().unwrap()),
+        ],
+    ));
+    let fallback_sources = discovery_sources_by_plugin(&fallback);
+    assert_eq!(
+        fallback_sources["example.rust-codex-harness"],
+        vec![canonical(&codex)]
+    );
+    assert_eq!(
+        fallback_sources["example.rust-opencode-harness"],
+        vec![canonical(&fallback_opencode)]
+    );
+
+    let relative = run_discover(
+        &app,
+        &home,
+        &["discover", "--sessions-per-harness", "8"],
+        &[("CODEX_HOME", "relative/codex")],
+    );
+    assert_eq!(relative.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&relative.stderr)
+            .contains("discovery root environment variable for codex must be absolute"),
+        "{}",
+        String::from_utf8_lossy(&relative.stderr)
+    );
+    fs::remove_dir_all(root).expect("remove discovery fixture directory");
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_follow_config_roots_override_environment_discovery() {
+    let root = temporary_directory();
+    let (app, home, state) = discovery_bundle(&root);
+    let bundle = root.join("bundle");
+    let environment_codex = root.join("environment-codex");
+    write_discovery_fixture(
+        &environment_codex.join("sessions/from-environment.jsonl"),
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"environment\"}}\n",
+    );
+    let explicit = root.join("explicit roots");
+    let mut targets = Vec::new();
+    for name in ["codex", "pi", "claude", "kiro", "opencode"] {
+        let target_root = explicit.join(name);
+        fs::create_dir_all(&target_root).expect("create explicit discovery root");
+        targets.push(serde_json::json!({
+            "namespace": name,
+            "plugin_id": format!("example.rust-{name}-harness"),
+            "root": target_root,
+            "shape": match name {
+                "codex" => "codex_jsonl_tree",
+                "kiro" => "kiro_jsonl_tree",
+                "opencode" => "sqlite_file",
+                _ => "jsonl_tree",
+            },
+        }));
+    }
+    let config_path = state.join("sources.json");
+    fs::write(
+        &config_path,
+        serde_json::to_vec(&serde_json::json!({
+            "version": 2,
+            "plugin_host": bundle.join("bin/agenturm-plugin-host"),
+            "plugin_catalog": bundle.join("agenturm-plugins.json"),
+            "follow": {
+                "targets": targets,
+                "sessions_per_harness": 4
+            }
+        }))
+        .unwrap(),
+    )
+    .expect("write explicit follow config");
+    let database = state.join("explicit-history.sqlite");
+    let output = Command::new(&app)
+        .args([
+            "collect",
+            "--config",
+            config_path.to_str().unwrap(),
+            "--db",
+            database.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "")
+        .env("CODEX_HOME", &environment_codex)
+        .output()
+        .expect("run explicit follow config collection");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "explicit follow config failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("0 sources checked; 0 source failures; 0 global failures"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("from-environment"), "{stdout}");
+    fs::remove_dir_all(root).expect("remove explicit follow fixture directory");
 }
 
 #[cfg(unix)]
