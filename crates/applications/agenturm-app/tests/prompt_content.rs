@@ -2415,6 +2415,19 @@ fn pi_edit_and_mcp_details_require_independent_grants_and_preserve_local_prompts
     )
     .unwrap();
     let (db_arg, config_arg) = (db.to_str().unwrap(), config.to_str().unwrap());
+    let binding: Value = serde_json::from_str(&checked(run(&[
+        "content",
+        "binding",
+        "--config",
+        config_arg,
+        "--source-id",
+        "harness.pi",
+    ])))
+    .unwrap();
+    assert_eq!(binding["source_id"], "harness.pi");
+    assert_eq!(binding["kind"], "pi.user_text");
+    assert_eq!(binding["source_fingerprint"].as_array().unwrap().len(), 32);
+    assert!(!binding.to_string().contains("pi local prompt canary"));
     checked(run(&["collect", "--db", db_arg, "--config", config_arg]));
     let query = checked(run(&["query", "--db", db_arg]));
     for private in [

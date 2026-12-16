@@ -623,7 +623,22 @@ mod operations {
                     kind.map(content_kind),
                 )?;
                 verify_kind_harness(kind.as_ref(), &source)?;
+                #[cfg(target_os = "linux")]
                 let binding = agenturm_storage_service::GrantBinding::from(source.scope());
+                #[cfg(target_os = "macos")]
+                let binding = {
+                    #[derive(serde::Serialize)]
+                    struct GrantBinding {
+                        source_id: ExtensionId,
+                        kind: agenturm_store::ContentKind,
+                        source_fingerprint: [u8; 32],
+                    }
+                    GrantBinding {
+                        source_id: source.scope().source_id().clone(),
+                        kind: source.scope().kind(),
+                        source_fingerprint: source.scope().source_fingerprint(),
+                    }
+                };
                 let mut bytes = serde_json::to_vec(&binding).map_err(|error| error.to_string())?;
                 bytes.push(b'\n');
                 write_output(output, &bytes)
