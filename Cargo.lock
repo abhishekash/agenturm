@@ -69,6 +69,7 @@ dependencies = [
  "shlex",
  "time",
  "toml_edit",
+ "unicode-segmentation",
 ]
 
 [[package]]
