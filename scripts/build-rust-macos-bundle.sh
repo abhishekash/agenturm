@@ -35,6 +35,22 @@ mkdir -p "$bundle/bin"
 for binary in "${binaries[@]}"; do
     install -m 0755 "$target_dir/$target/release/$binary" "$bundle/bin/$binary"
 done
+
+# Finalize local ad-hoc signatures only when needed, before plugin pins and
+# manifests are written. No Apple ID, Developer ID, certificate, notarization or
+# other credentials are used.
+command -v codesign >/dev/null 2>&1 || {
+    echo "codesign is required for local ad-hoc signing on macOS" >&2
+    exit 1
+}
+for binary in "${binaries[@]}"; do
+    executable="$bundle/bin/$binary"
+    if ! codesign --verify --strict "$executable" >/dev/null 2>&1; then
+        codesign --force --sign - --timestamp=none "$executable"
+    fi
+    codesign --verify --strict "$executable"
+done
+
 install -m 0644 LICENSE "$bundle/LICENSE"
 install -m 0644 docs/install.md "$bundle/INSTALL.md"
 install -m 0755 scripts/install-rust-macos.sh "$bundle/install-rust-macos.sh"
