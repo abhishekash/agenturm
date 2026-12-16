@@ -17,16 +17,14 @@ impl OpenTranscripts {
         file.is_some_and(|file| self.files.contains(&(harness, file)))
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(super) fn from_files(harness: &'static str, paths: &[std::path::PathBuf]) -> Self {
         Self {
             files: paths
                 .iter()
-                .map(|path| {
-                    (
-                        harness,
-                        file_identity(&std::fs::metadata(path).unwrap()).unwrap(),
-                    )
+                .filter_map(|path| {
+                    let metadata = std::fs::metadata(path).ok()?;
+                    Some((harness, file_identity(&metadata)?))
                 })
                 .collect(),
             partial: false,
@@ -35,12 +33,12 @@ impl OpenTranscripts {
 }
 
 pub(super) fn file_identity(metadata: &Metadata) -> Option<FileIdentity> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         Some(FileIdentity(metadata.dev(), metadata.ino()))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     {
         let _ = metadata;
         None
