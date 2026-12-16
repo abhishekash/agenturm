@@ -53,6 +53,22 @@ fn read(path: &Path, cursor: &str, owners: &BTreeMap<String, Option<String>>) ->
     })
 }
 
+fn project(
+    path: &Path,
+    cursor: &str,
+    owners: &BTreeMap<String, Option<String>>,
+) -> BTreeMap<String, agenturm_pi_harness::PiSessionProjection> {
+    let mut file = fs::File::open(path).unwrap();
+    let mut budget = BUDGET;
+    agenturm_pi_harness::project_session(LabelRead {
+        path,
+        file: &mut file,
+        cursor,
+        owners,
+        byte_budget: &mut budget,
+    })
+}
+
 fn owner(session: &str, worker: Option<&str>) -> BTreeMap<String, Option<String>> {
     BTreeMap::from([(session.to_owned(), worker.map(str::to_owned))])
 }
@@ -162,4 +178,50 @@ fn registered_pi_reader_ignores_wrong_worker_title_without_dropping_session_cont
         .expect("verified Pi header cwd survives withheld title");
     assert!(workspace.ends_with(WORKSPACE_SUFFIX), "{workspace}");
     assert!(!labels[PI_SESSION].partial_title);
+}
+
+#[test]
+fn exported_pi_rich_projection_keeps_explicit_title_and_default_disabled_inference_separate() {
+    let fixture = FixtureRoot::build();
+    let workspace = fixture.workspace().to_string_lossy().into_owned();
+    let path = fixture.source_root("pi");
+    let committed = fs::read(&path).unwrap();
+    let cursor = cursor_for(&path, &committed);
+    let owners = owner(PI_SESSION, None);
+    let projections = project(&path, &cursor, &owners);
+    assert_eq!(projections.len(), 1);
+    let projection = &projections[PI_SESSION];
+    assert_eq!(projection.label.title.as_deref(), Some(PI_TITLE));
+    assert_eq!(
+        projection.label.workspace.as_deref(),
+        Some(workspace.as_str())
+    );
+    assert_eq!(projection.inferred_title, None);
+    assert!(!projection.label.partial_title);
+    assert!(!format!("{projection:?}").contains(PI_SENTINEL));
+    assert!(project(&path, &cursor, &owner("another-session-003", None)).is_empty());
+    assert!(
+        project(
+            &path,
+            &cursor,
+            &owner(PI_SESSION, Some("sibling-worker-003"))
+        )
+        .is_empty()
+    );
+
+    let unnamed_path = fixture.pi_unnamed_root();
+    let unnamed = fs::read(&unnamed_path).unwrap();
+    let unnamed_cursor = cursor_for(&unnamed_path, &unnamed);
+    let unnamed_owners = owner(PI_UNNAMED_SESSION, None);
+    let unnamed_projection = project(&unnamed_path, &unnamed_cursor, &unnamed_owners);
+    assert_eq!(unnamed_projection.len(), 1);
+    assert_eq!(unnamed_projection[PI_UNNAMED_SESSION].label.title, None);
+    assert_eq!(unnamed_projection[PI_UNNAMED_SESSION].inferred_title, None);
+    assert_eq!(
+        unnamed_projection[PI_UNNAMED_SESSION]
+            .label
+            .workspace
+            .as_deref(),
+        Some(workspace.as_str())
+    );
 }
