@@ -4,37 +4,37 @@ use agenturm_store::{WorkspaceGitDiff, WorkspaceGitSnapshot};
 use std::path::Path;
 
 pub(super) fn capture(directory: &Path) -> Result<WorkspaceGitSnapshot, String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        linux::capture(directory, false).map(|(snapshot, _)| snapshot)
+        unix::capture(directory, false).map(|(snapshot, _)| snapshot)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = directory;
-        Err("Git workspace capture is available on Linux".into())
+        Err("Git workspace capture is available on Linux and macOS".into())
     }
 }
 
 pub(super) fn capture_with_diff(
     directory: &Path,
 ) -> Result<(WorkspaceGitSnapshot, WorkspaceGitDiff), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let (snapshot, diff) = linux::capture(directory, true)?;
+        let (snapshot, diff) = unix::capture(directory, true)?;
         Ok((
             snapshot,
             diff.expect("explicit patch capture returned a patch"),
         ))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = directory;
-        Err("Git patch capture is available on Linux".into())
+        Err("Git patch capture is available on Linux and macOS".into())
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix {
     use super::*;
     use agenturm_store::MAX_WORKSPACE_GIT_DIFF_BYTES;
     use rustix::fs::{Mode, OFlags, fcntl_setfl, open, openat};
@@ -45,8 +45,9 @@ mod linux {
     use std::os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        process::CommandExt,
     };
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
@@ -57,16 +58,118 @@ mod linux {
     const MAX_INDEX: u64 = 16 * 1024 * 1024;
     const MAX_PATCH_INPUT: u64 = 8 * 1024 * 1024;
     const MAX_PATCH_PATHS: usize = 64;
+    const MAX_WORKTREE_PATH: usize = 4096;
+
+    #[derive(Clone)]
+    struct GitBinary(PathBuf);
+
+    impl GitBinary {
+        fn locate() -> Result<Self, String> {
+            let path = std::env::var_os("PATH");
+            let search = git_search_dirs(path.as_deref());
+            Self::locate_in(&search)
+        }
+
+        fn locate_in(dirs: &[PathBuf]) -> Result<Self, String> {
+            let mut denied = false;
+            for dir in dirs {
+                if !dir.is_absolute() {
+                    continue;
+                }
+                let candidate = dir.join("git");
+                match fs::metadata(&candidate) {
+                    Ok(metadata) if metadata.is_file() => {
+                        if metadata.mode() & 0o111 == 0 {
+                            denied = true;
+                            continue;
+                        }
+                        return Ok(Self(candidate));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == ErrorKind::PermissionDenied => denied = true,
+                    Err(_) => {}
+                }
+            }
+            if denied {
+                Err("Git executable is not accessible".into())
+            } else {
+                Err("Git is not available; install Git to capture workspace state".into())
+            }
+        }
+
+        #[cfg(test)]
+        fn at(path: PathBuf) -> Self {
+            Self(path)
+        }
+    }
+
+    fn git_search_dirs(path: Option<&OsStr>) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(path) = path {
+            for entry in std::env::split_paths(path) {
+                if entry.is_absolute() && !dirs.contains(&entry) {
+                    dirs.push(entry);
+                }
+            }
+        }
+        // Empty or minimal PATH environments (including the packaged macOS
+        // verifier) still resolve system Git explicitly, never a relative or
+        // current-directory entry.
+        for fallback in ["/usr/bin", "/bin"] {
+            let fallback = PathBuf::from(fallback);
+            if !dirs.contains(&fallback) {
+                dirs.push(fallback);
+            }
+        }
+        dirs
+    }
+
+    fn validate_directory(directory: &Path) -> Result<(), String> {
+        if !directory.is_absolute() {
+            return Err("Select an absolute local Git worktree directory".into());
+        }
+        if directory.as_os_str().len() > MAX_WORKTREE_PATH {
+            return Err("The selected Git worktree path is too long".into());
+        }
+        if directory
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|byte| *byte < 0x20 || *byte == 0x7f)
+        {
+            return Err("The selected Git worktree path contains control characters".into());
+        }
+        match fs::metadata(directory) {
+            Ok(metadata) if metadata.is_dir() => Ok(()),
+            Ok(_) => Err("The selected workspace path is not a directory".into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                Err("The selected Git worktree directory is unavailable".into())
+            }
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                Err("The selected Git worktree directory is not accessible".into())
+            }
+            Err(_) => Err("The selected Git worktree directory is unavailable".into()),
+        }
+    }
 
     pub(super) fn capture(
         directory: &Path,
         include_diff: bool,
     ) -> Result<(WorkspaceGitSnapshot, Option<WorkspaceGitDiff>), String> {
-        if !directory.is_dir() {
-            return Err("Enter a local Git worktree directory".into());
-        }
-        let deadline = Instant::now() + CAPTURE_TIMEOUT;
+        let binary = GitBinary::locate()?;
+        capture_with_binary(&binary, directory, include_diff, CAPTURE_TIMEOUT)
+    }
+
+    fn capture_with_binary(
+        binary: &GitBinary,
+        directory: &Path,
+        include_diff: bool,
+        timeout: Duration,
+    ) -> Result<(WorkspaceGitSnapshot, Option<WorkspaceGitDiff>), String> {
+        validate_directory(directory)?;
+        let deadline = Instant::now() + timeout;
         let (status, paths) = git(
+            binary,
             directory,
             &[
                 "rev-parse",
@@ -95,32 +198,52 @@ mod linux {
         };
         if [root, index, objects].iter().any(|path| {
             !Path::new(path).is_absolute()
-                || path.len() > 4096
+                || path.len() > MAX_WORKTREE_PATH
                 || path.chars().any(char::is_control)
         }) {
             return Err("Git worktree paths must be absolute and bounded".into());
+        }
+        let root_path = Path::new(root);
+        let selected_path = fs::canonicalize(directory)
+            .map_err(|_| "The selected Git worktree directory is unavailable")?;
+        let canonical_root =
+            fs::canonicalize(root_path).map_err(|_| "Git returned an unavailable worktree root")?;
+        if !canonical_root.is_dir()
+            || !selected_path.starts_with(&canonical_root)
+            || fs::symlink_metadata(root_path.join(".git")).is_err()
+        {
+            return Err("Git returned a worktree root outside the selected project".into());
         }
         let digits = match *format {
             "sha1" => 40,
             "sha256" => 64,
             _ => return Err("Git worktree uses an unsupported object format".into()),
         };
-        let branch = git_ref(directory, &["symbolic-ref", "--quiet", "HEAD"], deadline)?
-            .map(|reference| {
-                reference
-                    .strip_prefix("refs/heads/")
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-                    .ok_or_else(|| "Git HEAD refers to an unsupported reference".to_owned())
-            })
-            .transpose()?;
+        let branch = git_ref(
+            binary,
+            directory,
+            &["symbolic-ref", "--quiet", "HEAD"],
+            deadline,
+        )?
+        .map(|reference| {
+            reference
+                .strip_prefix("refs/heads/")
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| "Git HEAD refers to an unsupported reference".to_owned())
+        })
+        .transpose()?;
         let head_commit = git_ref(
+            binary,
             directory,
             &["rev-parse", "--verify", "--quiet", "HEAD"],
             deadline,
         )?;
         if head_commit.as_ref().is_some_and(|head| {
-            head.len() != digits || !head.bytes().all(|byte| byte.is_ascii_hexdigit())
+            head.len() != digits
+                || !head
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         }) || (head_commit.is_none() && branch.is_none())
         {
             return Err("Git did not return a valid HEAD commit or unborn branch".into());
@@ -130,11 +253,12 @@ mod linux {
         // Git directory. Its fixed configuration excludes repository-defined
         // hooks, fsmonitor, diff programs and content conversion filters.
         let scratch = Scratch::new(format, head_commit.as_deref())?;
-        let root = Path::new(root);
+        let root = root_path;
         let index = Path::new(index);
         let copied_index = scratch.0.join("index");
         let index_stamp = if include_diff {
             let (status, shared) = git(
+                binary,
                 directory,
                 &["rev-parse", "--shared-index-path"],
                 None,
@@ -154,6 +278,7 @@ mod linux {
             objects: Path::new(objects),
         };
         let (status, changes) = git(
+            binary,
             root,
             &[
                 "status",
@@ -173,14 +298,21 @@ mod linux {
         }
         let (staged_changes, unstaged_changes, untracked_files) = change_counts(&changes)?;
         let diff = if let Some(index_stamp) = index_stamp {
-            let diff = capture_diff(files, &changes, digits, deadline)?;
+            let diff = capture_diff(files, &changes, digits, binary, deadline)?;
             if named_stamp(index)? != index_stamp
-                || git_ref(directory, &["symbolic-ref", "--quiet", "HEAD"], deadline)?.as_deref()
+                || git_ref(
+                    binary,
+                    directory,
+                    &["symbolic-ref", "--quiet", "HEAD"],
+                    deadline,
+                )?
+                .as_deref()
                     != branch
                         .as_deref()
                         .map(|branch| format!("refs/heads/{branch}"))
                         .as_deref()
                 || git_ref(
+                    binary,
                     directory,
                     &["rev-parse", "--verify", "--quiet", "HEAD"],
                     deadline,
@@ -214,11 +346,12 @@ mod linux {
     }
 
     fn git_ref(
+        binary: &GitBinary,
         directory: &Path,
         args: &[&str],
         deadline: Instant,
     ) -> Result<Option<String>, String> {
-        let (status, output) = git(directory, args, None, deadline)?;
+        let (status, output) = git(binary, directory, args, None, deadline)?;
         if status.code() == Some(1) && output.is_empty() {
             return Ok(None);
         }
@@ -338,6 +471,7 @@ mod linux {
         files: GitFiles<'_>,
         changes: &[u8],
         digits: usize,
+        binary: &GitBinary,
         deadline: Instant,
     ) -> Result<WorkspaceGitDiff, String> {
         let projected = files.directory.join("patch-worktree");
@@ -348,19 +482,22 @@ mod linux {
             ..files
         };
         let mut blobs = BTreeSet::new();
-        let staged_records = diff(projected, true, false, &[], deadline, MAX_OUTPUT)?;
+        let staged_records = diff(binary, projected, true, false, &[], deadline, MAX_OUTPUT)?;
         add_blob_ids(&staged_records, digits, &mut blobs)?;
         if !paths.is_empty() {
-            let unstaged_records = diff(projected, false, false, &paths, deadline, MAX_OUTPUT)?;
+            let unstaged_records = diff(
+                binary, projected, false, false, &paths, deadline, MAX_OUTPUT,
+            )?;
             add_blob_ids(&unstaged_records, digits, &mut blobs)?;
         }
-        verify_blob_sizes(projected, &blobs, remaining, deadline)?;
+        verify_blob_sizes(binary, projected, &blobs, remaining, deadline)?;
         let maximum = MAX_WORKSPACE_GIT_DIFF_BYTES;
-        let staged = diff(projected, true, true, &[], deadline, maximum)?;
+        let staged = diff(binary, projected, true, true, &[], deadline, maximum)?;
         let unstaged = if paths.is_empty() {
             Vec::new()
         } else {
             diff(
+                binary,
                 projected,
                 false,
                 true,
@@ -456,6 +593,7 @@ mod linux {
     }
 
     fn diff(
+        binary: &GitBinary,
         files: GitFiles<'_>,
         staged: bool,
         patch: bool,
@@ -488,6 +626,7 @@ mod linux {
         args.push(OsStr::new("--"));
         args.extend_from_slice(paths);
         let (status, value) = git_bounded(
+            binary,
             files.root,
             &args,
             Some(files),
@@ -553,6 +692,7 @@ mod linux {
     }
 
     fn verify_blob_sizes(
+        binary: &GitBinary,
         files: GitFiles<'_>,
         blobs: &BTreeSet<String>,
         mut remaining: u64,
@@ -569,6 +709,7 @@ mod linux {
         }
         drop(contents);
         let (status, output) = git_bounded(
+            binary,
             files.root,
             &[
                 "cat-file",
@@ -616,15 +757,25 @@ mod linux {
     }
 
     fn git(
+        binary: &GitBinary,
         directory: &Path,
         args: &[impl AsRef<OsStr>],
         files: Option<GitFiles<'_>>,
         deadline: Instant,
     ) -> Result<(ExitStatus, Vec<u8>), String> {
-        git_bounded(directory, args, files, deadline, MAX_OUTPUT, Stdio::null())
+        git_bounded(
+            binary,
+            directory,
+            args,
+            files,
+            deadline,
+            MAX_OUTPUT,
+            Stdio::null(),
+        )
     }
 
     fn git_bounded(
+        binary: &GitBinary,
         directory: &Path,
         args: &[impl AsRef<OsStr>],
         files: Option<GitFiles<'_>>,
@@ -635,15 +786,12 @@ mod linux {
         if Instant::now() >= deadline {
             return Err("Git workspace capture timed out".into());
         }
-        let mut command = Command::new("git");
+        let mut command = Command::new(&binary.0);
         command
             .current_dir(directory)
             .env_clear()
             .env("LC_ALL", "C")
-            .env(
-                "PATH",
-                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
-            )
+            .env("PATH", "/usr/bin:/bin")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_OPTIONAL_LOCKS", "0")
@@ -652,8 +800,11 @@ mod linux {
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_PROTOCOL_FROM_USER", "0")
             .args([
                 "--no-pager",
+                "--no-optional-locks",
                 "-c",
                 "core.hooksPath=/dev/null",
                 "-c",
@@ -666,7 +817,8 @@ mod linux {
             .args(args)
             .stdin(input)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .process_group(0);
         if let Some(files) = files {
             command
                 .env("GIT_DIR", files.directory)
@@ -674,7 +826,13 @@ mod linux {
                 .env("GIT_INDEX_FILE", files.index)
                 .env("GIT_OBJECT_DIRECTORY", files.objects);
         }
-        let mut child = command.spawn().map_err(|_| "Cannot start local Git")?;
+        let mut child = command.spawn().map_err(|error| match error.kind() {
+            ErrorKind::NotFound => "Git is not available",
+            ErrorKind::PermissionDenied => {
+                "Cannot access Git or the selected worktree: permission denied"
+            }
+            _ => "Cannot start local Git",
+        })?;
         let mut stdout = child.stdout.take().expect("Git output is piped");
         if fcntl_setfl(&stdout, OFlags::NONBLOCK).is_err() {
             return stop(child, "Cannot bound Git output");
@@ -716,6 +874,11 @@ mod linux {
     }
 
     fn stop<T>(mut child: Child, message: &str) -> Result<T, String> {
+        if let Ok(pid) = i32::try_from(child.id()) {
+            // Each Git process starts in its own process group so a timeout
+            // also stops descendants that kept the output pipe open.
+            let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
         let _ = child.kill();
         let _ = thread::Builder::new()
             .name("agenturm-git-reaper".into())
@@ -765,6 +928,119 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn git_binary() -> PathBuf {
+            GitBinary::locate().unwrap().0
+        }
+
+        fn run_git(directory: &Path, args: &[&str]) -> Vec<u8> {
+            let output = Command::new(git_binary())
+                .current_dir(directory)
+                .env_clear()
+                .env(
+                    "PATH",
+                    std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+                )
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .env("LC_ALL", "C")
+                .args([
+                    "--no-optional-locks",
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        }
+
+        fn git_text(directory: &Path, args: &[&str]) -> String {
+            String::from_utf8(run_git(directory, args))
+                .unwrap()
+                .trim()
+                .to_owned()
+        }
+
+        fn init_repo(directory: &Path, branch: &str) {
+            fs::create_dir_all(directory).unwrap();
+            run_git(directory, &["init", "-q"]);
+            let reference = format!("refs/heads/{branch}");
+            run_git(directory, &["symbolic-ref", "HEAD", &reference]);
+        }
+
+        fn commit_file(directory: &Path, name: &str, contents: &str, message: &str) {
+            fs::write(directory.join(name), contents).unwrap();
+            run_git(directory, &["add", name]);
+            run_git(directory, &["commit", "-q", "-m", message]);
+        }
+
+        fn status_bytes(directory: &Path) -> Vec<u8> {
+            run_git(
+                directory,
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "diff.external=",
+                    "-c",
+                    "filter.fixture.clean=",
+                    "-c",
+                    "filter.fixture.required=false",
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignore-submodules=all",
+                ],
+            )
+        }
+
+        fn tree_state(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+            fn visit(root: &Path, current: &Path, state: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+                for entry in fs::read_dir(current).unwrap() {
+                    let path = entry.unwrap().path();
+                    let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                    let metadata = fs::symlink_metadata(&path).unwrap();
+                    if metadata.is_dir() {
+                        state.insert(relative, None);
+                        visit(root, &path, state);
+                    } else if metadata.file_type().is_symlink() {
+                        let target = fs::read_link(&path).unwrap();
+                        state.insert(
+                            relative,
+                            Some(target.to_string_lossy().into_owned().into_bytes()),
+                        );
+                    } else {
+                        state.insert(relative, Some(fs::read(&path).unwrap()));
+                    }
+                }
+            }
+            let mut state = BTreeMap::new();
+            visit(root, root, &mut state);
+            state
+        }
+
+        fn write_script(path: &Path, body: &str) {
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        fn canonical(path: &Path) -> PathBuf {
+            fs::canonicalize(path).unwrap()
+        }
 
         #[test]
         fn status_counts_use_both_git_columns_and_skip_path_content() {
@@ -782,13 +1058,18 @@ mod linux {
             fs::create_dir(&directory).unwrap();
             let command = |args: &[&str]| {
                 assert!(
-                    Command::new("git")
+                    Command::new(git_binary())
                         .current_dir(&directory)
                         .env_clear()
-                        .env("PATH", std::env::var_os("PATH").unwrap())
+                        .env(
+                            "PATH",
+                            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into())
+                        )
                         .env("GIT_CONFIG_NOSYSTEM", "1")
                         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .env("GIT_OPTIONAL_LOCKS", "0")
                         .args([
+                            "--no-optional-locks",
                             "-c",
                             "user.name=Fixture",
                             "-c",
@@ -820,20 +1101,379 @@ mod linux {
             command(&["config", "filter.fixture.required", "true"]);
             command(&["config", "core.fsmonitor", &external]);
             command(&["config", "diff.external", &external]);
+            let config_before = fs::read(directory.join(".git/config")).unwrap();
+            let status_before = status_bytes(&directory);
 
             let snapshot = super::super::capture(&directory).unwrap();
-            assert_eq!(snapshot.repository_root, directory.to_str().unwrap());
+            assert_eq!(
+                canonical(Path::new(&snapshot.repository_root)),
+                canonical(&directory)
+            );
             assert_eq!(snapshot.branch.as_deref(), Some("fixture"));
             assert_eq!(snapshot.head_commit.unwrap().len(), 40);
             assert_eq!(snapshot.staged_changes, 1);
             assert_eq!(snapshot.unstaged_changes, 1);
             assert_eq!(snapshot.untracked_files, 1);
-            let (_, patch) = capture_with_diff(&directory).unwrap();
+            let (_, patch) = super::super::capture_with_diff(&directory).unwrap();
             assert!(patch.staged.contains("+new staged value"));
             assert!(!patch.staged.contains("modified worktree value"));
             assert!(patch.unstaged.contains("+modified worktree value"));
             assert!(!patch.unstaged.contains("untracked value"));
             assert!(!sentinel.exists());
+            assert_eq!(
+                fs::read(directory.join(".git/config")).unwrap(),
+                config_before
+            );
+            assert_eq!(status_bytes(&directory), status_before);
+        }
+
+        #[test]
+        fn unborn_and_detached_heads_are_captured_with_staged_diff() {
+            let fixture = Scratch::new("sha1", None).unwrap();
+            let repo = fixture.0.join("unborn repo – '$literal' (α)");
+            init_repo(&repo, "trunk");
+            let nested = repo.join("nested");
+            fs::create_dir(&nested).unwrap();
+            fs::write(repo.join("staged.txt"), "unborn staged value\n").unwrap();
+            run_git(&repo, &["add", "staged.txt"]);
+            let tree_before = tree_state(&repo);
+            let status_before = status_bytes(&repo);
+
+            let (snapshot, diff) = super::capture(&nested, true).unwrap();
+            assert_eq!(
+                canonical(Path::new(&snapshot.repository_root)),
+                canonical(&repo)
+            );
+            assert_eq!(snapshot.branch.as_deref(), Some("trunk"));
+            assert_eq!(snapshot.head_commit, None);
+            assert_eq!(snapshot.staged_changes, 1);
+            assert_eq!(snapshot.unstaged_changes, 0);
+            assert_eq!(snapshot.untracked_files, 0);
+            assert!(diff.unwrap().staged.contains("+unborn staged value"));
+            assert_eq!(tree_state(&repo), tree_before);
+            assert_eq!(status_bytes(&repo), status_before);
+
+            run_git(&repo, &["commit", "-q", "-m", "initial"]);
+            let commit = git_text(&repo, &["rev-parse", "HEAD"]);
+            let snapshot = super::super::capture(&repo).unwrap();
+            assert_eq!(snapshot.branch.as_deref(), Some("trunk"));
+            assert_eq!(snapshot.head_commit.as_deref(), Some(commit.as_str()));
+
+            run_git(&repo, &["checkout", "-q", "--detach", "HEAD"]);
+            let status_before = status_bytes(&repo);
+            let tree_before = tree_state(&repo);
+            let snapshot = super::super::capture(&nested).unwrap();
+            assert_eq!(snapshot.branch, None);
+            assert_eq!(snapshot.head_commit.as_deref(), Some(commit.as_str()));
+            assert_eq!(tree_state(&repo), tree_before);
+            assert_eq!(status_bytes(&repo), status_before);
+        }
+
+        #[test]
+        fn linked_worktree_and_overlapping_basename_select_the_exact_root() {
+            let fixture = Scratch::new("sha1", None).unwrap();
+            let root = fixture.0.clone();
+            let main = root.join("main repo – ünïcode '$literal' !");
+            init_repo(&main, "main");
+            commit_file(&main, "tracked.txt", "original\n", "initial");
+
+            let decoy = root.join("left side – ünïcode").join("project");
+            init_repo(&decoy, "decoy");
+            commit_file(&decoy, "decoy.txt", "decoy\n", "decoy");
+
+            let right = root.join("right side – ünïcode");
+            fs::create_dir_all(&right).unwrap();
+            let linked = right.join("project");
+            run_git(
+                &main,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feature",
+                    linked.to_str().unwrap(),
+                ],
+            );
+            assert!(
+                fs::symlink_metadata(linked.join(".git")).unwrap().is_file(),
+                "linked worktrees use a .git file"
+            );
+            let nested = linked.join("nested dir (α) & $");
+            fs::create_dir_all(&nested).unwrap();
+            fs::write(linked.join("tracked.txt"), "linked modified\n").unwrap();
+            fs::write(linked.join("staged.txt"), "linked staged\n").unwrap();
+            run_git(&linked, &["add", "staged.txt"]);
+            fs::write(linked.join("untracked.txt"), "untracked value\n").unwrap();
+
+            let main_tree = tree_state(&main);
+            let linked_tree = tree_state(&linked);
+            let main_status = status_bytes(&main);
+            let linked_status = status_bytes(&linked);
+            let head = git_text(&linked, &["rev-parse", "HEAD"]);
+
+            let (snapshot, diff) = super::capture(&nested, true).unwrap();
+            assert_eq!(
+                canonical(Path::new(&snapshot.repository_root)),
+                canonical(&linked)
+            );
+            assert_eq!(snapshot.branch.as_deref(), Some("feature"));
+            assert_eq!(snapshot.head_commit.as_deref(), Some(head.as_str()));
+            assert_eq!(snapshot.staged_changes, 1);
+            assert_eq!(snapshot.unstaged_changes, 1);
+            assert_eq!(snapshot.untracked_files, 1);
+            let diff = diff.unwrap();
+            assert!(diff.staged.contains("+linked staged"));
+            assert!(diff.unstaged.contains("+linked modified"));
+            assert!(!diff.unstaged.contains("untracked value"));
+
+            let decoy_snapshot = super::super::capture(&decoy).unwrap();
+            assert_eq!(
+                canonical(Path::new(&decoy_snapshot.repository_root)),
+                canonical(&decoy)
+            );
+            assert_eq!(decoy_snapshot.branch.as_deref(), Some("decoy"));
+            assert_ne!(
+                canonical(Path::new(&decoy_snapshot.repository_root)),
+                canonical(&linked)
+            );
+
+            assert_eq!(tree_state(&main), main_tree);
+            assert_eq!(tree_state(&linked), linked_tree);
+            assert_eq!(status_bytes(&main), main_status);
+            assert_eq!(status_bytes(&linked), linked_status);
+        }
+
+        #[test]
+        fn git_locator_uses_absolute_paths_and_reports_missing_or_denied() {
+            let fixture = Scratch::new("sha1", None).unwrap();
+            let empty = fixture.0.join("empty-bin");
+            let fake_bin = fixture.0.join("fake-bin");
+            fs::create_dir(&empty).unwrap();
+            fs::create_dir(&fake_bin).unwrap();
+            let fake = fake_bin.join("git");
+            write_script(&fake, "#!/bin/sh\nexit 0\n");
+
+            let dirs = git_search_dirs(Some(OsStr::new("relative::/custom/bin")));
+            assert!(dirs.iter().all(|dir| dir.is_absolute()));
+            assert!(dirs.contains(&PathBuf::from("/custom/bin")));
+            assert!(dirs.contains(&PathBuf::from("/usr/bin")));
+            assert!(dirs.contains(&PathBuf::from("/bin")));
+            assert!(!dirs.iter().any(|dir| dir == Path::new("relative")));
+
+            assert!(
+                GitBinary::locate_in(&[PathBuf::from("relative")])
+                    .err()
+                    .unwrap()
+                    .contains("not available")
+            );
+            assert!(
+                GitBinary::locate_in(std::slice::from_ref(&empty))
+                    .err()
+                    .unwrap()
+                    .contains("not available")
+            );
+            assert_eq!(
+                GitBinary::locate_in(&[PathBuf::from("relative"), fake_bin])
+                    .unwrap()
+                    .0,
+                fake
+            );
+
+            let denied_bin = fixture.0.join("denied-bin");
+            fs::create_dir(&denied_bin).unwrap();
+            let denied = denied_bin.join("git");
+            fs::write(&denied, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(
+                GitBinary::locate_in(&[denied_bin])
+                    .err()
+                    .unwrap()
+                    .contains("not accessible")
+            );
+        }
+
+        #[test]
+        fn missing_non_repository_relative_and_removed_worktrees_fail_explicitly() {
+            let fixture = Scratch::new("sha1", None).unwrap();
+            let plain = fixture.0.join("plain-directory");
+            fs::create_dir(&plain).unwrap();
+            assert!(
+                super::super::capture(&plain)
+                    .unwrap_err()
+                    .contains("not a readable Git worktree")
+            );
+            assert!(
+                super::super::capture(&fixture.0.join("missing"))
+                    .unwrap_err()
+                    .contains("unavailable")
+            );
+            assert!(
+                super::super::capture(Path::new("relative-repository"))
+                    .unwrap_err()
+                    .contains("absolute")
+            );
+            let file = fixture.0.join("not-a-directory");
+            fs::write(&file, "fixture").unwrap();
+            assert!(
+                super::super::capture(&file)
+                    .unwrap_err()
+                    .contains("not a directory")
+            );
+
+            let stale = fixture.0.join("stale-worktree");
+            fs::create_dir(&stale).unwrap();
+            fs::write(stale.join(".git"), "gitdir: /missing/agenturm/worktree\n").unwrap();
+            assert!(
+                super::super::capture(&stale)
+                    .unwrap_err()
+                    .contains("not a readable Git worktree")
+            );
+
+            let main = fixture.0.join("main");
+            init_repo(&main, "main");
+            commit_file(&main, "tracked.txt", "base\n", "initial");
+            let linked = fixture.0.join("removed-worktree");
+            run_git(
+                &main,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "removed",
+                    linked.to_str().unwrap(),
+                ],
+            );
+            assert!(super::super::capture(&linked).is_ok());
+            fs::remove_dir_all(&linked).unwrap();
+            assert!(
+                super::super::capture(&linked)
+                    .unwrap_err()
+                    .contains("unavailable")
+            );
+
+            let denied = fixture.0.join("denied");
+            init_repo(&denied, "denied");
+            commit_file(&denied, "tracked.txt", "base\n", "initial");
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+            let denied_access = super::super::capture(&denied);
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o700)).unwrap();
+            if unsafe { libc::geteuid() } != 0 {
+                let error = denied_access.unwrap_err();
+                assert!(
+                    error.contains("permission denied")
+                        || error.contains("not accessible")
+                        || error.contains("unavailable"),
+                    "{error}"
+                );
+            }
+        }
+
+        #[test]
+        fn missing_promisor_objects_fail_without_fetching_or_running_transport_helpers() {
+            let fixture = Scratch::new("sha1", None).unwrap();
+            let repo = fixture.0.join("partial clone");
+            init_repo(&repo, "main");
+            commit_file(&repo, "tracked.txt", "base\n", "initial");
+            let blob = git_text(&repo, &["hash-object", "tracked.txt"]);
+            let object = repo.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+            run_git(&repo, &["config", "core.repositoryformatversion", "1"]);
+            run_git(&repo, &["config", "extensions.partialClone", "origin"]);
+            run_git(&repo, &["config", "remote.origin.promisor", "true"]);
+            run_git(
+                &repo,
+                &["config", "remote.origin.url", "agenturmprobe::unused"],
+            );
+            run_git(&repo, &["config", "protocol.agenturmprobe.allow", "always"]);
+            fs::remove_file(object).unwrap();
+            fs::write(
+                repo.join("tracked.txt"),
+                "changed without the original object\n",
+            )
+            .unwrap();
+
+            let bin = fixture.0.join("transport-bin");
+            fs::create_dir(&bin).unwrap();
+            let marker = fixture.0.join("transport-executed");
+            write_script(
+                &bin.join("git-remote-agenturmprobe"),
+                &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+            );
+            let tree_before = tree_state(&repo);
+            let error = super::capture(&repo, true)
+                .err()
+                .expect("missing promisor object must fail explicitly");
+            assert!(error.contains("Git") || error.contains("object"), "{error}");
+            assert!(!marker.exists());
+            assert_eq!(tree_state(&repo), tree_before);
+        }
+
+        #[test]
+        fn malformed_oversized_and_timed_out_git_output_is_bounded() {
+            let fixture = Scratch::new("sha1", None).unwrap();
+            let repo = fixture.0.join("repo");
+            init_repo(&repo, "main");
+            commit_file(&repo, "tracked.txt", "base\n", "initial");
+            let bin = fixture.0.join("bin");
+            fs::create_dir(&bin).unwrap();
+            let fake = bin.join("git");
+
+            write_script(&fake, "#!/bin/sh\nprintf 'unexpected output\\n'\n");
+            let error = capture_with_binary(
+                &GitBinary::at(fake.clone()),
+                &repo,
+                false,
+                Duration::from_secs(2),
+            )
+            .err()
+            .expect("malformed output must fail");
+            assert!(error.contains("unexpected paths"), "{error}");
+
+            write_script(
+                &fake,
+                "#!/bin/sh\nprintf '/nonexistent-agenturm-root\\n/index\\n/objects\\nsha1\\n'\n",
+            );
+            let error = capture_with_binary(
+                &GitBinary::at(fake.clone()),
+                &repo,
+                false,
+                Duration::from_secs(2),
+            )
+            .err()
+            .expect("malformed output must fail");
+            assert!(error.contains("worktree root"), "{error}");
+
+            write_script(
+                &fake,
+                "#!/bin/sh\ndd if=/dev/zero bs=4096 count=200 2>/dev/null\n",
+            );
+            let error = capture_with_binary(
+                &GitBinary::at(fake.clone()),
+                &repo,
+                false,
+                Duration::from_secs(3),
+            )
+            .err()
+            .expect("oversized output must fail");
+            assert!(error.contains("output limit"), "{error}");
+
+            write_script(&fake, "#!/bin/sh\nexec sleep 30\n");
+            let started = Instant::now();
+            let error = capture_with_binary(
+                &GitBinary::at(fake),
+                &repo,
+                false,
+                Duration::from_millis(150),
+            )
+            .err()
+            .expect("timeout must fail");
+            assert!(error.contains("timed out"), "{error}");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "timeout took {:?}",
+                started.elapsed()
+            );
         }
     }
 }
