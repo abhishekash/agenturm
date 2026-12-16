@@ -1739,6 +1739,145 @@ fn workflow_policy_delivers_only_proven_native_threshold_crossings() {
     assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 2);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_desktop_attention_uses_fixed_osascript_argv_and_keeps_failed_requests_pending() {
+    use agenturm_kernel::native_review::{NativeRequest, NativeRequestKind, NativeRequestState};
+    use std::os::unix::fs::PermissionsExt;
+
+    const PRIVATE_SENTINEL: &str = "D026_SESSION_PRIVATE_9f2c";
+    let scratch = Scratch::new();
+    let database = scratch.0.join("history.sqlite");
+    let capture = scratch.0.join("notification-argv");
+    let notifier = scratch.0.join("osascript");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\000' "$@" >> '{}'
+if [ "$AGENTURM_TEST_NOTIFY_MODE" = "denied" ]; then
+  printf 'execution error: Notifications are not allowed. (-1743)\n' >&2
+  exit 1
+fi
+if [ "$AGENTURM_TEST_NOTIFY_MODE" = "failed" ]; then
+  printf 'execution error: synthetic notification failure\n' >&2
+  exit 1
+fi
+exit 0
+"#,
+        capture.display()
+    );
+    std::fs::write(&notifier, script).unwrap();
+    std::fs::set_permissions(&notifier, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut writer = Store::open(&database).unwrap();
+    let source = ExtensionId::parse("harness.codex").unwrap();
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+    };
+    let mut cursor: Option<String> = None;
+    let mut commit = |offset: u64| {
+        let base = format!("codex:mac-fixture:{offset}");
+        let mut paused = lifecycle(
+            &source,
+            &format!("{base}:lifecycle"),
+            "paused",
+            Some("codex_approval_request"),
+            now(),
+        );
+        paused.identity.session_id = Some(PRIVATE_SENTINEL.into());
+        paused.identity.turn_id = Some(format!("turn-{offset}"));
+        let companion = Observation {
+            event_id: format!("{base}:native-request"),
+            kind: ObservationKind::NativeRequest(NativeRequest {
+                request_id: format!("{offset:064x}"),
+                request_kind: NativeRequestKind::Approval,
+                state: NativeRequestState::Requested,
+            }),
+            ..paused.clone()
+        };
+        let next = offset.to_string();
+        ObservationStore::commit(
+            &mut writer,
+            source.as_str(),
+            cursor.as_deref(),
+            &next,
+            &[paused, companion],
+        )
+        .unwrap();
+        cursor = Some(next);
+    };
+    let poll = |mode: &str| {
+        let output = attention(&database, &["watch", "--once", "--desktop"])
+            .env("PATH", &scratch.0)
+            .env("AGENTURM_TEST_NOTIFY_MODE", mode)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(snapshot(&database, &["status"])["partial"], false);
+    commit(1);
+    assert!(poll("ok")["desktop_delivery"].is_null());
+    assert!(!capture.exists());
+
+    std::thread::sleep(Duration::from_millis(2));
+    commit(2);
+    assert_eq!(poll("failed")["desktop_delivery"], "failed");
+    assert!(poll("ok")["desktop_delivery"].is_null());
+    std::thread::sleep(Duration::from_millis(2));
+    commit(3);
+    assert_eq!(poll("ok")["desktop_delivery"], "delivered");
+    assert!(poll("ok")["desktop_delivery"].is_null());
+    std::thread::sleep(Duration::from_millis(2));
+    commit(4);
+    assert_eq!(poll("denied")["desktop_delivery"], "unavailable");
+
+    let status = snapshot(&database, &["status"]);
+    let denied = status["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["event_id"] == "codex:mac-fixture:4:lifecycle")
+        .expect("denied request remains pending");
+    assert_eq!(denied["seen"], false);
+    let workflow = snapshot(&database, &["status", "--workflow"]);
+    let receipt = workflow["workflow"]["request_deliveries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["event_id"] == "codex:mac-fixture:4:lifecycle")
+        .expect("unavailable delivery receipt is retained");
+    assert_eq!(receipt["delivery"]["state"], "unavailable");
+    assert_eq!(receipt["delivery"]["attempts"], "1");
+
+    let raw = std::fs::read(&capture).unwrap();
+    assert!(!String::from_utf8_lossy(&raw).contains(PRIVATE_SENTINEL));
+    let args = raw
+        .split(|byte| *byte == 0)
+        .filter(|bytes| !bytes.is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(args.len(), 3 * 4);
+    for call in args.chunks(4) {
+        assert_eq!(String::from_utf8_lossy(call[0]), "-e");
+        let script = String::from_utf8_lossy(call[1]);
+        assert!(script.contains("display notification"));
+        assert!(script.contains("item 2 of argv"));
+        assert!(script.contains("item 1 of argv"));
+        assert!(!script.contains(PRIVATE_SENTINEL));
+        assert!(!script.contains("Approval requested."));
+        assert_eq!(String::from_utf8_lossy(call[2]), "Agenturm attention");
+        assert_eq!(
+            String::from_utf8_lossy(call[3]),
+            "Approval requested. Open Agenturm to inspect and respond in the agent terminal."
+        );
+    }
+}
+
 fn lifecycle(
     source: &ExtensionId,
     event: &str,

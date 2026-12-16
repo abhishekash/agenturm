@@ -360,7 +360,7 @@ pub(super) fn execute(
             )))
         }
         WorkCommand::Workflow => workflow(store, db),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         WorkCommand::WorkflowSettings => {
             let (policy, authority) = crate::attention::workflow_settings(store, db)?;
             Ok(WorkResult::WorkflowSettings {
@@ -368,7 +368,7 @@ pub(super) fn execute(
                 authority,
             })
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         WorkCommand::ChangeWorkflowSettings {
             authority,
             expected_revision,
@@ -386,7 +386,7 @@ pub(super) fn execute(
                 authority,
             })
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         WorkCommand::RetryWorkflow {
             authority,
             expected_revision,
@@ -414,7 +414,7 @@ pub(super) fn execute(
                 },
             ))
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         WorkCommand::WorkflowAlerts => {
             let (policy, _) = crate::attention::workflow_settings(store, db)?;
             let (page, deliveries) = if policy.thresholds == Default::default() {
@@ -457,9 +457,9 @@ pub(super) fn execute(
 
 fn workflow(store: &impl super::HistoryReader, db: &Path) -> Result<WorkResult, String> {
     let (items, partial) = pending_requests_with_seen(store, &store.workspace_ledger(db)?)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let deliveries = crate::attention::workflow_deliveries(store, db, &items).unwrap_or_default();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let deliveries = Vec::new();
     Ok(WorkResult::Workflow {
         items,

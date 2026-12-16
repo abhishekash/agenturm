@@ -2080,13 +2080,13 @@ pub fn execute_cockpit_with_extensions(
                         roster_refresh::Revision::read(store, &startup.db, notice.clone());
                     if conditional && roster_refresh::unchanged(&roster_revision, revision.as_ref())
                     {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
                         if attention::poll_workflow_delivery(store, &startup.db, &cancel).is_err() {
                             roster_revision = None;
                         } else {
                             return Ok(WorkspaceResponse::SessionsUnchanged);
                         }
-                        #[cfg(not(target_os = "linux"))]
+                        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                         return Ok(WorkspaceResponse::SessionsUnchanged);
                     }
                     let recent = if std::mem::take(&mut first_roster) {
@@ -2234,7 +2234,7 @@ fn workspace_response_with_sources(
     native_sources: Option<&discovery::SourceAuthority>,
     stop: &AtomicBool,
 ) -> Result<WorkspaceResponse, String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let notification_unavailable = if matches!(
         &request,
         WorkspaceRequest::Sessions(None)
@@ -2252,7 +2252,7 @@ fn workspace_response_with_sources(
     } else {
         false
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let notification_unavailable = {
         let _ = stop;
         false
@@ -2387,7 +2387,7 @@ fn load_progressive_roster(
     }
     let sources = sources();
     enrich_session_catalog(store, db, &mut page, &mut catalog, true, sources.as_ref());
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if !stop.load(Ordering::Acquire) && attention::poll_workflow_delivery(store, db, stop).is_err()
     {
         append_roster_notice(

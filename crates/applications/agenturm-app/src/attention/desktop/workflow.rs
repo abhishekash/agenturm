@@ -1,7 +1,7 @@
 //! Notification side effects are confined to current, positively verified requests.
 
 use super::{
-    Delivery, Inventory, notification_body, notification_request_kind, project_inventory,
+    Delivery, Inventory, Notifier, notification_body, notification_request_kind, project_inventory,
     start_notifier,
 };
 use crate::{
@@ -251,6 +251,26 @@ pub(in crate::attention) fn observe(
     desktop_opt_in: bool,
     retry: Option<Retry<'_>>,
     verify_location: impl Fn(&WorkflowNotificationAuthority) -> Result<(), String>,
+) -> Result<Snapshot, String> {
+    observe_with_notifier(
+        store,
+        ledger,
+        stop,
+        desktop_opt_in,
+        retry,
+        verify_location,
+        start_notifier,
+    )
+}
+
+fn observe_with_notifier(
+    store: &impl HistoryReader,
+    ledger: &WorkspaceLedger,
+    stop: &AtomicBool,
+    desktop_opt_in: bool,
+    retry: Option<Retry<'_>>,
+    verify_location: impl Fn(&WorkflowNotificationAuthority) -> Result<(), String>,
+    start_notifier: impl FnOnce(&str) -> Notifier,
 ) -> Result<Snapshot, String> {
     let policy = ledger.workflow_notification_policy().map_err(string)?;
     let mut initial = Sample::read(store, ledger)?;
@@ -600,8 +620,17 @@ pub(crate) fn retry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agenturm_kernel::{ExtensionId, ReadSnapshot};
+    use agenturm_kernel::native_review::{NativeRequest, NativeRequestKind, NativeRequestState};
+    use agenturm_kernel::{
+        ExtensionId, Observation, ObservationIdentity, ObservationKind, ObservationStore,
+        ReadSnapshot,
+    };
     use agenturm_store::WorkspaceAnchor;
+    use std::cell::RefCell;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn candidate(worker: &str) -> DesktopAttentionRequest {
         DesktopAttentionRequest {
@@ -673,6 +702,209 @@ mod tests {
         assert_eq!(
             aged.verify_current(&baseline, &pending),
             Err(Delivery::DeferredSourceClock)
+        );
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "agenturm-injected-notifier-{}-{nonce}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn commit_request(
+        store: &mut Store,
+        source: &ExtensionId,
+        cursor: &mut Option<String>,
+        offset: u64,
+        timestamp: u64,
+    ) {
+        let base = format!("codex:injected:{offset}");
+        let mut identity = ObservationIdentity::session("injected-session");
+        identity.turn_id = Some(format!("injected-turn-{offset}"));
+        let paused = Observation {
+            harness_id: source.clone(),
+            event_id: format!("{base}:lifecycle"),
+            revision: 0,
+            identity,
+            observed_at_unix_ns: timestamp,
+            kind: ObservationKind::Lifecycle {
+                state: "paused".into(),
+                reason_code: Some("codex_approval_request".into()),
+            },
+        };
+        let companion = Observation {
+            event_id: format!("{base}:native-request"),
+            kind: ObservationKind::NativeRequest(NativeRequest {
+                request_id: format!("{offset:064x}"),
+                request_kind: NativeRequestKind::Approval,
+                state: NativeRequestState::Requested,
+            }),
+            ..paused.clone()
+        };
+        let next = offset.to_string();
+        ObservationStore::commit(
+            store,
+            source.as_str(),
+            cursor.as_deref(),
+            &next,
+            &[paused, companion],
+        )
+        .unwrap();
+        *cursor = Some(next);
+    }
+
+    fn observe_once(
+        store: &Store,
+        ledger: &WorkspaceLedger,
+        calls: &RefCell<Vec<String>>,
+        outcome: (Delivery, WorkflowDeliveryState),
+    ) -> Snapshot {
+        let stop = AtomicBool::new(false);
+        observe_with_notifier(
+            store,
+            ledger,
+            &stop,
+            true,
+            None,
+            |_| Ok(()),
+            |body| {
+                calls.borrow_mut().push(body.to_owned());
+                Notifier::completed(outcome.0, outcome.1)
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn injected_backend_delivers_one_minimal_notice_and_keeps_failed_or_suppressed_requests_pending()
+     {
+        let scratch = Scratch::new();
+        let db = scratch.0.join("history.sqlite");
+        let mut store = Store::open(&db).unwrap();
+        let ledger = WorkspaceLedger::open(&db).unwrap();
+        let source = ExtensionId::parse("harness.codex").unwrap();
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64
+        };
+        let calls = RefCell::new(Vec::new());
+        let mut cursor = None;
+        commit_request(&mut store, &source, &mut cursor, 1, now());
+        assert_eq!(
+            observe_once(
+                &store,
+                &ledger,
+                &calls,
+                (Delivery::Delivered, WorkflowDeliveryState::Delivered)
+            )
+            .desktop_delivery,
+            None
+        );
+        assert!(calls.borrow().is_empty());
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        commit_request(&mut store, &source, &mut cursor, 2, now());
+        let delivered = observe_once(
+            &store,
+            &ledger,
+            &calls,
+            (Delivery::Delivered, WorkflowDeliveryState::Delivered),
+        );
+        assert_eq!(delivered.desktop_delivery, Some(Delivery::Delivered));
+        assert_eq!(
+            calls.borrow().as_slice(),
+            ["Approval requested. Open Agenturm to inspect and respond in the agent terminal."]
+        );
+        assert_eq!(
+            observe_once(
+                &store,
+                &ledger,
+                &calls,
+                (Delivery::Delivered, WorkflowDeliveryState::Delivered)
+            )
+            .desktop_delivery,
+            None
+        );
+        assert_eq!(calls.borrow().len(), 1);
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        commit_request(&mut store, &source, &mut cursor, 3, now());
+        let unavailable = observe_once(
+            &store,
+            &ledger,
+            &calls,
+            (Delivery::Unavailable, WorkflowDeliveryState::Unavailable),
+        );
+        assert_eq!(unavailable.desktop_delivery, Some(Delivery::Unavailable));
+        assert_eq!(calls.borrow().len(), 2);
+        assert!(
+            unavailable
+                .pending
+                .iter()
+                .any(|row| row.event_id == "codex:injected:3:lifecycle" && !row.seen)
+        );
+        assert_eq!(
+            observe_once(
+                &store,
+                &ledger,
+                &calls,
+                (Delivery::Delivered, WorkflowDeliveryState::Delivered)
+            )
+            .desktop_delivery,
+            None
+        );
+        assert_eq!(calls.borrow().len(), 2);
+
+        let authority = WorkflowNotificationAuthority {
+            history_identity: store.workspace_history_identity().unwrap(),
+            snapshot_id: store
+                .query_observations(&ObservationQuery::latest(1))
+                .unwrap()
+                .snapshot_id,
+        };
+        ledger
+            .change_workflow_notification_policy(
+                &authority,
+                0,
+                now(),
+                WorkflowPolicyChange::SetDesktop(false),
+                || Ok(()),
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        commit_request(&mut store, &source, &mut cursor, 4, now());
+        let suppressed = observe_once(
+            &store,
+            &ledger,
+            &calls,
+            (Delivery::Delivered, WorkflowDeliveryState::Delivered),
+        );
+        assert_eq!(suppressed.desktop_delivery, None);
+        assert_eq!(calls.borrow().len(), 2);
+        assert!(
+            suppressed
+                .pending
+                .iter()
+                .any(|row| row.event_id == "codex:injected:4:lifecycle" && !row.seen)
         );
     }
 }
