@@ -17,3 +17,4 @@ sha2 = "0.10"
 shlex = "2.0"
 time = { version = "0.3", features = ["parsing"] }
 toml_edit = "0.22"
+unicode-segmentation = "1.12"
