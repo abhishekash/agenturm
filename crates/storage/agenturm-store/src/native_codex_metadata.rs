@@ -1,14 +1,34 @@
-//! Read-only selected Codex metadata. The caller authorizes the exact Codex home.
+//! Read-only selected Codex metadata and shared Unix file-identity checks.
+//!
+//! The Codex SQL reader remains Linux-only until D-008 qualifies it on Darwin.
+//! The generic snapshot guard and descriptor-relative regular-file primitives
+//! are available on both Linux and macOS for prompt and roster readers.
 
+#[cfg(target_os = "linux")]
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use rustix::fs::{Mode, OFlags, open, openat};
+#[cfg(target_os = "linux")]
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::fs::{File, Metadata};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::io;
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::unix::fs::MetadataExt;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::{Component, Path};
 
+#[cfg(target_os = "linux")]
 const MAX_FIELD_BYTES: usize = 4096;
+#[cfg(target_os = "linux")]
 const MAX_THREADS: usize = 256;
+#[cfg(target_os = "linux")]
 const MAX_COLUMNS: usize = 128;
 
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 pub struct CodexThreadMetadata {
     pub rollout_path: Option<String>,
@@ -24,6 +44,7 @@ pub struct CodexThreadMetadata {
 
 /// Returns selected columns only. SQLite is denied writable file and
 /// shared-memory handles. An unavailable WAL read mark is a normal failure.
+#[cfg(target_os = "linux")]
 pub fn read_codex_thread_metadata(
     path: &Path,
     sessions: &BTreeSet<String>,
@@ -152,6 +173,159 @@ pub fn read_codex_thread_metadata(
     Ok(result)
 }
 
+/// Device, inode and mutation stamp of one singly linked regular file.
+///
+/// The stamp includes size, modification and change times. Equality checks all
+/// fields; use [`Self::matches`] to re-stat the same open descriptor, or reopen
+/// with [`RegularFile::open_no_follow`] and compare the fresh identity at
+/// delivery rather than checking then reopening an untrusted path.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileIdentity {
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl FileIdentity {
+    /// Captures identity and mutation stamp from an already open descriptor.
+    pub fn from_file(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        Self::from_metadata(&metadata)
+    }
+
+    /// Captures identity and mutation stamp from metadata of one regular file.
+    pub fn from_metadata(metadata: &Metadata) -> io::Result<Self> {
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source must be a singly linked regular file",
+            ));
+        }
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    /// Re-stats this exact open descriptor and compares identity and mutation
+    /// stamp without reopening the path.
+    pub fn matches(&self, file: &File) -> bool {
+        file.metadata()
+            .ok()
+            .is_some_and(|metadata| self.matches_metadata(&metadata))
+    }
+
+    /// Compares metadata from the same descriptor with this identity and stamp.
+    pub fn matches_metadata(&self, metadata: &Metadata) -> bool {
+        metadata.is_file()
+            && metadata.nlink() == 1
+            && self.device == metadata.dev()
+            && self.inode == metadata.ino()
+            && self.length == metadata.len()
+            && self.modified == (metadata.mtime(), metadata.mtime_nsec())
+            && self.changed == (metadata.ctime(), metadata.ctime_nsec())
+    }
+
+    pub const fn device(&self) -> u64 {
+        self.device
+    }
+
+    pub const fn inode(&self) -> u64 {
+        self.inode
+    }
+
+    pub const fn length(&self) -> u64 {
+        self.length
+    }
+
+    pub const fn modified(&self) -> (i64, i64) {
+        self.modified
+    }
+
+    pub const fn changed(&self) -> (i64, i64) {
+        self.changed
+    }
+}
+
+/// One singly linked regular file opened descriptor-relative from `/` without
+/// following any symlinked path component, with identity from that descriptor.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+pub struct RegularFile {
+    file: File,
+    identity: FileIdentity,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl RegularFile {
+    /// Opens an absolute path component by component and refuses symlinked
+    /// descendants, non-regular files (including FIFOs without blocking) and
+    /// multiply linked files. Input size, line and byte limits stay with the
+    /// caller; this primitive never reads file contents.
+    pub fn open_no_follow(path: &Path) -> io::Result<Self> {
+        let invalid_path = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file path must be absolute and contain only normal components",
+            )
+        };
+        let mut components = path.components();
+        if components.next() != Some(Component::RootDir) {
+            return Err(invalid_path());
+        }
+        let mut names = Vec::new();
+        for component in components {
+            let Component::Normal(name) = component else {
+                return Err(invalid_path());
+            };
+            names.push(name);
+        }
+        let Some((last, directories)) = names.split_last() else {
+            return Err(invalid_path());
+        };
+        let directory_flags =
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut directory = open("/", directory_flags, Mode::empty()).map_err(io::Error::from)?;
+        for name in directories {
+            directory = openat(&directory, *name, directory_flags, Mode::empty())
+                .map_err(io::Error::from)?;
+        }
+        let member_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = openat(&directory, *last, member_flags, Mode::empty()).map_err(io::Error::from)?;
+        let file = File::from(fd);
+        let identity = FileIdentity::from_file(&file)?;
+        Ok(Self { file, identity })
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    pub fn file_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+
+    pub fn identity(&self) -> FileIdentity {
+        self.identity
+    }
+
+    /// Re-checks the already open descriptor without reopening its path.
+    pub fn is_unchanged(&self) -> bool {
+        self.identity.matches(&self.file)
+    }
+
+    pub fn into_parts(self) -> (File, FileIdentity) {
+        (self.file, self.identity)
+    }
+}
+
 impl super::Store {
     /// Ensure a local roster metadata projection still belongs to this exact
     /// retained read incarnation and a valid history watermark.
@@ -164,7 +338,7 @@ impl super::Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::fs;
@@ -237,5 +411,236 @@ mod tests {
                     .get::<_, i64>(0))
                 .is_ok()
         );
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod unix_tests {
+    use super::*;
+    use std::fs::{self, FileTimes};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    static NEXT_SCRATCH: AtomicUsize = AtomicUsize::new(0);
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let index = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "agenturm file identity 测试 {}-{nonce}-{index}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).unwrap();
+            // On Darwin the system temp directory arrives through /var, which
+            // is a symlink to /private/var. Resolve the trusted root once, as
+            // configured source roots are resolved, then exercise the real
+            // system temp tree with spaces and Unicode below it.
+            let path = path.canonicalize().unwrap();
+            Self(path)
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn running_as_root() -> bool {
+        Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .and_then(|uid| uid.trim().parse::<u32>().ok())
+            == Some(0)
+    }
+
+    #[test]
+    fn opens_canonical_system_temp_paths_with_spaces_and_unicode() {
+        let scratch = Scratch::new();
+        assert!(scratch.0.is_absolute());
+        let nested = scratch
+            .0
+            .join("folder with spaces")
+            .join("unicodé-测试-目录");
+        fs::create_dir_all(&nested).unwrap();
+        let path = nested.join("session data ü.jsonl");
+        let bytes = b"{\"type\":\"session\"}\n";
+        fs::write(&path, bytes).unwrap();
+
+        let mut opened = RegularFile::open_no_follow(&path).unwrap();
+        let identity = opened.identity();
+        assert_eq!(identity.length(), bytes.len() as u64);
+        assert!(identity.matches(opened.file()));
+        assert!(opened.is_unchanged());
+        let mut read = String::new();
+        opened.file_mut().read_to_string(&mut read).unwrap();
+        assert_eq!(read.as_bytes(), bytes);
+
+        let fresh = RegularFile::open_no_follow(&path).unwrap();
+        assert_eq!(fresh.identity(), identity);
+        assert!(identity.matches(fresh.file()));
+
+        assert!(RegularFile::open_no_follow(Path::new("relative.jsonl")).is_err());
+        assert!(RegularFile::open_no_follow(Path::new("/tmp/../etc/passwd")).is_err());
+        assert!(RegularFile::open_no_follow(Path::new("/")).is_err());
+    }
+
+    #[test]
+    fn refuses_symlinked_descendants() {
+        let scratch = Scratch::new();
+        let real_directory = scratch.join("real directory");
+        fs::create_dir(&real_directory).unwrap();
+        let member = real_directory.join("member.jsonl");
+        fs::write(&member, b"member\n").unwrap();
+
+        let linked_directory = scratch.join("linked directory");
+        symlink(&real_directory, &linked_directory).unwrap();
+        assert!(RegularFile::open_no_follow(&linked_directory.join("member.jsonl")).is_err());
+
+        let linked_file = scratch.join("linked file.jsonl");
+        symlink(&member, &linked_file).unwrap();
+        assert!(RegularFile::open_no_follow(&linked_file).is_err());
+
+        // The same member without any symlinked component is accepted.
+        RegularFile::open_no_follow(&member).unwrap();
+    }
+
+    #[test]
+    fn refuses_fifo_without_blocking() {
+        let scratch = Scratch::new();
+        let fifo = scratch.join("member.fifo");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
+
+        let started = Instant::now();
+        assert!(RegularFile::open_no_follow(&fifo).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn refuses_multiply_linked_files() {
+        let scratch = Scratch::new();
+        let path = scratch.join("member.jsonl");
+        fs::write(&path, b"member\n").unwrap();
+        fs::hard_link(&path, scratch.join("other.jsonl")).unwrap();
+        assert!(RegularFile::open_no_follow(&path).is_err());
+    }
+
+    #[test]
+    fn refuses_a_replaced_path_against_the_opened_identity() {
+        let scratch = Scratch::new();
+        let path = scratch.join("member.jsonl");
+        fs::write(&path, b"original\n").unwrap();
+        let mut opened = RegularFile::open_no_follow(&path).unwrap();
+        let identity = opened.identity();
+
+        let replacement = scratch.join("replacement.jsonl");
+        fs::write(&replacement, b"original\n").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+
+        // The existing descriptor still names the original file, whose link
+        // count and change time moved on replacement; a fresh
+        // descriptor-relative open must present a different identity.
+        assert!(!opened.is_unchanged());
+        let mut bytes = String::new();
+        opened.file_mut().read_to_string(&mut bytes).unwrap();
+        assert_eq!(bytes, "original\n");
+
+        let fresh = RegularFile::open_no_follow(&path).unwrap();
+        assert_ne!(fresh.identity(), identity);
+        assert!(!identity.matches(fresh.file()));
+        assert_eq!(fresh.identity().inode(), fs::metadata(&path).unwrap().ino());
+    }
+
+    #[test]
+    fn refuses_denied_reads_without_treating_them_as_valid() {
+        if running_as_root() {
+            return;
+        }
+        let scratch = Scratch::new();
+        let path = scratch.join("member.jsonl");
+        fs::write(&path, b"member\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let error = match RegularFile::open_no_follow(&path) {
+            Ok(_) => panic!("denied member opened"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let denied_directory = scratch.join("denied directory");
+        fs::create_dir(&denied_directory).unwrap();
+        let nested = denied_directory.join("member.jsonl");
+        fs::write(&nested, b"member\n").unwrap();
+        fs::set_permissions(&denied_directory, fs::Permissions::from_mode(0o000)).unwrap();
+        let error = match RegularFile::open_no_follow(&nested) {
+            Ok(_) => panic!("member below denied directory opened"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        fs::set_permissions(&denied_directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn same_length_rewrite_changes_the_mutation_stamp_before_delivery() {
+        let scratch = Scratch::new();
+        let path = scratch.join("member.jsonl");
+        fs::write(&path, b"aaaa\n").unwrap();
+        let opened = RegularFile::open_no_follow(&path).unwrap();
+        let before = opened.identity();
+        assert!(opened.is_unchanged());
+
+        // Same device, inode and length; force a distinct modification stamp
+        // so coarse filesystem timestamp granularity cannot mask the rewrite.
+        let mut writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        writer.write_all(b"bbbb\n").unwrap();
+        writer
+            .set_times(
+                FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000)),
+            )
+            .unwrap();
+        assert_eq!(before.length(), opened.identity().length());
+        assert!(!opened.is_unchanged());
+
+        let fresh = RegularFile::open_no_follow(&path).unwrap();
+        assert_eq!(fresh.identity().length(), before.length());
+        assert_ne!(fresh.identity(), before);
+        assert!(!before.matches(fresh.file()));
+    }
+
+    #[test]
+    fn snapshot_guard_is_callable_without_the_codex_sql_reader() {
+        let scratch = Scratch::new();
+        let db = scratch.join("history.sqlite");
+        let store = crate::Store::open_collector(&db).unwrap();
+        let page = store
+            .query_sessions(&crate::SessionQuery::latest(4))
+            .unwrap();
+        let snapshot = page.snapshot_id;
+        store.verify_native_context_snapshot(snapshot).unwrap();
+
+        let future =
+            agenturm_kernel::ReadSnapshot::new(snapshot.watermark() + 1, snapshot.incarnation());
+        assert!(store.verify_native_context_snapshot(future).is_err());
+
+        let reader = crate::Store::open_read_only(&db).unwrap();
+        reader.verify_native_context_snapshot(snapshot).unwrap();
     }
 }

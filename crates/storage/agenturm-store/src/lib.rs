@@ -23,7 +23,6 @@ mod host_inventory;
 mod linked_trace;
 pub mod metric_history;
 pub mod native_attention;
-#[cfg(target_os = "linux")]
 mod native_codex_metadata;
 #[cfg(target_os = "linux")]
 pub mod native_outbox;
@@ -66,6 +65,8 @@ pub use linked_trace::{
 };
 #[cfg(target_os = "linux")]
 pub use native_codex_metadata::{CodexThreadMetadata, read_codex_thread_metadata};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use native_codex_metadata::{FileIdentity, RegularFile};
 pub use private_text::{bounded_local_prompt, bounded_text_preview};
 pub use request_index::RequestIndexBackfill;
 pub use retention::RetentionOutcome;

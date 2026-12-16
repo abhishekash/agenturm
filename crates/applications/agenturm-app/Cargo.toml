@@ -30,13 +30,14 @@ time = { version = "0.3", features = ["parsing", "local-offset"] }
 libc = "0.2"
 signal-hook = { version = "0.3", features = ["extended-siginfo"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 agenturm-content = { path = "../../plugins/host/agenturm-content" }
-agenturm-storage-service = { path = "../../storage/agenturm-storage-service" }
 agenturm-jsonl-source = { path = "../../plugins/host/agenturm-jsonl-source" }
 agenturm-roster-api = { path = "../../plugins/api/agenturm-roster-api" }
 rustix = { version = "1.1", features = ["fs"] }
-time = { version = "0.3", features = ["parsing", "local-offset"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+agenturm-storage-service = { path = "../../storage/agenturm-storage-service" }
 
 [dev-dependencies]
 agenturm-lifecycle-extension-fixture = { path = "../../test-support/plugins/lifecycle-extension" }
