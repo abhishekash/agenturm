@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const PI_SESSION: &str = "pi-session-003";
 const PI_TITLE: &str = "Pi explicit title";
@@ -21,19 +21,24 @@ const PI_PROMPT: &str = "review the synthetic Pi handoff PI_SENTINEL_55d0";
 const PI_SENTINEL: &str = "PI_SENTINEL_55d0";
 const WORKSPACE_SUFFIX: &str = "workspaces/draft review – ünïcode";
 
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "agenturm-pi-contract-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&root).unwrap();
+        let root = loop {
+            let candidate = std::env::temp_dir().join(format!(
+                "agenturm-pi-contract-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create Pi contract scratch directory: {error}"),
+            }
+        };
         // Canonicalize the trusted test root on Darwin (/var -> /private/var).
         Self(root.canonicalize().unwrap())
     }

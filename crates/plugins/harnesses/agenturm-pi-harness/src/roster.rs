@@ -290,22 +290,26 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
 
     struct Scratch(PathBuf);
 
     impl Scratch {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "agenturm-pi-roster-{}-{}",
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
+            loop {
+                let path = std::env::temp_dir().join(format!(
+                    "agenturm-pi-roster-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("create Pi roster scratch directory: {error}"),
+                }
+            }
         }
     }
 
@@ -1017,5 +1021,32 @@ mod tests {
         assert!(rich["owner"].label.partial_title);
         assert_eq!(rich["owner"].label.workspace.as_deref(), Some("/work/pi"));
         assert!(!format!("{rich:?}").contains("Private prompt"));
+    }
+
+    #[test]
+    fn scratch_directories_are_unique_under_concurrent_creation() {
+        const THREADS: usize = 16;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let handles = (0..THREADS)
+            .map(|_| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let scratch = Scratch::new();
+                    assert!(scratch.0.is_dir());
+                    (scratch.0.clone(), scratch)
+                })
+            })
+            .collect::<Vec<_>>();
+        let created = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>();
+        let unique = created
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(unique.len(), THREADS);
+        assert!(created.iter().all(|(path, _)| path.is_dir()));
     }
 }
