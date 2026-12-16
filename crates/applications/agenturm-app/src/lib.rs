@@ -19,6 +19,7 @@ mod cockpit_startup;
 mod cockpit_workflows;
 mod content_preview;
 mod discovery;
+mod doctor;
 mod eval_detail_cli;
 mod eval_import;
 mod findings;
@@ -73,6 +74,7 @@ pub use adapter_install::execute as execute_adapter_install;
 pub use attention::{AttentionOptions, execute_attention};
 pub use content_preview::{ContentOptions, execute_content, execute_content_stdout};
 pub use discovery::{discover, execute_discover};
+pub use doctor::{DoctorOptions, DoctorReport, execute_doctor};
 pub use eval_detail_cli::{EvalDetailOptions, execute_eval_detail_stdout};
 pub use eval_import::{EvalOptions, execute_evals};
 pub use host_cli::{HostOptions, execute as execute_host};
@@ -310,6 +312,7 @@ pub enum Command {
         sessions_per_harness: usize,
         follow: bool,
     },
+    Doctor(DoctorOptions),
     Service(ServiceCommand),
 }
 
@@ -960,6 +963,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
             telemetry_payload_cli::parse_log_text(&args[1..]).map(Command::TracePayload)
         }
         Some("discover") => parse_discover_options(&args[1..]),
+        Some("doctor") => doctor::parse(&args[1..]).map(Command::Doctor),
         Some("collect") => parse_collect_options(&args[1..]).map(Command::Collect),
         Some("service") => parse_service_options(&args[1..]).map(Command::Service),
         Some("ingest-usage") => parse_ingest_options(&args[1..], None).map(Command::Ingest),
@@ -1735,7 +1739,7 @@ fn parse_ingest_options(
 }
 
 fn usage() -> String {
-    "usage: agenturm [--help|--version|status] | agenturm cockpit [--db <path> [--extension-catalog <json-path> --extension <plugin-id> ...]] | agenturm inspect --db <path> [--extension-catalog <json-path> --extension <plugin-id> ...] | agenturm query --db <path> [--harness-id <id>] [--session-id <id>] [--limit <1..16384>] [--snapshot-id <id>] [--before-timestamp-ns <ns> --before-harness-id <id> --before-event-id <id> --before-revision <n>] | agenturm backup --db <path> [--output <new-path>|--bundle <new-directory>] | agenturm restore --bundle <directory> --output <new-directory> | agenturm prune --db <path> --before-unix-ns <ns> | agenturm discover [--follow] [--sessions-per-harness <1..8>] | agenturm collect --config <json-path> --db <path> [--watch [--interval-ms <100..60000>]] | agenturm service install --config <json-path> --db <path> [--interval-ms <100..60000>] | agenturm service status | agenturm service uninstall | agenturm ingest-usage --plugin-id <id> --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id> | agenturm ingest-codex-usage --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id>".into()
+    "usage: agenturm [--help|--version|status] | agenturm cockpit [--db <path> [--extension-catalog <json-path> --extension <plugin-id> ...]] | agenturm inspect --db <path> [--extension-catalog <json-path> --extension <plugin-id> ...] | agenturm query --db <path> [--harness-id <id>] [--session-id <id>] [--limit <1..16384>] [--snapshot-id <id>] [--before-timestamp-ns <ns> --before-harness-id <id> --before-event-id <id> --before-revision <n>] | agenturm backup --db <path> [--output <new-path>|--bundle <new-directory>] | agenturm restore --bundle <directory> --output <new-directory> | agenturm prune --db <path> --before-unix-ns <ns> | agenturm discover [--follow] [--sessions-per-harness <1..8>] | agenturm doctor [--json] [--db <path>] [--config <json-path>] | agenturm collect --config <json-path> --db <path> [--watch [--interval-ms <100..60000>]] | agenturm service install --config <json-path> --db <path> [--interval-ms <100..60000>] | agenturm service status | agenturm service uninstall | agenturm ingest-usage --plugin-id <id> --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id> | agenturm ingest-codex-usage --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id>".into()
 }
 
 fn parse_db_and_option<'a>(args: &'a [String], option: &str) -> Result<(PathBuf, &'a str), String> {
@@ -5405,6 +5409,7 @@ pub fn render(command: Command) -> String {
             "       agenturm host history --db <path> [--source-id host.<label>] [--limit <1..64>] [--before <position-json>]\n",
             "       agenturm task <list|add|show|complete|reopen|link|unlink|handoffs|export> [options]\n",
             "       agenturm discover [--follow] [--sessions-per-harness <1..8>]\n",
+            "       agenturm doctor [--json] [--db <path>] [--config <json-path>]\n",
             "       agenturm collect --config <json-path> --db <path>\n",
             "       agenturm collect --config <json-path> --db <path> --watch [--interval-ms <100..60000>]\n",
             "       agenturm ingest-usage --plugin-id <id> --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id>\n",
@@ -5442,7 +5447,7 @@ pub fn render(command: Command) -> String {
         | Command::Content(_)
         | Command::EvalDetail(_)
         | Command::TracePayload(_) => String::new(),
-        Command::Discover { .. } | Command::Cockpit { .. } => String::new(),
+        Command::Discover { .. } | Command::Cockpit { .. } | Command::Doctor(_) => String::new(),
         #[cfg(target_os = "linux")]
         Command::RemoteCockpit(_) | Command::Window(_) => String::new(),
         Command::Inspect(_) => String::new(),

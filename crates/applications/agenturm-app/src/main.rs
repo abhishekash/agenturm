@@ -1,6 +1,6 @@
 use agenturm_app::{
     AgenturmApp, Command, discover, execute_attention, execute_backup, execute_backup_workspace,
-    execute_cockpit_with_extensions, execute_collect, execute_content_stdout,
+    execute_cockpit_with_extensions, execute_collect, execute_content_stdout, execute_doctor,
     execute_eval_detail_stdout, execute_evals, execute_ingest, execute_inspect_ui,
     execute_investigation, execute_payload_stdout, execute_prune, execute_query,
     execute_restore_workspace, execute_retention, execute_selected_review, execute_service,
@@ -251,6 +251,24 @@ fn main() -> ExitCode {
             Err(message) => {
                 eprintln!("discovery failed: {message}");
                 return ExitCode::FAILURE;
+            }
+        },
+        Command::Doctor(options) => match execute_doctor(&options) {
+            Ok(report) => match report.render(options.json) {
+                Ok(output) => {
+                    print!("{output}");
+                    if report.exit_code != 0 {
+                        return ExitCode::from(report.exit_code);
+                    }
+                }
+                Err(message) => {
+                    eprintln!("doctor failed: {message}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Err(message) => {
+                eprintln!("doctor failed: {message}");
+                return ExitCode::from(2);
             }
         },
         Command::Collect(options) => {
