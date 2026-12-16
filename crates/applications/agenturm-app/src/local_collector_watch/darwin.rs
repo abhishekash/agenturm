@@ -5,9 +5,9 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,11 @@ type FSEventStreamEventFlags = u32;
 type FSEventStreamCreateFlags = u32;
 
 const FSEVENT_STREAM_ID_SINCE_NOW: FSEventStreamEventId = u64::MAX;
-const CREATE_FLAGS: FSEventStreamCreateFlags = 0x0000_0001 | 0x0000_0010; // WatchRoot | FileEvents
+const CREATE_FLAG_WATCH_ROOT: FSEventStreamCreateFlags = 0x0000_0004;
+const CREATE_FLAG_FILE_EVENTS: FSEventStreamCreateFlags = 0x0000_0010;
+// Do not set kFSEventStreamCreateFlagUseCFTypes (0x1): without it eventPaths
+// is a `char **` array matching service_callback's C-string parsing.
+const CREATE_FLAGS: FSEventStreamCreateFlags = CREATE_FLAG_WATCH_ROOT | CREATE_FLAG_FILE_EVENTS;
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[allow(dead_code)]
@@ -117,6 +121,9 @@ unsafe extern "C" {
 struct NativeControl {
     run_loop: AtomicPtr<c_void>,
     source: AtomicPtr<c_void>,
+    /// Serializes signaling the source against clearing/releasing it on the
+    /// worker thread so a concurrent stop cannot touch freed CF objects.
+    lifecycle: Mutex<()>,
 }
 
 impl NativeControl {
@@ -124,7 +131,41 @@ impl NativeControl {
         Self {
             run_loop: AtomicPtr::new(ptr::null_mut()),
             source: AtomicPtr::new(ptr::null_mut()),
+            lifecycle: Mutex::new(()),
         }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn publish(&self, run_loop: CFRunLoopRef, source: CFRunLoopSourceRef) {
+        let _guard = self.lock();
+        self.run_loop.store(run_loop, Ordering::SeqCst);
+        self.source.store(source, Ordering::SeqCst);
+    }
+
+    fn signal(&self) {
+        let _guard = self.lock();
+        let run_loop = self.run_loop.load(Ordering::SeqCst);
+        let source = self.source.load(Ordering::SeqCst);
+        if !run_loop.is_null() && !source.is_null() {
+            // SAFETY: the worker publishes both pointers only while the run
+            // loop source is live and clears them under this lock before
+            // releasing the source/run loop.
+            unsafe {
+                CFRunLoopSourceSignal(source);
+                CFRunLoopWakeUp(run_loop);
+            }
+        }
+    }
+
+    fn clear(&self) {
+        let _guard = self.lock();
+        self.run_loop.store(ptr::null_mut(), Ordering::SeqCst);
+        self.source.store(ptr::null_mut(), Ordering::SeqCst);
     }
 }
 
@@ -166,16 +207,7 @@ impl NativeHandle {
                 // The setup thread never became ready. Request stop and let
                 // the worker finish if it is still alive.
                 shared.stop.store(true, Ordering::SeqCst);
-                let run_loop = control.run_loop.load(Ordering::SeqCst);
-                let source = control.source.load(Ordering::SeqCst);
-                if !run_loop.is_null() && !source.is_null() {
-                    // SAFETY: pointers were published by the worker and the
-                    // stream/source remain alive until this handle joins it.
-                    unsafe {
-                        CFRunLoopSourceSignal(source);
-                        CFRunLoopWakeUp(run_loop);
-                    }
-                }
+                control.signal();
                 let _ = worker.join();
                 Err(())
             }
@@ -186,17 +218,7 @@ impl NativeHandle {
 impl Drop for NativeHandle {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        let run_loop = self.control.run_loop.load(Ordering::SeqCst);
-        let source = self.control.source.load(Ordering::SeqCst);
-        if !run_loop.is_null() && !source.is_null() {
-            // SAFETY: the worker publishes both pointers only after creating
-            // the source and stream, and clears them before exiting. The
-            // worker is still alive until joined below.
-            unsafe {
-                CFRunLoopSourceSignal(source);
-                CFRunLoopWakeUp(run_loop);
-            }
-        }
+        self.control.signal();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -370,8 +392,7 @@ fn run_worker(
             return Err(());
         }
         stream_started = true;
-        control.run_loop.store(run_loop_ptr, Ordering::SeqCst);
-        control.source.store(source_ptr, Ordering::SeqCst);
+        control.publish(run_loop_ptr, source_ptr);
         Ok(())
     })();
 
@@ -403,6 +424,9 @@ fn run_worker(
     unsafe {
         CFRunLoopRun();
     }
+    // Unpublish before releasing the run loop source so a concurrent Drop
+    // cannot signal a freed source.
+    control.clear();
     cleanup(
         run_loop_ptr,
         source_ptr,
@@ -413,8 +437,6 @@ fn run_worker(
         &strings,
         context_ptr,
     );
-    control.run_loop.store(ptr::null_mut(), Ordering::SeqCst);
-    control.source.store(ptr::null_mut(), Ordering::SeqCst);
 }
 
 #[allow(clippy::too_many_arguments)]
