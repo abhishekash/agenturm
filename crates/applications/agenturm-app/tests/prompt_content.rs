@@ -838,7 +838,7 @@ fn prompts_are_grant_free_and_require_exact_committed_pi_bytes() {
     denied(preview(event("turn-1")), "selected revision is unavailable");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn codex_preview_reveals_only_exact_native_user_items() {
     let (Some(plugin_host), Some(adapter)) = (
@@ -1056,7 +1056,7 @@ fn codex_preview_reveals_only_exact_native_user_items() {
     denied(list(), "no longer matches the committed checkpoint");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn codex_edit_and_command_details_require_exact_occurrences_and_independent_approvals() {
     use agenturm_store::{ReviewKey, ReviewLedger, SessionQuery, Store};
@@ -1255,6 +1255,50 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
         ]))
     };
     let preview = || select(db_arg, "turn-first", "turn-first", "turn-first");
+    let command_occurrence = |turn: &str| {
+        history["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| {
+                row["observation"]["kind"] == "tool"
+                    && row["observation"]["category"] == "shell"
+                    && row["identity"]["turn_id"] == turn
+            })
+            .unwrap()
+    };
+    let run_command_preview =
+        |db_path: &str, event_turn: &str, operation_turn: &str, turn_id: &str| {
+            let event = command_occurrence(event_turn);
+            let operation = command_occurrence(operation_turn);
+            run(&[
+                "content",
+                "preview",
+                "--kind",
+                "codex.command_detail",
+                "--source-id",
+                "harness.codex",
+                "--db",
+                db_path,
+                "--config",
+                config_arg,
+                "--session-id",
+                "edit-fixture",
+                "--turn-id",
+                turn_id,
+                "--event-id",
+                event["event_id"].as_str().unwrap(),
+                "--revision",
+                "0",
+                "--operation-id",
+                operation["identity"]["operation_id"].as_str().unwrap(),
+            ])
+        };
+    let select_command = |db_path: &str, event_turn: &str, operation_turn: &str| {
+        run_command_preview(db_path, event_turn, operation_turn, event_turn)
+    };
+    let command_preview = || select_command(db_arg, "turn-command", "turn-command");
+    #[cfg(target_os = "linux")]
     let investigate = |path: &str| {
         run(&[
             "investigate",
@@ -1270,6 +1314,7 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
             "edit-fixture",
         ])
     };
+    #[cfg(target_os = "linux")]
     let find_command = |query: &str, history: &str| {
         records(run(&[
             "investigate",
@@ -1285,6 +1330,7 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
             "edit-fixture",
         ]))
     };
+    #[cfg(target_os = "linux")]
     let command_source = |event: &str, reference: &str, history: &str| {
         run(&[
             "investigate",
@@ -1298,6 +1344,7 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
             config_arg,
         ])
     };
+    #[cfg(target_os = "linux")]
     let failed_command = |query: &str| {
         records(run(&[
             "investigate",
@@ -1334,10 +1381,14 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
         .unwrap();
     grant("codex.mcp_payload");
     denied(preview(), "requires approval");
-    let denied_paths = records(investigate("fixture/new.txt"));
-    assert_eq!(denied_paths.len(), 1);
-    assert_eq!(denied_paths[0]["matched"], 0);
-    assert!(denied_paths[0]["unavailable_candidates"].as_u64().unwrap() > 0);
+    denied(command_preview(), "requires approval");
+    #[cfg(target_os = "linux")]
+    {
+        let denied_paths = records(investigate("fixture/new.txt"));
+        assert_eq!(denied_paths.len(), 1);
+        assert_eq!(denied_paths[0]["matched"], 0);
+        assert!(denied_paths[0]["unavailable_candidates"].as_u64().unwrap() > 0);
+    }
     grant("codex.edit_detail");
     denied(
         select(db_arg, "turn-first", "turn-second", "turn-first"),
@@ -1359,236 +1410,316 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
             {"path":"fixture/path.txt", "type":"update", "diff":"@@ -1 +1 @@\n-first\n+second\n", "move_path":"fixture/new.txt"},
         ]})
     );
-    for path in ["fixture/path.txt", "fixture/new.txt"] {
-        let results = records(investigate(path));
-        let found = &results[0];
-        assert_eq!(found["type"], "match");
-        assert_eq!(found["excerpt"], path);
-        assert_eq!(found["scope"]["turn_id"], "turn-first");
-        assert_eq!(results[1]["matched"], 1);
-        let reference = found["source_reference"].as_str().unwrap();
-        assert!(!reference.contains(path));
-        let source = records(run(&[
-            "investigate",
-            "source",
-            found["event_id"].as_str().unwrap(),
-            "--reference",
-            reference,
-            "--db",
-            db_arg,
-            "--config",
-            config_arg,
-        ]));
-        assert_eq!(source[0]["evidence"], details);
-    }
-    let wrong_case = records(investigate("Fixture/new.txt"));
-    assert_eq!(wrong_case.len(), 1);
-    assert_eq!(wrong_case[0]["matched"], 0);
-    let blocked_commands = find_command("pytest suite", db_arg);
-    assert_eq!(blocked_commands.len(), 1);
-    assert_eq!(blocked_commands[0]["matched"], 0);
-    let candidates = records(run(&[
-        "investigate",
-        "failures",
-        "--db",
-        db_arg,
-        "--kind",
-        "tool",
-    ]));
-    assert_eq!(candidates.len(), 4);
-    assert!(!json!(candidates).to_string().contains("failure-sentinel"));
-    assert!(!json!(candidates).to_string().contains("cargo check"));
-    assert!(
-        candidates[..3]
-            .iter()
-            .all(|record| record["reported_result"] == "failed")
-    );
-    let metadata_reference = |turn: &str| {
-        let candidate = candidates
-            .iter()
-            .find(|row| row["identity"]["turn_id"] == turn)
-            .unwrap();
-        (
-            candidate["position"]["event_id"].as_str().unwrap(),
-            candidate["source_reference"].as_str().unwrap(),
-        )
-    };
-    let (failed_event, failed_reference) = metadata_reference("turn-reported-fail");
-    denied(
-        command_source(failed_event, failed_reference, db_arg),
-        "source evidence is unavailable",
-    );
-    assert_eq!(failed_command("cargo check")[0]["matched"], 0);
+    // Command detail has its own grant and exact occurrence proof.
+    denied(command_preview(), "requires approval");
     grant("codex.command_detail");
-    let confirmed = records(command_source(failed_event, failed_reference, db_arg));
-    assert_eq!(confirmed[0]["confirmed_failure"], true);
-    assert_eq!(
-        confirmed[0]["evidence"],
-        json!({"recorded_invocation": "cargo check"})
-    );
-    for turn in ["turn-informational", "turn-conflicting"] {
-        let (candidate, reference) = metadata_reference(turn);
-        denied(
-            command_source(candidate, reference, db_arg),
-            "source evidence is unavailable",
-        );
-    }
-    let confirmed_matches = failed_command("cargo check");
-    assert_eq!(confirmed_matches.len(), 2);
-    assert_eq!(confirmed_matches[0]["confirmed_failure"], true);
-    assert_eq!(confirmed_matches[0]["event_id"], failed_event);
-    assert_eq!(failed_command("rg failure-sentinel")[0]["matched"], 0);
-    let matches = find_command("PYTEST suite", db_arg);
-    assert_eq!(matches.len(), 2);
-    assert_eq!(
-        matches[0]["recorded_invocation"],
-        json!(["/bin/bash", "-lc", "pytest suite --quiet"])
-    );
-    assert_eq!(matches[0]["scope"]["turn_id"], "turn-command");
-    assert!(!matches[0].to_string().contains("private stdout"));
-    assert!(!matches[0].to_string().contains("fixture-private-value"));
-    let event = matches[0]["event_id"].as_str().unwrap();
-    let reference = matches[0]["source_reference"].as_str().unwrap();
-    assert!(!reference.contains("pytest suite"));
-    assert_eq!(
-        records(command_source(event, reference, db_arg))[0]["evidence"],
-        json!({"recorded_invocation": ["/bin/bash", "-lc", "pytest suite --quiet"]})
-    );
-    let text = find_command("cargo test", db_arg);
-    assert_eq!(text[0]["recorded_invocation"], "cargo test --lib");
     denied(
-        command_source(text[0]["event_id"].as_str().unwrap(), reference, db_arg),
-        "selected occurrence",
+        select_command(db_arg, "turn-command", "turn-command-text"),
+        "no verified invocation",
     );
-    let base: Value = serde_json::from_str(reference).unwrap();
-    for (field, altered) in [
-        ("operation_id", json!("another-operation")),
-        ("scope", {
-            let mut scope = base["scope"].clone();
-            scope["turn_id"] = json!("turn-command-text");
-            scope
-        }),
+    denied(
+        run_command_preview(db_arg, "turn-command", "turn-command", "turn-command-text"),
+        "no verified invocation",
+    );
+    let command = checked(command_preview());
+    assert_eq!(
+        serde_json::from_str::<Value>(&command).unwrap(),
+        json!({"recorded_invocation":["/bin/bash","-lc","pytest suite --quiet"]})
+    );
+    assert!(!command.contains("private stdout"));
+    assert!(!command.contains("fixture-private-value"));
+    for turn in [
+        "turn-command-secret",
+        "turn-command-multiline",
+        "turn-command-large",
+        "turn-command-argv-credential",
     ] {
-        let mut changed = base.clone();
-        changed[field] = altered;
-        denied(
-            command_source(event, &changed.to_string(), db_arg),
-            "source evidence is unavailable",
-        );
+        denied(select_command(db_arg, turn, turn), "no verified invocation");
     }
-    let fallback = find_command("fallback fixture", db_arg);
-    assert_eq!(fallback.len(), 1);
-    assert_eq!(fallback[0]["matched"], 0);
-    assert!(fallback[0]["unavailable_candidates"].as_u64().unwrap() >= 5);
+    let failed = checked(select_command(
+        db_arg,
+        "turn-reported-fail",
+        "turn-reported-fail",
+    ));
+    assert_eq!(
+        serde_json::from_str::<Value>(&failed).unwrap(),
+        json!({"recorded_invocation":"cargo check"})
+    );
     fs::write(
         &source,
         rows.replace("pytest suite --quiet", "pytest suite --edited"),
     )
     .unwrap();
     denied(
-        command_source(event, reference, db_arg),
-        "source evidence is unavailable",
+        command_preview(),
+        "no longer matches the committed checkpoint",
     );
     fs::write(&source, &rows).unwrap();
-    checked(run(&[
-        "content",
-        "revoke",
-        "--db",
-        db_arg,
-        "--source-id",
-        "harness.codex",
-        "--kind",
-        "codex.command_detail",
-    ]));
-    denied(
-        command_source(failed_event, failed_reference, db_arg),
-        "source evidence is unavailable",
+    assert_eq!(
+        serde_json::from_str::<Value>(&checked(command_preview())).unwrap(),
+        json!({"recorded_invocation":["/bin/bash","-lc","pytest suite --quiet"]})
     );
-    denied(
-        command_source(event, reference, db_arg),
-        "source evidence is unavailable",
+    let revoke_command = || {
+        checked(run(&[
+            "content",
+            "revoke",
+            "--db",
+            db_arg,
+            "--source-id",
+            "harness.codex",
+            "--kind",
+            "codex.command_detail",
+        ]))
+    };
+    revoke_command();
+    denied(command_preview(), "requires approval");
+    // A fresh process re-approval re-enables the exact proven occurrence, and
+    // another process revocation denies the same selection again.
+    grant("codex.command_detail");
+    assert_eq!(
+        serde_json::from_str::<Value>(&checked(command_preview())).unwrap(),
+        json!({"recorded_invocation":["/bin/bash","-lc","pytest suite --quiet"]})
     );
-    assert_eq!(find_command("pytest suite", db_arg)[0]["matched"], 0);
+    revoke_command();
+    denied(command_preview(), "requires approval");
     assert_eq!(
         serde_json::from_str::<Value>(&checked(preview())).unwrap(),
         details
     );
-    grant("codex.command_detail");
-    denied(
-        command_source(event, reference, db_arg),
-        "source evidence is unavailable",
-    );
-    let bundle = scratch.0.join("bundle");
-    let restored = scratch.0.join("restored");
-    checked(run(&[
-        "backup",
-        "--db",
-        db_arg,
-        "--bundle",
-        bundle.to_str().unwrap(),
-    ]));
-    checked(run(&[
-        "restore",
-        "--bundle",
-        bundle.to_str().unwrap(),
-        "--output",
-        restored.to_str().unwrap(),
-    ]));
-    let restored_db = restored.join("history.sqlite");
-    let restored_commands = find_command("pytest suite", restored_db.to_str().unwrap());
-    assert_eq!(restored_commands.len(), 1);
-    assert_eq!(restored_commands[0]["matched"], 0);
-    denied(
-        command_source(event, reference, restored_db.to_str().unwrap()),
-        "another history",
-    );
-    denied(
-        select(
-            restored_db.to_str().unwrap(),
-            "turn-first",
-            "turn-first",
-            "turn-first",
-        ),
-        "requires approval",
-    );
-    let restored_db_arg = restored_db.to_str().unwrap();
-    checked(run(&[
-        "content",
-        "grant",
-        "--db",
-        restored_db_arg,
-        "--config",
-        config_arg,
-        "--source-id",
-        "harness.codex",
-        "--kind",
-        "codex.command_detail",
-    ]));
-    let current_matches = find_command("pytest suite", restored_db_arg);
-    let current_reference = current_matches[0]["source_reference"].as_str().unwrap();
-    assert_eq!(
-        records(command_source(event, current_reference, restored_db_arg))[0]["evidence"],
-        json!({"recorded_invocation": ["/bin/bash", "-lc", "pytest suite --quiet"]})
-    );
-    let mut stale_snapshot: Value = serde_json::from_str(current_reference).unwrap();
-    assert!(
-        stale_snapshot["position"]["snapshot_id"]
-            .as_str()
-            .unwrap()
-            .starts_with("r1:")
-    );
-    let before_restore: Value = serde_json::from_str(reference).unwrap();
-    stale_snapshot["position"]["snapshot_id"] = before_restore["position"]["snapshot_id"].clone();
-    denied(
-        command_source(event, &stale_snapshot.to_string(), restored_db_arg),
-        "history snapshot belongs to a restored or replaced history",
-    );
-    let notes = ReviewLedger::open(restored_db)
-        .unwrap()
-        .decision_notes(&key)
+    #[cfg(target_os = "linux")]
+    {
+        for path in ["fixture/path.txt", "fixture/new.txt"] {
+            let results = records(investigate(path));
+            let found = &results[0];
+            assert_eq!(found["type"], "match");
+            assert_eq!(found["excerpt"], path);
+            assert_eq!(found["scope"]["turn_id"], "turn-first");
+            assert_eq!(results[1]["matched"], 1);
+            let reference = found["source_reference"].as_str().unwrap();
+            assert!(!reference.contains(path));
+            let source = records(run(&[
+                "investigate",
+                "source",
+                found["event_id"].as_str().unwrap(),
+                "--reference",
+                reference,
+                "--db",
+                db_arg,
+                "--config",
+                config_arg,
+            ]));
+            assert_eq!(source[0]["evidence"], details);
+        }
+        let wrong_case = records(investigate("Fixture/new.txt"));
+        assert_eq!(wrong_case.len(), 1);
+        assert_eq!(wrong_case[0]["matched"], 0);
+        let blocked_commands = find_command("pytest suite", db_arg);
+        assert_eq!(blocked_commands.len(), 1);
+        assert_eq!(blocked_commands[0]["matched"], 0);
+        let candidates = records(run(&[
+            "investigate",
+            "failures",
+            "--db",
+            db_arg,
+            "--kind",
+            "tool",
+        ]));
+        assert_eq!(candidates.len(), 4);
+        assert!(!json!(candidates).to_string().contains("failure-sentinel"));
+        assert!(!json!(candidates).to_string().contains("cargo check"));
+        assert!(
+            candidates[..3]
+                .iter()
+                .all(|record| record["reported_result"] == "failed")
+        );
+        let metadata_reference = |turn: &str| {
+            let candidate = candidates
+                .iter()
+                .find(|row| row["identity"]["turn_id"] == turn)
+                .unwrap();
+            (
+                candidate["position"]["event_id"].as_str().unwrap(),
+                candidate["source_reference"].as_str().unwrap(),
+            )
+        };
+        let (failed_event, failed_reference) = metadata_reference("turn-reported-fail");
+        denied(
+            command_source(failed_event, failed_reference, db_arg),
+            "source evidence is unavailable",
+        );
+        assert_eq!(failed_command("cargo check")[0]["matched"], 0);
+        grant("codex.command_detail");
+        let confirmed = records(command_source(failed_event, failed_reference, db_arg));
+        assert_eq!(confirmed[0]["confirmed_failure"], true);
+        assert_eq!(
+            confirmed[0]["evidence"],
+            json!({"recorded_invocation": "cargo check"})
+        );
+        for turn in ["turn-informational", "turn-conflicting"] {
+            let (candidate, reference) = metadata_reference(turn);
+            denied(
+                command_source(candidate, reference, db_arg),
+                "source evidence is unavailable",
+            );
+        }
+        let confirmed_matches = failed_command("cargo check");
+        assert_eq!(confirmed_matches.len(), 2);
+        assert_eq!(confirmed_matches[0]["confirmed_failure"], true);
+        assert_eq!(confirmed_matches[0]["event_id"], failed_event);
+        assert_eq!(failed_command("rg failure-sentinel")[0]["matched"], 0);
+        let matches = find_command("PYTEST suite", db_arg);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(
+            matches[0]["recorded_invocation"],
+            json!(["/bin/bash", "-lc", "pytest suite --quiet"])
+        );
+        assert_eq!(matches[0]["scope"]["turn_id"], "turn-command");
+        assert!(!matches[0].to_string().contains("private stdout"));
+        assert!(!matches[0].to_string().contains("fixture-private-value"));
+        let event = matches[0]["event_id"].as_str().unwrap();
+        let reference = matches[0]["source_reference"].as_str().unwrap();
+        assert!(!reference.contains("pytest suite"));
+        assert_eq!(
+            records(command_source(event, reference, db_arg))[0]["evidence"],
+            json!({"recorded_invocation": ["/bin/bash", "-lc", "pytest suite --quiet"]})
+        );
+        let text = find_command("cargo test", db_arg);
+        assert_eq!(text[0]["recorded_invocation"], "cargo test --lib");
+        denied(
+            command_source(text[0]["event_id"].as_str().unwrap(), reference, db_arg),
+            "selected occurrence",
+        );
+        let base: Value = serde_json::from_str(reference).unwrap();
+        for (field, altered) in [
+            ("operation_id", json!("another-operation")),
+            ("scope", {
+                let mut scope = base["scope"].clone();
+                scope["turn_id"] = json!("turn-command-text");
+                scope
+            }),
+        ] {
+            let mut changed = base.clone();
+            changed[field] = altered;
+            denied(
+                command_source(event, &changed.to_string(), db_arg),
+                "source evidence is unavailable",
+            );
+        }
+        let fallback = find_command("fallback fixture", db_arg);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0]["matched"], 0);
+        assert!(fallback[0]["unavailable_candidates"].as_u64().unwrap() >= 5);
+        fs::write(
+            &source,
+            rows.replace("pytest suite --quiet", "pytest suite --edited"),
+        )
         .unwrap();
-    assert_eq!(notes[0].note, "Preserve review decision");
-    assert_eq!(notes[0].version, session.review_version);
+        denied(
+            command_source(event, reference, db_arg),
+            "source evidence is unavailable",
+        );
+        fs::write(&source, &rows).unwrap();
+        checked(run(&[
+            "content",
+            "revoke",
+            "--db",
+            db_arg,
+            "--source-id",
+            "harness.codex",
+            "--kind",
+            "codex.command_detail",
+        ]));
+        denied(
+            command_source(failed_event, failed_reference, db_arg),
+            "source evidence is unavailable",
+        );
+        denied(
+            command_source(event, reference, db_arg),
+            "source evidence is unavailable",
+        );
+        assert_eq!(find_command("pytest suite", db_arg)[0]["matched"], 0);
+        assert_eq!(
+            serde_json::from_str::<Value>(&checked(preview())).unwrap(),
+            details
+        );
+        grant("codex.command_detail");
+        denied(
+            command_source(event, reference, db_arg),
+            "source evidence is unavailable",
+        );
+        let bundle = scratch.0.join("bundle");
+        let restored = scratch.0.join("restored");
+        checked(run(&[
+            "backup",
+            "--db",
+            db_arg,
+            "--bundle",
+            bundle.to_str().unwrap(),
+        ]));
+        checked(run(&[
+            "restore",
+            "--bundle",
+            bundle.to_str().unwrap(),
+            "--output",
+            restored.to_str().unwrap(),
+        ]));
+        let restored_db = restored.join("history.sqlite");
+        let restored_commands = find_command("pytest suite", restored_db.to_str().unwrap());
+        assert_eq!(restored_commands.len(), 1);
+        assert_eq!(restored_commands[0]["matched"], 0);
+        denied(
+            command_source(event, reference, restored_db.to_str().unwrap()),
+            "another history",
+        );
+        denied(
+            select(
+                restored_db.to_str().unwrap(),
+                "turn-first",
+                "turn-first",
+                "turn-first",
+            ),
+            "requires approval",
+        );
+        let restored_db_arg = restored_db.to_str().unwrap();
+        checked(run(&[
+            "content",
+            "grant",
+            "--db",
+            restored_db_arg,
+            "--config",
+            config_arg,
+            "--source-id",
+            "harness.codex",
+            "--kind",
+            "codex.command_detail",
+        ]));
+        let current_matches = find_command("pytest suite", restored_db_arg);
+        let current_reference = current_matches[0]["source_reference"].as_str().unwrap();
+        assert_eq!(
+            records(command_source(event, current_reference, restored_db_arg))[0]["evidence"],
+            json!({"recorded_invocation": ["/bin/bash", "-lc", "pytest suite --quiet"]})
+        );
+        let mut stale_snapshot: Value = serde_json::from_str(current_reference).unwrap();
+        assert!(
+            stale_snapshot["position"]["snapshot_id"]
+                .as_str()
+                .unwrap()
+                .starts_with("r1:")
+        );
+        let before_restore: Value = serde_json::from_str(reference).unwrap();
+        stale_snapshot["position"]["snapshot_id"] =
+            before_restore["position"]["snapshot_id"].clone();
+        denied(
+            command_source(event, &stale_snapshot.to_string(), restored_db_arg),
+            "history snapshot belongs to a restored or replaced history",
+        );
+        let notes = ReviewLedger::open(restored_db)
+            .unwrap()
+            .decision_notes(&key)
+            .unwrap();
+        assert_eq!(notes[0].note, "Preserve review decision");
+        assert_eq!(notes[0].version, session.review_version);
+    }
     fs::write(&source, rows.replace("+second", "+edited")).unwrap();
     denied(preview(), "no longer matches the committed checkpoint");
     fs::write(&source, rows).unwrap();
@@ -1605,7 +1736,7 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
     denied(preview(), "requires approval");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn claude_edit_details_require_exact_occurrences_and_an_independent_approval() {
     let (Some(plugin_host), Some(adapter)) = (
@@ -1683,6 +1814,13 @@ fn claude_edit_details_require_exact_occurrences_and_an_independent_approval() {
             "Write",
             json!({"file_path":"fixture/big.txt","content":"x".repeat(3000)}),
         ),
+        assistant(
+            "mcp-row",
+            8,
+            "toolu_mcp",
+            "mcp__fixture__lookup",
+            json!({"query":"claude mcp private value"}),
+        ),
     ]
     .map(|row| format!("{row}\n"))
     .concat();
@@ -1759,6 +1897,7 @@ fn claude_edit_details_require_exact_occurrences_and_an_independent_approval() {
     let edit = observation("file_edit", "toolu_edit");
     let multiedit = observation("file_edit", "toolu_multi");
     let big = observation("file_edit", "toolu_big");
+    let mcp = observation("mcp_call", "toolu_mcp");
     assert_eq!(write["observation"]["added"], 1);
     assert_eq!(edit["observation"]["updated"], 1);
     assert_eq!(multiedit["observation"]["updated"], 2);
@@ -1811,7 +1950,32 @@ fn claude_edit_details_require_exact_occurrences_and_an_independent_approval() {
             event,
         )
     };
+    let select_mcp = |event: &Value| {
+        run(&[
+            "content",
+            "preview",
+            "--kind",
+            "claude.mcp_payload",
+            "--source-id",
+            "harness.claude",
+            "--db",
+            db_arg,
+            "--config",
+            config_arg,
+            "--session-id",
+            "claude-edit-fixture",
+            "--turn-id",
+            event["identity"]["turn_id"].as_str().unwrap(),
+            "--event-id",
+            event["event_id"].as_str().unwrap(),
+            "--revision",
+            event["revision"].to_string().as_str(),
+            "--operation-id",
+            event["identity"]["operation_id"].as_str().unwrap(),
+        ])
+    };
     denied(preview(&write), "requires approval");
+    denied(select_mcp(&mcp), "requires approval");
     checked(grant("claude.edit_detail"));
     // One provider's kind flag never approves another provider's detail.
     denied(
@@ -1869,6 +2033,16 @@ fn claude_edit_details_require_exact_occurrences_and_an_independent_approval() {
         ),
         "no verified detail",
     );
+    // Claude MCP detail requires its own approval rather than the edit grant.
+    denied(select_mcp(&mcp), "requires approval");
+    checked(grant("claude.mcp_payload"));
+    let mut wrong = mcp.clone();
+    wrong["identity"]["operation_id"] = json!("another-operation");
+    denied(select_mcp(&wrong), "no verified payload");
+    assert_eq!(
+        serde_json::from_str::<Value>(&checked(select_mcp(&mcp))).unwrap(),
+        json!({"arguments":{"query":"claude mcp private value"}})
+    );
     fs::write(
         &source,
         rows.replace("first private content", "changed source content"),
@@ -1895,14 +2069,25 @@ fn claude_edit_details_require_exact_occurrences_and_an_independent_approval() {
         "claude.edit_detail",
     ]));
     denied(preview(&write), "requires approval");
+    checked(run(&[
+        "content",
+        "revoke",
+        "--db",
+        db_arg,
+        "--source-id",
+        "harness.claude",
+        "--kind",
+        "claude.mcp_payload",
+    ]));
+    denied(select_mcp(&mcp), "requires approval");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn claude_operation_id(id: &str) -> String {
     format!("{:x}", Sha256::digest(id.as_bytes()))[..32].to_owned()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn opencode_patch_paths_require_committed_content_and_separate_approval() {
     let (Some(plugin_host), Some(adapter)) = (
@@ -2041,36 +2226,39 @@ fn opencode_patch_paths_require_committed_content_and_separate_approval() {
         expected
     );
     // Review and broker delivery use this same VerifiedEdit proof shape.
-    let matches = records(run(&[
-        "investigate",
-        "path",
-        "fixture/private-a.rs",
-        "--db",
-        db_arg,
-        "--config",
-        config_arg,
-        "--source-id",
-        "harness.opencode",
-        "--session-id",
-        "ses_fixture",
-    ]));
-    assert_eq!(matches[0]["type"], "match");
-    assert_eq!(matches[0]["event_id"], first["event_id"]);
-    let source_detail = records(run(&[
-        "investigate",
-        "source",
-        first["event_id"].as_str().unwrap(),
-        "--reference",
-        matches[0]["source_reference"].as_str().unwrap(),
-        "--db",
-        db_arg,
-        "--config",
-        config_arg,
-    ]));
-    assert_eq!(
-        source_detail[0]["evidence"],
-        json!({"provider_detail":{"provider":"open_code","detail":expected}})
-    );
+    #[cfg(target_os = "linux")]
+    {
+        let matches = records(run(&[
+            "investigate",
+            "path",
+            "fixture/private-a.rs",
+            "--db",
+            db_arg,
+            "--config",
+            config_arg,
+            "--source-id",
+            "harness.opencode",
+            "--session-id",
+            "ses_fixture",
+        ]));
+        assert_eq!(matches[0]["type"], "match");
+        assert_eq!(matches[0]["event_id"], first["event_id"]);
+        let source_detail = records(run(&[
+            "investigate",
+            "source",
+            first["event_id"].as_str().unwrap(),
+            "--reference",
+            matches[0]["source_reference"].as_str().unwrap(),
+            "--db",
+            db_arg,
+            "--config",
+            config_arg,
+        ]));
+        assert_eq!(
+            source_detail[0]["evidence"],
+            json!({"provider_detail":{"provider":"open_code","detail":expected}})
+        );
+    }
     denied(
         preview(&first, "different-turn", "ses_fixture"),
         "no verified detail",
@@ -2176,6 +2364,255 @@ fn opencode_patch_paths_require_committed_content_and_separate_approval() {
         config_arg,
     ]));
     denied(reveal(&unsafe_change), "requires approval");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn pi_edit_and_mcp_details_require_independent_grants_and_preserve_local_prompts() {
+    let (Some(plugin_host), Some(adapter)) = (
+        std::env::var_os("AGENTURM_RUNTIME_PLUGIN_HOST"),
+        std::env::var_os("AGENTURM_RUNTIME_PI_ADAPTER"),
+    ) else {
+        eprintln!("skipping Pi private operation proof: set plugin host and Pi adapter paths");
+        return;
+    };
+    let scratch = Scratch::new();
+    let adapter = pin_fixture_adapter(&scratch, &adapter);
+    let source = scratch.0.join("pi-operations.jsonl");
+    let config = scratch.0.join("sources.json");
+    let db = scratch.0.join("history.sqlite");
+    let catalog = scratch.0.join("catalog.json");
+    let plugin_id = "example.rust-pi-harness";
+    let rows = concat!(
+        r#"{"type":"session","id":"pi-op-fixture"}"#,
+        "\n",
+        r#"{"type":"message","id":"turn-user","timestamp":"2026-11-20T12:00:00Z","message":{"role":"user","content":"pi local prompt canary"}}"#,
+        "\n",
+        r#"{"type":"message","id":"assistant-tools","timestamp":"2026-11-20T12:00:01Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_edit|fc_edit","name":"edit","arguments":{"path":"fixture/pi.rs","oldText":"pi old value","newText":"pi new value"}},{"type":"toolCall","id":"call_mcp|ctc_mcp","name":"mcp__fixture__lookup","arguments":{"query":"pi mcp lookup value"}}]}}"#,
+        "\n",
+    );
+    fs::write(&source, rows).unwrap();
+    fs::write(
+        catalog.as_path(),
+        json!({
+            "version": 1,
+            "plugins":[{
+                "plugin_id":plugin_id, "adapter":adapter,
+                "sha256":format!("{:x}", Sha256::digest(fs::read(&adapter).unwrap())),
+                "protocol":1,"features":["source-adapter/1","configured-root/1"],
+                "observation_format":"agenturm-observations/1"}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        config.as_path(),
+        json!({
+            "version":2, "plugin_host":PathBuf::from(plugin_host), "plugin_catalog":catalog,
+            "sources":[{"plugin_id":plugin_id, "source_id":"harness.pi", "source_root":source}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (db_arg, config_arg) = (db.to_str().unwrap(), config.to_str().unwrap());
+    let binding: Value = serde_json::from_str(&checked(run(&[
+        "content",
+        "binding",
+        "--config",
+        config_arg,
+        "--source-id",
+        "harness.pi",
+    ])))
+    .unwrap();
+    assert_eq!(binding["source_id"], "harness.pi");
+    assert_eq!(binding["kind"], "pi.user_text");
+    assert_eq!(binding["source_fingerprint"].as_array().unwrap().len(), 32);
+    assert!(!binding.to_string().contains("pi local prompt canary"));
+    checked(run(&["collect", "--db", db_arg, "--config", config_arg]));
+    let query = checked(run(&["query", "--db", db_arg]));
+    for private in [
+        "pi old value",
+        "pi new value",
+        "fixture/pi.rs",
+        "pi mcp lookup value",
+        "pi local prompt canary",
+    ] {
+        assert!(!query.contains(private), "query leaked {private}");
+    }
+    let history: Value = serde_json::from_str(&query).unwrap();
+    let edit = history["observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["observation"]["kind"] == "file_change")
+        .unwrap()
+        .clone();
+    let mcp = history["observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["observation"]["kind"] == "tool" && row["observation"]["category"] == "mcp")
+        .unwrap()
+        .clone();
+    let preview_operation = |kind: &str, row: &Value| {
+        let revision = row["revision"].to_string();
+        run(&[
+            "content",
+            "preview",
+            "--kind",
+            kind,
+            "--source-id",
+            "harness.pi",
+            "--db",
+            db_arg,
+            "--config",
+            config_arg,
+            "--session-id",
+            "pi-op-fixture",
+            "--turn-id",
+            row["identity"]["turn_id"].as_str().unwrap(),
+            "--event-id",
+            row["event_id"].as_str().unwrap(),
+            "--revision",
+            revision.as_str(),
+            "--operation-id",
+            row["identity"]["operation_id"].as_str().unwrap(),
+        ])
+    };
+    let grant = |kind: &str| {
+        run(&[
+            "content",
+            "grant",
+            "--db",
+            db_arg,
+            "--config",
+            config_arg,
+            "--source-id",
+            "harness.pi",
+            "--kind",
+            kind,
+        ])
+    };
+    let revoke = |kind: &str| {
+        run(&[
+            "content",
+            "revoke",
+            "--db",
+            db_arg,
+            "--source-id",
+            "harness.pi",
+            "--kind",
+            kind,
+        ])
+    };
+    let local_prompt = || {
+        let listed = checked(run(&[
+            "content",
+            "list",
+            "--db",
+            db_arg,
+            "--source-id",
+            "harness.pi",
+            "--config",
+            config_arg,
+            "--session-id",
+            "pi-op-fixture",
+        ]));
+        let references: Value = serde_json::from_str(&listed).unwrap();
+        let rows = references.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        let revealed = checked(run(&[
+            "content",
+            "preview",
+            "--db",
+            db_arg,
+            "--source-id",
+            "harness.pi",
+            "--config",
+            config_arg,
+            "--session-id",
+            "pi-op-fixture",
+            "--event-id",
+            rows[0]["event_id"].as_str().unwrap(),
+            "--revision",
+            &rows[0]["revision"].to_string(),
+        ]));
+        assert_eq!(
+            serde_json::from_str::<String>(&revealed).unwrap(),
+            "pi local prompt canary"
+        );
+    };
+    local_prompt();
+
+    denied(
+        preview_operation("pi.edit_detail", &edit),
+        "requires approval",
+    );
+    denied(
+        preview_operation("pi.mcp_payload", &mcp),
+        "requires approval",
+    );
+    checked(grant("pi.edit_detail"));
+    denied(
+        grant("codex.edit_detail"),
+        "requires its matching pinned harness source",
+    );
+    // Edits and MCP payloads keep separate grants.
+    denied(
+        preview_operation("pi.mcp_payload", &mcp),
+        "requires approval",
+    );
+    let mut wrong = edit.clone();
+    wrong["identity"]["operation_id"] = json!("another-operation");
+    denied(
+        preview_operation("pi.edit_detail", &wrong),
+        "no verified detail",
+    );
+    let mut wrong_turn = edit.clone();
+    wrong_turn["identity"]["turn_id"] = json!("another-turn");
+    denied(
+        preview_operation("pi.edit_detail", &wrong_turn),
+        "no verified detail",
+    );
+    let revealed = checked(preview_operation("pi.edit_detail", &edit));
+    assert_eq!(
+        serde_json::from_str::<Value>(&revealed).unwrap(),
+        json!({
+            "tool":"edit",
+            "path":"fixture/pi.rs",
+            "oldText":"pi old value",
+            "newText":"pi new value",
+        })
+    );
+    assert!(!revealed.contains("pi local prompt canary"));
+    local_prompt();
+    checked(revoke("pi.edit_detail"));
+    denied(
+        preview_operation("pi.edit_detail", &edit),
+        "requires approval",
+    );
+    local_prompt();
+
+    checked(grant("pi.mcp_payload"));
+    let mut wrong = mcp.clone();
+    wrong["identity"]["operation_id"] = json!("another-operation");
+    denied(
+        preview_operation("pi.mcp_payload", &wrong),
+        "no verified payload",
+    );
+    let revealed = checked(preview_operation("pi.mcp_payload", &mcp));
+    assert_eq!(
+        serde_json::from_str::<Value>(&revealed).unwrap(),
+        json!({"arguments":{"query":"pi mcp lookup value"}})
+    );
+    assert!(!revealed.contains("pi local prompt canary"));
+    local_prompt();
+    checked(revoke("pi.mcp_payload"));
+    denied(
+        preview_operation("pi.mcp_payload", &mcp),
+        "requires approval",
+    );
+    local_prompt();
 }
 
 #[test]
@@ -3080,7 +3517,8 @@ fn checked(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn records(output: Output) -> Vec<Value> {
     checked(output)
         .lines()
@@ -3093,7 +3531,25 @@ fn denied(output: Output, expected: &str) {
     assert!(output.stdout.is_empty());
     let errors = String::from_utf8(output.stderr).unwrap();
     assert!(errors.contains(expected), "{errors}");
-    assert!(!errors.contains("fixture-private-value"));
+    for private in [
+        "fixture-private-value",
+        "pi old value",
+        "pi new value",
+        "fixture/pi.rs",
+        "pi mcp lookup value",
+        "pi local prompt canary",
+        "claude mcp private value",
+        "private stdout from fixture",
+        "private environment",
+        "fixture/private-a.rs",
+        "fixture/private-b.rs",
+        "private synthetic prompt",
+    ] {
+        assert!(
+            !errors.contains(private),
+            "denied error leaked {private}: {errors}"
+        );
+    }
 }
 
 static SCRATCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);

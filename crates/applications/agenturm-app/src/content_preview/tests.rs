@@ -63,7 +63,6 @@ impl Fixture {
         .unwrap()
     }
 
-    #[cfg(target_os = "linux")]
     fn scope(&self) -> agenturm_store::ContentGrantScope {
         agenturm_content::bind(
             &super::source_resolver(self),
@@ -91,7 +90,6 @@ impl Drop for Fixture {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn local_prompt_listing_needs_no_grant_even_after_a_prior_revocation() {
     let mut fixture = Fixture::new();
@@ -183,10 +181,7 @@ fn local_prompt_access_proves_exact_committed_bytes_and_scope() {
     })
     .unwrap();
     assert!(!report.has_failures(), "{report:?}");
-    #[cfg(target_os = "linux")]
     let mut store = Store::open_collector(&db).unwrap();
-    #[cfg(not(target_os = "linux"))]
-    let store = Store::open_collector(&db).unwrap();
     let references = fixture.list(Some(&store), "fixture", None);
     assert_eq!(
         references.len(),
@@ -199,7 +194,6 @@ fn local_prompt_access_proves_exact_committed_bytes_and_scope() {
         fixture.list(Some(&store), "fixture", Some("other-worker")),
         vec![]
     );
-    #[cfg(target_os = "linux")]
     let scope = fixture.scope();
     let reference = references
         .iter()
@@ -255,15 +249,11 @@ fn local_prompt_access_proves_exact_committed_bytes_and_scope() {
             .unwrap()
             .contains("API_KEY=fixture-private-value")
     );
-    #[cfg(target_os = "linux")]
-    {
-        store.grant_content(&scope).unwrap();
-        store
-            .revoke_content(scope.source_id(), scope.kind())
-            .unwrap();
-    }
+    store.grant_content(&scope).unwrap();
+    store
+        .revoke_content(scope.source_id(), scope.kind())
+        .unwrap();
     let mut after_revoke = Vec::new();
-    #[cfg(target_os = "linux")]
     store
         .with_user_content_fence(|_| {
             // A write transaction (as well as the process lease) is already held.
@@ -272,11 +262,6 @@ fn local_prompt_access_proves_exact_committed_bytes_and_scope() {
             reveal(&mut after_revoke, None).unwrap();
         })
         .unwrap();
-    #[cfg(not(target_os = "linux"))]
-    {
-        assert_eq!(fixture.list(None, "fixture", None).len(), 2);
-        reveal(&mut after_revoke, None).unwrap();
-    }
     assert!(
         String::from_utf8(after_revoke)
             .unwrap()

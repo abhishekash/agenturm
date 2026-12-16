@@ -618,7 +618,7 @@ impl Store {
 
     /// Checks the held content writer lease against its current database path.
     pub fn verify_content_writer(&self) -> Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.writer_lease.is_none() {
             return Err(StoreError::WriterLease(std::io::Error::other(
                 "Prompt preview requires a writer lease",
@@ -736,7 +736,7 @@ impl Store {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use std::fs;

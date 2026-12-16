@@ -501,7 +501,9 @@ grep -q 'selected revision is unavailable' "$full_state/wrong-owner.err"
 assert_no_private_file "$full_state/wrong-owner.err"
 passed
 
-# No implicit private-operation permission: privileged preview/grant stay denied.
+# No implicit private-operation permission: privileged preview stays denied
+# without its own approval; an explicit source-scoped grant reveals only the
+# exact proven occurrence and revocation denies it again.
 if "${isolated_full[@]}" content preview --kind codex.mcp_payload --db "$full_db" --config "$full_config" \
     --source-id "harness.codex" --session-id "$CODEX_SESSION" --turn-id "$CODEX_TURN" \
     --operation-id "operation-private" --event-id "event-private" --revision 0 \
@@ -510,18 +512,62 @@ if "${isolated_full[@]}" content preview --kind codex.mcp_payload --db "$full_db
     exit 1
 fi
 [[ ! -s "$full_state/private-op.out" ]]
-grep -Eqi 'approval|privileged|available on Linux|requires' "$full_state/private-op.err"
+grep -Eqi 'requires approval|approval for the current source' "$full_state/private-op.err"
 assert_no_private_file "$full_state/private-op.out"
 assert_no_private_file "$full_state/private-op.err"
-if "${isolated_full[@]}" content grant --kind codex.mcp_payload --db "$full_db" --config "$full_config" \
+"${isolated_full[@]}" content grant --kind codex.mcp_payload --db "$full_db" --config "$full_config" \
     --source-id "harness.codex" \
-    > "$full_state/grant.out" 2> "$full_state/grant.err"; then
-    echo "Private operation grant succeeded implicitly on macOS" >&2
-    exit 1
-fi
-[[ ! -s "$full_state/grant.out" ]]
+    > "$full_state/grant.out" 2> "$full_state/grant.err"
+grep -q 'Approved Codex MCP payload preview for this source' "$full_state/grant.out"
 assert_no_private_file "$full_state/grant.out"
 assert_no_private_file "$full_state/grant.err"
+codex_operation_event=$(jq -r '
+  .observations[]
+  | select(.observation.kind == "mcp_call" and .observation.tool == "alpha")
+  | .event_id
+' "$full_state/query.json")
+codex_operation_id=$(jq -r '
+  .observations[]
+  | select(.observation.kind == "mcp_call" and .observation.tool == "alpha")
+  | .identity.operation_id
+' "$full_state/query.json")
+[[ -n "$codex_operation_event" && -n "$codex_operation_id" ]]
+if "${isolated_full[@]}" content preview --kind codex.mcp_payload --db "$full_db" --config "$full_config" \
+    --source-id "harness.codex" --session-id "$CODEX_SESSION" --turn-id "$CODEX_TURN" \
+    --operation-id "operation-private" --event-id "event-private" --revision 0 \
+    > "$full_state/private-op-unverified.out" 2> "$full_state/private-op-unverified.err"; then
+    echo "Private operation preview accepted an unverified occurrence" >&2
+    exit 1
+fi
+[[ ! -s "$full_state/private-op-unverified.out" ]]
+grep -Eqi 'no verified payload' "$full_state/private-op-unverified.err"
+assert_no_private_file "$full_state/private-op-unverified.out"
+assert_no_private_file "$full_state/private-op-unverified.err"
+"${isolated_full[@]}" content preview --kind codex.mcp_payload --db "$full_db" --config "$full_config" \
+    --source-id "harness.codex" --session-id "$CODEX_SESSION" --turn-id "$CODEX_TURN" \
+    --operation-id "$codex_operation_id" --event-id "$codex_operation_event" --revision 0 \
+    > "$full_state/private-op-verified.out" 2> "$full_state/private-op-verified.err"
+jq -e --arg expected "$CODEX_OPERATION_PRIVATE" '
+  . == {"arguments":{"query":$expected},"result":{"content":$expected}}
+' "$full_state/private-op-verified.out" >/dev/null
+assert_no_private_file "$full_state/private-op-verified.err"
+rm -f "$full_state/private-op-verified.out"
+"${isolated_full[@]}" content revoke --kind codex.mcp_payload --db "$full_db" \
+    --source-id "harness.codex" > "$full_state/private-op-revoke.out" 2> "$full_state/private-op-revoke.err"
+grep -q 'Codex MCP payload preview approval is revoked' "$full_state/private-op-revoke.out"
+assert_no_private_file "$full_state/private-op-revoke.out"
+assert_no_private_file "$full_state/private-op-revoke.err"
+if "${isolated_full[@]}" content preview --kind codex.mcp_payload --db "$full_db" --config "$full_config" \
+    --source-id "harness.codex" --session-id "$CODEX_SESSION" --turn-id "$CODEX_TURN" \
+    --operation-id "$codex_operation_id" --event-id "$codex_operation_event" --revision 0 \
+    > "$full_state/private-op-revoked.out" 2> "$full_state/private-op-revoked.err"; then
+    echo "Private operation preview succeeded after revocation" >&2
+    exit 1
+fi
+[[ ! -s "$full_state/private-op-revoked.out" ]]
+grep -Eqi 'requires approval|approval for the current source' "$full_state/private-op-revoked.err"
+assert_no_private_file "$full_state/private-op-revoked.out"
+assert_no_private_file "$full_state/private-op-revoked.err"
 passed
 
 # --- Packaged explicit cockpit: names/project, prompt evidence, mutation refusal ---

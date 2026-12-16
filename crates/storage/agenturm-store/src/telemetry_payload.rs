@@ -274,7 +274,7 @@ impl Store {
 
     pub(super) fn verify_private_text_storage(&self, required: &'static str) -> Result<()> {
         self.verify_write_admission()?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::os::unix::fs::MetadataExt;
 
@@ -286,9 +286,16 @@ impl Store {
                 .map_err(StoreError::WriterLease)?;
             let lock =
                 std::fs::symlink_metadata(lease.lock_path()).map_err(StoreError::WriterLease)?;
+            // `verify_write_admission` has just verified the private sibling
+            // lock against the current effective UID and bound descriptor.
+            // Check both paths again here so private text is only admitted
+            // from an owner-only singly linked database beside that lock.
             if database.is_file()
+                && lock.is_file()
                 && database.mode() & 0o7777 == 0o600
+                && lock.mode() & 0o7777 == 0o600
                 && database.nlink() == 1
+                && lock.nlink() == 1
                 && database.uid() == lock.uid()
             {
                 return Ok(());
@@ -372,7 +379,7 @@ fn valid_hex(value: &str, width: usize) -> bool {
         && value.bytes().any(|byte| byte != b'0')
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use crate::CommitOutcome;
@@ -385,6 +392,59 @@ mod tests {
     const TRACE: &str = "1234567890abcdef1234567890abcdef";
     const SPAN: &str = "1234567890abcdef";
     const OTHER: &str = "abcdef1234567890";
+
+    #[test]
+    fn private_text_storage_requires_a_private_leased_sqlite_history() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let root = scratch("private-storage");
+        let db = root.join("history.sqlite");
+        let store = Store::open_collector(&db).unwrap();
+        store.verify_telemetry_storage().unwrap();
+        let original = std::fs::metadata(&db).unwrap().permissions();
+        assert_eq!(original.mode() & 0o7777, 0o600);
+        assert_eq!(std::fs::metadata(&db).unwrap().nlink(), 1);
+
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            store.verify_telemetry_storage(),
+            Err(StoreError::Invalid(
+                "telemetry text requires a private leased history"
+            ))
+        ));
+        std::fs::set_permissions(&db, original).unwrap();
+        store.verify_telemetry_storage().unwrap();
+
+        let alias = root.join("hardlink.sqlite");
+        std::fs::hard_link(&db, &alias).unwrap();
+        assert!(store.verify_telemetry_storage().is_err());
+        std::fs::remove_file(&alias).unwrap();
+        store.verify_telemetry_storage().unwrap();
+
+        let lock = root.join(".history.sqlite.agenturm-writer.lock");
+        let lock_mode = std::fs::metadata(&lock).unwrap().permissions();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(store.verify_telemetry_storage().is_err());
+        std::fs::set_permissions(&lock, lock_mode).unwrap();
+        store.verify_telemetry_storage().unwrap();
+
+        assert!(matches!(
+            Store::open_read_only(&db)
+                .unwrap()
+                .verify_telemetry_storage(),
+            Err(StoreError::Invalid(
+                "telemetry text requires a private leased history"
+            ))
+        ));
+        assert!(matches!(
+            Store::open(":memory:").unwrap().verify_telemetry_storage(),
+            Err(StoreError::Invalid(
+                "telemetry text requires a private leased history"
+            ))
+        ));
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn exact_replay_never_attaches_or_replaces_private_text() {

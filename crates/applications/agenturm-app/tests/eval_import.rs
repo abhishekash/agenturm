@@ -7,7 +7,7 @@ const SIBLING_ONLY: &str = "22222222222222222222222222222222";
 const PRIMARY: &str = "otlp.primary";
 const SIBLING: &str = "otlp.sibling";
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn failed_finding_requires_its_exact_current_evaluation_and_trace_receipts() {
     use agenturm_kernel::{ExtensionId, ObservationQuery};
