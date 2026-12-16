@@ -65,7 +65,7 @@ jobs:
           for binary in "${bundle[0]}"/bin/*; do
             [[ $(lipo -archs "$binary") == arm64 ]]
             vtool -show-build "$binary" | grep -q 'minos 13.0'
-            codesign --verify --strict --quiet "$binary"
+            codesign --verify --strict "$binary"
           done
           source_commit=$(git rev-parse HEAD)
           export AGENTURM_TESTED_SHA="$source_commit"

@@ -45,10 +45,10 @@ command -v codesign >/dev/null 2>&1 || {
 }
 for binary in "${binaries[@]}"; do
     executable="$bundle/bin/$binary"
-    if ! codesign --verify --strict --quiet "$executable" >/dev/null 2>&1; then
+    if ! codesign --verify --strict "$executable" >/dev/null 2>&1; then
         codesign --force --sign - --timestamp=none "$executable"
     fi
-    codesign --verify --strict --quiet "$executable"
+    codesign --verify --strict "$executable"
 done
 
 install -m 0644 LICENSE "$bundle/LICENSE"
