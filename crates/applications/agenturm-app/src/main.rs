@@ -65,7 +65,7 @@ fn main() -> ExitCode {
                 }
             };
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::RemoteCockpit(options) => {
             if let Err(message) = agenturm_app::execute_remote_cockpit(&options) {
                 eprintln!("cockpit failed: {message}");
@@ -175,7 +175,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::RemoteReview(options) => match agenturm_app::execute_remote_review(&options) {
             Ok(result) => println!("{result}"),
             Err(message) => {

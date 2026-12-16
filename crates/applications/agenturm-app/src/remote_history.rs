@@ -1,34 +1,53 @@
-//! Authenticated loopback access to a dedicated broker reader.
+//! Portable read-only remote history client and Linux broker reader.
 
+#[cfg(target_os = "linux")]
 mod api;
 mod client;
 pub(crate) mod http;
+#[cfg(target_os = "linux")]
 pub(crate) mod legacy;
+#[cfg(target_os = "linux")]
 pub(crate) mod legacy_findings;
+#[cfg(target_os = "linux")]
 pub(crate) mod legacy_investigation;
+#[cfg(target_os = "linux")]
 pub(crate) mod legacy_review;
 
 pub(crate) use client::RemoteStore;
 pub use client::{RemoteHistoryOptions, execute_remote_cockpit};
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 pub(crate) use client::{open_workspace, parse as parse_attach};
 
+#[cfg(target_os = "linux")]
 use crate::WatchSignalRegistrations;
+#[cfg(target_os = "linux")]
 use crate::trace_receiver::ProducerToken;
+#[cfg(target_os = "linux")]
 use agenturm_storage_service::native_read::ReadFailure;
+#[cfg(target_os = "linux")]
 use agenturm_storage_service::{
     NativeClientError, NativeStore, ReaderHistoryReply, ReaderHistoryRequest, logical_read_identity,
 };
+#[cfg(target_os = "linux")]
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use std::io::BufReader;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
 use std::time::Instant;
 
-const VERSION: u8 = 1;
+pub(super) const VERSION: u8 = 1;
+#[cfg(target_os = "linux")]
 const SERVER_USAGE: &str = "agenturm broker serve-history --broker-config <json> --listen <loopback-IP:port> --token-file <path> [--include-host]";
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct ReadServerOptions {
     listen: SocketAddr,
@@ -36,6 +55,7 @@ pub(super) struct ReadServerOptions {
     include_host: bool,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -44,6 +64,7 @@ struct Request {
     request: ReaderHistoryRequest,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
@@ -52,6 +73,7 @@ struct Reply {
     result: Result<ReaderHistoryReply, ReadFailure>,
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn parse_server(args: &[String]) -> Result<ReadServerOptions, String> {
     let mut args = args.to_vec();
     let include_host = if let Some(index) = args.iter().position(|arg| arg == "--include-host") {
@@ -114,6 +136,7 @@ fn loopback_address(value: &str, allow_ephemeral: bool) -> Result<SocketAddr, St
         .ok_or_else(|| "History read transport requires a literal loopback IP and port".to_owned())
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn execute_server(
     options: &ReadServerOptions,
     store: NativeStore,
@@ -156,6 +179,7 @@ pub(super) fn execute_server(
     )
 }
 
+#[cfg(target_os = "linux")]
 fn serve(
     listener: TcpListener,
     stop: &AtomicBool,
@@ -179,6 +203,7 @@ fn serve(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn handle(
     stream: &TcpStream,
     token: &ProducerToken,
@@ -288,6 +313,7 @@ fn handle(
     let _ = http::write(stream, Instant::now() + http::IO_BUDGET, &head, &bytes);
 }
 
+#[cfg(target_os = "linux")]
 fn bound_read(
     frame: Request,
     binding: &str,
@@ -308,7 +334,70 @@ fn bound_read(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
+mod broker_compatibility_tests {
+    use super::*;
+    use crate::HistoryReader;
+    use agenturm_store::SessionQuery;
+    use std::os::unix::fs::PermissionsExt;
+
+    // The portable client protocol and the Linux broker's storage-service
+    // request/reply types must stay on the same v1 wire contract.
+    #[test]
+    fn portable_client_frames_are_accepted_by_the_linux_broker_reader() {
+        let root = std::env::temp_dir().join(format!(
+            "agenturm-broker-wire-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let token_path = root.join("token");
+        std::fs::write(&token_path, "1".repeat(64)).unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let token = ProducerToken::from_file(&token_path).unwrap();
+        let identity = "a".repeat(32);
+        let binding = format!("{identity}:{}", "b".repeat(32));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_identity = identity.clone();
+        let server_binding = binding.clone();
+        let server = std::thread::spawn(move || {
+            let read = |request| match request {
+                ReaderHistoryRequest::Identity => {
+                    Ok(ReaderHistoryReply::Identity(server_identity.clone()))
+                }
+                ReaderHistoryRequest::Sessions { .. } => {
+                    Ok(ReaderHistoryReply::Sessions(Default::default()))
+                }
+                _ => Err(ReadFailure::InvalidRequest),
+            };
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                handle(&stream, &token, &server_binding, false, &read);
+            }
+        });
+        let options = parse_attach(&[
+            "--endpoint".into(),
+            format!("http://{address}"),
+            "--token-file".into(),
+            token_path.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let store = crate::remote_history::RemoteStore::open(&options).unwrap();
+        assert_eq!(store.read_binding(), binding);
+        assert_eq!(store.workspace_history_identity(), Some(identity));
+        let page = HistoryReader::query_sessions(&store, &SessionQuery::latest(2)).unwrap();
+        assert!(page.sessions.is_empty());
+        server.join().unwrap();
+        std::fs::remove_file(token_path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod http_api_tests {
     use super::*;
     use std::io::{Read, Write};
