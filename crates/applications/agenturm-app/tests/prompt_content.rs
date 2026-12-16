@@ -3096,28 +3096,87 @@ fn denied(output: Output, expected: &str) {
     assert!(!errors.contains("fixture-private-value"));
 }
 
+static SCRATCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "agenturm-pi-preview-{}-{unique}",
-            std::process::id()
-        ));
-        fs::create_dir(&path).unwrap();
-        // macOS temp paths arrive through the /var symlink alias; the
-        // production source opener correctly refuses symlink components.
-        // Keep the fixture root canonical so its files open through no-follow.
-        Self(fs::canonicalize(&path).expect("canonicalize scratch root"))
+        let pid = std::process::id();
+        loop {
+            let sequence = SCRATCH_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("agenturm-pi-preview-{pid}-{sequence}"));
+            match fs::create_dir(&path) {
+                Ok(()) => {
+                    // macOS temp paths arrive through the /var symlink alias; the
+                    // production source opener correctly refuses symlink components.
+                    // Keep the fixture root canonical so its files open through no-follow.
+                    return Self(fs::canonicalize(&path).expect("canonicalize scratch root"));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    panic!("create scratch root {}: {error}", path.display());
+                }
+            }
+        }
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn scratch_directories_are_unique_across_concurrent_threads() {
+    use std::sync::{Arc, Barrier};
+
+    const THREADS: usize = 16;
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let handles: Vec<_> = (0..THREADS)
+        .map(|index| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let scratch = Scratch::new();
+                let path = scratch.0.clone();
+                assert!(path.is_dir(), "scratch root must exist: {}", path.display());
+                assert_eq!(
+                    path,
+                    fs::canonicalize(&path).unwrap(),
+                    "scratch root must be canonical"
+                );
+                fs::write(path.join("owner"), format!("thread-{index}")).unwrap();
+                (scratch, path, index)
+            })
+        })
+        .collect();
+    let allocations: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("scratch thread"))
+        .collect();
+    let unique: std::collections::HashSet<_> = allocations
+        .iter()
+        .map(|(_, path, _)| path.clone())
+        .collect();
+    assert_eq!(unique.len(), THREADS);
+    for (_, path, index) in &allocations {
+        assert_eq!(
+            fs::read_to_string(path.join("owner")).unwrap(),
+            format!("thread-{index}")
+        );
+    }
+    let paths: Vec<PathBuf> = allocations
+        .iter()
+        .map(|(_, path, _)| path.clone())
+        .collect();
+    drop(allocations);
+    for path in paths {
+        assert!(
+            !path.exists(),
+            "scratch root must be removed on drop: {}",
+            path.display()
+        );
     }
 }
