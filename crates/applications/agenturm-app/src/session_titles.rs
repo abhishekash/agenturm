@@ -354,18 +354,30 @@ fn task_titles(
     keys: &BTreeSet<SessionKey>,
     tasks: Vec<(ExtensionId, String, String)>,
 ) -> BTreeMap<SessionKey, String> {
+    let mut by_session = BTreeMap::<(&ExtensionId, &str), Vec<&SessionKey>>::new();
+    for key in keys {
+        by_session
+            .entry((&key.source, key.session_id.as_str()))
+            .or_default()
+            .push(key);
+    }
     let mut titles = BTreeMap::new();
     for (source, session, title) in tasks {
-        let key = SessionKey::new(source, session, None);
-        if let Some(title) = safe_title(&title).filter(|_| keys.contains(&key)) {
+        let Some(title) = safe_title(&title) else {
+            continue;
+        };
+        let Some(page_keys) = by_session.get(&(&source, session.as_str())) else {
+            continue;
+        };
+        for key in page_keys {
             titles
-                .entry(key)
+                .entry((*key).clone())
                 .and_modify(|prior: &mut Option<String>| {
                     if prior.as_ref() != Some(&title) {
                         *prior = None;
                     }
                 })
-                .or_insert(Some(title));
+                .or_insert_with(|| Some(title.clone()));
         }
     }
     titles
@@ -888,6 +900,14 @@ mod tests {
         assert_eq!(
             titles,
             BTreeMap::from([(selected(&codex), "Verify retry logic".into())])
+        );
+        let worker_key = SessionKey::new(codex.clone(), "same-session", Some("child".into()));
+        assert_eq!(
+            task_titles(
+                &BTreeSet::from([worker_key.clone()]),
+                vec![(codex.clone(), "same-session".into(), "Changelog".into())]
+            ),
+            BTreeMap::from([(worker_key, "Changelog".into())])
         );
         assert!(
             task_titles(

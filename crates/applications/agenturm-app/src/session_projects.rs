@@ -30,16 +30,26 @@ fn projects(
 ) -> BTreeMap<SessionKey, String> {
     let mut values = BTreeMap::<_, Option<String>>::new();
     for (anchor, root) in roots {
-        let key = SessionKey::new(anchor.harness_id, anchor.session_id, anchor.worker_id);
-        if keys.contains(&key) {
+        let matching: Vec<&SessionKey> = keys
+            .iter()
+            .filter(|key| {
+                key.source == anchor.harness_id
+                    && key.session_id == anchor.session_id
+                    && anchor
+                        .worker_id
+                        .as_deref()
+                        .is_none_or(|worker| key.worker_id.as_deref() == Some(worker))
+            })
+            .collect();
+        for key in matching {
             values
-                .entry(key)
+                .entry(key.clone())
                 .and_modify(|prior| {
                     if *prior != root {
                         *prior = None;
                     }
                 })
-                .or_insert(root);
+                .or_insert_with(|| root.clone());
         }
     }
     values
@@ -128,8 +138,26 @@ mod tests {
                     Some("/work/session".into()),
                 )]
             ),
-            BTreeMap::from([(session.clone(), "/work/session".into())]),
-            "a session anchor never labels a worker owner"
+            BTreeMap::from([
+                (session.clone(), "/work/session".into()),
+                (worker.clone(), "/work/session".into()),
+            ]),
+            "a session-level anchor resolves its exact session row even when the current lifecycle carries a delegated worker"
+        );
+        assert_eq!(
+            projects(
+                &keys,
+                vec![(
+                    WorkspaceAnchor {
+                        harness_id: ExtensionId::parse("harness.codex").unwrap(),
+                        session_id: "shared".into(),
+                        worker_id: Some("other".into()),
+                        turn_id: Some("turn".into()),
+                    },
+                    Some("/work/other".into()),
+                )]
+            ),
+            BTreeMap::new()
         );
         assert_eq!(
             projects(
@@ -139,10 +167,10 @@ mod tests {
                         WorkspaceAnchor {
                             harness_id: ExtensionId::parse("harness.codex").unwrap(),
                             session_id: "shared".into(),
-                            worker_id: Some("other".into()),
+                            worker_id: Some("child".into()),
                             turn_id: Some("turn".into()),
                         },
-                        Some("/work/other".into()),
+                        Some("/work/child".into()),
                     ),
                     (
                         WorkspaceAnchor {
@@ -155,7 +183,8 @@ mod tests {
                     ),
                 ]
             ),
-            BTreeMap::from([(session, "/work/session".into())])
+            BTreeMap::from([(session, "/work/session".into())]),
+            "a session anchor and a different worker anchor do not conflict on each other's owner"
         );
     }
 }
