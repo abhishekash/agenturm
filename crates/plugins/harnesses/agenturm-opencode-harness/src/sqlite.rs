@@ -152,8 +152,10 @@ fn prompt_digest(event: &str, turn: &str, rowid: i64, seq: i64, updated: i64, ra
 fn file_mark(path: &Path, max_bytes: u64) -> Result<String> {
     use std::os::unix::fs::MetadataExt;
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() {
-        return Err(invalid("OpenCode source is not a regular file"));
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(invalid(
+            "OpenCode source is not a singly linked regular file",
+        ));
     }
     if metadata.len() > max_bytes {
         return Err(invalid("OpenCode source file ceiling exceeded"));
