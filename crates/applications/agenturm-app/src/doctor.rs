@@ -342,30 +342,35 @@ fn binary_check(executable: &Path) -> DoctorCheck {
     }
 }
 
+fn prompt_history_capability(supported: bool) -> DoctorCheck {
+    if supported {
+        check(
+            "capability.prompt_history",
+            DoctorStatus::Available,
+            "verified local prompt history is compiled for this platform",
+            None,
+            false,
+        )
+    } else {
+        check(
+            "capability.prompt_history",
+            DoctorStatus::Unsupported,
+            "verified local prompt history is not compiled for this platform",
+            Some(
+                "Install a build that provides portable verified prompt history for this platform.",
+            ),
+            false,
+        )
+    }
+}
+
 fn capability_checks() -> Vec<DoctorCheck> {
     // These predicates mirror the compile-time gates in the linked
     // application modules rather than claiming a static capability table.
     let linux = cfg!(target_os = "linux");
+    let prompt_history = cfg!(any(target_os = "linux", target_os = "macos"));
     vec![
-        if linux {
-            check(
-                "capability.prompt_history",
-                DoctorStatus::Available,
-                "verified local prompt history is compiled for this platform",
-                None,
-                false,
-            )
-        } else {
-            check(
-                "capability.prompt_history",
-                DoctorStatus::Unsupported,
-                "verified local prompt history is not compiled for this platform",
-                Some(
-                    "Install a build that provides portable verified prompt history for this platform.",
-                ),
-                false,
-            )
-        },
+        prompt_history_capability(prompt_history),
         if linux {
             check(
                 "capability.native_names",
@@ -2722,6 +2727,43 @@ mod tests {
         );
         assert_eq!(report.exit_code, 1);
         assert_eq!(before, directory_inventory(&scratch.0));
+    }
+
+    #[test]
+    fn prompt_history_capability_matches_supported_platforms_and_keeps_unsupported_message() {
+        let supported = prompt_history_capability(true);
+        assert_eq!(supported.id, "capability.prompt_history");
+        assert_eq!(supported.status, DoctorStatus::Available);
+        assert_eq!(
+            supported.detail,
+            "verified local prompt history is compiled for this platform"
+        );
+        assert!(supported.action.is_none());
+        assert!(!supported.blocking);
+
+        let unsupported = prompt_history_capability(false);
+        assert_eq!(unsupported.id, "capability.prompt_history");
+        assert_eq!(unsupported.status, DoctorStatus::Unsupported);
+        assert_eq!(
+            unsupported.detail,
+            "verified local prompt history is not compiled for this platform"
+        );
+        assert!(
+            unsupported
+                .action
+                .as_deref()
+                .is_some_and(|action| action.contains("portable verified prompt history"))
+        );
+        assert!(!unsupported.blocking);
+
+        let checks = capability_checks();
+        let current = checks
+            .iter()
+            .find(|check| check.id == "capability.prompt_history")
+            .unwrap();
+        let expected =
+            prompt_history_capability(cfg!(any(target_os = "linux", target_os = "macos")));
+        assert_eq!(current, &expected);
     }
 
     #[test]

@@ -165,6 +165,22 @@ fn built_doctor_good_fixture_human_json_stable_and_read_only() {
             .unwrap_or_else(|| panic!("missing {id}"))
     };
     assert_eq!(check("source.synthetic")["status"], "available");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert_eq!(check("capability.prompt_history")["status"], "available");
+        assert_eq!(
+            check("capability.prompt_history")["detail"],
+            "verified local prompt history is compiled for this platform"
+        );
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        assert_eq!(check("capability.prompt_history")["status"], "unsupported");
+        assert_eq!(
+            check("capability.prompt_history")["detail"],
+            "verified local prompt history is not compiled for this platform"
+        );
+    }
     assert_eq!(check("history_store")["status"], "available");
     assert_eq!(check("history_sessions")["status"], "available");
     assert!(
