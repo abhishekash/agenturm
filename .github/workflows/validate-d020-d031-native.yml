@@ -73,7 +73,7 @@ jobs:
       - name: D-020 real launchd disposable user lifecycle and plutil lint
         shell: bash
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           workspace="$GITHUB_WORKSPACE"
           bin="$workspace/target/debug/agenturm"
           host="$workspace/target/debug/agenturm-plugin-host"
@@ -123,6 +123,23 @@ jobs:
             rm -rf "$root" "$home"
           }
           trap cleanup EXIT
+          diagnose() {
+            local status=$?
+            echo "::error::lifecycle assertion failed with status $status" >&2
+            for f in "$root/status.txt" "$root/launchctl.txt" "$root/after-status.txt"; do
+              if [[ -e $f ]]; then
+                echo "=== $f ===" >&2
+                cat "$f" >&2
+              fi
+            done
+            if [[ -e $unrelated ]]; then echo "unrelated=$(cat "$unrelated")" >&2; fi
+            if [[ -e $db ]]; then echo "db_mode=$(stat -f '%Lp' "$db")" >&2; fi
+            if [[ -e $plist ]]; then echo "plist_exists=yes" >&2; else echo "plist_exists=no" >&2; fi
+            echo "=== launchctl print after failure ===" >&2
+            launchctl print "$domain/com.agenturm.collector" >&2 || true
+            exit "$status"
+          }
+          trap diagnose ERR
           launchctl print "$domain" >/dev/null
           echo "Graphical domain available: $domain"
           wait_loaded() {
