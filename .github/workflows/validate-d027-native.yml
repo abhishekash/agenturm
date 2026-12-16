@@ -1,0 +1,48 @@
+name: D-027 macOS native qualification
+
+on:
+  push:
+    branches: [ci/d027-native-03cd0adf]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          [[ $(git diff --name-only 03cd0adff14513022fbc4b8599711cf8abda0bbc HEAD) == '.github/workflows/validate-d027-native.yml' ]]
+          git merge-base --is-ancestor 03cd0adff14513022fbc4b8599711cf8abda0bbc HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: D-027 native new-window suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_suite() {
+            local label=$1
+            shift
+            local log="$RUNNER_TEMP/$label.log"
+            if ! CARGO_BUILD_JOBS=1 cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            cat "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          run_suite d027-lib -p agenturm-app --lib new_window
+          run_suite d027-integration -p agenturm-app --test new_window
