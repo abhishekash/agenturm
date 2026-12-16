@@ -1385,6 +1385,12 @@ mod tests {
         let scratch = Scratch::new("idle");
         let root = scratch.path().join("empty");
         fs::create_dir_all(&root).unwrap();
+        // Let the test's own directory creation settle before starting the
+        // stream. macOS FSEvents can assign the just-created root an event ID
+        // after FSEventStreamCreate(sinceNow), replaying ItemCreated|ItemIsDir
+        // for this setup step as a spurious hint.
+        #[cfg(target_os = "macos")]
+        thread::sleep(Duration::from_millis(250));
         let config = WatchConfig {
             coalesce: Duration::from_millis(20),
             fallback_interval: Duration::from_secs(3_600),
