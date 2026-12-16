@@ -1283,7 +1283,9 @@ impl Scratch {
             std::process::id()
         ));
         std::fs::create_dir(&path).unwrap();
-        Self(path)
+        // Resolve macOS /var -> /private/var once so path assertions match
+        // the canonical paths returned by the library and CLI.
+        Self(std::fs::canonicalize(&path).unwrap())
     }
 }
 
