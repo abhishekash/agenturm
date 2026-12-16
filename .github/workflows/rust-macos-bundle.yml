@@ -5,6 +5,8 @@ on:
   push:
     branches: [main]
     tags: ["rust-v*"]
+  release:
+    types: [published]
   workflow_dispatch:
 
 concurrency:
@@ -15,8 +17,21 @@ permissions:
   contents: read
 
 jobs:
+  release-packaging-checks:
+    name: Verify release packaging and Homebrew tap staging
+    if: github.event_name != 'release'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run release packaging and tap staging fixture checks
+        shell: bash
+        run: bash scripts/verify-rust-macos-release.sh
+
   candidate:
     name: Build native Apple Silicon candidate
+    if: github.event_name != 'release'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,6 +48,14 @@ jobs:
           scripts/build-rust-macos-bundle.sh "$RUNNER_TEMP/agenturm-macos-bundle"
           archive=("$RUNNER_TEMP"/agenturm-macos-bundle/agenturm-*-macos-aarch64.tar.gz)
           [[ ${#archive[@]} -eq 1 ]]
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            [[ $GITHUB_REF_NAME =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            expected="agenturm-${GITHUB_REF_NAME#rust-v}-macos-aarch64.tar.gz"
+            if [[ ${archive[0]##*/} != "$expected" ]]; then
+              echo "Rust tag $GITHUB_REF_NAME does not match ${archive[0]##*/}" >&2
+              exit 1
+            fi
+          fi
           (cd "$(dirname "${archive[0]}")" && shasum -a 256 --check "$(basename "${archive[0]}").sha256")
           mkdir "$RUNNER_TEMP/unpacked"
           tar -xzf "${archive[0]}" -C "$RUNNER_TEMP/unpacked"
@@ -42,6 +65,7 @@ jobs:
           for binary in "${bundle[0]}"/bin/*; do
             [[ $(lipo -archs "$binary") == arm64 ]]
             vtool -show-build "$binary" | grep -q 'minos 13.0'
+            codesign --verify --strict --quiet "$binary"
           done
           source_commit=$(git rev-parse HEAD)
           export AGENTURM_TESTED_SHA="$source_commit"
@@ -76,7 +100,7 @@ jobs:
 
   publish-macos:
     name: Attach qualified macOS Apple Silicon release archive
-    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/rust-v')
+    if: github.event_name != 'release' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/rust-v')
     needs: candidate
     runs-on: ubuntu-24.04
     permissions:
@@ -94,6 +118,7 @@ jobs:
         run: |
           set -euo pipefail
           cd release
+          [[ $GITHUB_REF_NAME =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           asset="agenturm-${GITHUB_REF_NAME#rust-v}-macos-aarch64.tar.gz"
           [[ -f $asset && -f $asset.sha256 && -f source-commit.txt ]]
           sha256sum --check "$asset.sha256"
@@ -124,3 +149,98 @@ jobs:
               gh release upload "$GITHUB_REF_NAME" "$file"
             fi
           done
+          for file in "$asset" "$asset.sha256"; do
+            digest="sha256:$(sha256sum -- "$file" | cut -d ' ' -f 1)"
+            published=$(gh release view "$GITHUB_REF_NAME" --json assets \
+              --jq ".assets[] | select(.name == \"$file\") | .digest")
+            [[ $published == "$digest" ]] || {
+              echo "Published release asset digest mismatch: $file" >&2
+              exit 1
+            }
+          done
+
+  update-homebrew-tap:
+    name: Verify published assets and update abhishekash Homebrew tap
+    if: >-
+      github.event_name == 'release' &&
+      github.event.action == 'published' &&
+      github.event.release.draft == false &&
+      github.event.release.prerelease == false &&
+      startsWith(github.event.release.tag_name, 'rust-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate authorized published release and tap token
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ $RELEASE_TAG =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $(gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" --jq '(.draft == false and .prerelease == false)') == true ]]
+          tag_commit=$(gh api "repos/$GH_REPO/commits/refs/tags/$RELEASE_TAG" --jq .sha)
+          [[ $tag_commit =~ ^[0-9a-f]{40}$ ]]
+          [[ -n ${HOMEBREW_TAP_TOKEN:-} ]] || {
+            echo 'HOMEBREW_TAP_TOKEN secret is required to update abhishekash/homebrew-tap' >&2
+            exit 1
+          }
+      - name: Download exact published release archives and sidecars
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          version=${RELEASE_TAG#rust-v}
+          mkdir -p release
+          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json assets > release-assets.json
+          for target in macos-aarch64 linux-x86_64 linux-aarch64; do
+            for suffix in .tar.gz .tar.gz.sha256; do
+              asset="agenturm-$version-$target$suffix"
+              url="https://github.com/abhishekash/agenturm/releases/download/$RELEASE_TAG/$asset"
+              curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+                --retry 5 --retry-delay 2 --retry-all-errors \
+                --output "release/$asset" "$url"
+            done
+          done
+      - name: Verify release assets and update tap formula only when changed
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          version=${RELEASE_TAG#rust-v}
+          export GH_TOKEN="$HOMEBREW_TAP_TOKEN"
+          tap="$RUNNER_TEMP/homebrew-tap"
+          rm -rf "$tap"
+          git -c credential.helper= -c credential.helper='!gh auth git-credential' \
+            clone --depth 1 --branch main https://github.com/abhishekash/homebrew-tap.git "$tap"
+          python3 scripts/stage-agenturm-homebrew-formula.py \
+            --version "$version" \
+            --release-dir release \
+            --release-assets release-assets.json \
+            --tap-dir "$tap"
+          status=$(git -C "$tap" status --porcelain)
+          if [[ -z $status ]]; then
+            echo "Homebrew tap formula is already current for $version"
+            exit 0
+          fi
+          [[ $status == ' M Formula/agenturm.rb' || $status == '?? Formula/agenturm.rb' ]] || {
+            echo 'Tap update touched unexpected files or left no formula change' >&2
+            printf '%s\n' "$status" >&2
+            exit 1
+          }
+          git -C "$tap" config user.name 'github-actions[bot]'
+          git -C "$tap" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git -C "$tap" add Formula/agenturm.rb
+          git -C "$tap" commit -m "Update Agenturm to $version"
+          git -C "$tap" -c credential.helper= -c credential.helper='!gh auth git-credential' \
+            push origin HEAD:main
