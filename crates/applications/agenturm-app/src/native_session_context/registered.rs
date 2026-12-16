@@ -1,22 +1,41 @@
 //! Composition and delivery of configured native label formats. No format parsing here.
-use super::{
-    AuthorizedSource, ExtensionId, Metadata, NativeContext, PathBuf, SessionKey, SessionPage,
-    Store, label, open_member, safe_display, same_stamp, workspace,
-};
-use agenturm_roster_api::{LabelRead, Labels, Reader, Registration};
-use std::collections::BTreeMap;
+//!
+//! Registration seam for the D-009 provider tickets (D-010 composes):
+//! each harness crate exports one `SESSION_ROSTER: Registration` from its
+//! library root — `reader.format` is the packaged roster format id,
+//! `reader.default_plugin` is the packaged plugin id, `witnessed` is set
+//! only when the reader needs admitted-owner attestation, and
+//! `companions_current` is set only by readers whose companion files (e.g.
+//! a SQLite WAL) are revalidated at delivery instead of a frozen stamp.
+//! D-010 composes a new reader by adding one named const below plus one
+//! `READERS` entry; D-009 owners need no other change in this directory.
+//! Until a provider is composed here, its sources receive no registered
+//! enrichment (the Linux Codex/Claude candidate paths are unaffected).
 
-const READERS: &[Registration] = &[
-    Registration {
-        reader: agenturm_pi_harness::SESSION_LABELS,
-        witnessed: None,
-    },
-    agenturm_opencode_harness::SESSION_ROSTER,
-];
+use super::shared::{label, safe_display, workspace};
+use super::{NativeContext, SessionKey};
+use crate::discovery::AuthorizedSource;
+use agenturm_kernel::ExtensionId;
+use agenturm_roster_api::{LabelRead, Labels, Reader, Registration};
+use agenturm_store::{FileIdentity, RegularFile, SessionPage, Store};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+/// Pi session-info labels (`pi-session-info/1`).
+pub(super) const PI_REGISTRATION: Registration = Registration {
+    reader: agenturm_pi_harness::SESSION_LABELS,
+    witnessed: None,
+};
+
+/// OpenCode session_v2 labels (`opencode-session-v2/1`), witnessed against
+/// admitted history and revalidated against the database/WAL epoch.
+pub(super) const OPENCODE_REGISTRATION: Registration = agenturm_opencode_harness::SESSION_ROSTER;
+
+const READERS: &[&Registration] = &[&PI_REGISTRATION, &OPENCODE_REGISTRATION];
 const BUDGET_PER_FORMAT: u64 = 32 * 1024 * 1024;
 
 pub(super) fn reader(plugin: &str, format: Option<&str>) -> Option<&'static Registration> {
-    READERS.iter().find(|r| {
+    READERS.iter().copied().find(|r| {
         format.map_or(r.reader.default_plugin == plugin, |id| {
             r.reader.format == id
         })
@@ -27,7 +46,7 @@ pub(super) struct Group {
     source: ExtensionId,
     path: PathBuf,
     cursor: String,
-    stamp: Metadata,
+    identity: FileIdentity,
     reader: &'static Reader,
     labels: Labels,
 }
@@ -65,11 +84,11 @@ pub(super) fn collect(
             let source_id = ExtensionId::parse(&source.source_id).ok()?;
             let sessions = owners.get(source.source_id.as_str())?;
             let cursor = store.source_cursor(&source.source_id).ok()??;
-            let mut file = open_member(&source.source_root)?;
-            let stamp = file.metadata().ok()?;
+            let mut regular = RegularFile::open_no_follow(&source.source_root).ok()?;
+            let identity = regular.identity();
             let request = LabelRead {
                 path: &source.source_root,
-                file: &mut file,
+                file: regular.file_mut(),
                 cursor: &cursor,
                 owners: sessions,
                 byte_budget: budgets.entry(reader.format).or_insert(BUDGET_PER_FORMAT),
@@ -101,9 +120,10 @@ pub(super) fn collect(
             labels.retain(|id, _| sessions.contains_key(id));
             // Providers with a current-file checker (the live SQLite roster)
             // validate the same database epoch at delivery instead of freezing
-            // the file stamp, which changes on every native write.
+            // the file stamp, which changes on every native write. All other
+            // readers must leave the exact opened file unchanged.
             if labels.is_empty()
-                || (registration.reader.companions_current.is_none() && !same_stamp(&file, &stamp))
+                || (registration.reader.companions_current.is_none() && !regular.is_unchanged())
             {
                 return None;
             }
@@ -111,7 +131,7 @@ pub(super) fn collect(
                 source: source_id,
                 path: source.source_root.clone(),
                 cursor,
-                stamp,
+                identity,
                 reader,
                 labels,
             })
@@ -135,7 +155,8 @@ impl Group {
         }
         if self.reader.companions_current.is_none()
             && (stored.as_deref() != Some(&self.cursor)
-                || !open_member(&self.path).is_some_and(|f| same_stamp(&f, &self.stamp)))
+                || !RegularFile::open_no_follow(&self.path)
+                    .is_ok_and(|fresh| self.identity.matches(fresh.file())))
         {
             return;
         }

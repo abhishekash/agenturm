@@ -1,7 +1,9 @@
 //! Native roster context remains separate from durable observation identities.
 
-#[cfg(target_os = "linux")]
-mod linux;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod registered;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod shared;
 
 use agenturm_kernel::ExtensionId;
 use agenturm_store::{SessionPage, Store};
@@ -34,10 +36,12 @@ pub(super) fn load(
     page: &SessionPage,
     authority: Option<&SourceAuthority>,
 ) -> BTreeMap<SessionKey, NativeContext> {
-    #[cfg(target_os = "linux")]
-    return linux::load(store, history, page, authority);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return shared::load(store, history, page, authority);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
+        // Unsupported platform: native enrichment is explicitly absent.
+        // Missing context is optional and never hides a roster row.
         let _ = (store, history, page, authority);
         BTreeMap::new()
     }
