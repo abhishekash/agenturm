@@ -1,0 +1,202 @@
+name: D-033 native Homebrew and release qualification
+
+on:
+  push:
+    branches: [ci/d033-native-ef1e451d]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_FROM_API: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+      HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          brew --version
+          [[ $(git diff --name-only ef1e451d97d0ab507f616f22c8642e107fef4780 HEAD) == '.github/workflows/validate-d033-native.yml' ]]
+          git merge-base --is-ancestor ef1e451d97d0ab507f616f22c8642e107fef4780 HEAD
+          git rev-parse HEAD
+      - name: Download and verify published 0.3.29 release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=0.3.29
+          release_dir="$RUNNER_TEMP/release"
+          mkdir -p "$release_dir"
+          gh release view "rust-v$version" --repo abhishekash/agenturm --json assets > "$RUNNER_TEMP/release-assets.json"
+          for target in macos-aarch64 linux-x86_64 linux-aarch64; do
+            for suffix in .tar.gz .tar.gz.sha256; do
+              asset="agenturm-$version-$target$suffix"
+              url="https://github.com/abhishekash/agenturm/releases/download/rust-v$version/$asset"
+              curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+                --retry 5 --retry-delay 2 --retry-all-errors \
+                --output "$release_dir/$asset" "$url"
+            done
+            (cd "$release_dir" && shasum -a 256 --check "agenturm-$version-$target.tar.gz.sha256")
+          done
+          ls -l "$release_dir"
+      - name: Verify native candidate and installer from published archive
+        shell: bash
+        env:
+          AGENTURM_TESTED_SHA: ${{ github.sha }}
+          AGENTURM_RUNNER_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          AGENTURM_MACOS_QUALIFICATION_OUTPUT: ${{ runner.temp }}/macos-qualification.txt
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/release/agenturm-0.3.29-macos-aarch64.tar.gz"
+          scripts/verify-rust-macos-candidate.sh "$archive"
+          scripts/verify-rust-macos-install.sh "$archive"
+      - name: Verify isolated tap clone and stage verified formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          tap="$RUNNER_TEMP/homebrew-tap"
+          previous="$RUNNER_TEMP/previous-agenturm.rb"
+          rm -rf "$tap"
+          git clone --depth 1 --branch main https://github.com/abhishekash/homebrew-tap.git "$tap"
+          cp "$tap/Formula/agenturm.rb" "$previous"
+          grep -Fq 'version "0.3.19"' "$previous"
+          status=$(python3 scripts/stage-agenturm-homebrew-formula.py \
+            --version 0.3.29 \
+            --release-dir "$RUNNER_TEMP/release" \
+            --release-assets "$RUNNER_TEMP/release-assets.json" \
+            --tap-dir "$tap")
+          [[ $status == 'updated 0.3.19 -> 0.3.29' ]]
+          git -C "$tap" status --porcelain | grep -Fx ' M Formula/agenturm.rb'
+          grep -Fq 'version "0.3.29"' "$tap/Formula/agenturm.rb"
+          rerun=$(python3 scripts/stage-agenturm-homebrew-formula.py \
+            --version 0.3.29 \
+            --release-dir "$RUNNER_TEMP/release" \
+            --release-assets "$RUNNER_TEMP/release-assets.json" \
+            --tap-dir "$tap")
+          [[ $rerun == 'unchanged 0.3.29' ]]
+          tap_link="$(brew --repository)/Library/Taps/abhishekash/homebrew-tap"
+          brew untap abhishekash/tap >/dev/null 2>&1 || true
+          rm -rf "$tap_link"
+          mkdir -p "$(dirname "$tap_link")"
+          ln -s "$tap" "$tap_link"
+          echo "Staged 0.3.29 formula and linked isolated tap at $tap_link"
+      - name: Exercise fresh Homebrew install, audit, test, and uninstall
+        shell: bash
+        run: |
+          set -euo pipefail
+          tap="$RUNNER_TEMP/homebrew-tap"
+          prefix=$(brew --prefix)
+          brew style "$tap/Formula/agenturm.rb"
+          brew audit --strict --new --online --formula abhishekash/tap/agenturm
+          brew install abhishekash/tap/agenturm
+          [[ $(agenturm --version) == 'agenturm 0.3.29' ]]
+          brew test --verbose abhishekash/tap/agenturm
+          [[ -f "$prefix/libexec/agenturm/agenturm-plugins.json" ]]
+          ruby -rjson -e 'c=JSON.parse(File.read(ARGV[0])); abort "bad catalog" unless c["version"]==1 && c["plugins"].length==5' \
+            "$prefix/libexec/agenturm/agenturm-plugins.json"
+          for adapter in codex pi claude kiro opencode; do
+            test -x "$prefix/libexec/agenturm/bin/agenturm-$adapter-harness"
+          done
+          history="$HOME/Library/Application Support/Agenturm/Rust/history.sqlite"
+          mkdir -p "$(dirname "$history")"
+          printf 'fresh-install-history-retained\n' > "$history"
+          config="$HOME/.config/agenturm/config.toml"
+          mkdir -p "$(dirname "$config")"
+          printf 'fresh-install-config-retained\n' > "$config"
+          before=$(shasum -a 256 "$history" "$config")
+          [[ $(brew list --versions agenturm) == 'agenturm 0.3.29' ]]
+          brew uninstall abhishekash/tap/agenturm
+          [[ $(shasum -a 256 "$history" "$config") == "$before" ]]
+          echo "Fresh Homebrew install, style/audit, test, adapters and history retention passed"
+      - name: Exercise previous formula install and verified upgrade
+        shell: bash
+        run: |
+          set -euo pipefail
+          tap="$RUNNER_TEMP/homebrew-tap"
+          previous="$RUNNER_TEMP/previous-agenturm.rb"
+          prefix=$(brew --prefix)
+          cp "$previous" "$tap/Formula/agenturm.rb"
+          grep -Fq 'version "0.3.19"' "$tap/Formula/agenturm.rb"
+          brew install abhishekash/tap/agenturm
+          [[ $(agenturm --version) == 'agenturm 0.3.19' ]]
+          history="$HOME/Library/Application Support/Agenturm/Rust/history.sqlite"
+          mkdir -p "$(dirname "$history")"
+          printf 'upgrade-history-retained\n' > "$history"
+          config="$HOME/.config/agenturm/config.toml"
+          mkdir -p "$(dirname "$config")"
+          printf 'upgrade-config-retained\n' > "$config"
+          before=$(shasum -a 256 "$history" "$config")
+          status=$(python3 scripts/stage-agenturm-homebrew-formula.py \
+            --version 0.3.29 \
+            --release-dir "$RUNNER_TEMP/release" \
+            --release-assets "$RUNNER_TEMP/release-assets.json" \
+            --tap-dir "$tap")
+          [[ $status == 'updated 0.3.19 -> 0.3.29' ]]
+          brew upgrade abhishekash/tap/agenturm
+          [[ $(agenturm --version) == 'agenturm 0.3.29' ]]
+          [[ $(brew list --versions agenturm) == 'agenturm 0.3.29' ]]
+          brew test --verbose abhishekash/tap/agenturm
+          [[ -f "$prefix/libexec/agenturm/agenturm-plugins.json" ]]
+          ruby -rjson -e 'c=JSON.parse(File.read(ARGV[0])); abort "bad catalog" unless c["version"]==1 && c["plugins"].length==5' \
+            "$prefix/libexec/agenturm/agenturm-plugins.json"
+          for adapter in codex pi claude kiro opencode; do
+            test -x "$prefix/libexec/agenturm/bin/agenturm-$adapter-harness"
+          done
+          [[ $(shasum -a 256 "$history" "$config") == "$before" ]]
+          brew uninstall abhishekash/tap/agenturm
+          [[ $(shasum -a 256 "$history" "$config") == "$before" ]]
+          echo "Homebrew upgrade 0.3.19 -> 0.3.29, test, adapters and history/config retention passed"
+      - name: Verify curl route installs same release and adapters
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_sha=$(shasum -a 256 "$RUNNER_TEMP/release/agenturm-0.3.29-macos-aarch64.tar.gz" | awk '{print $1}')
+          [[ $release_sha == 76ee7110992f69d1a52f3bf3e00ba7b46c251ffdddb9c6aca5b521b5aacf4f15 ]]
+          grep -Fq "  macos-aarch64) digest=$release_sha;;" scripts/install-rust-bootstrap.sh
+          grep -Fq "sha256 \"$release_sha\"" "$RUNNER_TEMP/homebrew-tap/Formula/agenturm.rb"
+          curl_home="$RUNNER_TEMP/curl-home"
+          curl_root="$RUNNER_TEMP/curl-program"
+          curl_bin="$RUNNER_TEMP/curl-bin"
+          mkdir -p "$curl_home" "$curl_bin" "$RUNNER_TEMP/curl-tmp"
+          HOME="$curl_home" TMPDIR="$RUNNER_TEMP/curl-tmp" \
+            AGENTURM_INSTALL_DIR="$curl_root" AGENTURM_BIN_DIR="$curl_bin" \
+            bash scripts/install-rust-bootstrap.sh
+          [[ $("$curl_bin/agenturm" --version) == 'agenturm 0.3.29' ]]
+          launcher_target=$(readlink "$curl_bin/agenturm")
+          release_dir=$(dirname "$(dirname "$launcher_target")")
+          [[ ${release_dir##*/} == "agenturm-0.3.29-macos-aarch64-$release_sha" ]]
+          for adapter in codex pi claude kiro opencode; do
+            test -x "$release_dir/bin/agenturm-$adapter-harness"
+          done
+          [[ -f "$release_dir/agenturm-plugins.json" ]]
+          echo "Curl bootstrap installed verified same release digest $release_sha with five adapters"
+      - name: Cleanup isolated tap and summarize
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          tap_link="$(brew --repository)/Library/Taps/abhishekash/homebrew-tap"
+          brew uninstall abhishekash/tap/agenturm 2>/dev/null || true
+          brew untap abhishekash/tap >/dev/null 2>&1 || true
+          if [[ -L $tap_link ]]; then rm -f "$tap_link"; fi
+          if [[ -f $RUNNER_TEMP/macos-qualification.txt ]]; then
+            {
+              echo '### D-033 native Homebrew and release qualification'
+              echo '```'
+              cat "$RUNNER_TEMP/macos-qualification.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
