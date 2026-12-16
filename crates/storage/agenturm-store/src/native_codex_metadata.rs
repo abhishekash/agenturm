@@ -10,6 +10,8 @@ use rustix::fs::{Mode, OFlags, open, openat};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::ffi::OsStr;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs::{File, Metadata};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io;
@@ -18,7 +20,7 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::fs::MetadataExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_FIELD_BYTES: usize = 4096;
@@ -26,9 +28,13 @@ const MAX_FIELD_BYTES: usize = 4096;
 const MAX_THREADS: usize = 256;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_COLUMNS: usize = 128;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_CODEX_STATE_DATABASE_BYTES: u64 = 1024 * 1024 * 1024;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_CODEX_STATE_COMPANION_BYTES: u64 = 512 * 1024 * 1024;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CodexThreadMetadata {
     pub rollout_path: Option<String>,
     pub title: Option<String>,
@@ -170,6 +176,169 @@ pub fn read_codex_thread_metadata(
         }
     }
     Ok(result)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CodexStateMembers {
+    database: FileIdentity,
+    wal: Option<FileIdentity>,
+    shm: Option<FileIdentity>,
+    journal: Option<FileIdentity>,
+}
+
+/// Delivery-time proof for one authorized Codex `state_5.sqlite` read.
+///
+/// The proof binds the main database's exact [`FileIdentity`] and the file
+/// epochs (device and inode) of WAL, SHM and journal companions that existed
+/// when the snapshot was collected. [`Self::revalidate`] re-opens the same
+/// absolute `state_5.sqlite` path through [`RegularFile::open_no_follow`],
+/// rejects non-regular, multiply linked, linked or oversized members, rejects
+/// a replaced or mutated main database, and rejects replaced existing
+/// companions or a non-empty journal. A WAL/SHM file that existed at
+/// collection may advance in place within the size limit (same database
+/// epoch); a new safe WAL/SHM may appear on that same unchanged database.
+/// Companion bytes are intentionally not compared on every delivery, matching
+/// the OpenCode roster proof, and same-user metadata forging is outside this
+/// trust boundary. Does not claim the database is reader-authorized; the
+/// caller must supply the authorized absolute Codex home.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CodexStateProof {
+    path: PathBuf,
+    members: CodexStateMembers,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl CodexStateProof {
+    /// Deterministically revalidate the same database and companions at
+    /// delivery without creating, repairing or mutating any file.
+    pub fn revalidate(&self) -> bool {
+        let Some(current) = inspect_codex_state(&self.path) else {
+            return false;
+        };
+        current.database == self.members.database
+            && same_file_epoch(self.members.wal, current.wal)
+            && same_file_epoch(self.members.shm, current.shm)
+            && same_file_epoch(self.members.journal, current.journal)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Debug)]
+pub struct CodexStateSnapshot {
+    proof: CodexStateProof,
+    metadata: BTreeMap<String, CodexThreadMetadata>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl CodexStateSnapshot {
+    /// Selected requested-ID metadata read under this snapshot's proof.
+    pub fn metadata(&self) -> &BTreeMap<String, CodexThreadMetadata> {
+        &self.metadata
+    }
+
+    pub fn proof(&self) -> &CodexStateProof {
+        &self.proof
+    }
+
+    /// Revalidate this snapshot's state database and companions at delivery.
+    pub fn revalidate(&self) -> bool {
+        self.proof.revalidate()
+    }
+
+    pub fn into_parts(self) -> (CodexStateProof, BTreeMap<String, CodexThreadMetadata>) {
+        (self.proof, self.metadata)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn companion_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut raw = path.as_os_str().to_os_string();
+    raw.push(suffix);
+    PathBuf::from(raw)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn validate_codex_state_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.file_name() == Some(OsStr::new("state_5.sqlite"))
+        && path.components().next() == Some(Component::RootDir)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn inspect_companion(
+    path: &Path,
+    suffix: &str,
+    must_be_empty: bool,
+) -> Option<Option<FileIdentity>> {
+    let companion = companion_path(path, suffix);
+    match RegularFile::open_no_follow(&companion) {
+        Ok(file) => {
+            let identity = file.identity();
+            if identity.length() > MAX_CODEX_STATE_COMPANION_BYTES
+                || (must_be_empty && identity.length() != 0)
+            {
+                return None;
+            }
+            Some(Some(identity))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn inspect_codex_state(path: &Path) -> Option<CodexStateMembers> {
+    if !validate_codex_state_path(path) {
+        return None;
+    }
+    let database = RegularFile::open_no_follow(path).ok()?;
+    let database_identity = database.identity();
+    if database_identity.length() > MAX_CODEX_STATE_DATABASE_BYTES {
+        return None;
+    }
+    Some(CodexStateMembers {
+        database: database_identity,
+        wal: inspect_companion(path, "-wal", false)?,
+        shm: inspect_companion(path, "-shm", false)?,
+        journal: inspect_companion(path, "-journal", true)?,
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn same_file_epoch(expected: Option<FileIdentity>, current: Option<FileIdentity>) -> bool {
+    match expected {
+        Some(expected) => current.is_some_and(|current| {
+            expected.device() == current.device() && expected.inode() == current.inode()
+        }),
+        None => true,
+    }
+}
+
+/// Read selected Codex state metadata under a validated, descriptor-relative
+/// no-follow state proof. Returns `None` when the state database, companions
+/// or SQL read are unavailable, unsafe, busy or change during the read; a
+/// valid state with an unsupported schema returns an empty metadata map.
+/// Existing [`read_codex_thread_metadata`] behavior is unchanged.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn read_codex_state_snapshot(
+    path: &Path,
+    sessions: &BTreeSet<String>,
+) -> Option<CodexStateSnapshot> {
+    let before = inspect_codex_state(path)?;
+    let metadata = read_codex_thread_metadata(path, sessions).ok()?;
+    let after = inspect_codex_state(path)?;
+    if before != after {
+        return None;
+    }
+    Some(CodexStateSnapshot {
+        proof: CodexStateProof {
+            path: path.to_path_buf(),
+            members: before,
+        },
+        metadata,
+    })
 }
 
 /// Device, inode and mutation stamp of one singly linked regular file.
@@ -343,7 +512,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::ffi::OsString;
     use std::fs::{self, Permissions};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -675,6 +844,399 @@ mod tests {
                     .get::<_, i64>(0))
                 .is_ok()
         );
+    }
+
+    fn snapshot_dir(root: &Path) -> BTreeMap<OsString, Vec<u8>> {
+        fs::read_dir(root)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (
+                    path.file_name().unwrap().to_owned(),
+                    fs::read(path).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn requested(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    fn entry_names(root: &Path) -> BTreeSet<OsString> {
+        fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    }
+
+    fn companion(path: &Path, suffix: &str) -> PathBuf {
+        let mut raw = path.as_os_str().to_os_string();
+        raw.push(suffix);
+        PathBuf::from(raw)
+    }
+
+    #[test]
+    fn state_snapshot_reads_old_and_new_schemas_and_revalidates() {
+        let scratch = Scratch::new();
+        let old_dir = scratch.0.join("old home");
+        fs::create_dir(&old_dir).unwrap();
+        let old_path = old_dir.join("state_5.sqlite");
+        let old = create_threads(
+            &old_path,
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT,
+                first_user_message TEXT, cwd TEXT, updated_at INTEGER
+            )",
+            "INSERT INTO threads VALUES
+                ('old', '/rollouts/old.jsonl', 'Old title', 'different prompt',
+                 '/work/old', 1234),
+                ('other', '/rollouts/other.jsonl', 'Other', 'other prompt', '/other', 9)",
+        );
+        drop(old);
+        let before = snapshot_dir(&old_dir);
+        let snapshot =
+            read_codex_state_snapshot(&old_path, &requested(&["old"])).expect("old snapshot");
+        let old = &snapshot.metadata()["old"];
+        assert_eq!(old.title.as_deref(), Some("Old title"));
+        assert_eq!(old.cwd.as_deref(), Some("/work/old"));
+        assert_eq!(old.updated_at_ms, Some(1_234_000));
+        assert_eq!(snapshot.metadata().len(), 1);
+        assert!(snapshot.revalidate());
+        assert_eq!(snapshot_dir(&old_dir), before);
+
+        let new_dir = scratch.0.join("new home #5?fixture");
+        fs::create_dir(&new_dir).unwrap();
+        let new_path = new_dir.join("state_5.sqlite");
+        let new = create_threads(
+            &new_path,
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, name TEXT, cwd TEXT,
+                agent_nickname TEXT, agent_role TEXT, agent_path TEXT, model_provider TEXT,
+                updated_at_ms INTEGER, first_user_message TEXT
+            )",
+            "INSERT INTO threads VALUES
+                ('exact', '/rollouts/exact.jsonl', 'Prompt?', 'Explicit name',
+                 '/work/project', 'Worker A', 'Backend', 'root/a', 'local', 2000,
+                 'Prompt?'),
+                ('raw', '/rollouts/raw.jsonl', 'Raw title', NULL, NULL, NULL, NULL,
+                 NULL, NULL, 1000, 'Raw title')",
+        );
+        drop(new);
+        let before = snapshot_dir(&new_dir);
+        let (proof, metadata) = read_codex_state_snapshot(&new_path, &requested(&["exact", "raw"]))
+            .expect("new snapshot")
+            .into_parts();
+        assert_eq!(metadata.len(), 2);
+        assert!(metadata["exact"].title.is_none());
+        assert_eq!(metadata["exact"].name.as_deref(), Some("Explicit name"));
+        assert_eq!(metadata["exact"].updated_at_ms, Some(2000));
+        assert!(metadata["raw"].title.is_none());
+        assert!(proof.revalidate());
+        assert_eq!(snapshot_dir(&new_dir), before);
+    }
+
+    #[test]
+    fn state_snapshot_degrades_safely_for_missing_empty_malformed_and_unsupported_state() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("state_5.sqlite");
+        let ids = requested(&["requested"]);
+        let before = snapshot_dir(&scratch.0);
+        assert!(read_codex_state_snapshot(&path, &ids).is_none());
+        assert_eq!(snapshot_dir(&scratch.0), before);
+
+        fs::write(&path, b"").unwrap();
+        let before = snapshot_dir(&scratch.0);
+        let empty = read_codex_state_snapshot(&path, &ids);
+        assert!(
+            empty
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.metadata().is_empty())
+        );
+        assert_eq!(snapshot_dir(&scratch.0), before);
+
+        fs::write(&path, b"not a sqlite database").unwrap();
+        let before = snapshot_dir(&scratch.0);
+        assert!(read_codex_state_snapshot(&path, &ids).is_none());
+        assert_eq!(snapshot_dir(&scratch.0), before);
+
+        fs::remove_file(&path).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE VIEW threads AS SELECT 'requested' AS id, '/rollouts/x' AS rollout_path",
+            )
+            .unwrap();
+        drop(connection);
+        let before = snapshot_dir(&scratch.0);
+        let snapshot = read_codex_state_snapshot(&path, &ids).expect("unsupported schema proof");
+        assert!(snapshot.metadata().is_empty());
+        assert!(snapshot.revalidate());
+        assert_eq!(snapshot_dir(&scratch.0), before);
+    }
+
+    #[test]
+    fn state_snapshot_reads_live_wal_and_revalidates_without_writing_files() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("state_5.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT,
+                   name TEXT, first_user_message TEXT, updated_at_ms INTEGER);
+                 INSERT INTO threads VALUES ('exact', '/rollouts/exact.jsonl',
+                   'Native title', NULL, 'private body', 1000);",
+            )
+            .unwrap();
+        let reader = writer.unchecked_transaction().unwrap();
+        let _: String = reader
+            .query_row("SELECT title FROM threads WHERE id='exact'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let before = snapshot_dir(&scratch.0);
+        assert!(
+            before.contains_key(&OsString::from("state_5.sqlite-wal"))
+                && before.contains_key(&OsString::from("state_5.sqlite-shm"))
+        );
+        let snapshot =
+            read_codex_state_snapshot(&path, &requested(&["exact"])).expect("WAL snapshot");
+        assert_eq!(
+            snapshot.metadata()["exact"].title.as_deref(),
+            Some("Native title")
+        );
+        assert_eq!(snapshot_dir(&scratch.0), before);
+        let before_revalidation = snapshot_dir(&scratch.0);
+        assert!(snapshot.revalidate());
+        assert_eq!(snapshot_dir(&scratch.0), before_revalidation);
+        drop(reader);
+
+        // Advancing the same WAL file keeps the database epoch and remains
+        // valid at delivery within the documented semantics.
+        writer
+            .execute(
+                "UPDATE threads SET name='Advanced name' WHERE id='exact'",
+                [],
+            )
+            .unwrap();
+        let before_advance_revalidation = snapshot_dir(&scratch.0);
+        assert!(snapshot.revalidate());
+        assert_eq!(snapshot_dir(&scratch.0), before_advance_revalidation);
+        let reader = writer.unchecked_transaction().unwrap();
+        let _: i64 = reader
+            .query_row(
+                "SELECT count(*) FROM threads WHERE id='exact' AND name='Advanced name'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let advanced =
+            read_codex_state_snapshot(&path, &requested(&["exact"])).expect("advanced snapshot");
+        assert_eq!(
+            advanced.metadata()["exact"].name.as_deref(),
+            Some("Advanced name")
+        );
+        assert!(advanced.revalidate());
+        drop(reader);
+    }
+
+    #[test]
+    fn state_revalidation_rejects_mutated_missing_and_same_id_replaced_databases() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("state_5.sqlite");
+        let database = create_threads(
+            &path,
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT)",
+            "INSERT INTO threads VALUES ('requested', '/rollouts/requested.jsonl', 'Title')",
+        );
+        drop(database);
+        let snapshot =
+            read_codex_state_snapshot(&path, &requested(&["requested"])).expect("snapshot");
+        assert!(snapshot.revalidate());
+
+        let mutator = Connection::open(&path).unwrap();
+        mutator
+            .execute(
+                "UPDATE threads SET title='Mutated database title' WHERE id='requested'",
+                [],
+            )
+            .unwrap();
+        drop(mutator);
+        assert!(!snapshot.revalidate());
+
+        let replacement = scratch.0.join("replacement.sqlite");
+        let database = create_threads(
+            &replacement,
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, first_user_message TEXT
+            )",
+            "INSERT INTO threads VALUES ('requested', '/rollouts/requested.jsonl',
+                'Replacement', 'different prompt')",
+        );
+        drop(database);
+        fs::rename(&replacement, &path).unwrap();
+        assert!(!snapshot.revalidate());
+        let fresh =
+            read_codex_state_snapshot(&path, &requested(&["requested"])).expect("fresh snapshot");
+        assert_eq!(
+            fresh.metadata()["requested"].title.as_deref(),
+            Some("Replacement")
+        );
+        assert!(fresh.revalidate());
+
+        fs::remove_file(&path).unwrap();
+        assert!(!fresh.revalidate());
+    }
+
+    #[test]
+    fn state_revalidation_rejects_unsafe_replaced_and_oversized_companions() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("state_5.sqlite");
+        let database = create_threads(
+            &path,
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)",
+            "INSERT INTO threads VALUES ('requested', '/rollouts/requested.jsonl')",
+        );
+        drop(database);
+        let snapshot =
+            read_codex_state_snapshot(&path, &requested(&["requested"])).expect("snapshot");
+        assert!(snapshot.revalidate());
+
+        let target = scratch.0.join("companion-target");
+        fs::write(&target, b"").unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = companion(&path, suffix);
+            symlink(&target, &sidecar).unwrap();
+            assert!(!snapshot.revalidate(), "accepted symlink {suffix}");
+            fs::remove_file(&sidecar).unwrap();
+            assert!(snapshot.revalidate());
+
+            fs::hard_link(&target, &sidecar).unwrap();
+            assert!(!snapshot.revalidate(), "accepted hardlink {suffix}");
+            fs::remove_file(&sidecar).unwrap();
+            assert!(snapshot.revalidate());
+
+            let file = fs::File::create(&sidecar).unwrap();
+            file.set_len(MAX_CODEX_STATE_COMPANION_BYTES + 1).unwrap();
+            drop(file);
+            assert!(!snapshot.revalidate(), "accepted oversized {suffix}");
+            fs::remove_file(&sidecar).unwrap();
+            assert!(snapshot.revalidate());
+
+            fs::create_dir(&sidecar).unwrap();
+            assert!(!snapshot.revalidate(), "accepted directory {suffix}");
+            fs::remove_dir(&sidecar).unwrap();
+            assert!(snapshot.revalidate());
+        }
+        fs::write(companion(&path, "-journal"), b"hot journal").unwrap();
+        assert!(!snapshot.revalidate());
+        fs::remove_file(companion(&path, "-journal")).unwrap();
+        fs::write(companion(&path, "-journal"), b"").unwrap();
+        assert!(snapshot.revalidate());
+        fs::remove_file(companion(&path, "-journal")).unwrap();
+        assert!(snapshot.revalidate());
+
+        // A new safe WAL on the same unchanged database is an acceptable epoch
+        // companion; replacing an existing WAL inode is rejected.
+        fs::write(companion(&path, "-wal"), b"").unwrap();
+        assert!(snapshot.revalidate());
+        fs::remove_file(companion(&path, "-wal")).unwrap();
+        fs::remove_file(&target).unwrap();
+    }
+
+    #[test]
+    fn state_revalidation_rejects_replaced_wal_file() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("state_5.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT);
+                 INSERT INTO threads VALUES ('requested', '/rollouts/requested.jsonl', 'Title');",
+            )
+            .unwrap();
+        let snapshot =
+            read_codex_state_snapshot(&path, &requested(&["requested"])).expect("WAL snapshot");
+        assert!(snapshot.revalidate());
+        let wal = companion(&path, "-wal");
+        assert!(wal.is_file());
+        fs::remove_file(&wal).unwrap();
+        fs::write(&wal, b"").unwrap();
+        assert!(!snapshot.revalidate(), "replaced WAL inode was accepted");
+    }
+
+    #[test]
+    fn state_snapshot_rejects_unsafe_paths_and_members_without_mutating_directory() {
+        let scratch = Scratch::new();
+        let ids = requested(&["requested"]);
+        let wrong = scratch.0.join("other.sqlite");
+        let database = create_threads(
+            &wrong,
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)",
+            "INSERT INTO threads VALUES ('requested', '/rollouts/requested.jsonl')",
+        );
+        drop(database);
+        let before = snapshot_dir(&scratch.0);
+        assert!(read_codex_state_snapshot(&wrong, &ids).is_none());
+        assert_eq!(snapshot_dir(&scratch.0), before);
+        assert!(read_codex_state_snapshot(Path::new("state_5.sqlite"), &ids).is_none());
+
+        let target = scratch.0.join("target.sqlite");
+        fs::rename(&wrong, &target).unwrap();
+        let path = scratch.0.join("state_5.sqlite");
+        symlink(&target, &path).unwrap();
+        let before = snapshot_dir(&scratch.0);
+        assert!(read_codex_state_snapshot(&path, &ids).is_none());
+        assert_eq!(snapshot_dir(&scratch.0), before);
+        fs::remove_file(&path).unwrap();
+
+        fs::hard_link(&target, &path).unwrap();
+        let before = snapshot_dir(&scratch.0);
+        assert!(read_codex_state_snapshot(&path, &ids).is_none());
+        assert_eq!(snapshot_dir(&scratch.0), before);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&target).unwrap();
+
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_CODEX_STATE_DATABASE_BYTES + 1).unwrap();
+        drop(file);
+        let before = entry_names(&scratch.0);
+        assert!(read_codex_state_snapshot(&path, &ids).is_none());
+        assert_eq!(entry_names(&scratch.0), before);
+        fs::remove_file(&path).unwrap();
+
+        let database = create_threads(
+            &path,
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)",
+            "INSERT INTO threads VALUES ('requested', '/rollouts/requested.jsonl')",
+        );
+        drop(database);
+        let external = scratch.0.join("external-sidecar");
+        fs::write(&external, b"").unwrap();
+        symlink(&external, companion(&path, "-wal")).unwrap();
+        let before = snapshot_dir(&scratch.0);
+        assert!(read_codex_state_snapshot(&path, &ids).is_none());
+        assert_eq!(snapshot_dir(&scratch.0), before);
+    }
+
+    #[test]
+    fn busy_state_snapshot_returns_none_promptly_without_mutation() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("state_5.sqlite");
+        let writer = create_threads(
+            &path,
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)",
+            "INSERT INTO threads VALUES ('requested', '/rollouts/requested.jsonl')",
+        );
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let before = snapshot_dir(&scratch.0);
+        let started = Instant::now();
+        assert!(read_codex_state_snapshot(&path, &requested(&["requested"])).is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(snapshot_dir(&scratch.0), before);
+        writer.execute_batch("ROLLBACK").unwrap();
     }
 }
 
