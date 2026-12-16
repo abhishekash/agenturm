@@ -8,14 +8,15 @@ use agenturm_ui::{HomeEvidence, HomeReview, RecordedTurn};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use super::native_session_context::SessionKey;
 use super::{HistoryReader, session_evidence::turn_review};
+use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_TITLE_BYTES: usize = 256;
 const ROSTER_EVIDENCE_LIMIT: usize = 256;
 // Keep cold enrichment bounded even when one session dominates the global tail.
 pub(super) const UNNAMED_OWNER_LIMIT: usize = 32;
 const OWNER_TAIL: usize = 24;
-type SessionKey = (ExtensionId, String);
 
 pub(super) fn load(
     store: &impl HistoryReader,
@@ -28,7 +29,7 @@ pub(super) fn load(
     let keys = page
         .sessions
         .iter()
-        .map(|row| (row.harness_id.clone(), row.session_id.clone()))
+        .map(SessionKey::for_page_session)
         .collect::<BTreeSet<_>>();
     load_titles(store, workspace, &keys)
 }
@@ -59,9 +60,10 @@ pub(super) fn review_title(
     if turn.worker_id.is_some() {
         return None;
     }
-    let key = (
+    let key = SessionKey::new(
         ExtensionId::parse(&turn.harness_id).ok()?,
         turn.session_id.clone(),
+        None,
     );
     load_titles(store, workspace, &BTreeSet::from([key.clone()])).remove(&key)
 }
@@ -96,12 +98,7 @@ pub(super) fn roster_activity(store: &impl HistoryReader, page: &SessionPage) ->
     let keys = page
         .sessions
         .iter()
-        .map(|s| {
-            (
-                (s.harness_id.clone(), s.session_id.clone()),
-                s.lifecycle.as_ref().and_then(|l| l.worker_id.clone()),
-            )
-        })
+        .map(SessionKey::for_page_session)
         .collect();
     RosterActivity {
         captions: activity_captions(&keys, &evidence.observations),
@@ -120,9 +117,7 @@ fn recent_decisions(
         .map(|s| {
             (
                 (&s.harness_id, s.session_id.as_str()),
-                s.lifecycle
-                    .as_ref()
-                    .and_then(|life| life.worker_id.as_deref()),
+                super::native_session_context::page_worker_id(s),
             )
         })
         .collect();
@@ -145,7 +140,9 @@ fn recent_decisions(
             continue;
         };
         if row.identity.scope != ObservationScope::Session
-            || workers.get(&(&row.harness_id, session)) != Some(&row.identity.worker_id.as_deref())
+            || workers
+                .get(&(&row.harness_id, session))
+                .is_none_or(|worker| worker != &row.identity.worker_id)
         {
             continue;
         }
@@ -163,7 +160,11 @@ fn recent_decisions(
             format!("{label} · {scope}")
         };
         let entry = decisions
-            .entry((row.harness_id.clone(), session.to_owned()))
+            .entry(SessionKey::new(
+                row.harness_id.clone(),
+                session.to_owned(),
+                row.identity.worker_id.clone(),
+            ))
             .or_insert((0, Box::from("")));
         if row.observed_at_unix_ns >= entry.0 {
             *entry = (row.observed_at_unix_ns, Box::from(summary));
@@ -220,7 +221,11 @@ fn turn_activity(
         }
         if is_review {
             review_events
-                .entry((observation.harness_id.clone(), session.clone()))
+                .entry(SessionKey::new(
+                    observation.harness_id.clone(),
+                    session.clone(),
+                    observation.identity.worker_id.clone(),
+                ))
                 .or_default()
                 .push(observation);
         }
@@ -244,7 +249,11 @@ fn turn_activity(
             )
         {
             let facts = turns
-                .entry((observation.harness_id.clone(), session.clone()))
+                .entry(SessionKey::new(
+                    observation.harness_id.clone(),
+                    session.clone(),
+                    observation.identity.worker_id.clone(),
+                ))
                 .or_default();
             let at = Some(observation.observed_at_unix_ns);
             facts.action_at = facts.action_at.max(at);
@@ -347,7 +356,7 @@ fn task_titles(
 ) -> BTreeMap<SessionKey, String> {
     let mut titles = BTreeMap::new();
     for (source, session, title) in tasks {
-        let key = (source, session);
+        let key = SessionKey::new(source, session, None);
         if let Some(title) = safe_title(&title).filter(|_| keys.contains(&key)) {
             titles
                 .entry(key)
@@ -366,16 +375,46 @@ fn task_titles(
 }
 
 fn safe_title(text: &str) -> Option<String> {
-    let clean = bounded_text_preview(text.to_owned(), MAX_TITLE_BYTES).ok()?;
-    if clean != text {
+    if text.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    }) {
         return None;
     }
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!text.is_empty()).then_some(text)
+    if text.is_empty() {
+        return None;
+    }
+    let probe_end = text
+        .grapheme_indices(true)
+        .map(|(offset, grapheme)| offset + grapheme.len())
+        .take_while(|end| *end <= MAX_TITLE_BYTES)
+        .last()
+        .unwrap_or(0);
+    if probe_end == 0 {
+        return None;
+    }
+    bounded_text_preview(text[..probe_end].to_owned(), probe_end).ok()?;
+    if text.len() <= MAX_TITLE_BYTES {
+        return Some(text);
+    }
+    let end = text
+        .grapheme_indices(true)
+        .map(|(offset, grapheme)| offset + grapheme.len())
+        .take_while(|end| *end <= MAX_TITLE_BYTES - '…'.len_utf8())
+        .last()?;
+    Some(format!("{}…", &text[..end]))
 }
 
 fn activity_captions(
-    owners: &BTreeMap<SessionKey, Option<String>>,
+    owners: &BTreeSet<SessionKey>,
     observations: &[Observation],
 ) -> BTreeMap<SessionKey, String> {
     let mut captions = BTreeMap::new();
@@ -383,9 +422,13 @@ fn activity_captions(
         let Some(session) = row.identity.session_id.as_ref() else {
             continue;
         };
-        let key = (row.harness_id.clone(), session.clone());
+        let key = SessionKey::new(
+            row.harness_id.clone(),
+            session.clone(),
+            row.identity.worker_id.clone(),
+        );
         if row.identity.scope == ObservationScope::Session
-            && owners.get(&key) == Some(&row.identity.worker_id)
+            && owners.contains(&key)
             && let Some((rank, caption)) = activity_caption(&row.kind)
         {
             // Break ties in favor of a specific check/patch over its generic tool
@@ -408,22 +451,21 @@ pub(super) fn owner_caption(
     key: &SessionKey,
     worker: Option<&str>,
 ) -> Option<String> {
+    if key.worker_id.as_deref() != worker {
+        return None;
+    }
     let page = store
         .query_observations(&ObservationQuery {
             snapshot_id: Some(snapshot),
-            harness_id: Some(key.0.as_str().into()),
-            session_id: Some(key.1.clone()),
+            harness_id: Some(key.source.as_str().into()),
+            session_id: Some(key.session_id.clone()),
             ..ObservationQuery::latest(OWNER_TAIL)
         })
         .ok()?;
     if page.snapshot_id != snapshot {
         return None;
     }
-    activity_captions(
-        &BTreeMap::from([(key.clone(), worker.map(str::to_owned))]),
-        &page.observations,
-    )
-    .remove(key)
+    activity_captions(&BTreeSet::from([key.clone()]), &page.observations).remove(key)
 }
 
 fn activity_caption(kind: &ObservationKind) -> Option<(u8, String)> {
@@ -594,7 +636,11 @@ mod tests {
             ..Default::default()
         };
         activity.home_evidence(
-            &(session.harness_id.clone(), session.session_id.clone()),
+            &SessionKey::new(
+                session.harness_id.clone(),
+                session.session_id.clone(),
+                super::super::native_session_context::page_worker_id(session),
+            ),
             session,
             ReadSnapshot::from(7),
             &(100..u64::MAX),
@@ -744,7 +790,11 @@ mod tests {
     fn cold_owner_caption_uses_exact_pinned_work_not_another_workers_or_a_later_receipt() {
         let mut store = agenturm_store::Store::open(":memory:").unwrap();
         let session = summary("running", 10);
-        let key = (session.harness_id.clone(), session.session_id.clone());
+        let key = SessionKey::new(
+            session.harness_id.clone(),
+            session.session_id.clone(),
+            Some("worker".into()),
+        );
         let tool = || ObservationKind::Tool {
             category: "file".into(),
             result: "started".into(),
@@ -754,8 +804,13 @@ mod tests {
         let mut sibling = event(&session, 11, tool());
         sibling.identity.worker_id = None;
         let batch = |prior, next, rows: &[Observation]| {
-            agenturm_store::ObservationBatch::from_observations(key.0.as_str(), prior, next, rows)
-                .unwrap()
+            agenturm_store::ObservationBatch::from_observations(
+                key.source.as_str(),
+                prior,
+                next,
+                rows,
+            )
+            .unwrap()
         };
         store
             .commit_batch(&batch(
@@ -803,7 +858,7 @@ mod tests {
         let codex = ExtensionId::parse("harness.codex").unwrap();
         let pi = ExtensionId::parse("harness.pi").unwrap();
         let trace = ExtensionId::parse("otlp.collector").unwrap();
-        let selected = |source: &ExtensionId| (source.clone(), "same-session".to_owned());
+        let selected = |source: &ExtensionId| SessionKey::new(source.clone(), "same-session", None);
         let keys = BTreeSet::from([selected(&codex), selected(&pi)]);
         let titles = task_titles(
             &keys,
@@ -856,7 +911,7 @@ mod tests {
             observed_at_unix_ns: 1,
             kind,
         };
-        let owners = keys.into_iter().map(|key| (key, None)).collect();
+        let owners = keys.into_iter().collect();
         let derived = activity_captions(
             &owners,
             &[

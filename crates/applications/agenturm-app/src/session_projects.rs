@@ -1,11 +1,9 @@
 //! Optional roster groups from explicit operator-saved task workspaces.
 
-use agenturm_kernel::ExtensionId;
+use crate::native_session_context::SessionKey;
 use agenturm_store::{SessionPage, Store, WorkspaceAnchor, WorkspaceLedger};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-
-type SessionKey = (ExtensionId, String);
 
 pub(super) fn load(
     store: Option<&Store>,
@@ -18,7 +16,7 @@ pub(super) fn load(
     let keys = page
         .sessions
         .iter()
-        .map(|row| (row.harness_id.clone(), row.session_id.clone()))
+        .map(SessionKey::for_page_session)
         .collect();
     let roots = WorkspaceLedger::open(workspace)
         .and_then(|ledger| ledger.session_task_project_roots(store, page.snapshot_id))
@@ -32,7 +30,7 @@ fn projects(
 ) -> BTreeMap<SessionKey, String> {
     let mut values = BTreeMap::<_, Option<String>>::new();
     for (anchor, root) in roots {
-        let key = (anchor.harness_id, anchor.session_id);
+        let key = SessionKey::new(anchor.harness_id, anchor.session_id, anchor.worker_id);
         if keys.contains(&key) {
             values
                 .entry(key)
@@ -53,6 +51,7 @@ fn projects(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agenturm_kernel::ExtensionId;
 
     #[test]
     fn project_candidates_require_an_exact_unambiguous_session_root() {
@@ -67,7 +66,13 @@ mod tests {
         let c = anchor("harness.codex", "third");
         let d = anchor("harness.codex", "fourth");
         let foreign = anchor("harness.kiro", "same");
-        let key = |anchor: &WorkspaceAnchor| (anchor.harness_id.clone(), anchor.session_id.clone());
+        let key = |anchor: &WorkspaceAnchor| {
+            SessionKey::new(
+                anchor.harness_id.clone(),
+                anchor.session_id.clone(),
+                anchor.worker_id.clone(),
+            )
+        };
         let keys = [&a, &b, &c, &d].into_iter().map(key).collect();
         let roots = vec![
             (a.clone(), Some("/work/codex".into())),
@@ -82,5 +87,75 @@ mod tests {
         ];
         let observed = projects(&keys, roots);
         assert_eq!(observed, [(key(&a), "/work/codex".into())].into());
+    }
+
+    #[test]
+    fn worker_projects_do_not_borrow_session_workspace_and_missing_stays_absent() {
+        let session = SessionKey::new(ExtensionId::parse("harness.codex").unwrap(), "shared", None);
+        let worker = SessionKey::new(
+            ExtensionId::parse("harness.codex").unwrap(),
+            "shared",
+            Some("child".into()),
+        );
+        let keys = BTreeSet::from([session.clone(), worker.clone()]);
+        assert!(projects(&keys, vec![]).is_empty());
+        assert_eq!(
+            projects(
+                &keys,
+                vec![(
+                    WorkspaceAnchor {
+                        harness_id: ExtensionId::parse("harness.codex").unwrap(),
+                        session_id: "shared".into(),
+                        worker_id: Some("child".into()),
+                        turn_id: Some("turn".into()),
+                    },
+                    Some("/work/worker".into()),
+                )]
+            ),
+            BTreeMap::from([(worker.clone(), "/work/worker".into())]),
+            "a worker anchor resolves only the exact worker owner"
+        );
+        assert_eq!(
+            projects(
+                &keys,
+                vec![(
+                    WorkspaceAnchor {
+                        harness_id: ExtensionId::parse("harness.codex").unwrap(),
+                        session_id: "shared".into(),
+                        worker_id: None,
+                        turn_id: None,
+                    },
+                    Some("/work/session".into()),
+                )]
+            ),
+            BTreeMap::from([(session.clone(), "/work/session".into())]),
+            "a session anchor never labels a worker owner"
+        );
+        assert_eq!(
+            projects(
+                &keys,
+                vec![
+                    (
+                        WorkspaceAnchor {
+                            harness_id: ExtensionId::parse("harness.codex").unwrap(),
+                            session_id: "shared".into(),
+                            worker_id: Some("other".into()),
+                            turn_id: Some("turn".into()),
+                        },
+                        Some("/work/other".into()),
+                    ),
+                    (
+                        WorkspaceAnchor {
+                            harness_id: ExtensionId::parse("harness.codex").unwrap(),
+                            session_id: "shared".into(),
+                            worker_id: None,
+                            turn_id: None,
+                        },
+                        Some("/work/session".into()),
+                    ),
+                ]
+            ),
+            BTreeMap::from([(session, "/work/session".into())])
+        );
     }
 }

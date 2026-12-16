@@ -1928,6 +1928,7 @@ pub fn execute_cockpit_with_extensions(
     let mut commands = lane(AgenturmApp::default_composition(), None);
     let foreground = lane(app, None);
     let mut roster_store = archive;
+    let mut roster_database = None;
     let mut roster_revision = None;
     let mut first_roster = true;
     agenturm_ui::run_workspace_with_tracing(
@@ -1943,11 +1944,19 @@ pub fn execute_cockpit_with_extensions(
             if cancel.load(Ordering::Acquire) {
                 return Err("Roster read cancelled".into());
             }
-            if roster_store.is_none() {
+            let current_database = roster_refresh::database_stamp(&startup.db);
+            if roster_store.is_some() && roster_database.is_none() {
+                roster_database = current_database;
+            }
+            if roster_store.is_none()
+                || (roster_database.is_some() && roster_database != current_database)
+            {
                 roster_store = Some(
                     Store::open_read_only(&startup.db)
                         .map_err(|error| format!("Open roster history failed: {error}"))?,
                 );
+                roster_database = current_database;
+                roster_revision = None;
             }
             roster_store
                 .as_ref()
@@ -2337,13 +2346,7 @@ fn basic_recorded_session(
         project_path: None,
         task_title: None,
         native_context: None,
-        worker_id: life.and_then(|life| life.worker_id.clone()).or_else(|| {
-            session
-                .parent_session_id
-                .as_ref()
-                .and_then(|_| session.worker_lifecycles.first())
-                .and_then(|life| life.worker_id.clone())
-        }),
+        worker_id: native_session_context::page_worker_id(session),
         pending_requests: Vec::new(),
         history_identity: history_identity.map(str::to_owned),
         updated_at_unix_ns: session.observed_at_unix_ns,
@@ -2453,7 +2456,7 @@ fn more_requests(
                 return Err("Pending session scope changed; refresh Home".into());
             };
             let mut row = basic_recorded_session(&session, snapshot, identity.as_deref());
-            let context_key = (session.harness_id.clone(), session.session_id.clone());
+            let context_key = native_session_context::SessionKey::for_page_session(&session);
             row.task_title = titles.remove(&context_key).map(String::into_boxed_str);
             if let Some(project) = projects.remove(&context_key) {
                 row.project_path = Some(project.into_boxed_str());
@@ -2614,7 +2617,7 @@ fn enrich_session_catalog(
     }
     let mut remaining_owner_reads = session_titles::UNNAMED_OWNER_LIMIT;
     for ((row, session), key) in catalog.sessions.iter_mut().zip(&page.sessions).zip(keys) {
-        let session_key = (session.harness_id.clone(), session.session_id.clone());
+        let session_key = native_session_context::SessionKey::for_page_session(session);
         let metadata = native.remove(&session_key);
         if let Some(native_at) = metadata
             .as_ref()
@@ -2625,9 +2628,12 @@ fn enrich_session_catalog(
             // its transcript backlog is still being ingested.
             row.updated_at_unix_ns = row.updated_at_unix_ns.max(native_at);
         }
+        // Verified precedence: operator saved task title, then verified native
+        // explicit title, then the separately marked opt-in inferred fallback.
         let task_title = titles
             .remove(&session_key)
             .or_else(|| metadata.as_ref().and_then(|row| row.title.clone()))
+            .or_else(|| metadata.as_ref().and_then(|row| row.inferred_title.clone()))
             .map(String::into_boxed_str);
         let project = projects
             .remove(&session_key)
@@ -2662,8 +2668,14 @@ fn enrich_session_catalog(
             })
             .map(String::into_boxed_str);
         let recent_permission = activity.permission.remove(&session_key);
+        let has_native_fields = metadata.as_ref().is_some_and(|metadata| {
+            metadata.agent_name.is_some()
+                || metadata.agent_role.is_some()
+                || metadata.agent_path.is_some()
+                || metadata.model_provider.is_some()
+        });
         let native_context =
-            if metadata.is_some() || last_activity.is_some() || recent_permission.is_some() {
+            if has_native_fields || last_activity.is_some() || recent_permission.is_some() {
                 let metadata = metadata.unwrap_or_default();
                 Some(Box::new(NativeSessionContext {
                     agent_name: metadata.agent_name.map(String::into_boxed_str),
