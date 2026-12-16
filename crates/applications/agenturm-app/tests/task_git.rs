@@ -443,7 +443,7 @@ impl Scratch {
             std::process::id()
         ));
         fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(fs::canonicalize(&path).unwrap())
     }
 }
 
