@@ -169,12 +169,16 @@ impl WorkspaceLedger {
     /// Publish an online SQLite archive of saved tasks, handoffs and their
     /// attached workbench data for the current history binding.
     pub fn backup_tasks_to(&self, destination: impl AsRef<Path>) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = destination;
-            Err(io::Error::new(ErrorKind::Unsupported, "task backup requires Linux").into())
+            Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "task backup requires Linux or macOS",
+            )
+            .into())
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use rustix::fs::{Mode, OFlags, RenameFlags, open, renameat_with};
             use std::os::unix::fs::MetadataExt;
@@ -244,8 +248,7 @@ impl WorkspaceLedger {
                     io::Error::from(error).into()
                 }
             })?;
-            parent_fd
-                .sync_all()
+            super::sync_directory_handle(&parent_fd)
                 .map_err(BackupError::PublishedDirectorySync)?;
             Ok(())
         }
@@ -393,16 +396,14 @@ fn with_private_destination(
     let staging = StagingDirectory::new(&parent)?;
     write(&staging.0)?;
     #[cfg(unix)]
-    File::open(&staging.0)?.sync_all()?;
+    super::sync_directory(&staging.0)?;
     publish_directory(&staging.0, &destination)?;
     #[cfg(unix)]
-    File::open(&parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(BackupError::PublishedDirectorySync)?;
+    super::sync_directory(&parent).map_err(BackupError::PublishedDirectorySync)?;
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn publish_directory(staging: &Path, destination: &Path) -> Result<()> {
     match super::publish_snapshot(staging, destination) {
         Ok(()) => Ok(()),
@@ -413,16 +414,16 @@ fn publish_directory(staging: &Path, destination: &Path) -> Result<()> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn publish_directory(_staging: &Path, _destination: &Path) -> Result<()> {
     Err(io::Error::new(
         ErrorKind::Unsupported,
-        "workspace backup and restore require Linux",
+        "workspace backup and restore require Linux or macOS",
     )
     .into())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use crate::{
@@ -432,9 +433,35 @@ mod tests {
     };
     use agenturm_kernel::ExtensionId;
 
+    fn scratch() -> StagingDirectory {
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        StagingDirectory::new(&root).unwrap()
+    }
+
+    fn assert_no_staging_directories(parent: &Path) {
+        let leftovers: Vec<_> = fs::read_dir(parent)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".agenturm-backup-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staging directories remain: {leftovers:?}"
+        );
+    }
+
+    fn copy_archive(source: &Path, destination: &Path) {
+        fs::create_dir(destination).unwrap();
+        for entry in fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), destination.join(entry.file_name())).unwrap();
+        }
+    }
+
     #[test]
     fn task_archive_copies_committed_tasks_and_handoffs_for_its_history_only() {
-        let scratch = StagingDirectory::new(&std::env::temp_dir()).unwrap();
+        let scratch = scratch();
         let history = scratch.0.join("history.sqlite");
         let stale = {
             let _writer = Store::open_collector(&history).unwrap();
@@ -482,7 +509,7 @@ mod tests {
                 .windows(b"OBSOLETE_PRIVATE_TASK_NOTE".len())
                 .any(|part| part == b"OBSOLETE_PRIVATE_TASK_NOTE")
         );
-        for (path, expected_title) in [(archive, "Committed title"), (next, "New title")] {
+        for (path, expected_title) in [(&archive, "Committed title"), (&next, "New title")] {
             let copy = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
             let (binding, title, note): (Vec<u8>, String, String) = copy
                 .query_row(
@@ -507,6 +534,16 @@ mod tests {
                 assert_eq!(count, expected);
             }
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            for path in [&archive, &next] {
+                let metadata = fs::metadata(path).unwrap();
+                assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+                assert_eq!(metadata.nlink(), 1);
+            }
+        }
+        assert_no_staging_directories(&scratch.0);
         let key = (second, "request".to_owned(), 0);
         assert!(
             ledger
@@ -516,9 +553,92 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn task_archive_refuses_unsafe_destinations_and_keeps_ledger_usable() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let scratch = scratch();
+        let history = scratch.0.join("history.sqlite");
+        let _writer = Store::open_collector(&history).unwrap();
+        let ledger = WorkspaceLedger::open(&history).unwrap();
+        let task = ledger
+            .create_task(None, "Keep this task", "Private note")
+            .unwrap();
+
+        let existing = scratch.0.join("existing.sqlite");
+        fs::write(&existing, b"existing archive").unwrap();
+        assert!(matches!(
+            ledger.backup_tasks_to(&existing),
+            Err(BackupError::DestinationExists)
+        ));
+        assert_eq!(fs::read(&existing).unwrap(), b"existing archive");
+
+        let link = scratch.0.join("link.sqlite");
+        symlink(&existing, &link).unwrap();
+        assert!(matches!(
+            ledger.backup_tasks_to(&link),
+            Err(BackupError::DestinationExists)
+        ));
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+
+        let stale_sidecar = scratch.0.join("fresh.sqlite-wal");
+        fs::write(&stale_sidecar, b"stale wal").unwrap();
+        assert!(matches!(
+            ledger.backup_tasks_to(scratch.0.join("fresh.sqlite")),
+            Err(BackupError::DestinationExists)
+        ));
+        assert!(!scratch.0.join("fresh.sqlite").exists());
+
+        let alias = history.clone();
+        assert!(matches!(
+            ledger.backup_tasks_to(&alias),
+            Err(BackupError::DestinationExists)
+        ));
+
+        let readonly = scratch.0.join("readonly");
+        fs::create_dir(&readonly).unwrap();
+        fs::set_permissions(&readonly, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(
+            ledger
+                .backup_tasks_to(readonly.join("tasks.sqlite"))
+                .is_err()
+        );
+        assert!(!readonly.join("tasks.sqlite").exists());
+        assert_no_staging_directories(&readonly);
+        fs::set_permissions(&readonly, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_no_staging_directories(&scratch.0);
+        let reader = Store::open_read_only(&history).unwrap();
+        reader.check_history_integrity().unwrap();
+        assert_eq!(
+            WorkspaceLedger::open(&history)
+                .unwrap()
+                .list_tasks(10, None)
+                .unwrap()
+                .items,
+            [task]
+        );
+        let next = ledger
+            .create_task(None, "Ledger still writable", "")
+            .unwrap();
+        assert_eq!(
+            WorkspaceLedger::open(&history)
+                .unwrap()
+                .list_tasks(10, None)
+                .unwrap()
+                .items
+                .first()
+                .unwrap()
+                .id,
+            next.id
+        );
+        assert_no_staging_directories(&scratch.0);
+    }
+
     #[test]
     fn a_copied_bundle_restores_active_workbench_and_reviews_beside_history() {
-        let scratch = StagingDirectory::new(&std::env::temp_dir()).unwrap();
+        let scratch = scratch();
         let db = scratch.0.join("live.sqlite");
         let mut collector = Store::open_collector(&db).unwrap();
         let first = seed(&mut collector, "harness.pi", "first");
@@ -726,7 +846,7 @@ mod tests {
 
     #[test]
     fn a_history_without_sidecars_restores_and_a_missing_declared_file_is_rejected() {
-        let scratch = StagingDirectory::new(&std::env::temp_dir()).unwrap();
+        let scratch = scratch();
         let db = scratch.0.join("live.sqlite");
         drop(Store::open_collector(&db).unwrap());
         let archive = scratch.0.join("archive");
@@ -744,7 +864,7 @@ mod tests {
 
     #[test]
     fn a_version_one_review_ledger_restores_its_marks() {
-        let scratch = StagingDirectory::new(&std::env::temp_dir()).unwrap();
+        let scratch = scratch();
         let db = scratch.0.join("live.sqlite");
         let mut store = Store::open_collector(&db).unwrap();
         let anchor = seed(&mut store, "harness.pi", "session");
@@ -775,7 +895,7 @@ mod tests {
 
     #[test]
     fn version_ten_history_can_be_backed_up_and_read_before_migration() {
-        let scratch = StagingDirectory::new(&std::env::temp_dir()).unwrap();
+        let scratch = scratch();
         let db = scratch.0.join("old.sqlite");
         let mut store = Store::open_collector(&db).unwrap();
         seed(&mut store, "harness.pi", "session");
@@ -832,6 +952,187 @@ mod tests {
         drop(reader);
         let writer = Store::open_collector(&restored).unwrap();
         assert_eq!(writer.observation_page(4).unwrap(), branched);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_backup_and_restore_refuse_unsafe_destinations_and_preserve_live_history() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let scratch = scratch();
+        let db = scratch.0.join("live.sqlite");
+        let _writer = Store::open_collector(&db).unwrap();
+        let workspace = WorkspaceLedger::open(&db).unwrap();
+        let task = workspace
+            .create_task(None, "Live task", "Keep the live note")
+            .unwrap();
+
+        let existing = scratch.0.join("existing");
+        fs::create_dir(&existing).unwrap();
+        fs::write(existing.join("sentinel"), b"existing").unwrap();
+        assert!(matches!(
+            Store::backup_workspace_bundle(&db, &existing),
+            Err(BackupError::DestinationExists)
+        ));
+        assert_eq!(fs::read(existing.join("sentinel")).unwrap(), b"existing");
+        assert_eq!(
+            fs::read_dir(&existing).unwrap().count(),
+            1,
+            "failed backup must not add files to an existing directory"
+        );
+
+        let link = scratch.0.join("link");
+        symlink(&existing, &link).unwrap();
+        assert!(matches!(
+            Store::backup_workspace_bundle(&db, &link),
+            Err(BackupError::DestinationExists)
+        ));
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read(existing.join("sentinel")).unwrap(), b"existing");
+        assert_no_staging_directories(&scratch.0);
+
+        let readonly = scratch.0.join("readonly");
+        fs::create_dir(&readonly).unwrap();
+        fs::set_permissions(&readonly, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(Store::backup_workspace_bundle(&db, readonly.join("archive")).is_err());
+        assert!(!readonly.join("archive").exists());
+        assert_no_staging_directories(&readonly);
+        fs::set_permissions(&readonly, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let archive = scratch.0.join("archive");
+        Store::backup_workspace_bundle(&db, &archive).unwrap();
+        let archive_dir = fs::metadata(&archive).unwrap();
+        assert_eq!(archive_dir.permissions().mode() & 0o777, 0o700);
+        for name in [HISTORY, MANIFEST, Sidecar::Workspace.filename()] {
+            let metadata = fs::metadata(archive.join(name)).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            assert_eq!(metadata.nlink(), 1);
+        }
+
+        assert!(matches!(
+            Store::restore_workspace_bundle(&archive, &existing),
+            Err(BackupError::DestinationExists)
+        ));
+        assert_eq!(fs::read(existing.join("sentinel")).unwrap(), b"existing");
+
+        let restore_link = scratch.0.join("restore-link");
+        symlink(&existing, &restore_link).unwrap();
+        assert!(matches!(
+            Store::restore_workspace_bundle(&archive, &restore_link),
+            Err(BackupError::DestinationExists)
+        ));
+        assert!(fs::symlink_metadata(&restore_link).unwrap().is_symlink());
+
+        fs::set_permissions(&readonly, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(Store::restore_workspace_bundle(&archive, readonly.join("restored")).is_err());
+        assert!(!readonly.join("restored").exists());
+        assert_no_staging_directories(&readonly);
+        fs::set_permissions(&readonly, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_no_staging_directories(&scratch.0);
+
+        let reader = Store::open_read_only(&db).unwrap();
+        reader.check_history_integrity().unwrap();
+        assert_eq!(
+            WorkspaceLedger::open(&db)
+                .unwrap()
+                .list_tasks(10, None)
+                .unwrap()
+                .items,
+            [task]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_rejects_corrupt_truncated_and_symlinked_archives_without_touching_live_history() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = scratch();
+        let db = scratch.0.join("live.sqlite");
+        let mut collector = Store::open_collector(&db).unwrap();
+        let first = seed(&mut collector, "harness.pi", "session");
+        let task = WorkspaceLedger::open(&db)
+            .unwrap()
+            .create_task(Some(&first), "Survives failed restore", "Private note")
+            .unwrap();
+        let archive = scratch.0.join("archive");
+        Store::backup_workspace_bundle(&db, &archive).unwrap();
+
+        let symlinked = scratch.0.join("symlinked");
+        copy_archive(&archive, &symlinked);
+        fs::remove_file(symlinked.join(HISTORY)).unwrap();
+        symlink(archive.join(HISTORY), symlinked.join(HISTORY)).unwrap();
+        let destination = scratch.0.join("restored-symlink");
+        assert!(matches!(
+            Store::restore_workspace_bundle(&symlinked, &destination),
+            Err(BackupError::InvalidBundle)
+        ));
+        assert!(!destination.exists());
+        assert_no_staging_directories(&scratch.0);
+
+        let truncated = scratch.0.join("truncated");
+        copy_archive(&archive, &truncated);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(truncated.join(HISTORY))
+            .unwrap()
+            .set_len(100)
+            .unwrap();
+        let destination = scratch.0.join("restored-truncated");
+        assert!(Store::restore_workspace_bundle(&truncated, &destination).is_err());
+        assert!(!destination.exists());
+        assert_no_staging_directories(&scratch.0);
+
+        let corrupt_sidecar = scratch.0.join("corrupt-sidecar");
+        copy_archive(&archive, &corrupt_sidecar);
+        fs::write(
+            corrupt_sidecar.join(Sidecar::Workspace.filename()),
+            b"not a SQLite database",
+        )
+        .unwrap();
+        let destination = scratch.0.join("restored-corrupt-sidecar");
+        assert!(Store::restore_workspace_bundle(&corrupt_sidecar, &destination).is_err());
+        assert!(!destination.exists());
+        assert_no_staging_directories(&scratch.0);
+
+        let corrupt_manifest = scratch.0.join("corrupt-manifest");
+        copy_archive(&archive, &corrupt_manifest);
+        fs::write(corrupt_manifest.join(MANIFEST), b"not a manifest").unwrap();
+        let destination = scratch.0.join("restored-corrupt-manifest");
+        assert!(matches!(
+            Store::restore_workspace_bundle(&corrupt_manifest, &destination),
+            Err(BackupError::InvalidBundle)
+        ));
+        assert!(!destination.exists());
+        assert_no_staging_directories(&scratch.0);
+
+        let symlinked_sidecar = scratch.0.join("symlinked-sidecar");
+        copy_archive(&archive, &symlinked_sidecar);
+        fs::remove_file(symlinked_sidecar.join(Sidecar::Workspace.filename())).unwrap();
+        symlink(
+            archive.join(Sidecar::Workspace.filename()),
+            symlinked_sidecar.join(Sidecar::Workspace.filename()),
+        )
+        .unwrap();
+        let destination = scratch.0.join("restored-symlinked-sidecar");
+        assert!(matches!(
+            Store::restore_workspace_bundle(&symlinked_sidecar, &destination),
+            Err(BackupError::InvalidBundle)
+        ));
+        assert!(!destination.exists());
+        assert_no_staging_directories(&scratch.0);
+
+        let live = Store::open_read_only(&db).unwrap();
+        live.check_history_integrity().unwrap();
+        assert_eq!(live.observations().unwrap().len(), 1);
+        assert_eq!(
+            WorkspaceLedger::open(&db)
+                .unwrap()
+                .list_tasks(10, None)
+                .unwrap()
+                .items,
+            [task]
+        );
     }
 
     fn seed(store: &mut Store, source: &str, session: &str) -> WorkspaceAnchor {

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn task_backup_publishes_a_private_file_and_refuses_existing_destinations() {
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -748,7 +748,7 @@ fn task_planning_refuses_stale_edits_and_preserves_history_across_restore() {
     assert_eq!(json(&db, &["list"])["items"].as_array().unwrap().len(), 0);
     assert_eq!(json(&db, &["list", "--all"])["items"][0]["archived"], true);
     assert_eq!(json(&db, &["show", &id])["task"]["revision"], 8);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let bundle = scratch.0.join("backup");
         let restored = scratch.0.join("restored");
