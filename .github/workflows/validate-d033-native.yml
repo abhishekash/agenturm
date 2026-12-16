@@ -113,11 +113,18 @@ jobs:
           brew install abhishekash/tap/agenturm
           [[ $(agenturm --version) == 'agenturm 0.3.29' ]]
           brew test --verbose abhishekash/tap/agenturm
-          [[ -f "$prefix/libexec/agenturm/agenturm-plugins.json" ]]
+          app=
+          for candidate in "$prefix/libexec" "$prefix/libexec/agenturm"; do
+            if [[ -f "$candidate/agenturm-plugins.json" ]]; then
+              app=$candidate
+              break
+            fi
+          done
+          [[ -n $app && -f "$app/agenturm-plugins.json" ]]
           ruby -rjson -e 'c=JSON.parse(File.read(ARGV[0])); abort "bad catalog" unless c["version"]==1 && c["plugins"].length==5' \
-            "$prefix/libexec/agenturm/agenturm-plugins.json"
+            "$app/agenturm-plugins.json"
           for adapter in codex pi claude kiro opencode; do
-            test -x "$prefix/libexec/agenturm/bin/agenturm-$adapter-harness"
+            test -x "$app/bin/agenturm-$adapter-harness"
           done
           history="$HOME/Library/Application Support/Agenturm/Rust/history.sqlite"
           mkdir -p "$(dirname "$history")"
@@ -158,11 +165,18 @@ jobs:
           [[ $(agenturm --version) == 'agenturm 0.3.29' ]]
           [[ $(brew list --versions agenturm) == 'agenturm 0.3.29' ]]
           brew test --verbose abhishekash/tap/agenturm
-          [[ -f "$prefix/libexec/agenturm/agenturm-plugins.json" ]]
+          app=
+          for candidate in "$prefix/libexec" "$prefix/libexec/agenturm"; do
+            if [[ -f "$candidate/agenturm-plugins.json" ]]; then
+              app=$candidate
+              break
+            fi
+          done
+          [[ -n $app && -f "$app/agenturm-plugins.json" ]]
           ruby -rjson -e 'c=JSON.parse(File.read(ARGV[0])); abort "bad catalog" unless c["version"]==1 && c["plugins"].length==5' \
-            "$prefix/libexec/agenturm/agenturm-plugins.json"
+            "$app/agenturm-plugins.json"
           for adapter in codex pi claude kiro opencode; do
-            test -x "$prefix/libexec/agenturm/bin/agenturm-$adapter-harness"
+            test -x "$app/bin/agenturm-$adapter-harness"
           done
           [[ $(shasum -a 256 "$history" "$config") == "$before" ]]
           brew uninstall abhishekash/tap/agenturm
