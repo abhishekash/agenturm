@@ -415,20 +415,9 @@ impl WorkLogPage {
     }
 }
 
-/// HH:MM:SS (UTC) for the row clock; mirrors the evidence table clock.
+/// Event-local HH:MM:SS for the row clock; mirrors the evidence table clock.
 pub fn clock_label(observed_at_unix_ns: u64) -> String {
-    #[cfg(target_os = "linux")]
-    if let Ok(time) =
-        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(observed_at_unix_ns))
-    {
-        return format!(
-            "{:02}:{:02}:{:02}",
-            time.hour(),
-            time.minute(),
-            time.second()
-        );
-    }
-    format!("Unix {}", observed_at_unix_ns / 1_000_000_000)
+    crate::time_format::clock(observed_at_unix_ns)
 }
 
 /// Whether an operation detail may be routed to the grant/reveal path.

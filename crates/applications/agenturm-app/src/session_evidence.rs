@@ -1426,21 +1426,7 @@ fn timestamp(row: &Observation) -> String {
 }
 
 fn timestamp_at(nanos: u64) -> String {
-    #[cfg(target_os = "linux")]
-    if let Ok(instant) = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos)) {
-        return format!(
-            "{} {:02}:{:02}:{:02}Z",
-            instant.date(),
-            instant.hour(),
-            instant.minute(),
-            instant.second()
-        );
-    }
-    format!(
-        "Unix {}.{:09}",
-        nanos / 1_000_000_000,
-        nanos % 1_000_000_000
-    )
+    agenturm_ui::time_format::timestamp(nanos)
 }
 
 fn duration_millis(duration: u64) -> String {
