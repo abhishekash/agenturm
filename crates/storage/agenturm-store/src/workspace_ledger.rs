@@ -317,7 +317,7 @@ impl WorkspaceLedger {
         self.connect(false)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn task_archive_identity(&self) -> Result<Option<(u64, u64)>> {
         use std::os::unix::fs::MetadataExt;
 
