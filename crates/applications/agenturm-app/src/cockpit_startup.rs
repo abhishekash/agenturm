@@ -239,19 +239,18 @@ fn prepare_live_store(
 }
 
 fn start_collection(directory: &Path, db: &Path, live: &Arc<LiveStartup>) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    let installed_config = super::systemd_user_unit_directory().ok().and_then(|units| {
-        let database = super::absolute_database_path(db).ok()?;
-        agenturm_service::cockpit_service_config(&database, &units)
-    });
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let installed_config = super::managed_service_directory()
+        .ok()
+        .and_then(|units| super::installed_service_config(db, &units));
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let installed_config: Option<PathBuf> = None;
     if let Some(path) = &installed_config {
         live.set_config(path.clone());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let service_error = {
-        match start_user_service(db) {
+        match super::start_cockpit_user_service(db) {
             Ok(config) => {
                 if installed_config.as_ref() != Some(&config) {
                     live.set_config(config);
@@ -262,7 +261,7 @@ fn start_collection(directory: &Path, db: &Path, live: &Arc<LiveStartup>) -> Res
             Err(error) => error,
         }
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let service_error = "No supported user service manager";
 
     if live.stop.load(Ordering::Relaxed) {
@@ -280,7 +279,7 @@ fn start_collection(directory: &Path, db: &Path, live: &Arc<LiveStartup>) -> Res
         }
     };
     let config = load_collection_config(&config_path)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         super::validate_service_database_isolation(db, &config.sources)?;
         if let Some(follow) = &config.follow {
@@ -356,14 +355,6 @@ fn start_collection(directory: &Path, db: &Path, live: &Arc<LiveStartup>) -> Res
         },
     )?;
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn start_user_service(db: &Path) -> Result<PathBuf, String> {
-    use agenturm_service::{Systemctl, start_cockpit_user_service};
-    let units = super::systemd_user_unit_directory()?;
-    let database = super::absolute_database_path(db)?;
-    start_cockpit_user_service(&database, &units, &mut Systemctl)
 }
 
 fn default_collection_config(
