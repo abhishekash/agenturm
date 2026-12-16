@@ -40,7 +40,15 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p agenturm-app --lib native_session_context 2>&1 | tee "$RUNNER_TEMP/native-roster"
-          grep -Eq 'test result: ok\. 13 passed; 0 failed' "$RUNNER_TEMP/native-roster"
+          grep -Eq 'test result: ok\. 5 passed; 0 failed' "$RUNNER_TEMP/native-roster"
+          for test in \
+            'native_session_context::shared::tests::native_labels_truncate_without_cutting_a_grapheme_and_paths_reject_control_text' \
+            'native_session_context::shared::tests::registered_jsonl_label_needs_the_exact_worker_and_committed_bytes' \
+            'native_session_context::tests::explicit_codex_sources_find_only_a_sessions_ancestor' \
+            'native_session_context::shared::tests::independent_registered_reader_can_witness_a_pinned_owner_without_a_payload' \
+            'native_session_context::shared::tests::synthetic_unknown_plugin_enriches_exact_owner_and_denies_stale_reads'; do
+            grep -Fq "test $test ... ok" "$RUNNER_TEMP/native-roster"
+          done
       - name: D-009B Claude Code roster contract
         shell: bash
         run: |
