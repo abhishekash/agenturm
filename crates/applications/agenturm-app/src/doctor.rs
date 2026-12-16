@@ -364,32 +364,37 @@ fn prompt_history_capability(supported: bool) -> DoctorCheck {
     }
 }
 
+fn native_names_capability(supported: bool) -> DoctorCheck {
+    if supported {
+        check(
+            "capability.native_names",
+            DoctorStatus::Available,
+            "native roster name and project enrichment is compiled for this platform",
+            None,
+            false,
+        )
+    } else {
+        check(
+            "capability.native_names",
+            DoctorStatus::Unsupported,
+            "native roster name and project enrichment is not compiled for this platform",
+            Some(
+                "Install a build that provides portable native roster enrichment for this platform.",
+            ),
+            false,
+        )
+    }
+}
+
 fn capability_checks() -> Vec<DoctorCheck> {
     // These predicates mirror the compile-time gates in the linked
     // application modules rather than claiming a static capability table.
     let linux = cfg!(target_os = "linux");
     let prompt_history = cfg!(any(target_os = "linux", target_os = "macos"));
+    let native_names = cfg!(any(target_os = "linux", target_os = "macos"));
     vec![
         prompt_history_capability(prompt_history),
-        if linux {
-            check(
-                "capability.native_names",
-                DoctorStatus::Available,
-                "native roster name and project enrichment is compiled for this platform",
-                None,
-                false,
-            )
-        } else {
-            check(
-                "capability.native_names",
-                DoctorStatus::Unsupported,
-                "native roster name and project enrichment is not compiled for this platform",
-                Some(
-                    "Install a build that provides portable native roster enrichment for this platform.",
-                ),
-                false,
-            )
-        },
+        native_names_capability(native_names),
         if linux {
             check(
                 "capability.open_handles",
@@ -2764,6 +2769,31 @@ mod tests {
         let expected =
             prompt_history_capability(cfg!(any(target_os = "linux", target_os = "macos")));
         assert_eq!(current, &expected);
+    }
+
+    #[test]
+    fn native_names_capability_matches_linux_and_macos_composition() {
+        let supported = native_names_capability(true);
+        assert_eq!(supported.id, "capability.native_names");
+        assert_eq!(supported.status, DoctorStatus::Available);
+        assert!(supported.action.is_none());
+        let unsupported = native_names_capability(false);
+        assert_eq!(unsupported.status, DoctorStatus::Unsupported);
+        assert!(
+            unsupported
+                .action
+                .as_deref()
+                .is_some_and(|action| action.contains("portable native roster enrichment"))
+        );
+        let checks = capability_checks();
+        let current = checks
+            .iter()
+            .find(|check| check.id == "capability.native_names")
+            .unwrap();
+        assert_eq!(
+            current,
+            &native_names_capability(cfg!(any(target_os = "linux", target_os = "macos")))
+        );
     }
 
     #[test]

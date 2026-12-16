@@ -1,24 +1,77 @@
 //! Native roster context remains separate from durable observation identities.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod codex;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[allow(dead_code, clippy::duplicate_mod)]
+#[path = "../tests/support/macos_fixtures.rs"]
+mod p003_fixtures;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod registered;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod shared;
 
 use agenturm_kernel::ExtensionId;
-use agenturm_store::{SessionPage, Store};
+use agenturm_store::{SessionPage, SessionSummary, Store};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::discovery::{AuthorizedSource, SourceAuthority};
 
-type SessionKey = (ExtensionId, String);
+/// Exact source, session and optional worker identity for one native context.
+///
+/// Worker identity is part of the key: a worker row never borrows a
+/// session-level label, and a session-level row never consumes a worker label.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct SessionKey {
+    pub(super) source: ExtensionId,
+    pub(super) session_id: String,
+    pub(super) worker_id: Option<String>,
+}
 
-#[derive(Default)]
+impl SessionKey {
+    pub(super) fn new(
+        source: ExtensionId,
+        session_id: impl Into<String>,
+        worker_id: Option<String>,
+    ) -> Self {
+        Self {
+            source,
+            session_id: session_id.into(),
+            worker_id,
+        }
+    }
+
+    pub(super) fn for_page_session(session: &SessionSummary) -> Self {
+        Self::new(
+            session.harness_id.clone(),
+            session.session_id.clone(),
+            page_worker_id(session),
+        )
+    }
+}
+
+/// The exact worker identity shown for a page row. Shared by context keys and
+/// catalog enrichment so both sides resolve the same owner.
+pub(super) fn page_worker_id(session: &SessionSummary) -> Option<String> {
+    session
+        .lifecycle
+        .as_ref()
+        .and_then(|life| life.worker_id.clone())
+        .or_else(|| {
+            session
+                .parent_session_id
+                .as_ref()
+                .and_then(|_| session.worker_lifecycles.first())
+                .and_then(|life| life.worker_id.clone())
+        })
+}
+
+#[derive(Debug, Default)]
 pub(super) struct NativeContext {
     pub(super) title: Option<String>,
-    /// Optional local first-request label, used only when no explicit title is
-    /// recorded and `AGENTURM_INFER_TASK_NAMES=1` is set.
+    /// Separately marked opt-in fallback from the provider. Never folded into
+    /// `title`; the host resolves explicit title precedence first.
     pub(super) inferred_title: Option<String>,
     pub(super) agent_name: Option<String>,
     pub(super) agent_role: Option<String>,
