@@ -414,26 +414,34 @@ fn capability_checks() -> Vec<DoctorCheck> {
                 false,
             )
         },
-        if linux {
-            check(
-                "capability.managed_service",
-                DoctorStatus::Available,
-                "systemd user service management is compiled for this platform",
-                None,
-                false,
-            )
-        } else {
-            check(
-                "capability.managed_service",
-                DoctorStatus::Unsupported,
-                "managed background service management is unavailable on this platform",
-                Some(
-                    "Use the foreground cockpit or a configured `agenturm collect --watch` process.",
-                ),
-                false,
-            )
-        },
+        managed_service_capability_for(std::env::consts::OS),
     ]
+}
+
+fn managed_service_capability_for(platform: &str) -> DoctorCheck {
+    match platform {
+        "linux" => check(
+            "capability.managed_service",
+            DoctorStatus::Available,
+            "systemd user service management is compiled for this platform",
+            None,
+            false,
+        ),
+        "macos" => check(
+            "capability.managed_service",
+            DoctorStatus::Available,
+            "launchd user LaunchAgent management is compiled for this platform",
+            None,
+            false,
+        ),
+        _ => check(
+            "capability.managed_service",
+            DoctorStatus::Unsupported,
+            "managed background service management is unavailable on this platform",
+            Some("Use the foreground cockpit or a configured `agenturm collect --watch` process."),
+            false,
+        ),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2793,6 +2801,35 @@ mod tests {
         assert_eq!(
             current,
             &native_names_capability(cfg!(any(target_os = "linux", target_os = "macos")))
+        );
+    }
+
+    #[test]
+    fn managed_service_capability_reports_systemd_launchd_or_unsupported() {
+        let linux = managed_service_capability_for("linux");
+        assert_eq!(linux.status, DoctorStatus::Available);
+        assert!(linux.detail.contains("systemd"));
+        assert!(linux.action.is_none());
+        let macos = managed_service_capability_for("macos");
+        assert_eq!(macos.status, DoctorStatus::Available);
+        assert!(macos.detail.contains("launchd"));
+        assert!(macos.action.is_none());
+        let unsupported = managed_service_capability_for("windows");
+        assert_eq!(unsupported.status, DoctorStatus::Unsupported);
+        assert!(
+            unsupported
+                .action
+                .as_deref()
+                .is_some_and(|action| action.contains("foreground cockpit"))
+        );
+        let checks = capability_checks();
+        let current = checks
+            .iter()
+            .find(|check| check.id == "capability.managed_service")
+            .unwrap();
+        assert_eq!(
+            current,
+            &managed_service_capability_for(std::env::consts::OS)
         );
     }
 

@@ -2,7 +2,7 @@
 //!
 //! The app exposes generic kernel extension registration, durable refresh,
 //! explicit one-shot and configured multi-source usage collection, and a
-//! full-screen durable-history viewer and Linux user service management.
+//! full-screen durable-history viewer and Linux/macOS user service management.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod adapter_install;
@@ -113,9 +113,16 @@ use agenturm_runtime::{
     ProcessObservationExtension, ProcessObservationExtensionConfig, ProcessSource,
     verify_extension_artifact,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use agenturm_service::ServiceSpec;
+#[cfg(target_os = "macos")]
+use agenturm_service::{
+    Launchctl, current_gui_domain, install_user_launch_agent, start_cockpit_launch_agent,
+    status_user_launch_agent, uninstall_user_launch_agent,
+};
 #[cfg(target_os = "linux")]
 use agenturm_service::{
-    ServiceSpec, Systemctl, install_user_service, status_user_service, uninstall_user_service,
+    Systemctl, install_user_service, status_user_service, uninstall_user_service,
 };
 use agenturm_store::{
     ResolvedTraceReview, ReviewKey, ReviewLedger, ReviewVersion as StoredReviewVersion,
@@ -151,8 +158,11 @@ const PARTIAL_RUN_STATES: &str =
 #[cfg(target_os = "linux")]
 const SERVICE_STATUS_LINE: &str =
     "Managed user service: Linux systemd install/status/uninstall available\n";
-#[cfg(not(target_os = "linux"))]
-const SERVICE_STATUS_LINE: &str = "Managed user service: systemd management unavailable\n";
+#[cfg(target_os = "macos")]
+const SERVICE_STATUS_LINE: &str =
+    "Managed user service: macOS launchd install/status/uninstall available\n";
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const SERVICE_STATUS_LINE: &str = "Managed user service: management unavailable\n";
 
 pub struct AgenturmApp {
     kernel: Kernel,
@@ -1022,11 +1032,41 @@ pub fn execute_service(action: &ServiceCommand) -> Result<String, String> {
     {
         execute_systemd_service(action)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        execute_launchd_service(action)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = action;
         Err("Agenturm managed background collection is unavailable on this platform; use the foreground cockpit".into())
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn prepare_service_spec(
+    config: &std::path::Path,
+    db: &std::path::Path,
+    interval_ms: u64,
+) -> Result<ServiceSpec, String> {
+    let config = std::fs::canonicalize(config)
+        .map_err(|error| format!("resolve collection config failed: {error}"))?;
+    let validated = load_collection_config(&config)?;
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("resolve Agenturm executable failed: {error}"))?;
+    let database = absolute_database_path(db)?;
+    validate_service_database_isolation(&database, &validated.sources)?;
+    if let Some(follow) = &validated.follow {
+        validate_source_root_isolation(&database, follow.selection.roots())?;
+    }
+    let database = prepare_database_path(&database)?;
+    Ok(ServiceSpec {
+        executable,
+        collection_config: config,
+        database,
+        interval_ms,
+        otlp_port: trace_receiver::collector_port()?,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -1039,24 +1079,7 @@ fn execute_systemd_service(action: &ServiceCommand) -> Result<String, String> {
             db,
             interval_ms,
         } => {
-            let config = std::fs::canonicalize(config)
-                .map_err(|error| format!("resolve collection config failed: {error}"))?;
-            let validated = load_collection_config(&config)?;
-            let executable = std::env::current_exe()
-                .map_err(|error| format!("resolve Agenturm executable failed: {error}"))?;
-            let database = absolute_database_path(db)?;
-            validate_service_database_isolation(&database, &validated.sources)?;
-            if let Some(follow) = &validated.follow {
-                validate_source_root_isolation(&database, follow.selection.roots())?;
-            }
-            let database = prepare_database_path(&database)?;
-            let spec = ServiceSpec {
-                executable,
-                collection_config: config,
-                database,
-                interval_ms: *interval_ms,
-                otlp_port: trace_receiver::collector_port()?,
-            };
+            let spec = prepare_service_spec(config, db, *interval_ms)?;
             let path = install_user_service(&spec, &unit_directory, &mut manager)?;
             Ok(format!(
                 "Installed and started Agenturm user service at {}.\n",
@@ -1071,7 +1094,33 @@ fn execute_systemd_service(action: &ServiceCommand) -> Result<String, String> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+fn execute_launchd_service(action: &ServiceCommand) -> Result<String, String> {
+    let directory = launch_agents_directory()?;
+    let domain = current_gui_domain()?;
+    let mut manager = Launchctl;
+    match action {
+        ServiceCommand::Install {
+            config,
+            db,
+            interval_ms,
+        } => {
+            let spec = prepare_service_spec(config, db, *interval_ms)?;
+            let path = install_user_launch_agent(&spec, &directory, &domain, &mut manager)?;
+            Ok(format!(
+                "Installed and started Agenturm user service at {}.\n",
+                path.display()
+            ))
+        }
+        ServiceCommand::Uninstall => {
+            uninstall_user_launch_agent(&directory, &domain, &mut manager)?;
+            Ok("Stopped and uninstalled Agenturm user service.\n".into())
+        }
+        ServiceCommand::Status => status_user_launch_agent(&domain, &mut manager),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn validate_service_database_isolation(
     database: &std::path::Path,
     sources: &[ConfiguredSource],
@@ -1082,7 +1131,7 @@ fn validate_service_database_isolation(
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn validate_source_root_isolation<'a>(
     database: &std::path::Path,
     roots: impl IntoIterator<Item = &'a std::path::Path>,
@@ -1123,7 +1172,70 @@ fn systemd_user_unit_directory() -> Result<PathBuf, String> {
     Ok(config_home.join("systemd").join("user"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+fn launch_agents_directory() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME").ok_or_else(|| {
+        "HOME is unavailable; set HOME to the logged-in user's home directory".to_owned()
+    })?;
+    let home = PathBuf::from(home);
+    if !home.is_absolute() {
+        return Err("HOME must be an absolute path for the user LaunchAgents directory".into());
+    }
+    if home
+        .to_str()
+        .is_some_and(|value| value.chars().any(char::is_control))
+    {
+        return Err("HOME cannot contain control characters".into());
+    }
+    Ok(home.join("Library").join("LaunchAgents"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn managed_service_directory() -> Result<PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    {
+        systemd_user_unit_directory()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        launch_agents_directory()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn installed_service_config(
+    database: &std::path::Path,
+    directory: &std::path::Path,
+) -> Option<PathBuf> {
+    let database = absolute_database_path(database).ok()?;
+    #[cfg(target_os = "linux")]
+    {
+        agenturm_service::cockpit_service_config(&database, directory)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        agenturm_service::cockpit_launch_agent_config(&database, directory)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn start_cockpit_user_service(database: &std::path::Path) -> Result<PathBuf, String> {
+    let directory = managed_service_directory()?;
+    #[cfg(target_os = "linux")]
+    {
+        let mut manager = Systemctl;
+        agenturm_service::start_cockpit_user_service(database, &directory, &mut manager)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let database = absolute_database_path(database)?;
+        let domain = current_gui_domain()?;
+        let mut manager = Launchctl;
+        start_cockpit_launch_agent(&database, &directory, &domain, &mut manager)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn absolute_database_path(path: &std::path::Path) -> Result<PathBuf, String> {
     let absolute = if path.is_absolute() {
         path.to_owned()
@@ -1143,7 +1255,7 @@ fn absolute_database_path(path: &std::path::Path) -> Result<PathBuf, String> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn prepare_database_path(path: &std::path::Path) -> Result<PathBuf, String> {
     let name = path
         .file_name()
@@ -5204,7 +5316,7 @@ fn lexical_normalize_path(path: &std::path::Path) -> PathBuf {
     normalized
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn canonicalize_with_missing_suffix(path: &std::path::Path) -> Result<PathBuf, String> {
     let mut cursor = path.to_path_buf();
     let mut missing_suffix = Vec::new();
@@ -5504,7 +5616,7 @@ pub fn render(command: Command) -> String {
             "On Linux and macOS, the default cockpit loads selected IDs from the enabled array in agenturm-rust/extensions.json under your configuration directory.\n",
             "Use `backup --bundle` to include saved tasks, handoffs, and reviews. Open history.sqlite in the restored directory.\n",
             "Collection config is versioned JSON; relative executable and source paths resolve beside the config.\n",
-            "On Linux, install the managed foreground collector with `agenturm service install`.\n",
+            "On Linux (systemd) and macOS (launchd), install the managed foreground collector with `agenturm service install`.\n",
         )
         .into(),
         Command::Version => format!("agenturm {}\n", env!("CARGO_PKG_VERSION")),
@@ -7516,13 +7628,18 @@ mod tests {
         assert!(status.contains(
             "Configured multi-source collection: one-shot and foreground watch available"
         ));
-        assert!(
-            status
-                .contains("Managed user service: Linux systemd install/status/uninstall available")
-        );
+        #[cfg(target_os = "linux")]
+        let expected_service =
+            "Managed user service: Linux systemd install/status/uninstall available";
+        #[cfg(target_os = "macos")]
+        let expected_service =
+            "Managed user service: macOS launchd install/status/uninstall available";
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let expected_service = "Managed user service: management unavailable";
+        assert!(status.contains(expected_service));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn service_database_overlap_resolves_symlinks_before_missing_source_suffixes() {
         use std::os::unix::fs::symlink;

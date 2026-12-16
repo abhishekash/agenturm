@@ -294,6 +294,9 @@ dependencies = [
 [[package]]
 name = "agenturm-service"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "agenturm-source-process"

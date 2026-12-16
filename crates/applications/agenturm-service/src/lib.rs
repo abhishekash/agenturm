@@ -9,6 +9,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod launchd;
+
+pub use launchd::{
+    LAUNCH_AGENT_FILE_NAME, LAUNCH_AGENT_LABEL, Launchctl, cockpit_launch_agent_config,
+    current_gui_domain, install_user_launch_agent, parse_launch_agent_plist,
+    render_launch_agent_plist, start_cockpit_launch_agent, status_user_launch_agent,
+    stop_user_launch_agent, uninstall_user_launch_agent,
+};
+
 pub const UNIT_NAME: &str = "agenturm-collector.service";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -142,7 +151,7 @@ fn install_unit(
 ) -> Result<PathBuf, String> {
     let unit_path = unit_directory.join(UNIT_NAME);
     let existed = unit_path.exists();
-    atomic_write_private(&unit_path, contents.as_bytes())?;
+    atomic_write_private(&unit_path, contents.as_bytes(), "service unit")?;
     manager.run(&["--user", "daemon-reload"]).map_err(|error| {
         format!(
             "service unit was written to {} but {error}",
@@ -264,7 +273,7 @@ fn read_systemd_word(word: &str) -> Option<(PathBuf, &str)> {
     None
 }
 
-fn validate_spec(spec: &ServiceSpec) -> Result<(), String> {
+pub(crate) fn validate_spec(spec: &ServiceSpec) -> Result<(), String> {
     if spec.otlp_port == 0 {
         return Err("the collector OTLP port must be nonzero".into());
     }
@@ -314,15 +323,19 @@ fn systemd_word(path: &Path) -> Result<String, String> {
     Ok(escaped)
 }
 
-fn atomic_write_private(path: &Path, contents: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write_private(path: &Path, contents: &[u8], kind: &str) -> Result<(), String> {
     let parent = path
         .parent()
-        .ok_or_else(|| "systemd unit path has no parent directory".to_owned())?;
+        .ok_or_else(|| format!("{kind} path has no parent directory"))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("{kind} path must have a UTF-8 file name"))?;
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "system clock is before the Unix epoch".to_owned())?
         .as_nanos();
-    let temporary = parent.join(format!(".{UNIT_NAME}.{}.{}.tmp", std::process::id(), nonce));
+    let temporary = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), nonce));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -332,15 +345,15 @@ fn atomic_write_private(path: &Path, contents: &[u8]) -> Result<(), String> {
     }
     let mut file = options
         .open(&temporary)
-        .map_err(|error| format!("create temporary service unit failed: {error}"))?;
+        .map_err(|error| format!("create temporary {kind} failed: {error}"))?;
     if let Err(error) = file.write_all(contents).and_then(|()| file.sync_all()) {
         let _ = fs::remove_file(&temporary);
-        return Err(format!("write service unit failed: {error}"));
+        return Err(format!("write {kind} failed: {error}"));
     }
     drop(file);
     if let Err(error) = fs::rename(&temporary, path) {
         let _ = fs::remove_file(&temporary);
-        return Err(format!("install service unit failed: {error}"));
+        return Err(format!("install {kind} failed: {error}"));
     }
     Ok(())
 }
