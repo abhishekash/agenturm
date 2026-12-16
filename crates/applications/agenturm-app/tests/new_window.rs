@@ -616,9 +616,11 @@ impl Fixture {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let working = root.join("project ; résumé – 日本語");
         std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let working = root.join("project ; résumé – 日本語");
         std::fs::create_dir(&working).unwrap();
+        let working = std::fs::canonicalize(&working).unwrap();
         Self { root, working }
     }
 
