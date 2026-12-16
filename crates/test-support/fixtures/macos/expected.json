@@ -1,0 +1,90 @@
+{
+  "fixture_set": "macos-synthetic-p003",
+  "workspace_suffix": "workspaces/draft review – ünïcode",
+  "duplicate_session_id": "shared-session-003",
+  "synthetic_registration": {
+    "plugin_id": "fixture.macos-synthetic-003",
+    "roster_format": "pi-session-info/1",
+    "default_plugin": "fixture.macos-synthetic-003",
+    "source_id": "fixture.synthetic-003"
+  },
+  "providers": [
+    {
+      "provider": "codex",
+      "plugin_id": "example.rust-codex-harness",
+      "source_id": "harness.codex",
+      "session_id": "shared-session-003",
+      "title": "Codex explicit title",
+      "prompt": "review the synthetic Codex handoff CODEX_SENTINEL_7f3a",
+      "sentinel": "CODEX_SENTINEL_7f3a",
+      "source_relative": "home/.codex/sessions/2026/11/20/rollout-2026-11-20T12-00-00-shared-session-003.jsonl",
+      "turn_id": "codex-turn-001"
+    },
+    {
+      "provider": "claude",
+      "plugin_id": "example.rust-claude-harness",
+      "source_id": "harness.claude",
+      "session_id": "shared-session-003",
+      "title": "Claude explicit title",
+      "prompt": "review the synthetic Claude handoff CLAUDE_SENTINEL_91bc",
+      "sentinel": "CLAUDE_SENTINEL_91bc",
+      "source_relative": "home/.claude/projects/workspaces-draft-review/11111111-2222-3333-4444-555555555555.jsonl",
+      "turn_id": "claude-turn-001"
+    },
+    {
+      "provider": "pi",
+      "plugin_id": "example.rust-pi-harness",
+      "source_id": "harness.pi",
+      "session_id": "pi-session-003",
+      "title": "Pi explicit title",
+      "prompt": "review the synthetic Pi handoff PI_SENTINEL_55d0",
+      "sentinel": "PI_SENTINEL_55d0",
+      "source_relative": "home/.pi/agent/sessions/draft-review/2026-11-20T12-00-00_pi-session-003.jsonl",
+      "turn_id": "pi-turn-001"
+    },
+    {
+      "provider": "opencode",
+      "plugin_id": "example.rust-opencode-harness",
+      "source_id": "harness.opencode",
+      "session_id": "ses_003p003",
+      "title": "OpenCode explicit title",
+      "prompt": "review the synthetic OpenCode handoff OPENCODE_SENTINEL_2e77",
+      "sentinel": "OPENCODE_SENTINEL_2e77",
+      "source_relative": "home/Library/Application Support/opencode/opencode.db",
+      "turn_id": null
+    },
+    {
+      "provider": "kiro",
+      "plugin_id": "example.rust-kiro-harness",
+      "source_id": "harness.kiro",
+      "session_id": "sess_003p003",
+      "title": null,
+      "prompt": "review the synthetic Kiro handoff KIRO_SENTINEL_8c41",
+      "sentinel": "KIRO_SENTINEL_8c41",
+      "source_relative": "home/.kiro/sessions/sess_003p003/messages.jsonl",
+      "turn_id": "kiro-turn-001",
+      "worker_source_relative": "home/.kiro/sessions/sess_003p003/sub-executions/worker-003.jsonl",
+      "worker_session_id": "worker-003"
+    }
+  ],
+  "unnamed_sessions": [
+    {
+      "provider": "pi",
+      "session_id": "pi-unnamed-003",
+      "title": null,
+      "source_relative": "home/.pi/agent/sessions/draft-review/2026-11-20T12-00-00_pi-unnamed-003.jsonl"
+    },
+    {
+      "provider": "opencode",
+      "session_id": "ses_unnamed_003",
+      "title": null
+    }
+  ],
+  "prompts_101": {
+    "provider": "pi",
+    "count": 101,
+    "turn_id_prefix": "prompt-",
+    "tie_indices": [50, 51],
+    "sentinel_prefix": "PI_SENTINEL_55d0-"
+  }
+}
