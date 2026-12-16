@@ -100,6 +100,7 @@ jobs:
           rm -rf "$tap_link"
           mkdir -p "$(dirname "$tap_link")"
           ln -s "$tap" "$tap_link"
+          brew trust abhishekash/tap
           echo "Staged 0.3.29 formula and linked isolated tap at $tap_link"
       - name: Exercise fresh Homebrew install, audit, test, and uninstall
         shell: bash
