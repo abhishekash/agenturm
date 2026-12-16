@@ -7111,7 +7111,9 @@ mod tests {
     fn extension_catalog_rejects_bad_schema_declarations_and_oversized_files() {
         let directory = extension_catalog_test_directory();
         let executable = directory.join("plugin");
-        std::fs::copy("/bin/true", &executable).unwrap();
+        std::fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
         let catalog_path = directory.join("extensions.json");
         let valid_entry = extension_catalog_entry("example.selected", "plugin");
         let selected = vec!["example.selected".to_owned()];
