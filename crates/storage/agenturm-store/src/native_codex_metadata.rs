@@ -360,6 +360,10 @@ mod tests {
                     .as_nanos()
             ));
             fs::create_dir(&prefix).unwrap();
+            // Darwin's `/var` temp alias is a symlink to `/private/var`.
+            // Resolve this trusted test root before SQLite's NOFOLLOW open;
+            // keep any deliberately linked database member below it intact.
+            let prefix = prefix.canonicalize().unwrap();
             Self(prefix)
         }
 
