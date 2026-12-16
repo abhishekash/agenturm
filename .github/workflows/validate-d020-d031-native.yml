@@ -1,0 +1,191 @@
+name: D-020 D-031 macOS native qualification
+
+on:
+  push:
+    branches: [ci/d020-d031-native-fe4cff3d]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 50
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          [[ $(git diff --name-only fe4cff3d36ca5908297825fdecd144d27a15d0f3 HEAD) == '.github/workflows/validate-d020-d031-native.yml' ]]
+          git merge-base --is-ancestor fe4cff3d36ca5908297825fdecd144d27a15d0f3 HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: D-020 launchd and service suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_suite() {
+            local label=$1
+            shift
+            local log="$RUNNER_TEMP/$label.log"
+            if ! CARGO_BUILD_JOBS=1 cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            cat "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          run_suite d020-service -p agenturm-service
+          run_suite d020-lib-service -p agenturm-app --lib service
+          run_suite d020-lib-doctor -p agenturm-app --lib doctor
+          run_suite d020-lib-status -p agenturm-app --lib status_output
+          run_suite d020-launchd-cli -p agenturm-app --test launchd_service
+      - name: D-031 native backup suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_suite() {
+            local label=$1
+            shift
+            local log="$RUNNER_TEMP/$label.log"
+            if ! CARGO_BUILD_JOBS=1 cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            cat "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          run_suite d031-store-backup -p agenturm-store --lib backup
+          run_suite d031-workspace-backup -p agenturm-app --test workspace_backup
+          run_suite d031-read-incarnation -p agenturm-app --test read_incarnation
+          run_suite d031-task-cli -p agenturm-app --test task_cli
+      - name: Build binaries for real launchd disposable-user lifecycle
+        run: CARGO_BUILD_JOBS=1 cargo build --locked --bin agenturm --bin agenturm-plugin-host --bin agenturm-pi-harness
+      - name: D-020 real launchd disposable user lifecycle and plutil lint
+        shell: bash
+        run: |
+          set -euo pipefail
+          workspace="$GITHUB_WORKSPACE"
+          bin="$workspace/target/debug/agenturm"
+          host="$workspace/target/debug/agenturm-plugin-host"
+          adapter="$workspace/target/debug/agenturm-pi-harness"
+          root="$RUNNER_TEMP/d020-native-root"
+          home="$RUNNER_TEMP/d020-native-home"
+          rm -rf "$root" "$home"
+          mkdir -p "$root/state" "$home/Library/LaunchAgents"
+          chmod 700 "$home" "$home/Library/LaunchAgents"
+          unrelated="$home/Library/LaunchAgents/com.example.unrelated.plist"
+          printf 'unrelated-owner-agent\n' > "$unrelated"
+          session="$root/session.jsonl"
+          printf '%s\n' \
+            '{"type":"session","id":"d020-native-pi"}' \
+            '{"type":"message","id":"m1","timestamp":"2026-11-20T12:00:01Z","message":{"role":"assistant","stopReason":"stop","usage":{"input":8,"output":3},"content":[]}}' \
+            > "$session"
+          config="$root/sources.json"
+          python3 - "$host" "$adapter" "$session" "$config" <<'PY'
+          import json, sys
+          host, adapter, session, config = sys.argv[1:]
+          with open(config, "w", encoding="utf-8") as handle:
+              json.dump({
+                  "version": 1,
+                  "plugin_host": host,
+                  "sources": [{
+                      "plugin_id": "example.rust-pi-harness",
+                      "adapter": adapter,
+                      "source_root": session,
+                      "source_id": "harness.pi",
+                  }],
+              }, handle)
+          PY
+          db="$root/state/history.sqlite"
+          plist="$home/Library/LaunchAgents/com.agenturm.collector.plist"
+          domain="gui/$(id -u)"
+          port=$(python3 - <<'PY'
+          import socket
+          s = socket.socket()
+          s.bind(("127.0.0.1", 0))
+          print(s.getsockname()[1])
+          s.close()
+          PY
+          )
+          cleanup() {
+            HOME="$home" "$bin" service uninstall >/dev/null 2>&1 || true
+            launchctl bootout "$domain/com.agenturm.collector" >/dev/null 2>&1 || true
+            rm -rf "$root" "$home"
+          }
+          trap cleanup EXIT
+          launchctl print "$domain" >/dev/null
+          echo "Graphical domain available: $domain"
+          wait_loaded() {
+            local deadline=$((SECONDS + 15))
+            while (( SECONDS < deadline )); do
+              if HOME="$home" "$bin" service status > "$root/status.txt" 2>&1 \
+                && launchctl print "$domain/com.agenturm.collector" > "$root/launchctl.txt" 2>&1; then
+                return 0
+              fi
+              sleep 0.5
+            done
+            return 1
+          }
+          wait_history() {
+            local deadline=$((SECONDS + 20))
+            while (( SECONDS < deadline )); do
+              if [[ -f $db ]] && HOME="$home" "$bin" query --db "$db" 2>/dev/null | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          rows = data.get("observations", [])
+          if not any(row.get("observation", {}).get("input_tokens") == 8 for row in rows):
+              raise SystemExit(1)
+          '; then
+                return 0
+              fi
+              sleep 0.5
+            done
+            return 1
+          }
+          for cycle in 1 2; do
+            HOME="$home" AGENTURM_OTLP_PORT="$port" "$bin" service install \
+              --config "$config" --db "$db" --interval-ms 1000
+            test -f "$plist"
+            plutil -lint "$plist"
+            grep -Fq '<string>com.agenturm.collector</string>' "$plist"
+            grep -Fq '<string>Aqua</string>' "$plist"
+            [[ $(stat -f '%Lp' "$plist") == 600 ]]
+            wait_loaded
+            wait_history
+            pid=$(awk '/pid = / { print $3; exit }' "$root/launchctl.txt")
+            [[ $pid =~ ^[0-9]+$ ]]
+            kill -0 "$pid"
+            ps -p "$pid" -o command= | grep -Fq -- "$db"
+            echo "Cycle $cycle: plutil valid, launchd loaded PID $pid, background collector committed synthetic history"
+            # Collector keeps running after the installing shell exits and status reports loaded.
+            HOME="$home" "$bin" service status | grep -q "$domain/com.agenturm.collector"
+            sleep 1
+            kill -0 "$pid"
+            HOME="$home" "$bin" service uninstall
+            test ! -e "$plist"
+            ! launchctl print "$domain/com.agenturm.collector" >/dev/null 2>&1
+            test -f "$unrelated"
+            test "$(cat "$unrelated")" == 'unrelated-owner-agent'
+            [[ $(stat -f '%Lp' "$db") == 600 ]]
+            HOME="$home" "$bin" query --db "$db" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          rows = data.get("observations", [])
+          if not any(row.get("observation", {}).get("input_tokens") == 8 for row in rows):
+              raise SystemExit(1)
+          '
+            HOME="$home" "$bin" service status > "$root/after-status.txt" 2>&1
+            grep -Eqi 'not loaded|not found|could not find' "$root/after-status.txt"
+            echo "Cycle $cycle: uninstall removed only com.agenturm.collector; unrelated agent and history retained"
+          done
+          echo "Real disposable-user launchd lifecycle passed two cycles with plutil -lint"
