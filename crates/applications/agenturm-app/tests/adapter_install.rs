@@ -41,7 +41,7 @@ fn independently_built_adapter_installs_and_is_explicitly_selected_for_collectio
     let package = root.0.join("package with spaces");
     fs::create_dir_all(&package).unwrap();
     let binary = package.join("standalone-test-harness");
-    fs::copy(executable, &binary).unwrap();
+    fs::copy(&executable, &binary).unwrap();
     let digest = format!("{:x}", Sha256::digest(fs::read(&binary).unwrap()));
     let manifest = package.join("manifest.json");
     let mut declaration = json!({
@@ -107,7 +107,7 @@ fn independently_built_adapter_installs_and_is_explicitly_selected_for_collectio
     let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
     assert_eq!(shown["sha256"], digest);
     assert_eq!(shown["adapter"], format!("artifacts/{digest}"));
-    fs::copy(executable, &binary).unwrap();
+    fs::copy(&executable, &binary).unwrap();
     let retry = install(&managed);
     assert!(
         retry.status.success(),
