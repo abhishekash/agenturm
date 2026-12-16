@@ -1,0 +1,97 @@
+name: Essentials D-006 and D-010 native qualification
+
+on:
+  push:
+    branches: [ci/essentials-native-ae27ccb2]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and integrated inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers -productVersion
+          git rev-parse HEAD
+          git merge-base --is-ancestor ae27ccb21ab373da7c7c4fe323b3114fb9d77d8e HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+          cat > "$RUNNER_TEMP/run_checked.sh" <<'SH'
+          run_checked() {
+            label="$1"
+            shift
+            log="$RUNNER_TEMP/$label.log"
+            if ! cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            tail -n 16 "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          SH
+      - name: Darwin workspace all-targets
+        run: cargo check --workspace --locked --all-targets --target aarch64-apple-darwin
+      - name: Build pinned plugin host and provider adapters
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin agenturm-plugin-host
+          for provider in pi codex claude kiro opencode; do
+            cargo build --locked --bin "agenturm-$provider-harness"
+          done
+      - name: D-010 app roster, session, doctor and UI tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/run_checked.sh"
+          run_checked native-roster -p agenturm-app --lib native_session_context
+          run_checked session-titles -p agenturm-app --lib session_
+          run_checked doctor -p agenturm-app --lib doctor
+          run_checked roster-ui -p agenturm-ui --lib
+      - name: D-010 fixture and configured collection suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/run_checked.sh"
+          run_checked macos-codex -p agenturm-app --test macos_codex_roster
+          run_checked macos-opencode -p agenturm-app --test macos_opencode_roster
+          run_checked macos-pi -p agenturm-app --test macos_pi_roster
+          run_checked macos-kiro -p agenturm-app --test macos_kiro_roster
+          run_checked macos-synthetic -p agenturm-app --test macos_synthetic_fixtures
+          run_checked configured-collection -p agenturm-app --test configured_collection
+      - name: D-006 portable prompt CLI and PTY suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          export AGENTURM_RUNTIME_PLUGIN_HOST="$PWD/target/debug/agenturm-plugin-host"
+          export AGENTURM_RUNTIME_PI_ADAPTER="$PWD/target/debug/agenturm-pi-harness"
+          export AGENTURM_RUNTIME_CODEX_ADAPTER="$PWD/target/debug/agenturm-codex-harness"
+          export AGENTURM_RUNTIME_CLAUDE_ADAPTER="$PWD/target/debug/agenturm-claude-harness"
+          export AGENTURM_RUNTIME_KIRO_ADAPTER="$PWD/target/debug/agenturm-kiro-harness"
+          export AGENTURM_RUNTIME_OPENCODE_ADAPTER="$PWD/target/debug/agenturm-opencode-harness"
+          cargo test --locked -p agenturm-app --test prompt_content 2>&1 | tee "$RUNNER_TEMP/prompt-tests"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/prompt-tests"
+          for name in \
+            claude_and_kiro_preview_the_exact_native_user_rows \
+            configured_p003_prompt_history_matches_all_five_providers \
+            configured_prompt_history_handles_write_after_cursor_missing_and_replaced_sources \
+            pty_prompt_history_pages_opens_escapes_resizes_and_reopens \
+            pty_prompt_history_switches_all_five_providers_and_clears_stale_or_mutated_sources; do
+            grep -Eq "test ${name} \.\.\. ok" "$RUNNER_TEMP/prompt-tests"
+          done
+      - name: D-006 prompt navigation UI regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/run_checked.sh"
+          run_checked prompt-navigation -p agenturm-ui --lib rapid_prompt_navigation
