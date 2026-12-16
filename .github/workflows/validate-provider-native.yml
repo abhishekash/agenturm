@@ -1,0 +1,80 @@
+name: Provider roster native qualification
+
+on:
+  push:
+    branches: [ci/provider-native-8b70c23b]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify native host and exact provider inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers -productVersion
+          git rev-parse HEAD
+          for input in \
+            8b70c23b22e976768ec5083e7ce1f574006ff819 \
+            2448e64ad3aedaecf0cc8e7ca9fc9bd6eb3d38eb \
+            a3320ed981603346b6f3c21b68b061a2a20e6740 \
+            cf18b000ee73bb9b5a789266c056949a1f2b2e25 \
+            c8adcd77b37326de1b4bd44d35320ad9da416c6c; do
+            git merge-base --is-ancestor "$input" HEAD
+          done
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: Darwin workspace all-targets
+        run: cargo check --workspace --locked --all-targets --target aarch64-apple-darwin
+      - name: Native roster registration regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p agenturm-app --lib native_session_context 2>&1 | tee "$RUNNER_TEMP/native-roster"
+          grep -Eq 'test result: ok\. 13 passed; 0 failed' "$RUNNER_TEMP/native-roster"
+      - name: D-009B Claude Code roster contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p agenturm-claude-harness --test roster_contract 2>&1 | tee "$RUNNER_TEMP/claude-roster"
+          grep -Eq 'exported_registration_labels_p003_claude_fixture_and_denies_wrong_owner \.\.\. ok' "$RUNNER_TEMP/claude-roster"
+      - name: D-009C Pi roster qualification
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p agenturm-pi-harness --lib 2>&1 | tee "$RUNNER_TEMP/pi-lib"
+          cargo test --locked -p agenturm-app --test macos_pi_roster 2>&1 | tee "$RUNNER_TEMP/pi-registered"
+          grep -Eq 'committed_rename_unicode_cwd_and_exact_scope_are_returned \.\.\. ok' "$RUNNER_TEMP/pi-lib"
+          grep -Eq 'registered_pi_reader_returns_exact_committed_title_and_project_in_a_custom_root \.\.\. ok' "$RUNNER_TEMP/pi-registered"
+      - name: D-009D OpenCode roster qualification
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p agenturm-opencode-harness --lib sqlite::roster 2>&1 | tee "$RUNNER_TEMP/opencode-roster"
+          cargo test --locked -p agenturm-app --test macos_opencode_roster 2>&1 | tee "$RUNNER_TEMP/opencode-registered"
+          grep -Eq 'advanced_wal_requires_exact_owner_witness_and_preserves_files \.\.\. ok' "$RUNNER_TEMP/opencode-roster"
+          grep -Eq 'opencode_registered_reader_labels_exact_owner_and_denies_wrong_owner \.\.\. ok' "$RUNNER_TEMP/opencode-registered"
+      - name: D-009A Codex typed roster projection
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p agenturm-codex-harness --test codex_roster 2>&1 | tee "$RUNNER_TEMP/codex-projection"
+          cargo test --locked -p agenturm-app --test macos_codex_roster 2>&1 | tee "$RUNNER_TEMP/codex-registered"
+          grep -Eq 'retained_missing_rollout_requires_home_source_identity_and_never_lets_index_override_state_title \.\.\. ok' "$RUNNER_TEMP/codex-projection"
+          grep -Eq 'codex_p003_fixture_projects_explicit_state_name_and_project_through_d008 \.\.\. ok' "$RUNNER_TEMP/codex-registered"
+      - name: D-009E Kiro identity fallback
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p agenturm-kiro-harness --lib 2>&1 | tee "$RUNNER_TEMP/kiro-lib"
+          cargo test --locked -p agenturm-app --test macos_kiro_roster 2>&1 | tee "$RUNNER_TEMP/kiro-registered"
+          grep -Eq 'supported_parent_and_worker_schema_projects_no_title_or_project \.\.\. ok' "$RUNNER_TEMP/kiro-lib"
+          grep -Eq 'kiro_p003_parent_and_worker_project_no_invented_label_or_project \.\.\. ok' "$RUNNER_TEMP/kiro-registered"
