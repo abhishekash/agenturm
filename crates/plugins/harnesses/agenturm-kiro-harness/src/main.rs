@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod identity;
 mod kiro;
 
 use agenturm_jsonl_source::{Result, SourceFormat};
