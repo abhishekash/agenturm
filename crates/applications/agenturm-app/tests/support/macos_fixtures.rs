@@ -97,6 +97,11 @@ impl FixtureRoot {
             "fixture root {} must not already exist",
             root.display()
         );
+        // The system temp directory on macOS reaches the real temp volume via
+        // the /var alias. Resolve this trusted synthetic root once after
+        // creating it; production source opens keep refusing symlink aliases.
+        fs::create_dir_all(&root).expect("create fixture root");
+        let root = root.canonicalize().expect("canonicalize fixture root");
         let mut fixture = Self {
             root,
             opencode_writer: None,
@@ -319,6 +324,10 @@ impl FixtureRoot {
 
     fn clone_root(&self) -> Self {
         let target = unique_root();
+        fs::create_dir_all(&target).expect("create fixture clone root");
+        let target = target
+            .canonicalize()
+            .expect("canonicalize fixture clone root");
         copy_tree(&self.root, &target);
         let mut cloned = Self {
             root: target,

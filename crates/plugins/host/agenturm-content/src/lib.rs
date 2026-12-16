@@ -3419,6 +3419,14 @@ mod portable_prompt_proof_tests {
         prompt: &'static str,
     }
 
+    fn assert_canonical_fixture_root(root: &FixtureRoot) {
+        assert_eq!(
+            root.root().to_path_buf(),
+            root.root().canonicalize().expect("canonical fixture root"),
+            "trusted synthetic fixture root must be canonical"
+        );
+    }
+
     struct PromptFixture {
         root: FixtureRoot,
         store: Store,
@@ -3427,6 +3435,7 @@ mod portable_prompt_proof_tests {
     impl PromptFixture {
         fn build() -> Self {
             let root = FixtureRoot::build();
+            assert_canonical_fixture_root(&root);
             let db = root.root().join("prompt-history.sqlite");
             Self {
                 store: Store::open_collector(&db).unwrap(),
@@ -3829,6 +3838,37 @@ mod portable_prompt_proof_tests {
                 )
                 .unwrap_err();
                 assert!(!called, "{}", case.provider);
+                assert!(
+                    error.contains("selected revision is unavailable"),
+                    "{}: {error}",
+                    case.provider
+                );
+                assert!(!error.contains(case.prompt), "{}", case.provider);
+
+                let mut called = false;
+                let error = with_selected_prompt(
+                    &fixture.store,
+                    &resolver,
+                    &source,
+                    PromptSelection {
+                        session_id: Some(case.session_id),
+                        worker_id: Some("wrong-worker-003"),
+                        event_id: &reference.event_id,
+                        revision: reference.revision,
+                        snapshot_id: reference.snapshot_id,
+                        history_identity: reference.history_identity.as_deref(),
+                    },
+                    |_| {
+                        called = true;
+                    },
+                )
+                .unwrap_err();
+                assert!(!called, "{}", case.provider);
+                assert!(
+                    error.contains("selected revision is unavailable"),
+                    "{}: {error}",
+                    case.provider
+                );
                 assert!(!error.contains(case.prompt), "{}", case.provider);
             }
 
@@ -3882,6 +3922,10 @@ mod portable_prompt_proof_tests {
         )
         .unwrap_err();
         assert!(!called);
+        assert!(
+            error.contains("selected revision is unavailable"),
+            "{error}"
+        );
         assert!(!error.contains(codex.prompt));
     }
 
@@ -3928,7 +3972,7 @@ mod portable_prompt_proof_tests {
         assert!(!called);
         assert!(output.is_empty(), "mutation must not leak private bytes");
         assert!(!error.contains(PI_SENTINEL));
-        assert!(error.contains("changed") || error.contains("no longer matches"));
+        assert!(error.contains("no longer matches"), "{error}");
     }
 
     #[test]
@@ -3942,18 +3986,25 @@ mod portable_prompt_proof_tests {
                 list_for_worker(&fixture.store, &resolver, &source, case.session_id, None).unwrap();
             let reference = &references[0];
             let path = fixture.root.source_root("pi");
+            let original_len = fs::metadata(&path).unwrap().len();
             if variant == "symlink" {
                 let real = path.with_extension("jsonl.real");
                 fs::rename(&path, &real).unwrap();
                 std::os::unix::fs::symlink(&real, &path).unwrap();
+                assert!(
+                    fs::symlink_metadata(&path)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink()
+                );
             } else {
-                let len = fs::metadata(&path).unwrap().len();
                 fs::OpenOptions::new()
                     .write(true)
                     .open(&path)
                     .unwrap()
-                    .set_len(len / 2)
+                    .set_len(original_len / 2)
                     .unwrap();
+                assert!(fs::metadata(&path).unwrap().len() < original_len);
             }
             let mut called = false;
             let mut output = Vec::new();
@@ -3978,6 +4029,14 @@ mod portable_prompt_proof_tests {
             assert!(!called, "{variant}");
             assert!(output.is_empty(), "{variant}");
             assert!(!error.contains(PI_SENTINEL), "{variant}");
+            if variant == "symlink" {
+                assert!(
+                    error.contains("without following links"),
+                    "{variant}: {error}"
+                );
+            } else {
+                assert!(error.contains("no longer matches"), "{variant}: {error}");
+            }
         }
     }
 
@@ -3985,6 +4044,7 @@ mod portable_prompt_proof_tests {
     fn fixture_oversized_header_is_rejected_without_echoing_bytes() {
         let root = FixtureRoot::build();
         let oversized = root.variant_oversized_header();
+        assert_canonical_fixture_root(&oversized);
         let entry = oversized.provider("codex");
         let path = oversized.source_root("codex");
         let bytes = fs::read(&path).unwrap();
@@ -4070,6 +4130,7 @@ mod portable_prompt_proof_tests {
         .unwrap_err();
         assert!(!called);
         assert!(output.is_empty());
+        assert!(error.contains("no longer matches"), "{error}");
         assert!(!error.contains(CODEX_PROMPT));
         assert!(!error.contains("x".repeat(1024).as_str()));
     }
@@ -4079,6 +4140,7 @@ mod portable_prompt_proof_tests {
         // Invalid UTF-8 appended after a valid committed prompt refuses proof.
         let root = FixtureRoot::build();
         let invalid = root.variant_invalid_utf8();
+        assert_canonical_fixture_root(&invalid);
         let entry = invalid.provider("pi");
         let path = invalid.source_root("pi");
         let bytes = fs::read(&path).unwrap();
@@ -4134,29 +4196,29 @@ mod portable_prompt_proof_tests {
             })
         };
         let mut output = Vec::new();
-        assert!(
-            reveal_selected_prompt(
-                &store,
-                &resolver,
-                &ExtensionId::parse(entry.source_id).unwrap(),
-                PromptSelection {
-                    session_id: Some(PI_SESSION),
-                    worker_id: None,
-                    event_id: &event_id,
-                    revision: 0,
-                    snapshot_id: None,
-                    history_identity: None,
-                },
-                &mut output,
-            )
-            .is_err()
-        );
+        let error = reveal_selected_prompt(
+            &store,
+            &resolver,
+            &ExtensionId::parse(entry.source_id).unwrap(),
+            PromptSelection {
+                session_id: Some(PI_SESSION),
+                worker_id: None,
+                event_id: &event_id,
+                revision: 0,
+                snapshot_id: None,
+                history_identity: None,
+            },
+            &mut output,
+        )
+        .unwrap_err();
         assert!(output.is_empty());
+        assert!(error.contains("no longer matches"), "{error}");
 
         // P-003's 101-prompt Pi fixture lists and proves every exact prompt
         // including the deliberate timestamp tie at indices 50 and 51.
         let base = FixtureRoot::build();
         let many = base.prompts_101();
+        assert_canonical_fixture_root(&many);
         let entry = many.provider("pi");
         let path = many.source_root("pi");
         let bytes = fs::read(&path).unwrap();
