@@ -107,7 +107,7 @@ jobs:
         run: |
           set -euo pipefail
           tap="$RUNNER_TEMP/homebrew-tap"
-          prefix=$(brew --prefix)
+          prefix="$(brew --prefix)/opt/agenturm"
           brew style "$tap/Formula/agenturm.rb"
           brew audit --strict --new --online --formula abhishekash/tap/agenturm
           brew install abhishekash/tap/agenturm
@@ -136,7 +136,7 @@ jobs:
           set -euo pipefail
           tap="$RUNNER_TEMP/homebrew-tap"
           previous="$RUNNER_TEMP/previous-agenturm.rb"
-          prefix=$(brew --prefix)
+          prefix="$(brew --prefix)/opt/agenturm"
           cp "$previous" "$tap/Formula/agenturm.rb"
           grep -Fq 'version "0.3.19"' "$tap/Formula/agenturm.rb"
           brew install abhishekash/tap/agenturm
