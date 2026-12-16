@@ -25,7 +25,7 @@ fn main() -> ExitCode {
     };
 
     match command {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::InstallAdapter(options) => match agenturm_app::execute_adapter_install(&options) {
             Ok(output) => println!("{output}"),
             Err(message) => {

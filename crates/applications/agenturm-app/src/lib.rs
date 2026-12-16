@@ -4,7 +4,7 @@
 //! explicit one-shot and configured multi-source usage collection, and a
 //! full-screen durable-history viewer and Linux user service management.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod adapter_install;
 mod attention;
 #[cfg(target_os = "linux")]
@@ -69,7 +69,7 @@ mod workflow_route;
 #[cfg(target_os = "linux")]
 pub use broker_cli::{BrokerExecutionError, execute as execute_broker};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use adapter_install::execute as execute_adapter_install;
 
 pub use attention::{AttentionOptions, execute_attention};
@@ -272,7 +272,7 @@ pub enum Command {
     Query(HistoryQueryOptions),
     #[cfg(target_os = "linux")]
     Broker(broker_cli::BrokerOptions),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     InstallAdapter(adapter_install::Options),
     Review {
         query: HistoryQueryOptions,
@@ -897,7 +897,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         Some("status") if args.len() == 1 => Ok(Command::Status),
         #[cfg(target_os = "linux")]
         Some("broker") => broker_cli::parse(&args[1..]).map(Command::Broker),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some("adapter") => adapter_install::parse(&args[1..]).map(Command::InstallAdapter),
         Some("attention") => attention::parse(&args[1..]).map(Command::Attention),
         Some("host") => host_cli::parse(&args[1..], false).map(Command::Host),
@@ -1522,7 +1522,7 @@ fn load_process_extension_selection(
     Ok(ResolvedExtensionCatalog { extensions })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn default_cockpit_extensions(
     config_home: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
@@ -1823,7 +1823,7 @@ pub fn execute_cockpit_with_extensions(
     db: Option<&std::path::Path>,
     extensions: ResolvedExtensionCatalog,
 ) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let extensions = if db.is_none() && extensions.extensions.is_empty() {
         default_cockpit_extensions(
             std::env::var_os("XDG_CONFIG_HOME").as_deref(),
@@ -5499,7 +5499,7 @@ pub fn render(command: Command) -> String {
             "\n",
             "This explicit projection stores token counters and skips other supported facts.\n",
             "Run `agenturm` in a terminal to discover sessions and open the cockpit.\n",
-            "On Linux, the default cockpit loads selected IDs from the enabled array in agenturm-rust/extensions.json under your configuration directory.\n",
+            "On Linux and macOS, the default cockpit loads selected IDs from the enabled array in agenturm-rust/extensions.json under your configuration directory.\n",
             "Use `backup --bundle` to include saved tasks, handoffs, and reviews. Open history.sqlite in the restored directory.\n",
             "Collection config is versioned JSON; relative executable and source paths resolve beside the config.\n",
             "On Linux, install the managed foreground collector with `agenturm service install`.\n",
@@ -5536,7 +5536,9 @@ pub fn render(command: Command) -> String {
         Command::Window(_) => String::new(),
         Command::Inspect(_) => String::new(),
         #[cfg(target_os = "linux")]
-        Command::Broker(_) | Command::InstallAdapter(_) => String::new(),
+        Command::Broker(_) => String::new(),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Command::InstallAdapter(_) => String::new(),
         Command::Query(_) | Command::Review { .. } | Command::Attention(_) | Command::Task(_) | Command::Investigate(_) => {
             String::new()
         }
@@ -6838,12 +6840,14 @@ mod tests {
 
     #[cfg(unix)]
     fn extension_catalog_test_directory() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let directory = std::env::temp_dir().join(format!(
-            "agenturm-app-extension-catalog-{}-{nonce}",
+            "agenturm-app-extension-catalog-{}-{nonce}-{sequence}",
             std::process::id()
         ));
         std::fs::create_dir_all(&directory).unwrap();
@@ -6872,7 +6876,7 @@ mod tests {
     fn inspect_resolves_only_selected_extension_entries_before_store_open() {
         let directory = extension_catalog_test_directory();
         let executable = directory.join("extension-fixture");
-        std::fs::copy("/bin/true", &executable).unwrap();
+        std::fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
         let metadata = std::fs::metadata(&executable).unwrap();
         let mut permissions = metadata.permissions();
         use std::os::unix::fs::PermissionsExt;
@@ -6933,7 +6937,7 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn cockpit_enables_only_selected_user_extensions_and_accepts_explicit_inspect_flags() {
         let directory = extension_catalog_test_directory();
@@ -6953,10 +6957,16 @@ mod tests {
         );
         assert!(defaults().unwrap().extensions.is_empty());
 
+        let plugin = directory.join("plugin");
+        std::fs::write(&plugin, b"#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let mut catalog = serde_json::json!({
             "version": 1,
             "extensions": [
-                extension_catalog_entry("example.selected", "/bin/true"),
+                extension_catalog_entry("example.selected", plugin.to_str().unwrap()),
                 extension_catalog_entry("example.unselected", "missing")
             ]
         });

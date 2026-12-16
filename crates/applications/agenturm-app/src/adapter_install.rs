@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -346,9 +347,7 @@ fn install(options: &InstallOptions) -> Result<String, String> {
         }
         Err(_) => return Err("Cannot publish adapter artifact".into()),
     }
-    artifacts
-        .sync_all()
-        .map_err(|_| "Cannot synchronize adapter artifact directory")?;
+    sync_directory(&artifacts, "Cannot synchronize adapter artifact directory")?;
 
     publish_catalog(&root, &root_path, &catalog)
 }
@@ -376,8 +375,7 @@ fn publish_catalog(root: &File, path: &Path, catalog: &[u8]) -> Result<String, S
     catalog_result(root, path)?;
     renameat(root, &catalog_temp.name, root, CATALOG)
         .map_err(|_| "Cannot publish adapter catalog")?;
-    root.sync_all()
-        .map_err(|_| "Cannot synchronize adapter catalog directory")?;
+    sync_directory(root, "Cannot synchronize adapter catalog directory")?;
     catalog_result(root, path)
 }
 
@@ -506,9 +504,7 @@ fn read_bounded(file: File) -> Result<Vec<u8>, String> {
 
 fn private_directory(parent: &File, name: &OsStr) -> Result<File, String> {
     match mkdirat(parent, name, PRIVATE_DIR) {
-        Ok(()) => parent
-            .sync_all()
-            .map_err(|_| "Cannot synchronize private adapter directory")?,
+        Ok(()) => sync_directory(parent, "Cannot synchronize private adapter directory")?,
         Err(Errno::EXIST) => {}
         Err(_) => return Err("Cannot create private adapter directory".into()),
     }
@@ -540,11 +536,22 @@ fn verify_private_file(file: &File, mode: Mode) -> Result<(), String> {
     if !metadata.is_file()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.nlink() != 1
-        || metadata.mode() & 0o7777 != mode.bits()
+        || metadata.mode() & 0o7777 != mode_bits(mode)
     {
         return Err("Managed adapter file is not a private regular file".into());
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn mode_bits(mode: Mode) -> u32 {
+    // Darwin's `mode_t` is 16 bits while `MetadataExt::mode` widens to u32.
+    u32::from(mode.bits())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn mode_bits(mode: Mode) -> u32 {
+    mode.bits()
 }
 
 fn lock_catalog(root: &File, create: bool) -> Result<CatalogLock, String> {
@@ -572,6 +579,46 @@ impl Drop for CatalogLock {
     }
 }
 
+fn sync_directory(directory: &File, message: &'static str) -> Result<(), String> {
+    match directory.sync_all() {
+        Ok(()) => Ok(()),
+        // APFS and other Darwin filesystems may reject directory fsync even
+        // though the staged file and atomic renames are already durable.
+        #[cfg(target_os = "macos")]
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EINVAL) | Some(libc::ENOTSUP)
+            ) =>
+        {
+            Ok(())
+        }
+        Err(_) => Err(message.into()),
+    }
+}
+
+fn directory_path(directory: &File) -> Result<PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(PathBuf::from(format!(
+            "/proc/self/fd/{}",
+            directory.as_raw_fd()
+        )))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = rustix::fs::getpath(directory)
+            .map_err(|_| "Cannot locate managed adapter directory".to_string())?;
+        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(path.as_bytes())))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = directory;
+        Err("Managed adapter directories are unsupported on this platform".into())
+    }
+}
+
 fn existing_plugins(root: &File, artifacts: &File) -> Result<Vec<ManagedEntry>, String> {
     let catalog = match openat(root, CATALOG, READ, Mode::empty()) {
         Ok(file) => File::from(file),
@@ -579,7 +626,7 @@ fn existing_plugins(root: &File, artifacts: &File) -> Result<Vec<ManagedEntry>, 
         Err(_) => return Err("Cannot open managed adapter catalog".into()),
     };
     verify_private_file(&catalog, PRIVATE_FILE)?;
-    let root_fd = PathBuf::from(format!("/proc/self/fd/{}", root.as_raw_fd()));
+    let root_fd = directory_path(root)?;
     let mut entries = Vec::new();
     for (plugin, entry) in decode_adapter_catalog(catalog, &root_fd.join(CATALOG), true)? {
         let installed = read_member(artifacts, OsStr::new(&entry.sha256))?;
@@ -743,11 +790,15 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let directory = std::env::temp_dir().join(format!(
-                "agenturm-adapter-install-{}-{nonce}",
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+            let base = std::env::temp_dir().canonicalize().unwrap();
+            let directory = base.join(format!(
+                "agenturm adapter install fixture {}-{nonce}-{sequence}",
                 std::process::id()
             ));
             fs::create_dir(&directory).unwrap();
+            let directory = directory.canonicalize().unwrap();
             let source = directory.join("adapter");
             let bytes = format!(
                 "#!/bin/sh\nprintf started > '{}'\n",
@@ -959,6 +1010,7 @@ mod tests {
             ("adapter", json!("../adapter")),
             ("features", json!(["source-adapter/1"])),
             ("sha256", json!("0".repeat(64))),
+            ("plugin_id", json!("invalid plugin id")),
         ] {
             fixture.manifest = original.clone();
             fixture.manifest[field] = wrong;
@@ -970,6 +1022,11 @@ mod tests {
         symlink(&fixture.source, link).unwrap();
         fixture.manifest = original.clone();
         fixture.manifest["adapter"] = json!("linked-adapter");
+        fixture.write_manifest(&fixture.manifest);
+        assert!(install(&fixture.options).is_err());
+        assert!(!fixture.options.root.exists());
+        fixture.manifest = original.clone();
+        fixture.manifest["adapter"] = json!("missing-adapter");
         fixture.write_manifest(&fixture.manifest);
         assert!(install(&fixture.options).is_err());
         assert!(!fixture.options.root.exists());
