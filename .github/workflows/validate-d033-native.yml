@@ -54,15 +54,23 @@ jobs:
           ls -l "$release_dir"
       - name: Verify native candidate and installer from published archive
         shell: bash
-        env:
-          AGENTURM_TESTED_SHA: ${{ github.sha }}
-          AGENTURM_RUNNER_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          AGENTURM_MACOS_QUALIFICATION_OUTPUT: ${{ runner.temp }}/macos-qualification.txt
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/release/agenturm-0.3.29-macos-aarch64.tar.gz"
-          scripts/verify-rust-macos-candidate.sh "$archive"
-          scripts/verify-rust-macos-install.sh "$archive"
+          # The published 0.3.29 binary predates post-release doctor checks in
+          # the current-tree verifier; verify it with the matching release-tag
+          # verifier pair instead.
+          if ! git rev-parse --verify --quiet refs/tags/rust-v0.3.29 >/dev/null; then
+            git fetch --depth=1 origin refs/tags/rust-v0.3.29:refs/tags/rust-v0.3.29
+          fi
+          verifier_dir="$RUNNER_TEMP/verifier-rust-v0.3.29"
+          mkdir -p "$verifier_dir"
+          for verifier in verify-rust-macos-candidate.sh verify-rust-macos-install.sh; do
+            git show "rust-v0.3.29:scripts/$verifier" > "$verifier_dir/$verifier"
+            chmod +x "$verifier_dir/$verifier"
+          done
+          "$verifier_dir/verify-rust-macos-candidate.sh" "$archive"
+          "$verifier_dir/verify-rust-macos-install.sh" "$archive"
       - name: Verify isolated tap clone and stage verified formula
         shell: bash
         run: |
@@ -189,9 +197,13 @@ jobs:
         run: |
           set -euo pipefail
           tap_link="$(brew --repository)/Library/Taps/abhishekash/homebrew-tap"
-          brew uninstall abhishekash/tap/agenturm 2>/dev/null || true
-          brew untap abhishekash/tap >/dev/null 2>&1 || true
-          if [[ -L $tap_link ]]; then rm -f "$tap_link"; fi
+          if [[ -L $tap_link || -d $tap_link ]]; then
+            if [[ -n $(brew list --versions agenturm 2>/dev/null || true) ]]; then
+              brew uninstall abhishekash/tap/agenturm >/dev/null 2>&1 || true
+            fi
+            brew untap abhishekash/tap >/dev/null 2>&1 || true
+            if [[ -L $tap_link ]]; then rm -f "$tap_link"; fi
+          fi
           if [[ -f $RUNNER_TEMP/macos-qualification.txt ]]; then
             {
               echo '### D-033 native Homebrew and release qualification'
