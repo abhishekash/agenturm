@@ -259,7 +259,8 @@ pub(super) struct PromptSelection<'a> {
     pub history_identity: Option<&'a str>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) fn open_source_authority<'a>(
     db: &Path,
     config: &'a (impl ContentSourceConfig + ?Sized),
@@ -359,12 +360,14 @@ pub(super) fn reveal_operation_detail(
     output: &mut dyn Write,
     writer: Option<&Store>,
 ) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         if let Some(writer) = writer {
-            linux::reveal_operation_fenced(writer, config, source_id, kind, selection, output, true)
+            operations::reveal_operation_fenced(
+                writer, config, source_id, kind, selection, output, true,
+            )
         } else {
-            linux::reveal_operation_fenced(
+            operations::reveal_operation_fenced(
                 &open_store(db)?,
                 config,
                 source_id,
@@ -375,10 +378,10 @@ pub(super) fn reveal_operation_detail(
             )
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (db, config, source_id, kind, selection, output, writer);
-        Err("Operation detail preview is available on Linux".into())
+        Err("Operation detail preview is unavailable on this platform".into())
     }
 }
 
@@ -389,7 +392,7 @@ pub(super) fn reveal_review_edit(
     output: &mut dyn Write,
     writer: Option<&Store>,
 ) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let operation = &selected.operation;
         if operation.kind != OperationDetailKind::Edit {
@@ -438,10 +441,10 @@ pub(super) fn reveal_review_edit(
             },
         )?
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (db, config, selected, output, writer);
-        Err("Review edit preview is available on Linux".into())
+        Err("Review edit preview is unavailable on this platform".into())
     }
 }
 
@@ -464,10 +467,7 @@ pub fn execute_content(options: &ContentOptions, output: &mut dyn Write) -> Resu
         match &options.action {
             Action::List { .. } | Action::Preview { .. } => portable::execute(options, output),
             Action::Revoke { .. } => execute_revoke(options, output),
-            #[cfg(target_os = "linux")]
-            _ => linux::execute(options, output),
-            #[cfg(target_os = "macos")]
-            _ => Err("Privileged content preview operations are available on Linux".into()),
+            _ => operations::execute(options, output),
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -603,13 +603,15 @@ mod portable {
                     output,
                 )
             }
-            _ => Err("Privileged content preview operations are available on Linux".into()),
+            _ => Err(
+                "Privileged content preview operations require an explicit operation route".into(),
+            ),
         }
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod operations {
     use super::*;
     use agenturm_store::CodexOperationSelection;
     pub(super) fn execute(options: &ContentOptions, output: &mut dyn Write) -> Result<(), String> {

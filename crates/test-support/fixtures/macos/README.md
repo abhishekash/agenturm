@@ -87,8 +87,9 @@ cargo test --locked -p agenturm-ui --lib rapid_prompt_navigation
 ```
 
 The file-level Linux gate is split per test: portable prompt list/reveal,
-mutation and real PTY cases run on Linux and macOS, while the unported grant,
-investigation and private-operation cases remain active only on Linux. The PTY
-driver (`tests/support/prompt_pty.rs`) is self-contained and exercises paging,
-open/escape dismissal, rapid session switching, resize and reopen, and
-missing/replaced-source denial without an external Python terminal package.
+mutation, real PTY and independently approved private content operation cases
+run on Linux and macOS, while unported investigation cases remain active only
+on Linux. The PTY driver (`tests/support/prompt_pty.rs`) is self-contained and
+exercises paging, open/escape dismissal, rapid session switching, resize and
+reopen, and missing/replaced-source denial without an external Python terminal
+package.

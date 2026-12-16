@@ -1,7 +1,7 @@
 //! Shared source proof and fenced private-content delivery.
 //!
-//! Portable verified local prompt reads are available on Linux and macOS.
-//! The prompt-only surface for D-005 is:
+//! Verified local prompt reads and separately authorized private operation
+//! details are available on Linux and macOS. The prompt-only surface for D-005:
 //! - [`ResolvedSource`] and [`SourceResolver`] for one pinned configured source;
 //! - [`list`] / [`list_for_worker`] for bounded exact retained prompt references;
 //! - [`reveal_fenced`] / [`reveal_selected_prompt`] for JSON-escaped prompt text;
@@ -10,19 +10,19 @@
 //!
 //! No approval grant is needed by these prompt reads. Private operation-detail
 //! disclosure (`OperationDetailKind`, `bind`, `reveal_operation_fenced`,
-//! `with_verified_edit`, MCP and command routes) remains Linux-only until its
-//! authority is ported separately.
+//! `with_verified_edit`, MCP and command routes) requires its own source-scoped
+//! grant and exact native occurrence proof on both platforms.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod command_failure;
 
 use agenturm_jsonl_source::{CursorProof, cursor_proof};
 use agenturm_kernel::{ExtensionId, ReadSnapshot};
 use agenturm_opencode_harness::PromptSourceStamp;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use agenturm_store::bounded_text_preview;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use agenturm_store::{CodexOperationEvidence, CodexOperationSelection};
 use agenturm_store::{
     ContentGrantScope, ContentKind, FileIdentity, RegularFile, Store, UserTextEvidence,
@@ -42,7 +42,7 @@ const CLAUDE_PLUGIN_ID: &str = "example.rust-claude-harness";
 const KIRO_PLUGIN_ID: &str = "example.rust-kiro-harness";
 const OPENCODE_PLUGIN_ID: &str = "example.rust-opencode-harness";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub enum OperationDetailKind {
     Mcp,
     PiMcp,
@@ -97,7 +97,7 @@ pub struct VerifiedPrompt {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct VerifiedEdit {
     pub changes: Vec<EditChange>,
     /// Provider-specific evidence is never coerced into Codex add/update/delete
@@ -116,7 +116,7 @@ pub struct VerifiedEdit {
     rename_all = "snake_case",
     deny_unknown_fields
 )]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub enum ProviderEditDetail {
     Pi(PiEditDetail),
     Claude(ClaudeEditDetail),
@@ -125,7 +125,7 @@ pub enum ProviderEditDetail {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct VerifiedCommand {
     pub recorded_invocation: RecordedInvocation,
     pub turn_id: String,
@@ -136,13 +136,13 @@ pub struct VerifiedCommand {
 /// Native strings and argument vectors retain their original representation.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub enum RecordedInvocation {
     Text(String),
     Argv(Vec<String>),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl RecordedInvocation {
     pub fn searchable_text(&self) -> std::borrow::Cow<'_, str> {
         match self {
@@ -152,7 +152,7 @@ impl RecordedInvocation {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl VerifiedEdit {
     /// Compare recorded paths literally, including the destination of a move.
     pub fn contains_path(&self, path: &str) -> bool {
@@ -230,16 +230,16 @@ const MAX_ROW: usize = 8 * 1024;
 const MAX_TEXT_BYTES: usize = 2 * 1024;
 /// Per-string bound for revealed Claude edit detail, matching the shared
 /// user-text preview limit.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_EDIT_TEXT_BYTES: usize = MAX_TEXT_BYTES;
 /// The Claude adapter withholds translation of any message whose block
 /// count exceeds this budget, so a larger tool_use index cannot exist.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_CLAUDE_BLOCKS: usize = 128;
 const SOURCE_CHANGED: &str = "Prompt source changed or no longer matches the committed checkpoint";
 const NO_EVIDENCE: &str = "selected revision is unavailable in the current source commit";
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct OperationDefinition {
     grant: ContentKind,
     fingerprint_domain: &'static [u8],
@@ -255,7 +255,7 @@ struct OperationDefinition {
 /// harness pins its own grant kind, fingerprint domain, and native row
 /// shape; unsupported combinations deny with an explicit message instead
 /// of borrowing another harness's evidence.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn operation_definition(
     harness: Harness,
     kind: OperationDetailKind,
@@ -501,7 +501,7 @@ pub fn with_selected_prompt<T>(
         .map_err(|error| error.to_string())?
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn reveal_operation_fenced(
     store: &Store,
     resolver: &SourceResolver<'_>,
@@ -530,7 +530,7 @@ pub fn reveal_operation_fenced(
 /// Uses one exact retained edit while its provider-specific approval and
 /// evidence are fenced. Path-only patches and tool inputs retain their own
 /// shape instead of being promoted to Codex diffs.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn with_verified_edit<T>(
     store: &Store,
     resolver: &SourceResolver<'_>,
@@ -572,7 +572,7 @@ pub fn with_verified_edit<T>(
 
 /// Delivers a retained MCP payload only after the current provider-specific
 /// grant and exact native operation proof have both been rechecked.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn with_verified_mcp<T>(
     store: &Store,
     resolver: &SourceResolver<'_>,
@@ -596,7 +596,7 @@ pub fn with_verified_mcp<T>(
 }
 
 /// Pi-only MCP route; this selector cannot fall through to a Codex grant.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn with_verified_pi_mcp<T>(
     store: &Store,
     resolver: &SourceResolver<'_>,
@@ -619,7 +619,7 @@ pub fn with_verified_pi_mcp<T>(
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn with_verified_command<T>(
     store: &Store,
     resolver: &SourceResolver<'_>,
@@ -632,7 +632,7 @@ pub fn with_verified_command<T>(
 
 /// Apply terminal-result rules while the exact admitted command record and its
 /// independent content grant are fenced.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn with_verified_failed_command<T>(
     store: &Store,
     resolver: &SourceResolver<'_>,
@@ -643,7 +643,7 @@ pub fn with_verified_failed_command<T>(
     with_verified_command_matching(store, resolver, source_id, selection, true, consume)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn with_verified_command_matching<T>(
     store: &Store,
     resolver: &SourceResolver<'_>,
@@ -679,7 +679,7 @@ fn with_verified_command_matching<T>(
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn with_verified_operation<T>(
     store: &Store,
     resolver: &SourceResolver<'_>,
@@ -831,7 +831,7 @@ pub struct BoundSource {
     scope: ContentGrantScope,
     harness: Harness,
     source_path: PathBuf,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     operation_kind: Option<OperationDetailKind>,
     opencode_stamp: Option<PromptSourceStamp>,
 }
@@ -911,13 +911,13 @@ impl BoundSource {
             scope,
             harness,
             source_path: source.source_root,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             operation_kind: None,
             opencode_stamp: None,
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn open_with_kind(
         resolver: &SourceResolver<'_>,
         source_id: &ExtensionId,
@@ -1041,7 +1041,7 @@ impl BoundSource {
         Ok(texts)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn operation_definition(
         &self,
         kind: OperationDetailKind,
@@ -1056,7 +1056,7 @@ impl BoundSource {
     /// file count must all match the retained observation exactly before any
     /// path is disclosed. Paths are truncated to the shared edit-text bound
     /// and screened; unsafe text withholds the entire payload.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn opencode_edit_payload(
         &mut self,
         operation: &OperationDefinition,
@@ -1272,10 +1272,7 @@ impl BoundSource {
         resolver: &SourceResolver<'_>,
         source_id: &ExtensionId,
     ) -> Result<Self, String> {
-        #[cfg(target_os = "linux")]
         let fresh = Self::open_with_kind(resolver, source_id, self.operation_kind)?;
-        #[cfg(not(target_os = "linux"))]
-        let fresh = Self::open(resolver, source_id)?;
         if self.stamp != fresh.stamp
             || self.scope != fresh.scope
             || !fresh.stamp.matches(&fresh.file)
@@ -1300,7 +1297,7 @@ enum RowMatch<'a> {
 }
 
 impl VerifiedPrefix {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn operation_payload(
         &self,
         kind: OperationDetailKind,
@@ -1326,7 +1323,7 @@ impl VerifiedPrefix {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn codex_operation_payload(
         &self,
         operation: &OperationDefinition,
@@ -1380,7 +1377,7 @@ impl VerifiedPrefix {
 
     /// Verifies the exact Claude MCP tool_use occurrence and returns only its
     /// bounded, screened input under the independent Claude MCP grant.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn claude_mcp_payload(
         &self,
         operation: &OperationDefinition,
@@ -1472,7 +1469,7 @@ impl VerifiedPrefix {
     /// operation identities must match the row's own bytes. The turn linkage
     /// is proven store-side by the selected occurrence; this row itself never
     /// repeats it natively, so nothing about the turn is re-derived here.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn claude_edit_payload(
         &self,
         operation: &OperationDefinition,
@@ -1547,7 +1544,7 @@ impl VerifiedPrefix {
 
     /// Verifies one exact Pi assistant toolCall behind a retained file-change
     /// fact, then extracts only a bounded, grant-protected edit preview.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn pi_edit_payload(
         &self,
         operation: &OperationDefinition,
@@ -1641,7 +1638,7 @@ impl VerifiedPrefix {
 
     /// Verifies one exact retained Pi MCP toolCall before disclosing its
     /// bounded arguments under the independent Pi MCP grant.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn pi_mcp_payload(
         &self,
         operation: &OperationDefinition,
@@ -2049,7 +2046,7 @@ struct CodexUserItem {
     content: UserContent,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Deserialize)]
 struct CodexOperationRow {
     #[serde(rename = "type")]
@@ -2058,7 +2055,7 @@ struct CodexOperationRow {
     payload: CodexItemCompleted,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Deserialize)]
 struct CodexItemCompleted {
     #[serde(rename = "type")]
@@ -2068,7 +2065,7 @@ struct CodexItemCompleted {
     item: CodexOperationItem,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Deserialize)]
 struct CodexOperationItem {
     #[serde(rename = "type")]
@@ -2086,7 +2083,7 @@ struct CodexOperationItem {
     exit_code: Option<serde_json::Value>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl CodexOperationItem {
     fn command_detail(self) -> Option<OperationPayload> {
         let recorded_invocation: RecordedInvocation = serde_json::from_value(self.command?).ok()?;
@@ -2158,7 +2155,7 @@ impl CodexOperationItem {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn command_credential_flags(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let arguments: Vec<_> = lower
@@ -2186,7 +2183,7 @@ fn command_credential_flags(text: &str) -> bool {
         .any(|pair| matches!(pair[0], "-u" | "--user") && pair[1].contains(':'))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum EditAction {
@@ -2195,7 +2192,7 @@ enum EditAction {
     Update,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Deserialize, Serialize)]
 struct NativeFileChange {
     #[serde(rename = "type")]
@@ -2208,7 +2205,7 @@ struct NativeFileChange {
     move_path: Option<String>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Deserialize, Serialize)]
 pub struct EditChange {
     pub path: String,
@@ -2216,7 +2213,7 @@ pub struct EditChange {
     edit: NativeFileChange,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Serialize)]
 #[serde(untagged)]
 enum OperationPayload {
@@ -2234,7 +2231,7 @@ enum OperationPayload {
     PiEdit(PiEditDetail),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl OperationPayload {
     fn encode(&self, terminal: bool) -> Result<String, ()> {
         let encoded = serde_json::to_string(self).map_err(|_| ())?;
@@ -2259,7 +2256,7 @@ impl OperationPayload {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// One verified Claude Code file-edit tool_use, bounded for disclosure.
 /// Every revealed string is a truncated prefix of at most
 /// `MAX_EDIT_TEXT_BYTES` with an explicit marker; credential-shaped or
@@ -2281,7 +2278,7 @@ pub struct ClaudeEditDetail {
     truncated: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ClaudeEditPair {
@@ -2289,7 +2286,7 @@ struct ClaudeEditPair {
     new_string: String,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ClaudeEditDetail {
     fn display(&self) -> String {
         let action = match self.tool.as_str() {
@@ -2321,7 +2318,7 @@ impl ClaudeEditDetail {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// One verified native OpenCode patch, bounded for disclosure. Each revealed
 /// path is a truncated prefix of at most 512 bytes with an
 /// explicit marker; credential-shaped or otherwise unsafe text withholds the
@@ -2335,7 +2332,7 @@ pub struct OpenCodeEditDetail {
     truncated: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// One bounded Pi `write` or `edit` toolCall. The exact native call is
 /// displayed as a proposal; its tool result is not treated as proof that the
 /// filesystem change completed.
@@ -2354,7 +2351,7 @@ pub struct PiEditDetail {
     truncated: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl PiEditDetail {
     fn display(&self) -> String {
         let mut text = format!("Pi {} target {}", self.tool, self.path);
@@ -2375,7 +2372,7 @@ impl PiEditDetail {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl OpenCodeEditDetail {
     fn display(&self) -> String {
         let mut text = format!(
@@ -2393,7 +2390,7 @@ impl OpenCodeEditDetail {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// Extracts one bounded edit payload from a verified Claude tool_use input.
 /// Recognition is shared with the adapter through the protocol summary
 /// helper, so detail is only revealed for a tool_use whose edit counts were
@@ -2457,7 +2454,7 @@ fn claude_edit_detail(name: &str, input: Option<&serde_json::Value>) -> Option<C
     Some(detail)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pi_edit_detail(name: &str, input: &serde_json::Value) -> Option<PiEditDetail> {
     let fields = input.as_object()?;
     let path = fields.get("path")?.as_str()?;
@@ -2491,7 +2488,7 @@ fn pi_edit_detail(name: &str, input: &serde_json::Value) -> Option<PiEditDetail>
     Some(detail)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pi_operation_id(value: &str) -> Option<String> {
     if valid_id(value) {
         return Some(value.to_owned());
@@ -2507,7 +2504,7 @@ fn pi_operation_id(value: &str) -> Option<String> {
     Some(format!("pi-call/{}", hash(value.as_bytes())))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// Truncates to the edit text bound on a character boundary and applies the
 /// shared preview safety filter. The flag reports whether text was cut.
 fn bounded_edit_text(text: &str) -> Option<(String, bool)> {
@@ -2527,7 +2524,7 @@ fn bounded_edit_text(text: &str) -> Option<(String, bool)> {
     Some((filtered, truncated))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn display_edit_changes(changes: &[EditChange]) -> String {
     changes
         .iter()
@@ -2536,7 +2533,7 @@ fn display_edit_changes(changes: &[EditChange]) -> String {
         .join("\n\n")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl EditChange {
     fn display(&self) -> String {
         let action = match self.edit.action {
@@ -2561,7 +2558,7 @@ impl EditChange {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn edit_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 512
@@ -2569,7 +2566,7 @@ fn edit_path(path: &str) -> bool {
         && safe_edit_text(path)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn safe_edit_text(text: &str) -> bool {
     text.is_empty()
         || bounded_text_preview(text.to_owned(), MAX_ROW)
@@ -2578,7 +2575,7 @@ fn safe_edit_text(text: &str) -> bool {
             == Some(text)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn present_payload_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -2612,7 +2609,7 @@ struct ClaudeMessage {
     content: UserContent,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// One Claude assistant row under edit-detail verification. Native Claude
 /// rows carry many extra fields, so like `ClaudeUserRow` this reads only the
 /// bound fields and ignores the rest; every extracted value is re-checked
@@ -2632,7 +2629,7 @@ struct ClaudeOperationRow {
     message: ClaudeOperationMessage,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Deserialize)]
 struct ClaudeOperationMessage {
     content: Vec<serde_json::Value>,
@@ -2740,7 +2737,7 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn valid_operation_id(id: &str) -> bool {
     if valid_id(id) {
         return true;
@@ -2758,7 +2755,7 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 /// Opens the exact configured source and computes the existing grant binding.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn bind(
     resolver: &SourceResolver<'_>,
     source_id: &ExtensionId,
@@ -2776,7 +2773,7 @@ impl BoundSource {
 }
 
 pub use reveal_fenced as reveal_user;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use reveal_operation_fenced as reveal_operation;
 
 #[cfg(test)]
@@ -2853,7 +2850,7 @@ mod codex_guardian_tests {
                 ),
                 harness: Harness::Codex,
                 source_path: path.clone(),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 operation_kind: None,
                 opencode_stamp: None,
             };
@@ -2872,7 +2869,7 @@ mod codex_guardian_tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod cf11_cf12_operation_proof_tests {
     use super::*;
     use serde_json::{Value, json};
