@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use agenturm_store::{ObservationKind, Store};
 use serde_json::{Value, json};
@@ -249,6 +249,68 @@ fn watch_resumes_complete_records_and_replays_rotation_and_same_inode_rewrites()
             .windows(PRIVATE.len())
             .any(|bytes| bytes == PRIVATE.as_bytes())
     );
+}
+
+#[test]
+fn restart_after_partial_line_commits_once_and_replays_the_saved_cursor() {
+    let scratch = Fixture::new();
+    let db = scratch.db();
+    let input = scratch.input();
+    let first = span(1, None);
+    let second = span(2, Some(1));
+    // Only the first record has a terminating newline. The second is a
+    // complete JSON value without its record delimiter yet.
+    fs::write(&input, format!("{first}\n{second}")).unwrap();
+    let mut watcher = Watch::start(scratch.command());
+    watcher.wait_for(&db, |store| count(store) == 1);
+    let stopped = watcher.terminate();
+    assert!(stopped.status.success());
+    assert!(!String::from_utf8_lossy(&stopped.stdout).contains(PRIVATE));
+    let first_cursor = Store::open_read_only(&db)
+        .unwrap()
+        .source_cursor(SOURCE)
+        .unwrap()
+        .unwrap();
+    assert!(first_cursor.starts_with("span-jsonl-follow/1:"));
+
+    // Restarting before the partial line is completed must not commit a
+    // second row or advance the cursor.
+    let mut watcher = Watch::start(scratch.command());
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(watcher.0.try_wait().unwrap(), None);
+    let reopened = Store::open_read_only(&db).unwrap();
+    assert_eq!(count(&reopened), 1);
+    assert_eq!(
+        reopened.source_cursor(SOURCE).unwrap().unwrap(),
+        first_cursor
+    );
+    drop(reopened);
+
+    append(&input, b"\n");
+    watcher.wait_for(&db, |store| count(store) == 2);
+    let second_cursor = Store::open_read_only(&db)
+        .unwrap()
+        .source_cursor(SOURCE)
+        .unwrap()
+        .unwrap();
+    assert_ne!(second_cursor, first_cursor);
+    let stopped = watcher.terminate();
+    assert!(stopped.status.success());
+    assert!(!String::from_utf8_lossy(&stopped.stdout).contains(PRIVATE));
+
+    // A third start replays the committed file without adding rows or moving
+    // the checkpoint.
+    let mut watcher = Watch::start(scratch.command());
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(watcher.0.try_wait().unwrap(), None);
+    let reopened = Store::open_read_only(&db).unwrap();
+    assert_eq!(count(&reopened), 2);
+    assert_eq!(
+        reopened.source_cursor(SOURCE).unwrap().unwrap(),
+        second_cursor
+    );
+    drop(reopened);
+    assert!(watcher.terminate().status.success());
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Run a program with managed or explicitly selected OTLP delivery.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod endpoint;
 
 use crate::trace_import::{commit, commit_payloads, parse_source_id};
@@ -37,7 +37,7 @@ pub struct TraceRunOptions {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum TraceDestination {
     Database(PathBuf),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Endpoint {
         address: SocketAddr,
         token_file: PathBuf,
@@ -77,7 +77,7 @@ fn parse_invocation(
     }
     let mut flags = args[..delimiter].iter();
     let (mut db, mut source) = (None, None);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let (mut endpoint, mut token_file) = (None, None);
     let mut payload_scope = None;
     while let Some(flag) = flags.next() {
@@ -89,11 +89,11 @@ fn parse_invocation(
             Some("--db") if local && db.is_none() && value != "-" && value != ":memory:" => {
                 db = Some(PathBuf::from(value))
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Some("--endpoint") if local && endpoint.is_none() => {
                 endpoint = Some(endpoint::parse(value.to_str().ok_or(usage)?)?);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Some("--token-file") if local && token_file.is_none() => {
                 token_file = Some(PathBuf::from(value));
             }
@@ -107,7 +107,7 @@ fn parse_invocation(
         }
     }
     let destination = db.map(TraceDestination::Database);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let destination = match (endpoint, token_file) {
         (Some(address), Some(token_file)) => {
             if destination.is_some() || source.is_some() || payload_scope.is_some() {
@@ -127,7 +127,7 @@ fn parse_invocation(
     let source = match source {
         Some(source) => source,
         None if local => parse_source_id("otlp.run").expect("valid default launcher source"),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         None if endpoint.is_some() => {
             parse_source_id("otlp.run").expect("valid default launcher source")
         }
@@ -150,7 +150,7 @@ fn parse_invocation(
 pub fn execute_trace_run(options: &TraceRunOptions) -> Result<ExitCode, String> {
     let db = match &options.destination {
         TraceDestination::Database(db) => db,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         TraceDestination::Endpoint {
             address,
             token_file,
@@ -175,15 +175,15 @@ pub fn execute_trace_run(options: &TraceRunOptions) -> Result<ExitCode, String> 
     );
     let db = db.clone();
     let payload = options.invocation.payload_binding.clone();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let token = if payload.is_some() {
         Some(ProducerToken::generate()?)
     } else {
         None
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let token = if payload.is_some() {
-        return Err("Private trace capture requires Linux producer authentication".into());
+        return Err("Private trace capture requires Linux or macOS producer authentication".into());
     } else {
         None
     };
