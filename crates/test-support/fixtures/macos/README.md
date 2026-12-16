@@ -63,3 +63,32 @@ registration path in the smoke test.
 `FixtureRoot` owns its generated root under the system temp directory and
 removes only that root on drop. Nothing outside the root is touched; closing
 OpenCode WAL/SQLite handles is handled by the factory before return.
+
+## Prompt-history qualification (D-006)
+
+`crates/applications/agenturm-app/tests/prompt_content.rs` qualifies the
+portable prompt read path on Linux and macOS. The shared P-003 factory is
+extended at test time by `tests/support/prompt_fixtures.rs` with assistant and
+tool sentinels, a later user row beyond the committed cursor, and replaced or
+missing source variants. All five configured adapters are pinned under the
+temporary fixture root and run with an isolated temporary `HOME`.
+
+Reproduce locally from the workspace root (also the native Apple Silicon
+command):
+
+```sh
+export AGENTURM_RUNTIME_PLUGIN_HOST="$PWD/target/debug/agenturm-plugin-host"
+for provider in pi codex claude kiro opencode; do
+  export "AGENTURM_RUNTIME_$(echo "$provider" | tr '[:lower:]' '[:upper:]')_ADAPTER=$PWD/target/debug/agenturm-$provider-harness"
+done
+cargo test --locked -p agenturm-app --test prompt_content -- --list
+cargo test --locked -p agenturm-app --test prompt_content
+cargo test --locked -p agenturm-ui --lib rapid_prompt_navigation
+```
+
+The file-level Linux gate is split per test: portable prompt list/reveal,
+mutation and real PTY cases run on Linux and macOS, while the unported grant,
+investigation and private-operation cases remain active only on Linux. The PTY
+driver (`tests/support/prompt_pty.rs`) is self-contained and exercises paging,
+open/escape dismissal, rapid session switching, resize and reopen, and
+missing/replaced-source denial without an external Python terminal package.
