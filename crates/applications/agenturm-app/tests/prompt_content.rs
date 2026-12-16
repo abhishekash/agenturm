@@ -14,8 +14,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -364,7 +365,6 @@ fn cockpit_reads_revoked_prompt_without_an_extra_key(db: &str, config: &str) {
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
-    use std::time::{Duration, Instant};
 
     let size = libc::winsize {
         ws_row: 24,
@@ -2932,8 +2932,123 @@ fn isolated_command(home: &Path) -> Command {
     command
 }
 
+const CLI_TIMEOUT: Duration = Duration::from_secs(60);
+static CLI_OUTPUT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 fn run_isolated(home: &Path, args: &[&str]) -> Output {
-    isolated_command(home).args(args).output().unwrap()
+    let mut command = isolated_command(home);
+    command.args(args);
+    let label = format!("agenturm {}", args.join(" "));
+    run_bounded(command, &label, home)
+}
+
+fn run_bounded(mut command: Command, label: &str, output_dir: &Path) -> Output {
+    use std::os::unix::process::CommandExt;
+
+    let sequence = CLI_OUTPUT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let stem = format!(
+        ".agenturm-prompt-cli-{}-{sequence}-{nonce}",
+        std::process::id()
+    );
+    let stdout_path = output_dir.join(format!("{stem}.stdout"));
+    let stderr_path = output_dir.join(format!("{stem}.stderr"));
+    let stdout_file = fs::File::create(&stdout_path).unwrap_or_else(|error| {
+        panic!(
+            "create stdout capture for {label} at {}: {error}",
+            stdout_path.display()
+        )
+    });
+    let stderr_file = fs::File::create(&stderr_path).unwrap_or_else(|error| {
+        let _ = fs::remove_file(&stdout_path);
+        panic!(
+            "create stderr capture for {label} at {}: {error}",
+            stderr_path.display()
+        )
+    });
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .process_group(0);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = fs::remove_file(&stdout_path);
+            let _ = fs::remove_file(&stderr_path);
+            panic!("spawn {label}: {error}");
+        }
+    };
+    let pid = libc::pid_t::try_from(child.id()).expect("CLI PID fits pid_t");
+    let started = Instant::now();
+    let deadline = started + CLI_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                // SAFETY: negative pid targets only the child's process group.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+                let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+                let _ = fs::remove_file(&stdout_path);
+                let _ = fs::remove_file(&stderr_path);
+                panic!(
+                    "wait failed for {label} after {:?}: {error}\nstdout: {stdout}\nstderr: {stderr}",
+                    started.elapsed()
+                );
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            // SAFETY: negative pid targets only the child's process group so
+            // collect and any host/adapter descendants cannot stay alive.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let reap_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < reap_deadline {
+                if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+            let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+            let _ = fs::remove_file(&stdout_path);
+            let _ = fs::remove_file(&stderr_path);
+            panic!(
+                "timed out after {:?} waiting for {label}\nstdout: {stdout}\nstderr: {stderr}",
+                CLI_TIMEOUT
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = fs::read(&stdout_path).unwrap_or_else(|error| {
+        panic!(
+            "read stdout capture for {label} at {}: {error}",
+            stdout_path.display()
+        )
+    });
+    let stderr = fs::read(&stderr_path).unwrap_or_else(|error| {
+        panic!(
+            "read stderr capture for {label} at {}: {error}",
+            stderr_path.display()
+        )
+    });
+    let _ = fs::remove_file(&stdout_path);
+    let _ = fs::remove_file(&stderr_path);
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
 }
 
 fn pin_fixture_adapter(root: &Scratch, built: &std::ffi::OsStr) -> PathBuf {
@@ -2943,10 +3058,16 @@ fn pin_fixture_adapter(root: &Scratch, built: &std::ffi::OsStr) -> PathBuf {
 }
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_agenturm"))
-        .args(args)
-        .output()
-        .unwrap()
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agenturm"));
+    command.args(args);
+    let output_dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    run_bounded(
+        command,
+        &format!("agenturm {}", args.join(" ")),
+        &output_dir,
+    )
 }
 
 fn checked(output: Output) -> String {
