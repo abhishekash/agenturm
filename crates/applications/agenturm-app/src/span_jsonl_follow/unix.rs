@@ -149,7 +149,7 @@ impl Input {
         let file = match openat(
             &parent,
             self.path.file_name().ok_or(PATH_ERROR)?,
-            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            watch_open_flags(),
             Mode::empty(),
         ) {
             Ok(file) => File::from(file),
@@ -170,15 +170,36 @@ impl Input {
                 Err(_) => return Err(ISOLATION_ERROR.into()),
             }
         }
-        use std::os::fd::AsRawFd;
-        let pinned = format!("/proc/self/fd/{}", file.as_raw_fd());
-        let opened = File::open(pinned).map_err(|_| READ_ERROR)?;
-        let opened_metadata = opened.metadata().map_err(|_| READ_ERROR)?;
-        if identity(&opened_metadata) != identity(&metadata) || opened_metadata.nlink() != 1 {
-            return Err(PATH_ERROR.into());
-        }
+        // Linux opens the watched inode with O_PATH so it can pin the inode
+        // without following symlinks or blocking on a FIFO, then reopens the
+        // pinned descriptor through /proc for reading. Darwin has no O_PATH or
+        // /proc; opening read-only with O_NOFOLLOW|O_NONBLOCK yields the same
+        // pinned regular-file descriptor after the metadata checks above.
+        #[cfg(target_os = "linux")]
+        let (opened, opened_metadata) = {
+            use std::os::fd::AsRawFd;
+            let pinned = format!("/proc/self/fd/{}", file.as_raw_fd());
+            let opened = File::open(pinned).map_err(|_| READ_ERROR)?;
+            let opened_metadata = opened.metadata().map_err(|_| READ_ERROR)?;
+            if identity(&opened_metadata) != identity(&metadata) || opened_metadata.nlink() != 1 {
+                return Err(PATH_ERROR.into());
+            }
+            (opened, opened_metadata)
+        };
+        #[cfg(target_os = "macos")]
+        let (opened, opened_metadata) = (file, metadata);
         Ok(Some((opened, Stamp::from(&opened_metadata))))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn watch_open_flags() -> OFlags {
+    OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+#[cfg(target_os = "macos")]
+fn watch_open_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK
 }
 
 fn open_directory(path: &Path) -> Result<File, String> {

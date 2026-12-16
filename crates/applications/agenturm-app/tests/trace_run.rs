@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 const FIXTURE: &str = "AGENTURM_TEST_TRACE_PRODUCER";
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "trace_run/existing_endpoint.rs"]
 mod existing_endpoint;
 

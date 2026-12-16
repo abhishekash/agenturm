@@ -62,7 +62,7 @@ pub(super) struct BrokerTraceReceiverOptions {
 pub(super) struct ProducerToken(String);
 
 impl ProducerToken {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn from_file(path: &std::path::Path) -> Result<Self, String> {
         const INVALID: &str =
             "Bearer token file must be an owner-only regular file with 64 lowercase hex digits";
@@ -93,7 +93,7 @@ impl ProducerToken {
         Ok(Self(token.to_owned()))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn read_private_token(
         path: &std::path::Path,
         limit: usize,
@@ -123,7 +123,7 @@ impl ProducerToken {
         Ok(token)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn generate() -> Result<Self, String> {
         use std::fmt::Write as _;
 
@@ -142,7 +142,7 @@ impl ProducerToken {
         format!("authorization=Bearer%20{}", self.0)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn bearer_header(&self) -> String {
         format!("Bearer {}", self.0)
     }
@@ -275,15 +275,15 @@ pub(super) fn parse_payload_scope(
 }
 
 pub fn execute_trace_receiver(options: &TraceReceiverOptions) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let token = options
         .payload_token_file
         .as_deref()
         .map(ProducerToken::from_file)
         .transpose()?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let token = if options.payload_token_file.is_some() {
-        return Err("Private trace capture requires Linux producer authentication".into());
+        return Err("Private trace capture requires Linux or macOS producer authentication".into());
     } else {
         None
     };
@@ -919,6 +919,40 @@ fn parse_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receiver_requires_loopback_listen_and_paired_payload_authentication() {
+        let words = |text: &str| {
+            text.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            parse(&words(
+                "--listen 0.0.0.0:4318 --db history.sqlite --source-id otlp.fixture"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse(&words(
+                "--listen 127.0.0.1:4318 --db history.sqlite --source-id otlp.fixture --payload-scope standalone"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse(&words(
+                "--listen 127.0.0.1:4318 --db history.sqlite --source-id otlp.fixture --token-file token"
+            ))
+            .is_err()
+        );
+        let options = parse(&words(
+            "--listen 127.0.0.1:4318 --db history.sqlite --source-id otlp.fixture --payload-scope standalone --token-file token",
+        ))
+        .unwrap();
+        assert!(options.settings.payload_binding.is_some());
+        assert!(!options.settings.capture_log_text);
+        assert_eq!(options.payload_token_file, Some(PathBuf::from("token")));
+    }
 
     #[test]
     fn native_attention_requires_explicit_header_and_authenticated_json() {

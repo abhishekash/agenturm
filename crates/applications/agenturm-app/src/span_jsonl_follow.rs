@@ -3,8 +3,8 @@
 use super::span_jsonl_import::{self, SpanJsonlImportOptions};
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
-mod linux;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix;
 
 pub(super) const USAGE: &str = concat!(
     "agenturm watch-jsonl --file <span-jsonl-path> --db <path> --source-id otlp.<id> ",
@@ -52,13 +52,13 @@ pub(super) fn parse(args: &[String]) -> Result<SpanJsonlFollowOptions, String> {
 }
 
 pub fn execute_span_jsonl_follow(options: &SpanJsonlFollowOptions) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        linux::execute(options)
+        unix::execute(options)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = options;
-        Err("Watching span JSONL requires Linux".into())
+        Err("Watching span JSONL requires Linux or macOS".into())
     }
 }
