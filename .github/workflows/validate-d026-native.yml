@@ -1,0 +1,68 @@
+name: D-026 macOS native attention qualification
+
+on:
+  push:
+    branches: [ci/d026-native-18045dd2]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          [[ $(git diff --name-only 18045dd24b1189573e025edbff555f8cfe9066d8 HEAD) == '.github/workflows/validate-d026-native.yml' ]]
+          git merge-base --is-ancestor 18045dd24b1189573e025edbff555f8cfe9066d8 HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: D-026 native attention suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_suite() {
+            local label=$1
+            shift
+            local log="$RUNNER_TEMP/$label.log"
+            if ! CARGO_BUILD_JOBS=1 cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            cat "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          run_suite d026-attention -p agenturm-app --test attention
+          run_suite d026-workflow-status -p agenturm-app --test attention_workflow_status
+          run_suite d026-desktop-lib -p agenturm-app --lib attention::desktop
+          run_suite d026-workflow-alerts -p agenturm-app --lib workflow_alerts
+      - name: D-026 native clippy
+        run: CARGO_BUILD_JOBS=1 cargo clippy --locked -p agenturm-app --all-targets -- -D warnings
+      - name: D-026 native GUI notification capability probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          manager=$(launchctl managername 2>&1 || true)
+          echo "launchctl managername: $manager"
+          if [[ $manager == Aqua ]]; then
+            if /usr/bin/osascript -e 'display notification "Agenturm D-026 native qualification" with title "Agenturm attention"'; then
+              echo 'Native osascript notification request accepted by macOS'
+            else
+              status=$?
+              echo "Native osascript notification unavailable or denied on this runner (exit $status); product unavailable path is covered by the macOS integration test"
+            fi
+          else
+            echo 'Runner command session is not Aqua; live Notification Center delivery is unavailable and product tests cover the honest unavailable/denied path'
+          fi
