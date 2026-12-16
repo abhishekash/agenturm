@@ -1,4 +1,4 @@
-//! Durable, source-scoped Linux host measurements.
+//! Durable, source-scoped Linux and macOS host measurements.
 
 use serde::{Deserialize, Serialize};
 
@@ -33,18 +33,24 @@ pub struct HostSample {
 #[serde(rename_all = "snake_case")]
 pub enum HostPlatform {
     Linux,
+    #[serde(rename = "macos")]
+    MacOs,
 }
 
 impl HostPlatform {
     pub fn label(self) -> &'static str {
         match self {
             Self::Linux => "Linux",
+            Self::MacOs => "macOS",
         }
     }
 }
 
 /// Cumulative CPU counters across the host CPUs since this boot. Values use
-/// Linux USER_HZ ticks. Guest time is included in Linux user/nice counters.
+/// the platform clock tick rate recorded in `HostSample::clock_ticks_per_second`
+/// (Linux USER_HZ ticks and Darwin `host_processor_info` CPU ticks). Guest time
+/// is included in Linux user/nice counters. Fields a platform cannot supply
+/// are absent rather than zero.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostCpu {
@@ -229,7 +235,14 @@ mod tests {
         linux["platform"] = serde_json::json!("linux");
         let sample: HostSample = serde_json::from_value(linux.clone()).unwrap();
         assert_eq!(sample.platform, Some(HostPlatform::Linux));
+        assert_eq!(HostPlatform::Linux.label(), "Linux");
         assert_eq!(serde_json::to_value(sample).unwrap(), linux);
+        let mut macos = prior.clone();
+        macos["platform"] = serde_json::json!("macos");
+        let sample: HostSample = serde_json::from_value(macos.clone()).unwrap();
+        assert_eq!(sample.platform, Some(HostPlatform::MacOs));
+        assert_eq!(HostPlatform::MacOs.label(), "macOS");
+        assert_eq!(serde_json::to_value(sample).unwrap(), macos);
         linux["platform"] = serde_json::json!("unknown");
         assert!(serde_json::from_value::<HostSample>(linux).is_err());
         for valid in ["capture-1", "node.example", "UPPER-1", &"n".repeat(64)] {

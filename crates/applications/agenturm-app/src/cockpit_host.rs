@@ -2,9 +2,9 @@ use agenturm_kernel::{
     ExtensionId, MetricRow, ObservationIdentity, ObservationKind, ObservationPage, Snapshot,
 };
 use agenturm_ui::{CurrentHostSample, EvidenceRow, EvidenceSpec, EvidenceTable, WorkResult};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod capture;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use capture::capture;
 #[cfg(target_os = "linux")]
 use std::io::Read;
@@ -27,7 +27,7 @@ pub(super) fn host_now(store: &impl super::HistoryReader) -> Result<WorkResult, 
         return recorded_inventory(store.query_host_inventory()?);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let capture = (|| {
         let sample = capture().ok()?;
         let captured_at_unix_ns = u64::try_from(
@@ -43,7 +43,7 @@ pub(super) fn host_now(store: &impl super::HistoryReader) -> Result<WorkResult, 
             recorded_source: None,
         }))
     })();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let capture = None;
     Ok(WorkResult::HostNow(capture))
 }
@@ -152,6 +152,49 @@ mod inventory_tests {
     }
 
     #[test]
+    fn host_rows_keep_recorded_values_and_omit_absent_metrics() {
+        let sample = HostSample {
+            boot_id: "12345678-1234-1234-1234-123456789abc".into(),
+            hostname: Some("collector-1.example".into()),
+            platform: Some(agenturm_kernel::HostPlatform::MacOs),
+            clock_ticks_per_second: Some(100),
+            cpu: Some(agenturm_kernel::HostCpu {
+                user_ticks: Some(12),
+                nice_ticks: None,
+                system_ticks: Some(3),
+                idle_ticks: Some(40),
+                io_wait_ticks: None,
+                irq_ticks: None,
+                soft_irq_ticks: None,
+                steal_ticks: None,
+            }),
+            load_1m_milli: Some(1250),
+            load_5m_milli: None,
+            load_15m_milli: Some(0),
+            memory_total_bytes: Some(8 * 1024 * 1024 * 1024),
+            memory_available_bytes: None,
+            processes: Vec::new(),
+            processes_partial: true,
+        };
+        let rows = host_metric_rows(&sample);
+        let value = |label: &str| {
+            rows.iter()
+                .find_map(|row| (row.label == label).then_some(row.value.as_str()))
+        };
+        assert_eq!(value("Hostname"), Some("collector-1.example"));
+        assert_eq!(
+            value("Load average (1m, 5m, 15m)"),
+            Some("1.250 · unknown · 0.000")
+        );
+        assert_eq!(value("Host memory total"), Some("8192 MiB"));
+        assert_eq!(value("Host memory available"), None);
+        assert_eq!(
+            value("Host CPU (user · system · idle · nice ticks)"),
+            Some("12 · 3 · 40 · unknown")
+        );
+    }
+
+    #[test]
     fn remote_inventory_rejects_non_host_or_session_rows() {
         let mut wrong_scope = row("host.receiver", 7);
         wrong_scope.identity = ObservationIdentity::session("unrelated");
@@ -256,7 +299,73 @@ fn current_host_rows() -> Vec<MetricRow> {
     rows
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "macos", test))]
+fn host_metric_rows(sample: &agenturm_kernel::HostSample) -> Vec<MetricRow> {
+    let row = |label: &str, value: String| MetricRow {
+        label: label.into(),
+        value,
+    };
+    let load = |amount: Option<u64>| {
+        amount.map_or_else(
+            || "unknown".into(),
+            |value| format!("{}.{:03}", value / 1000, value % 1000),
+        )
+    };
+    let mut rows = Vec::new();
+    if let Some(hostname) = &sample.hostname {
+        rows.push(row("Hostname", hostname.clone()));
+    }
+    if sample.load_1m_milli.is_some()
+        || sample.load_5m_milli.is_some()
+        || sample.load_15m_milli.is_some()
+    {
+        rows.push(row(
+            "Load average (1m, 5m, 15m)",
+            format!(
+                "{} · {} · {}",
+                load(sample.load_1m_milli),
+                load(sample.load_5m_milli),
+                load(sample.load_15m_milli)
+            ),
+        ));
+    }
+    if let Some(total) = sample.memory_total_bytes {
+        rows.push(row(
+            "Host memory total",
+            format!("{} MiB", total / (1024 * 1024)),
+        ));
+    }
+    if let Some(available) = sample.memory_available_bytes {
+        rows.push(row(
+            "Host memory available",
+            format!("{} MiB", available / (1024 * 1024)),
+        ));
+    }
+    if let Some(cpu) = sample.cpu {
+        let counter =
+            |value: Option<u64>| value.map_or_else(|| "unknown".into(), |value| value.to_string());
+        rows.push(row(
+            "Host CPU (user · system · idle · nice ticks)",
+            format!(
+                "{} · {} · {} · {}",
+                counter(cpu.user_ticks),
+                counter(cpu.system_ticks),
+                counter(cpu.idle_ticks),
+                counter(cpu.nice_ticks)
+            ),
+        ));
+    }
+    rows
+}
+
+#[cfg(target_os = "macos")]
+fn current_host_rows() -> Vec<MetricRow> {
+    capture::capture()
+        .map(|sample| host_metric_rows(&sample))
+        .unwrap_or_default()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn current_host_rows() -> Vec<MetricRow> {
     Vec::new()
 }
