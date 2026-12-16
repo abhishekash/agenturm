@@ -1,0 +1,109 @@
+name: Wave 6 macOS native qualification
+
+on:
+  push:
+    branches: [ci/wave6-native-ecad13de]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 50
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and integrated inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers -productVersion
+          git rev-parse HEAD
+          git merge-base --is-ancestor ecad13de9eaaf55da71c752245291e4fb45a0c6d HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+          cat > "$RUNNER_TEMP/run_checked.sh" <<'SH'
+          run_checked() {
+            label="$1"
+            shift
+            log="$RUNNER_TEMP/$label.log"
+            if ! cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            tail -n 18 "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          SH
+      - name: Darwin workspace all-targets
+        run: cargo check --workspace --locked --all-targets --target aarch64-apple-darwin
+      - name: Build extension and standalone adapter fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin agenturm-plugin-host --bin agenturm-extension-fixture
+          (cd crates/applications/agenturm-app/tests/fixtures/standalone_harness && cargo build --locked)
+      - name: D-015 writer lease
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/run_checked.sh"
+          run_checked lease-process -p agenturm-storage-lease --test process
+          run_checked store-lib -p agenturm-store --lib
+          run_checked persistent-collection -p agenturm-app --test persistent_collection
+      - name: D-018 Git project context
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/run_checked.sh"
+          run_checked task-git-lib -p agenturm-app --lib task_git
+          run_checked task-cli -p agenturm-app --test task_cli
+          run_checked task-git -p agenturm-app --test task_git
+      - name: D-019 MCP inventory and configured extensions
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/run_checked.sh"
+          export AGENTURM_RUNTIME_PLUGIN_HOST="$GITHUB_WORKSPACE/target/debug/agenturm-plugin-host"
+          export AGENTURM_RUNTIME_STANDALONE_ADAPTER="$GITHUB_WORKSPACE/crates/applications/agenturm-app/tests/fixtures/standalone_harness/target/debug/standalone-test-harness"
+          export AGENTURM_RUNTIME_EXTENSION_FIXTURE="$GITHUB_WORKSPACE/target/debug/agenturm-extension-fixture"
+          run_checked d019-composition -p agenturm-app --test sample_extension_composition
+          run_checked d019-adapter-install -p agenturm-app --test adapter_install
+          run_checked d019-configured -p agenturm-app --test configured_extensions
+          run_checked d019-inventory -p agenturm-app --lib mcp_inventory
+          run_checked d019-process-ext -p agenturm-runtime --test process_observation_extension
+      - name: D-021 filesystem watcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/run_checked.sh"
+          run_checked d021-watch-lib -p agenturm-app --lib local_collector_watch
+          run_checked d021-change-watch -p agenturm-app --lib history_change_watch
+          run_checked d021-span-follow -p agenturm-app --test span_jsonl_follow
+      - name: D-025 clipboard copy
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/run_checked.sh"
+          run_checked d025-clipboard -p agenturm-ui --lib clipboard
+          run_checked d025-reader-interaction -p agenturm-ui --lib reader_interaction_tests
+      - name: D-027 new window launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/run_checked.sh"
+          run_checked d027-new-window-lib -p agenturm-app --lib new_window
+          run_checked d027-new-window -p agenturm-app --test new_window
+      - name: D-030A portable remote client
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/run_checked.sh"
+          run_checked d030a-remote-history -p agenturm-app --lib remote_history
+          run_checked d030a-remote-review -p agenturm-app --lib remote_review
