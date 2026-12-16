@@ -1,0 +1,84 @@
+name: Final native prompt, provider and Codex proof qualification
+
+on:
+  push:
+    branches: [ci/final-native-4e775bc1]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and integrated inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers -productVersion
+          git rev-parse HEAD
+          for input in \
+            4e775bc16f92df2d6b1f4d1c0ca7fb0b318a590c \
+            7ea2bacd13e6c2e4e9d3af22f8191a101adc58a4; do
+            git merge-base --is-ancestor "$input" HEAD
+          done
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+          cat > "$RUNNER_TEMP/run_checked.sh" <<'SH'
+          run_checked() {
+            label="$1"
+            shift
+            log="$RUNNER_TEMP/$label.log"
+            if ! cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            tail -n 14 "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          SH
+      - name: Darwin workspace all-targets
+        run: cargo check --workspace --locked --all-targets --target aarch64-apple-darwin
+      - name: D-005 prompt history and doctor
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/run_checked.sh"
+          run_checked prompt-history -p agenturm-app --lib prompt_history
+          run_checked content-preview -p agenturm-app --lib content_preview
+          run_checked doctor-unit -p agenturm-app --lib doctor
+          run_checked doctor-cli -p agenturm-app --test doctor
+          run_checked prompt-navigation -p agenturm-ui --lib rapid_prompt_navigation
+      - name: Native roster registration regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/run_checked.sh"
+          run_checked native-roster -p agenturm-app --lib native_session_context
+      - name: Provider native roster qualification
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/run_checked.sh"
+          run_checked claude-roster -p agenturm-claude-harness --test roster_contract
+          run_checked pi-lib -p agenturm-pi-harness --lib
+          run_checked pi-contract -p agenturm-pi-harness --test roster_contract
+          run_checked pi-app -p agenturm-app --test macos_pi_roster
+          run_checked opencode-lib -p agenturm-opencode-harness --lib sqlite::roster
+          run_checked opencode-app -p agenturm-app --test macos_opencode_roster
+          run_checked codex-projection -p agenturm-codex-harness --test codex_roster
+          run_checked codex-app -p agenturm-app --test macos_codex_roster
+          run_checked kiro-lib -p agenturm-kiro-harness --lib
+          run_checked kiro-app -p agenturm-app --test macos_kiro_roster
+      - name: D-008B Codex state proof and revalidation
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/run_checked.sh"
+          run_checked codex-store -p agenturm-store --lib native_codex_metadata
