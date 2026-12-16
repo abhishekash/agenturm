@@ -1,0 +1,68 @@
+name: D-006 prompt history native qualification retest
+
+on:
+  push:
+    branches: [ci/d006-fixed-native-ae27ccb2]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and integrated inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers -productVersion
+          git rev-parse HEAD
+          for input in \
+            ae27ccb21ab373da7c7c4fe323b3114fb9d77d8e \
+            a5bbdb5467e0762ce6f872cf72ebc5ec45ae479d; do
+            git merge-base --is-ancestor "$input" HEAD
+          done
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: Darwin workspace all-targets
+        run: cargo check --workspace --locked --all-targets --target aarch64-apple-darwin
+      - name: Build pinned plugin host and provider adapters
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin agenturm-plugin-host
+          for provider in pi codex claude kiro opencode; do
+            cargo build --locked --bin "agenturm-$provider-harness"
+          done
+      - name: Portable prompt CLI and PTY suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          export AGENTURM_RUNTIME_PLUGIN_HOST="$PWD/target/debug/agenturm-plugin-host"
+          export AGENTURM_RUNTIME_PI_ADAPTER="$PWD/target/debug/agenturm-pi-harness"
+          export AGENTURM_RUNTIME_CODEX_ADAPTER="$PWD/target/debug/agenturm-codex-harness"
+          export AGENTURM_RUNTIME_CLAUDE_ADAPTER="$PWD/target/debug/agenturm-claude-harness"
+          export AGENTURM_RUNTIME_KIRO_ADAPTER="$PWD/target/debug/agenturm-kiro-harness"
+          export AGENTURM_RUNTIME_OPENCODE_ADAPTER="$PWD/target/debug/agenturm-opencode-harness"
+          cargo test --locked -p agenturm-app --test prompt_content 2>&1 | tee "$RUNNER_TEMP/prompt-tests"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/prompt-tests"
+          for name in \
+            claude_and_kiro_preview_the_exact_native_user_rows \
+            configured_p003_prompt_history_matches_all_five_providers \
+            configured_prompt_history_handles_write_after_cursor_missing_and_replaced_sources \
+            pty_prompt_history_pages_opens_escapes_resizes_and_reopens \
+            pty_prompt_history_switches_all_five_providers_and_clears_stale_or_mutated_sources; do
+            grep -Eq "test ${name} \.\.\. ok" "$RUNNER_TEMP/prompt-tests"
+          done
+      - name: Prompt navigation UI regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p agenturm-ui --lib rapid_prompt_navigation 2>&1 | tee "$RUNNER_TEMP/prompt-nav"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/prompt-nav"
