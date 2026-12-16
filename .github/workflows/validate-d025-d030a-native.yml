@@ -1,0 +1,69 @@
+name: D-025 D-027 D-030A macOS native qualification
+
+on:
+  push:
+    branches: [ci/d025-d030a-native-ef1e451d]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          [[ $(git diff --name-only ef1e451d97d0ab507f616f22c8642e107fef4780 HEAD) == '.github/workflows/validate-d025-d030a-native.yml' ]]
+          git merge-base --is-ancestor ef1e451d97d0ab507f616f22c8642e107fef4780 HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: Darwin workspace all-targets
+        run: CARGO_BUILD_JOBS=1 cargo check --locked --workspace --all-targets --target aarch64-apple-darwin
+      - name: D-025 native clipboard suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/d025-clipboard.log"
+          CARGO_BUILD_JOBS=1 cargo test --locked -p agenturm-ui --lib clipboard > "$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          log="$RUNNER_TEMP/d025-reader.log"
+          CARGO_BUILD_JOBS=1 cargo test --locked -p agenturm-ui --lib reader_interaction_tests > "$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+      - name: D-027 native new-window launcher suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/d027-lib.log"
+          CARGO_BUILD_JOBS=1 cargo test --locked -p agenturm-app --lib new_window > "$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          log="$RUNNER_TEMP/d027-integration.log"
+          CARGO_BUILD_JOBS=1 cargo test --locked -p agenturm-app --test new_window > "$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+      - name: D-030A native portable remote client suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/d030a-history.log"
+          CARGO_BUILD_JOBS=1 cargo test --locked -p agenturm-app --lib remote_history > "$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          log="$RUNNER_TEMP/d030a-review.log"
+          CARGO_BUILD_JOBS=1 cargo test --locked -p agenturm-app --lib remote_review > "$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
