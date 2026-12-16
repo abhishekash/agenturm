@@ -1,0 +1,80 @@
+name: D-016 D-029 macOS native private content and telemetry qualification
+
+on:
+  push:
+    branches: [ci/d016-d029-native-4f82c99b]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          [[ $(git diff --name-only 4f82c99b26b66d1c45c53993cae5873d669ead1b HEAD) == '.github/workflows/validate-d016-d029-native.yml' ]]
+          git merge-base --is-ancestor 4f82c99b26b66d1c45c53993cae5873d669ead1b HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: Darwin workspace all-targets check
+        run: CARGO_BUILD_JOBS=1 cargo check --locked --workspace --all-targets --target aarch64-apple-darwin
+      - name: D-016 native private content and authorization suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_suite() {
+            local label=$1
+            shift
+            local log="$RUNNER_TEMP/$label.log"
+            if ! CARGO_BUILD_JOBS=1 cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            cat "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          run_suite d016-content -p agenturm-content
+          run_suite d016-store-telemetry-payload -p agenturm-store --lib telemetry_payload
+          run_suite d016-store-telemetry-log -p agenturm-store --lib telemetry_log_text
+          run_suite d016-store-content-grant -p agenturm-store --lib content_grant
+          run_suite d016-preview-lib -p agenturm-app --lib content_preview
+          run_suite d016-permission-history -p agenturm-app --lib permission_history
+          run_suite d016-private-output -p agenturm-app --lib private_output
+          run_suite d016-prompt-content -p agenturm-app --test prompt_content
+          run_suite d016-eval-import -p agenturm-app --test eval_import
+          run_suite d016-span-import -p agenturm-app --test span_jsonl_import
+      - name: D-029 native telemetry capture and shutdown suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_suite() {
+            local label=$1
+            shift
+            local log="$RUNNER_TEMP/$label.log"
+            if ! CARGO_BUILD_JOBS=1 cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            cat "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          run_suite d029-trace-receiver -p agenturm-app --test trace_receiver
+          run_suite d029-trace-run -p agenturm-app --test trace_run
+          run_suite d029-span-follow -p agenturm-app --test span_jsonl_follow
+          run_suite d029-trace-review -p agenturm-app --test standalone_trace_review
+          run_suite d029-lib-receiver -p agenturm-app --lib trace_receiver::tests
+          run_suite d029-lib-import -p agenturm-app --lib trace_import::tests
+          run_suite d029-lib-tracing -p agenturm-app --lib tracing_setup::tests
