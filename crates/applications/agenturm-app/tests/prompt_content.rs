@@ -1,12 +1,23 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+#[allow(dead_code)]
+#[path = "support/macos_fixtures.rs"]
+mod macos_fixtures;
+#[allow(dead_code)]
+#[path = "support/prompt_fixtures.rs"]
+mod prompt_fixtures;
+#[allow(dead_code)]
+#[path = "support/prompt_pty.rs"]
+mod prompt_pty;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
 #[test]
 fn failure_investigation_includes_only_reported_log_errors_with_exact_scope() {
     use agenturm_kernel::telemetry_summary::{OtlpActivityLog, OtlpErrorLog};
@@ -117,6 +128,7 @@ fn failure_investigation_includes_only_reported_log_errors_with_exact_scope() {
     assert_eq!(next[1]["matched"], 1);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn failure_candidates_page_retained_metadata_at_one_snapshot() {
     use agenturm_kernel::{
@@ -269,6 +281,7 @@ fn failure_candidates_page_retained_metadata_at_one_snapshot() {
     assert!(!scratch.0.join("history.sqlite.workspace.sqlite").exists());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn pi_failure_and_codex_abort_are_both_investigable_with_exact_identity() {
     use agenturm_kernel::{
@@ -346,6 +359,7 @@ fn pi_failure_and_codex_abort_are_both_investigable_with_exact_identity() {
     assert_eq!(codex["identity"]["turn_id"], "codex-turn");
 }
 
+#[cfg(target_os = "linux")]
 fn cockpit_reads_revoked_prompt_without_an_extra_key(db: &str, config: &str) {
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -443,6 +457,7 @@ fn cockpit_reads_revoked_prompt_without_an_extra_key(db: &str, config: &str) {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn prompts_are_grant_free_and_require_exact_committed_pi_bytes() {
     let (Some(plugin_host), Some(adapter)) = (
@@ -823,6 +838,7 @@ fn prompts_are_grant_free_and_require_exact_committed_pi_bytes() {
     denied(preview(event("turn-1")), "selected revision is unavailable");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn codex_preview_reveals_only_exact_native_user_items() {
     let (Some(plugin_host), Some(adapter)) = (
@@ -1040,6 +1056,7 @@ fn codex_preview_reveals_only_exact_native_user_items() {
     denied(list(), "no longer matches the committed checkpoint");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn codex_edit_and_command_details_require_exact_occurrences_and_independent_approvals() {
     use agenturm_store::{ReviewKey, ReviewLedger, SessionQuery, Store};
@@ -1588,6 +1605,7 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
     denied(preview(), "requires approval");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn claude_edit_details_require_exact_occurrences_and_an_independent_approval() {
     let (Some(plugin_host), Some(adapter)) = (
@@ -1879,10 +1897,12 @@ fn claude_edit_details_require_exact_occurrences_and_an_independent_approval() {
     denied(preview(&write), "requires approval");
 }
 
+#[cfg(target_os = "linux")]
 fn claude_operation_id(id: &str) -> String {
     format!("{:x}", Sha256::digest(id.as_bytes()))[..32].to_owned()
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn opencode_patch_paths_require_committed_content_and_separate_approval() {
     let (Some(plugin_host), Some(adapter)) = (
@@ -2270,6 +2290,652 @@ fn claude_and_kiro_preview_the_exact_native_user_rows() {
     }
 }
 
+#[test]
+fn configured_p003_prompt_history_matches_all_five_providers() {
+    let Some(binaries) = prompt_fixtures::runtime_binaries() else {
+        eprintln!(
+            "skipping five-provider prompt history: set the plugin host and all five adapter paths"
+        );
+        return;
+    };
+    let fixture = macos_fixtures::FixtureRoot::build();
+    prompt_fixtures::add_assistant_tool_sentinels(&fixture);
+    for provider in prompt_fixtures::PROVIDERS {
+        assert!(
+            prompt_fixtures::source_contains_noise(&fixture, provider),
+            "{provider} source must carry assistant/tool sentinels"
+        );
+    }
+    let (config, database) = prompt_fixtures::write_all_provider_collection(&fixture, &binaries);
+    let (config_arg, db_arg) = (
+        config.to_str().expect("UTF-8 prompt config"),
+        database.to_str().expect("UTF-8 prompt database"),
+    );
+    let home = fixture.home();
+    let collection = run_isolated(&home, &["collect", "--config", config_arg, "--db", db_arg]);
+    let collected = checked(collection);
+    assert!(collected.contains("ACK sent=true"), "{collected}");
+    for entry in fixture.providers() {
+        assert!(
+            collected.contains(&format!("{}: committed", entry.source_id)),
+            "missing committed source {} in {collected}",
+            entry.source_id
+        );
+    }
+    let query = checked(run_isolated(&home, &["query", "--db", db_arg]));
+    for entry in fixture.providers() {
+        let (assistant, tool) = prompt_fixtures::assistant_tool_sentinels(entry.provider);
+        for private in [entry.prompt, assistant, tool] {
+            assert!(
+                !query.contains(private),
+                "{} leaked into query output: {private}",
+                entry.provider
+            );
+        }
+    }
+
+    let entries = fixture.providers();
+    assert_eq!(entries.len(), 5);
+    for entry in &entries {
+        let (assistant, tool) = prompt_fixtures::assistant_tool_sentinels(entry.provider);
+        let content = |action: &str, extra: &[&str]| {
+            let mut args = vec![
+                "content",
+                action,
+                "--db",
+                db_arg,
+                "--source-id",
+                entry.source_id,
+            ];
+            args.extend_from_slice(extra);
+            run_isolated(&home, &args)
+        };
+        // Prompt history stays grant-free after an explicit source approval
+        // revocation for every provider.
+        assert_eq!(
+            checked(content("revoke", &[])),
+            "Content preview approval is revoked.\n"
+        );
+        let listed = checked(content(
+            "list",
+            &["--config", config_arg, "--session-id", entry.session_id],
+        ));
+        for private in [entry.prompt, assistant, tool] {
+            assert!(
+                !listed.contains(private),
+                "{} list leaked {private}",
+                entry.provider
+            );
+        }
+        let references: Value = serde_json::from_str(&listed).unwrap();
+        let rows = references.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{} exact prompt row", entry.provider);
+        let event_id = rows[0]["event_id"].as_str().unwrap();
+        let revision = rows[0]["revision"].to_string();
+        let selection = [
+            "--config",
+            config_arg,
+            "--event-id",
+            event_id,
+            "--revision",
+            revision.as_str(),
+            "--session-id",
+            entry.session_id,
+        ];
+        let revealed = checked(content("preview", &selection));
+        assert_eq!(
+            revealed,
+            format!(
+                "{}\n",
+                serde_json::to_string(entry.prompt).expect("encode expected prompt")
+            ),
+            "{} exact user prompt reveal",
+            entry.provider
+        );
+        assert!(!revealed.contains(assistant));
+        assert!(!revealed.contains(tool));
+
+        // Empty scope stays an empty successful list, distinct from denial.
+        assert_eq!(
+            checked(content(
+                "list",
+                &["--config", config_arg, "--session-id", "empty-session-003"],
+            )),
+            "[]\n",
+            "{} empty scope",
+            entry.provider
+        );
+        let mut wrong_scope = selection.to_vec();
+        let last = wrong_scope.len() - 1;
+        wrong_scope[last] = "empty-session-003";
+        denied(
+            content("preview", &wrong_scope),
+            "selected revision is unavailable",
+        );
+
+        // The same event under another source owner is denied, including the
+        // duplicate session ID shared by Codex and Claude.
+        let other = if entry.provider == "codex" {
+            "claude"
+        } else {
+            "codex"
+        };
+        let other_source = fixture.provider(other).source_id;
+        let mut wrong_owner = vec![
+            "content",
+            "preview",
+            "--db",
+            db_arg,
+            "--source-id",
+            other_source,
+        ];
+        wrong_owner.extend_from_slice(&selection);
+        denied(
+            run_isolated(&home, &wrong_owner),
+            "selected revision is unavailable",
+        );
+        if entry.provider != "codex" && entry.provider != "claude" {
+            let wrong_source_list = run_isolated(
+                &home,
+                &[
+                    "content",
+                    "list",
+                    "--db",
+                    db_arg,
+                    "--source-id",
+                    other_source,
+                    "--config",
+                    config_arg,
+                    "--session-id",
+                    entry.session_id,
+                ],
+            );
+            assert_eq!(
+                checked(wrong_source_list),
+                "[]\n",
+                "{} session ID belongs only to its source",
+                entry.provider
+            );
+        }
+    }
+}
+
+#[test]
+fn configured_prompt_history_handles_write_after_cursor_missing_and_replaced_sources() {
+    let Some(binaries) = prompt_fixtures::runtime_binaries() else {
+        eprintln!(
+            "skipping prompt source mutations: set the plugin host and all five adapter paths"
+        );
+        return;
+    };
+    let fixture = macos_fixtures::FixtureRoot::build();
+    prompt_fixtures::add_assistant_tool_sentinels(&fixture);
+    let (config, database) = prompt_fixtures::write_all_provider_collection(&fixture, &binaries);
+    let (config_arg, db_arg) = (
+        config.to_str().expect("UTF-8 prompt config"),
+        database.to_str().expect("UTF-8 prompt database"),
+    );
+    let home = fixture.home();
+    assert!(
+        checked(run_isolated(
+            &home,
+            &["collect", "--config", config_arg, "--db", db_arg]
+        ))
+        .contains("ACK sent=true")
+    );
+    let entries = fixture.providers();
+
+    for entry in &entries {
+        let (assistant, tool) = prompt_fixtures::assistant_tool_sentinels(entry.provider);
+        prompt_fixtures::append_later_user_prompt(
+            &fixture,
+            entry.provider,
+            &prompt_fixtures::later_prompt(entry.provider),
+        );
+        // The uncommitted tail sits after the committed cursor: the retained
+        // prompt still lists and reveals exactly without silently including it.
+        let listed = checked(run_isolated(
+            &home,
+            &[
+                "content",
+                "list",
+                "--db",
+                db_arg,
+                "--source-id",
+                entry.source_id,
+                "--config",
+                config_arg,
+                "--session-id",
+                entry.session_id,
+            ],
+        ));
+        let references: Value = serde_json::from_str(&listed).unwrap();
+        let rows = references.as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "{} write after cursor must not alter the committed page",
+            entry.provider
+        );
+        let preview = |row: &Value| {
+            checked(run_isolated(
+                &home,
+                &[
+                    "content",
+                    "preview",
+                    "--db",
+                    db_arg,
+                    "--source-id",
+                    entry.source_id,
+                    "--config",
+                    config_arg,
+                    "--event-id",
+                    row["event_id"].as_str().unwrap(),
+                    "--revision",
+                    &row["revision"].to_string(),
+                    "--session-id",
+                    entry.session_id,
+                ],
+            ))
+        };
+        let before: String = serde_json::from_str(&preview(&rows[0])).unwrap();
+        assert_eq!(before, entry.prompt, "{}", entry.provider);
+        assert!(!before.contains(assistant) && !before.contains(tool));
+        assert!(
+            !listed.contains(&prompt_fixtures::later_prompt(entry.provider)),
+            "{} uncollected tail leaked into list",
+            entry.provider
+        );
+    }
+    assert!(
+        checked(run_isolated(
+            &home,
+            &["collect", "--config", config_arg, "--db", db_arg]
+        ))
+        .contains("ACK sent=true")
+    );
+    for entry in &entries {
+        let (assistant, tool) = prompt_fixtures::assistant_tool_sentinels(entry.provider);
+        let listed = checked(run_isolated(
+            &home,
+            &[
+                "content",
+                "list",
+                "--db",
+                db_arg,
+                "--source-id",
+                entry.source_id,
+                "--config",
+                config_arg,
+                "--session-id",
+                entry.session_id,
+            ],
+        ));
+        let references: Value = serde_json::from_str(&listed).unwrap();
+        let rows = references.as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "{} later user row admitted after re-collect",
+            entry.provider
+        );
+        let mut revealed = Vec::new();
+        for row in rows {
+            let text: String = serde_json::from_str(&checked(run_isolated(
+                &home,
+                &[
+                    "content",
+                    "preview",
+                    "--db",
+                    db_arg,
+                    "--source-id",
+                    entry.source_id,
+                    "--config",
+                    config_arg,
+                    "--event-id",
+                    row["event_id"].as_str().unwrap(),
+                    "--revision",
+                    &row["revision"].to_string(),
+                    "--session-id",
+                    entry.session_id,
+                ],
+            )))
+            .unwrap();
+            assert!(!text.contains(assistant) && !text.contains(tool));
+            revealed.push(text);
+        }
+        let later = prompt_fixtures::later_prompt(entry.provider);
+        let mut expected = vec![entry.prompt.to_owned(), later];
+        expected.sort();
+        revealed.sort();
+        assert_eq!(revealed, expected, "{}", entry.provider);
+    }
+
+    // Replace every configured source with a fresh inode holding the same
+    // synthetic content; all retained prompt references must revalidate.
+    for entry in &entries {
+        prompt_fixtures::replace_source(&fixture, entry.provider);
+    }
+    for entry in &entries {
+        let (assistant, tool) = prompt_fixtures::assistant_tool_sentinels(entry.provider);
+        let list = run_isolated(
+            &home,
+            &[
+                "content",
+                "list",
+                "--db",
+                db_arg,
+                "--source-id",
+                entry.source_id,
+                "--config",
+                config_arg,
+                "--session-id",
+                entry.session_id,
+            ],
+        );
+        assert!(
+            !list.status.success(),
+            "{} replaced source list",
+            entry.provider
+        );
+        assert!(list.stdout.is_empty());
+        let errors = String::from_utf8(list.stderr).unwrap();
+        assert!(
+            errors.contains("no longer matches the committed checkpoint")
+                || errors.contains("Prompt source changed"),
+            "{} replaced source error: {errors}",
+            entry.provider
+        );
+        for private in [entry.prompt, assistant, tool] {
+            assert!(!errors.contains(private));
+        }
+    }
+
+    // Missing sources remain a denial, never an empty history.
+    for entry in &entries {
+        prompt_fixtures::remove_source(&fixture, entry.provider);
+    }
+    for entry in &entries {
+        let (assistant, tool) = prompt_fixtures::assistant_tool_sentinels(entry.provider);
+        let list = run_isolated(
+            &home,
+            &[
+                "content",
+                "list",
+                "--db",
+                db_arg,
+                "--source-id",
+                entry.source_id,
+                "--config",
+                config_arg,
+                "--session-id",
+                entry.session_id,
+            ],
+        );
+        assert!(
+            !list.status.success(),
+            "{} missing source list",
+            entry.provider
+        );
+        assert!(list.stdout.is_empty());
+        let errors = String::from_utf8(list.stderr).unwrap();
+        assert!(
+            errors.contains("Prompt source changed")
+                || errors.contains("cannot open")
+                || errors.contains("unavailable"),
+            "{} missing source error: {errors}",
+            entry.provider
+        );
+        for private in [entry.prompt, assistant, tool] {
+            assert!(!errors.contains(private));
+        }
+    }
+}
+
+#[test]
+fn pty_prompt_history_pages_opens_escapes_resizes_and_reopens() {
+    let Some(binaries) = prompt_fixtures::runtime_binaries() else {
+        eprintln!("skipping prompt PTY paging: set the plugin host and all five adapter paths");
+        return;
+    };
+    let fixture = macos_fixtures::FixtureRoot::build().prompts_101();
+    prompt_fixtures::add_assistant_tool_sentinels(&fixture);
+    let (config, database) = prompt_fixtures::write_provider_collection(&fixture, "pi", &binaries);
+    let (config_arg, db_arg) = (
+        config.to_str().expect("UTF-8 prompt config"),
+        database.to_str().expect("UTF-8 prompt database"),
+    );
+    let home = fixture.home();
+    assert!(
+        checked(run_isolated(
+            &home,
+            &["collect", "--config", config_arg, "--db", db_arg]
+        ))
+        .contains("ACK sent=true")
+    );
+    let query = checked(run_isolated(&home, &["query", "--db", db_arg]));
+    assert!(!query.contains("synthetic prompt 000"));
+    let mut pty = prompt_pty::Pty::launch(
+        env!("CARGO_BIN_EXE_agenturm"),
+        &home,
+        &["cockpit", "--db", db_arg],
+        &[("AGENTURM_CONTENT_CONFIG", config_arg)],
+        132,
+        38,
+    );
+    pty.wait(&["command center", "Pi explicit title"], &[]);
+    pty.key("\r");
+    pty.wait(&["Overview", "Prompts", "Session overview"], &[]);
+    pty.key("\x1b[C");
+    pty.wait(&["Requests", "100 loaded"], &["101 loaded"]);
+    pty.key("\x1b[5~");
+    pty.wait(&["101 loaded"], &[]);
+    pty.key("\x1b[H");
+    let oldest = "synthetic prompt 000 PI_SENTINEL_55d0-000";
+    pty.wait(
+        &[oldest],
+        &[
+            prompt_fixtures::PI_ASSISTANT_SENTINEL,
+            prompt_fixtures::PI_TOOL_SENTINEL,
+        ],
+    );
+    pty.key("\x1b");
+    pty.wait(&["Select a prompt to display it."], &[oldest]);
+    pty.key("\x1b");
+    pty.wait(&["Session overview"], &[oldest]);
+    pty.key("\x1b");
+    pty.wait(&["command center"], &[oldest]);
+    pty.resize(80, 24);
+    pty.settle(std::time::Duration::from_millis(150));
+    pty.wait(&["command center"], &[oldest]);
+    pty.key("P");
+    let newest = "synthetic prompt 100 PI_SENTINEL_55d0-100";
+    pty.wait(
+        &[newest],
+        &[
+            prompt_fixtures::PI_ASSISTANT_SENTINEL,
+            prompt_fixtures::PI_TOOL_SENTINEL,
+        ],
+    );
+    pty.resize(120, 30);
+    pty.settle(std::time::Duration::from_millis(150));
+    pty.wait(
+        &[newest],
+        &[
+            prompt_fixtures::PI_ASSISTANT_SENTINEL,
+            prompt_fixtures::PI_TOOL_SENTINEL,
+        ],
+    );
+    pty.key("\x1b");
+    pty.wait(&["command center"], &[newest]);
+    pty.key("P");
+    pty.wait(
+        &[newest],
+        &[
+            prompt_fixtures::PI_ASSISTANT_SENTINEL,
+            prompt_fixtures::PI_TOOL_SENTINEL,
+        ],
+    );
+    pty.key("\x1b");
+    pty.wait(&["command center"], &[newest]);
+    assert!(!pty.transcript_contains(prompt_fixtures::PI_ASSISTANT_SENTINEL));
+    assert!(!pty.transcript_contains(prompt_fixtures::PI_TOOL_SENTINEL));
+    // Reopen the saved cockpit process at another terminal size and verify
+    // the same verified prompt history is available without stale dismissal.
+    drop(pty);
+    let mut reopened = prompt_pty::Pty::launch(
+        env!("CARGO_BIN_EXE_agenturm"),
+        &home,
+        &["cockpit", "--db", db_arg],
+        &[("AGENTURM_CONTENT_CONFIG", config_arg)],
+        100,
+        28,
+    );
+    reopened.wait(&["command center", "Pi explicit title"], &[]);
+    reopened.key("P");
+    reopened.wait(
+        &[newest],
+        &[
+            prompt_fixtures::PI_ASSISTANT_SENTINEL,
+            prompt_fixtures::PI_TOOL_SENTINEL,
+        ],
+    );
+    reopened.key("\x1b");
+    reopened.wait(&["command center"], &[newest]);
+    assert!(!reopened.transcript_contains(prompt_fixtures::PI_ASSISTANT_SENTINEL));
+    assert!(!reopened.transcript_contains(prompt_fixtures::PI_TOOL_SENTINEL));
+}
+
+#[test]
+fn pty_prompt_history_switches_all_five_providers_and_clears_stale_or_mutated_sources() {
+    let Some(binaries) = prompt_fixtures::runtime_binaries() else {
+        eprintln!("skipping prompt PTY providers: set the plugin host and all five adapter paths");
+        return;
+    };
+    let fixture = macos_fixtures::FixtureRoot::build();
+    prompt_fixtures::add_assistant_tool_sentinels(&fixture);
+    let (config, database) = prompt_fixtures::write_all_provider_collection(&fixture, &binaries);
+    let (config_arg, db_arg) = (
+        config.to_str().expect("UTF-8 prompt config"),
+        database.to_str().expect("UTF-8 prompt database"),
+    );
+    let home = fixture.home();
+    assert!(
+        checked(run_isolated(
+            &home,
+            &["collect", "--config", config_arg, "--db", db_arg]
+        ))
+        .contains("ACK sent=true")
+    );
+    for entry in fixture.providers() {
+        assert!(
+            checked(run_isolated(
+                &home,
+                &[
+                    "content",
+                    "revoke",
+                    "--db",
+                    db_arg,
+                    "--source-id",
+                    entry.source_id,
+                ],
+            ))
+            .contains("revoked")
+        );
+    }
+    let mut pty = prompt_pty::Pty::launch(
+        env!("CARGO_BIN_EXE_agenturm"),
+        &home,
+        &["cockpit", "--db", db_arg],
+        &[("AGENTURM_CONTENT_CONFIG", config_arg)],
+        132,
+        38,
+    );
+    pty.wait(&["command center"], &[]);
+    let entries = fixture.providers();
+    let search_term = |provider: &str, entry: &macos_fixtures::ProviderFixture| {
+        if matches!(provider, "codex" | "claude") {
+            entry.source_id
+        } else {
+            entry.session_id
+        }
+    };
+    for (index, entry) in entries.iter().enumerate() {
+        let (assistant, tool) = prompt_fixtures::assistant_tool_sentinels(entry.provider);
+        let query = search_term(entry.provider, entry);
+        pty.key("/");
+        pty.key(query);
+        pty.key("\r");
+        pty.wait(&["1 shown"], &[]);
+        pty.key("P");
+        pty.wait(&[entry.prompt], &[assistant, tool]);
+        // Earlier providers must not remain visible in the reader.
+        for earlier in &entries[..index] {
+            assert!(
+                !pty.screen().contains(earlier.prompt),
+                "{} leaked while opening {}",
+                earlier.provider,
+                entry.provider
+            );
+        }
+        pty.key("\x1b");
+        pty.wait(&["1 shown"], &[entry.prompt]);
+        pty.key("\x1b");
+        // Clearing the search keeps the same selected source in the full roster.
+        pty.wait(&[], &[query]);
+    }
+    // Reopen, then replace the source with a fresh inode: the next read must
+    // deny without showing the previously revealed prompt body.
+    let pi = fixture.provider("pi");
+    pty.key("/");
+    pty.key(pi.session_id);
+    pty.key("\r");
+    pty.wait(&["1 shown"], &[]);
+    pty.key("P");
+    pty.wait(&[pi.prompt], &[]);
+    pty.key("\x1b");
+    pty.wait(&["1 shown"], &[pi.prompt]);
+    // Reopen and dismiss immediately without waiting for the reader refresh:
+    // no late or stale prompt body may appear.
+    pty.key("P");
+    pty.key("\x1b");
+    pty.wait(&["1 shown"], &[pi.prompt]);
+    pty.key("P");
+    pty.wait(&[pi.prompt], &[]);
+    pty.key("\x1b");
+    pty.wait(&["1 shown"], &[pi.prompt]);
+    prompt_fixtures::replace_source(&fixture, "pi");
+    pty.key("P");
+    let denied = pty.wait(&["Could not read prompt source"], &[pi.prompt]);
+    assert!(!denied.contains(pi.prompt));
+    pty.key("\x1b");
+    pty.wait(&["1 shown"], &[pi.prompt]);
+    prompt_fixtures::remove_source(&fixture, "pi");
+    pty.key("P");
+    pty.wait(&["Could not read prompt source"], &[pi.prompt]);
+    for entry in &entries {
+        let (assistant, tool) = prompt_fixtures::assistant_tool_sentinels(entry.provider);
+        assert!(!pty.transcript_contains(assistant));
+        assert!(!pty.transcript_contains(tool));
+    }
+}
+
+fn isolated_command(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agenturm"));
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("LANG", "C.UTF-8")
+        .env("TERM", "xterm-256color")
+        .env("TMPDIR", home);
+    command
+}
+
+fn run_isolated(home: &Path, args: &[&str]) -> Output {
+    isolated_command(home).args(args).output().unwrap()
+}
+
 fn pin_fixture_adapter(root: &Scratch, built: &std::ffi::OsStr) -> PathBuf {
     let adapter = root.0.join("adapter");
     fs::copy(built, &adapter).unwrap();
@@ -2286,12 +2952,14 @@ fn run(args: &[&str]) -> Output {
 fn checked(output: Output) -> String {
     assert!(
         output.status.success(),
-        "{}",
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
 }
 
+#[cfg(target_os = "linux")]
 fn records(output: Output) -> Vec<Value> {
     checked(output)
         .lines()
