@@ -1,8 +1,11 @@
 //! A small Rust-owned SQLite store for kernel observations.
 //!
 //! The store provides typed atomic persistence, request replay, durable reads
-//! and online SQLite backup. Linux collectors can hold a cooperative writer
-//! lease for the lifetime of their connection.
+//! and online SQLite backup. Linux and macOS collectors hold a cooperative
+//! writer lease for the lifetime of a writable filesystem connection. The
+//! lease binds the lexical path, canonical target and device/inode pair and
+//! verifies a private owner-only sibling lock file before every admission
+//! boundary; read-only connections and in-memory stores do not take it.
 //!
 //! Kernel observations carry adapter-native event ID/revision, nanosecond
 //! timestamps, and typed session/worker/turn/operation identity. The store
@@ -1031,13 +1034,16 @@ fn migrate_v7_to_v8(connection: &mut Connection) -> Result<()> {
     validate_marked_shape(connection, 8)
 }
 
-/// One SQLite connection owned by the caller. On Linux, writable connections
-/// to the same database share one process lease and SQLite serializes their
-/// transactions. Read-only connections do not take the lease.
+/// One SQLite connection owned by the caller. On Linux and macOS, writable
+/// filesystem connections to the same database share one process lease and
+/// SQLite serializes their transactions. Read-only connections and in-memory
+/// stores do not take the lease. Process identity and cooperative limits are
+/// documented in `agenturm-storage-lease` for later service and host-metrics
+/// writers (D-020/D-024).
 pub struct Store {
     connection: Connection,
     latest_session_page: std::cell::RefCell<Option<session_catalog::CachedSessionPage>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     writer_lease: Option<agenturm_storage_lease::WriterLease>,
 }
 
@@ -1051,11 +1057,16 @@ impl Store {
 
     /// Opens or creates a store at `path`. A new database receives the current
     /// schema; an unknown or unrelated database is rejected without changing
-    /// its journal mode or schema. On Linux the lease is acquired before any
-    /// SQLite writes, including schema initialization and migration.
+    /// its journal mode or schema. On Linux and macOS the lease is acquired
+    /// before any SQLite writes, including schema initialization and
+    /// migration. The lease stays with the writable connection for its
+    /// lifetime, so a replacement or rename of the bound database invalidates
+    /// later admission checks and a competing process fails with a contention
+    /// `WouldBlock` or identity `PermissionDenied` error instead of silently
+    /// downgrading.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if !path.as_os_str().is_empty() && path != Path::new(":memory:") {
             use std::fs::OpenOptions;
             use std::io::ErrorKind;
@@ -1092,7 +1103,7 @@ impl Store {
         Ok(Self {
             latest_session_page: Default::default(),
             connection: Self::initialize_writable_connection(connection)?,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             writer_lease: None,
         })
     }
@@ -1100,14 +1111,14 @@ impl Store {
     /// Opens a writable store for collection using the same ownership rules
     /// as other store writers. Collection always uses a filesystem path.
     pub fn open_collector(path: impl AsRef<Path>) -> Result<Self> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let path = std::path::absolute(path).map_err(StoreError::WriterLease)?;
         Self::open(path)
     }
 
     /// Initializes the broker history identity under its retained write lease.
     /// A SQLite backup preserves this metadata along with the history.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn ensure_history_identity(&mut self) -> Result<String> {
         if self.writer_lease.is_none() {
             return Err(StoreError::WriterLease(std::io::Error::other(
@@ -1150,7 +1161,7 @@ impl Store {
         Ok(Self {
             latest_session_page: Default::default(),
             connection,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             writer_lease: None,
         })
     }
@@ -1177,7 +1188,7 @@ impl Store {
         read(self)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn open_leased_connection(lease: &agenturm_storage_lease::WriterLease) -> Result<Connection> {
         lease.verify_admission().map_err(StoreError::WriterLease)?;
         // The lease already requires an existing file. Open the bound
@@ -1743,7 +1754,7 @@ impl Store {
     }
 
     fn verify_write_admission(&self) -> Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(lease) = &self.writer_lease {
             lease.verify_admission().map_err(StoreError::WriterLease)?;
         }
@@ -5517,7 +5528,7 @@ mod tests {
         assert_eq!(refreshed.observations.len(), 2);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn writable_store_open_requires_collector_lease_across_processes() {
         const CHILD_DATABASE: &str = "AGENTURM_TEST_WRITER_LEASE_DATABASE";
@@ -5581,7 +5592,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn leased_open_resolves_aliases_and_rejects_a_missing_or_replaced_target() {
         use agenturm_storage_lease::WriterLease;
@@ -5627,7 +5638,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn retargeted_writable_store_rejects_observations_retention_and_grants() {
         use std::os::unix::fs::symlink;
