@@ -49,10 +49,12 @@ version = "0.1.0"
 dependencies = [
  "agenturm-jsonl-source",
  "agenturm-protocol",
+ "agenturm-roster-api",
  "serde",
  "serde_json",
  "sha2",
  "time",
+ "unicode-segmentation",
 ]
 
 [[package]]
