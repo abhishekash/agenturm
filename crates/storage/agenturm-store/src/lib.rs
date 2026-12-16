@@ -64,7 +64,10 @@ pub use linked_trace::{
     TraceTurnQuery,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use native_codex_metadata::{CodexThreadMetadata, read_codex_thread_metadata};
+pub use native_codex_metadata::{
+    CodexStateProof, CodexStateSnapshot, CodexThreadMetadata, read_codex_state_snapshot,
+    read_codex_thread_metadata,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native_codex_metadata::{FileIdentity, RegularFile};
 pub use private_text::{bounded_local_prompt, bounded_text_preview};
