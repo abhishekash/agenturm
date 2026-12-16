@@ -1,12 +1,12 @@
 //! Host verification for local prompts and approved private previews.
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 
 use agenturm_kernel::{ExtensionId, ReadSnapshot};
 use agenturm_store::Store;
 use agenturm_ui::{OperationDetailKind, ReviewEditSelection};
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use serde::Serialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,16 +15,20 @@ const USAGE: &str = "Usage: agenturm content binding|grant|revoke --kind pi.mcp_
 
 /// The configuration that supplied the local source, resolved independently
 /// of the writer's source selection and ingestion queue.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub trait ContentSourceConfig {
-    #[cfg(target_os = "linux")]
     fn resolve_content_source(
         &self,
         id: &ExtensionId,
     ) -> Result<agenturm_content::ResolvedSource, String>;
 }
 
+/// On platforms without portable prompt proofs the trait carries no reads.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub trait ContentSourceConfig {}
+
 impl ContentSourceConfig for Path {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn resolve_content_source(
         &self,
         id: &ExtensionId,
@@ -34,7 +38,7 @@ impl ContentSourceConfig for Path {
 }
 
 impl ContentSourceConfig for PathBuf {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn resolve_content_source(
         &self,
         id: &ExtensionId,
@@ -44,9 +48,9 @@ impl ContentSourceConfig for PathBuf {
 }
 
 /// Proof-eligible metadata for one locally recorded user prompt.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use agenturm_content::PromptReference;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct PromptReference {
     pub event_id: String,
@@ -211,7 +215,22 @@ pub(crate) fn parse(args: &[String]) -> Result<ContentOptions, String> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_store(db: &Path) -> Result<Store, String> {
+    if !db.is_file() {
+        return Err("Content commands require an existing observation database".into());
+    }
+    Store::open_collector(db).map_err(|error| error.to_string())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn source_resolver(
+    config: &(impl ContentSourceConfig + ?Sized),
+) -> impl Fn(&ExtensionId) -> Result<agenturm_content::ResolvedSource, String> + '_ {
+    move |id| config.resolve_content_source(id)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn list_user_prompts(
     db: &Path,
     config: &(impl ContentSourceConfig + ?Sized),
@@ -227,7 +246,7 @@ pub(crate) fn list_user_prompts(
         opened = Store::open_read_only(db).map_err(|error| error.to_string())?;
         &opened
     };
-    agenturm_content::list_for_worker(store, &linux::resolver(config), source, session, worker)
+    agenturm_content::list_for_worker(store, &source_resolver(config), source, session, worker)
 }
 
 /// Sends an exact locally selected prompt after proving its source bytes.
@@ -245,17 +264,11 @@ pub(super) fn open_source_authority<'a>(
     db: &Path,
     config: &'a (impl ContentSourceConfig + ?Sized),
 ) -> Result<(Store, Box<agenturm_content::SourceResolver<'a>>), String> {
-    Ok((linux::open_store(db)?, Box::new(linux::resolver(config))))
+    Ok((open_store(db)?, Box::new(source_resolver(config))))
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn source_resolver(
-    config: &(impl ContentSourceConfig + ?Sized),
-) -> impl Fn(&ExtensionId) -> Result<agenturm_content::ResolvedSource, String> + '_ {
-    linux::resolver(config)
-}
-
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) fn with_verified_prompt<T>(
     db: &Path,
     config: &(impl ContentSourceConfig + ?Sized),
@@ -263,10 +276,10 @@ pub(super) fn with_verified_prompt<T>(
     selection: PromptSelection<'_>,
     consume: impl FnOnce(&agenturm_content::VerifiedPrompt) -> T,
 ) -> Result<T, String> {
-    let store = linux::open_store(db)?;
+    let store = open_store(db)?;
     agenturm_content::with_selected_prompt(
         &store,
-        &linux::resolver(config),
+        &source_resolver(config),
         source_id,
         agenturm_content::PromptSelection {
             session_id: Some(selection.session_id),
@@ -280,6 +293,24 @@ pub(super) fn with_verified_prompt<T>(
     )
 }
 
+/// One verified prompt delivery shared by the cockpit and CLI prompt reads.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reveal_prompt_selection(
+    writer: &Store,
+    config: &(impl ContentSourceConfig + ?Sized),
+    source_id: &ExtensionId,
+    selection: agenturm_content::PromptSelection<'_>,
+    output: &mut dyn Write,
+) -> Result<(), String> {
+    agenturm_content::reveal_selected_prompt(
+        writer,
+        &source_resolver(config),
+        source_id,
+        selection,
+        output,
+    )
+}
+
 pub(super) fn reveal_user_prompt(
     db: &Path,
     config: &(impl ContentSourceConfig + ?Sized),
@@ -288,7 +319,7 @@ pub(super) fn reveal_user_prompt(
     output: &mut dyn Write,
     writer: Option<&Store>,
 ) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let owned;
         let writer = if let Some(writer) = writer {
@@ -297,9 +328,9 @@ pub(super) fn reveal_user_prompt(
             owned = Store::open_read_only(db).map_err(|error| error.to_string())?;
             &owned
         };
-        agenturm_content::reveal_selected_prompt(
+        reveal_prompt_selection(
             writer,
-            &linux::resolver(config),
+            config,
             source_id,
             agenturm_content::PromptSelection {
                 session_id: Some(selection.session_id),
@@ -312,10 +343,10 @@ pub(super) fn reveal_user_prompt(
             output,
         )
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (db, config, source_id, selection, output, writer);
-        Err("Prompt preview is available on Linux".into())
+        Err("Prompt preview is unavailable on this platform".into())
     }
 }
 
@@ -334,7 +365,7 @@ pub(super) fn reveal_operation_detail(
             linux::reveal_operation_fenced(writer, config, source_id, kind, selection, output, true)
         } else {
             linux::reveal_operation_fenced(
-                &linux::open_store(db)?,
+                &open_store(db)?,
                 config,
                 source_id,
                 kind,
@@ -369,12 +400,12 @@ pub(super) fn reveal_review_edit(
         let store = if let Some(writer) = writer {
             writer
         } else {
-            opened = linux::open_store(db)?;
+            opened = open_store(db)?;
             &opened
         };
         agenturm_content::with_verified_edit(
             store,
-            &linux::resolver(config),
+            &source_resolver(config),
             &source,
             &agenturm_store::CodexOperationSelection {
                 session_id: &operation.session_id,
@@ -428,26 +459,164 @@ pub fn execute_content_stdout(options: &ContentOptions) -> Result<(), String> {
 /// The caller's sink must complete all private writes and flush promptly
 /// or return an error. The CLI uses a deadline-aware stdout sink.
 pub fn execute_content(options: &ContentOptions, output: &mut dyn Write) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        linux::execute(options, output)
+        match &options.action {
+            Action::List { .. } | Action::Preview { .. } => portable::execute(options, output),
+            Action::Revoke { .. } => execute_revoke(options, output),
+            #[cfg(target_os = "linux")]
+            _ => linux::execute(options, output),
+            #[cfg(target_os = "macos")]
+            _ => Err("Privileged content preview operations are available on Linux".into()),
+        }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (options, output);
-        Err("Prompt preview is available on Linux".into())
+        Err("Content preview is unavailable on this platform".into())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn revoke_kind(kind: ContentOperationKind) -> agenturm_store::ContentKind {
+    use agenturm_store::ContentKind;
+    match kind {
+        ContentOperationKind::Mcp => ContentKind::CodexMcpPayload,
+        ContentOperationKind::PiMcp => ContentKind::PiMcpDetail,
+        ContentOperationKind::ClaudeMcp => ContentKind::ClaudeMcpPayload,
+        ContentOperationKind::Edit => ContentKind::CodexEditDetail,
+        ContentOperationKind::PiEdit => ContentKind::PiEditDetail,
+        ContentOperationKind::ClaudeEdit => ContentKind::ClaudeEditDetail,
+        ContentOperationKind::OpenCodeEdit => ContentKind::OpenCodeEditDetail,
+        ContentOperationKind::Command => ContentKind::CodexCommandDetail,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn operation_description(kind: ContentOperationKind) -> &'static str {
+    match kind {
+        ContentOperationKind::Mcp => "MCP payload",
+        ContentOperationKind::PiMcp => "MCP payload",
+        ContentOperationKind::ClaudeMcp => "MCP payload",
+        ContentOperationKind::Edit
+        | ContentOperationKind::PiEdit
+        | ContentOperationKind::ClaudeEdit
+        | ContentOperationKind::OpenCodeEdit => "file edit",
+        ContentOperationKind::Command => "command invocation",
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn revoke_label(kind: ContentOperationKind) -> &'static str {
+    match kind {
+        ContentOperationKind::ClaudeMcp => "Claude Code",
+        ContentOperationKind::PiMcp => "Pi",
+        ContentOperationKind::Mcp | ContentOperationKind::Edit | ContentOperationKind::Command => {
+            "Codex"
+        }
+        ContentOperationKind::ClaudeEdit => "Claude Code",
+        ContentOperationKind::PiEdit => "Pi",
+        ContentOperationKind::OpenCodeEdit => "OpenCode",
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn write_output(output: &mut dyn Write, bytes: &[u8]) -> Result<(), String> {
+    output
+        .write_all(bytes)
+        .and_then(|()| output.flush())
+        .map_err(|_| "cannot write content output".into())
+}
+
+/// Deny-only grant revocation, separate from both prompt reads and binding.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn execute_revoke(options: &ContentOptions, output: &mut dyn Write) -> Result<(), String> {
+    match &options.action {
+        Action::Revoke { kind: Some(kind) } => {
+            let mut store = open_store(&options.db)?;
+            store
+                .revoke_content(&options.source_id, revoke_kind(*kind))
+                .map_err(|error| error.to_string())?;
+            write_output(
+                output,
+                format!(
+                    "{} {} preview approval is revoked.\n",
+                    revoke_label(*kind),
+                    operation_description(*kind)
+                )
+                .as_bytes(),
+            )
+        }
+        Action::Revoke { kind: None } => {
+            let mut store = open_store(&options.db)?;
+            store
+                .revoke_source_content(&options.source_id)
+                .map_err(|error| error.to_string())?;
+            write_output(output, b"Content preview approval is revoked.\n")
+        }
+        _ => Err("Unsupported content action".into()),
+    }
+}
+
+/// Grant-free local prompt reads shared by Linux and macOS. Privileged
+/// operation-detail, binding, and grant routes stay separate.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod portable {
+    use super::*;
+
+    pub(super) fn execute(options: &ContentOptions, output: &mut dyn Write) -> Result<(), String> {
+        match &options.action {
+            Action::List { config, session_id } => {
+                let store = open_store(&options.db)?;
+                let references = list_user_prompts(
+                    &options.db,
+                    config,
+                    &options.source_id,
+                    session_id,
+                    None,
+                    Some(&store),
+                )?;
+                let mut line = serde_json::to_vec(&references)
+                    .map_err(|_| "cannot encode prompt references")?;
+                line.push(b'\n');
+                write_output(output, &line)
+            }
+            Action::Preview {
+                config,
+                session_id,
+                event_id,
+                revision,
+            } => {
+                let store = open_store(&options.db)?;
+                reveal_prompt_selection(
+                    &store,
+                    config,
+                    &options.source_id,
+                    agenturm_content::PromptSelection {
+                        session_id: session_id.as_deref(),
+                        worker_id: None,
+                        event_id,
+                        revision: *revision,
+                        snapshot_id: None,
+                        history_identity: None,
+                    },
+                    output,
+                )
+            }
+            _ => Err("Privileged content preview operations are available on Linux".into()),
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use agenturm_store::{CodexOperationSelection, ContentKind};
+    use agenturm_store::CodexOperationSelection;
     pub(super) fn execute(options: &ContentOptions, output: &mut dyn Write) -> Result<(), String> {
         match &options.action {
             Action::Binding { config, kind } => {
                 let source = agenturm_content::bind(
-                    &resolver(config),
+                    &source_resolver(config),
                     &options.source_id,
                     kind.map(content_kind),
                 )?;
@@ -460,7 +629,7 @@ mod linux {
             Action::Grant { config, kind } => {
                 let mut store = open_store(&options.db)?;
                 let source = agenturm_content::bind(
-                    &resolver(config),
+                    &source_resolver(config),
                     &options.source_id,
                     kind.map(content_kind),
                 )?;
@@ -478,60 +647,10 @@ mod linux {
                     .as_bytes(),
                 )
             }
-            Action::Revoke { kind: Some(kind) } => {
-                let mut store = open_store(&options.db)?;
-                let grant = match kind {
-                    ContentOperationKind::Mcp => ContentKind::CodexMcpPayload,
-                    ContentOperationKind::PiMcp => ContentKind::PiMcpDetail,
-                    ContentOperationKind::ClaudeMcp => ContentKind::ClaudeMcpPayload,
-                    ContentOperationKind::Edit => ContentKind::CodexEditDetail,
-                    ContentOperationKind::PiEdit => ContentKind::PiEditDetail,
-                    ContentOperationKind::ClaudeEdit => ContentKind::ClaudeEditDetail,
-                    ContentOperationKind::OpenCodeEdit => ContentKind::OpenCodeEditDetail,
-                    ContentOperationKind::Command => ContentKind::CodexCommandDetail,
-                };
-                store
-                    .revoke_content(&options.source_id, grant)
-                    .map_err(|error| error.to_string())?;
-                write_output(
-                    output,
-                    format!(
-                        "{} {} preview approval is revoked.\n",
-                        revoke_label(*kind),
-                        operation_description(*kind)
-                    )
-                    .as_bytes(),
-                )
+            Action::Revoke { .. } => super::execute_revoke(options, output),
+            Action::List { .. } | Action::Preview { .. } => {
+                super::portable::execute(options, output)
             }
-            Action::Revoke { kind: None } => {
-                let mut store = open_store(&options.db)?;
-                store
-                    .revoke_source_content(&options.source_id)
-                    .map_err(|error| error.to_string())?;
-                write_output(output, b"Content preview approval is revoked.\n")
-            }
-            Action::List { config, session_id } => {
-                let store = open_store(&options.db)?;
-                let references = list(&store, config, &options.source_id, session_id, None)?;
-                let mut line = serde_json::to_vec(&references)
-                    .map_err(|_| "cannot encode prompt references")?;
-                line.push(b'\n');
-                write_output(output, &line)
-            }
-            Action::Preview {
-                config,
-                session_id,
-                event_id,
-                revision,
-            } => reveal_fenced(
-                &open_store(&options.db)?,
-                config,
-                &options.source_id,
-                session_id.as_deref(),
-                event_id,
-                *revision,
-                output,
-            ),
             Action::PreviewOperation {
                 config,
                 kind,
@@ -542,7 +661,7 @@ mod linux {
                 revision,
             } => agenturm_content::reveal_operation_fenced(
                 &open_store(&options.db)?,
-                &resolver(config),
+                &source_resolver(config),
                 &options.source_id,
                 content_kind(*kind),
                 &CodexOperationSelection {
@@ -557,13 +676,6 @@ mod linux {
                 false,
             ),
         }
-    }
-
-    pub(super) fn open_store(db: &Path) -> Result<Store, String> {
-        if !db.is_file() {
-            return Err("Content commands require an existing observation database".into());
-        }
-        Store::open_collector(db).map_err(|error| error.to_string())
     }
 
     fn shared_kind(kind: OperationDetailKind) -> agenturm_content::OperationDetailKind {
@@ -598,16 +710,7 @@ mod linux {
         let Some(kind) = kind else {
             return Ok(());
         };
-        let expected = match kind {
-            ContentOperationKind::Mcp => ContentKind::CodexMcpPayload,
-            ContentOperationKind::PiMcp => ContentKind::PiMcpDetail,
-            ContentOperationKind::ClaudeMcp => ContentKind::ClaudeMcpPayload,
-            ContentOperationKind::Edit => ContentKind::CodexEditDetail,
-            ContentOperationKind::PiEdit => ContentKind::PiEditDetail,
-            ContentOperationKind::ClaudeEdit => ContentKind::ClaudeEditDetail,
-            ContentOperationKind::OpenCodeEdit => ContentKind::OpenCodeEditDetail,
-            ContentOperationKind::Command => ContentKind::CodexCommandDetail,
-        };
+        let expected = revoke_kind(*kind);
         if source.scope().kind() != expected {
             return Err(format!(
                 "{} preview requires its matching pinned harness source",
@@ -617,64 +720,6 @@ mod linux {
         Ok(())
     }
 
-    fn operation_description(kind: ContentOperationKind) -> &'static str {
-        match kind {
-            ContentOperationKind::Mcp => "MCP payload",
-            ContentOperationKind::PiMcp => "MCP payload",
-            ContentOperationKind::ClaudeMcp => "MCP payload",
-            ContentOperationKind::Edit
-            | ContentOperationKind::PiEdit
-            | ContentOperationKind::ClaudeEdit
-            | ContentOperationKind::OpenCodeEdit => "file edit",
-            ContentOperationKind::Command => "command invocation",
-        }
-    }
-
-    fn revoke_label(kind: ContentOperationKind) -> &'static str {
-        match kind {
-            ContentOperationKind::ClaudeMcp => "Claude Code",
-            ContentOperationKind::PiMcp => "Pi",
-            ContentOperationKind::Mcp
-            | ContentOperationKind::Edit
-            | ContentOperationKind::Command => "Codex",
-            ContentOperationKind::ClaudeEdit => "Claude Code",
-            ContentOperationKind::PiEdit => "Pi",
-            ContentOperationKind::OpenCodeEdit => "OpenCode",
-        }
-    }
-    pub(super) fn resolver(
-        config: &(impl ContentSourceConfig + ?Sized),
-    ) -> impl Fn(&ExtensionId) -> Result<agenturm_content::ResolvedSource, String> + '_ {
-        move |id| config.resolve_content_source(id)
-    }
-    pub(super) fn list(
-        store: &Store,
-        config: &(impl ContentSourceConfig + ?Sized),
-        source: &ExtensionId,
-        session: &str,
-        worker: Option<&str>,
-    ) -> Result<Vec<PromptReference>, String> {
-        agenturm_content::list_for_worker(store, &resolver(config), source, session, worker)
-    }
-    pub(super) fn reveal_fenced(
-        store: &Store,
-        config: &(impl ContentSourceConfig + ?Sized),
-        source: &ExtensionId,
-        session: Option<&str>,
-        event: &str,
-        revision: u32,
-        output: &mut dyn Write,
-    ) -> Result<(), String> {
-        agenturm_content::reveal_fenced(
-            store,
-            &resolver(config),
-            source,
-            session,
-            event,
-            revision,
-            output,
-        )
-    }
     pub(super) fn reveal_operation_fenced(
         store: &Store,
         config: &(impl ContentSourceConfig + ?Sized),
@@ -695,18 +740,12 @@ mod linux {
         };
         agenturm_content::reveal_operation_fenced(
             store,
-            &resolver(config),
+            &source_resolver(config),
             source,
             provider_kind,
             selection,
             output,
             terminal,
         )
-    }
-    fn write_output(output: &mut dyn Write, bytes: &[u8]) -> Result<(), String> {
-        output
-            .write_all(bytes)
-            .and_then(|()| output.flush())
-            .map_err(|_| "cannot write content output".into())
     }
 }

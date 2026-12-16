@@ -182,20 +182,20 @@ pub(crate) fn load_page(
     if session.trim().is_empty() {
         return Err(PromptHistoryError::MissingIdentity);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let references =
             crate::content_preview::list_user_prompts(db, config, source, session, worker, writer)
                 .map_err(PromptHistoryError::Denied)?;
         Ok(scoped_window(references, turn, before, page))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (
             db, config, source, session, worker, turn, before, page, writer,
         );
         Err(PromptHistoryError::Unavailable(
-            "Prompt history is available on Linux".into(),
+            "Prompt history is unavailable on this platform".into(),
         ))
     }
 }
@@ -330,5 +330,77 @@ mod tests {
             error.to_string(),
             "Prompt history needs a session or agent ID"
         );
+    }
+
+    #[test]
+    fn a_hundred_and_one_prompts_page_deterministically_with_a_timestamp_tie() {
+        let references = (0..101)
+            .map(|index| {
+                // Indices 50 and 51 share one timestamp.
+                let timestamp = if index == 51 {
+                    50
+                } else {
+                    u64::try_from(index).unwrap()
+                };
+                reference(index, timestamp)
+            })
+            .collect::<Vec<_>>();
+        let first = window(
+            references.clone(),
+            None,
+            DEFAULT_PROMPT_PAGE,
+            agenturm_store::MAX_PROMPT_REFERENCES,
+        );
+        assert_eq!(first.requests.len(), 100);
+        assert_eq!(first.retained, 101);
+        assert!(!first.limited);
+        assert_eq!(first.requests[0].event_id, "event-100");
+        let tie_left = first
+            .requests
+            .iter()
+            .position(|reference| reference.event_id == "event-051")
+            .unwrap();
+        let tie_right = first
+            .requests
+            .iter()
+            .position(|reference| reference.event_id == "event-050")
+            .unwrap();
+        assert_eq!(tie_left + 1, tie_right);
+        assert_eq!(
+            first.requests[tie_left].observed_at_unix_ns,
+            first.requests[tie_right].observed_at_unix_ns
+        );
+        let cursor = first.older.clone().unwrap();
+        let second = window(
+            references.clone(),
+            Some(&cursor),
+            DEFAULT_PROMPT_PAGE,
+            agenturm_store::MAX_PROMPT_REFERENCES,
+        );
+        assert_eq!(second.requests.len(), 1);
+        assert_eq!(second.requests[0].event_id, "event-000");
+        assert!(!second.earlier_available());
+        let all = first
+            .requests
+            .iter()
+            .chain(second.requests.iter())
+            .map(|reference| reference.event_id.clone())
+            .collect::<Vec<_>>();
+        let expected = (0..101)
+            .rev()
+            .map(|index| format!("event-{index:03}"))
+            .collect::<Vec<_>>();
+        assert_eq!(all, expected);
+
+        let exact_turn = scoped_window(
+            references.clone(),
+            Some("turn-42"),
+            None,
+            DEFAULT_PROMPT_PAGE,
+        );
+        assert_eq!(exact_turn.requests.len(), 1);
+        assert_eq!(exact_turn.requests[0].turn_id, "turn-42");
+        let wrong_turn = scoped_window(references, Some("turn-042"), None, DEFAULT_PROMPT_PAGE);
+        assert!(wrong_turn.requests.is_empty());
     }
 }
