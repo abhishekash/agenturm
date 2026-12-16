@@ -383,14 +383,17 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct Temp(PathBuf);
 
     impl Temp {
         fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "agenturm-mcp-inventory-{}-{}",
+                "agenturm-mcp-inventory-{}-{}-{sequence}",
                 std::process::id(),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)

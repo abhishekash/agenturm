@@ -75,6 +75,59 @@ fn independently_built_adapter_installs_and_is_explicitly_selected_for_collectio
         String::from_utf8(output.stdout).unwrap().trim(),
         catalog.to_str().unwrap()
     );
+    let listed = Command::new(app)
+        .args(["adapter", "list", "--root"])
+        .arg(&managed)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed["plugins"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        listed["plugins"][0]["plugin_id"],
+        "fixture.standalone-harness"
+    );
+    assert_eq!(listed["plugins"][0]["sha256"], digest);
+    let shown = Command::new(app)
+        .args(["adapter", "show", "--root"])
+        .arg(&managed)
+        .args(["--plugin-id", "fixture.standalone-harness", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        shown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(shown["sha256"], digest);
+    assert_eq!(shown["adapter"], format!("artifacts/{digest}"));
+    fs::copy(executable, &binary).unwrap();
+    let retry = install(&managed);
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    let missing_package = root.0.join("missing package with spaces");
+    fs::create_dir_all(&missing_package).unwrap();
+    let missing_manifest = missing_package.join("manifest.json");
+    fs::write(&missing_manifest, declaration.to_string()).unwrap();
+    let missing_managed = root.0.join("missing managed");
+    let missing = Command::new(app)
+        .args(["adapter", "install", "--sha256", &digest, "--manifest"])
+        .arg(&missing_manifest)
+        .arg("--root")
+        .arg(&missing_managed)
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(!missing_managed.exists());
     fs::remove_file(&binary).unwrap();
     let source = root.0.join("native-source.txt");
     let config = root.0.join("sources.json");

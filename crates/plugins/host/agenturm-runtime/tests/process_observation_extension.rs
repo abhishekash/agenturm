@@ -8,6 +8,7 @@ use agenturm_runtime::{
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn executable_hash() -> (PathBuf, String) {
@@ -180,13 +181,15 @@ struct Scratch(PathBuf);
 #[cfg(unix)]
 impl Scratch {
     fn new(label: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir().canonicalize().unwrap();
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let path = base.join(format!(
-            "agenturm d019 extension {label} {}-{nonce}",
+            "agenturm d019 extension {label} {}-{nonce}-{sequence}",
             std::process::id()
         ));
         std::fs::create_dir(&path).unwrap();

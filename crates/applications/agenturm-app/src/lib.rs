@@ -6768,12 +6768,14 @@ mod tests {
 
     #[cfg(unix)]
     fn extension_catalog_test_directory() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let directory = std::env::temp_dir().join(format!(
-            "agenturm-app-extension-catalog-{}-{nonce}",
+            "agenturm-app-extension-catalog-{}-{nonce}-{sequence}",
             std::process::id()
         ));
         std::fs::create_dir_all(&directory).unwrap();

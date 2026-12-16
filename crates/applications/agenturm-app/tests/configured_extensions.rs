@@ -11,19 +11,22 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(label: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir().canonicalize().unwrap();
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let path = base.join(format!(
-            "agenturm D-019 configured extensions {label} {}-{nonce}",
+            "agenturm D-019 configured extensions {label} {}-{nonce}-{sequence}",
             std::process::id()
         ));
         fs::create_dir(&path).unwrap();

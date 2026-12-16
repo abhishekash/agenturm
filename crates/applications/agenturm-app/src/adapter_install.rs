@@ -790,9 +790,11 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
             let base = std::env::temp_dir().canonicalize().unwrap();
             let directory = base.join(format!(
-                "agenturm adapter install fixture {}-{nonce}",
+                "agenturm adapter install fixture {}-{nonce}-{sequence}",
                 std::process::id()
             ));
             fs::create_dir(&directory).unwrap();
