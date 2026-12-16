@@ -20,6 +20,7 @@ mod palette;
 mod pane_filter;
 mod permission_timeline;
 mod theme;
+pub mod time_format;
 pub mod tracing_setup;
 pub mod usage_chart;
 #[cfg(test)]
