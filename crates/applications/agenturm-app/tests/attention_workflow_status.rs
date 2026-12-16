@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn workflow_status_binds_current_incidents_and_durable_exact_request_receipts() {
     use std::os::unix::fs::PermissionsExt;
@@ -196,7 +196,7 @@ fn workflow_status_binds_current_incidents_and_durable_exact_request_receipts() 
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn workflow_status_keeps_an_exact_incident_delivery() {
     use agenturm_kernel::native_attention::{
