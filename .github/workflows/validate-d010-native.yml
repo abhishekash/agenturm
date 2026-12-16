@@ -1,0 +1,67 @@
+name: D-010 roster integration native qualification
+
+on:
+  push:
+    branches: [ci/d010-native-d7e958ac]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and integrated inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers -productVersion
+          git rev-parse HEAD
+          for input in \
+            d7e958ac04ab5e98a378ec4e678e8656530a71f4 \
+            011f0d70a84fc3a722f25531bacd897f092fbac7; do
+            git merge-base --is-ancestor "$input" HEAD
+          done
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+          cat > "$RUNNER_TEMP/run_checked.sh" <<'SH'
+          run_checked() {
+            label="$1"
+            shift
+            log="$RUNNER_TEMP/$label.log"
+            if ! cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            tail -n 16 "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          SH
+      - name: Darwin workspace all-targets
+        run: cargo check --workspace --locked --all-targets --target aarch64-apple-darwin
+      - name: D-010 app roster, session, doctor and UI tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/run_checked.sh"
+          run_checked native-roster -p agenturm-app --lib native_session_context
+          run_checked session-titles -p agenturm-app --lib session_
+          run_checked doctor -p agenturm-app --lib doctor
+          run_checked roster-ui -p agenturm-ui --lib
+      - name: D-010 fixture and configured collection integration suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/run_checked.sh"
+          run_checked macos-codex -p agenturm-app --test macos_codex_roster
+          run_checked macos-opencode -p agenturm-app --test macos_opencode_roster
+          run_checked macos-pi -p agenturm-app --test macos_pi_roster
+          run_checked macos-kiro -p agenturm-app --test macos_kiro_roster
+          run_checked macos-synthetic -p agenturm-app --test macos_synthetic_fixtures
+          run_checked configured-collection -p agenturm-app --test configured_collection
