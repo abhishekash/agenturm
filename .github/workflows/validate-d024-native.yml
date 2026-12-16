@@ -66,7 +66,7 @@ jobs:
           python3 - "$RUNNER_TEMP/d024-record.json" "$RUNNER_TEMP/d024-history.json" <<'PY'
           import json, sys
           record = json.load(open(sys.argv[1], encoding='utf-8'))
-          assert record.get('inserted') is True, record
+          assert record.get('inserted') == 1, record
           history = json.load(open(sys.argv[2], encoding='utf-8'))
           samples = history.get('samples', [])
           assert samples, history
