@@ -993,6 +993,12 @@ mod tests {
                     .as_nanos()
             ));
             fs::create_dir_all(root.join("codex/sessions")).unwrap();
+            // On Darwin the system temp directory arrives through /var, which
+            // is a symlink to /private/var; descriptor-relative no-follow
+            // opens (RegularFile) correctly refuse symlinked components.
+            // Resolve the trusted test root once, as configured source roots
+            // are resolved. Production identity/no-follow checks are unchanged.
+            let root = root.canonicalize().unwrap();
             Self(root)
         }
     }
