@@ -4060,7 +4060,7 @@ pub struct ConfiguredCollector<S = Store> {
 }
 
 impl content_preview::ContentSourceConfig for ConfiguredCollector {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn resolve_content_source(
         &self,
         id: &ExtensionId,
@@ -5202,7 +5202,7 @@ struct ValidatedCollectionConfig {
 }
 
 impl ValidatedCollectionConfig {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn content_source(
         &self,
         source_id: &ExtensionId,
@@ -5242,7 +5242,7 @@ struct FollowSources {
 }
 
 impl FollowSources {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn content_source(
         &self,
         plugin_host: &std::path::Path,

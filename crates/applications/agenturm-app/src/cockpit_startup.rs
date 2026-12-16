@@ -60,7 +60,7 @@ impl LiveStartup {
 }
 
 impl super::content_preview::ContentSourceConfig for LiveStartup {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn resolve_content_source(
         &self,
         id: &agenturm_kernel::ExtensionId,
