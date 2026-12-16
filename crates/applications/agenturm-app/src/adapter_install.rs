@@ -536,11 +536,22 @@ fn verify_private_file(file: &File, mode: Mode) -> Result<(), String> {
     if !metadata.is_file()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.nlink() != 1
-        || metadata.mode() & 0o7777 != mode.bits()
+        || metadata.mode() & 0o7777 != mode_bits(mode)
     {
         return Err("Managed adapter file is not a private regular file".into());
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn mode_bits(mode: Mode) -> u32 {
+    // Darwin's `mode_t` is 16 bits while `MetadataExt::mode` widens to u32.
+    u32::from(mode.bits())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn mode_bits(mode: Mode) -> u32 {
+    mode.bits()
 }
 
 fn lock_catalog(root: &File, create: bool) -> Result<CatalogLock, String> {
