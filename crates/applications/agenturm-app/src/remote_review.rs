@@ -1,14 +1,20 @@
 //! Bounded Review receipts through an explicitly selected native receiver.
 
+#[cfg(target_os = "linux")]
 use crate::remote_history::legacy_review;
 use crate::remote_history::{self, RemoteHistoryOptions, RemoteStore};
+#[cfg(target_os = "linux")]
 use crate::review_receipt::ReviewFormat;
 use crate::{Command, HistoryQueryOptions, ReviewOutput, ReviewSelection};
+#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
 const LEGACY_USAGE: &str = "agenturm review --receiver-protocol python-v0.2.8 --endpoint http://<loopback-IP:port> --token-file <path> --service <name> [--agent-id <id>] [--session-id <id>] (--trace-id <id> | --turn-of-trace <id>) [--pages 1..5] [--format text|json|markdown|html] [-o <new.md|html|json>]";
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LegacyReviewOptions {
     pub(crate) receiver: RemoteHistoryOptions,
@@ -31,8 +37,13 @@ pub struct RemoteReviewOptions {
 }
 
 pub(crate) fn parse(args: &[String]) -> Result<Command, String> {
+    #[cfg(target_os = "linux")]
     if args.iter().any(|arg| arg == "--receiver-protocol") {
         return parse_python(args).map(|options| Command::LegacyReview(Box::new(options)));
+    }
+    #[cfg(not(target_os = "linux"))]
+    if args.iter().any(|arg| arg == "--receiver-protocol") {
+        return Err("Python receiver protocol is unavailable on this platform".into());
     }
     if !args.iter().any(|arg| arg == "--endpoint") {
         return crate::parse_query_options(args, true);
@@ -78,6 +89,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Command, String> {
     }))
 }
 
+#[cfg(target_os = "linux")]
 fn parse_python(args: &[String]) -> Result<LegacyReviewOptions, String> {
     let (pairs, rest) = args.as_chunks::<2>();
     if !rest.is_empty() {
@@ -149,6 +161,7 @@ fn parse_python(args: &[String]) -> Result<LegacyReviewOptions, String> {
     })
 }
 
+#[cfg(target_os = "linux")]
 pub fn execute_legacy_review(options: &LegacyReviewOptions) -> Result<(), String> {
     crate::private_output::with_private_stdout(|stdout| legacy_review::execute(options, stdout))
 }
@@ -185,6 +198,19 @@ mod tests {
     }
 
     #[test]
+    fn command_parsing_routes_an_endpoint_to_the_portable_remote_review() {
+        let Command::RemoteReview(options) = crate::parse_command(&{
+            let mut command = vec!["review".to_owned()];
+            command.extend(args());
+            command
+        })
+        .unwrap() else {
+            panic!("remote receipt from command parsing");
+        };
+        assert_eq!(options.query.session_id.as_deref(), Some("exact-session"));
+    }
+
+    #[test]
     fn remote_review_preserves_exact_scope_without_opening_a_local_history() {
         let Command::RemoteReview(options) = parse(&args()).unwrap() else {
             panic!("remote receipt");
@@ -217,6 +243,7 @@ mod tests {
         assert!(parse(&args).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn tagged_review_requires_an_explicit_closed_scope_and_export_type() {
         let base = [

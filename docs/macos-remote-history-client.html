@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Portable read-only remote history client (D-030A)</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.6 system-ui, -apple-system, Segoe UI, sans-serif; margin: 0; padding: 2rem; max-width: 60rem; margin-inline: auto; background: Canvas; color: CanvasText; }
+  h1 { line-height: 1.2; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  pre { padding: 1rem; overflow-x: auto; border: 1px solid color-mix(in srgb, CanvasText 20%, transparent); border-radius: 8px; }
+  li { margin-block: .35rem; }
+</style>
+</head>
+<body>
+<h1>Portable read-only remote history client (D-030A)</h1>
+<p>D-030A separates the read-only protocol v1 history client from the Linux broker and storage service so macOS can authenticate and read a remote receiver without starting a local broker or opening local history.</p>
+<h2>Client boundary</h2>
+<ul>
+  <li><code>crates/applications/agenturm-app/src/remote_history/client/</code> is portable:
+    <ul>
+      <li><code>protocol.rs</code> defines the v1 request/reply frames and read-failure codes.</li>
+      <li><code>transport.rs</code> owns the bounded loopback HTTP exchange and error mapping.</li>
+      <li><code>token.rs</code> enforces the owner-only regular-file bearer token policy.</li>
+      <li><code>workspace.rs</code> creates the private receiver workspace marker.</li>
+      <li><code>mod.rs</code> implements <code>RemoteStore</code> and the cockpit attach path.</li>
+    </ul>
+  </li>
+  <li>The client subtree does not import <code>NativeStore</code>, <code>agenturm-storage-service</code>, <code>broker_cli</code>, <code>WatchSignalRegistrations</code> or the Linux broker server code.</li>
+  <li><code>remote_history.rs</code> keeps the Linux <code>broker serve-history</code> server, HTTP GET API and Python legacy receiver behind <code>cfg(target_os = "linux")</code>. The shared protocol version is <code>VERSION = 1</code>.</li>
+  <li><code>remote_review.rs</code> exposes endpoint-backed <code>agenturm review</code> on Linux and macOS. The Python legacy review remains Linux-only and is rejected on macOS.</li>
+  <li><code>lib.rs</code>/<code>main.rs</code> route <code>cockpit --endpoint</code> and <code>review --endpoint</code> to the portable client on Linux and macOS.</li>
+</ul>
+<h2>Preserved policy</h2>
+<ul>
+  <li>Endpoint must be a literal loopback HTTP socket with an explicit nonzero port; <code>--db</code> and other local history paths are rejected.</li>
+  <li>A bearer token file must be an owner-only regular file (no symlink, no group or other access) containing 64 lowercase hex digits with at most one trailing newline.</li>
+  <li>Requests and replies use protocol v1 framing, bounded body sizes, 5-second I/O budget, and <code>deny_unknown_fields</code> deserialization.</li>
+  <li>Attach pins the receiver's <code>history_identity</code> read binding. Requests carry the full binding; a changed logical identity or read incarnation fails the read instead of falling back to local history.</li>
+  <li><code>RemoteStore</code> reports no local host data, disables private capture and rejects writes. Host reads are only forwarded to a receiver and surface the receiver's <code>host_history_disabled</code> denial unless it opted in.</li>
+</ul>
+<h2>Protocol fixture and interoperability cases</h2>
+<p>The disposable loopback fixture lives in <code>crates/applications/agenturm-app/src/remote_history/client/fixture.rs</code>. It accepts one bounded <code>POST /v1/history/read</code> connection at a time, checks the loopback host and bearer token, parses the v1 request frame, and returns scripted JSON, malformed, oversized, partial or dropped responses.</p>
+<p>Exercised interoperability cases (portable unit tests in <code>remote_history/client/tests.rs</code>):</p>
+<ol>
+  <li>Attach with a valid token file and v1 identity reply.</li>
+  <li>Roster read with pinned snapshot and both pages of cursor pagination.</li>
+  <li>Projected observation read with pinned snapshot.</li>
+  <li>Same-incarnation and changed-logical-identity stale binding failures, plus new attach identity binding.</li>
+  <li>Invalid token, wrong token, malformed JSON, missing content type, oversized reply, incompatible protocol version and invalid reply identity.</li>
+  <li>Receiver-denied read (<code>unauthorized</code>) and host history disabled.</li>
+  <li>Dropped response, incomplete body, reconnect on the next request, and a fresh attach with the same identity.</li>
+  <li>Slow reply bounded by the existing 5-second I/O budget.</li>
+  <li>Remote Store has no local host metrics, no private capture and no writes.</li>
+  <li>End-to-end <code>review --endpoint</code> against the fixture without local history.</li>
+  <li>On Linux, the portable client frames are accepted by the existing broker <code>handle</code> path backed by <code>agenturm-storage-service</code> types (<code>broker_compatibility_tests</code>).</li>
+</ol>
+<p>D-030B can implement the Darwin broker transport and server wiring against this wire contract without changing the client subtree. Keep the protocol v1 frame shapes, read-binding identity rules, token-file policy, bounds and error codes compatible with the fixture cases above.</p>
+</body>
+</html>

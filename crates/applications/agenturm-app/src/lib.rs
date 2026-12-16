@@ -39,9 +39,9 @@ mod new_window;
 mod permission_history;
 mod private_output;
 mod prompt_history;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod remote_history;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod remote_review;
 mod retention_cli;
 mod review_receipt;
@@ -83,12 +83,12 @@ pub use investigate_cli::{InvestigationOptions, execute_investigation};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use new_window::{WindowOptions, execute as execute_new_window};
 pub use private_output::with_private_stdout;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use remote_history::{RemoteHistoryOptions, execute_remote_cockpit};
 #[cfg(target_os = "linux")]
-pub use remote_review::{
-    LegacyReviewOptions, RemoteReviewOptions, execute_legacy_review, execute_remote_review,
-};
+pub use remote_review::{LegacyReviewOptions, execute_legacy_review};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use remote_review::{RemoteReviewOptions, execute_remote_review};
 pub use retention_cli::{RetentionOptions, execute_retention};
 pub use review_receipt::ReviewOutput;
 pub use span_jsonl_follow::{SpanJsonlFollowOptions, execute_span_jsonl_follow};
@@ -263,9 +263,9 @@ pub enum Command {
     },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Window(WindowOptions),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     RemoteCockpit(RemoteHistoryOptions),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     RemoteReview(RemoteReviewOptions),
     #[cfg(target_os = "linux")]
     LegacyReview(Box<LegacyReviewOptions>),
@@ -906,7 +906,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
             db: None,
             extensions: ResolvedExtensionCatalog::default(),
         }),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some("cockpit")
             if args[1..].iter().any(|arg| {
                 matches!(
@@ -923,9 +923,9 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         }),
         Some("inspect") => parse_inspect_options(&args[1..]).map(Command::Inspect),
         Some("query") => parse_query_options(&args[1..], false),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some("review") => remote_review::parse(&args[1..]),
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Some("review") => parse_query_options(&args[1..], true),
         Some("investigate") => investigate_cli::parse(&args[1..], false).map(Command::Investigate),
         Some("backup") => {
@@ -5440,8 +5440,10 @@ pub fn execute_ingest(options: &IngestOptions) -> Result<String, String> {
 
 pub fn render(command: Command) -> String {
     match command {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Command::RemoteReview(_) => String::new(),
         #[cfg(target_os = "linux")]
-        Command::RemoteReview(_) | Command::LegacyReview(_) => String::new(),
+        Command::LegacyReview(_) => String::new(),
         Command::Help => concat!(
             "Agenturm · Rust application (early composition shell)\n",
             "\n",
@@ -5530,7 +5532,7 @@ pub fn render(command: Command) -> String {
         | Command::EvalDetail(_)
         | Command::TracePayload(_) => String::new(),
         Command::Discover { .. } | Command::Cockpit { .. } | Command::Doctor(_) => String::new(),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::RemoteCockpit(_) => String::new(),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::Window(_) => String::new(),

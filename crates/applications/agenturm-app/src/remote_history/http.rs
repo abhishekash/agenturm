@@ -10,6 +10,7 @@ pub(super) const MAX_REPLY: usize = 4 * 1024 * 1024;
 pub(super) const IO_BUDGET: Duration = Duration::from_secs(5);
 const MAX_HEAD: usize = 8 * 1024;
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct Head {
     pub start: String,
     pub length: usize,
@@ -27,6 +28,7 @@ pub(crate) fn read_head(
     read_head_for(reader, deadline, max_body, false)
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn read_python_head(
     reader: &mut BufReader<&TcpStream>,
     deadline: Instant,
