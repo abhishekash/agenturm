@@ -227,54 +227,99 @@ fn read(request: LabelRead<'_>) -> Option<(String, SessionLabel)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agenturm_roster_api::LabelRead;
+    use agenturm_roster_api::{LabelRead, Labels};
+    use serde_json::json;
     use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn read(transcript: &str) -> Option<SessionLabel> {
-        let directory = std::env::temp_dir().join(format!(
-            "agenturm-pi-roster-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&directory).unwrap();
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                fs::remove_dir_all(&self.0).unwrap();
-            }
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "agenturm-pi-roster-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
         }
-        let scratch = Scratch(directory);
-        let path = scratch.0.join("session.jsonl");
-        fs::write(&path, transcript).unwrap();
-        let stamp = fs::metadata(&path).unwrap();
-        let header = transcript.split_inclusive('\n').next().unwrap();
-        let hex = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
-        let cursor = format!(
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Inference;
+
+    impl Inference {
+        fn enable() -> Self {
+            TEST_INFER.set(true);
+            Self
+        }
+    }
+
+    impl Drop for Inference {
+        fn drop(&mut self) {
+            TEST_INFER.set(false);
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn cursor_for(path: &Path, prefix: &[u8]) -> String {
+        let stamp = fs::metadata(path).unwrap();
+        let header = prefix
+            .split_inclusive(|byte| *byte == b'\n')
+            .next()
+            .unwrap_or(prefix);
+        format!(
             "v2:{}:{}:{}:{}:{}:{}:",
             stamp.dev(),
             stamp.ino(),
-            transcript.len(),
-            hex(transcript.as_bytes()),
-            hex(header.as_bytes()),
+            prefix.len(),
+            hex(prefix),
+            hex(header),
             hex(b"fixture"),
-        );
-        let owners = BTreeMap::from([("owner".to_owned(), None)]);
-        let mut file = fs::File::open(&path).unwrap();
-        let mut budget = u64::MAX;
+        )
+    }
+
+    fn labels(
+        path: &Path,
+        cursor: &str,
+        owners: &BTreeMap<String, Option<String>>,
+        mut budget: u64,
+    ) -> Labels {
+        let mut file = fs::File::open(path).unwrap();
         (SESSION_LABELS.read)(LabelRead {
-            path: &path,
+            path,
             file: &mut file,
-            cursor: &cursor,
-            owners: &owners,
+            cursor,
+            owners,
             byte_budget: &mut budget,
         })
-        .remove("owner")
+    }
+
+    fn owner(worker: Option<&str>) -> BTreeMap<String, Option<String>> {
+        BTreeMap::from([("owner".to_owned(), worker.map(str::to_owned))])
+    }
+
+    fn read(transcript: &str) -> Option<SessionLabel> {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("session.jsonl");
+        fs::write(&path, transcript).unwrap();
+        let cursor = cursor_for(&path, transcript.as_bytes());
+        labels(&path, &cursor, &owner(None), u64::MAX).remove("owner")
     }
 
     #[test]
@@ -293,7 +338,7 @@ mod tests {
         );
         // Prompt-derived names are opt-in so the default roster stays metadata-only.
         assert!(read(&format!("{header}{prompt}")).unwrap().title.is_none());
-        TEST_INFER.set(true);
+        let _inference = Inference::enable();
         let inferred = read(&format!("{header}{prompt}")).unwrap();
         assert_eq!(
             inferred.title.as_deref(),
@@ -321,6 +366,344 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(named.title.as_deref(), Some("Explicit native name"));
-        TEST_INFER.set(false);
+    }
+
+    #[test]
+    fn committed_rename_unicode_cwd_and_exact_scope_are_returned() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("session.jsonl");
+        let workspace = "/work/draft review – ünïcode";
+        let transcript = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "type": "session", "id": "header-id", "sessionId": "owner",
+                "agentId": "worker", "cwd": workspace,
+            }),
+            json!({
+                "type": "session_info", "sessionId": "other",
+                "name": "Other session must be ignored",
+            }),
+            json!({
+                "type": "session_info", "agentId": "sibling",
+                "name": "Sibling worker must be ignored",
+            }),
+            json!({"type": "session_info", "name": "Old label"}),
+            json!({
+                "type": "session_info", "sessionId": "owner", "agentId": "worker",
+                "name": "Pi rename – 日本語 🚀",
+            }),
+        );
+        fs::write(&path, &transcript).unwrap();
+        let cursor = cursor_for(&path, transcript.as_bytes());
+        let exact = labels(&path, &cursor, &owner(Some("worker")), u64::MAX);
+        assert_eq!(exact.len(), 1);
+        let label = &exact["owner"];
+        assert_eq!(label.title.as_deref(), Some("Pi rename – 日本語 🚀"));
+        assert_eq!(label.workspace.as_deref(), Some(workspace));
+        assert!(!label.partial_title);
+        assert!(labels(&path, &cursor, &owner(None), u64::MAX).is_empty());
+        assert!(labels(&path, &cursor, &owner(Some("sibling")), u64::MAX).is_empty());
+        assert!(
+            labels(
+                &path,
+                &cursor,
+                &BTreeMap::from([("header-id".to_owned(), Some("worker".to_owned()))]),
+                u64::MAX,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn header_id_cwd_clear_and_cross_session_records_are_bounded() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("session.jsonl");
+        let header = format!("{}\n", json!({"type": "session", "id": "plain-id"}));
+        let transcript = format!(
+            "{header}{}\n{}\n",
+            json!({"type": "session_info", "name": "Header id title"}),
+            json!({"type": "session_info", "name": null}),
+        );
+        fs::write(&path, &transcript).unwrap();
+        let cursor = cursor_for(&path, transcript.as_bytes());
+        let owners = BTreeMap::from([("plain-id".to_owned(), None)]);
+        let cleared = labels(&path, &cursor, &owners, u64::MAX);
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(cleared["plain-id"].title, None);
+        assert_eq!(cleared["plain-id"].workspace, None);
+        assert!(!cleared["plain-id"].partial_title);
+
+        let titled = format!(
+            "{header}{}\n",
+            json!({"type": "session_info", "name": "Header id title"}),
+        );
+        fs::write(&path, &titled).unwrap();
+        let titled_cursor = cursor_for(&path, titled.as_bytes());
+        let label = &labels(&path, &titled_cursor, &owners, u64::MAX)["plain-id"];
+        assert_eq!(label.title.as_deref(), Some("Header id title"));
+        assert_eq!(label.workspace, None);
+
+        let wrong_kind = format!(
+            "{}\n{}\n",
+            json!({"type": "not-session", "id": "plain-id"}),
+            json!({"type": "session_info", "name": "Must not label"}),
+        );
+        fs::write(&path, &wrong_kind).unwrap();
+        let wrong_cursor = cursor_for(&path, wrong_kind.as_bytes());
+        assert!(labels(&path, &wrong_cursor, &owners, u64::MAX).is_empty());
+
+        let second_session = format!(
+            "{header}{}\n{}\n",
+            json!({"type": "session_info", "name": "First session name"}),
+            json!({"type": "session", "id": "other"}),
+        );
+        fs::write(&path, &second_session).unwrap();
+        let second_cursor = cursor_for(&path, second_session.as_bytes());
+        assert!(labels(&path, &second_cursor, &owners, u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn appended_rename_does_not_change_an_older_valid_prefix() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("session.jsonl");
+        let header = format!(
+            "{}\n",
+            json!({
+                "type": "session", "id": "owner", "agentId": "worker", "cwd": "/work/pi",
+            }),
+        );
+        let committed = format!(
+            "{header}{}\n",
+            json!({
+                "type": "session_info", "sessionId": "owner", "agentId": "worker",
+                "name": "Committed old name",
+            }),
+        );
+        fs::write(&path, &committed).unwrap();
+        let old_cursor = cursor_for(&path, committed.as_bytes());
+        let extended = format!(
+            "{committed}{}\n",
+            json!({
+                "type": "session_info", "sessionId": "owner", "agentId": "worker",
+                "name": "Appended uncommitted rename",
+            }),
+        );
+        fs::write(&path, &extended).unwrap();
+        let owners = owner(Some("worker"));
+        let prefix = labels(&path, &old_cursor, &owners, u64::MAX);
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(prefix["owner"].title.as_deref(), Some("Committed old name"));
+        assert!(!prefix["owner"].partial_title);
+        let new_cursor = cursor_for(&path, extended.as_bytes());
+        let full = labels(&path, &new_cursor, &owners, u64::MAX);
+        assert_eq!(
+            full["owner"].title.as_deref(),
+            Some("Appended uncommitted rename")
+        );
+    }
+
+    #[test]
+    fn same_length_edit_and_truncated_final_record_cannot_supply_a_label() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("session.jsonl");
+        let header = format!(
+            "{}\n",
+            json!({"type": "session", "id": "owner", "cwd": "/work/pi"}),
+        );
+        let committed = format!(
+            "{header}{}\n",
+            json!({"type": "session_info", "name": "Alpha name"}),
+        );
+        fs::write(&path, &committed).unwrap();
+        let cursor = cursor_for(&path, committed.as_bytes());
+        assert_eq!(
+            labels(&path, &cursor, &owner(None), u64::MAX)["owner"]
+                .title
+                .as_deref(),
+            Some("Alpha name")
+        );
+        let edited = committed.replace("Alpha name", "Bravo name");
+        assert_eq!(edited.len(), committed.len());
+        fs::write(&path, &edited).unwrap();
+        assert!(labels(&path, &cursor, &owner(None), u64::MAX).is_empty());
+
+        let truncated = format!(
+            "{header}{}\n{}",
+            json!({"type": "session_info", "name": "Earlier valid"}),
+            r#"{"type":"session_info","name":"Trunc"#,
+        );
+        fs::write(&path, &truncated).unwrap();
+        let truncated_cursor = cursor_for(&path, truncated.as_bytes());
+        let bounded = labels(&path, &truncated_cursor, &owner(None), u64::MAX);
+        let label = &bounded["owner"];
+        assert_eq!(label.title, None);
+        assert!(label.partial_title);
+        assert_eq!(label.workspace.as_deref(), Some("/work/pi"));
+    }
+
+    #[test]
+    fn cursor_identity_proofs_are_required() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("session.jsonl");
+        let header = format!(
+            "{}\n",
+            json!({
+                "type": "session", "id": "header-id", "sessionId": "owner",
+                "agentId": "worker", "cwd": "/work/pi",
+            }),
+        );
+        let transcript = format!(
+            "{header}{}\n",
+            json!({
+                "type": "session_info", "sessionId": "owner", "agentId": "worker",
+                "name": "Exact worker title",
+            }),
+        );
+        fs::write(&path, &transcript).unwrap();
+        let cursor = cursor_for(&path, transcript.as_bytes());
+        let owners = owner(Some("worker"));
+        assert_eq!(
+            labels(&path, &cursor, &owners, u64::MAX)["owner"]
+                .title
+                .as_deref(),
+            Some("Exact worker title")
+        );
+        assert!(labels(&path, "", &owners, u64::MAX).is_empty());
+        assert!(labels(&path, "v2:not-a-cursor", &owners, u64::MAX).is_empty());
+
+        let stamp = fs::metadata(&path).unwrap();
+        let digest = hex(transcript.as_bytes());
+        let header_digest = hex(header.as_bytes());
+        let generation = hex(b"fixture");
+        for forged in [
+            format!(
+                "v2:{}:{}:0:{digest}:{header_digest}:{generation}:",
+                stamp.dev(),
+                stamp.ino(),
+            ),
+            format!(
+                "v2:{}:{}:{}:{digest}:{header_digest}:{generation}:",
+                stamp.dev(),
+                stamp.ino(),
+                transcript.len() + 1,
+            ),
+            format!(
+                "v2:{}:{}:{}:{digest}:{header_digest}:{generation}:",
+                stamp.dev() + 1,
+                stamp.ino(),
+                transcript.len(),
+            ),
+            format!(
+                "v2:{}:{}:{}:{digest}:{}:{generation}:",
+                stamp.dev(),
+                stamp.ino(),
+                transcript.len(),
+                hex(b"wrong header"),
+            ),
+            format!(
+                "v2:{}:{}:{}:{}:{header_digest}:{generation}:",
+                stamp.dev(),
+                stamp.ino(),
+                transcript.len(),
+                hex(b"wrong full prefix"),
+            ),
+        ] {
+            assert!(
+                labels(&path, &forged, &owners, u64::MAX).is_empty(),
+                "forged cursor must be refused: {forged}"
+            );
+        }
+    }
+
+    #[test]
+    fn header_record_prefix_and_shared_budget_caps_hold() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("session.jsonl");
+        let header = format!(
+            "{}\n",
+            json!({"type": "session", "id": "owner", "cwd": "/work/pi"}),
+        );
+
+        let oversized_header = format!(
+            "{}\n",
+            json!({
+                "type": "session", "id": "owner", "cwd": "/work/pi",
+                "padding": "x".repeat(MAX_HEADER),
+            }),
+        );
+        fs::write(&path, &oversized_header).unwrap();
+        let cursor = cursor_for(&path, oversized_header.as_bytes());
+        assert!(labels(&path, &cursor, &owner(None), u64::MAX).is_empty());
+
+        let oversized_record = format!(
+            "{header}{}\n{}\n",
+            json!({"type": "session_info", "name": "Before oversized"}),
+            json!({"type": "note", "padding": "x".repeat(MAX_RECORD)}),
+        );
+        fs::write(&path, &oversized_record).unwrap();
+        let cursor = cursor_for(&path, oversized_record.as_bytes());
+        let bounded = labels(&path, &cursor, &owner(None), u64::MAX);
+        assert_eq!(bounded["owner"].title, None);
+        assert!(bounded["owner"].partial_title);
+        assert_eq!(bounded["owner"].workspace.as_deref(), Some("/work/pi"));
+
+        let small = format!(
+            "{header}{}\n",
+            json!({"type": "session_info", "name": "Budgeted title"}),
+        );
+        fs::write(&path, &small).unwrap();
+        let cursor = cursor_for(&path, small.as_bytes());
+        let rest = (small.len() - header.len()) as u64;
+        let exact = labels(&path, &cursor, &owner(None), rest);
+        assert_eq!(exact["owner"].title.as_deref(), Some("Budgeted title"));
+        assert!(!exact["owner"].partial_title);
+        let cut = labels(&path, &cursor, &owner(None), rest - 1);
+        assert_eq!(cut["owner"].title, None);
+        assert!(cut["owner"].partial_title);
+        assert_eq!(cut["owner"].workspace.as_deref(), Some("/work/pi"));
+
+        let mut beyond_prefix = header.clone();
+        beyond_prefix
+            .push_str(&json!({"type": "session_info", "name": "Beyond prefix"}).to_string());
+        beyond_prefix.push('\n');
+        let filler = format!(
+            "{}\n",
+            json!({"type": "note", "padding": "x".repeat(64 * 1024)})
+        );
+        while beyond_prefix.len() as u64 <= MAX_PREFIX {
+            beyond_prefix.push_str(&filler);
+        }
+        fs::write(&path, &beyond_prefix).unwrap();
+        let cursor = cursor_for(&path, beyond_prefix.as_bytes());
+        let bounded = labels(&path, &cursor, &owner(None), u64::MAX);
+        assert_eq!(bounded["owner"].title, None);
+        assert!(bounded["owner"].partial_title);
+        assert_eq!(bounded["owner"].workspace.as_deref(), Some("/work/pi"));
+    }
+
+    #[test]
+    fn inference_stays_opt_in_and_never_promotes_assistant_or_tool_content() {
+        let header = format!(
+            "{}\n",
+            json!({"type": "session", "id": "owner", "cwd": "/work/pi"}),
+        );
+        let conversation = format!(
+            "{header}{}\n{}\n{}\n",
+            json!({"type": "message", "message": {"role": "user", "content": "Fix sparse trace navigation\nwithout scanning"}}),
+            json!({"type": "message", "message": {"role": "assistant", "content": "Assistant title must not appear"}}),
+            json!({"type": "message", "message": {"role": "toolResult", "content": "Tool result must not appear"}}),
+        );
+        assert!(read(&conversation).unwrap().title.is_none());
+        let _inference = Inference::enable();
+        assert_eq!(
+            read(&conversation).unwrap().title.as_deref(),
+            Some("Fix sparse trace navigation")
+        );
+        let assistant_or_tool_only = format!(
+            "{header}{}\n{}\n",
+            json!({"type": "message", "message": {"role": "assistant", "content": "Assistant title must not appear"}}),
+            json!({"type": "message", "message": {"role": "tool", "content": "Tool output must not appear"}}),
+        );
+        assert!(read(&assistant_or_tool_only).unwrap().title.is_none());
     }
 }
