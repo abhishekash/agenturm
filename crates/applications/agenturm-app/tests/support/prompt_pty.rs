@@ -370,22 +370,26 @@ impl Pty {
         width: u16,
         height: u16,
     ) -> Self {
-        let size = libc::winsize {
+        // Darwin and Linux declare openpty's termp/winp as mutable vs const
+        // pointers respectively; mutable locals coerce to both signatures.
+        let mut size = libc::winsize {
             ws_row: height,
             ws_col: width,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        let termp: *mut libc::termios = std::ptr::null_mut();
+        let winp: *mut libc::winsize = &mut size;
         let (mut parent, mut child_fd) = (-1, -1);
-        // SAFETY: valid output pointers for the descriptors and input for size.
+        // SAFETY: valid output pointers for the descriptors and termp/winp.
         assert_eq!(
             unsafe {
                 libc::openpty(
                     &mut parent,
                     &mut child_fd,
                     std::ptr::null_mut(),
-                    std::ptr::null(),
-                    &size,
+                    termp,
+                    winp,
                 )
             },
             0
@@ -423,8 +427,8 @@ impl Pty {
         // SAFETY: the post-fork callback calls only async-signal-safe libc APIs.
         unsafe {
             command.pre_exec(|| {
-                if libc::setsid() == -1 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) == -1
-                {
+                let request = libc::TIOCSCTTY as libc::c_ulong;
+                if libc::setsid() == -1 || libc::ioctl(libc::STDIN_FILENO, request, 0) == -1 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
@@ -455,8 +459,9 @@ impl Pty {
             ws_ypixel: 0,
         };
         // SAFETY: TIOCSWINSZ reads one initialized winsize for the live PTY.
+        let request = libc::TIOCSWINSZ as libc::c_ulong;
         assert_eq!(
-            unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+            unsafe { libc::ioctl(self.master.as_raw_fd(), request, &size) },
             0
         );
         self.parser.resize(usize::from(width), usize::from(height));
