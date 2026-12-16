@@ -25,7 +25,7 @@ jobs:
           git rev-parse HEAD
           for input in \
             ae27ccb21ab373da7c7c4fe323b3114fb9d77d8e \
-            a5bbdb5467e0762ce6f872cf72ebc5ec45ae479d; do
+            b93bb932ebcf318527ab50d91792e679488b6b3d; do
             git merge-base --is-ancestor "$input" HEAD
           done
           rustup toolchain install 1.100.0 --profile minimal
