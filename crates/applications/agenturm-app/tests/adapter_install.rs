@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 use agenturm_kernel::ObservationStore;
 use agenturm_store::Store;
@@ -31,11 +31,14 @@ fn independently_built_adapter_installs_and_is_explicitly_selected_for_collectio
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = Directory(std::env::temp_dir().join(format!(
-        "agenturm-adapter-install-cli-{}-{nonce}",
+    let base = std::env::temp_dir().canonicalize().unwrap();
+    let root_path = base.join(format!(
+        "agenturm adapter install cli {}-{nonce}",
         std::process::id()
-    )));
-    let package = root.0.join("package");
+    ));
+    fs::create_dir_all(&root_path).unwrap();
+    let root = Directory(root_path.canonicalize().unwrap());
+    let package = root.0.join("package with spaces");
     fs::create_dir_all(&package).unwrap();
     let binary = package.join("standalone-test-harness");
     fs::copy(executable, &binary).unwrap();

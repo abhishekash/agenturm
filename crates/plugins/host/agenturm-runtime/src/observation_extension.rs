@@ -1247,6 +1247,59 @@ mod tests {
         assert!(state.sender.is_some());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn guarded_child_drop_kills_process_group_and_reaps_child() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+
+        let pidfile = std::env::temp_dir().join(format!(
+            "agenturm-guarded-child-{}-{}.pid",
+            std::process::id(),
+            next_request_id()
+        ));
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pidfile.display());
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let child = command.spawn().unwrap();
+        let child_pid = child.id() as i32;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let grandchild_pid = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pidfile)
+                && let Ok(pid) = raw.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture shell did not start sleep"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        drop(GuardedChild(Some(child)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // SAFETY: these PIDs belonged to the test child's process group;
+            // signal zero only checks whether either process still exists.
+            let child_alive = unsafe { libc::kill(child_pid, 0) } == 0;
+            let grandchild_alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
+            if !child_alive && !grandchild_alive {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "guarded child cleanup left processes: child_alive={child_alive} grandchild_alive={grandchild_alive}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_file(&pidfile);
+    }
+
     fn config(
         features: Vec<&str>,
         grants: BTreeSet<ExtensionDataGrant>,

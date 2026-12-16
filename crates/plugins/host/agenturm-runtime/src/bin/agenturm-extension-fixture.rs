@@ -75,6 +75,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("request identity mismatch".into());
     }
+    if plugin_id == "example.malformed" {
+        write_frame(&mut writer, "{not valid JSON", 4 * 1024 * 1024)?;
+        return Ok(());
+    }
     if plugin_id == "example.oversized" {
         writer.write_all(&u32::MAX.to_be_bytes())?;
         writer.flush()?;
