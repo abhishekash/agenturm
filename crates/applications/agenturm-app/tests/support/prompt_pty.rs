@@ -7,11 +7,19 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 #[link(name = "util")]
 unsafe extern "C" {}
+
+// Two cockpit PTYs in one test binary do not share state, but serializing
+// them avoids terminal/process-group contention under parallel test runs.
+static PTY_SERIAL: Mutex<()> = Mutex::new(());
+
+const PTY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const PTY_KEY_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Screen {
     width: usize,
@@ -356,9 +364,12 @@ impl Parser {
 pub struct Pty {
     master: fs::File,
     child: Child,
+    pid: libc::pid_t,
     parser: Parser,
     transcript: Vec<u8>,
     timeout: Duration,
+    eof: bool,
+    _serial: MutexGuard<'static, ()>,
 }
 
 impl Pty {
@@ -408,6 +419,16 @@ impl Pty {
                 0
             );
         }
+        let flags = unsafe { libc::fcntl(parent.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0, "read PTY master flags");
+        assert_eq!(
+            unsafe { libc::fcntl(parent.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0,
+            "make PTY master nonblocking"
+        );
+        let serial = PTY_SERIAL
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let mut command = Command::new(binary);
         command
             .args(args)
@@ -434,21 +455,66 @@ impl Pty {
                 Ok(())
             });
         }
-        let child = command.spawn().unwrap();
+        let child = command.spawn().expect("spawn cockpit PTY child");
+        let pid = libc::pid_t::try_from(child.id()).expect("cockpit PID fits pid_t");
         Self {
             master: parent,
             child,
+            pid,
             parser: Parser::new(usize::from(width), usize::from(height)),
             transcript: Vec::new(),
-            timeout: Duration::from_secs(15),
+            timeout: PTY_WAIT_TIMEOUT,
+            eof: false,
+            _serial: serial,
         }
     }
 
     pub fn key(&mut self, keys: &str) {
-        self.master
-            .write_all(keys.as_bytes())
-            .expect("write cockpit PTY input");
-        self.master.flush().ok();
+        let bytes = keys.as_bytes();
+        let deadline = Instant::now() + PTY_KEY_TIMEOUT;
+        let mut written = 0;
+        while written < bytes.len() {
+            match (&self.master).write(&bytes[written..]) {
+                Ok(0) => panic!("cockpit PTY accepted no input bytes for {keys:?}"),
+                Ok(count) => written += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        panic!(
+                            "timed out after {:?} writing cockpit PTY input {keys:?} ({written}/{} bytes)\n--- screen ---\n{}",
+                            PTY_KEY_TIMEOUT,
+                            bytes.len(),
+                            self.screen()
+                        );
+                    }
+                    let mut poll = libc::pollfd {
+                        fd: self.master.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let remaining = (deadline - now).min(Duration::from_millis(50));
+                    let timeout = i32::try_from(remaining.as_millis()).unwrap_or(50);
+                    // SAFETY: one initialized pollfd is passed for the live PTY.
+                    let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
+                    if ready < 0 {
+                        let error = io::Error::last_os_error();
+                        if error.kind() != io::ErrorKind::Interrupted {
+                            panic!("poll cockpit PTY input {keys:?}: {error}");
+                        }
+                    } else if ready > 0
+                        && (poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                    {
+                        panic!(
+                            "cockpit PTY rejected input {keys:?} (revents {})\n--- screen ---\n{}",
+                            poll.revents,
+                            self.screen()
+                        );
+                    }
+                }
+                Err(error) => panic!("write cockpit PTY input {keys:?}: {error}"),
+            }
+        }
     }
 
     pub fn resize(&mut self, width: u16, height: u16) {
@@ -486,7 +552,8 @@ impl Pty {
     }
 
     pub fn wait_for(&mut self, present: &[&str], absent: &[&str], timeout: Duration) -> String {
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
+        let deadline = started + timeout;
         loop {
             self.read_available();
             let screen = self.screen();
@@ -495,11 +562,18 @@ impl Pty {
             {
                 return screen;
             }
+            let status = self.child.try_wait();
+            if self.eof {
+                panic!(
+                    "cockpit PTY closed before {present:?} without {absent:?} after {:?}\n--- screen ---\n{screen}\n--- child status: {status:?} ---",
+                    started.elapsed()
+                );
+            }
             let now = Instant::now();
             if now >= deadline {
                 panic!(
-                    "timed out waiting for {present:?} without {absent:?}\n--- screen ---\n{screen}\n--- child status: {:?} ---",
-                    self.child.try_wait()
+                    "timed out waiting for {present:?} without {absent:?} after {:?}\n--- screen ---\n{screen}\n--- child status: {status:?} ---",
+                    started.elapsed()
                 );
             }
             let mut poll = libc::pollfd {
@@ -518,6 +592,13 @@ impl Pty {
             };
             if ready > 0 {
                 self.read_ready();
+            } else if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    panic!(
+                        "poll cockpit PTY while waiting for {present:?}: {error}\n--- screen ---\n{screen}"
+                    );
+                }
             }
         }
     }
@@ -531,7 +612,13 @@ impl Pty {
     }
 
     fn read_available(&mut self) {
-        loop {
+        // Bound each drain so a continuously redrawing child cannot keep the
+        // caller inside this helper past wait_for's deadline.
+        let deadline = Instant::now() + Duration::from_millis(20);
+        for _ in 0..64 {
+            if Instant::now() >= deadline {
+                return;
+            }
             let mut poll = libc::pollfd {
                 fd: self.master.as_raw_fd(),
                 events: libc::POLLIN,
@@ -551,15 +638,21 @@ impl Pty {
         let mut buffer = [0u8; 8192];
         let mut file = &self.master;
         match file.read(&mut buffer) {
-            Ok(0) => false,
+            Ok(0) => {
+                self.eof = true;
+                false
+            }
             Ok(read) => {
                 self.transcript.extend_from_slice(&buffer[..read]);
                 self.parser.feed(&buffer[..read]);
                 true
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => true,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => false,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
-            Err(error) if error.raw_os_error() == Some(libc::EIO) => false,
+            Err(error) if error.raw_os_error() == Some(libc::EIO) => {
+                self.eof = true;
+                false
+            }
             Err(error) => panic!("read cockpit PTY: {error}"),
         }
     }
@@ -568,8 +661,21 @@ impl Pty {
 impl Drop for Pty {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
+            // The child is a session/process-group leader from launch's
+            // pre_exec setsid; kill the group so descendants cannot outlive
+            // the PTY, then reap with a bound instead of waiting forever.
+            // SAFETY: negative pid targets only this test child's process group.
+            unsafe {
+                libc::kill(-self.pid, libc::SIGKILL);
+            }
             let _ = self.child.kill();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                match self.child.try_wait() {
+                    Ok(Some(_)) | Err(_) => return,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
         }
-        let _ = self.child.wait();
     }
 }
