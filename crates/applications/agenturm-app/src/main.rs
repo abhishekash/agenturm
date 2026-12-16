@@ -55,7 +55,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::Window(options) => {
             return match agenturm_app::execute_new_window(&options) {
                 Ok(code) => code,

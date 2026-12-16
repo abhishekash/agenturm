@@ -29,11 +29,12 @@ mod host_cli;
 mod inspector_activity;
 mod investigate_cli;
 mod local_collector;
+mod local_collector_watch;
 mod local_day;
 mod mcp_inventory;
 mod metric_history;
 mod native_session_context;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod new_window;
 mod permission_history;
 mod private_output;
@@ -79,7 +80,7 @@ pub use eval_detail_cli::{EvalDetailOptions, execute_eval_detail_stdout};
 pub use eval_import::{EvalOptions, execute_evals};
 pub use host_cli::{HostOptions, execute as execute_host};
 pub use investigate_cli::{InvestigationOptions, execute_investigation};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use new_window::{WindowOptions, execute as execute_new_window};
 pub use private_output::with_private_stdout;
 #[cfg(target_os = "linux")]
@@ -260,7 +261,7 @@ pub enum Command {
         db: Option<PathBuf>,
         extensions: ResolvedExtensionCatalog,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Window(WindowOptions),
     #[cfg(target_os = "linux")]
     RemoteCockpit(RemoteHistoryOptions),
@@ -848,7 +849,7 @@ pub fn parse_os_command(args: &[std::ffi::OsString]) -> Result<Command, String> 
         explicit.extend_from_slice(args);
         return parse_os_command(&explicit);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if new_window::handles(args) {
         return new_window::parse(args).map(Command::Window);
     }
@@ -876,7 +877,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         explicit.extend_from_slice(args);
         return parse_command(&explicit);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if new_window::handles(args) {
         let original = args
             .iter()
@@ -3987,10 +3988,19 @@ fn watch_collector<S: ObservationStore>(
         }
 
         let deadline = Instant::now() + interval;
-        while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-            thread::sleep(
-                Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())),
-            );
+        loop {
+            let now = Instant::now();
+            if stop.load(Ordering::Relaxed) || now >= deadline || collector.watch_due(now) {
+                break;
+            }
+            let until_watch = collector
+                .watch_next_deadline()
+                .map_or(Duration::MAX, |at| at.saturating_duration_since(now));
+            let wait = deadline
+                .saturating_duration_since(now)
+                .min(until_watch)
+                .min(Duration::from_millis(25));
+            thread::sleep(wait);
         }
     }
     drop(output);
@@ -4066,6 +4076,7 @@ pub struct ConfiguredCollector<S = Store> {
     #[cfg(target_os = "linux")]
     validate_local_database: bool,
     next_scan: Instant,
+    watch: Option<local_collector_watch::CollectorWatch>,
     catalog_maintenance: Option<CatalogMaintenance<S>>,
     backfill_jobs: Option<backfill::Jobs>,
     host_capture: Option<host_cli::HostCaptureSchedule>,
@@ -4162,6 +4173,25 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
         stop: Option<&Arc<AtomicBool>>,
         defer_source_start: bool,
     ) -> Result<Self, String> {
+        let watch_roots: Vec<PathBuf> = if let Some(follow) = &config.follow {
+            follow
+                .selection
+                .roots()
+                .map(|root| root.to_path_buf())
+                .collect()
+        } else {
+            config
+                .sources
+                .iter()
+                .map(|source| source.source_root.clone())
+                .collect()
+        };
+        let watch = (stop.is_some() && !watch_roots.is_empty()).then(|| {
+            local_collector_watch::CollectorWatch::start(
+                &watch_roots,
+                local_collector_watch::WatchConfig::from_env(),
+            )
+        });
         let mut collector = Self {
             kernel: Kernel::new(),
             store,
@@ -4180,6 +4210,7 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             #[cfg(target_os = "linux")]
             validate_local_database: true,
             next_scan: Instant::now() + FOLLOW_INTERVAL,
+            watch,
             catalog_maintenance: None,
             backfill_jobs: None,
             host_capture: config.host_capture,
@@ -4336,16 +4367,31 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
     }
 
     pub fn refresh(&mut self) -> CollectionReport {
-        let discovery_failure = if (self.follow.is_some() || !self.explicit_sources.is_empty())
+        let now = Instant::now();
+        let scan_enabled = (self.follow.is_some() || !self.explicit_sources.is_empty())
             && self.stop_flag.is_some()
-            && Instant::now() >= self.next_scan
             && !self
                 .stop_flag
                 .as_ref()
-                .is_some_and(|stop| stop.load(Ordering::Relaxed))
-        {
-            self.next_scan = Instant::now() + FOLLOW_INTERVAL;
-            self.rescan_sources().err()
+                .is_some_and(|stop| stop.load(Ordering::Relaxed));
+        let scan_due = if scan_enabled {
+            if let Some(watch) = &self.watch {
+                watch.take_due(now).is_some()
+            } else if now >= self.next_scan {
+                self.next_scan = now + FOLLOW_INTERVAL;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let discovery_failure = if scan_due {
+            let failure = self.rescan_sources().err();
+            if let Some(watch) = &self.watch {
+                watch.reauthorize_if_changed();
+            }
+            failure
         } else {
             None
         };
@@ -4406,6 +4452,30 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             ));
         }
         report
+    }
+
+    pub(crate) fn watch_due(&self, now: Instant) -> bool {
+        self.watch.as_ref().is_some_and(|watch| watch.due(now))
+    }
+
+    pub(crate) fn watch_next_deadline(&self) -> Option<Instant> {
+        self.watch
+            .as_ref()
+            .map(|watch| watch.next_deadline(Instant::now()))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn request_watch_rescan(&self) {
+        if let Some(watch) = &self.watch {
+            watch.request_rescan();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn reauthorize_watch(&self) {
+        if let Some(watch) = &self.watch {
+            watch.reauthorize();
+        }
     }
 
     fn retry_pending_sources(&mut self) {
@@ -5461,7 +5531,9 @@ pub fn render(command: Command) -> String {
         | Command::TracePayload(_) => String::new(),
         Command::Discover { .. } | Command::Cockpit { .. } | Command::Doctor(_) => String::new(),
         #[cfg(target_os = "linux")]
-        Command::RemoteCockpit(_) | Command::Window(_) => String::new(),
+        Command::RemoteCockpit(_) => String::new(),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Command::Window(_) => String::new(),
         Command::Inspect(_) => String::new(),
         #[cfg(target_os = "linux")]
         Command::Broker(_) => String::new(),

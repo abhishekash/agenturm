@@ -1989,16 +1989,11 @@ impl Workspace {
                     .filter(|_| *expected == receipt.request)
                     .ok_or("The selected workflow request changed")
                     .and_then(|work| work.accept_resume(receipt));
-                match result
-                    .map_err(str::to_owned)
-                    .and_then(|command| crate::loaded_view::clipboard_request(&command))
-                {
-                    Ok(request) => {
-                        self.view_io.clipboard = Some(request);
-                        self.message = Some(
-                            "Clipboard request sent · terminal permission/support required".into(),
-                        );
-                    }
+                match result.map_err(str::to_owned) {
+                    Ok(command) => self.queue_clipboard_copy(
+                        Some(&command),
+                        view_io::ClipboardSubject::ResumeCommand,
+                    ),
                     Err(error) => self.message = Some(error),
                 }
             }
@@ -2059,15 +2054,8 @@ impl Workspace {
             (
                 Change::ReviewCopy,
                 Ok(WorkspaceResponse::Work(WorkResult::ReviewDocument { text, scope, .. })),
-            ) => match crate::loaded_view::clipboard_request(&text) {
-                Ok(request) => {
-                    self.view_io.clipboard = Some(request);
-                    self.message = Some(format!(
-                        "Review receipt copied · {scope} · terminal permission/support required"
-                    ));
-                }
-                Err(error) => self.message = Some(error),
-            },
+            ) => self
+                .queue_clipboard_copy(Some(&text), view_io::ClipboardSubject::ReviewReceipt(scope)),
             (
                 Change::ReviewExport(directory),
                 Ok(WorkspaceResponse::Work(WorkResult::ReviewDocument { scope, .. })),
@@ -2532,16 +2520,14 @@ impl Workspace {
                 RequestHandoff::Copy,
                 Ok(WorkspaceResponse::Work(WorkResult::WorkflowResume(receipt))),
             ) if &receipt.request == expected => {
-                let copy = receipt
+                match receipt
                     .command()
                     .ok_or_else(|| "Native resume is unavailable for this request".to_owned())
-                    .and_then(|command| crate::loaded_view::clipboard_request(&command));
-                match copy {
-                    Ok(request) => {
-                        self.view_io.clipboard = Some(request);
-                        self.message =
-                            Some("Resume command copied · terminal support required".into());
-                    }
+                {
+                    Ok(command) => self.queue_clipboard_copy(
+                        Some(&command),
+                        view_io::ClipboardSubject::ResumeCommand,
+                    ),
                     Err(error) => self.message = Some(error),
                 }
             }
@@ -3582,15 +3568,9 @@ impl Workspace {
                     self.prompt_receiver = Some(receiver);
                 }
                 WorkInput::RevealEvaluation(_) => {}
-                WorkInput::Copy(text) => match crate::loaded_view::clipboard_request(&text) {
-                    Ok(request) => {
-                        self.view_io.clipboard = Some(request);
-                        self.message = Some(
-                            "Clipboard request sent · terminal permission/support required".into(),
-                        );
-                    }
-                    Err(error) => self.message = Some(error),
-                },
+                WorkInput::Copy(text) => {
+                    self.queue_clipboard_copy(Some(&text), view_io::ClipboardSubject::Selection)
+                }
                 WorkInput::None => {}
                 WorkInput::Back => {
                     self.discard_work_result = self.pending.as_ref().is_some_and(Change::is_work);
@@ -5869,6 +5849,7 @@ fn run_workspace_internal(
             let _mouse = navigation::MouseCapture::start()?;
             let mut workspace = Workspace::new();
             workspace.source = source;
+            workspace.view_io.clipboard_cancel = Arc::clone(&stop);
             workspace.tracing_available = controls.tracing.is_some();
             let mut tracing = controls
                 .tracing
@@ -5896,6 +5877,7 @@ fn run_workspace_internal(
                 workspace.pointer.backfilling = workspace
                     .backfill
                     .is_some_and(|job| job.state == BackfillState::Running);
+                dirty |= workspace.poll_clipboard_copy();
 
                 if let Some(t) = tracing.as_mut() {
                     if std::mem::take(&mut workspace.tracing_request) {
@@ -5998,7 +5980,8 @@ fn run_workspace_internal(
                     dirty = false;
                 }
                 // Async work can queue a public resume command without a
-                // further key event. Flush only after public redraw/ACK.
+                // further key event. Flush only after public redraw/ACK and
+                // never overlap a native pasteboard writer with another copy.
                 if workspace.prompt.is_none()
                     && !workspace
                         .prompt_nav
@@ -6006,12 +5989,25 @@ fn run_workspace_internal(
                         .is_some_and(|nav| nav.reader_open())
                     && workspace.prompt_receiver.is_none()
                     && workspace.redact_then_acknowledge.is_none()
-                    && let Some(bytes) = workspace.view_io.clipboard.take()
+                    && workspace.view_io.native_copy.is_none()
+                    && let Some(pending) = workspace.view_io.clipboard.take()
                 {
-                    use std::io::Write;
-                    let mut output = io::stdout().lock();
-                    output.write_all(&bytes)?;
-                    output.flush()?;
+                    let view_io::PendingClipboard { delivery, subject } = pending;
+                    match delivery {
+                        crate::loaded_view::ClipboardDelivery::Terminal { request } => {
+                            use std::io::Write;
+                            let mut output = io::stdout().lock();
+                            output.write_all(&request)?;
+                            output.flush()?;
+                        }
+                        crate::loaded_view::ClipboardDelivery::Native { payload } => {
+                            workspace.start_native_clipboard(payload, subject);
+                        }
+                    }
+                    if workspace.view_io.clipboard.is_none() {
+                        workspace.view_io.clipboard =
+                            workspace.view_io.queued_clipboard.pop_front();
+                    }
                 }
                 // A completed loader request cannot wake crossterm. Check soon
                 // after dispatch, then back off while a slow read is running.
@@ -6024,6 +6020,8 @@ fn run_workspace_internal(
                 } else if workspace.pending.is_some()
                     || workspace.prompt_receiver.is_some()
                     || workspace.roster_refresh.is_some()
+                    || workspace.view_io.clipboard.is_some()
+                    || workspace.view_io.native_copy.is_some()
                 {
                     result_poll
                 } else {
@@ -8227,11 +8225,15 @@ mod tests {
             assert!(workspace.view_io.clipboard.is_none());
             assert_eq!(request(&mut workspace), selected);
             workspace.finish(response(selected.clone()));
+            let expected = crate::loaded_view::prepare_clipboard_copy(
+                Some("codex resume fixture-session"),
+                &workspace.view_io.clipboard_cancel,
+                workspace.view_io.clipboard_policy,
+            )
+            .unwrap();
             assert_eq!(
-                workspace.view_io.clipboard.take(),
-                Some(
-                    crate::loaded_view::clipboard_request("codex resume fixture-session").unwrap()
-                )
+                workspace.view_io.clipboard.take().map(|copy| copy.delivery),
+                Some(expected)
             );
             terminal
                 .draw(|frame| draw_workspace(frame, &mut workspace))
@@ -11889,7 +11891,7 @@ mod tests {
                 .message
                 .as_deref()
                 .unwrap_or_default()
-                .contains("copied")
+                .contains("cop")
         );
         assert!(matches!(
             workspace.history.last().map(|view| &view.selection),

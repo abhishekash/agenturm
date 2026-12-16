@@ -59,7 +59,8 @@ pub(super) fn run(
                 refresh = Instant::now();
             }
             launch_pending_sources(&mut collector, &source_starts);
-            if Instant::now() >= refresh {
+            let now = Instant::now();
+            if now >= refresh || collector.watch_due(now) {
                 let current = collector.refresh();
                 had_failures |= current.has_failures();
                 report(current)?;
@@ -68,8 +69,15 @@ pub(super) fn run(
             }
             // Bounded sleep also makes signal shutdown and deferred adapter
             // startup observable when there are no exports to wake the loop.
+            // Watcher deadlines are bounded by the same loop cap so dirty
+            // hints wake the normal admitted refresh early without a scan.
+            let now = Instant::now();
+            let until_watch = collector
+                .watch_next_deadline()
+                .map_or(Duration::MAX, |at| at.saturating_duration_since(now));
             let wait = refresh
-                .saturating_duration_since(Instant::now())
+                .saturating_duration_since(now)
+                .min(until_watch)
                 .min(Duration::from_millis(25));
             if let Some(inbox) = &inbox {
                 match inbox.recv_timeout(wait) {
