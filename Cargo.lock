@@ -88,7 +88,7 @@ dependencies = [
  "agenturm-kernel",
  "agenturm-opencode-harness",
  "agenturm-store",
- "rustix",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

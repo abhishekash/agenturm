@@ -1,22 +1,39 @@
 //! Shared source proof and fenced private-content delivery.
-#![cfg(target_os = "linux")]
+//!
+//! Portable verified local prompt reads are available on Linux and macOS.
+//! The prompt-only surface for D-005 is:
+//! - [`ResolvedSource`] and [`SourceResolver`] for one pinned configured source;
+//! - [`list`] / [`list_for_worker`] for bounded exact retained prompt references;
+//! - [`reveal_fenced`] / [`reveal_selected_prompt`] for JSON-escaped prompt text;
+//! - [`with_verified_prompt`] / [`with_selected_prompt`] for exact fenced proof;
+//! - [`PromptReference`], [`PromptSelection`] and [`VerifiedPrompt`] as its data.
+//!
+//! No approval grant is needed by these prompt reads. Private operation-detail
+//! disclosure (`OperationDetailKind`, `bind`, `reveal_operation_fenced`,
+//! `with_verified_edit`, MCP and command routes) remains Linux-only until its
+//! authority is ported separately.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[cfg(target_os = "linux")]
 mod command_failure;
 
 use agenturm_jsonl_source::{CursorProof, cursor_proof};
 use agenturm_kernel::{ExtensionId, ReadSnapshot};
 use agenturm_opencode_harness::PromptSourceStamp;
+#[cfg(target_os = "linux")]
+use agenturm_store::bounded_text_preview;
+#[cfg(target_os = "linux")]
+use agenturm_store::{CodexOperationEvidence, CodexOperationSelection};
 use agenturm_store::{
-    CodexOperationEvidence, CodexOperationSelection, ContentGrantScope, ContentKind, Store,
-    UserTextEvidence, bounded_local_prompt, bounded_text_preview,
+    ContentGrantScope, ContentKind, FileIdentity, RegularFile, Store, UserTextEvidence,
+    bounded_local_prompt,
 };
-use rustix::fs::{Mode, OFlags, open, openat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 const PI_PLUGIN_ID: &str = "example.rust-pi-harness";
@@ -25,6 +42,7 @@ const CLAUDE_PLUGIN_ID: &str = "example.rust-claude-harness";
 const KIRO_PLUGIN_ID: &str = "example.rust-kiro-harness";
 const OPENCODE_PLUGIN_ID: &str = "example.rust-opencode-harness";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(target_os = "linux")]
 pub enum OperationDetailKind {
     Mcp,
     PiMcp,
@@ -79,6 +97,7 @@ pub struct VerifiedPrompt {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(target_os = "linux")]
 pub struct VerifiedEdit {
     pub changes: Vec<EditChange>,
     /// Provider-specific evidence is never coerced into Codex add/update/delete
@@ -97,6 +116,7 @@ pub struct VerifiedEdit {
     rename_all = "snake_case",
     deny_unknown_fields
 )]
+#[cfg(target_os = "linux")]
 pub enum ProviderEditDetail {
     Pi(PiEditDetail),
     Claude(ClaudeEditDetail),
@@ -105,6 +125,7 @@ pub enum ProviderEditDetail {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(target_os = "linux")]
 pub struct VerifiedCommand {
     pub recorded_invocation: RecordedInvocation,
     pub turn_id: String,
@@ -115,11 +136,13 @@ pub struct VerifiedCommand {
 /// Native strings and argument vectors retain their original representation.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
+#[cfg(target_os = "linux")]
 pub enum RecordedInvocation {
     Text(String),
     Argv(Vec<String>),
 }
 
+#[cfg(target_os = "linux")]
 impl RecordedInvocation {
     pub fn searchable_text(&self) -> std::borrow::Cow<'_, str> {
         match self {
@@ -129,6 +152,7 @@ impl RecordedInvocation {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl VerifiedEdit {
     /// Compare recorded paths literally, including the destination of a move.
     pub fn contains_path(&self, path: &str) -> bool {
@@ -206,13 +230,16 @@ const MAX_ROW: usize = 8 * 1024;
 const MAX_TEXT_BYTES: usize = 2 * 1024;
 /// Per-string bound for revealed Claude edit detail, matching the shared
 /// user-text preview limit.
+#[cfg(target_os = "linux")]
 const MAX_EDIT_TEXT_BYTES: usize = MAX_TEXT_BYTES;
 /// The Claude adapter withholds translation of any message whose block
 /// count exceeds this budget, so a larger tool_use index cannot exist.
+#[cfg(target_os = "linux")]
 const MAX_CLAUDE_BLOCKS: usize = 128;
 const SOURCE_CHANGED: &str = "Prompt source changed or no longer matches the committed checkpoint";
 const NO_EVIDENCE: &str = "selected revision is unavailable in the current source commit";
 
+#[cfg(target_os = "linux")]
 struct OperationDefinition {
     grant: ContentKind,
     fingerprint_domain: &'static [u8],
@@ -228,6 +255,7 @@ struct OperationDefinition {
 /// harness pins its own grant kind, fingerprint domain, and native row
 /// shape; unsupported combinations deny with an explicit message instead
 /// of borrowing another harness's evidence.
+#[cfg(target_os = "linux")]
 fn operation_definition(
     harness: Harness,
     kind: OperationDetailKind,
@@ -473,6 +501,7 @@ pub fn with_selected_prompt<T>(
         .map_err(|error| error.to_string())?
 }
 
+#[cfg(target_os = "linux")]
 pub fn reveal_operation_fenced(
     store: &Store,
     resolver: &SourceResolver<'_>,
@@ -501,6 +530,7 @@ pub fn reveal_operation_fenced(
 /// Uses one exact retained edit while its provider-specific approval and
 /// evidence are fenced. Path-only patches and tool inputs retain their own
 /// shape instead of being promoted to Codex diffs.
+#[cfg(target_os = "linux")]
 pub fn with_verified_edit<T>(
     store: &Store,
     resolver: &SourceResolver<'_>,
@@ -542,6 +572,7 @@ pub fn with_verified_edit<T>(
 
 /// Delivers a retained MCP payload only after the current provider-specific
 /// grant and exact native operation proof have both been rechecked.
+#[cfg(target_os = "linux")]
 pub fn with_verified_mcp<T>(
     store: &Store,
     resolver: &SourceResolver<'_>,
@@ -565,6 +596,7 @@ pub fn with_verified_mcp<T>(
 }
 
 /// Pi-only MCP route; this selector cannot fall through to a Codex grant.
+#[cfg(target_os = "linux")]
 pub fn with_verified_pi_mcp<T>(
     store: &Store,
     resolver: &SourceResolver<'_>,
@@ -587,6 +619,7 @@ pub fn with_verified_pi_mcp<T>(
     )
 }
 
+#[cfg(target_os = "linux")]
 pub fn with_verified_command<T>(
     store: &Store,
     resolver: &SourceResolver<'_>,
@@ -599,6 +632,7 @@ pub fn with_verified_command<T>(
 
 /// Apply terminal-result rules while the exact admitted command record and its
 /// independent content grant are fenced.
+#[cfg(target_os = "linux")]
 pub fn with_verified_failed_command<T>(
     store: &Store,
     resolver: &SourceResolver<'_>,
@@ -609,6 +643,7 @@ pub fn with_verified_failed_command<T>(
     with_verified_command_matching(store, resolver, source_id, selection, true, consume)
 }
 
+#[cfg(target_os = "linux")]
 fn with_verified_command_matching<T>(
     store: &Store,
     resolver: &SourceResolver<'_>,
@@ -644,6 +679,7 @@ fn with_verified_command_matching<T>(
     )
 }
 
+#[cfg(target_os = "linux")]
 fn with_verified_operation<T>(
     store: &Store,
     resolver: &SourceResolver<'_>,
@@ -768,7 +804,7 @@ fn verified_prompt(
     {
         return Err(NO_EVIDENCE.into());
     }
-    if FileStamp::from_file(&fresh.file)? != fresh.stamp {
+    if !fresh.stamp.matches(&fresh.file) {
         return Err(SOURCE_CHANGED.into());
     }
     source.verify_additional_checkpoint()?;
@@ -789,69 +825,105 @@ fn write_output(output: &mut dyn Write, bytes: &[u8]) -> Result<(), String> {
         .map_err(|_| "cannot write content output".into())
 }
 
-#[derive(Eq, PartialEq)]
-struct FileStamp {
-    device: u64,
-    inode: u64,
-    bytes: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl FileStamp {
-    fn from_file(file: &File) -> Result<Self, String> {
-        let metadata = file.metadata().map_err(|_| SOURCE_CHANGED)?;
-        if !metadata.is_file() || metadata.nlink() != 1 {
-            return Err("Content preview requires a singly linked regular file".into());
-        }
-        Ok(Self::new(&metadata))
-    }
-
-    fn new(metadata: &Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            bytes: metadata.len(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        }
-    }
-}
-
 pub struct BoundSource {
     file: File,
-    stamp: FileStamp,
+    stamp: FileIdentity,
     scope: ContentGrantScope,
     harness: Harness,
     source_path: PathBuf,
+    #[cfg(target_os = "linux")]
     operation_kind: Option<OperationDetailKind>,
     opencode_stamp: Option<PromptSourceStamp>,
 }
 
+fn resolve_source(
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+) -> Result<(ResolvedSource, Harness), String> {
+    let source = resolver(source_id)?;
+    if source.source_id != source_id.as_str() {
+        return Err("Content resolver returned a different source".into());
+    }
+    let harness = match source.plugin_id.as_str() {
+        PI_PLUGIN_ID => Harness::Pi,
+        CODEX_PLUGIN_ID => Harness::Codex,
+        CLAUDE_PLUGIN_ID => Harness::Claude,
+        KIRO_PLUGIN_ID => Harness::Kiro,
+        OPENCODE_PLUGIN_ID => Harness::OpenCode,
+        _ => return Err("Prompt preview requires a supported pinned source".into()),
+    };
+    Ok((source, harness))
+}
+
+fn source_scope(
+    source_id: &ExtensionId,
+    source: &ResolvedSource,
+    stamp: &FileIdentity,
+    domain: &[u8],
+    kind: ContentKind,
+) -> ContentGrantScope {
+    let artifact = source.artifact_sha256.as_deref().unwrap_or_default();
+    let feature_set = source.features.as_deref().unwrap_or_default();
+    let mut features = feature_set.iter().map(String::as_bytes).collect::<Vec<_>>();
+    features.sort_unstable();
+    let device = stamp.device().to_be_bytes();
+    let inode = stamp.inode().to_be_bytes();
+    let mut fingerprint = Sha256::new();
+    for field in [
+        domain,
+        source.source_id.as_bytes(),
+        source.plugin_id.as_bytes(),
+        artifact.as_bytes(),
+        source.plugin_host.as_os_str().as_bytes(),
+        source.adapter.as_os_str().as_bytes(),
+        source.source_root.as_os_str().as_bytes(),
+        &device,
+        &inode,
+    ]
+    .into_iter()
+    .chain(features)
+    {
+        fingerprint.update((field.len() as u64).to_be_bytes());
+        fingerprint.update(field);
+    }
+    ContentGrantScope::new(source_id.clone(), kind, fingerprint.finalize().into())
+}
+
 impl BoundSource {
     fn open(resolver: &SourceResolver<'_>, source_id: &ExtensionId) -> Result<Self, String> {
-        Self::open_with_kind(resolver, source_id, None)
+        let (source, harness) = resolve_source(resolver, source_id)?;
+        if source.artifact_sha256.is_none() {
+            return Err(
+                "Prompt preview requires a SHA-256-pinned adapter in catalog configuration".into(),
+            );
+        }
+        let (file, stamp) = open_member(&source.source_root, harness)?;
+        let scope = source_scope(
+            source_id,
+            &source,
+            &stamp,
+            harness.fingerprint_domain(),
+            harness.content_kind(),
+        );
+        Ok(Self {
+            file,
+            stamp,
+            scope,
+            harness,
+            source_path: source.source_root,
+            #[cfg(target_os = "linux")]
+            operation_kind: None,
+            opencode_stamp: None,
+        })
     }
 
+    #[cfg(target_os = "linux")]
     fn open_with_kind(
         resolver: &SourceResolver<'_>,
         source_id: &ExtensionId,
         operation_kind: Option<OperationDetailKind>,
     ) -> Result<Self, String> {
-        let source = resolver(source_id)?;
-        if source.source_id != source_id.as_str() {
-            return Err("Content resolver returned a different source".into());
-        }
-        let harness = match source.plugin_id.as_str() {
-            PI_PLUGIN_ID => Harness::Pi,
-            CODEX_PLUGIN_ID => Harness::Codex,
-            CLAUDE_PLUGIN_ID => Harness::Claude,
-            KIRO_PLUGIN_ID => Harness::Kiro,
-            OPENCODE_PLUGIN_ID => Harness::OpenCode,
-            _ => {
-                return Err("Prompt preview requires a supported pinned source".into());
-            }
-        };
+        let (source, harness) = resolve_source(resolver, source_id)?;
         if operation_kind.is_some()
             && !matches!(
                 harness,
@@ -863,18 +935,12 @@ impl BoundSource {
                     .into(),
             );
         }
-        let artifact = source
-            .artifact_sha256
-            .as_deref()
-            .ok_or("Prompt preview requires a SHA-256-pinned adapter in catalog configuration")?;
-        let file = open_member(&source.source_root, harness)?;
-        let stamp = FileStamp::from_file(&file)?;
-        let feature_set = source.features.as_deref().unwrap_or_default();
-        let mut features = feature_set.iter().map(String::as_bytes).collect::<Vec<_>>();
-        features.sort_unstable();
-        let device = stamp.device.to_be_bytes();
-        let inode = stamp.inode.to_be_bytes();
-        let mut fingerprint = Sha256::new();
+        if source.artifact_sha256.is_none() {
+            return Err(
+                "Prompt preview requires a SHA-256-pinned adapter in catalog configuration".into(),
+            );
+        }
+        let (file, stamp) = open_member(&source.source_root, harness)?;
         let operation = operation_kind
             .map(|kind| operation_definition(harness, kind))
             .transpose()?;
@@ -882,34 +948,16 @@ impl BoundSource {
             || harness.fingerprint_domain(),
             |operation| operation.fingerprint_domain,
         );
-        for field in [
-            domain,
-            source.source_id.as_bytes(),
-            source.plugin_id.as_bytes(),
-            artifact.as_bytes(),
-            source.plugin_host.as_os_str().as_bytes(),
-            source.adapter.as_os_str().as_bytes(),
-            source.source_root.as_os_str().as_bytes(),
-            &device,
-            &inode,
-        ]
-        .into_iter()
-        .chain(features)
-        {
-            fingerprint.update((field.len() as u64).to_be_bytes());
-            fingerprint.update(field);
-        }
-        let scope = ContentGrantScope::new(
-            source_id.clone(),
-            operation.map_or_else(|| harness.content_kind(), |operation| operation.grant),
-            fingerprint.finalize().into(),
-        );
+        let kind = operation
+            .as_ref()
+            .map_or_else(|| harness.content_kind(), |operation| operation.grant);
+        let scope = source_scope(source_id, &source, &stamp, domain, kind);
         Ok(Self {
             file,
             stamp,
             scope,
             harness,
-            source_path: source.source_root.clone(),
+            source_path: source.source_root,
             operation_kind,
             opencode_stamp: None,
         })
@@ -993,6 +1041,7 @@ impl BoundSource {
         Ok(texts)
     }
 
+    #[cfg(target_os = "linux")]
     fn operation_definition(
         &self,
         kind: OperationDetailKind,
@@ -1007,6 +1056,7 @@ impl BoundSource {
     /// file count must all match the retained observation exactly before any
     /// path is disclosed. Paths are truncated to the shared edit-text bound
     /// and screened; unsafe text withholds the entire payload.
+    #[cfg(target_os = "linux")]
     fn opencode_edit_payload(
         &mut self,
         operation: &OperationDefinition,
@@ -1099,10 +1149,10 @@ impl BoundSource {
             .map_err(|_| SOURCE_CHANGED)?
             .filter(|cursor| {
                 cursor.version == 2
-                    && cursor.device == self.stamp.device
-                    && cursor.inode == self.stamp.inode
+                    && cursor.device == self.stamp.device()
+                    && cursor.inode == self.stamp.inode()
                     && cursor.offset > 0
-                    && cursor.offset <= self.stamp.bytes
+                    && cursor.offset <= self.stamp.length()
             })
             .ok_or(SOURCE_CHANGED)?;
         if cursor.offset > MAX_PREFIX {
@@ -1128,7 +1178,7 @@ impl BoundSource {
         if bytes.len() as u64 != cursor.offset
             || bytes.last() != Some(&b'\n')
             || hash(&bytes) != cursor.digest
-            || FileStamp::from_file(&self.file)? != self.stamp
+            || !self.stamp.matches(&self.file)
         {
             return Err(SOURCE_CHANGED.into());
         }
@@ -1222,10 +1272,13 @@ impl BoundSource {
         resolver: &SourceResolver<'_>,
         source_id: &ExtensionId,
     ) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
         let fresh = Self::open_with_kind(resolver, source_id, self.operation_kind)?;
+        #[cfg(not(target_os = "linux"))]
+        let fresh = Self::open(resolver, source_id)?;
         if self.stamp != fresh.stamp
             || self.scope != fresh.scope
-            || FileStamp::from_file(&fresh.file)? != fresh.stamp
+            || !fresh.stamp.matches(&fresh.file)
         {
             return Err(SOURCE_CHANGED.into());
         }
@@ -1247,6 +1300,7 @@ enum RowMatch<'a> {
 }
 
 impl VerifiedPrefix {
+    #[cfg(target_os = "linux")]
     fn operation_payload(
         &self,
         kind: OperationDetailKind,
@@ -1272,6 +1326,7 @@ impl VerifiedPrefix {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn codex_operation_payload(
         &self,
         operation: &OperationDefinition,
@@ -1325,6 +1380,7 @@ impl VerifiedPrefix {
 
     /// Verifies the exact Claude MCP tool_use occurrence and returns only its
     /// bounded, screened input under the independent Claude MCP grant.
+    #[cfg(target_os = "linux")]
     fn claude_mcp_payload(
         &self,
         operation: &OperationDefinition,
@@ -1416,6 +1472,7 @@ impl VerifiedPrefix {
     /// operation identities must match the row's own bytes. The turn linkage
     /// is proven store-side by the selected occurrence; this row itself never
     /// repeats it natively, so nothing about the turn is re-derived here.
+    #[cfg(target_os = "linux")]
     fn claude_edit_payload(
         &self,
         operation: &OperationDefinition,
@@ -1490,6 +1547,7 @@ impl VerifiedPrefix {
 
     /// Verifies one exact Pi assistant toolCall behind a retained file-change
     /// fact, then extracts only a bounded, grant-protected edit preview.
+    #[cfg(target_os = "linux")]
     fn pi_edit_payload(
         &self,
         operation: &OperationDefinition,
@@ -1583,6 +1641,7 @@ impl VerifiedPrefix {
 
     /// Verifies one exact retained Pi MCP toolCall before disclosing its
     /// bounded arguments under the independent Pi MCP grant.
+    #[cfg(target_os = "linux")]
     fn pi_mcp_payload(
         &self,
         operation: &OperationDefinition,
@@ -1990,6 +2049,7 @@ struct CodexUserItem {
     content: UserContent,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize)]
 struct CodexOperationRow {
     #[serde(rename = "type")]
@@ -1998,6 +2058,7 @@ struct CodexOperationRow {
     payload: CodexItemCompleted,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize)]
 struct CodexItemCompleted {
     #[serde(rename = "type")]
@@ -2007,6 +2068,7 @@ struct CodexItemCompleted {
     item: CodexOperationItem,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize)]
 struct CodexOperationItem {
     #[serde(rename = "type")]
@@ -2024,6 +2086,7 @@ struct CodexOperationItem {
     exit_code: Option<serde_json::Value>,
 }
 
+#[cfg(target_os = "linux")]
 impl CodexOperationItem {
     fn command_detail(self) -> Option<OperationPayload> {
         let recorded_invocation: RecordedInvocation = serde_json::from_value(self.command?).ok()?;
@@ -2095,6 +2158,7 @@ impl CodexOperationItem {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn command_credential_flags(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let arguments: Vec<_> = lower
@@ -2122,6 +2186,7 @@ fn command_credential_flags(text: &str) -> bool {
         .any(|pair| matches!(pair[0], "-u" | "--user") && pair[1].contains(':'))
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum EditAction {
@@ -2130,6 +2195,7 @@ enum EditAction {
     Update,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize, Serialize)]
 struct NativeFileChange {
     #[serde(rename = "type")]
@@ -2142,6 +2208,7 @@ struct NativeFileChange {
     move_path: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize, Serialize)]
 pub struct EditChange {
     pub path: String,
@@ -2149,6 +2216,7 @@ pub struct EditChange {
     edit: NativeFileChange,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Serialize)]
 #[serde(untagged)]
 enum OperationPayload {
@@ -2166,6 +2234,7 @@ enum OperationPayload {
     PiEdit(PiEditDetail),
 }
 
+#[cfg(target_os = "linux")]
 impl OperationPayload {
     fn encode(&self, terminal: bool) -> Result<String, ()> {
         let encoded = serde_json::to_string(self).map_err(|_| ())?;
@@ -2190,6 +2259,7 @@ impl OperationPayload {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// One verified Claude Code file-edit tool_use, bounded for disclosure.
 /// Every revealed string is a truncated prefix of at most
 /// `MAX_EDIT_TEXT_BYTES` with an explicit marker; credential-shaped or
@@ -2211,6 +2281,7 @@ pub struct ClaudeEditDetail {
     truncated: bool,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ClaudeEditPair {
@@ -2218,6 +2289,7 @@ struct ClaudeEditPair {
     new_string: String,
 }
 
+#[cfg(target_os = "linux")]
 impl ClaudeEditDetail {
     fn display(&self) -> String {
         let action = match self.tool.as_str() {
@@ -2249,6 +2321,7 @@ impl ClaudeEditDetail {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// One verified native OpenCode patch, bounded for disclosure. Each revealed
 /// path is a truncated prefix of at most 512 bytes with an
 /// explicit marker; credential-shaped or otherwise unsafe text withholds the
@@ -2262,6 +2335,7 @@ pub struct OpenCodeEditDetail {
     truncated: bool,
 }
 
+#[cfg(target_os = "linux")]
 /// One bounded Pi `write` or `edit` toolCall. The exact native call is
 /// displayed as a proposal; its tool result is not treated as proof that the
 /// filesystem change completed.
@@ -2280,6 +2354,7 @@ pub struct PiEditDetail {
     truncated: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl PiEditDetail {
     fn display(&self) -> String {
         let mut text = format!("Pi {} target {}", self.tool, self.path);
@@ -2300,6 +2375,7 @@ impl PiEditDetail {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl OpenCodeEditDetail {
     fn display(&self) -> String {
         let mut text = format!(
@@ -2317,6 +2393,7 @@ impl OpenCodeEditDetail {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Extracts one bounded edit payload from a verified Claude tool_use input.
 /// Recognition is shared with the adapter through the protocol summary
 /// helper, so detail is only revealed for a tool_use whose edit counts were
@@ -2380,6 +2457,7 @@ fn claude_edit_detail(name: &str, input: Option<&serde_json::Value>) -> Option<C
     Some(detail)
 }
 
+#[cfg(target_os = "linux")]
 fn pi_edit_detail(name: &str, input: &serde_json::Value) -> Option<PiEditDetail> {
     let fields = input.as_object()?;
     let path = fields.get("path")?.as_str()?;
@@ -2413,6 +2491,7 @@ fn pi_edit_detail(name: &str, input: &serde_json::Value) -> Option<PiEditDetail>
     Some(detail)
 }
 
+#[cfg(target_os = "linux")]
 fn pi_operation_id(value: &str) -> Option<String> {
     if valid_id(value) {
         return Some(value.to_owned());
@@ -2428,6 +2507,7 @@ fn pi_operation_id(value: &str) -> Option<String> {
     Some(format!("pi-call/{}", hash(value.as_bytes())))
 }
 
+#[cfg(target_os = "linux")]
 /// Truncates to the edit text bound on a character boundary and applies the
 /// shared preview safety filter. The flag reports whether text was cut.
 fn bounded_edit_text(text: &str) -> Option<(String, bool)> {
@@ -2447,6 +2527,7 @@ fn bounded_edit_text(text: &str) -> Option<(String, bool)> {
     Some((filtered, truncated))
 }
 
+#[cfg(target_os = "linux")]
 fn display_edit_changes(changes: &[EditChange]) -> String {
     changes
         .iter()
@@ -2455,6 +2536,7 @@ fn display_edit_changes(changes: &[EditChange]) -> String {
         .join("\n\n")
 }
 
+#[cfg(target_os = "linux")]
 impl EditChange {
     fn display(&self) -> String {
         let action = match self.edit.action {
@@ -2479,6 +2561,7 @@ impl EditChange {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn edit_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 512
@@ -2486,6 +2569,7 @@ fn edit_path(path: &str) -> bool {
         && safe_edit_text(path)
 }
 
+#[cfg(target_os = "linux")]
 fn safe_edit_text(text: &str) -> bool {
     text.is_empty()
         || bounded_text_preview(text.to_owned(), MAX_ROW)
@@ -2494,6 +2578,7 @@ fn safe_edit_text(text: &str) -> bool {
             == Some(text)
 }
 
+#[cfg(target_os = "linux")]
 fn present_payload_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -2527,6 +2612,7 @@ struct ClaudeMessage {
     content: UserContent,
 }
 
+#[cfg(target_os = "linux")]
 /// One Claude assistant row under edit-detail verification. Native Claude
 /// rows carry many extra fields, so like `ClaudeUserRow` this reads only the
 /// bound fields and ignores the rest; every extracted value is re-checked
@@ -2546,6 +2632,7 @@ struct ClaudeOperationRow {
     message: ClaudeOperationMessage,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize)]
 struct ClaudeOperationMessage {
     content: Vec<serde_json::Value>,
@@ -2622,30 +2709,26 @@ fn text_preview(content: UserContent) -> Result<String, String> {
     bounded_local_prompt(text, MAX_TEXT_BYTES)
 }
 
-fn open_member(path: &Path, harness: Harness) -> Result<File, String> {
+fn open_member(path: &Path, harness: Harness) -> Result<(File, FileIdentity), String> {
     let unavailable = "cannot open the configured source member without following links";
-    let mut components = path.components();
-    if components.next() != Some(Component::RootDir)
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::RootDir | Component::Normal(_)))
         || (harness != Harness::OpenCode
             && path.extension().and_then(|extension| extension.to_str()) != Some("jsonl"))
     {
         return Err("Content preview requires one configured JSONL file".into());
     }
-    let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut directory = open("/", directory_flags, Mode::empty()).map_err(|_| unavailable)?;
-    let mut components = components.peekable();
-    while let Some(Component::Normal(name)) = components.next() {
-        if components.peek().is_none() {
-            let member_flags =
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-            return openat(directory, name, member_flags, Mode::empty())
-                .map(File::from)
-                .map_err(|_| unavailable.into());
-        }
-        directory =
-            openat(directory, name, directory_flags, Mode::empty()).map_err(|_| unavailable)?;
-    }
-    Err(unavailable.into())
+    RegularFile::open_no_follow(path)
+        .map(RegularFile::into_parts)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidInput {
+                "Content preview requires a singly linked regular file".into()
+            } else {
+                unavailable.into()
+            }
+        })
 }
 
 fn valid_id(id: &str) -> bool {
@@ -2657,6 +2740,7 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
 }
 
+#[cfg(target_os = "linux")]
 fn valid_operation_id(id: &str) -> bool {
     if valid_id(id) {
         return true;
@@ -2674,6 +2758,7 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 /// Opens the exact configured source and computes the existing grant binding.
+#[cfg(target_os = "linux")]
 pub fn bind(
     resolver: &SourceResolver<'_>,
     source_id: &ExtensionId,
@@ -2691,6 +2776,7 @@ impl BoundSource {
 }
 
 pub use reveal_fenced as reveal_user;
+#[cfg(target_os = "linux")]
 pub use reveal_operation_fenced as reveal_operation;
 
 #[cfg(test)]
@@ -2746,15 +2832,14 @@ mod codex_guardian_tests {
                 .unwrap();
             writer.write_all(bytes.as_bytes()).unwrap();
             drop(writer);
-            let file = open_member(&path, Harness::Codex).unwrap();
-            let stamp = FileStamp::from_file(&file).unwrap();
+            let (file, stamp) = open_member(&path, Harness::Codex).unwrap();
             let header_digest = hash(header.as_bytes());
             let generation =
-                hash(format!("{}:{}:{header_digest}", stamp.device, stamp.inode).as_bytes());
+                hash(format!("{}:{}:{header_digest}", stamp.device(), stamp.inode()).as_bytes());
             let cursor = format!(
                 "v2:{}:{}:{}:{}:{header_digest}:{generation}:turn",
-                stamp.device,
-                stamp.inode,
+                stamp.device(),
+                stamp.inode(),
                 bytes.len(),
                 hash(bytes.as_bytes())
             );
@@ -2768,6 +2853,7 @@ mod codex_guardian_tests {
                 ),
                 harness: Harness::Codex,
                 source_path: path.clone(),
+                #[cfg(target_os = "linux")]
                 operation_kind: None,
                 opencode_stamp: None,
             };
@@ -2786,7 +2872,7 @@ mod codex_guardian_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod cf11_cf12_operation_proof_tests {
     use super::*;
     use serde_json::{Value, json};
@@ -3301,6 +3387,925 @@ mod cf11_cf12_operation_proof_tests {
                     &evidence(&non_mcp_cursor, TIME)
                 )
                 .is_err()
+        );
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[allow(dead_code)]
+#[path = "../../../../applications/agenturm-app/tests/support/macos_fixtures.rs"]
+mod macos_fixtures_test_support;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod portable_prompt_proof_tests {
+    use super::*;
+    use crate::macos_fixtures_test_support::*;
+    use agenturm_kernel::{Observation, ObservationIdentity, ObservationKind, ObservationStore};
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    const BASE_NS: u64 = 1_795_176_000_000_000_000;
+    const FEATURES: [&str; 2] = ["source-adapter/1", "configured-root/1"];
+
+    struct PromptCase {
+        provider: &'static str,
+        source_id: &'static str,
+        event_id: String,
+        session_id: &'static str,
+        worker_id: Option<&'static str>,
+        turn_id: String,
+        observed_at_unix_ns: u64,
+        revision: u32,
+        prompt: &'static str,
+    }
+
+    fn assert_canonical_fixture_root(root: &FixtureRoot) {
+        assert_eq!(
+            root.root().to_path_buf(),
+            root.root().canonicalize().expect("canonical fixture root"),
+            "trusted synthetic fixture root must be canonical"
+        );
+    }
+
+    struct PromptFixture {
+        root: FixtureRoot,
+        store: Store,
+    }
+
+    impl PromptFixture {
+        fn build() -> Self {
+            let root = FixtureRoot::build();
+            assert_canonical_fixture_root(&root);
+            let db = root.root().join("prompt-history.sqlite");
+            Self {
+                store: Store::open_collector(&db).unwrap(),
+                root,
+            }
+        }
+
+        fn resolver(&self) -> impl Fn(&ExtensionId) -> Result<ResolvedSource, String> + '_ {
+            let root = &self.root;
+            move |id| {
+                let entry = root
+                    .providers()
+                    .into_iter()
+                    .find(|entry| entry.source_id == id.as_str())
+                    .ok_or_else(|| "source is not configured".to_owned())?;
+                Ok(ResolvedSource {
+                    source_id: entry.source_id.into(),
+                    plugin_id: entry.plugin_id.into(),
+                    plugin_host: root.root().join("plugin-host"),
+                    adapter: root.root().join("adapter"),
+                    artifact_sha256: Some("a".repeat(64)),
+                    features: Some(FEATURES.iter().map(|feature| (*feature).into()).collect()),
+                    source_root: root.source_root(entry.provider),
+                })
+            }
+        }
+
+        fn seed(&mut self, provider: &str) -> PromptCase {
+            match provider {
+                "opencode" => self.seed_opencode(),
+                "codex" | "claude" | "pi" | "kiro" => self.seed_jsonl(provider),
+                other => panic!("unknown fixture provider {other}"),
+            }
+        }
+
+        fn seed_jsonl(&mut self, provider: &str) -> PromptCase {
+            let entry = self.root.provider(provider);
+            let path = self.root.source_root(provider);
+            let bytes = fs::read(&path).unwrap();
+            let metadata = fs::metadata(&path).unwrap();
+            let header_end = bytes
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(bytes.len(), |index| index + 1);
+            let header = &bytes[..header_end];
+            let header_digest = hash(header);
+            let generation =
+                hash(format!("{}:{}:{header_digest}", metadata.dev(), metadata.ino()).as_bytes());
+            let cursor = format!(
+                "v2:{}:{}:{}:{}:{header_digest}:{generation}:fixture",
+                metadata.dev(),
+                metadata.ino(),
+                bytes.len(),
+                hash(&bytes)
+            );
+            let (event_id, turn_id, observed_at_unix_ns, revision, worker_id) = match entry.provider
+            {
+                "pi" => (
+                    format!("pi:{generation}:{PI_TURN}:message"),
+                    PI_TURN.to_owned(),
+                    BASE_NS,
+                    0,
+                    None,
+                ),
+                "kiro" => (
+                    format!("kiro:{generation}:{KIRO_TURN}:message"),
+                    KIRO_TURN.to_owned(),
+                    BASE_NS,
+                    0,
+                    None,
+                ),
+                "codex" => {
+                    let (offset, row) = line_rows(&bytes)
+                        .into_iter()
+                        .find(|(_, row)| {
+                            row["type"] == "event_msg"
+                                && row["payload"]["item"]["type"] == "UserMessage"
+                        })
+                        .expect("codex fixture user message");
+                    let timestamp = row["timestamp"].as_str().expect("codex timestamp");
+                    (
+                        format!("codex:{generation}:{offset}:message"),
+                        CODEX_TURN.to_owned(),
+                        timestamp_ns(timestamp),
+                        0,
+                        None,
+                    )
+                }
+                "claude" => {
+                    let (offset, row) = line_rows(&bytes)
+                        .into_iter()
+                        .find(|(_, row)| row["type"] == "user" && row["uuid"] == CLAUDE_TURN)
+                        .expect("claude fixture user message");
+                    let timestamp = row["timestamp"].as_str().expect("claude timestamp");
+                    let native = hash(CLAUDE_TURN.as_bytes())[..32].to_owned();
+                    (
+                        format!("claude:{generation}:{native}:message"),
+                        native,
+                        timestamp_ns(timestamp),
+                        u32::try_from(offset).unwrap(),
+                        None,
+                    )
+                }
+                _ => unreachable!(),
+            };
+            let mut identity = ObservationIdentity::session(entry.session_id);
+            identity.worker_id = worker_id.map(str::to_owned);
+            identity.turn_id = Some(turn_id.clone());
+            ObservationStore::commit(
+                &mut self.store,
+                entry.source_id,
+                None,
+                &cursor,
+                &[Observation {
+                    harness_id: ExtensionId::parse(entry.source_id).unwrap(),
+                    event_id: event_id.clone(),
+                    revision,
+                    identity,
+                    observed_at_unix_ns,
+                    kind: ObservationKind::Message {
+                        role: "user".into(),
+                    },
+                }],
+            )
+            .unwrap();
+            PromptCase {
+                provider: entry.provider,
+                source_id: entry.source_id,
+                event_id,
+                session_id: entry.session_id,
+                worker_id,
+                turn_id,
+                observed_at_unix_ns,
+                revision,
+                prompt: entry.prompt,
+            }
+        }
+
+        fn seed_opencode(&mut self) -> PromptCase {
+            let entry = self.root.provider("opencode");
+            let path = self.root.source_root("opencode");
+            let batch =
+                agenturm_opencode_harness::poll(&path, entry.source_id, "", 256, 1024 * 1024)
+                    .unwrap();
+            let cursor = batch["cursor"]
+                .as_str()
+                .expect("opencode cursor")
+                .to_owned();
+            let record = batch["records"]
+                .as_array()
+                .expect("opencode records")
+                .iter()
+                .find(|record| {
+                    record["kind"] == "message"
+                        && record["payload"]["role"] == "user"
+                        && record["identity"]["session_id"] == OPENCODE_SESSION
+                })
+                .unwrap_or_else(|| panic!("missing opencode user row: {batch}"));
+            let event_id = record["event_id"].as_str().unwrap().to_owned();
+            let revision = u32::try_from(record["revision"].as_u64().unwrap()).unwrap();
+            let turn_id = record["identity"]["turn_id"]
+                .as_str()
+                .expect("opencode user turn")
+                .to_owned();
+            let observed_at_unix_ns = record["time_ns"].as_str().unwrap().parse::<u64>().unwrap();
+            let worker_id = record["identity"]["worker_id"].as_str().map(str::to_owned);
+            let mut identity = ObservationIdentity::session(OPENCODE_SESSION);
+            identity.worker_id = worker_id;
+            identity.turn_id = Some(turn_id.clone());
+            ObservationStore::commit(
+                &mut self.store,
+                entry.source_id,
+                None,
+                &cursor,
+                &[Observation {
+                    harness_id: ExtensionId::parse(entry.source_id).unwrap(),
+                    event_id: event_id.clone(),
+                    revision,
+                    identity,
+                    observed_at_unix_ns,
+                    kind: ObservationKind::Message {
+                        role: "user".into(),
+                    },
+                }],
+            )
+            .unwrap();
+            PromptCase {
+                provider: "opencode",
+                source_id: entry.source_id,
+                event_id,
+                session_id: entry.session_id,
+                worker_id: None,
+                turn_id,
+                observed_at_unix_ns,
+                revision,
+                prompt: entry.prompt,
+            }
+        }
+    }
+
+    fn line_rows(bytes: &[u8]) -> Vec<(usize, serde_json::Value)> {
+        let mut offset = 0;
+        let mut rows = Vec::new();
+        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+            if let Ok(row) = serde_json::from_slice::<serde_json::Value>(line) {
+                rows.push((offset, row));
+            }
+            offset += line.len();
+        }
+        rows
+    }
+
+    fn timestamp_ns(value: &str) -> u64 {
+        u64::try_from(
+            OffsetDateTime::parse(value, &Rfc3339)
+                .unwrap()
+                .unix_timestamp_nanos(),
+        )
+        .unwrap()
+    }
+
+    fn selection<'a>(
+        case: &'a PromptCase,
+        reference: &'a PromptReference,
+        session_id: Option<&'a str>,
+        history_identity: Option<&'a str>,
+    ) -> PromptSelection<'a> {
+        PromptSelection {
+            session_id: session_id.or(Some(case.session_id)),
+            worker_id: case.worker_id,
+            event_id: &reference.event_id,
+            revision: reference.revision,
+            snapshot_id: reference.snapshot_id,
+            history_identity: history_identity.or(reference.history_identity.as_deref()),
+        }
+    }
+
+    #[test]
+    fn fixture_prompts_verify_through_portable_surface_without_grants() {
+        let mut fixture = PromptFixture::build();
+        let cases = ["codex", "claude", "pi", "opencode", "kiro"]
+            .into_iter()
+            .map(|provider| fixture.seed(provider))
+            .collect::<Vec<_>>();
+        let resolver = fixture.resolver();
+        let history_identity = fixture.store.history_identity().unwrap();
+        for case in &cases {
+            let source = ExtensionId::parse(case.source_id).unwrap();
+            let references = list_for_worker(
+                &fixture.store,
+                &resolver,
+                &source,
+                case.session_id,
+                case.worker_id,
+            )
+            .unwrap_or_else(|error| panic!("{} list failed: {error}", case.provider));
+            assert_eq!(references.len(), 1, "{}", case.provider);
+            let reference = &references[0];
+            assert_eq!(reference.event_id, case.event_id, "{}", case.provider);
+            assert_eq!(reference.revision, case.revision, "{}", case.provider);
+            assert_eq!(reference.turn_id, case.turn_id, "{}", case.provider);
+            assert_eq!(
+                reference.observed_at_unix_ns, case.observed_at_unix_ns,
+                "{}",
+                case.provider
+            );
+            assert_eq!(
+                reference.history_identity.as_deref(),
+                Some(history_identity.as_str()),
+                "{}",
+                case.provider
+            );
+            assert!(reference.snapshot_id.is_some(), "{}", case.provider);
+
+            let mut verified = false;
+            with_selected_prompt(
+                &fixture.store,
+                &resolver,
+                &source,
+                selection(case, reference, None, None),
+                |prompt| {
+                    assert_eq!(prompt.text, case.prompt, "{}", case.provider);
+                    assert_eq!(prompt.session_id, case.session_id, "{}", case.provider);
+                    assert_eq!(
+                        prompt.worker_id.as_deref(),
+                        case.worker_id,
+                        "{}",
+                        case.provider
+                    );
+                    assert_eq!(prompt.turn_id, case.turn_id, "{}", case.provider);
+                    assert_eq!(
+                        prompt.observed_at_unix_ns, case.observed_at_unix_ns,
+                        "{}",
+                        case.provider
+                    );
+                    assert_ne!(prompt.source_binding, [0; 32], "{}", case.provider);
+                    let encoded = serde_json::to_value(prompt).unwrap();
+                    let fields = encoded.as_object().unwrap();
+                    assert_eq!(fields.len(), 6, "{}", case.provider);
+                    assert!(fields.contains_key("text"), "{}", case.provider);
+                    for private in [
+                        "changes",
+                        "provider_detail",
+                        "recorded_invocation",
+                        "arguments",
+                        "result",
+                    ] {
+                        assert!(!fields.contains_key(private), "{}", case.provider);
+                    }
+                    verified = true;
+                },
+            )
+            .unwrap_or_else(|error| panic!("{} verify failed: {error}", case.provider));
+            assert!(verified, "{}", case.provider);
+
+            let mut output = Vec::new();
+            reveal_selected_prompt(
+                &fixture.store,
+                &resolver,
+                &source,
+                selection(case, reference, None, None),
+                &mut output,
+            )
+            .unwrap_or_else(|error| panic!("{} reveal failed: {error}", case.provider));
+            assert_eq!(
+                serde_json::from_slice::<String>(&output).unwrap(),
+                case.prompt,
+                "{}",
+                case.provider
+            );
+
+            let mut legacy = false;
+            with_verified_prompt(
+                &fixture.store,
+                &resolver,
+                &source,
+                Some(case.session_id),
+                &reference.event_id,
+                reference.revision,
+                |prompt| {
+                    assert_eq!(prompt.text, case.prompt, "{}", case.provider);
+                    legacy = true;
+                },
+            )
+            .unwrap_or_else(|error| panic!("{} legacy verify failed: {error}", case.provider));
+            assert!(legacy, "{}", case.provider);
+
+            // The prompt surface needs no approval and must not create one.
+            let scope = BoundSource::open(&resolver, &source)
+                .unwrap()
+                .scope()
+                .clone();
+            assert!(
+                fixture
+                    .store
+                    .current_content_grant(&scope)
+                    .unwrap()
+                    .is_none(),
+                "{}",
+                case.provider
+            );
+
+            // Wrong owner/session/worker must not reach the callback.
+            assert!(
+                list_for_worker(
+                    &fixture.store,
+                    &resolver,
+                    &source,
+                    "another-session-003",
+                    case.worker_id,
+                )
+                .unwrap()
+                .is_empty(),
+                "{}",
+                case.provider
+            );
+            if case.worker_id.is_none() {
+                assert!(
+                    list_for_worker(
+                        &fixture.store,
+                        &resolver,
+                        &source,
+                        case.session_id,
+                        Some("wrong-worker-003"),
+                    )
+                    .unwrap()
+                    .is_empty(),
+                    "{}",
+                    case.provider
+                );
+                let mut called = false;
+                let error = with_selected_prompt(
+                    &fixture.store,
+                    &resolver,
+                    &source,
+                    selection(case, reference, Some("another-session-003"), None),
+                    |_| {
+                        called = true;
+                    },
+                )
+                .unwrap_err();
+                assert!(!called, "{}", case.provider);
+                assert!(
+                    error.contains("selected revision is unavailable"),
+                    "{}: {error}",
+                    case.provider
+                );
+                assert!(!error.contains(case.prompt), "{}", case.provider);
+
+                let mut called = false;
+                let error = with_selected_prompt(
+                    &fixture.store,
+                    &resolver,
+                    &source,
+                    PromptSelection {
+                        session_id: Some(case.session_id),
+                        worker_id: Some("wrong-worker-003"),
+                        event_id: &reference.event_id,
+                        revision: reference.revision,
+                        snapshot_id: reference.snapshot_id,
+                        history_identity: reference.history_identity.as_deref(),
+                    },
+                    |_| {
+                        called = true;
+                    },
+                )
+                .unwrap_err();
+                assert!(!called, "{}", case.provider);
+                assert!(
+                    error.contains("selected revision is unavailable"),
+                    "{}: {error}",
+                    case.provider
+                );
+                assert!(!error.contains(case.prompt), "{}", case.provider);
+            }
+
+            let mut called = false;
+            let wrong_history = "0".repeat(32);
+            let error = with_selected_prompt(
+                &fixture.store,
+                &resolver,
+                &source,
+                selection(case, reference, None, Some(&wrong_history)),
+                |_| {
+                    called = true;
+                },
+            )
+            .unwrap_err();
+            assert!(!called, "{}", case.provider);
+            assert!(
+                error.contains("different history"),
+                "{}: {error}",
+                case.provider
+            );
+        }
+
+        // The duplicate Codex/Claude session ID stays source-scoped.
+        let claude = cases.iter().find(|case| case.provider == "claude").unwrap();
+        let codex = cases.iter().find(|case| case.provider == "codex").unwrap();
+        let codex_references = list_for_worker(
+            &fixture.store,
+            &resolver,
+            &ExtensionId::parse(codex.source_id).unwrap(),
+            codex.session_id,
+            None,
+        )
+        .unwrap();
+        let mut called = false;
+        let error = with_selected_prompt(
+            &fixture.store,
+            &resolver,
+            &ExtensionId::parse(claude.source_id).unwrap(),
+            PromptSelection {
+                session_id: Some(claude.session_id),
+                worker_id: None,
+                event_id: &codex_references[0].event_id,
+                revision: codex_references[0].revision,
+                snapshot_id: None,
+                history_identity: None,
+            },
+            |_| {
+                called = true;
+            },
+        )
+        .unwrap_err();
+        assert!(!called);
+        assert!(
+            error.contains("selected revision is unavailable"),
+            "{error}"
+        );
+        assert!(!error.contains(codex.prompt));
+    }
+
+    #[test]
+    fn fixture_same_length_mutation_is_rejected_before_callback() {
+        let mut fixture = PromptFixture::build();
+        let case = fixture.seed("pi");
+        let resolver = fixture.resolver();
+        let source = ExtensionId::parse(case.source_id).unwrap();
+        let references =
+            list_for_worker(&fixture.store, &resolver, &source, case.session_id, None).unwrap();
+        let reference = &references[0];
+        let path = fixture.root.source_root("pi");
+        let bytes = fs::read(&path).unwrap();
+        let needle = PI_SENTINEL.as_bytes();
+        let at = bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .unwrap();
+        let mut mutated = bytes;
+        mutated[at + needle.len() - 1] = b'9';
+        fs::write(&path, mutated).unwrap();
+
+        let mut called = false;
+        let mut output = Vec::new();
+        let error = reveal_selected_prompt(
+            &fixture.store,
+            &resolver,
+            &source,
+            PromptSelection {
+                session_id: Some(case.session_id),
+                worker_id: None,
+                event_id: &reference.event_id,
+                revision: reference.revision,
+                snapshot_id: reference.snapshot_id,
+                history_identity: reference.history_identity.as_deref(),
+            },
+            &mut output,
+        )
+        .map(|()| {
+            called = true;
+        })
+        .unwrap_err();
+        assert!(!called);
+        assert!(output.is_empty(), "mutation must not leak private bytes");
+        assert!(!error.contains(PI_SENTINEL));
+        assert!(error.contains("no longer matches"), "{error}");
+    }
+
+    #[test]
+    fn fixture_symlinked_source_and_truncated_tail_are_rejected() {
+        for variant in ["symlink", "truncated"] {
+            let mut fixture = PromptFixture::build();
+            let case = fixture.seed("pi");
+            let resolver = fixture.resolver();
+            let source = ExtensionId::parse(case.source_id).unwrap();
+            let references =
+                list_for_worker(&fixture.store, &resolver, &source, case.session_id, None).unwrap();
+            let reference = &references[0];
+            let path = fixture.root.source_root("pi");
+            let original_len = fs::metadata(&path).unwrap().len();
+            if variant == "symlink" {
+                let real = path.with_extension("jsonl.real");
+                fs::rename(&path, &real).unwrap();
+                std::os::unix::fs::symlink(&real, &path).unwrap();
+                assert!(
+                    fs::symlink_metadata(&path)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink()
+                );
+            } else {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_len(original_len / 2)
+                    .unwrap();
+                assert!(fs::metadata(&path).unwrap().len() < original_len);
+            }
+            let mut called = false;
+            let mut output = Vec::new();
+            let error = reveal_selected_prompt(
+                &fixture.store,
+                &resolver,
+                &source,
+                PromptSelection {
+                    session_id: Some(case.session_id),
+                    worker_id: None,
+                    event_id: &reference.event_id,
+                    revision: reference.revision,
+                    snapshot_id: reference.snapshot_id,
+                    history_identity: reference.history_identity.as_deref(),
+                },
+                &mut output,
+            )
+            .map(|()| {
+                called = true;
+            })
+            .unwrap_err();
+            assert!(!called, "{variant}");
+            assert!(output.is_empty(), "{variant}");
+            assert!(!error.contains(PI_SENTINEL), "{variant}");
+            if variant == "symlink" {
+                assert!(
+                    error.contains("without following links"),
+                    "{variant}: {error}"
+                );
+            } else {
+                assert!(error.contains("no longer matches"), "{variant}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn fixture_oversized_header_is_rejected_without_echoing_bytes() {
+        let root = FixtureRoot::build();
+        let oversized = root.variant_oversized_header();
+        assert_canonical_fixture_root(&oversized);
+        let entry = oversized.provider("codex");
+        let path = oversized.source_root("codex");
+        let bytes = fs::read(&path).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let header_end = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |index| index + 1);
+        assert!(header_end > MAX_HEADER);
+        let header = &bytes[..header_end];
+        let header_digest = hash(header);
+        let generation =
+            hash(format!("{}:{}:{header_digest}", metadata.dev(), metadata.ino()).as_bytes());
+        let cursor = format!(
+            "v2:{}:{}:{}:{}:{header_digest}:{generation}:fixture",
+            metadata.dev(),
+            metadata.ino(),
+            bytes.len(),
+            hash(&bytes)
+        );
+        let (offset, row) = line_rows(&bytes)
+            .into_iter()
+            .find(|(_, row)| {
+                row["type"] == "event_msg" && row["payload"]["item"]["type"] == "UserMessage"
+            })
+            .expect("codex fixture user message");
+        let event_id = format!("codex:{generation}:{offset}:message");
+        let db = oversized.root().join("oversized-history.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let mut identity = ObservationIdentity::session(CODEX_SESSION);
+        identity.turn_id = Some(CODEX_TURN.into());
+        ObservationStore::commit(
+            &mut store,
+            entry.source_id,
+            None,
+            &cursor,
+            &[Observation {
+                harness_id: ExtensionId::parse(entry.source_id).unwrap(),
+                event_id: event_id.clone(),
+                revision: 0,
+                identity,
+                observed_at_unix_ns: timestamp_ns(row["timestamp"].as_str().unwrap()),
+                kind: ObservationKind::Message {
+                    role: "user".into(),
+                },
+            }],
+        )
+        .unwrap();
+        let resolver = |id: &ExtensionId| -> Result<ResolvedSource, String> {
+            if id.as_str() != entry.source_id {
+                return Err("source is not configured".into());
+            }
+            Ok(ResolvedSource {
+                source_id: entry.source_id.into(),
+                plugin_id: entry.plugin_id.into(),
+                plugin_host: oversized.root().join("plugin-host"),
+                adapter: oversized.root().join("adapter"),
+                artifact_sha256: Some("a".repeat(64)),
+                features: Some(FEATURES.iter().map(|feature| (*feature).into()).collect()),
+                source_root: path.clone(),
+            })
+        };
+        let source = ExtensionId::parse(entry.source_id).unwrap();
+        let mut called = false;
+        let mut output = Vec::new();
+        let error = reveal_selected_prompt(
+            &store,
+            &resolver,
+            &source,
+            PromptSelection {
+                session_id: Some(CODEX_SESSION),
+                worker_id: None,
+                event_id: &event_id,
+                revision: 0,
+                snapshot_id: None,
+                history_identity: None,
+            },
+            &mut output,
+        )
+        .map(|()| {
+            called = true;
+        })
+        .unwrap_err();
+        assert!(!called);
+        assert!(output.is_empty());
+        assert!(error.contains("no longer matches"), "{error}");
+        assert!(!error.contains(CODEX_PROMPT));
+        assert!(!error.contains("x".repeat(1024).as_str()));
+    }
+
+    #[test]
+    fn fixture_invalid_utf8_and_101_prompt_sequence_stay_exact() {
+        // Invalid UTF-8 appended after a valid committed prompt refuses proof.
+        let root = FixtureRoot::build();
+        let invalid = root.variant_invalid_utf8();
+        assert_canonical_fixture_root(&invalid);
+        let entry = invalid.provider("pi");
+        let path = invalid.source_root("pi");
+        let bytes = fs::read(&path).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let header_end = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |index| index + 1);
+        let header_digest = hash(&bytes[..header_end]);
+        let generation =
+            hash(format!("{}:{}:{header_digest}", metadata.dev(), metadata.ino()).as_bytes());
+        let cursor = format!(
+            "v2:{}:{}:{}:{}:{header_digest}:{generation}:fixture",
+            metadata.dev(),
+            metadata.ino(),
+            bytes.len(),
+            hash(&bytes)
+        );
+        let event_id = format!("pi:{generation}:{PI_TURN}:message");
+        let db = invalid.root().join("invalid-history.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let mut identity = ObservationIdentity::session(PI_SESSION);
+        identity.turn_id = Some(PI_TURN.into());
+        ObservationStore::commit(
+            &mut store,
+            entry.source_id,
+            None,
+            &cursor,
+            &[Observation {
+                harness_id: ExtensionId::parse(entry.source_id).unwrap(),
+                event_id: event_id.clone(),
+                revision: 0,
+                identity,
+                observed_at_unix_ns: BASE_NS,
+                kind: ObservationKind::Message {
+                    role: "user".into(),
+                },
+            }],
+        )
+        .unwrap();
+        let resolver = |id: &ExtensionId| -> Result<ResolvedSource, String> {
+            if id.as_str() != entry.source_id {
+                return Err("source is not configured".into());
+            }
+            Ok(ResolvedSource {
+                source_id: entry.source_id.into(),
+                plugin_id: entry.plugin_id.into(),
+                plugin_host: invalid.root().join("plugin-host"),
+                adapter: invalid.root().join("adapter"),
+                artifact_sha256: Some("a".repeat(64)),
+                features: Some(FEATURES.iter().map(|feature| (*feature).into()).collect()),
+                source_root: path.clone(),
+            })
+        };
+        let mut output = Vec::new();
+        let error = reveal_selected_prompt(
+            &store,
+            &resolver,
+            &ExtensionId::parse(entry.source_id).unwrap(),
+            PromptSelection {
+                session_id: Some(PI_SESSION),
+                worker_id: None,
+                event_id: &event_id,
+                revision: 0,
+                snapshot_id: None,
+                history_identity: None,
+            },
+            &mut output,
+        )
+        .unwrap_err();
+        assert!(output.is_empty());
+        assert!(error.contains("no longer matches"), "{error}");
+
+        // P-003's 101-prompt Pi fixture lists and proves every exact prompt
+        // including the deliberate timestamp tie at indices 50 and 51.
+        let base = FixtureRoot::build();
+        let many = base.prompts_101();
+        assert_canonical_fixture_root(&many);
+        let entry = many.provider("pi");
+        let path = many.source_root("pi");
+        let bytes = fs::read(&path).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let header_end = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |index| index + 1);
+        let header_digest = hash(&bytes[..header_end]);
+        let generation =
+            hash(format!("{}:{}:{header_digest}", metadata.dev(), metadata.ino()).as_bytes());
+        let cursor = format!(
+            "v2:{}:{}:{}:{}:{header_digest}:{generation}:fixture",
+            metadata.dev(),
+            metadata.ino(),
+            bytes.len(),
+            hash(&bytes)
+        );
+        let db = many.root().join("prompts-101.sqlite");
+        let mut store = Store::open_collector(&db).unwrap();
+        let expected_turn_ids = expected_101_turn_ids();
+        let mut observations = Vec::new();
+        for (index, turn_id) in expected_turn_ids.iter().enumerate() {
+            let mut identity = ObservationIdentity::session(PI_SESSION);
+            identity.turn_id = Some(turn_id.clone());
+            observations.push(Observation {
+                harness_id: ExtensionId::parse(entry.source_id).unwrap(),
+                event_id: format!("pi:{generation}:{turn_id}:message"),
+                revision: 0,
+                identity,
+                observed_at_unix_ns: timestamp_ns(&timestamp_101(index)),
+                kind: ObservationKind::Message {
+                    role: "user".into(),
+                },
+            });
+        }
+        ObservationStore::commit(&mut store, entry.source_id, None, &cursor, &observations)
+            .unwrap();
+        let resolver = |id: &ExtensionId| -> Result<ResolvedSource, String> {
+            if id.as_str() != entry.source_id {
+                return Err("source is not configured".into());
+            }
+            Ok(ResolvedSource {
+                source_id: entry.source_id.into(),
+                plugin_id: entry.plugin_id.into(),
+                plugin_host: many.root().join("plugin-host"),
+                adapter: many.root().join("adapter"),
+                artifact_sha256: Some("a".repeat(64)),
+                features: Some(FEATURES.iter().map(|feature| (*feature).into()).collect()),
+                source_root: path.clone(),
+            })
+        };
+        let source = ExtensionId::parse(entry.source_id).unwrap();
+        let references = list_for_worker(&store, &resolver, &source, PI_SESSION, None).unwrap();
+        assert_eq!(references.len(), 101);
+        for (reference, expected_turn) in references.iter().zip(&expected_turn_ids) {
+            assert_eq!(&reference.turn_id, expected_turn);
+            let index = expected_turn
+                .strip_prefix("prompt-")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let expected_prompt = format!("synthetic prompt {index:03} {PI_SENTINEL}-{index:03}");
+            let mut prompt_seen = false;
+            with_selected_prompt(
+                &store,
+                &resolver,
+                &source,
+                PromptSelection {
+                    session_id: Some(PI_SESSION),
+                    worker_id: None,
+                    event_id: &reference.event_id,
+                    revision: reference.revision,
+                    snapshot_id: reference.snapshot_id,
+                    history_identity: reference.history_identity.as_deref(),
+                },
+                |prompt| {
+                    assert_eq!(prompt.text, expected_prompt);
+                    prompt_seen = true;
+                },
+            )
+            .unwrap();
+            assert!(prompt_seen);
+        }
+        assert_eq!(
+            references[50].observed_at_unix_ns, references[51].observed_at_unix_ns,
+            "fixture tie must stay exact and deterministic"
         );
     }
 }
