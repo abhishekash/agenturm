@@ -2988,7 +2988,10 @@ impl Scratch {
             std::process::id()
         ));
         fs::create_dir(&path).unwrap();
-        Self(path)
+        // macOS temp paths arrive through the /var symlink alias; the
+        // production source opener correctly refuses symlink components.
+        // Keep the fixture root canonical so its files open through no-follow.
+        Self(fs::canonicalize(&path).expect("canonicalize scratch root"))
     }
 }
 
