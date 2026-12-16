@@ -1,48 +1,78 @@
-//! Read-only roster labels from exact, configured native source receipts.
+//! Shared native roster loading and fencing (Linux and macOS).
+//!
+//! The pinned-snapshot, source-authority, registered-reader collection and
+//! delivery fencing here is platform-shared. Provider-native candidate
+//! parsing (Codex/Claude headers and the Codex SQL readers below) is
+//! Linux-gated pending the D-009 provider readers and D-008 Codex SQL port;
+//! on macOS only registered readers enrich rows for now. Provider parsing
+//! itself stays in the harness crates behind `agenturm-roster-api`.
 
+#[cfg(target_os = "linux")]
 use agenturm_jsonl_source::{CursorProof, cursor_proof};
+#[cfg(any(target_os = "linux", test))]
 use agenturm_kernel::ExtensionId;
 use agenturm_store::{SessionPage, Store};
+#[cfg(target_os = "linux")]
 use rustix::fs::{Mode, OFlags, open, openat};
+#[cfg(target_os = "linux")]
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
+#[cfg(any(target_os = "linux", test))]
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(target_os = "linux")]
 use std::fs::{File, Metadata};
+#[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+#[cfg(any(target_os = "linux", test))]
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+#[cfg(any(target_os = "linux", test))]
+use std::path::PathBuf;
+use std::path::{Component, Path};
 
+use super::registered;
 use super::{NativeContext, SessionKey};
-use crate::discovery::{AuthorizedSource, SourceAuthority};
+#[cfg(any(target_os = "linux", test))]
+use crate::discovery::AuthorizedSource;
+use crate::discovery::SourceAuthority;
 use unicode_segmentation::UnicodeSegmentation;
 
-mod registered;
-
+#[cfg(target_os = "linux")]
 const CODEX: &str = "example.rust-codex-harness";
+#[cfg(target_os = "linux")]
 const CLAUDE: &str = "example.rust-claude-harness";
+#[cfg(target_os = "linux")]
 const MAX_HEADER_BYTES: usize = 256 * 1024;
+#[cfg(target_os = "linux")]
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
+#[cfg(target_os = "linux")]
 const MAX_CLAUDE_PRELUDE_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "linux")]
 const MAX_CLAUDE_PREFIX: u64 = 16 * 1024 * 1024;
+#[cfg(target_os = "linux")]
 const MAX_CLAUDE_ROSTER_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(target_os = "linux")]
 const MAX_INDEX_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(target_os = "linux")]
 const MAX_INDEX_RECORD_BYTES: usize = 4096;
+#[cfg(target_os = "linux")]
 const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 
+#[cfg(target_os = "linux")]
 fn inference_enabled() -> bool {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     if TEST_INFER.with(std::cell::Cell::get) {
         return true;
     }
     std::env::var_os("AGENTURM_INFER_TASK_NAMES").is_some_and(|value| value == "1")
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 thread_local! {
     static TEST_INFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A bounded, single-line local label from the first real user request.
+#[cfg(target_os = "linux")]
 fn inferred_prompt_title(content: &serde_json::Value) -> Option<String> {
     let text = match content {
         serde_json::Value::String(text) => text.as_str(),
@@ -141,6 +171,7 @@ fn load_bound(
     current
         .verify_native_context_snapshot(page.snapshot_id)
         .ok()?;
+    #[cfg(target_os = "linux")]
     let keys: BTreeSet<_> = page
         .sessions
         .iter()
@@ -166,8 +197,11 @@ fn load_bound(
             .unwrap_or_default()
     });
     let mut seen = BTreeSet::new();
+    #[cfg(target_os = "linux")]
     let mut candidates = Vec::new();
+    #[cfg(target_os = "linux")]
     let mut scopes = BTreeMap::<String, usize>::new();
+    #[cfg(target_os = "linux")]
     let mut claude_budget = MAX_CLAUDE_ROSTER_BYTES;
     let mut label_sources = Vec::new();
     for source in authority.sources.iter().rev().chain(&recovered) {
@@ -184,29 +218,41 @@ fn load_bound(
             }
             continue;
         }
-        if format.is_some()
-            || !matches!(source.plugin_id.as_str(), CODEX | CLAUDE)
-            || (source.plugin_id == CLAUDE && !sources.contains(source.source_id.as_str()))
+        #[cfg(target_os = "linux")]
         {
-            continue;
+            if format.is_some()
+                || !matches!(source.plugin_id.as_str(), CODEX | CLAUDE)
+                || (source.plugin_id == CLAUDE && !sources.contains(source.source_id.as_str()))
+            {
+                continue;
+            }
+            let Some(candidate) = candidate(&current, source, &keys, &mut claude_budget) else {
+                continue;
+            };
+            if candidate.plugin == CODEX {
+                *scopes.entry(candidate.key.1.clone()).or_default() += 1;
+            }
+            if keys.contains(&candidate.key) {
+                candidates.push(candidate);
+            }
         }
-        let Some(candidate) = candidate(&current, source, &keys, &mut claude_budget) else {
-            continue;
-        };
-        if candidate.plugin == CODEX {
-            *scopes.entry(candidate.key.1.clone()).or_default() += 1;
-        }
-        if keys.contains(&candidate.key) {
-            candidates.push(candidate);
+        #[cfg(not(target_os = "linux"))]
+        {
+            // No registered reader for this source on this platform yet:
+            // enrichment stays absent (D-009 readers compose via
+            // `registered::READERS`; D-008 owns the Codex SQL port).
+            let _ = format;
         }
     }
 
     let label_groups = registered::collect(&current, page, label_sources);
+    #[cfg(target_os = "linux")]
     let allowed_home = authority.codex_home.as_deref();
     // Codex records thread names and subagent nicknames in its own state
     // database, independently of which transcripts discovery still follows.
     // Read those labels for every Codex row on the page, not only the recent
     // candidates, while binding each row to this exact source path.
+    #[cfg(target_os = "linux")]
     let mut ids: BTreeSet<String> = candidates
         .iter()
         .filter(|candidate| {
@@ -216,6 +262,7 @@ fn load_bound(
         })
         .map(|candidate| candidate.key.1.clone())
         .collect();
+    #[cfg(target_os = "linux")]
     if allowed_home.is_some() {
         ids.extend(
             page.sessions
@@ -224,9 +271,13 @@ fn load_bound(
                 .map(|session| session.session_id.clone()),
         );
     }
+    #[cfg(target_os = "linux")]
     let state = allowed_home.map_or_else(BTreeMap::new, |home| read_codex_state(home, &ids));
+    #[cfg(target_os = "linux")]
     let index = allowed_home.map_or_else(BTreeMap::new, |home| read_codex_index(home, &ids));
+    #[cfg(target_os = "linux")]
     let mut page_scopes = BTreeMap::<&str, usize>::new();
+    #[cfg(target_os = "linux")]
     for session in &page.sessions {
         *page_scopes.entry(session.session_id.as_str()).or_default() += 1;
     }
@@ -242,6 +293,7 @@ fn load_bound(
     for group in label_groups {
         group.deliver(&current, &mut result);
     }
+    #[cfg(target_os = "linux")]
     for mut candidate in candidates {
         if !still_bound(&current, &candidate) {
             continue;
@@ -288,6 +340,7 @@ fn load_bound(
         }
         result.insert(candidate.key, candidate.metadata);
     }
+    #[cfg(target_os = "linux")]
     if let Some(home) = allowed_home {
         let sessions_root = home.join("sessions");
         for session in &page.sessions {
@@ -335,14 +388,17 @@ fn load_bound(
     Some(result)
 }
 
+#[cfg(target_os = "linux")]
 fn codex_source(source: &str) -> bool {
     source.starts_with("harness.codex.")
 }
 
+#[cfg(target_os = "linux")]
 fn codex_source_id(path: &str) -> String {
     format!("harness.codex.{}", &hash(path.as_bytes())[..32])
 }
 
+#[cfg(target_os = "linux")]
 struct Candidate<'a> {
     key: SessionKey,
     plugin: &'a str,
@@ -353,6 +409,7 @@ struct Candidate<'a> {
     metadata: NativeContext,
 }
 
+#[cfg(target_os = "linux")]
 fn candidate<'a>(
     store: &Store,
     source: &'a AuthorizedSource,
@@ -396,6 +453,7 @@ fn candidate<'a>(
     })
 }
 
+#[cfg(target_os = "linux")]
 fn still_bound(store: &Store, candidate: &Candidate<'_>) -> bool {
     let Ok(Some(cursor)) = store.source_cursor(candidate.key.0.as_str()) else {
         return false;
@@ -430,6 +488,7 @@ fn still_bound(store: &Store, candidate: &Candidate<'_>) -> bool {
         && read_verified_header(&mut file, &current).is_some()
 }
 
+#[cfg(target_os = "linux")]
 fn open_member(path: &Path) -> Option<File> {
     let mut parts = path.components();
     if parts.next()? != Component::RootDir {
@@ -456,12 +515,14 @@ fn open_member(path: &Path) -> Option<File> {
     None
 }
 
+#[cfg(target_os = "linux")]
 fn millis_ns(value: Option<i64>) -> Option<u64> {
     value
         .and_then(|ms| u64::try_from(ms).ok())
         .and_then(|ms| ms.checked_mul(1_000_000))
 }
 
+#[cfg(target_os = "linux")]
 fn modified_ns(metadata: &Metadata) -> Option<u64> {
     metadata
         .modified()
@@ -471,6 +532,7 @@ fn modified_ns(metadata: &Metadata) -> Option<u64> {
         .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
 }
 
+#[cfg(target_os = "linux")]
 fn same_stamp(file: &File, expected: &Metadata) -> bool {
     file.metadata().is_ok_and(|actual| {
         actual.dev() == expected.dev()
@@ -481,6 +543,7 @@ fn same_stamp(file: &File, expected: &Metadata) -> bool {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn next_line(reader: &mut impl BufRead, line: &mut Vec<u8>, limit: usize) -> Option<usize> {
     line.clear();
     let count = reader
@@ -490,10 +553,12 @@ fn next_line(reader: &mut impl BufRead, line: &mut Vec<u8>, limit: usize) -> Opt
     (count <= limit && (count == 0 || line.last() == Some(&b'\n'))).then_some(count)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize)]
 struct CodexHeader {
     #[serde(rename = "type")]
@@ -502,6 +567,7 @@ struct CodexHeader {
 }
 
 #[derive(Deserialize)]
+#[cfg(target_os = "linux")]
 struct CodexHeaderFields {
     id: String,
     cwd: Option<String>,
@@ -511,6 +577,7 @@ struct CodexHeaderFields {
     agent_path: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
 fn read_verified_header(file: &mut File, proof: &CursorProof) -> Option<Vec<u8>> {
     let mut line = Vec::new();
     let mut bounded = BufReader::new(file.take(proof.offset));
@@ -522,6 +589,7 @@ fn read_verified_header(file: &mut File, proof: &CursorProof) -> Option<Vec<u8>>
     Some(line)
 }
 
+#[cfg(target_os = "linux")]
 fn codex_header(file: &mut File, proof: &CursorProof) -> Option<(String, NativeContext)> {
     let line = read_verified_header(file, proof)?;
     let header = serde_json::from_slice::<CodexHeader>(&line).ok()?;
@@ -541,6 +609,7 @@ fn codex_header(file: &mut File, proof: &CursorProof) -> Option<(String, NativeC
     })
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClaudeRow {
@@ -558,6 +627,7 @@ struct ClaudeRow {
 }
 
 #[derive(Deserialize)]
+#[cfg(target_os = "linux")]
 struct ClaudeMessage {
     role: Option<String>,
     content: Option<serde_json::Value>,
@@ -567,23 +637,27 @@ struct ClaudeMessage {
 /// (`custom-title`) is explicit operator intent and outlives later
 /// `ai-title` updates, so resolve it first regardless of file order.
 #[derive(Default)]
+#[cfg(target_os = "linux")]
 struct ClaudeTitles {
     custom: Option<String>,
     ai: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
 impl ClaudeTitles {
     fn resolve(self) -> Option<String> {
         self.custom.or(self.ai)
     }
 }
 
+#[cfg(target_os = "linux")]
 fn present_claude_identifier<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClaudeFileHistoryPrelude {
@@ -592,6 +666,7 @@ struct ClaudeFileHistoryPrelude {
     is_snapshot_update: bool,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClaudeFileHistorySnapshot {
@@ -600,6 +675,7 @@ struct ClaudeFileHistorySnapshot {
     _backups: BTreeMap<String, IgnoredAny>,
 }
 
+#[cfg(target_os = "linux")]
 fn claude_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 200
@@ -609,6 +685,7 @@ fn claude_identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
 }
 
+#[cfg(target_os = "linux")]
 fn claude_metadata(
     file: &mut File,
     proof: &CursorProof,
@@ -724,6 +801,7 @@ fn claude_metadata(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn update_claude(
     metadata: &mut NativeContext,
     titles: &mut ClaudeTitles,
@@ -755,6 +833,7 @@ fn update_claude(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn read_codex_state(
     home: &Path,
     ids: &BTreeSet<String>,
@@ -788,12 +867,14 @@ fn read_codex_state(
 }
 
 #[derive(Deserialize)]
+#[cfg(target_os = "linux")]
 struct IndexRow {
     id: String,
     thread_name: Option<String>,
     updated_at: String,
 }
 
+#[cfg(target_os = "linux")]
 fn read_codex_index(home: &Path, ids: &BTreeSet<String>) -> BTreeMap<String, (i64, String)> {
     let Some(rows) = read_index(home, ids) else {
         return BTreeMap::new();
@@ -801,6 +882,7 @@ fn read_codex_index(home: &Path, ids: &BTreeSet<String>) -> BTreeMap<String, (i6
     rows
 }
 
+#[cfg(target_os = "linux")]
 fn read_index(home: &Path, ids: &BTreeSet<String>) -> Option<BTreeMap<String, (i64, String)>> {
     let path = home.join("session_index.jsonl");
     let mut file = open_member(&path)?;
@@ -853,7 +935,7 @@ fn read_index(home: &Path, ids: &BTreeSet<String>) -> Option<BTreeMap<String, (i
     })
 }
 
-fn label(value: Option<&str>) -> Option<String> {
+pub(super) fn label(value: Option<&str>) -> Option<String> {
     let value = value?.trim();
     if value.is_empty() || !safe_display(value) {
         return None;
@@ -870,12 +952,12 @@ fn label(value: Option<&str>) -> Option<String> {
     Some(format!("{}…", &value[..end]))
 }
 
-fn safe_display(value: &str) -> bool {
+pub(super) fn safe_display(value: &str) -> bool {
     !value.chars().any(|c| c.is_control()
         || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
 
-fn workspace(value: Option<&str>) -> Option<String> {
+pub(super) fn workspace(value: Option<&str>) -> Option<String> {
     let value = value?;
     let path = Path::new(value);
     if value.len() > 1024
@@ -1051,9 +1133,11 @@ mod tests {
         let registration =
             registered::reader(&source.plugin_id, Some("pi-session-info/1")).unwrap();
         let read = |owner: &str, worker: Option<&str>, mut budget: u64| {
+            let mut regular =
+                agenturm_store::RegularFile::open_no_follow(&source.source_root).unwrap();
             (registration.reader.read)(LabelRead {
                 path: &source.source_root,
-                file: &mut open_member(&source.source_root).unwrap(),
+                file: regular.file_mut(),
                 cursor: &cursor,
                 owners: &BTreeMap::from([(owner.to_owned(), worker.map(str::to_owned))]),
                 byte_budget: &mut budget,
@@ -1072,6 +1156,124 @@ mod tests {
         assert!(read("owner", Some("child"), 4096).is_empty());
     }
 
+    #[test]
+    fn synthetic_unknown_plugin_enriches_exact_owner_and_denies_stale_reads() {
+        // P-003-shaped Pi source (session + session_info + user message),
+        // admitted through a committed batch and enriched only via the
+        // shared registered path keyed by packaged roster format. The
+        // plugin id is unfamiliar to the host: no provider-name branch.
+        let build = |header_agent: Option<&str>, info_agent: Option<&str>| {
+            let scratch = Scratch::new();
+            let db = scratch.0.join("history.sqlite");
+            let mut writer = Store::open_collector(&db).unwrap();
+            let workspace = scratch.0.join("workspaces/draft review \u{2013} ünïcode");
+            let mut header = serde_json::json!({
+                "type": "session", "id": "pi-session-003", "sessionId": "pi-session-003",
+                "cwd": workspace.to_string_lossy(),
+            });
+            if let Some(agent) = header_agent {
+                header["agentId"] = serde_json::json!(agent);
+            }
+            let mut info = serde_json::json!({
+                "type": "session_info", "sessionId": "pi-session-003",
+                "name": "Pi explicit title",
+            });
+            if let Some(agent) = info_agent {
+                info["agentId"] = serde_json::json!(agent);
+            }
+            let transcript = format!(
+                "{header}\n{info}\n{}\n",
+                serde_json::json!({
+                    "type": "message", "id": "pi-turn-001",
+                    "timestamp": "2026-11-20T12:00:00Z",
+                    "message": {"role": "user", "content": "synthetic prompt fixture"},
+                })
+            );
+            let source = seed(
+                &mut writer,
+                scratch.0.join("pi-session.jsonl"),
+                "fixture.compatible",
+                "fixture.synthetic",
+                "pi-session-003",
+                &transcript,
+            );
+            drop(writer);
+            let store = Store::open_read_only(&db).unwrap();
+            let page = store.query_sessions(&SessionQuery::latest(4)).unwrap();
+            let authority = SourceAuthority {
+                sources: vec![source],
+                codex_home: None,
+                follow: None,
+                provider_display_names: Default::default(),
+                roster_formats: BTreeMap::from([(
+                    "fixture.compatible".to_owned(),
+                    "pi-session-info/1".into(),
+                )]),
+            };
+            (scratch, db, store, page, authority, workspace)
+        };
+        let key = (
+            ExtensionId::parse("fixture.synthetic").unwrap(),
+            "pi-session-003".to_owned(),
+        );
+
+        // Correct (session-level) owner enriches title and workspace.
+        let (scratch, db, store, page, authority, workspace) = build(None, None);
+        let loaded = load(Some(&store), &db, &page, Some(&authority));
+        assert_eq!(loaded[&key].title.as_deref(), Some("Pi explicit title"));
+        assert_eq!(
+            loaded[&key].workspace.as_deref(),
+            Some(workspace.to_string_lossy().as_ref())
+        );
+        drop(store);
+        // Advanced snapshot: pruning past the committed observation
+        // invalidates the pinned page, so the stale read delivers nothing.
+        let mut writer = Store::open_collector(&db).unwrap();
+        writer.prune_observations_before(1001).unwrap();
+        drop(writer);
+        let store = Store::open_read_only(&db).unwrap();
+        assert!(
+            load(Some(&store), &db, &page, Some(&authority)).is_empty(),
+            "advanced snapshot must deliver no label"
+        );
+        // New DB incarnation: a different history identity denies everything.
+        // (The writer-lease identity initializer is Linux-only in the store.)
+        #[cfg(target_os = "linux")]
+        let replacement = scratch.0.join("replacement.sqlite");
+        #[cfg(target_os = "linux")]
+        {
+            let mut other = Store::open_collector(&replacement).unwrap();
+            other.ensure_history_identity().unwrap();
+            drop(other);
+            assert!(
+                load(Some(&store), &replacement, &page, Some(&authority)).is_empty(),
+                "replaced history incarnation must deliver no label"
+            );
+        }
+
+        // Wrong worker in the header: the reader refuses the owner outright.
+        let (_scratch, db, store, page, authority, _workspace) =
+            build(Some("child-worker"), Some("child-worker"));
+        let loaded = load(Some(&store), &db, &page, Some(&authority));
+        assert!(
+            !loaded.contains_key(&key),
+            "wrong-worker header must deliver no label"
+        );
+
+        // Wrong worker only on session_info: workspace may label, but the
+        // explicit title is withheld.
+        let (_scratch, db, store, page, authority, _workspace) = build(None, Some("child-worker"));
+        let loaded = load(Some(&store), &db, &page, Some(&authority));
+        assert!(
+            loaded
+                .get(&key)
+                .and_then(|ctx| ctx.title.as_deref())
+                .is_none(),
+            "wrong-worker session_info must withhold the title"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn codex_state_names_retained_sessions_outside_the_followed_sources() {
         let scratch = Scratch::new();
@@ -1167,6 +1369,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn codex_state_metadata_survives_missing_rollout_and_rejects_mismatched_source() {
         let scratch = Scratch::new();
@@ -1256,6 +1459,7 @@ mod tests {
         assert!(!load(Some(&store), &db, &page, Some(&authority)).contains_key(&key));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn codex_index_renames_only_the_bound_session_and_rejects_duplicate_and_replaced_sources() {
         let scratch = Scratch::new();
@@ -1352,6 +1556,7 @@ mod tests {
         assert!(!load(Some(&store), &db, &page, Some(&authority)).contains_key(&exact));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn claude_first_request_is_only_an_opt_in_label_and_explicit_titles_win() {
         let scratch = Scratch::new();
@@ -1395,6 +1600,7 @@ mod tests {
         TEST_INFER.set(false);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn claude_explicit_records_stay_scoped_and_saved_task_and_project_take_precedence() {
         let scratch = Scratch::new();
@@ -1493,6 +1699,7 @@ mod tests {
         assert!(load(Some(&store), &db, &page, Some(&authority)).is_empty());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn claude_file_history_prelude_requires_committed_identity_and_metadata() {
         let scratch = Scratch::new();
@@ -1564,6 +1771,7 @@ mod tests {
         assert!(load(Some(&store), &db, &page, Some(&authority)).is_empty());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn claude_ai_title_names_the_session_and_an_explicit_rename_wins() {
         let scratch = Scratch::new();
@@ -1620,6 +1828,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn oversized_claude_history_keeps_authenticated_header_and_reports_partial_title_coverage() {
         let scratch = Scratch::new();
