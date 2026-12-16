@@ -25,9 +25,11 @@ jobs:
       - run: rustup toolchain install 1.100.0 --profile minimal
       - name: Build candidate bundle on native arm64
         shell: bash
+        env:
+          AGENTURM_MACOS_QUALIFICATION_OUTPUT: ${{ runner.temp }}/agenturm-macos-bundle/macos-qualification.txt
         run: |
           set -euo pipefail
-          [[ $(uname -m) == arm64 ]]
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
           scripts/build-rust-macos-bundle.sh "$RUNNER_TEMP/agenturm-macos-bundle"
           archive=("$RUNNER_TEMP"/agenturm-macos-bundle/agenturm-*-macos-aarch64.tar.gz)
           [[ ${#archive[@]} -eq 1 ]]
@@ -41,9 +43,30 @@ jobs:
             [[ $(lipo -archs "$binary") == arm64 ]]
             vtool -show-build "$binary" | grep -q 'minos 13.0'
           done
-          scripts/verify-rust-macos-candidate.sh "${archive[0]}"
-          scripts/verify-rust-macos-install.sh "${archive[0]}"
+          source_commit=$(git rev-parse HEAD)
+          export AGENTURM_TESTED_SHA="$source_commit"
+          export AGENTURM_RUNNER_URL="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/job/${GITHUB_JOB}"
+          scripts/verify-rust-macos-candidate.sh "${archive[0]}" | tee "$RUNNER_TEMP/agenturm-macos-bundle/verifier.log"
+          scripts/verify-rust-macos-install.sh "${archive[0]}" | tee "$RUNNER_TEMP/agenturm-macos-bundle/install-verifier.log"
           git rev-parse HEAD > "$RUNNER_TEMP/agenturm-macos-bundle/source-commit.txt"
+          if [[ ! -f $AGENTURM_MACOS_QUALIFICATION_OUTPUT ]]; then
+            echo "Missing native qualification evidence file" >&2
+            exit 1
+          fi
+      - name: Record native qualification evidence in the workflow summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          summary="$RUNNER_TEMP/agenturm-macos-bundle/macos-qualification.txt"
+          if [[ -f $summary ]]; then
+            {
+              echo '### Native Apple Silicon packaged candidate qualification'
+              echo '```'
+              cat "$summary"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: agenturm-rust-macos-aarch64-candidate
