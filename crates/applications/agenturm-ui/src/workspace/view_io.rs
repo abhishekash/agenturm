@@ -1,13 +1,92 @@
 //! Copy/export interactions over a frozen, metadata-only display document.
 use super::*;
-use crate::loaded_view::{LoadedView, clipboard_request};
+use crate::loaded_view::{
+    ClipboardDelivery, ClipboardPolicy, LoadedView, NativeClipboardJob, NativeClipboardOutcome,
+    prepare_clipboard_copy, spawn_native_clipboard_copy,
+};
 use crate::workbench::{ReviewDocumentRequest, ReviewFormat};
 
-#[derive(Default)]
+pub(super) struct PendingClipboard {
+    pub(super) delivery: ClipboardDelivery,
+    pub(super) subject: ClipboardSubject,
+}
+
+pub(super) struct ActiveNativeClipboard {
+    pub(super) job: NativeClipboardJob,
+    pub(super) subject: ClipboardSubject,
+}
+
 pub(super) struct ViewIo {
     pub(super) form: Option<ExportForm>,
     pub(super) review_form: Option<ReviewExportForm>,
-    pub(super) clipboard: Option<Vec<u8>>,
+    pub(super) clipboard: Option<PendingClipboard>,
+    pub(super) queued_clipboard: std::collections::VecDeque<PendingClipboard>,
+    pub(super) native_copy: Option<ActiveNativeClipboard>,
+    pub(super) clipboard_policy: ClipboardPolicy,
+    pub(super) clipboard_cancel: Arc<AtomicBool>,
+}
+
+impl Default for ViewIo {
+    fn default() -> Self {
+        Self {
+            form: None,
+            review_form: None,
+            clipboard: None,
+            queued_clipboard: std::collections::VecDeque::new(),
+            native_copy: None,
+            clipboard_policy: ClipboardPolicy::current(),
+            clipboard_cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum ClipboardSubject {
+    View,
+    ResumeCommand,
+    ReviewReceipt(String),
+    Selection,
+}
+
+impl ClipboardSubject {
+    fn success(&self) -> String {
+        match self {
+            Self::View => "View copied".into(),
+            Self::ResumeCommand => "Resume command copied".into(),
+            Self::ReviewReceipt(scope) => format!("Review receipt copied · {scope}"),
+            Self::Selection => "Selection copied".into(),
+        }
+    }
+
+    fn terminal(&self) -> String {
+        match self {
+            Self::View | Self::Selection => {
+                "Clipboard request sent · terminal permission/support required".into()
+            }
+            Self::ResumeCommand => "Resume command copied · terminal support required".into(),
+            Self::ReviewReceipt(scope) => {
+                format!("Review receipt copied · {scope} · terminal permission/support required")
+            }
+        }
+    }
+
+    fn native_pending(&self) -> String {
+        match self {
+            Self::View | Self::Selection => "Clipboard copy started · macOS clipboard".into(),
+            Self::ResumeCommand => "Resume command copy started · macOS clipboard".into(),
+            Self::ReviewReceipt(scope) => {
+                format!("Review receipt copy started · {scope} · macOS clipboard")
+            }
+        }
+    }
+
+    fn native_success(&self) -> String {
+        format!("{} · macOS clipboard", self.success())
+    }
+
+    fn native_fallback(&self) -> String {
+        format!("Native clipboard unavailable · {}", self.terminal())
+    }
 }
 
 pub(super) struct ExportForm {
@@ -46,6 +125,79 @@ impl ReviewExportForm {
 }
 
 impl Workspace {
+    /// Validate the current selection and queue exactly one bounded copy plan.
+    /// Selection authority, byte caps and cancellation are settled before any
+    /// backend is chosen; a native write only starts from the terminal loop.
+    pub(super) fn queue_clipboard_copy(
+        &mut self,
+        selection: Option<&str>,
+        subject: ClipboardSubject,
+    ) {
+        match prepare_clipboard_copy(
+            selection,
+            &self.view_io.clipboard_cancel,
+            self.view_io.clipboard_policy,
+        ) {
+            Ok(delivery) => {
+                let message = match &delivery {
+                    ClipboardDelivery::Native { .. } => subject.native_pending(),
+                    ClipboardDelivery::Terminal { .. } => subject.terminal(),
+                };
+                let pending = PendingClipboard { delivery, subject };
+                if self.view_io.clipboard.is_none() {
+                    self.view_io.clipboard = Some(pending);
+                } else {
+                    self.view_io.queued_clipboard.push_back(pending);
+                }
+                self.message = Some(message);
+            }
+            Err(error) => self.message = Some(error),
+        }
+    }
+
+    /// Collect a completed native copy without blocking the cockpit. A native
+    /// backend that is unavailable before writing may hand off to one terminal
+    /// OSC 52 request; every other failure is reported visibly.
+    pub(super) fn poll_clipboard_copy(&mut self) -> bool {
+        let Some(active) = self.view_io.native_copy.as_mut() else {
+            return false;
+        };
+        let Some(outcome) = active.job.try_finish() else {
+            return false;
+        };
+        let active = self.view_io.native_copy.take().expect("checked active job");
+        match outcome {
+            NativeClipboardOutcome::Copied => {
+                self.message = Some(active.subject.native_success());
+            }
+            NativeClipboardOutcome::TerminalFallback(request) => {
+                self.message = Some(active.subject.native_fallback());
+                let fallback = PendingClipboard {
+                    delivery: ClipboardDelivery::Terminal { request },
+                    subject: active.subject,
+                };
+                if let Some(newer) = self.view_io.clipboard.take() {
+                    self.view_io.queued_clipboard.push_front(newer);
+                }
+                self.view_io.clipboard = Some(fallback);
+            }
+            NativeClipboardOutcome::Failed(reason) => {
+                self.message = Some(format!("Clipboard copy failed · {reason}"));
+            }
+            NativeClipboardOutcome::Cancelled => {
+                self.message = Some("Clipboard copy cancelled".into());
+            }
+        }
+        true
+    }
+
+    pub(super) fn start_native_clipboard(&mut self, payload: Vec<u8>, subject: ClipboardSubject) {
+        self.view_io.native_copy = Some(ActiveNativeClipboard {
+            job: spawn_native_clipboard_copy(payload, Arc::clone(&self.view_io.clipboard_cancel)),
+            subject,
+        });
+    }
+
     /// Review-scoped actions run before the loaded-view copy/export path so the
     /// frozen receipt, not the pane metadata, is the document under `c`/`x`.
     pub(super) fn review_io_key(
@@ -417,15 +569,9 @@ impl Workspace {
             }
         };
         match key.code {
-            KeyCode::Char('c') => match clipboard_request(&text) {
-                Ok(request) => {
-                    self.view_io.clipboard = Some(request);
-                    self.message = Some(
-                        "Clipboard request sent · terminal permission/support required".into(),
-                    );
-                }
-                Err(error) => self.message = Some(error),
-            },
+            KeyCode::Char('c') => {
+                self.queue_clipboard_copy(Some(&text), ClipboardSubject::View);
+            }
             KeyCode::Char('x') => {
                 self.view_io.form = Some(ExportForm {
                     document,
@@ -565,5 +711,123 @@ mod tests {
             None
         );
         assert!(workspace.view_io.clipboard.is_none());
+    }
+
+    fn clipboard_workspace() -> Workspace {
+        let mut workspace = Workspace::new();
+        workspace.agents.catalog = Some(SessionCatalog {
+            sessions: Vec::new(),
+            older: None,
+            request_continuation: None,
+            notice: None,
+            local_day: 0..u64::MAX,
+        });
+        workspace
+    }
+
+    #[test]
+    fn clipboard_copy_queues_validated_plan_and_refuses_cancelled_or_revoked_selection() {
+        let mut workspace = clipboard_workspace();
+        let (sender, receiver) = mpsc::channel();
+        let key = |code| event::KeyEvent::new(code, KeyModifiers::NONE);
+        workspace.view_io.clipboard_policy = ClipboardPolicy {
+            macos: true,
+            remote_terminal: false,
+        };
+        assert_eq!(
+            workspace.view_io_key(&sender, key(KeyCode::Char('c'))),
+            Some(false)
+        );
+        let expected = workspace.loaded_view().unwrap().plain_text().unwrap();
+        let pending = workspace.view_io.clipboard.take().unwrap();
+        assert_eq!(
+            pending.delivery,
+            ClipboardDelivery::Native {
+                payload: expected.as_bytes().to_vec()
+            }
+        );
+        assert!(workspace.view_io.native_copy.is_none());
+        assert!(receiver.try_recv().is_err());
+
+        workspace
+            .view_io
+            .clipboard_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            workspace.view_io_key(&sender, key(KeyCode::Char('c'))),
+            Some(false)
+        );
+        assert!(workspace.view_io.clipboard.is_none());
+        assert_eq!(
+            workspace.message.as_deref(),
+            Some("Clipboard copy cancelled")
+        );
+        workspace
+            .view_io
+            .clipboard_cancel
+            .store(false, std::sync::atomic::Ordering::Release);
+
+        workspace.agents.editing = true;
+        assert_eq!(
+            workspace.view_io_key(&sender, key(KeyCode::Char('c'))),
+            None
+        );
+        assert!(workspace.view_io.clipboard.is_none());
+        workspace.agents.editing = false;
+
+        workspace.view_io.clipboard_policy = ClipboardPolicy {
+            macos: true,
+            remote_terminal: true,
+        };
+        assert_eq!(
+            workspace.view_io_key(&sender, key(KeyCode::Char('c'))),
+            Some(false)
+        );
+        let pending = workspace.view_io.clipboard.take().unwrap();
+        assert_eq!(
+            pending.delivery,
+            ClipboardDelivery::Terminal {
+                request: crate::loaded_view::clipboard_request(&expected).unwrap()
+            }
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn clipboard_poll_reports_failure_and_falls_back_once_without_a_real_backend() {
+        let mut workspace = Workspace::new();
+        workspace.view_io.native_copy = Some(ActiveNativeClipboard {
+            job: crate::loaded_view::test_native_clipboard_job(NativeClipboardOutcome::Failed(
+                "Native clipboard denied the write".into(),
+            )),
+            subject: ClipboardSubject::ReviewReceipt("scope".into()),
+        });
+        assert!(workspace.poll_clipboard_copy());
+        assert!(workspace.view_io.native_copy.is_none());
+        assert_eq!(
+            workspace.message.as_deref(),
+            Some("Clipboard copy failed · Native clipboard denied the write")
+        );
+        assert!(workspace.view_io.clipboard.is_none());
+
+        let request = crate::loaded_view::clipboard_request("fallback").unwrap();
+        workspace.view_io.native_copy = Some(ActiveNativeClipboard {
+            job: crate::loaded_view::test_native_clipboard_job(
+                NativeClipboardOutcome::TerminalFallback(request.clone()),
+            ),
+            subject: ClipboardSubject::View,
+        });
+        assert!(workspace.poll_clipboard_copy());
+        assert!(workspace.view_io.native_copy.is_none());
+        assert!(
+            workspace
+                .message
+                .as_deref()
+                .unwrap()
+                .starts_with("Native clipboard unavailable · ")
+        );
+        let pending = workspace.view_io.clipboard.take().unwrap();
+        assert_eq!(pending.delivery, ClipboardDelivery::Terminal { request });
+        assert_eq!(workspace.view_io.queued_clipboard.len(), 0);
     }
 }
