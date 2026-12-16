@@ -1,0 +1,123 @@
+name: D-019 native macOS qualification
+
+on:
+  push:
+    branches: [ci/d019-native-38e0f0f9]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_INCREMENTAL: "0"
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      AGENTURM_RUNTIME_PLUGIN_HOST: ${{ github.workspace }}/target/debug/agenturm-plugin-host
+      AGENTURM_RUNTIME_STANDALONE_ADAPTER: ${{ github.workspace }}/crates/applications/agenturm-app/tests/fixtures/standalone_harness/target/debug/standalone-test-harness
+      AGENTURM_RUNTIME_EXTENSION_FIXTURE: ${{ github.workspace }}/target/debug/agenturm-extension-fixture
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify native Apple Silicon runner and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers
+          git rev-parse HEAD
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+          cargo -V
+      - name: Check Darwin workspace all targets
+        shell: bash
+        run: cargo check --workspace --all-targets --locked
+      - name: Build configured fixture binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin agenturm --bin agenturm-plugin-host --bin agenturm-extension-fixture
+          cargo build --locked --manifest-path crates/applications/agenturm-app/tests/fixtures/standalone_harness/Cargo.toml
+      - name: Sample extension composition on native macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(dirname "$(command -v cargo)"):/usr/bin:/bin:/usr/sbin:/sbin"
+          cargo test --locked -p agenturm-app --test sample_extension_composition 2>&1 | tee "$RUNNER_TEMP/sample-extension-composition.log"
+          grep -Eq 'test result: ok\. 9 passed; 0 failed' "$RUNNER_TEMP/sample-extension-composition.log"
+          for name in separately_packaged_capability_and_pane_compose_without_dispatch_changes separately_packaged_observation_extension_composes_metrics_and_pane; do
+            grep -Fq "test $name ... ok" "$RUNNER_TEMP/sample-extension-composition.log"
+          done
+      - name: Configured extensions and MCP inventory on native macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(dirname "$(command -v cargo)"):/usr/bin:/bin:/usr/sbin:/sbin"
+          cargo test --locked -p agenturm-app --test configured_extensions -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/configured-extensions.log"
+          grep -Eq 'test result: ok\. 2 passed; 0 failed' "$RUNNER_TEMP/configured-extensions.log"
+          for name in configured_catalog_preserves_synthetic_identity_and_rejects_unsafe_cases independent_process_extension_runs_through_configuration_and_registration; do
+            grep -Fq "test $name ... ok" "$RUNNER_TEMP/configured-extensions.log"
+          done
+          cargo test --locked -p agenturm-app --lib mcp_inventory 2>&1 | tee "$RUNNER_TEMP/mcp-inventory.log"
+          grep -Eq 'test result: ok\. 8 passed; 0 failed' "$RUNNER_TEMP/mcp-inventory.log"
+          for name in \
+            mcp_inventory::tests::server_names_stay_bounded_identifier_text \
+            mcp_inventory::local::tests::manifest_with_spaces_lists_only_metadata_and_never_runs_commands \
+            mcp_inventory::local::tests::authority_configuration_lists_codex_and_claude_metadata_without_secrets \
+            mcp_inventory::local::tests::malformed_oversized_missing_and_loose_inputs_stay_partial; do
+            grep -Fq "test $name ... ok" "$RUNNER_TEMP/mcp-inventory.log"
+          done
+          cargo test --locked -p agenturm-app --lib adapter_install 2>&1 | tee "$RUNNER_TEMP/adapter-install-unit.log"
+          grep -Eq 'test result: ok\. 4 passed; 0 failed' "$RUNNER_TEMP/adapter-install-unit.log"
+          cargo test --locked -p agenturm-app --lib extension_catalog 2>&1 | tee "$RUNNER_TEMP/extension-catalog.log"
+          grep -Eq 'test result: ok\. 1 passed; 0 failed' "$RUNNER_TEMP/extension-catalog.log"
+          cargo test --locked -p agenturm-app --lib cockpit_enables 2>&1 | tee "$RUNNER_TEMP/cockpit-extensions.log"
+          grep -Eq 'test result: ok\. 1 passed; 0 failed' "$RUNNER_TEMP/cockpit-extensions.log"
+          cargo test --locked -p agenturm-app --lib inspect_resolves 2>&1 | tee "$RUNNER_TEMP/inspect-extensions.log"
+          grep -Eq 'test result: ok\. 1 passed; 0 failed' "$RUNNER_TEMP/inspect-extensions.log"
+      - name: Managed adapter CLI with minimal PATH on native macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(dirname "$(command -v cargo)"):/usr/bin:/bin:/usr/sbin:/sbin"
+          cargo test --locked -p agenturm-app --test adapter_install 2>&1 | tee "$RUNNER_TEMP/adapter-install.log"
+          grep -Eq 'test result: ok\. 1 passed; 0 failed' "$RUNNER_TEMP/adapter-install.log"
+          grep -Fq 'test independently_built_adapter_installs_and_is_explicitly_selected_for_collection ... ok' "$RUNNER_TEMP/adapter-install.log"
+      - name: Process extension timeout, malformed output and cleanup on native macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(dirname "$(command -v cargo)"):/usr/bin:/bin:/usr/sbin:/sbin"
+          cargo test --locked -p agenturm-runtime --test process_observation_extension -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/process-extensions.log"
+          grep -Eq 'test result: ok\. 9 passed; 0 failed' "$RUNNER_TEMP/process-extensions.log"
+          for name in \
+            synthetic_independent_extension_runs_from_path_with_spaces \
+            missing_changed_and_oversized_artifacts_fail_before_spawn \
+            invalid_extension_declarations_are_rejected \
+            process_extension_deadline_kills_hanging_child \
+            process_extension_rejects_bad_handshake_oversize_and_nonzero_exit; do
+            grep -Fq "test $name ... ok" "$RUNNER_TEMP/process-extensions.log"
+          done
+          cargo test --locked -p agenturm-runtime --lib guarded_child_drop 2>&1 | tee "$RUNNER_TEMP/guarded-child.log"
+          grep -Eq 'test result: ok\. 1 passed; 0 failed' "$RUNNER_TEMP/guarded-child.log"
+      - name: Record native qualification evidence
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo '### D-019 native macOS test evidence'
+            echo "runner: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/job/${GITHUB_JOB}"
+            echo "commit: ${GITHUB_SHA}"
+            echo "uname: $(uname -srm)"
+            for log in sample-extension-composition configured-extensions mcp-inventory adapter-install-unit extension-catalog cockpit-extensions inspect-extensions adapter-install process-extensions guarded-child; do
+              if [[ -f "$RUNNER_TEMP/$log.log" ]]; then
+                echo "--- $log"
+                grep -E '^test |^test result:' "$RUNNER_TEMP/$log.log" || true
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
