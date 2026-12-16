@@ -33,7 +33,7 @@ mod local_day;
 mod mcp_inventory;
 mod metric_history;
 mod native_session_context;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod new_window;
 mod permission_history;
 mod private_output;
@@ -79,7 +79,7 @@ pub use eval_detail_cli::{EvalDetailOptions, execute_eval_detail_stdout};
 pub use eval_import::{EvalOptions, execute_evals};
 pub use host_cli::{HostOptions, execute as execute_host};
 pub use investigate_cli::{InvestigationOptions, execute_investigation};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use new_window::{WindowOptions, execute as execute_new_window};
 pub use private_output::with_private_stdout;
 #[cfg(target_os = "linux")]
@@ -260,7 +260,7 @@ pub enum Command {
         db: Option<PathBuf>,
         extensions: ResolvedExtensionCatalog,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Window(WindowOptions),
     #[cfg(target_os = "linux")]
     RemoteCockpit(RemoteHistoryOptions),
@@ -848,7 +848,7 @@ pub fn parse_os_command(args: &[std::ffi::OsString]) -> Result<Command, String> 
         explicit.extend_from_slice(args);
         return parse_os_command(&explicit);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if new_window::handles(args) {
         return new_window::parse(args).map(Command::Window);
     }
@@ -876,7 +876,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         explicit.extend_from_slice(args);
         return parse_command(&explicit);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if new_window::handles(args) {
         let original = args
             .iter()
@@ -5461,7 +5461,9 @@ pub fn render(command: Command) -> String {
         | Command::TracePayload(_) => String::new(),
         Command::Discover { .. } | Command::Cockpit { .. } | Command::Doctor(_) => String::new(),
         #[cfg(target_os = "linux")]
-        Command::RemoteCockpit(_) | Command::Window(_) => String::new(),
+        Command::RemoteCockpit(_) => String::new(),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Command::Window(_) => String::new(),
         Command::Inspect(_) => String::new(),
         #[cfg(target_os = "linux")]
         Command::Broker(_) | Command::InstallAdapter(_) => String::new(),
