@@ -1,133 +1,18 @@
 //! Shared native roster loading and fencing (Linux and macOS).
 //!
 //! The pinned-snapshot, source-authority, registered-reader collection and
-//! delivery fencing here is platform-shared. Provider-native candidate
-//! parsing (Codex/Claude headers and the Codex SQL readers below) is
-//! Linux-gated pending the D-009 provider readers and D-008 Codex SQL port;
-//! on macOS only registered readers enrich rows for now. Provider parsing
-//! itself stays in the harness crates behind `agenturm-roster-api`.
+//! delivery fencing here is platform-shared. Provider-native parsing stays in
+//! the harness crates behind `agenturm-roster-api`; generic host code matches
+//! registrations by format/default plugin and contains no provider branches.
 
-#[cfg(target_os = "linux")]
-use agenturm_jsonl_source::{CursorProof, cursor_proof};
-#[cfg(any(target_os = "linux", test))]
-use agenturm_kernel::ExtensionId;
 use agenturm_store::{SessionPage, Store};
-#[cfg(target_os = "linux")]
-use rustix::fs::{Mode, OFlags, open, openat};
-#[cfg(target_os = "linux")]
-use serde::{Deserialize, Deserializer, de::IgnoredAny};
-#[cfg(any(target_os = "linux", test))]
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(target_os = "linux")]
-use std::fs::{File, Metadata};
-#[cfg(target_os = "linux")]
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-#[cfg(any(target_os = "linux", test))]
-use std::os::unix::fs::MetadataExt;
-#[cfg(any(target_os = "linux", test))]
-use std::path::PathBuf;
 use std::path::{Component, Path};
 
 use super::registered;
 use super::{NativeContext, SessionKey};
-#[cfg(any(target_os = "linux", test))]
-use crate::discovery::AuthorizedSource;
 use crate::discovery::SourceAuthority;
 use unicode_segmentation::UnicodeSegmentation;
-
-#[cfg(target_os = "linux")]
-const CODEX: &str = "example.rust-codex-harness";
-#[cfg(target_os = "linux")]
-const CLAUDE: &str = "example.rust-claude-harness";
-#[cfg(target_os = "linux")]
-const MAX_HEADER_BYTES: usize = 256 * 1024;
-#[cfg(target_os = "linux")]
-const MAX_RECORD_BYTES: usize = 1024 * 1024;
-#[cfg(target_os = "linux")]
-const MAX_CLAUDE_PRELUDE_BYTES: usize = 64 * 1024;
-#[cfg(target_os = "linux")]
-const MAX_CLAUDE_PREFIX: u64 = 16 * 1024 * 1024;
-#[cfg(target_os = "linux")]
-const MAX_CLAUDE_ROSTER_BYTES: u64 = 32 * 1024 * 1024;
-#[cfg(target_os = "linux")]
-const MAX_INDEX_BYTES: u64 = 2 * 1024 * 1024;
-#[cfg(target_os = "linux")]
-const MAX_INDEX_RECORD_BYTES: usize = 4096;
-#[cfg(target_os = "linux")]
-const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
-
-#[cfg(target_os = "linux")]
-fn inference_enabled() -> bool {
-    #[cfg(all(test, target_os = "linux"))]
-    if TEST_INFER.with(std::cell::Cell::get) {
-        return true;
-    }
-    std::env::var_os("AGENTURM_INFER_TASK_NAMES").is_some_and(|value| value == "1")
-}
-
-#[cfg(all(test, target_os = "linux"))]
-thread_local! {
-    static TEST_INFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// A bounded, single-line local label from the first real user request.
-#[cfg(target_os = "linux")]
-fn inferred_prompt_title(content: &serde_json::Value) -> Option<String> {
-    let text = match content {
-        serde_json::Value::String(text) => text.as_str(),
-        serde_json::Value::Array(blocks) => blocks.iter().find_map(|block| {
-            let block_type = block.get("type").and_then(serde_json::Value::as_str);
-            (block_type.is_none_or(|kind| kind == "text" || kind == "input_text"))
-                .then(|| block.get("text").and_then(serde_json::Value::as_str))
-                .flatten()
-                .filter(|text| !text.trim_start().starts_with('<'))
-                .filter(|text| !text.trim_start().starts_with("# AGENTS"))
-        })?,
-        _ => return None,
-    };
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && line.chars().any(char::is_alphanumeric))?;
-    if line.starts_with('<') || line.starts_with("# AGENTS") {
-        return None;
-    }
-    let mut title = String::new();
-    for character in line.chars().take(80) {
-        title.push(if character.is_control() {
-            ' '
-        } else {
-            character
-        });
-    }
-    let mut title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    while title.ends_with(['?', '.', '!', ' ']) {
-        title.pop();
-    }
-    for prefix in [
-        "are there ",
-        "is there ",
-        "can you ",
-        "could you ",
-        "would you ",
-        "please ",
-        "where are we with ",
-        "how do i ",
-        "how do we ",
-        "help me ",
-    ] {
-        if title.to_ascii_lowercase().starts_with(prefix) && title.len() > prefix.len() {
-            title = title[prefix.len()..].trim_start().to_owned();
-            break;
-        }
-    }
-    let mut characters = title.chars();
-    if let Some(first) = characters.next() {
-        title = first.to_uppercase().collect::<String>() + characters.as_str();
-    }
-    (!title.is_empty()).then_some(title)
-}
 
 pub(super) fn load(
     store: Option<&Store>,
@@ -171,12 +56,6 @@ fn load_bound(
     current
         .verify_native_context_snapshot(page.snapshot_id)
         .ok()?;
-    #[cfg(target_os = "linux")]
-    let keys: BTreeSet<_> = page
-        .sessions
-        .iter()
-        .map(|row| (row.harness_id.clone(), row.session_id.clone()))
-        .collect();
     let sources = page
         .sessions
         .iter()
@@ -197,90 +76,15 @@ fn load_bound(
             .unwrap_or_default()
     });
     let mut seen = BTreeSet::new();
-    #[cfg(target_os = "linux")]
-    let mut candidates = Vec::new();
-    #[cfg(target_os = "linux")]
-    let mut scopes = BTreeMap::<String, usize>::new();
-    #[cfg(target_os = "linux")]
-    let mut claude_budget = MAX_CLAUDE_ROSTER_BYTES;
-    let mut label_sources = Vec::new();
+    let mut authorized_sources = Vec::new();
     for source in authority.sources.iter().rev().chain(&recovered) {
         if !seen.insert(source.source_id.as_str()) {
             continue;
         }
-        let format = authority
-            .roster_formats
-            .get(&source.plugin_id)
-            .map(AsRef::as_ref);
-        if let Some(reader) = registered::reader(&source.plugin_id, format) {
-            if sources.contains(source.source_id.as_str()) {
-                label_sources.push((source, reader));
-            }
-            continue;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            if format.is_some()
-                || !matches!(source.plugin_id.as_str(), CODEX | CLAUDE)
-                || (source.plugin_id == CLAUDE && !sources.contains(source.source_id.as_str()))
-            {
-                continue;
-            }
-            let Some(candidate) = candidate(&current, source, &keys, &mut claude_budget) else {
-                continue;
-            };
-            if candidate.plugin == CODEX {
-                *scopes.entry(candidate.key.1.clone()).or_default() += 1;
-            }
-            if keys.contains(&candidate.key) {
-                candidates.push(candidate);
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            // No registered reader for this source on this platform yet:
-            // enrichment stays absent (D-009 readers compose via
-            // `registered::READERS`; D-008 owns the Codex SQL port).
-            let _ = format;
-        }
+        authorized_sources.push(source.clone());
     }
-
-    let label_groups = registered::collect(&current, page, label_sources);
-    #[cfg(target_os = "linux")]
-    let allowed_home = authority.codex_home.as_deref();
-    // Codex records thread names and subagent nicknames in its own state
-    // database, independently of which transcripts discovery still follows.
-    // Read those labels for every Codex row on the page, not only the recent
-    // candidates, while binding each row to this exact source path.
-    #[cfg(target_os = "linux")]
-    let mut ids: BTreeSet<String> = candidates
-        .iter()
-        .filter(|candidate| {
-            candidate.plugin == CODEX
-                && allowed_home
-                    .is_some_and(|home| candidate.path.starts_with(home.join("sessions")))
-        })
-        .map(|candidate| candidate.key.1.clone())
-        .collect();
-    #[cfg(target_os = "linux")]
-    if allowed_home.is_some() {
-        ids.extend(
-            page.sessions
-                .iter()
-                .filter(|session| codex_source(session.harness_id.as_str()))
-                .map(|session| session.session_id.clone()),
-        );
-    }
-    #[cfg(target_os = "linux")]
-    let state = allowed_home.map_or_else(BTreeMap::new, |home| read_codex_state(home, &ids));
-    #[cfg(target_os = "linux")]
-    let index = allowed_home.map_or_else(BTreeMap::new, |home| read_codex_index(home, &ids));
-    #[cfg(target_os = "linux")]
-    let mut page_scopes = BTreeMap::<&str, usize>::new();
-    #[cfg(target_os = "linux")]
-    for session in &page.sessions {
-        *page_scopes.entry(session.session_id.as_str()).or_default() += 1;
-    }
+    let (groups, pages) =
+        registered::collect_contexts(&current, page, authority, &authorized_sources);
 
     let current = Store::open_read_only(history).ok()?;
     if current.history_identity().ok()? != identity {
@@ -290,649 +94,13 @@ fn load_bound(
         .verify_native_context_snapshot(page.snapshot_id)
         .ok()?;
     let mut result = BTreeMap::new();
-    for group in label_groups {
+    for group in groups {
         group.deliver(&current, &mut result);
     }
-    #[cfg(target_os = "linux")]
-    for mut candidate in candidates {
-        if !still_bound(&current, &candidate) {
-            continue;
-        }
-        let session = &candidate.key.1;
-        if candidate.plugin == CODEX
-            && allowed_home.is_some_and(|home| candidate.path.starts_with(home.join("sessions")))
-        {
-            let metadata = state.get(session);
-            let exact = metadata.and_then(|row| {
-                row.rollout_path
-                    .as_deref()
-                    .is_some_and(|path| Path::new(path) == candidate.path)
-                    .then_some(row)
-            });
-            if let Some(row) = exact {
-                candidate.metadata.title =
-                    label(row.name.as_deref()).or_else(|| label(row.title.as_deref()));
-                candidate.metadata.agent_name =
-                    label(row.agent_nickname.as_deref()).or(candidate.metadata.agent_name);
-                candidate.metadata.agent_role =
-                    label(row.agent_role.as_deref()).or(candidate.metadata.agent_role);
-                candidate.metadata.agent_path =
-                    label(row.agent_path.as_deref()).or(candidate.metadata.agent_path);
-                candidate.metadata.model_provider =
-                    label(row.model_provider.as_deref()).or(candidate.metadata.model_provider);
-                candidate.metadata.workspace =
-                    workspace(row.cwd.as_deref()).or(candidate.metadata.workspace);
-                candidate.metadata.native_updated_at_unix_ns =
-                    millis_ns(row.updated_at_ms).or(candidate.metadata.native_updated_at_unix_ns);
-            }
-            // The index supplies ID only. Reject a duplicate configured
-            // thread or a conflicting live state row with a different path.
-            if scopes.get(session) == Some(&1)
-                && (metadata.is_none() || exact.is_some())
-                && let Some((updated, title)) = index.get(session)
-                && (candidate.metadata.title.is_none()
-                    || exact
-                        .and_then(|row| row.updated_at_ms)
-                        .is_some_and(|state| *updated > state))
-            {
-                candidate.metadata.title = Some(title.clone());
-            }
-        }
-        result.insert(candidate.key, candidate.metadata);
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(home) = allowed_home {
-        let sessions_root = home.join("sessions");
-        for session in &page.sessions {
-            if !codex_source(session.harness_id.as_str()) {
-                continue;
-            }
-            let key = (session.harness_id.clone(), session.session_id.clone());
-            if result.contains_key(&key) {
-                continue;
-            }
-            let bound = state.get(&session.session_id).filter(|row| {
-                row.rollout_path.as_deref().is_some_and(|path| {
-                    Path::new(path).starts_with(&sessions_root)
-                        && codex_source_id(path) == session.harness_id.as_str()
-                })
-            });
-            let mut metadata = NativeContext::default();
-            if let Some(row) = bound {
-                metadata.title = label(row.name.as_deref()).or_else(|| label(row.title.as_deref()));
-                metadata.agent_name = label(row.agent_nickname.as_deref());
-                metadata.agent_role = label(row.agent_role.as_deref());
-                metadata.agent_path = label(row.agent_path.as_deref());
-                metadata.model_provider = label(row.model_provider.as_deref());
-                metadata.workspace = workspace(row.cwd.as_deref());
-                metadata.native_updated_at_unix_ns = millis_ns(row.updated_at_ms);
-            }
-            // The index supplies a thread name without a path. Use it only when
-            // the session ID is unambiguous on this page and the bound state
-            // row did not already carry a task label.
-            if metadata.title.is_none()
-                && bound.is_some()
-                && page_scopes.get(session.session_id.as_str()) == Some(&1)
-                && let Some((_, title)) = index.get(&session.session_id)
-            {
-                metadata.title = Some(title.clone());
-            }
-            if metadata.title.is_some()
-                || metadata.agent_name.is_some()
-                || metadata.workspace.is_some()
-            {
-                result.insert(key, metadata);
-            }
-        }
+    for page in pages {
+        page.deliver(&current, &mut result);
     }
     Some(result)
-}
-
-#[cfg(target_os = "linux")]
-fn codex_source(source: &str) -> bool {
-    source.starts_with("harness.codex.")
-}
-
-#[cfg(target_os = "linux")]
-fn codex_source_id(path: &str) -> String {
-    format!("harness.codex.{}", &hash(path.as_bytes())[..32])
-}
-
-#[cfg(target_os = "linux")]
-struct Candidate<'a> {
-    key: SessionKey,
-    plugin: &'a str,
-    path: PathBuf,
-    cursor: String,
-    proof: CursorProof,
-    stamp: Metadata,
-    metadata: NativeContext,
-}
-
-#[cfg(target_os = "linux")]
-fn candidate<'a>(
-    store: &Store,
-    source: &'a AuthorizedSource,
-    keys: &BTreeSet<SessionKey>,
-    claude_budget: &mut u64,
-) -> Option<Candidate<'a>> {
-    let path = &source.source_root;
-    if path.extension()? != "jsonl" {
-        return None;
-    }
-    let id = ExtensionId::parse(&source.source_id).ok()?;
-    let cursor = store.source_cursor(&source.source_id).ok()??;
-    let proof = cursor_proof(&cursor).ok()??;
-    let mut file = open_member(path)?;
-    let stamp = file.metadata().ok()?;
-    if proof.version != 2
-        || proof.device != stamp.dev()
-        || proof.inode != stamp.ino()
-        || proof.offset == 0
-        || proof.offset > stamp.len()
-    {
-        return None;
-    }
-    let (session, mut metadata) = if source.plugin_id == CODEX {
-        codex_header(&mut file, &proof)?
-    } else {
-        claude_metadata(&mut file, &proof, &id, keys, claude_budget)?
-    };
-    metadata.native_updated_at_unix_ns = modified_ns(&stamp);
-    if source.plugin_id == CLAUDE && !same_stamp(&file, &stamp) {
-        return None;
-    }
-    Some(Candidate {
-        key: (id, session),
-        plugin: &source.plugin_id,
-        path: path.clone(),
-        cursor,
-        proof,
-        stamp,
-        metadata,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn still_bound(store: &Store, candidate: &Candidate<'_>) -> bool {
-    let Ok(Some(cursor)) = store.source_cursor(candidate.key.0.as_str()) else {
-        return false;
-    };
-    let Some(mut file) = open_member(&candidate.path) else {
-        return false;
-    };
-    if candidate.plugin == CLAUDE {
-        return cursor == candidate.cursor && same_stamp(&file, &candidate.stamp);
-    }
-    let Ok(Some(current)) = cursor_proof(&cursor) else {
-        return false;
-    };
-    let prior = &candidate.proof;
-    if current.version != 2
-        || current.device != prior.device
-        || current.inode != prior.inode
-        || current.generation != prior.generation
-        || current.header_digest != prior.header_digest
-        || current.offset < prior.offset
-    {
-        return false;
-    }
-    // Codex only consumes the authenticated header. Allow an ordinary append
-    // during the SQLite/index lookup while checking identity and header again.
-    let Ok(metadata) = file.metadata() else {
-        return false;
-    };
-    metadata.dev() == current.device
-        && metadata.ino() == current.inode
-        && current.offset <= metadata.len()
-        && read_verified_header(&mut file, &current).is_some()
-}
-
-#[cfg(target_os = "linux")]
-fn open_member(path: &Path) -> Option<File> {
-    let mut parts = path.components();
-    if parts.next()? != Component::RootDir {
-        return None;
-    }
-    let directories = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut directory = open("/", directories, Mode::empty()).ok()?;
-    let mut parts = parts.peekable();
-    while let Some(Component::Normal(name)) = parts.next() {
-        if parts.peek().is_none() {
-            let fd = openat(
-                &directory,
-                name,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-                Mode::empty(),
-            )
-            .ok()?;
-            let file = File::from(fd);
-            let metadata = file.metadata().ok()?;
-            return (metadata.is_file() && metadata.nlink() == 1).then_some(file);
-        }
-        directory = openat(&directory, name, directories, Mode::empty()).ok()?;
-    }
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn millis_ns(value: Option<i64>) -> Option<u64> {
-    value
-        .and_then(|ms| u64::try_from(ms).ok())
-        .and_then(|ms| ms.checked_mul(1_000_000))
-}
-
-#[cfg(target_os = "linux")]
-fn modified_ns(metadata: &Metadata) -> Option<u64> {
-    metadata
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
-}
-
-#[cfg(target_os = "linux")]
-fn same_stamp(file: &File, expected: &Metadata) -> bool {
-    file.metadata().is_ok_and(|actual| {
-        actual.dev() == expected.dev()
-            && actual.ino() == expected.ino()
-            && actual.len() == expected.len()
-            && (actual.mtime(), actual.mtime_nsec()) == (expected.mtime(), expected.mtime_nsec())
-            && (actual.ctime(), actual.ctime_nsec()) == (expected.ctime(), expected.ctime_nsec())
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn next_line(reader: &mut impl BufRead, line: &mut Vec<u8>, limit: usize) -> Option<usize> {
-    line.clear();
-    let count = reader
-        .take((limit + 1) as u64)
-        .read_until(b'\n', line)
-        .ok()?;
-    (count <= limit && (count == 0 || line.last() == Some(&b'\n'))).then_some(count)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Deserialize)]
-struct CodexHeader {
-    #[serde(rename = "type")]
-    kind: String,
-    payload: CodexHeaderFields,
-}
-
-#[derive(Deserialize)]
-#[cfg(target_os = "linux")]
-struct CodexHeaderFields {
-    id: String,
-    cwd: Option<String>,
-    model_provider: Option<String>,
-    agent_nickname: Option<String>,
-    agent_role: Option<String>,
-    agent_path: Option<String>,
-}
-
-#[cfg(target_os = "linux")]
-fn read_verified_header(file: &mut File, proof: &CursorProof) -> Option<Vec<u8>> {
-    let mut line = Vec::new();
-    let mut bounded = BufReader::new(file.take(proof.offset));
-    if next_line(&mut bounded, &mut line, MAX_HEADER_BYTES)? == 0
-        || hash(&line) != proof.header_digest
-    {
-        return None;
-    }
-    Some(line)
-}
-
-#[cfg(target_os = "linux")]
-fn codex_header(file: &mut File, proof: &CursorProof) -> Option<(String, NativeContext)> {
-    let line = read_verified_header(file, proof)?;
-    let header = serde_json::from_slice::<CodexHeader>(&line).ok()?;
-    let row = header.payload;
-    (header.kind == "session_meta").then(|| {
-        (
-            row.id,
-            NativeContext {
-                agent_name: label(row.agent_nickname.as_deref()),
-                agent_role: label(row.agent_role.as_deref()),
-                agent_path: label(row.agent_path.as_deref()),
-                model_provider: label(row.model_provider.as_deref()),
-                workspace: workspace(row.cwd.as_deref()),
-                ..NativeContext::default()
-            },
-        )
-    })
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClaudeRow {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    #[serde(default, deserialize_with = "present_claude_identifier")]
-    session_id: Option<String>,
-    #[serde(default, deserialize_with = "present_claude_identifier")]
-    agent_id: Option<String>,
-    custom_title: Option<String>,
-    ai_title: Option<String>,
-    agent_name: Option<String>,
-    cwd: Option<String>,
-    message: Option<ClaudeMessage>,
-}
-
-#[derive(Deserialize)]
-#[cfg(target_os = "linux")]
-struct ClaudeMessage {
-    role: Option<String>,
-    content: Option<serde_json::Value>,
-}
-
-/// The two titles Claude Code records for one session. A rename
-/// (`custom-title`) is explicit operator intent and outlives later
-/// `ai-title` updates, so resolve it first regardless of file order.
-#[derive(Default)]
-#[cfg(target_os = "linux")]
-struct ClaudeTitles {
-    custom: Option<String>,
-    ai: Option<String>,
-}
-
-#[cfg(target_os = "linux")]
-impl ClaudeTitles {
-    fn resolve(self) -> Option<String> {
-        self.custom.or(self.ai)
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn present_claude_identifier<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClaudeFileHistoryPrelude {
-    message_id: String,
-    snapshot: ClaudeFileHistorySnapshot,
-    is_snapshot_update: bool,
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClaudeFileHistorySnapshot {
-    message_id: String,
-    #[serde(rename = "trackedFileBackups")]
-    _backups: BTreeMap<String, IgnoredAny>,
-}
-
-#[cfg(target_os = "linux")]
-fn claude_identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 200
-        && value.as_bytes()[0].is_ascii_alphanumeric()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
-}
-
-#[cfg(target_os = "linux")]
-fn claude_metadata(
-    file: &mut File,
-    proof: &CursorProof,
-    source: &ExtensionId,
-    keys: &BTreeSet<SessionKey>,
-    budget: &mut u64,
-) -> Option<(String, NativeContext)> {
-    file.seek(SeekFrom::Start(0)).ok()?;
-    let mut reader = BufReader::new(file.take(proof.offset));
-    let mut line = Vec::new();
-    let length = next_line(&mut reader, &mut line, MAX_RECORD_BYTES)?;
-    if length == 0 || hash(&line) != proof.header_digest {
-        return None;
-    }
-    let mut first = serde_json::from_slice::<ClaudeRow>(&line).ok()?;
-    let from_prelude = first.session_id.is_none();
-    let within_budget = proof.offset <= MAX_CLAUDE_PREFIX && proof.offset <= *budget;
-    let mut digest = Sha256::new();
-    digest.update(&line);
-    let mut count = length as u64;
-    if from_prelude {
-        if !within_budget
-            || length > MAX_CLAUDE_PRELUDE_BYTES
-            || first.kind.as_deref() != Some("file-history-snapshot")
-            || first.agent_id.is_some()
-        {
-            return None;
-        }
-        let prelude: ClaudeFileHistoryPrelude = serde_json::from_slice(&line).ok()?;
-        if prelude.is_snapshot_update
-            || !claude_identifier(&prelude.message_id)
-            || prelude.message_id != prelude.snapshot.message_id
-        {
-            return None;
-        }
-        let next = next_line(&mut reader, &mut line, MAX_RECORD_BYTES)?;
-        first = serde_json::from_slice(&line).ok()?;
-        if first.kind.as_deref() != Some("user")
-            || !first.session_id.as_deref().is_some_and(claude_identifier)
-            || first
-                .agent_id
-                .as_deref()
-                .is_some_and(|id| !claude_identifier(id))
-        {
-            return None;
-        }
-        digest.update(&line);
-        count += next as u64;
-    }
-    let session = first.session_id.as_ref()?.clone();
-    if !keys.contains(&(source.clone(), session.clone())) {
-        return None;
-    }
-
-    let header_workspace = workspace(first.cwd.as_deref());
-    // Only an identity on the first physical line is proved by the header
-    // digest alone. A prelude-bound identity always requires the full prefix.
-    let header_only = || {
-        (!from_prelude).then(|| {
-            (
-                session.clone(),
-                NativeContext {
-                    workspace: header_workspace.clone(),
-                    partial_title: true,
-                    ..NativeContext::default()
-                },
-            )
-        })
-    };
-    if !within_budget {
-        return header_only();
-    }
-    *budget -= proof.offset;
-    let agent = first.agent_id.clone();
-    let infer = inference_enabled();
-    let mut metadata = NativeContext::default();
-    let mut titles = ClaudeTitles::default();
-    update_claude(
-        &mut metadata,
-        &mut titles,
-        first,
-        &session,
-        agent.as_deref(),
-        infer,
-    );
-    loop {
-        let bytes = match next_line(&mut reader, &mut line, MAX_RECORD_BYTES) {
-            Some(bytes) => bytes,
-            None if line.len() > MAX_RECORD_BYTES => return header_only(),
-            None => return None,
-        };
-        if bytes == 0 {
-            break;
-        }
-        count += bytes as u64;
-        digest.update(&line);
-        if let Ok(row) = serde_json::from_slice(&line) {
-            update_claude(
-                &mut metadata,
-                &mut titles,
-                row,
-                &session,
-                agent.as_deref(),
-                infer,
-            );
-        }
-    }
-    if count == proof.offset && format!("{:x}", digest.finalize()) == proof.digest {
-        metadata.title = titles.resolve().or(metadata.inferred_title.take());
-        Some((session, metadata))
-    } else {
-        None
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn update_claude(
-    metadata: &mut NativeContext,
-    titles: &mut ClaudeTitles,
-    row: ClaudeRow,
-    session: &str,
-    agent: Option<&str>,
-    infer: bool,
-) {
-    if row.session_id.as_deref() != Some(session) || row.agent_id.as_deref() != agent {
-        return;
-    }
-    if infer
-        && metadata.inferred_title.is_none()
-        && row.kind.as_deref() == Some("user")
-        && let Some(message) = row.message.as_ref()
-        && message.role.as_deref() == Some("user")
-        && let Some(content) = message.content.as_ref()
-    {
-        metadata.inferred_title = inferred_prompt_title(content);
-    }
-    match row.kind.as_deref() {
-        Some("custom-title") => titles.custom = label(row.custom_title.as_deref()),
-        Some("ai-title") => titles.ai = label(row.ai_title.as_deref()),
-        Some("agent-name") => metadata.agent_name = label(row.agent_name.as_deref()),
-        _ => {}
-    }
-    if let Some(path) = workspace(row.cwd.as_deref()) {
-        metadata.workspace = Some(path);
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn read_codex_state(
-    home: &Path,
-    ids: &BTreeSet<String>,
-) -> BTreeMap<String, agenturm_store::CodexThreadMetadata> {
-    let db = home.join("state_5.sqlite");
-    let Some(before) = open_member(&db).and_then(|file| file.metadata().ok()) else {
-        return BTreeMap::new();
-    };
-    if before.len() > MAX_STATE_BYTES {
-        return BTreeMap::new();
-    }
-    // Native SQLite chooses its own WAL companions. Refuse unexpected
-    // objects at those exact paths, and limit the files it can map.
-    for name in [
-        "state_5.sqlite-wal",
-        "state_5.sqlite-shm",
-        "state_5.sqlite-journal",
-    ] {
-        let path = home.join(name);
-        if let Ok(metadata) = std::fs::symlink_metadata(&path)
-            && (!metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_STATE_BYTES)
-        {
-            return BTreeMap::new();
-        }
-    }
-    let rows = agenturm_store::read_codex_thread_metadata(&db, ids).unwrap_or_default();
-    let same_file = open_member(&db)
-        .and_then(|file| file.metadata().ok())
-        .is_some_and(|after| after.dev() == before.dev() && after.ino() == before.ino());
-    if same_file { rows } else { BTreeMap::new() }
-}
-
-#[derive(Deserialize)]
-#[cfg(target_os = "linux")]
-struct IndexRow {
-    id: String,
-    thread_name: Option<String>,
-    updated_at: String,
-}
-
-#[cfg(target_os = "linux")]
-fn read_codex_index(home: &Path, ids: &BTreeSet<String>) -> BTreeMap<String, (i64, String)> {
-    let Some(rows) = read_index(home, ids) else {
-        return BTreeMap::new();
-    };
-    rows
-}
-
-#[cfg(target_os = "linux")]
-fn read_index(home: &Path, ids: &BTreeSet<String>) -> Option<BTreeMap<String, (i64, String)>> {
-    let path = home.join("session_index.jsonl");
-    let mut file = open_member(&path)?;
-    let stamp = file.metadata().ok()?;
-    if stamp.len() > MAX_INDEX_BYTES {
-        return None;
-    }
-    let mut reader = BufReader::new((&mut file).take(stamp.len()));
-    let mut line = Vec::new();
-    let mut names = BTreeMap::<_, (i64, Option<String>)>::new();
-    loop {
-        if next_line(&mut reader, &mut line, MAX_INDEX_RECORD_BYTES)? == 0 {
-            break;
-        }
-        let Ok(row) = serde_json::from_slice::<IndexRow>(&line) else {
-            continue;
-        };
-        if !ids.contains(&row.id) {
-            continue;
-        }
-        let Ok(updated) = time::OffsetDateTime::parse(
-            &row.updated_at,
-            &time::format_description::well_known::Rfc3339,
-        ) else {
-            continue;
-        };
-        let Ok(updated) = i64::try_from(updated.unix_timestamp_nanos() / 1_000_000) else {
-            continue;
-        };
-        let title = label(row.thread_name.as_deref());
-        match names.entry(row.id) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert((updated, title));
-            }
-            std::collections::btree_map::Entry::Occupied(mut entry) => {
-                let previous = entry.get_mut();
-                if updated > previous.0 {
-                    *previous = (updated, title);
-                } else if updated == previous.0 && title != previous.1 {
-                    previous.1 = None;
-                }
-            }
-        }
-    }
-    same_stamp(&open_member(&path)?, &stamp).then(|| {
-        names
-            .into_iter()
-            .filter_map(|(id, (updated, name))| name.map(|name| (id, (updated, name))))
-            .collect()
-    })
 }
 
 pub(super) fn label(value: Option<&str>) -> Option<String> {
@@ -972,13 +140,30 @@ pub(super) fn workspace(value: Option<&str>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::p003_fixtures as p003;
     use super::*;
-    use agenturm_kernel::{Observation, ObservationIdentity, ObservationKind};
+    use crate::discovery::AuthorizedSource;
+    use agenturm_kernel::{ExtensionId, Observation, ObservationIdentity, ObservationKind};
     use agenturm_store::{
         ObservationBatch, SessionQuery, WorkspaceAnchor, WorkspaceGitSnapshot, WorkspaceLedger,
     };
+    use sha2::{Digest as _, Sha256};
     use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    const CODEX: &str = "example.rust-codex-harness";
+    const CLAUDE: &str = "example.rust-claude-harness";
+    const MAX_CLAUDE_PREFIX: u64 = 16 * 1024 * 1024;
+
+    fn hash(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn key(source: &str, session: &str) -> SessionKey {
+        SessionKey::new(ExtensionId::parse(source).unwrap(), session, None)
+    }
 
     struct Scratch(PathBuf);
 
@@ -1017,6 +202,18 @@ mod tests {
         session: &str,
         transcript: &str,
     ) -> AuthorizedSource {
+        seed_with_worker(store, path, plugin, source, session, None, transcript)
+    }
+
+    fn seed_with_worker(
+        store: &mut Store,
+        path: PathBuf,
+        plugin: &str,
+        source: &str,
+        session: &str,
+        worker: Option<&str>,
+        transcript: &str,
+    ) -> AuthorizedSource {
         fs::write(&path, transcript).unwrap();
         let stamp = fs::metadata(&path).unwrap();
         let header = transcript.split_inclusive('\n').next().unwrap();
@@ -1030,11 +227,36 @@ mod tests {
             hash(transcript.as_bytes()),
         );
         let name = ExtensionId::parse(source).unwrap();
-        let batch = ObservationBatch::from_observations(
-            source,
-            None,
-            &cursor,
-            &[Observation {
+        let observations = match worker {
+            Some(worker) => vec![
+                Observation {
+                    harness_id: name.clone(),
+                    event_id: "explicit-session".into(),
+                    revision: 0,
+                    identity: ObservationIdentity::session(session),
+                    observed_at_unix_ns: 1000,
+                    kind: ObservationKind::Relationship {
+                        relationship_kind: agenturm_kernel::RelationshipKind::Delegated,
+                        parent_session_id: "parent-fixture".into(),
+                    },
+                },
+                Observation {
+                    harness_id: name,
+                    event_id: "worker-lifecycle".into(),
+                    revision: 0,
+                    identity: ObservationIdentity {
+                        worker_id: Some(worker.into()),
+                        turn_id: Some("turn-fixture".into()),
+                        ..ObservationIdentity::session(session)
+                    },
+                    observed_at_unix_ns: 1001,
+                    kind: ObservationKind::Lifecycle {
+                        state: "running".into(),
+                        reason_code: None,
+                    },
+                },
+            ],
+            None => vec![Observation {
                 harness_id: name,
                 event_id: "explicit-session".into(),
                 revision: 0,
@@ -1042,14 +264,177 @@ mod tests {
                 observed_at_unix_ns: 1000,
                 kind: ObservationKind::SessionStarted,
             }],
-        )
-        .unwrap();
+        };
+        let batch =
+            ObservationBatch::from_observations(source, None, &cursor, &observations).unwrap();
         store.commit_batch(&batch).unwrap();
         AuthorizedSource {
             source_id: source.into(),
             plugin_id: plugin.into(),
             source_root: path,
         }
+    }
+
+    fn synthetic_rich_read(
+        request: agenturm_roster_api::LabelRead<'_>,
+    ) -> agenturm_roster_api::RichLabels {
+        use agenturm_roster_api::{RichSessionLabel, SessionOwnerKey};
+        request
+            .owners
+            .iter()
+            .map(|(session, worker)| {
+                (
+                    SessionOwnerKey {
+                        session_id: session.clone(),
+                        worker_id: worker.clone(),
+                    },
+                    RichSessionLabel {
+                        title: Some("Synthetic explicit".into()),
+                        inferred_title: Some("Synthetic opt-in".into()),
+                        workspace: Some("/work/synthetic".into()),
+                        agent_name: Some("Ada".into()),
+                        agent_role: Some("reviewer".into()),
+                        agent_path: Some("root/ada".into()),
+                        model_provider: Some("fixture-provider".into()),
+                        partial_title: false,
+                        updated_at_unix_ns: Some(42),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn synthetic_wrong_worker_read(
+        request: agenturm_roster_api::LabelRead<'_>,
+    ) -> agenturm_roster_api::RichLabels {
+        use agenturm_roster_api::{RichSessionLabel, SessionOwnerKey};
+        request
+            .owners
+            .keys()
+            .map(|session| {
+                (
+                    SessionOwnerKey {
+                        session_id: session.clone(),
+                        worker_id: None,
+                    },
+                    RichSessionLabel {
+                        title: Some("Borrowed parent label".into()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    static RICH_FIXTURE: agenturm_roster_api::RichRegistration =
+        agenturm_roster_api::RichRegistration {
+            reader: agenturm_roster_api::RichReader {
+                format: "fixture-rich/1",
+                default_plugin: "fixture.rich",
+                read: synthetic_rich_read,
+                companions_current: None,
+            },
+            witnessed: None,
+        };
+
+    static WRONG_WORKER_RICH: agenturm_roster_api::RichRegistration =
+        agenturm_roster_api::RichRegistration {
+            reader: agenturm_roster_api::RichReader {
+                format: "fixture-rich-wrong/1",
+                default_plugin: "fixture.rich.wrong",
+                read: synthetic_wrong_worker_read,
+                companions_current: None,
+            },
+            witnessed: None,
+        };
+
+    #[test]
+    fn synthetic_rich_registration_preserves_exact_owner_and_keeps_legacy_plugins() {
+        use agenturm_roster_api::LabelRead;
+
+        let scratch = Scratch::new();
+        let mut store = Store::open_collector(scratch.0.join("history.sqlite")).unwrap();
+        let source = seed_with_worker(
+            &mut store,
+            scratch.0.join("synthetic-rich.member"),
+            "fixture.rich",
+            "fixture.rich.source",
+            "owner",
+            Some("child"),
+            "synthetic\n",
+        );
+        let page = store.query_sessions(&SessionQuery::latest(4)).unwrap();
+        let mut delivered = BTreeMap::new();
+        for group in
+            registered::collect_rich_for_test(&store, &page, vec![(&source, &RICH_FIXTURE)])
+        {
+            group.deliver(&store, &mut delivered);
+        }
+        let owner = SessionKey::new(
+            ExtensionId::parse("fixture.rich.source").unwrap(),
+            "owner",
+            Some("child".into()),
+        );
+        let context = &delivered[&owner];
+        assert_eq!(context.title.as_deref(), Some("Synthetic explicit"));
+        assert_eq!(context.inferred_title.as_deref(), Some("Synthetic opt-in"));
+        assert_eq!(context.workspace.as_deref(), Some("/work/synthetic"));
+        assert_eq!(context.agent_name.as_deref(), Some("Ada"));
+        assert_eq!(context.agent_role.as_deref(), Some("reviewer"));
+        assert_eq!(context.agent_path.as_deref(), Some("root/ada"));
+        assert_eq!(context.model_provider.as_deref(), Some("fixture-provider"));
+        assert_eq!(context.native_updated_at_unix_ns, Some(42));
+
+        // A rich reader that returns a parent/session-level key for a worker
+        // request cannot borrow delivery into the worker owner.
+        let wrong =
+            registered::collect_rich_for_test(&store, &page, vec![(&source, &WRONG_WORKER_RICH)]);
+        assert!(wrong.is_empty());
+
+        // The legacy Registration/Reader contract remains source-compatible
+        // and still works through the legacy collect entry.
+        let legacy_source = seed(
+            &mut store,
+            scratch.0.join("legacy.member"),
+            "fixture.legacy",
+            "fixture.legacy.source",
+            "legacy-owner",
+            "legacy\n",
+        );
+        use agenturm_roster_api::{Labels, Reader, Registration, SessionLabel};
+        const LEGACY: Registration = Registration {
+            reader: Reader {
+                format: "fixture-legacy/1",
+                default_plugin: "fixture.legacy",
+                read: |_| Labels::new(),
+                companions_current: None,
+            },
+            witnessed: None,
+        };
+        let legacy_page = store.query_sessions(&SessionQuery::latest(4)).unwrap();
+        let mut legacy_labels = BTreeMap::new();
+        let legacy_groups =
+            registered::collect(&store, &legacy_page, vec![(&legacy_source, &LEGACY)]);
+        for group in legacy_groups {
+            group.deliver(&store, &mut legacy_labels);
+        }
+        assert!(legacy_labels.is_empty());
+        // Direct legacy reader invocation is unchanged.
+        let cursor = store
+            .source_cursor(&legacy_source.source_id)
+            .unwrap()
+            .unwrap();
+        let mut file = fs::File::open(&legacy_source.source_root).unwrap();
+        let mut budget = 4096;
+        let labels = (LEGACY.reader.read)(LabelRead {
+            path: &legacy_source.source_root,
+            file: &mut file,
+            cursor: &cursor,
+            owners: &BTreeMap::from([("legacy-owner".to_owned(), None)]),
+            byte_budget: &mut budget,
+        });
+        assert!(labels.is_empty());
+        let _ = SessionLabel::default();
     }
 
     #[test]
@@ -1098,10 +483,7 @@ mod tests {
             }
             labels
         };
-        let key = (
-            ExtensionId::parse("fixture.billing").unwrap(),
-            "owner".into(),
-        );
+        let key = key("fixture.billing", "owner");
         assert_eq!(
             collect(&store)[&key].title.as_deref(),
             Some("Reconcile invoices")
@@ -1218,10 +600,7 @@ mod tests {
             };
             (scratch, db, store, page, authority, workspace)
         };
-        let key = (
-            ExtensionId::parse("fixture.synthetic").unwrap(),
-            "pi-session-003".to_owned(),
-        );
+        let key = key("fixture.synthetic", "pi-session-003");
 
         // Correct (session-level) owner enriches title and workspace.
         let (scratch, db, store, page, authority, workspace) = build(None, None);
@@ -1363,12 +742,12 @@ mod tests {
         };
         let loaded = load(Some(&store), &db, &page, Some(&authority));
 
-        let older = &loaded[&(ExtensionId::parse(older_source).unwrap(), "older".into())];
+        let older = &loaded[&key(&older_source, "older")];
         assert_eq!(older.title.as_deref(), Some("Retained background fix"));
         assert_eq!(older.agent_name.as_deref(), Some("Faraday"));
         assert_eq!(older.workspace.as_deref(), Some("/work/older"));
         // The index name wins only where no displayable state title exists.
-        let index = &loaded[&(ExtensionId::parse(index_source).unwrap(), "index".into())];
+        let index = &loaded[&key(&index_source, "index")];
         assert_eq!(
             index.title.as_deref(),
             Some("Renamed from the native index")
@@ -1439,7 +818,7 @@ mod tests {
             follow: Some(follow),
         };
         let loaded = load(Some(&store), &db, &page, Some(&authority));
-        let key = (ExtensionId::parse(id).unwrap(), "exact".into());
+        let key = key(&id, "exact");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[&key].title.as_deref(), Some("Retained native task"));
         assert_eq!(loaded[&key].agent_name.as_deref(), Some("Faraday"));
@@ -1511,8 +890,6 @@ mod tests {
             follow: None,
         };
         let page = store.query_sessions(&SessionQuery::latest(20)).unwrap();
-        let key =
-            |source: &str, session: &str| (ExtensionId::parse(source).unwrap(), session.to_owned());
         let exact = key("harness.codex.bound", "exact");
         let first = load(Some(&store), &db, &page, Some(&authority));
         assert_eq!(first[&exact].title.as_deref(), Some("First title"));
@@ -1524,7 +901,7 @@ mod tests {
             assert!(row.title.is_none());
             assert_eq!(row.workspace.as_deref(), Some(cwd));
         }
-        assert!(first.keys().all(|key| key.1 != "foreign"));
+        assert!(first.keys().all(|key| key.session_id != "foreign"));
 
         use std::fs::OpenOptions;
         use std::io::Write;
@@ -1564,7 +941,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn claude_first_request_is_only_an_opt_in_label_and_explicit_titles_win() {
+    fn claude_first_request_is_not_a_default_label() {
         let scratch = Scratch::new();
         let db = scratch.0.join("history.sqlite");
         let mut store = Store::open_collector(&db).unwrap();
@@ -1584,26 +961,11 @@ mod tests {
             provider_display_names: Default::default(),
         };
         let page = store.query_sessions(&SessionQuery::latest(20)).unwrap();
-        let key = (
-            ExtensionId::parse("harness.claude.inferred").unwrap(),
-            "exact".into(),
-        );
         let hidden = load(Some(&store), &db, &page, Some(&authority));
-        assert!(hidden[&key].title.is_none());
-        TEST_INFER.set(true);
-        assert_eq!(
-            inferred_prompt_title(&serde_json::json!(
-                "are there uncommitted changes in main ?"
-            ))
-            .as_deref(),
-            Some("Uncommitted changes in main")
-        );
-        let shown = load(Some(&store), &db, &page, Some(&authority));
-        assert_eq!(
-            shown[&key].title.as_deref(),
-            Some("Uncommitted changes in main")
-        );
-        TEST_INFER.set(false);
+        let context = &hidden[&key("harness.claude.inferred", "exact")];
+        assert!(context.title.is_none());
+        assert!(context.inferred_title.is_none());
+        assert!(!format!("{context:?}").contains("uncommitted"));
     }
 
     #[cfg(target_os = "linux")]
@@ -1757,10 +1119,7 @@ mod tests {
         let page = store.query_sessions(&SessionQuery::latest(20)).unwrap();
         let projected = load(Some(&store), &db, &page, Some(&authority));
         assert_eq!(projected.len(), 1);
-        let metadata = &projected[&(
-            ExtensionId::parse("harness.claude.prefixed").unwrap(),
-            "exact".into(),
-        )];
+        let metadata = &projected[&key("harness.claude.prefixed", "exact")];
         assert_eq!(metadata.title.as_deref(), Some("Explicit task title"));
         assert_eq!(metadata.workspace.as_deref(), Some("/work/verified"));
 
@@ -1822,11 +1181,7 @@ mod tests {
         };
         let page = store.query_sessions(&SessionQuery::latest(20)).unwrap();
         let projected = load(Some(&store), &db, &page, Some(&authority));
-        let title = |source: &str| {
-            projected[&(ExtensionId::parse(source).unwrap(), "exact".into())]
-                .title
-                .as_deref()
-        };
+        let title = |source: &str| projected[&key(source, "exact")].title.as_deref();
         assert_eq!(title("harness.claude.ai"), Some("Trace navigation latency"));
         assert_eq!(
             title("harness.claude.renamed"),
@@ -1889,6 +1244,595 @@ mod tests {
                 .unwrap()
                 .contains("Native title coverage is partial")
         );
+    }
+
+    fn kiro_source(
+        store: &mut Store,
+        path: PathBuf,
+        source_id: &str,
+        session: &str,
+        worker: Option<&str>,
+    ) -> AuthorizedSource {
+        let transcript = fs::read_to_string(&path).unwrap();
+        let stamp = fs::metadata(&path).unwrap();
+        let header_end = transcript
+            .as_bytes()
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(transcript.len(), |index| index + 1);
+        let header_digest = hash(&transcript.as_bytes()[..header_end]);
+        let path_hash = hash(path.to_str().unwrap().as_bytes())[..16].to_owned();
+        let checkpoint = worker.map_or_else(
+            || format!("k2:{path_hash}:0:::0::0:"),
+            |worker| format!("k2:{path_hash}:1:{worker}::0::0:"),
+        );
+        let generation =
+            hash(format!("{}:{}:{}", stamp.dev(), stamp.ino(), header_digest).as_bytes());
+        let cursor = format!(
+            "v2:{}:{}:{}:{}:{}:{}:{}",
+            stamp.dev(),
+            stamp.ino(),
+            transcript.len(),
+            hash(transcript.as_bytes()),
+            header_digest,
+            generation,
+            checkpoint,
+        );
+        let name = ExtensionId::parse(source_id).unwrap();
+        let observations = match worker {
+            Some(worker) => vec![
+                Observation {
+                    harness_id: name.clone(),
+                    event_id: "explicit-session".into(),
+                    revision: 0,
+                    identity: ObservationIdentity::session(session),
+                    observed_at_unix_ns: 1000,
+                    kind: ObservationKind::Relationship {
+                        relationship_kind: agenturm_kernel::RelationshipKind::Delegated,
+                        parent_session_id: "parent-fixture".into(),
+                    },
+                },
+                Observation {
+                    harness_id: name,
+                    event_id: "worker-lifecycle".into(),
+                    revision: 0,
+                    identity: ObservationIdentity {
+                        worker_id: Some(worker.into()),
+                        turn_id: Some("turn-fixture".into()),
+                        ..ObservationIdentity::session(session)
+                    },
+                    observed_at_unix_ns: 1001,
+                    kind: ObservationKind::Lifecycle {
+                        state: "running".into(),
+                        reason_code: None,
+                    },
+                },
+            ],
+            None => vec![Observation {
+                harness_id: name,
+                event_id: "explicit-session".into(),
+                revision: 0,
+                identity: ObservationIdentity::session(session),
+                observed_at_unix_ns: 1000,
+                kind: ObservationKind::SessionStarted,
+            }],
+        };
+        let batch =
+            ObservationBatch::from_observations(source_id, None, &cursor, &observations).unwrap();
+        store.commit_batch(&batch).unwrap();
+        AuthorizedSource {
+            source_id: source_id.into(),
+            plugin_id: "example.rust-kiro-harness".into(),
+            source_root: path,
+        }
+    }
+
+    fn opencode_source(store: &mut Store, fixture: &p003::FixtureRoot) -> AuthorizedSource {
+        let path = fixture.source_root("opencode");
+        let source_id = "harness.opencode";
+        let batch = agenturm_opencode_harness::poll(&path, source_id, "", 256, 1_048_576).unwrap();
+        let cursor = batch["cursor"].as_str().unwrap().to_owned();
+        let records = batch["records"].as_array().unwrap();
+        let name = ExtensionId::parse(source_id).unwrap();
+        let mut observations = Vec::new();
+        for session in [p003::OPENCODE_SESSION, p003::OPENCODE_UNNAMED_SESSION] {
+            let record = records
+                .iter()
+                .find(|record| {
+                    record["kind"] == "lifecycle"
+                        && record["identity"]["session_id"].as_str() == Some(session)
+                })
+                .unwrap_or_else(|| panic!("missing OpenCode lifecycle for {session}"));
+            let observed_at_unix_ns = record["time_ns"]
+                .as_u64()
+                .or_else(|| {
+                    record["time_ns"]
+                        .as_str()
+                        .and_then(|text| text.parse().ok())
+                })
+                .filter(|value| *value > 0)
+                .unwrap_or(1);
+            observations.push(Observation {
+                harness_id: name.clone(),
+                event_id: record["event_id"].as_str().unwrap().to_owned(),
+                revision: record["revision"].as_u64().unwrap() as u32,
+                identity: ObservationIdentity::session(session),
+                observed_at_unix_ns,
+                kind: ObservationKind::Lifecycle {
+                    state: "running".into(),
+                    reason_code: Some("fixture_opencode".into()),
+                },
+            });
+        }
+        let admitted =
+            ObservationBatch::from_observations(source_id, None, &cursor, &observations).unwrap();
+        store.commit_batch(&admitted).unwrap();
+        AuthorizedSource {
+            source_id: source_id.into(),
+            plugin_id: p003::OPENCODE_PLUGIN_ID.into(),
+            source_root: path,
+        }
+    }
+
+    #[test]
+    fn p003_all_five_providers_compose_through_registered_catalog_path() {
+        let fixture = p003::FixtureRoot::build();
+        let db = fixture.history_db();
+        let mut writer = Store::open_collector(&db).unwrap();
+        let workspace = fixture.workspace().to_string_lossy().into_owned();
+        let read = |provider: &str| fs::read_to_string(fixture.source_root(provider)).unwrap();
+
+        let codex = seed(
+            &mut writer,
+            fixture.source_root("codex"),
+            p003::CODEX_PLUGIN_ID,
+            "harness.codex",
+            p003::CODEX_SESSION,
+            &read("codex"),
+        );
+        let claude = seed(
+            &mut writer,
+            fixture.source_root("claude"),
+            p003::CLAUDE_PLUGIN_ID,
+            "harness.claude",
+            p003::CLAUDE_SESSION,
+            &read("claude"),
+        );
+        let pi = seed(
+            &mut writer,
+            fixture.source_root("pi"),
+            p003::PI_PLUGIN_ID,
+            "harness.pi",
+            p003::PI_SESSION,
+            &read("pi"),
+        );
+        let pi_unnamed = seed(
+            &mut writer,
+            fixture.pi_unnamed_root(),
+            p003::PI_PLUGIN_ID,
+            "harness.pi.unnamed",
+            p003::PI_UNNAMED_SESSION,
+            &fs::read_to_string(fixture.pi_unnamed_root()).unwrap(),
+        );
+        let kiro_parent = kiro_source(
+            &mut writer,
+            fixture.source_root("kiro"),
+            "harness.kiro",
+            p003::KIRO_SESSION,
+            None,
+        );
+        let kiro_worker = kiro_source(
+            &mut writer,
+            fixture.kiro_worker_root(),
+            "harness.kiro.worker",
+            p003::KIRO_WORKER,
+            Some(p003::KIRO_WORKER),
+        );
+        let opencode = opencode_source(&mut writer, &fixture);
+        let no_cwd_path = fixture.root().join("no-cwd.jsonl");
+        let no_cwd = seed(
+            &mut writer,
+            no_cwd_path,
+            p003::PI_PLUGIN_ID,
+            "harness.pi.nocwd",
+            "no-cwd",
+            "{\"type\":\"session\",\"id\":\"no-cwd\",\"sessionId\":\"no-cwd\"}\n",
+        );
+        drop(writer);
+
+        let store = Store::open_read_only(&db).unwrap();
+        let authority = SourceAuthority {
+            sources: vec![
+                codex,
+                claude,
+                pi,
+                pi_unnamed,
+                kiro_parent,
+                kiro_worker,
+                opencode,
+                no_cwd,
+            ],
+            codex_home: Some(fixture.home().join(".codex")),
+            follow: None,
+            provider_display_names: Default::default(),
+            roster_formats: Default::default(),
+        };
+        let catalog =
+            crate::load_session_catalog_with_sources(&store, &db, None, Some(&authority)).unwrap();
+        let row = |source: &str, session: &str| {
+            catalog
+                .sessions
+                .iter()
+                .find(|row| row.harness_id == source && row.session_id == session)
+                .unwrap_or_else(|| panic!("missing catalog row {source}/{session}"))
+        };
+        let codex_row = row("harness.codex", p003::CODEX_SESSION);
+        assert_eq!(codex_row.task_title.as_deref(), Some(p003::CODEX_TITLE));
+        assert_eq!(codex_row.project_path.as_deref(), Some(workspace.as_str()));
+        assert_eq!(
+            codex_row.project_origin,
+            Some(agenturm_ui::ProjectOrigin::NativeRecordedWorkspace)
+        );
+        assert_eq!(
+            codex_row
+                .native_context
+                .as_deref()
+                .and_then(|c| c.model_provider.as_deref()),
+            Some("fixture-provider")
+        );
+        let claude_row = row("harness.claude", p003::CLAUDE_SESSION);
+        assert_eq!(claude_row.task_title.as_deref(), Some(p003::CLAUDE_TITLE));
+        assert_eq!(claude_row.project_path.as_deref(), Some(workspace.as_str()));
+        assert_eq!(
+            row("harness.pi", p003::PI_SESSION).task_title.as_deref(),
+            Some(p003::PI_TITLE)
+        );
+        assert_eq!(
+            row("harness.opencode", p003::OPENCODE_SESSION)
+                .task_title
+                .as_deref(),
+            Some(p003::OPENCODE_TITLE)
+        );
+        // Unnamed rows keep their verified workspace but invent no title.
+        for (source, session) in [
+            ("harness.pi.unnamed", p003::PI_UNNAMED_SESSION),
+            ("harness.opencode", p003::OPENCODE_UNNAMED_SESSION),
+        ] {
+            let unnamed = row(source, session);
+            assert!(unnamed.task_title.is_none(), "{source}/{session}");
+            assert_eq!(unnamed.project_path.as_deref(), Some(workspace.as_str()));
+        }
+        // Kiro has no supported title/project metadata: stable identity
+        // fallback only, never an invented label or workspace.
+        for (source, session) in [
+            ("harness.kiro", p003::KIRO_SESSION),
+            ("harness.kiro.worker", p003::KIRO_WORKER),
+        ] {
+            let kiro = row(source, session);
+            assert!(kiro.task_title.is_none());
+            assert!(kiro.project_path.is_none());
+            assert!(kiro.native_context.is_none());
+        }
+        // Missing recorded cwd is absent, not the process current directory.
+        let missing = row("harness.pi.nocwd", "no-cwd");
+        assert!(missing.task_title.is_none());
+        assert!(missing.project_path.is_none());
+        assert_ne!(
+            missing.project_path.as_deref(),
+            std::env::current_dir()
+                .ok()
+                .as_deref()
+                .and_then(|path| path.to_str())
+        );
+        for entry in &catalog.sessions {
+            let rendered = format!(
+                "{:?} {:?} {:?}",
+                entry.task_title,
+                entry.project_path,
+                entry.native_context.as_deref()
+            );
+            for fixture_provider in fixture.providers() {
+                assert!(
+                    !rendered.contains(fixture_provider.sentinel),
+                    "{} leaked prompt sentinel",
+                    fixture_provider.provider
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stale_source_and_worker_conflict_never_borrow_native_labels() {
+        let fixture = p003::FixtureRoot::build();
+        let db = fixture.history_db();
+        let mut writer = Store::open_collector(&db).unwrap();
+        let workspace = fixture.workspace().to_string_lossy().into_owned();
+        let pi_source = seed(
+            &mut writer,
+            fixture.source_root("pi"),
+            p003::PI_PLUGIN_ID,
+            "harness.pi",
+            p003::PI_SESSION,
+            &fs::read_to_string(fixture.source_root("pi")).unwrap(),
+        );
+        let conflict_path = fixture.root().join("worker-borrow.jsonl");
+        let conflict_transcript = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "borrow-session",
+                "cwd": workspace,
+                "message": {"role": "user", "content": "private prompt"},
+            }),
+            serde_json::json!({
+                "type": "custom-title",
+                "sessionId": "borrow-session",
+                "customTitle": "Parent-only label",
+            })
+        );
+        let conflict_source = seed_with_worker(
+            &mut writer,
+            conflict_path,
+            p003::CLAUDE_PLUGIN_ID,
+            "harness.claude.borrow",
+            "borrow-session",
+            Some("child-worker"),
+            &conflict_transcript,
+        );
+        drop(writer);
+        let store = Store::open_read_only(&db).unwrap();
+        let authority = SourceAuthority {
+            sources: vec![pi_source, conflict_source],
+            codex_home: None,
+            follow: None,
+            provider_display_names: Default::default(),
+            roster_formats: Default::default(),
+        };
+        let first =
+            crate::load_session_catalog_with_sources(&store, &db, None, Some(&authority)).unwrap();
+        let pi_row = first
+            .sessions
+            .iter()
+            .find(|row| row.harness_id == "harness.pi")
+            .unwrap();
+        assert_eq!(pi_row.task_title.as_deref(), Some(p003::PI_TITLE));
+        let worker_row = first
+            .sessions
+            .iter()
+            .find(|row| row.harness_id == "harness.claude.borrow")
+            .unwrap();
+        assert_eq!(worker_row.worker_id.as_deref(), Some("child-worker"));
+        assert!(worker_row.task_title.is_none());
+        assert!(worker_row.project_path.is_none());
+        assert!(worker_row.native_context.is_none());
+
+        // Same-length committed source mutation invalidates native context on
+        // the next read while unrelated rows remain labeled.
+        let path = fixture.source_root("pi");
+        let original = fs::read(&path).unwrap();
+        let needle = p003::PI_TITLE.as_bytes();
+        let at = original
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .unwrap();
+        let mut mutated = original.clone();
+        mutated[at + needle.len() - 1] = b'!';
+        assert_eq!(mutated.len(), original.len());
+        fs::write(&path, mutated).unwrap();
+        let second =
+            crate::load_session_catalog_with_sources(&store, &db, None, Some(&authority)).unwrap();
+        let mutated_row = second
+            .sessions
+            .iter()
+            .find(|row| row.harness_id == "harness.pi")
+            .unwrap();
+        assert!(mutated_row.task_title.is_none());
+        assert!(mutated_row.project_path.is_none());
+        assert!(
+            second
+                .sessions
+                .iter()
+                .find(|row| row.harness_id == "harness.claude.borrow")
+                .unwrap()
+                .task_title
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn conflicting_saved_workspace_falls_back_to_native_and_operator_title_wins() {
+        let fixture = p003::FixtureRoot::build();
+        let db = fixture.history_db();
+        let mut writer = Store::open_collector(&db).unwrap();
+        let pi_source = seed(
+            &mut writer,
+            fixture.source_root("pi"),
+            p003::PI_PLUGIN_ID,
+            "harness.pi",
+            p003::PI_SESSION,
+            &fs::read_to_string(fixture.source_root("pi")).unwrap(),
+        );
+        drop(writer);
+        let snapshot = {
+            let store = Store::open_read_only(&db).unwrap();
+            store
+                .query_sessions(&SessionQuery::latest(10))
+                .unwrap()
+                .snapshot_id
+        };
+        let ledger = WorkspaceLedger::open(&db).unwrap();
+        let anchor = WorkspaceAnchor {
+            harness_id: ExtensionId::parse("harness.pi").unwrap(),
+            session_id: p003::PI_SESSION.into(),
+            worker_id: None,
+            turn_id: None,
+        };
+        let save = |root: &str| {
+            let task = ledger
+                .create_task(Some(&anchor), "Operator title", "private note")
+                .unwrap();
+            assert!(
+                ledger
+                    .save_task_workspace_snapshot(
+                        task.id,
+                        &WorkspaceGitSnapshot {
+                            repository_root: root.into(),
+                            branch: None,
+                            head_commit: None,
+                            staged_changes: 0,
+                            unstaged_changes: 0,
+                            untracked_files: 0,
+                            captured_at_unix_ns: 1,
+                        },
+                    )
+                    .unwrap()
+            );
+        };
+        save("/work/conflict-one");
+        save("/work/conflict-two");
+        let store = Store::open_read_only(&db).unwrap();
+        let authority = SourceAuthority {
+            sources: vec![pi_source],
+            codex_home: None,
+            follow: None,
+            provider_display_names: Default::default(),
+            roster_formats: Default::default(),
+        };
+        let catalog =
+            crate::load_session_catalog_with_sources(&store, &db, None, Some(&authority)).unwrap();
+        let row = catalog
+            .sessions
+            .iter()
+            .find(|row| row.harness_id == "harness.pi")
+            .unwrap();
+        // Operator task titles remain session-scoped and unambiguous; the
+        // conflicting saved workspace yields to the verified native cwd.
+        assert_eq!(row.task_title.as_deref(), Some("Operator title"));
+        assert_eq!(
+            row.project_path.as_deref(),
+            Some(fixture.workspace().to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            row.project_origin,
+            Some(agenturm_ui::ProjectOrigin::NativeRecordedWorkspace)
+        );
+        let _ = snapshot;
+    }
+
+    #[test]
+    fn codex_page_projection_revalidates_source_state_and_index_at_delivery() {
+        let fixture = p003::FixtureRoot::build();
+        let db = fixture.history_db();
+        let mut writer = Store::open_collector(&db).unwrap();
+        let source = seed(
+            &mut writer,
+            fixture.source_root("codex"),
+            p003::CODEX_PLUGIN_ID,
+            "harness.codex",
+            p003::CODEX_SESSION,
+            &fs::read_to_string(fixture.source_root("codex")).unwrap(),
+        );
+        drop(writer);
+        let store = Store::open_read_only(&db).unwrap();
+        let page = store.query_sessions(&SessionQuery::latest(10)).unwrap();
+        let authority = SourceAuthority {
+            sources: vec![source.clone()],
+            codex_home: Some(fixture.home().join(".codex")),
+            follow: None,
+            provider_display_names: Default::default(),
+            roster_formats: Default::default(),
+        };
+        let owner = SessionKey::new(
+            ExtensionId::parse("harness.codex").unwrap(),
+            p003::CODEX_SESSION,
+            None,
+        );
+        let collect = |store: &Store| {
+            let (groups, pages) = registered::collect_contexts(
+                store,
+                &page,
+                &authority,
+                std::slice::from_ref(&source),
+            );
+            assert!(groups.is_empty());
+            (pages, owner.clone())
+        };
+        let deliver = |pages: Vec<Box<dyn registered::PageRevalidator>>,
+                       store: &Store|
+         -> BTreeMap<SessionKey, NativeContext> {
+            let mut out = BTreeMap::new();
+            for page in pages {
+                page.deliver(store, &mut out);
+            }
+            out
+        };
+
+        // Index-only title: remove state title/name before collection, then
+        // mutate the index before delivery. State/header stay verified while
+        // the stale index rename is withheld.
+        {
+            let state =
+                rusqlite::Connection::open(fixture.home().join(".codex/state_5.sqlite")).unwrap();
+            state
+                .execute("UPDATE threads SET name=NULL, title=NULL", [])
+                .unwrap();
+        }
+        let store = Store::open_read_only(&db).unwrap();
+        let (pages, owner_key) = collect(&store);
+        let delivered = deliver(pages, &store);
+        assert_eq!(
+            delivered[&owner_key].title.as_deref(),
+            Some("Codex index title")
+        );
+        let (pages, owner_key) = collect(&store);
+        let index_path = fixture.home().join(".codex/session_index.jsonl");
+        let mut index = fs::OpenOptions::new()
+            .append(true)
+            .open(&index_path)
+            .unwrap();
+        use std::io::Write as _;
+        index
+            .write_all(
+                b"{\"id\":\"shared-session-003\",\"thread_name\":\"Mutated index\",\"updated_at\":\"2026-11-21T00:00:00Z\"}\n",
+            )
+            .unwrap();
+        drop(index);
+        let delivered = deliver(pages, &store);
+        let context = &delivered[&owner_key];
+        assert!(context.title.is_none(), "stale index title must be dropped");
+        assert_eq!(
+            context.workspace.as_deref(),
+            Some(fixture.workspace().to_string_lossy().as_ref())
+        );
+
+        // State mutation before delivery invalidates the state proof while
+        // the verified header workspace remains available.
+        let (pages, owner_key) = collect(&store);
+        let state =
+            rusqlite::Connection::open(fixture.home().join(".codex/state_5.sqlite")).unwrap();
+        state
+            .execute(
+                "UPDATE threads SET name='Stale state title', title=NULL, cwd='/work/stale'",
+                [],
+            )
+            .unwrap();
+        drop(state);
+        let delivered = deliver(pages, &store);
+        let context = &delivered[&owner_key];
+        assert_ne!(context.title.as_deref(), Some("Stale state title"));
+        assert_eq!(
+            context.workspace.as_deref(),
+            Some(fixture.workspace().to_string_lossy().as_ref())
+        );
+
+        // Source replacement before delivery refuses the exact header proof.
+        let source_path = fixture.source_root("codex");
+        let bytes = fs::read(&source_path).unwrap();
+        let (pages, owner_key) = collect(&store);
+        fs::rename(&source_path, fixture.root().join("codex-old.jsonl")).unwrap();
+        fs::write(&source_path, bytes).unwrap();
+        let delivered = deliver(pages, &store);
+        assert!(!delivered.contains_key(&owner_key));
     }
 
     #[test]

@@ -4,15 +4,56 @@ use agenturm_store::Store;
 use std::{
     fs,
     io::ErrorKind,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
 
 const METADATA_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DatabaseStamp {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    length: u64,
+    modified: Option<SystemTime>,
+}
+
+pub(super) fn database_stamp(path: &Path) -> Option<DatabaseStamp> {
+    DatabaseStamp::read(path)
+}
+
+impl DatabaseStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        Some(Self {
+            #[cfg(unix)]
+            device: {
+                use std::os::unix::fs::MetadataExt;
+                metadata.dev()
+            },
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt;
+                metadata.ino()
+            },
+            length: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Revision {
     history: i64,
+    history_identity: Option<String>,
+    incarnation: Option<agenturm_kernel::ReadIncarnation>,
+    database: Option<DatabaseStamp>,
+    source_config: Option<DatabaseStamp>,
     sidecars: [Option<(SystemTime, u64)>; 4],
     local_day: std::ops::Range<u64>,
     notice: Option<String>,
@@ -21,6 +62,13 @@ pub(super) struct Revision {
 impl Revision {
     pub(super) fn read(store: &Store, db: &Path, notice: Option<String>) -> Option<Self> {
         let history = store.data_version().ok()?;
+        let history_identity = store.history_identity().ok();
+        let incarnation = store.read_incarnation().ok().flatten();
+        let database = DatabaseStamp::read(db);
+        let source_config = std::env::var_os("AGENTURM_CONTENT_CONFIG")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| db.with_file_name("sources.json"));
+        let source_config = DatabaseStamp::read(&source_config);
         // SQLite's change counter is scoped to the history DB. The roster
         // also reflects edits and acknowledgments written to separate stores.
         let suffixes = [
@@ -41,6 +89,10 @@ impl Revision {
         }
         Some(Self {
             history,
+            history_identity,
+            incarnation,
+            database,
+            source_config,
             sidecars,
             local_day: super::local_day::current(),
             notice,
@@ -59,7 +111,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn probes_detect_sidecar_changes_and_aged_metadata() {
+    fn probes_detect_sidecar_changes_database_replacement_and_aged_metadata() {
         let scratch = std::env::temp_dir().join(format!(
             "agenturm-roster-revision-{}-{:?}",
             std::process::id(),
@@ -85,6 +137,21 @@ mod tests {
         assert!(!unchanged(&stale, read(None).as_ref()));
         fs::write(scratch.join("history.sqlite.reviews.sqlite"), "updated").unwrap();
         assert!(!unchanged(&last, read(None).as_ref()));
+        if std::env::var_os("AGENTURM_CONTENT_CONFIG").is_none() {
+            fs::write(scratch.join("sources.json"), "{}\n").unwrap();
+            assert!(
+                !unchanged(&last, read(None).as_ref()),
+                "configured source scope changes must invalidate cached enrichment"
+            );
+        }
+
+        let replacement = scratch.join("replacement.sqlite");
+        fs::copy(&db, &replacement).unwrap();
+        fs::rename(&replacement, &db).unwrap();
+        assert!(
+            !unchanged(&last, read(None).as_ref()),
+            "replaced history file must invalidate the cached roster"
+        );
         drop(reader);
         drop(writer);
         fs::remove_dir_all(scratch).unwrap();
