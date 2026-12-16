@@ -1448,6 +1448,80 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
+    #[test]
+    fn resume_reauthorizes_and_coalesces_stale_hints_into_one_rescan() {
+        let scratch = Scratch::new("resume");
+        let root = scratch.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let config = WatchConfig {
+            coalesce: Duration::from_millis(10),
+            fallback_interval: Duration::from_secs(3_600),
+            force_fallback: true,
+        };
+        let (watch, events) = CollectorWatch::fake(std::slice::from_ref(&root), config);
+        let base = Instant::now();
+        for index in 0..1_000u64 {
+            events.send_at(
+                FakeWatchEvent::Changed(root.join(format!("file-{index}.jsonl"))),
+                base,
+            );
+        }
+        events.send_at(FakeWatchEvent::PermissionLost, base);
+        assert_eq!(watch.status().pending_dirty_roots, 1);
+
+        // Repeated resume calls coalesce stale hints and missed fallback ticks
+        // into one bounded reconciliation with a fresh fallback deadline.
+        watch.resume();
+        watch.resume();
+        assert!(watch.due(base));
+        let action = watch
+            .take_due(base)
+            .expect("resume should request one reconciliation");
+        assert!(action.rescan_required);
+        assert_eq!(action.dirty_roots, 1);
+        assert!(!action.fallback_due);
+        assert!(
+            watch.take_due(base).is_none(),
+            "missed ticks must coalesce into one rescan"
+        );
+        assert!(!watch.due(base));
+        assert_eq!(watch.status().pending_dirty_roots, 0);
+        assert!(!watch.status().rescan_required);
+        assert!(watch.next_deadline(base) > base);
+
+        let file = root.join("next.jsonl");
+        fs::write(&file, "1").unwrap();
+        events.send_at(
+            FakeWatchEvent::Changed(file),
+            base + Duration::from_millis(1),
+        );
+        let action = watch
+            .take_due(base + Duration::from_millis(20))
+            .expect("post-resume change should coalesce");
+        assert_eq!(action.dirty_roots, 1);
+        assert!(!action.rescan_required);
+
+        let missing = scratch.path().join("gone/root");
+        fs::create_dir_all(missing.parent().unwrap()).unwrap();
+        fs::remove_dir_all(missing.parent().unwrap()).unwrap();
+        let (unwatchable, _events) = CollectorWatch::fake(
+            std::slice::from_ref(&missing),
+            WatchConfig {
+                coalesce: Duration::ZERO,
+                fallback_interval: Duration::from_secs(3_600),
+                force_fallback: false,
+            },
+        );
+        unwatchable.resume();
+        let status = unwatchable.status();
+        assert!(status.unwatchable);
+        assert!(status.fallback_only);
+        let action = unwatchable
+            .take_due(Instant::now())
+            .expect("unwatchable resume stays on bounded fallback");
+        assert!(action.rescan_required);
+    }
+
     const SYNTHETIC_SOURCE: &str = r#"#!/usr/bin/env python3
 import json
 import os
