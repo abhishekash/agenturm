@@ -1,34 +1,33 @@
 //! Read-only selected Codex metadata and shared Unix file-identity checks.
 //!
-//! The Codex SQL reader remains Linux-only until D-008 qualifies it on Darwin.
-//! The generic snapshot guard and descriptor-relative regular-file primitives
-//! are available on both Linux and macOS for prompt and roster readers.
+//! The Codex SQL reader, generic snapshot guard, and descriptor-relative
+//! regular-file primitives are available on Linux and macOS.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix::fs::{Mode, OFlags, open, openat};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs::{File, Metadata};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::fs::MetadataExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::{Component, Path};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_FIELD_BYTES: usize = 4096;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_THREADS: usize = 256;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_COLUMNS: usize = 128;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Default)]
 pub struct CodexThreadMetadata {
     pub rollout_path: Option<String>,
@@ -44,7 +43,7 @@ pub struct CodexThreadMetadata {
 
 /// Returns selected columns only. SQLite is denied writable file and
 /// shared-memory handles. An unavailable WAL read mark is a normal failure.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn read_codex_thread_metadata(
     path: &Path,
     sessions: &BTreeSet<String>,
@@ -338,46 +337,314 @@ impl super::Store {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let prefix = std::env::temp_dir().join(format!(
+                "agenturm-codex-native-context-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&prefix).unwrap();
+            // Darwin's `/var` temp alias is a symlink to `/private/var`.
+            // Resolve this trusted test root before SQLite's NOFOLLOW open;
+            // keep any deliberately linked database member below it intact.
+            let prefix = prefix.canonicalize().unwrap();
+            Self(prefix)
+        }
+
+        fn snapshot(&self) -> BTreeMap<OsString, Vec<u8>> {
+            fs::read_dir(&self.0)
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    (
+                        path.file_name().unwrap().to_owned(),
+                        fs::read(path).unwrap(),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn create_threads(path: &Path, schema: &str, rows: &str) -> Connection {
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute_batch(&format!("{schema}; {rows}"))
+            .unwrap();
+        connection
+    }
+
+    #[test]
+    fn reads_requested_metadata_from_old_and_new_schemas() {
+        let scratch = Scratch::new();
+        let old_path = scratch.0.join("old.sqlite");
+        let _old = create_threads(
+            &old_path,
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT,
+                first_user_message TEXT, cwd TEXT, updated_at INTEGER
+            )",
+            "INSERT INTO threads VALUES
+                ('old', '/rollouts/old.jsonl', 'Old title', 'different prompt',
+                 '/work/old', 1234),
+                ('not-requested', '/rollouts/private.jsonl', 'Private', 'Private prompt',
+                 '/private', 5678)",
+        );
+        let old = read_codex_thread_metadata(&old_path, &["old".to_owned()].into()).unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!(
+            old["old"].rollout_path.as_deref(),
+            Some("/rollouts/old.jsonl")
+        );
+        assert_eq!(old["old"].title.as_deref(), Some("Old title"));
+        assert_eq!(old["old"].cwd.as_deref(), Some("/work/old"));
+        assert_eq!(old["old"].updated_at_ms, Some(1_234_000));
+        assert!(old["old"].name.is_none());
+        assert!(old["old"].model_provider.is_none());
+
+        let new_path = scratch.0.join("state #5?metadata.sqlite");
+        let _new = create_threads(
+            &new_path,
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, name TEXT, cwd TEXT,
+                agent_nickname TEXT, agent_role TEXT, agent_path TEXT, model_provider TEXT,
+                updated_at_ms INTEGER, updated_at INTEGER, first_user_message TEXT
+            )",
+            "INSERT INTO threads VALUES
+                ('exact', '/rollouts/exact.jsonl', 'Session title', 'Session name',
+                 '/work/project', 'Worker A', 'Backend', 'root/a', 'local', 2000, 99,
+                 'private body'),
+                ('prompt-title', '/rollouts/prompt.jsonl', 'What is my secret?',
+                 'Custom session name', '/work/private', NULL, NULL, NULL, NULL, 3000, 3,
+                 'What is my secret? and more private text'),
+                ('unrelated', '/rollouts/unrelated.jsonl', 'Unrelated', NULL, NULL,
+                 NULL, NULL, NULL, NULL, 4000, 4, 'unrelated prompt')",
+        );
+        let requested = ["exact".to_owned(), "prompt-title".to_owned()].into();
+        let before = scratch.snapshot();
+        let new = read_codex_thread_metadata(&new_path, &requested).unwrap();
+        assert_eq!(new.len(), 2);
+        assert!(!new.contains_key("unrelated"));
+        assert_eq!(new["exact"].title.as_deref(), Some("Session title"));
+        assert_eq!(new["exact"].name.as_deref(), Some("Session name"));
+        assert_eq!(new["exact"].cwd.as_deref(), Some("/work/project"));
+        assert_eq!(new["exact"].agent_nickname.as_deref(), Some("Worker A"));
+        assert_eq!(new["exact"].agent_role.as_deref(), Some("Backend"));
+        assert_eq!(new["exact"].agent_path.as_deref(), Some("root/a"));
+        assert_eq!(new["exact"].model_provider.as_deref(), Some("local"));
+        assert_eq!(new["exact"].updated_at_ms, Some(2000));
+        assert!(new["prompt-title"].title.is_none());
+        assert_eq!(
+            new["prompt-title"].name.as_deref(),
+            Some("Custom session name")
+        );
+        assert_eq!(scratch.snapshot(), before);
+    }
+
+    #[test]
+    fn suppresses_missing_optional_fields_and_oversized_values() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("optional.sqlite");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE threads (
+                    id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, name TEXT,
+                    updated_at_ms TEXT
+                )",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO threads VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    "large",
+                    "/rollouts/large.jsonl",
+                    "ordinary title",
+                    "x".repeat(MAX_FIELD_BYTES + 1),
+                    "not-a-timestamp"
+                ],
+            )
+            .unwrap();
+        drop(connection);
+
+        let result = read_codex_thread_metadata(&path, &["large".to_owned()].into()).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result["large"].title, None);
+        assert_eq!(result["large"].name, None);
+        assert_eq!(result["large"].cwd, None);
+        assert_eq!(result["large"].updated_at_ms, None);
+    }
+
+    #[test]
+    fn rejects_unsupported_thread_schemas_and_excessive_columns() {
+        let scratch = Scratch::new();
+        for (name, schema) in [
+            (
+                "no-rollout.sqlite",
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT)",
+            ),
+            (
+                "unindexed.sqlite",
+                "CREATE TABLE threads (id TEXT, rollout_path TEXT)",
+            ),
+            (
+                "view.sqlite",
+                "CREATE VIEW threads AS SELECT 'id' AS id, 'path' AS rollout_path",
+            ),
+        ] {
+            let path = scratch.0.join(name);
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(schema)
+                .unwrap();
+            assert!(
+                read_codex_thread_metadata(&path, &["requested".to_owned()].into())
+                    .unwrap()
+                    .is_empty(),
+                "accepted unsupported schema {name}"
+            );
+        }
+
+        let path = scratch.0.join("too-many-columns.sqlite");
+        let columns = (0..MAX_COLUMNS)
+            .map(|index| format!(", extra_{index} TEXT"))
+            .collect::<String>();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT{columns})"
+            ))
+            .unwrap();
+        assert!(
+            read_codex_thread_metadata(&path, &["requested".to_owned()].into())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn refuses_more_than_the_requested_thread_limit() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("threads.sqlite");
+        let _db = create_threads(
+            &path,
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)",
+            "",
+        );
+        let sessions = (0..=MAX_THREADS)
+            .map(|index| format!("session-{index}"))
+            .collect();
+        assert!(read_codex_thread_metadata(&path, &sessions).is_err());
+    }
+
+    #[test]
+    fn read_only_reads_do_not_create_sidecars_or_change_directory_entries() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("state_5.sqlite");
+        let db = create_threads(
+            &path,
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, first_user_message TEXT
+            )",
+            "INSERT INTO threads VALUES
+                ('requested', '/rollouts/requested.jsonl', 'Title', 'not the title')",
+        );
+        drop(db);
+        fs::set_permissions(&path, Permissions::from_mode(0o444)).unwrap();
+
+        let before = scratch.snapshot();
+        let result = read_codex_thread_metadata(&path, &["requested".to_owned()].into()).unwrap();
+        assert_eq!(result["requested"].title.as_deref(), Some("Title"));
+        assert_eq!(scratch.snapshot(), before);
+        assert_eq!(before.len(), 1, "fixture should start without sidecars");
+
+        assert!(read_codex_thread_metadata(&scratch.0, &BTreeSet::new()).is_err());
+        assert_eq!(scratch.snapshot(), before);
+    }
+
+    #[test]
+    fn refuses_linked_database_paths_without_touching_the_target() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = Scratch::new();
+        let target = scratch.0.join("state_5.sqlite");
+        let db = create_threads(
+            &target,
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)",
+            "INSERT INTO threads VALUES ('requested', '/rollouts/requested.jsonl')",
+        );
+        drop(db);
+        let linked = scratch.0.join("linked.sqlite");
+        symlink(&target, &linked).unwrap();
+
+        let before = scratch.snapshot();
+        assert!(read_codex_thread_metadata(&linked, &["requested".to_owned()].into()).is_err());
+        assert_eq!(scratch.snapshot(), before);
+    }
+
+    #[test]
+    fn a_busy_database_fails_promptly_without_mutating_its_files() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("busy.sqlite");
+        let writer = create_threads(
+            &path,
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)",
+            "INSERT INTO threads VALUES ('requested', '/rollouts/requested.jsonl')",
+        );
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+        let before = scratch.snapshot();
+        let started = Instant::now();
+        let result = read_codex_thread_metadata(&path, &["requested".to_owned()].into());
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(scratch.snapshot(), before);
+        writer.execute_batch("ROLLBACK").unwrap();
+    }
 
     #[test]
     fn selected_codex_metadata_reads_current_wal_without_writing_native_files() {
-        let prefix = std::env::temp_dir().join(format!(
-            "agenturm-codex-native-context-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&prefix).unwrap();
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                fs::remove_dir_all(&self.0).unwrap();
-            }
-        }
-        let scratch = Scratch(prefix);
-        let path = scratch.0.join("state #5.sqlite");
+        let scratch = Scratch::new();
+        let path = scratch.0.join("state #5?metadata.sqlite");
         let writer = Connection::open(&path).unwrap();
-        writer.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
-             CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT,
-               name TEXT, cwd TEXT, agent_nickname TEXT, agent_role TEXT, agent_path TEXT,
-               model_provider TEXT, updated_at_ms INTEGER, first_user_message TEXT);
-             INSERT INTO threads VALUES ('exact', '/native/sessions/known.jsonl', 'native title',
-               NULL, '/work/project', 'Worker A', 'Backend', 'root/a', 'local', 1000, 'private body');
-             INSERT INTO threads VALUES ('unlinked', '/other/session.jsonl', 'Unlinked title',
-               NULL, NULL, NULL, NULL, NULL, NULL, 1000, 'other body');
-             UPDATE threads SET name='Renamed session', updated_at_ms=2000 WHERE id='exact';
-             INSERT INTO threads VALUES ('raw-title', '/native/sessions/raw-title.jsonl',
-               'A private initial query', NULL, NULL, NULL, NULL, NULL, NULL, 1000,
-               'A private initial query with more text');"
-        ).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT,
+                   name TEXT, cwd TEXT, agent_nickname TEXT, agent_role TEXT, agent_path TEXT,
+                   model_provider TEXT, updated_at_ms INTEGER, first_user_message TEXT);
+                 INSERT INTO threads VALUES ('exact', '/native/sessions/known.jsonl', 'native title',
+                   NULL, '/work/project', 'Worker A', 'Backend', 'root/a', 'local', 1000, 'private body');
+                 INSERT INTO threads VALUES ('unlinked', '/other/session.jsonl', 'Unlinked Title',
+                   NULL, NULL, NULL, NULL, NULL, NULL, 1000, 'other body');
+                 UPDATE threads SET name='Renamed session', updated_at_ms=2000 WHERE id='exact';
+                 INSERT INTO threads VALUES ('raw-title', '/native/sessions/raw-title.jsonl',
+                   'A private initial query', NULL, NULL, NULL, NULL, NULL, NULL, 1000,
+                   'A private initial query with more text');",
+            )
+            .unwrap();
         // A current native read mark is available in the existing SHM.
         let reader = writer.unchecked_transaction().unwrap();
         let _: String = reader
@@ -385,13 +652,13 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        let paths = [
-            path.clone(),
-            scratch.0.join("state #5.sqlite-wal"),
-            scratch.0.join("state #5.sqlite-shm"),
-        ];
-        let bytes = || paths.each_ref().map(|path| fs::read(path).unwrap());
-        let original = bytes();
+        let before = scratch.snapshot();
+        assert!(
+            before.contains_key(&OsString::from("state #5?metadata.sqlite-wal"))
+                && before.contains_key(&OsString::from("state #5?metadata.sqlite-shm")),
+            "fixture must have an active WAL and shared-memory file"
+        );
+
         let projected =
             read_codex_thread_metadata(&path, &["exact".to_owned(), "raw-title".to_owned()].into())
                 .unwrap();
@@ -401,10 +668,7 @@ mod tests {
         assert_eq!(row.name.as_deref(), Some("Renamed session"));
         assert_eq!(row.agent_role.as_deref(), Some("Backend"));
         assert_eq!(row.updated_at_ms, Some(2000));
-        assert!(
-            bytes() == original,
-            "native SQLite files changed while checking metadata"
-        );
+        assert_eq!(scratch.snapshot(), before);
         assert!(
             reader
                 .query_row("SELECT count(*) FROM threads", [], |row| row
