@@ -40,6 +40,25 @@ jobs:
             tail -n 18 "$log"
             grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
           }
+          # Two integration targets are explicitly Linux-only (#![cfg(target_os = "linux")]).
+          # On Darwin they still compile/link, but legitimately run zero tests.
+          run_linux_only() {
+            label="$1"
+            source_file="$2"
+            shift 2
+            if ! grep -qx '#!\[cfg(target_os = "linux")\]' "$source_file"; then
+              echo "$label is missing its Linux-only platform gate"
+              return 1
+            fi
+            log="$RUNNER_TEMP/$label.log"
+            if ! cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            tail -n 18 "$log"
+            grep -Eq 'running 0 tests' "$log"
+            grep -Eq 'test result: ok\. 0 passed; 0 failed; 0 ignored' "$log"
+          }
           SH
       - name: Darwin workspace all-targets
         run: cargo check --workspace --locked --all-targets --target aarch64-apple-darwin
@@ -56,7 +75,7 @@ jobs:
           source "$RUNNER_TEMP/run_checked.sh"
           run_checked lease-process -p agenturm-storage-lease --test process
           run_checked store-lib -p agenturm-store --lib
-          run_checked persistent-collection -p agenturm-app --test persistent_collection
+          run_linux_only persistent-collection crates/applications/agenturm-app/tests/persistent_collection.rs -p agenturm-app --test persistent_collection
       - name: D-018 Git project context
         shell: bash
         run: |
@@ -85,7 +104,7 @@ jobs:
           source "$RUNNER_TEMP/run_checked.sh"
           run_checked d021-watch-lib -p agenturm-app --lib local_collector_watch
           run_checked d021-change-watch -p agenturm-app --lib history_change_watch
-          run_checked d021-span-follow -p agenturm-app --test span_jsonl_follow
+          run_linux_only d021-span-follow crates/applications/agenturm-app/tests/span_jsonl_follow.rs -p agenturm-app --test span_jsonl_follow
       - name: D-025 clipboard copy
         shell: bash
         run: |
