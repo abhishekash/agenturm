@@ -1,5 +1,6 @@
 //! Content-free facts from one configured Kiro messages or sub-execution file.
 //! Kiro JSONL has no session header: identity comes from its bounded path shape.
+//! Supported rows carry no explicit session title or recorded project/cwd.
 
 use agenturm_protocol::native_review::{NativeRequest, NativeRequestKind, NativeRequestState};
 use agenturm_protocol::observation::NANOCREDITS_PER_CREDIT;
@@ -9,21 +10,10 @@ use std::error::Error;
 use std::path::Path;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+use crate::identity::{identifier, invalid, path_identity};
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const MAX_CHECKPOINT: usize = 524;
-
-fn invalid(message: &'static str) -> Box<dyn Error> {
-    message.into()
-}
-
-fn identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 80
-        && value.as_bytes()[0].is_ascii_alphanumeric()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Context {
@@ -39,48 +29,8 @@ pub(crate) struct Context {
     worker_started: bool,
 }
 
-fn path_identity(path: &Path) -> Result<(String, String, String)> {
-    if !path.is_absolute() {
-        return Err(invalid("Kiro source path must be absolute"));
-    }
-    let name = path
-        .file_name()
-        .and_then(|part| part.to_str())
-        .ok_or("invalid Kiro path")?;
-    let parent = path.parent().ok_or("invalid Kiro path")?;
-    let (session_dir, worker) = if name == "messages.jsonl" {
-        (parent, String::new())
-    } else if parent.file_name().and_then(|part| part.to_str()) == Some("sub-executions")
-        && path.extension().and_then(|part| part.to_str()) == Some("jsonl")
-    {
-        let worker = path
-            .file_stem()
-            .and_then(|part| part.to_str())
-            .ok_or("invalid Kiro worker")?;
-        (
-            parent.parent().ok_or("invalid Kiro session path")?,
-            worker.to_owned(),
-        )
-    } else {
-        return Err(invalid("unsupported Kiro source path"));
-    };
-    let session = session_dir
-        .file_name()
-        .and_then(|part| part.to_str())
-        .ok_or("invalid Kiro session")?;
-    if !session.starts_with("sess_")
-        || !identifier(session)
-        || (!worker.is_empty() && !identifier(&worker))
-    {
-        return Err(invalid("invalid Kiro path identity"));
-    }
-    let rendered = path.to_str().ok_or("Kiro source path must be UTF-8")?;
-    let digest = format!("{:x}", Sha256::digest(rendered.as_bytes()));
-    Ok((session.to_owned(), worker, digest[..16].to_owned()))
-}
-
 pub(crate) fn initial_context(path: &Path, raw: &[u8]) -> Result<Context> {
-    let (session, worker, path_hash) = path_identity(path)?;
+    let identity = path_identity(path)?;
     let first: Value = serde_json::from_slice(raw)?;
     if first
         .get("payload")
@@ -90,17 +40,13 @@ pub(crate) fn initial_context(path: &Path, raw: &[u8]) -> Result<Context> {
     {
         return Err(invalid("Kiro first line lacks payload type"));
     }
-    let native = if worker.is_empty() {
-        session.clone()
-    } else {
-        worker.clone()
-    };
+    let turn_open = !identity.worker_id.is_empty();
     Ok(Context {
-        session_id: native,
-        worker_id: worker.clone(),
-        path_hash,
-        turn_id: worker.clone(),
-        turn_open: !worker.is_empty(),
+        session_id: identity.session_id,
+        worker_id: identity.worker_id.clone(),
+        path_hash: identity.path_hash,
+        turn_id: identity.worker_id,
+        turn_open,
         queued_id: String::new(),
         queued_stamp: "0".to_owned(),
         pending_interactions: Vec::new(),
@@ -976,6 +922,39 @@ mod tests {
             !serde_json::to_string(&facts)
                 .unwrap()
                 .contains("display error text")
+        );
+    }
+
+    #[test]
+    fn metadata_like_fields_and_control_text_never_project_titles_or_workspace() {
+        let first = row("u1", 0, json!({"type":"user"}));
+        let context = initial_context(Path::new("/x/sess_one/messages.jsonl"), &first).unwrap();
+        let metadata = row(
+            "metadata",
+            1,
+            json!({
+                "type":"session_metadata",
+                "key":"title",
+                "title":"Unverified Kiro title",
+                "cwd":"/unverified/project",
+            }),
+        );
+        let (facts, next) = translate_line(&metadata, &context, "generation", 1).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0]["kind"], "diagnostic");
+        assert_eq!(facts[0]["payload"]["code"], "unsupported_kiro_row");
+        assert_eq!(next.session_id, "sess_one");
+        assert!(next.worker_id.is_empty());
+        let encoded = serde_json::to_string(&facts).unwrap();
+        assert!(!encoded.contains("Unverified Kiro title"));
+        assert!(!encoded.contains("/unverified/project"));
+        assert!(initial_context(Path::new("/x/sess_bad\n/messages.jsonl"), &first).is_err());
+        assert!(
+            initial_context(
+                Path::new("/x/sess_one/sub-executions/bad worker.jsonl"),
+                &first
+            )
+            .is_err()
         );
     }
 
