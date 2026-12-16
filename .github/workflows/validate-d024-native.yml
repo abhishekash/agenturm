@@ -1,0 +1,73 @@
+name: D-024 macOS native host qualification
+
+on:
+  push:
+    branches: [ci/d024-native-c70c1711]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          [[ $(git diff --name-only c70c17117d0bff4fb2e56423ff901badd1d200ab HEAD) == '.github/workflows/validate-d024-native.yml' ]]
+          git merge-base --is-ancestor c70c17117d0bff4fb2e56423ff901badd1d200ab HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: D-024 native host metrics suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_suite() {
+            local label=$1
+            shift
+            local log="$RUNNER_TEMP/$label.log"
+            if ! CARGO_BUILD_JOBS=1 cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            cat "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          run_suite d024-host-cli -p agenturm-app --lib host_cli
+          run_suite d024-cockpit-host -p agenturm-app --lib cockpit_host
+          run_suite d024-protocol-host -p agenturm-protocol --lib host
+          run_suite d024-store-inventory -p agenturm-store --lib host_inventory
+      - name: D-024 native clippy
+        run: CARGO_BUILD_JOBS=1 cargo clippy --locked -p agenturm-app -p agenturm-protocol --all-targets -- -D warnings
+      - name: D-024 disposable host record and history sample
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_BUILD_JOBS=1 cargo build --locked --bin agenturm
+          bin="$GITHUB_WORKSPACE/target/debug/agenturm"
+          db="$RUNNER_TEMP/d024-host-history.sqlite"
+          "$bin" host record --db "$db" --source-id host.mac-local > "$RUNNER_TEMP/d024-record.json"
+          cat "$RUNNER_TEMP/d024-record.json"
+          "$bin" host history --db "$db" --source-id host.mac-local --limit 4 > "$RUNNER_TEMP/d024-history.json"
+          cat "$RUNNER_TEMP/d024-history.json"
+          python3 - "$RUNNER_TEMP/d024-record.json" "$RUNNER_TEMP/d024-history.json" <<'PY'
+          import json, sys
+          record = json.load(open(sys.argv[1], encoding='utf-8'))
+          assert record.get('inserted') is True, record
+          history = json.load(open(sys.argv[2], encoding='utf-8'))
+          samples = history.get('samples', [])
+          assert samples, history
+          assert any('mac' in json.dumps(row).lower() for row in samples), samples
+          print('Native host record/history sample verified:', len(samples), 'samples')
+          PY
