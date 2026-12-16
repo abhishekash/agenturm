@@ -1,16 +1,54 @@
+//! Bounded native display metadata for the registered Pi harness.
+//!
+//! `PiSessionProjection` separates explicit verified `session_info` names
+//! from the optional opt-in first-request `inferred_title`. The legacy
+//! `SESSION_LABELS` reader keeps its existing contract: when inference is
+//! enabled and no explicit name remains, that inferred title is folded into
+//! `SessionLabel.title`.
+
 use agenturm_jsonl_source::cursor_proof;
-use agenturm_roster_api::{LabelRead, Reader, SessionLabel};
+use agenturm_roster_api::{LabelRead, Labels, Reader, Registration, SessionLabel};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
 
+/// Packaged roster format identifier for Pi session transcripts.
+pub const ROSTER_FORMAT: &str = "pi-session-info/1";
+const PLUGIN_ID: &str = "example.rust-pi-harness";
+
+/// Explicit verified labels for the registered roster contract.
+///
+/// This retains the original Pi behavior: a bounded inferred title, only when
+/// explicitly enabled, fills `SessionLabel.title` when no explicit native name
+/// is present. New host code that needs to distinguish the two sources should
+/// consume [`project_session`] instead.
 pub const SESSION_LABELS: Reader = Reader {
-    format: "pi-session-info/1",
-    default_plugin: "example.rust-pi-harness",
-    read: |request| read(request).into_iter().collect(),
+    format: ROSTER_FORMAT,
+    default_plugin: PLUGIN_ID,
+    read: projected_labels,
     companions_current: None,
 };
+
+/// Compatible provider registration for the Pi reader.
+pub const SESSION_ROSTER: Registration = Registration {
+    reader: SESSION_LABELS,
+    witnessed: None,
+};
+
+/// Harness-owned typed projection for Pi native metadata.
+///
+/// `label` carries only explicit, verified metadata: the last committed
+/// `session_info.name` for this exact owner/worker scope, the header `cwd`,
+/// partial coverage and the source file clock. `inferred_title` is populated
+/// only when `AGENTURM_INFER_TASK_NAMES=1` and a bounded first user request is
+/// available; it is never copied into `label`.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct PiSessionProjection {
+    pub label: SessionLabel,
+    pub inferred_title: Option<String>,
+}
 
 const MAX_HEADER: usize = 64 * 1024;
 const MAX_RECORD: usize = 1024 * 1024;
@@ -132,7 +170,27 @@ fn line(input: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> Option<usize
     (n <= max && (n == 0 || buf.last() == Some(&b'\n'))).then_some(n)
 }
 
-fn read(request: LabelRead<'_>) -> Option<(String, SessionLabel)> {
+/// Project one committed Pi session into the harness-owned typed projection.
+/// The returned map contains at most the verified session owner, keeping an
+/// explicit native name separate from opt-in inferred prompt text.
+pub fn project_session(request: LabelRead<'_>) -> BTreeMap<String, PiSessionProjection> {
+    read(request).map_or_else(BTreeMap::new, |(session, projection)| {
+        BTreeMap::from([(session, projection)])
+    })
+}
+
+fn projected_labels(request: LabelRead<'_>) -> Labels {
+    read(request).map_or_else(Labels::new, |(session, mut projection)| {
+        // Legacy compatibility: existing callers expect the opt-in first
+        // request label in `title` only when no explicit name was committed.
+        if projection.label.title.is_none() {
+            projection.label.title = projection.inferred_title;
+        }
+        BTreeMap::from([(session, projection.label)])
+    })
+}
+
+fn read(request: LabelRead<'_>) -> Option<(String, PiSessionProjection)> {
     let proof = cursor_proof(request.cursor).ok()??;
     let stamp = request.file.metadata().ok()?;
     if proof.version != 2
@@ -155,19 +213,22 @@ fn read(request: LabelRead<'_>) -> Option<(String, SessionLabel)> {
         return None;
     }
 
-    let mut label = SessionLabel {
-        workspace: header.cwd,
-        updated_at_unix_ns: stamp
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok()),
-        ..Default::default()
+    let mut projection = PiSessionProjection {
+        label: SessionLabel {
+            workspace: header.cwd,
+            updated_at_unix_ns: stamp
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok()),
+            ..Default::default()
+        },
+        inferred_title: None,
     };
     let rest = proof.offset.checked_sub(header_bytes)?;
     if rest > MAX_PREFIX || rest > *request.byte_budget {
-        label.partial_title = true;
-        return Some((session, label)); // cwd is independently authenticated by the header.
+        projection.label.partial_title = true;
+        return Some((session, projection)); // cwd is independently authenticated by the header.
     }
     *request.byte_budget -= rest;
     let mut hash = Sha256::new();
@@ -177,12 +238,13 @@ fn read(request: LabelRead<'_>) -> Option<(String, SessionLabel)> {
     // from the first request. Off by default: prompt text must not enter an
     // always-visible roster without the operator's explicit choice.
     let infer = inference_enabled();
-    let mut inferred = None;
     while bytes < proof.offset {
         let Some(n) = line(&mut input, &mut buf, MAX_RECORD).filter(|n| *n > 0) else {
-            label.title = None;
-            label.partial_title = true;
-            return Some((session, label));
+            projection.label.title = None;
+            projection.label.partial_title = true;
+            // A partial prefix is not verified for prompt-derived text either.
+            projection.inferred_title = None;
+            return Some((session, projection));
         };
         bytes += n as u64;
         hash.update(&buf);
@@ -200,14 +262,14 @@ fn read(request: LabelRead<'_>) -> Option<(String, SessionLabel)> {
                         .as_deref()
                         .is_none_or(|a| Some(a) == worker.as_deref())
                 {
-                    label.title = row.name; // later renames and clears supersede the previous name
+                    projection.label.title = row.name; // later renames and clears supersede the previous name
                 }
             }
-            "message" if infer && inferred.is_none() => {
+            "message" if infer && projection.inferred_title.is_none() => {
                 if let Ok(row) = serde_json::from_slice::<MessageEntry>(&buf)
                     && row.message.role == "user"
                 {
-                    inferred = inferred_title(&row.message.content);
+                    projection.inferred_title = inferred_title(&row.message.content);
                 }
             }
             _ => {} // ignore all unrelated fields, including assistant/tool bodies
@@ -216,12 +278,7 @@ fn read(request: LabelRead<'_>) -> Option<(String, SessionLabel)> {
     if bytes != proof.offset || format!("{:x}", hash.finalize()) != proof.digest {
         return None;
     }
-    // An explicit native name always wins. Otherwise use the first request as
-    // a bounded display label; it is local prompt text, never copied elsewhere.
-    if label.title.is_none() {
-        label.title = inferred;
-    }
-    Some((session, label))
+    Some((session, projection))
 }
 
 #[cfg(test)]
@@ -310,6 +367,22 @@ mod tests {
         })
     }
 
+    fn projections(
+        path: &Path,
+        cursor: &str,
+        owners: &BTreeMap<String, Option<String>>,
+        mut budget: u64,
+    ) -> BTreeMap<String, PiSessionProjection> {
+        let mut file = fs::File::open(path).unwrap();
+        project_session(LabelRead {
+            path,
+            file: &mut file,
+            cursor,
+            owners,
+            byte_budget: &mut budget,
+        })
+    }
+
     fn owner(worker: Option<&str>) -> BTreeMap<String, Option<String>> {
         BTreeMap::from([("owner".to_owned(), worker.map(str::to_owned))])
     }
@@ -320,6 +393,14 @@ mod tests {
         fs::write(&path, transcript).unwrap();
         let cursor = cursor_for(&path, transcript.as_bytes());
         labels(&path, &cursor, &owner(None), u64::MAX).remove("owner")
+    }
+
+    fn read_projection(transcript: &str) -> Option<PiSessionProjection> {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("session.jsonl");
+        fs::write(&path, transcript).unwrap();
+        let cursor = cursor_for(&path, transcript.as_bytes());
+        projections(&path, &cursor, &owner(None), u64::MAX).remove("owner")
     }
 
     #[test]
@@ -494,10 +575,20 @@ mod tests {
         assert_eq!(prefix.len(), 1);
         assert_eq!(prefix["owner"].title.as_deref(), Some("Committed old name"));
         assert!(!prefix["owner"].partial_title);
+        let rich_prefix = projections(&path, &old_cursor, &owners, u64::MAX);
+        assert_eq!(
+            rich_prefix["owner"].label.title.as_deref(),
+            Some("Committed old name")
+        );
         let new_cursor = cursor_for(&path, extended.as_bytes());
         let full = labels(&path, &new_cursor, &owners, u64::MAX);
         assert_eq!(
             full["owner"].title.as_deref(),
+            Some("Appended uncommitted rename")
+        );
+        let rich_full = projections(&path, &new_cursor, &owners, u64::MAX);
+        assert_eq!(
+            rich_full["owner"].label.title.as_deref(),
             Some("Appended uncommitted rename")
         );
     }
@@ -526,6 +617,7 @@ mod tests {
         assert_eq!(edited.len(), committed.len());
         fs::write(&path, &edited).unwrap();
         assert!(labels(&path, &cursor, &owner(None), u64::MAX).is_empty());
+        assert!(projections(&path, &cursor, &owner(None), u64::MAX).is_empty());
 
         let truncated = format!(
             "{header}{}\n{}",
@@ -539,6 +631,11 @@ mod tests {
         assert_eq!(label.title, None);
         assert!(label.partial_title);
         assert_eq!(label.workspace.as_deref(), Some("/work/pi"));
+        let rich = projections(&path, &truncated_cursor, &owner(None), u64::MAX);
+        assert_eq!(rich["owner"].label.title, None);
+        assert_eq!(rich["owner"].inferred_title, None);
+        assert!(rich["owner"].label.partial_title);
+        assert_eq!(rich["owner"].label.workspace.as_deref(), Some("/work/pi"));
     }
 
     #[test]
@@ -570,6 +667,8 @@ mod tests {
         );
         assert!(labels(&path, "", &owners, u64::MAX).is_empty());
         assert!(labels(&path, "v2:not-a-cursor", &owners, u64::MAX).is_empty());
+        assert!(projections(&path, "", &owners, u64::MAX).is_empty());
+        assert!(projections(&path, "v2:not-a-cursor", &owners, u64::MAX).is_empty());
 
         let stamp = fs::metadata(&path).unwrap();
         let digest = hex(transcript.as_bytes());
@@ -612,6 +711,10 @@ mod tests {
                 labels(&path, &forged, &owners, u64::MAX).is_empty(),
                 "forged cursor must be refused: {forged}"
             );
+            assert!(
+                projections(&path, &forged, &owners, u64::MAX).is_empty(),
+                "forged cursor must be refused by rich projection: {forged}"
+            );
         }
     }
 
@@ -634,6 +737,7 @@ mod tests {
         fs::write(&path, &oversized_header).unwrap();
         let cursor = cursor_for(&path, oversized_header.as_bytes());
         assert!(labels(&path, &cursor, &owner(None), u64::MAX).is_empty());
+        assert!(projections(&path, &cursor, &owner(None), u64::MAX).is_empty());
 
         let oversized_record = format!(
             "{header}{}\n{}\n",
@@ -646,6 +750,11 @@ mod tests {
         assert_eq!(bounded["owner"].title, None);
         assert!(bounded["owner"].partial_title);
         assert_eq!(bounded["owner"].workspace.as_deref(), Some("/work/pi"));
+        let rich = projections(&path, &cursor, &owner(None), u64::MAX);
+        assert_eq!(rich["owner"].label.title, None);
+        assert_eq!(rich["owner"].inferred_title, None);
+        assert!(rich["owner"].label.partial_title);
+        assert_eq!(rich["owner"].label.workspace.as_deref(), Some("/work/pi"));
 
         let small = format!(
             "{header}{}\n",
@@ -657,10 +766,18 @@ mod tests {
         let exact = labels(&path, &cursor, &owner(None), rest);
         assert_eq!(exact["owner"].title.as_deref(), Some("Budgeted title"));
         assert!(!exact["owner"].partial_title);
+        let rich = projections(&path, &cursor, &owner(None), rest);
+        assert_eq!(rich["owner"].label.title.as_deref(), Some("Budgeted title"));
+        assert!(!rich["owner"].label.partial_title);
         let cut = labels(&path, &cursor, &owner(None), rest - 1);
         assert_eq!(cut["owner"].title, None);
         assert!(cut["owner"].partial_title);
         assert_eq!(cut["owner"].workspace.as_deref(), Some("/work/pi"));
+        let rich = projections(&path, &cursor, &owner(None), rest - 1);
+        assert_eq!(rich["owner"].label.title, None);
+        assert_eq!(rich["owner"].inferred_title, None);
+        assert!(rich["owner"].label.partial_title);
+        assert_eq!(rich["owner"].label.workspace.as_deref(), Some("/work/pi"));
 
         let mut beyond_prefix = header.clone();
         beyond_prefix
@@ -679,6 +796,10 @@ mod tests {
         assert_eq!(bounded["owner"].title, None);
         assert!(bounded["owner"].partial_title);
         assert_eq!(bounded["owner"].workspace.as_deref(), Some("/work/pi"));
+        let rich = projections(&path, &cursor, &owner(None), u64::MAX);
+        assert_eq!(rich["owner"].label.title, None);
+        assert_eq!(rich["owner"].inferred_title, None);
+        assert!(rich["owner"].label.partial_title);
     }
 
     #[test]
@@ -705,5 +826,196 @@ mod tests {
             json!({"type": "message", "message": {"role": "tool", "content": "Tool output must not appear"}}),
         );
         assert!(read(&assistant_or_tool_only).unwrap().title.is_none());
+    }
+
+    #[test]
+    fn rich_projection_separates_explicit_and_opt_in_inferred_titles() {
+        let header = format!(
+            "{}\n",
+            json!({"type": "session", "id": "owner", "cwd": "/work/pi"}),
+        );
+        let unnamed = format!(
+            "{header}{}\n{}\n",
+            json!({"type": "message", "message": {"role": "user", "content": "Fix sparse trace navigation\nwithout scanning"}}),
+            json!({"type": "message", "message": {"role": "assistant", "content": "Assistant title must not appear"}}),
+        );
+
+        // Disabled by default: neither contract exposes prompt text.
+        let legacy = read(&unnamed).unwrap();
+        assert_eq!(legacy.title, None);
+        let rich = read_projection(&unnamed).unwrap();
+        assert_eq!(rich.label.title, None);
+        assert_eq!(rich.inferred_title, None);
+        assert_eq!(rich.label.workspace.as_deref(), Some("/work/pi"));
+        assert!(!rich.label.partial_title);
+        assert!(!format!("{rich:?}").contains("Fix sparse"));
+
+        let _inference = Inference::enable();
+        // Legacy SESSION_LABELS still folds the opt-in inferred title.
+        let legacy = read(&unnamed).unwrap();
+        assert_eq!(legacy.title.as_deref(), Some("Fix sparse trace navigation"));
+        // The rich projection keeps the explicit label empty and marks the
+        // inferred title separately.
+        let rich = read_projection(&unnamed).unwrap();
+        assert_eq!(rich.label.title, None);
+        assert_eq!(
+            rich.inferred_title.as_deref(),
+            Some("Fix sparse trace navigation")
+        );
+
+        let named_transcript = format!(
+            "{unnamed}{}\n",
+            json!({"type": "session_info", "sessionId": "owner", "name": "Explicit native name"}),
+        );
+        let legacy = read(&named_transcript).unwrap();
+        assert_eq!(legacy.title.as_deref(), Some("Explicit native name"));
+        let rich = read_projection(&named_transcript).unwrap();
+        assert_eq!(rich.label.title.as_deref(), Some("Explicit native name"));
+        // The opt-in inferred title remains a separate field but explicit
+        // names always win in the label and legacy contract.
+        assert_eq!(
+            rich.inferred_title.as_deref(),
+            Some("Fix sparse trace navigation")
+        );
+
+        let cleared = format!(
+            "{named_transcript}{}\n",
+            json!({"type": "session_info", "sessionId": "owner", "name": null}),
+        );
+        assert_eq!(
+            read(&cleared).unwrap().title.as_deref(),
+            Some("Fix sparse trace navigation")
+        );
+        let rich = read_projection(&cleared).unwrap();
+        assert_eq!(rich.label.title, None);
+        assert_eq!(
+            rich.inferred_title.as_deref(),
+            Some("Fix sparse trace navigation")
+        );
+
+        let question = format!(
+            "{header}{}\n",
+            json!({"type": "message", "message": {"role": "user", "content": "are there uncommitted changes in main ?"}}),
+        );
+        let rich = read_projection(&question).unwrap();
+        assert_eq!(rich.label.title, None);
+        assert_eq!(
+            rich.inferred_title.as_deref(),
+            Some("Uncommitted changes in main")
+        );
+
+        let absent = format!(
+            "{header}{}\n",
+            json!({"type": "message", "message": {"role": "assistant", "content": "Assistant title must not appear"}}),
+        );
+        assert_eq!(read(&absent).unwrap().title, None);
+        let rich = read_projection(&absent).unwrap();
+        assert_eq!(rich.label.title, None);
+        assert_eq!(rich.inferred_title, None);
+        assert!(!format!("{rich:?}").contains("Assistant"));
+    }
+
+    #[test]
+    fn rich_projection_enforces_owner_worker_committed_and_malformed_boundaries() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("session.jsonl");
+        let header = format!(
+            "{}\n",
+            json!({
+                "type": "session", "id": "header-id", "sessionId": "owner",
+                "agentId": "worker", "cwd": "/work/pi",
+            }),
+        );
+        let prompt = format!(
+            "{}\n",
+            json!({"type": "message", "message": {"role": "user", "content": "Private prompt must stay separate"}}),
+        );
+        let info = format!(
+            "{}\n",
+            json!({
+                "type": "session_info", "sessionId": "owner", "agentId": "worker",
+                "name": "Explicit worker title",
+            }),
+        );
+        let transcript = format!("{header}{info}{prompt}");
+        fs::write(&path, &transcript).unwrap();
+        let cursor = cursor_for(&path, transcript.as_bytes());
+        let owners = owner(Some("worker"));
+        let rich = projections(&path, &cursor, &owners, u64::MAX);
+        assert_eq!(rich.len(), 1);
+        let projection = &rich["owner"];
+        assert_eq!(
+            projection.label.title.as_deref(),
+            Some("Explicit worker title")
+        );
+        assert_eq!(projection.label.workspace.as_deref(), Some("/work/pi"));
+        assert_eq!(projection.inferred_title, None);
+        assert!(!projection.label.partial_title);
+        assert!(projections(&path, &cursor, &owner(None), u64::MAX).is_empty());
+        assert!(projections(&path, &cursor, &owner(Some("sibling")), u64::MAX).is_empty());
+        assert!(
+            projections(
+                &path,
+                &cursor,
+                &BTreeMap::from([("header-id".to_owned(), Some("worker".to_owned()))]),
+                u64::MAX,
+            )
+            .is_empty()
+        );
+
+        // A wrong-worker session_info cannot supply a title; the verified
+        // header cwd still degrades to workspace without dropping the owner.
+        let wrong_worker_info = format!(
+            "{header}{}{prompt}",
+            json!({
+                "type": "session_info", "sessionId": "owner", "agentId": "sibling",
+                "name": "Sibling title must not appear",
+            })
+            .to_string()
+                + "\n",
+        );
+        fs::write(&path, &wrong_worker_info).unwrap();
+        let wrong_cursor = cursor_for(&path, wrong_worker_info.as_bytes());
+        let rich = projections(&path, &wrong_cursor, &owners, u64::MAX);
+        assert_eq!(rich.len(), 1);
+        assert_eq!(rich["owner"].label.title, None);
+        assert_eq!(rich["owner"].inferred_title, None);
+        assert_eq!(rich["owner"].label.workspace.as_deref(), Some("/work/pi"));
+        assert!(!rich["owner"].label.partial_title);
+
+        // Malformed complete records are refused by both contracts.
+        let malformed = format!("{header}{info}{{not-json\n");
+        fs::write(&path, &malformed).unwrap();
+        let malformed_cursor = cursor_for(&path, malformed.as_bytes());
+        assert!(labels(&path, &malformed_cursor, &owners, u64::MAX).is_empty());
+        assert!(projections(&path, &malformed_cursor, &owners, u64::MAX).is_empty());
+        let invalid_info = format!(
+            "{header}{}\n",
+            json!({"type": "session_info", "sessionId": "owner", "name": 123}),
+        );
+        fs::write(&path, &invalid_info).unwrap();
+        let invalid_cursor = cursor_for(&path, invalid_info.as_bytes());
+        assert!(labels(&path, &invalid_cursor, &owners, u64::MAX).is_empty());
+        assert!(projections(&path, &invalid_cursor, &owners, u64::MAX).is_empty());
+
+        // An unterminated committed tail is partial and never promotes prompt
+        // text, even with inference enabled.
+        let truncated = format!(
+            "{header}{prompt}{}",
+            r#"{"type":"session_info","name":"Trunc"#
+        );
+        fs::write(&path, &truncated).unwrap();
+        let truncated_cursor = cursor_for(&path, truncated.as_bytes());
+        let _inference = Inference::enable();
+        let bounded = labels(&path, &truncated_cursor, &owners, u64::MAX);
+        assert_eq!(bounded["owner"].title, None);
+        assert!(bounded["owner"].partial_title);
+        assert_eq!(bounded["owner"].workspace.as_deref(), Some("/work/pi"));
+        let rich = projections(&path, &truncated_cursor, &owners, u64::MAX);
+        assert_eq!(rich["owner"].label.title, None);
+        assert_eq!(rich["owner"].inferred_title, None);
+        assert!(rich["owner"].label.partial_title);
+        assert_eq!(rich["owner"].label.workspace.as_deref(), Some("/work/pi"));
+        assert!(!format!("{rich:?}").contains("Private prompt"));
     }
 }
