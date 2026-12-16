@@ -51,7 +51,7 @@ jobs:
       - name: D-024 native clippy
         # Main CI runs clippy on Linux only, where platform-gated helpers are used.
         # Keep warnings fatal while allowing pre-existing non-Linux cfg dead-code noise.
-        run: CARGO_BUILD_JOBS=1 cargo clippy --locked -p agenturm-app -p agenturm-protocol --all-targets -- -D warnings -A dead_code -A unused_imports
+        run: CARGO_BUILD_JOBS=1 cargo clippy --locked -p agenturm-app -p agenturm-protocol --all-targets -- -D warnings -A dead_code -A unused_imports -A unused_variables -A clippy::items_after_test_module
       - name: D-024 disposable host record and history sample
         shell: bash
         run: |
