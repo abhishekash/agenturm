@@ -37,6 +37,7 @@ mod retention;
 mod review_ledger;
 mod session_catalog;
 pub mod storage_profile;
+pub mod storage_status;
 mod telemetry_log_text;
 mod telemetry_payload;
 pub mod usage_history;
