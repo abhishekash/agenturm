@@ -29,35 +29,16 @@ jobs:
           git rev-parse HEAD
           rustup toolchain install 1.100.0 --profile minimal
           rustc -Vv
-      - name: Diagnose Darwin temp directory ownership
+      - name: Align macOS /private/tmp group with runner
         shell: bash
         run: |
           set -euo pipefail
-          id
+          # macOS inherits the parent directory's group even without setgid.
+          # The native_listener fixtures live under /private/tmp and expect the
+          # directory group to match the runner's effective GID so 02710 sticks.
+          sudo chgrp "$(id -gn)" /private/tmp
           stat -f '/private/tmp uid=%u gid=%g mode=%Lp' /private/tmp
-          cat > "$RUNNER_TEMP/diag.rs" <<'EOF'
-          extern "C" { fn getegid() -> u32; }
-          use std::fs;
-          use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-          fn main() {
-              let gid = unsafe { getegid() };
-              let root = "/private/tmp/d030b-diag-root";
-              let _ = fs::remove_dir_all(root);
-              fs::DirBuilder::new().mode(0o700).create(root).unwrap();
-              let transport = format!("{root}/transport");
-              fs::create_dir(&transport).unwrap();
-              let before = fs::symlink_metadata(&transport).unwrap();
-              fs::set_permissions(&transport, fs::Permissions::from_mode(0o2710)).unwrap();
-              let after = fs::symlink_metadata(&transport).unwrap();
-              fs::set_permissions(format!("{root}/data"), fs::Permissions::from_mode(0o700)).unwrap_or_else(|_| { fs::create_dir(format!("{root}/data")).unwrap(); fs::set_permissions(format!("{root}/data"), fs::Permissions::from_mode(0o700)).unwrap(); });
-              println!("getegid={gid} before_uid={} before_gid={} before_mode={:o}", before.uid(), before.gid(), before.mode() & 0o7777);
-              println!("after_uid={} after_gid={} after_mode={:o}", after.uid(), after.gid(), after.mode() & 0o7777);
-              let _ = fs::remove_dir_all(root);
-          }
-          EOF
-          rustc "$RUNNER_TEMP/diag.rs" -o "$RUNNER_TEMP/diag"
-          "$RUNNER_TEMP/diag"
-          exit 1
+          [[ $(stat -f '%g' /private/tmp) == $(id -g) ]]
       - name: Darwin workspace all-targets check
         run: CARGO_BUILD_JOBS=1 cargo check --locked --workspace --all-targets --target aarch64-apple-darwin
       - name: D-030B native storage service IPC suites
