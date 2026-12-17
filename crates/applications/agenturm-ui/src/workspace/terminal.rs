@@ -218,27 +218,6 @@ fn paint(
                         ansi.frame.push(b'C');
                         moved = true;
                     }
-                } else if cy < y && cy + 1 == y {
-                    ansi.frame.extend_from_slice(b"\r\n");
-                    if x > 0 {
-                        if bridgeable(rows, y, 0, x, ansi.bg, ansi.modifier) {
-                            for column in 0..x {
-                                ansi.frame.push(b' ');
-                                let bridged = VisualCell {
-                                    blank: true,
-                                    fg: ansi.fg,
-                                    bg: ansi.bg,
-                                    modifier: ansi.modifier,
-                                };
-                                set_visual(rows, column, y, bridged);
-                            }
-                        } else {
-                            ansi.frame.extend_from_slice(b"\x1b[");
-                            push_number(ansi.frame, x + 1);
-                            ansi.frame.push(b'G');
-                        }
-                    }
-                    moved = true;
                 }
             }
             if !moved {
@@ -554,22 +533,6 @@ impl<W: Write> Backend for CompactBackend<W> {
                 (edge_distance, y, pending[index].x)
             });
         }
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/d035-frame-debug.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(
-                f,
-                "DEBUG draw pending={} width={} height={} full={} order0={:?}",
-                pending.len(),
-                width,
-                height,
-                full_frame,
-                order.first().map(|&i| (pending[i].x, pending[i].y))
-            );
-        }
         let Self {
             rows,
             frame,
@@ -580,24 +543,7 @@ impl<W: Write> Backend for CompactBackend<W> {
         } = self;
         paint(&pending, &order, rows, frame);
         let frame = std::mem::take(frame);
-        let len = frame.len();
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/d035-frame-debug.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(f, "DEBUG write_start len={len}");
-        }
         let result = self.writer.write_all(&frame);
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/d035-frame-debug.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(f, "DEBUG write_done len={len} ok={}", result.is_ok());
-        }
         self.frame = frame;
         result
     }
@@ -608,29 +554,11 @@ impl<W: Write> Backend for CompactBackend<W> {
     }
 
     fn hide_cursor(&mut self) -> io::Result<()> {
-        let skipped = self.cursor_hidden;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/d035-frame-debug.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(f, "DEBUG hide skipped={skipped}");
-        }
         if self.cursor_hidden {
             return Ok(());
         }
         self.cursor_hidden = true;
-        let result = self.writer.write_all(b"\x1b[?25l");
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/d035-frame-debug.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(f, "DEBUG hide_done ok={}", result.is_ok());
-        }
-        result
+        self.writer.write_all(b"\x1b[?25l")
     }
 
     fn show_cursor(&mut self) -> io::Result<()> {
@@ -689,24 +617,7 @@ impl<W: Write> Backend for CompactBackend<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/d035-frame-debug.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(f, "DEBUG flush_start");
-        }
-        let result = self.writer.flush();
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/d035-frame-debug.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(f, "DEBUG flush_done ok={}", result.is_ok());
-        }
-        result
+        self.writer.flush()
     }
 }
 
@@ -884,6 +795,33 @@ mod tests {
         assert!(!text.contains("\x1b[1C"), "{text:?}");
         assert!(!text.contains("\x1b[1;3H"), "{text:?}");
     }
+    #[test]
+    fn frame_output_never_contains_line_breaks_that_flush_line_buffers() {
+        let mut backend = CompactBackend::<Vec<u8>>::new(Vec::new());
+        backend.width.set(120);
+        backend.height.set(32);
+        let style = Color::Reset;
+        draw(
+            &mut backend,
+            &[
+                (0, 0, cell("a", style, style, Modifier::empty())),
+                (0, 1, cell("b", style, style, Modifier::empty())),
+                (0, 2, cell("c", style, style, Modifier::empty())),
+            ],
+        );
+        let bytes = backend.into_writer();
+        assert!(
+            !bytes.contains(&b'\n'),
+            "{:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(
+            !bytes.contains(&b'\r'),
+            "{:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+
     #[test]
     fn repeated_hide_cursor_is_not_reemitted_until_shown() {
         let mut backend = CompactBackend::<Vec<u8>>::new(Vec::new());
