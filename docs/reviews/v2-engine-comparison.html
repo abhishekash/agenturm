@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Storage V2 engine and compression comparison (A05)</title>
+<style>
+:root{
+  color-scheme:light dark;
+  --bg:#f2f1ec;
+  --paper:#fffdf8;
+  --fg:#1c2922;
+  --muted:#56645b;
+  --line:#d4ddd5;
+  --accent:#1d6a45;
+  --accent-soft:#e6f1e9;
+  --warn:#8a4b08;
+  --warn-soft:#fff2dd;
+  --code:#eef2ee;
+  --shadow:0 10px 30px rgba(28,41,34,.08);
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#101612;
+    --paper:#18211b;
+    --fg:#e8f0ea;
+    --muted:#adbbb1;
+    --line:#34483b;
+    --accent:#8ed4aa;
+    --accent-soft:#1d3126;
+    --warn:#ffc47b;
+    --warn-soft:#392916;
+    --code:#223026;
+    --shadow:0 10px 30px rgba(0,0,0,.3);
+  }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.65 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:1080px;margin:32px auto;padding:38px;border:1px solid var(--line);border-radius:14px;background:var(--paper);box-shadow:var(--shadow)}
+h1{font-size:clamp(1.9rem,4.6vw,3rem);line-height:1.12;letter-spacing:-.03em;margin:.2em 0 .5em}
+h2{margin-top:2em;font-size:1.45rem;line-height:1.25}
+h3{margin-top:1.5em;font-size:1.12rem}
+p,li,td,th{overflow-wrap:anywhere}
+li{margin:.45em 0}
+a{color:var(--accent);text-underline-offset:3px}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.88em}
+code{padding:.12em .32em;background:var(--code);border-radius:4px}
+pre{overflow-x:auto;padding:14px 16px;border:1px solid var(--line);border-radius:8px;background:var(--code);font-size:.88em;line-height:1.5}
+pre code{padding:0;background:transparent}
+.meta{color:var(--muted);font-size:.9em}
+.callout{padding:15px 18px;border-left:4px solid var(--accent);background:var(--accent-soft);border-radius:0 8px 8px 0}
+.callout.warn{border-left-color:var(--warn);background:var(--warn-soft)}
+.table-wrap{overflow-x:auto;margin:14px 0 20px;border:1px solid var(--line);border-radius:8px}
+table{width:100%;min-width:680px;border-collapse:collapse;font-size:.9em}
+th,td{text-align:left;vertical-align:top;padding:9px 11px;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{background:var(--accent-soft);font-weight:650}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+footer{margin-top:30px;padding-top:16px;border-top:1px solid var(--line);color:var(--muted);font-size:.9em}
+@media (max-width:720px){
+  body{font-size:16px}
+  main{margin:0;padding:22px 15px;border:0;border-radius:0;box-shadow:none}
+  h1{font-size:1.8rem}
+  h2{font-size:1.28rem}
+  table{font-size:.84em;min-width:620px}
+  th,td{padding:8px}
+}
+</style>
+</head>
+<body>
+<main>
+<p class="meta">17 December 2026 · Linux x86_64 · base <code>5ed31bbd0335bfbc0b01a4f6cceb1af3051e815f</code> · A05 benchmark-only study · Synthetic fixtures only</p>
+<h1>Storage V2 engine and compression comparison (A05)</h1>
+<p class="callout"><strong>Recommendation:</strong> keep <code>sqlite-current</code> as the production observation-history baseline and make no production storage, schema, dependency, or host-wiring change from this study. <code>sqlite-compact</code> and <code>sqlite-zstd-blocks</code> reached full synthetic parity but are benchmark-only prototypes and remain exploratory. <code>duckdb-parquet</code> is a non-equivalent historical-analysis prototype (transactional concurrent-writer parity withheld). <code>redb</code> and Dolt have no measured results in this environment and are reported as unsupported/null, never zero. A06 should decide whether to sponsor production prototypes from these exploratory results.</p>
+<p class="meta">Markdown source: <a href="v2-engine-comparison.md">v2-engine-comparison.md</a> · Script: <code>scripts/storage_v2_compare.py</code> · Script SHA-256: <code>514d2a9191c9d998286e6b47a3bdfd25fa0908fb56ea1b587fd6176eb71cb5d1</code></p>
+
+<h2>Scope and method</h2>
+<ul>
+<li><strong>Workload:</strong> deterministic synthetic adapter-protocol fixture <code>standard-smoke</code>, seed <code>35035</code>: 2 sources, 4 scoped sessions, 520 retained observations, 10 ingest batches. No operator database, provider file, network, or private content is read. The script builds the same fixture in memory once, then every engine loads and verifies the same fixture manifest and digest.</li>
+<li><strong>Digests:</strong> each engine must match the same logical-row digest and page-order digest. Different fixture digests are rejected before a layout directory is created.</li>
+<li><strong>Fresh processes:</strong> each measured operation runs in a new child Python process and the parent records wall-clock milliseconds including interpreter startup: ingest, random lookup (32 deterministic sampled keys), page order, concurrent reader (reader child while a writer child holds an uncommitted delta and then commits), online backup plus fresh restore-read verification, and maintenance (SQLite <code>wal_checkpoint(TRUNCATE)</code> + <code>optimize</code> + <code>ANALYZE</code> + <code>VACUUM</code> + <code>integrity_check</code>; DuckDB/Parquet exploratory rewrite) plus fresh post-maintenance verification.</li>
+<li><strong>Exact-once byte accounting:</strong> the final layout directory is walked recursively; every regular file is counted once by raw bytes and role (<code>main</code>, <code>wal</code>, <code>shm</code>, <code>journal</code>, <code>sidecar</code>, <code>replay</code>, <code>locator</code>, <code>blocks</code>, <code>index</code>, <code>other</code>). Symlink and hard-link aliases are rejected. SQLite <code>dbstat</code> page attribution is reported only as a subset of the already-counted main file, never added to raw allocation. SQLite read-only verification leaves a 32,768-byte <code>-shm</code> sidecar and a 0-byte <code>-wal</code> file in the snapshot; both are counted once.</li>
+<li><strong>Parity gates:</strong> logical digest match, random lookup, page order, replay idempotency/conflict rejection, concurrent reader, backup/restore, and maintenance preservation. An unavailable engine or missing measurement is <code>null</code> with a reason, never zero. A non-equivalent or exploratory prototype is excluded from production recommendation.</li>
+<li><strong>Limits of the numbers:</strong> one bounded run per operation, on one Linux x86_64 host, including Python process startup. These are raw single-run exploratory samples, not statistical distributions or production SLAs. A second run with the same fixture produced identical layout bytes and file hashes for SQLite layouts but materially different ingest timings (for example compact ingest 1,284.164 ms and Zstd ingest 380.294 ms versus 496.131 ms and 1,393.707 ms below), so timings must not be used to rank engines without repeated controlled trials.</li>
+</ul>
+
+<h2>Environment, versions, and fixture hashes</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Item</th><th>Recorded value</th></tr></thead>
+<tbody>
+<tr><td>Platform</td><td>Linux x86_64, release <code>7.0.0-44-generic</code></td></tr>
+<tr><td>Python / SQLite</td><td>Python <code>3.12.3</code> / SQLite <code>3.45.1</code></td></tr>
+<tr><td>Zstd (SQLite blocks)</td><td><code>1.5.5</code> (<code>libzstd.so.1</code>)</td></tr>
+<tr><td>DuckDB (optional exploratory run)</td><td><code>2.0.1</code> via a temporary local Python dependency directory exposed with <code>PYTHONPATH</code>; unavailable in the default bounded run</td></tr>
+<tr><td>redb</td><td>Not run: no Python binding or configured benchmark tool in the environment; measurements <code>null</code></td></tr>
+<tr><td>Dolt</td><td>Not run: no executable path supplied; measurements <code>null</code>; separate assessment below</td></tr>
+<tr><td>Fixture manifest digest</td><td class="mono">c0d986708fce4d76e1c597d6a8576899c03ad4665cdf6a75207e6d6c57c3b3cf</td></tr>
+<tr><td>Logical digest</td><td class="mono">50957a9d109fcb83f4669b021267dc02437fc18d815611caf735b7c3ebfe8f33</td></tr>
+<tr><td>Page-order digest</td><td class="mono">2ccefd5cd26b620d20576e4e7ebf4ad6ae2adc6005b20cced5403a884acd32d3</td></tr>
+<tr><td>Script SHA-256</td><td class="mono">514d2a9191c9d998286e6b47a3bdfd25fa0908fb56ea1b587fd6176eb71cb5d1</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>Storage accounting (raw bytes, counted once)</h2>
+<p>Default bounded run without optional DuckDB (<code>standard-smoke</code>):</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th>Status / classification</th><th class="num">Counted layout bytes</th><th class="num">Main file/Parquet</th><th class="num">Replay sidecar</th><th class="num">SHM</th><th class="num">WAL</th><th>dbstat subset of main</th></tr></thead>
+<tbody>
+<tr><td><code>sqlite-current</code></td><td>ok / equivalent; production-ready</td><td class="num">446,464</td><td class="num">413,696</td><td class="num">0 (inside main)</td><td class="num">32,768</td><td class="num">0</td><td>true</td></tr>
+<tr><td><code>sqlite-compact</code></td><td>ok / exploratory prototype</td><td class="num">344,064</td><td class="num">311,296</td><td class="num">0 (inside main)</td><td class="num">32,768</td><td class="num">0</td><td>true</td></tr>
+<tr><td><code>sqlite-zstd-blocks</code></td><td>ok / exploratory prototype</td><td class="num">225,280</td><td class="num">192,512</td><td class="num">0 (inside main)</td><td class="num">32,768</td><td class="num">0</td><td>true</td></tr>
+<tr><td><code>redb</code></td><td>unsupported</td><td class="num">null</td><td class="num">null</td><td class="num">null</td><td class="num">null</td><td class="num">null</td><td>null</td></tr>
+<tr><td><code>duckdb-parquet</code></td><td>unsupported (duckdb not installed)</td><td class="num">null</td><td class="num">null</td><td class="num">null</td><td class="num">null</td><td class="num">null</td><td>null</td></tr>
+</tbody>
+</table>
+</div>
+<p>Optional local DuckDB 2.0.1 run for historical analysis (not available in the default environment; same fixture digests and script hash): <code>duckdb-parquet</code> measured <strong>45,033</strong> counted bytes: <code>history.parquet</code> 43,171 bytes (<code>main</code>) plus <code>replay-receipts.json</code> 1,862 bytes (<code>replay</code>); no SQLite SHM and no dbstat attribution. Relative to <code>sqlite-current</code> total counted bytes, exploratory layouts are compact &minus;22.9%, SQLite+Zstd blocks &minus;49.5%, and DuckDB/Parquet &minus;89.9%; those percentages compare raw layout bytes only and do not imply production suitability or performance.</p>
+<p>SQLite <code>dbstat</code> attribution (subset of the counted main file; not added twice):</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th class="num">Table bytes</th><th class="num">Index bytes</th><th class="num">Compressed block bytes</th><th class="num">Locator bytes</th><th class="num">Replay bytes</th><th class="num">Auxiliary bytes</th><th class="num">Other bytes</th><th class="num">Sum (equals main)</th></tr></thead>
+<tbody>
+<tr><td><code>sqlite-current</code></td><td class="num">184,320</td><td class="num">188,416</td><td class="num">0</td><td class="num">0</td><td class="num">16,384</td><td class="num">24,576</td><td class="num">0</td><td class="num">413,696</td></tr>
+<tr><td><code>sqlite-compact</code></td><td class="num">135,168</td><td class="num">122,880</td><td class="num">0</td><td class="num">0</td><td class="num">16,384</td><td class="num">36,864</td><td class="num">0</td><td class="num">311,296</td></tr>
+<tr><td><code>sqlite-zstd-blocks</code></td><td class="num">16,384</td><td class="num">28,672</td><td class="num">36,864</td><td class="num">69,632</td><td class="num">16,384</td><td class="num">24,576</td><td class="num">0</td><td class="num">192,512</td></tr>
+</tbody>
+</table>
+</div>
+<p>In <code>sqlite-zstd-blocks</code>, locator tables (69,632 bytes) and compressed observation blocks (36,864 bytes) live inside the same SQLite file and are counted once as main bytes; dbstat only explains where they sit. In <code>sqlite-compact</code>, reference-label/request mappings and blob digests reduce main bytes by 24.8% versus current main bytes, while normalized locator tables and indexes remain explicit.</p>
+
+<h2>Raw single-run fresh-process measurements (milliseconds)</h2>
+<p>Default bounded run (<code>PYTHONDONTWRITEBYTECODE=1 python3 scripts/storage_v2_compare.py --fixture standard-smoke ...</code>):</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th class="num">Ingest</th><th class="num">Random lookup</th><th class="num">Page order</th><th class="num">Concurrent reader</th><th class="num">Backup</th><th class="num">Maintenance</th><th>Checks</th></tr></thead>
+<tbody>
+<tr><td><code>sqlite-current</code></td><td class="num">416.682</td><td class="num">229.345</td><td class="num">237.273</td><td class="num">264.057</td><td class="num">279.232</td><td class="num">289.944</td><td>all 6 parity checks true; logical digest true</td></tr>
+<tr><td><code>sqlite-compact</code></td><td class="num">496.131</td><td class="num">254.782</td><td class="num">240.508</td><td class="num">269.529</td><td class="num">408.121</td><td class="num">286.893</td><td>all 6 parity checks true; logical digest true</td></tr>
+<tr><td><code>sqlite-zstd-blocks</code></td><td class="num">1393.707</td><td class="num">238.703</td><td class="num">236.245</td><td class="num">240.187</td><td class="num">265.207</td><td class="num">290.538</td><td>all 6 parity checks true; logical digest true</td></tr>
+<tr><td><code>redb</code></td><td class="num">null</td><td class="num">null</td><td class="num">null</td><td class="num">null</td><td class="num">null</td><td class="num">null</td><td>unsupported; null is never zero</td></tr>
+<tr><td><code>duckdb-parquet</code> (default)</td><td class="num">null</td><td class="num">null</td><td class="num">null</td><td class="num">null</td><td class="num">null</td><td class="num">null</td><td>unsupported (module absent)</td></tr>
+</tbody>
+</table>
+</div>
+<p>Optional local DuckDB 2.0.1 run (same fixture; fresh processes; exploratory):</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th class="num">Ingest</th><th class="num">Random lookup</th><th class="num">Page order</th><th class="num">Concurrent reader</th><th class="num">Backup</th><th class="num">Maintenance</th><th>Classification</th></tr></thead>
+<tbody>
+<tr><td><code>duckdb-parquet</code></td><td class="num">1435.398</td><td class="num">508.353</td><td class="num">435.256</td><td class="num">399.224</td><td class="num">359.859</td><td class="num">481.179</td><td>ok / non_equivalent: <code>concurrent_reader</code> false (Parquet snapshot replacement is not a transactional commit); other checks true</td></tr>
+</tbody>
+</table>
+</div>
+<p>The reader in the Parquet concurrency exercise observed a consistent old snapshot while the writer staged a replacement and then observed the committed delta after replacement, but this is a file-swap prototype, not SQLite WAL/transactional semantics, so the parity check is intentionally withheld and the engine is excluded.</p>
+
+<h2>Parity and recommendation gates</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th>Logical digest</th><th>Random lookup</th><th>Page order</th><th>Replay</th><th>Concurrent reader</th><th>Backup/restore</th><th>Maintenance preserved</th><th>Production recommendation</th></tr></thead>
+<tbody>
+<tr><td><code>sqlite-current</code></td><td>true</td><td>true</td><td>true</td><td>true</td><td>true</td><td>true</td><td>true</td><td>Eligible baseline</td></tr>
+<tr><td><code>sqlite-compact</code></td><td>true</td><td>true</td><td>true</td><td>true</td><td>true</td><td>true</td><td>true</td><td>Excluded: benchmark-only prototype; A06 approval/production wiring required</td></tr>
+<tr><td><code>sqlite-zstd-blocks</code></td><td>true</td><td>true</td><td>true</td><td>true</td><td>true</td><td>true</td><td>true</td><td>Excluded: benchmark-only prototype; A06 approval/production wiring required</td></tr>
+<tr><td><code>redb</code></td><td>null</td><td>null</td><td>null</td><td>null</td><td>null</td><td>null</td><td>null</td><td>Excluded: unsupported/unmeasured</td></tr>
+<tr><td><code>duckdb-parquet</code></td><td>true (optional)</td><td>true (optional)</td><td>true (optional)</td><td>true (optional)</td><td>false (optional)</td><td>true (optional)</td><td>true (optional)</td><td>Excluded: non-equivalent, exploratory historical analysis only</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li>Only <code>sqlite-current</code> satisfies the production selection rule: production-ready, full parity, complete required measurements, exact-once storage accounting, and smallest counted bytes among eligible engines.</li>
+<li><code>sqlite-compact</code> and <code>sqlite-zstd-blocks</code> are deterministic and parity-complete on the synthetic fixture and show storage headroom, but they are not wired into the production store and have no migration, crash-recovery, long-run retention, or cross-platform qualification; they stay exploratory until A06 decides and additional gates are met.</li>
+<li><code>duckdb-parquet</code> lacks transactional parity and must not win a production recommendation despite its small Parquet footprint.</li>
+<li><code>redb</code> cannot be measured in this Python environment without an explicit isolated benchmark adapter and parity run; no zero-byte or zero-time claim is made.</li>
+</ul>
+
+<h2>Dolt separate assessment</h2>
+<p>Dolt is assessed separately as a possible versioned task-memory store, not as an observation-history drop-in. No executable was supplied in this environment, so status is <code>unsupported</code>, <code>benchmarked</code> is false, and every measurement (<code>ingest_ms</code>, <code>random_lookup_ms</code>, <code>page_order_ms</code>, <code>concurrent_reader_ms</code>, <code>backup_ms</code>, <code>maintenance_ms</code>, <code>storage_bytes</code>) is <code>null</code>. Qualitative assessment: versioned task memory could fit branchable task notes/history, but retention/GC policy, merge behavior, separate process/binary deployment cost, and operational maintenance require a dedicated evaluation; it cannot be adopted from A05 and adds no measurements to this comparison.</p>
+
+<h2>Reproduce</h2>
+<pre><code>PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_v2_a05_*.py' -v
+python3 -m unittest discover -s scripts -p 'test_benchmark_macos_cockpit.py' -v
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/storage_v2_compare.py \
+  --fixture standard-smoke --pretty --output /tmp/opencode/storage-v2-a05.json
+# Optional exploratory DuckDB run (requires an importable duckdb==2.0.1 in a
+# temporary dependency directory; default environment intentionally reports unsupported):
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/tmp/opencode/v2-a05-pydeps \
+  python3 scripts/storage_v2_compare.py --fixture standard-smoke --pretty \
+  --output /tmp/opencode/storage-v2-a05-duckdb.json
+git diff --check</code></pre>
+<p>Named regression tests cover fixture-digest mismatch (<code>v2_a05_mismatch</code>), exact-once auxiliary byte accounting and alias rejection (<code>v2_a05_overhead</code>), Zstd block accounting/parity and compact parity (<code>v2_a05_overhead_zstd_blocks</code>, <code>v2_a05_compact_parity</code>), non-equivalent/exploratory exclusion and positive recommendation control (<code>v2_a05_parity</code>), unsupported null-never-zero behavior and Dolt assessment (<code>v2_a05_missing</code>), plus self-contained responsive light/dark report checks (<code>test_v2_a05_reports_present_and_self_contained</code>).</p>
+
+<h2>Evidence hashes (layout files from bounded run)</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th>File</th><th class="num">Bytes</th><th>SHA-256</th></tr></thead>
+<tbody>
+<tr><td><code>sqlite-current</code></td><td><code>history.sqlite</code></td><td class="num">413,696</td><td class="mono">682a121efeca9e655f20f9914e36f7ba39ceeb23960b5e9294b57eb40b4f01a2</td></tr>
+<tr><td><code>sqlite-compact</code></td><td><code>history.sqlite</code></td><td class="num">311,296</td><td class="mono">5784659c1036cd69890fae2e424573e0e52d24c824bdc10401904aee03f5f75c</td></tr>
+<tr><td><code>sqlite-zstd-blocks</code></td><td><code>history.sqlite</code></td><td class="num">192,512</td><td class="mono">cf0223df50b1fbd2c7e97addc70d2cdde4216a4a4012e71353a7fc9a57bb8913</td></tr>
+<tr><td>optional <code>duckdb-parquet</code></td><td><code>history.parquet</code></td><td class="num">43,171</td><td class="mono">9a9d929b77ad87e0213e64ce554e0e7f17f32d30af6a9438a00336fcc985dcf2</td></tr>
+<tr><td>optional <code>duckdb-parquet</code></td><td><code>replay-receipts.json</code></td><td class="num">1,862</td><td class="mono">37fa12025870656790484f62ef4a9060c05df84b6a91b53e884d4dd90ccb0f5c</td></tr>
+</tbody>
+</table>
+</div>
+<p>All SQLite layouts also contained the identical 32,768-byte <code>history.sqlite-shm</code> sidecar (SHA-256 <span class="mono">fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb</span>) and 0-byte <code>history.sqlite-wal</code> file (SHA-256 <span class="mono">e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855</span>), counted once.</p>
+
+<h2>Open risks and limitations</h2>
+<ul>
+<li>Synthetic <code>standard-smoke</code> only; no private/operator histories, no sustained load, no retention/GC soak, no cross-platform (macOS/Windows) or cross-version measurement.</li>
+<li>Single fresh-process sample per operation includes interpreter startup and filesystem sync noise; repeat with controlled timing before drawing performance conclusions.</li>
+<li><code>sqlite-compact</code> and <code>sqlite-zstd-blocks</code> are Python benchmark-only layouts; no production schema migration, locking, crash recovery, retention, or reader/writer wiring was changed.</li>
+<li><code>duckdb-parquet</code> has no transactional concurrent-writer parity and its Parquet maintenance/concurrency behavior is exploratory only.</li>
+<li><code>redb</code> needs an isolated benchmark prototype/tool before comparative claims; Dolt needs a separate versioned-task-memory evaluation including retention and deployment cost.</li>
+<li>Fresh-process concurrency uses two child processes around a synthetic delta batch; it is not a stress test of many writers/readers or long WALs.</li>
+</ul>
+<footer>Storage V2 A05 report · Synthetic comparison evidence · Not production implementation authorization.</footer>
+</main>
+</body>
+</html>
