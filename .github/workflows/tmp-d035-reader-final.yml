@@ -1,0 +1,76 @@
+name: Temporary D-035 reader final probe
+
+on:
+  push:
+    branches: [tmp/d035-reader-final-475e]
+
+permissions:
+  contents: read
+
+jobs:
+  native-probe:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build release binaries
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          cargo build --release --locked --target-dir "$RUNNER_TEMP/d035-target" --bin agenturm --bin agenturm-plugin-host --bin agenturm-pi-harness
+          python3 -m venv "$RUNNER_TEMP/d035-venv"
+          "$RUNNER_TEMP/d035-venv/bin/python" -m pip install --disable-pip-version-check pyte==0.8.2
+      - name: Run prompt-rename probe
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/d035"
+          for i in 1 2 3; do
+            rm -rf "$RUNNER_TEMP/d035/work-$i"
+            "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py \
+              --binary-dir "$RUNNER_TEMP/d035-target/release" \
+              --work-dir "$RUNNER_TEMP/d035/work-$i" \
+              --report "$RUNNER_TEMP/d035/report-$i.json" \
+              --seed 35035 --observations 20000 --runs 12 --duration 5 \
+              --burst-rate 200 --burst-seconds 2 \
+              --collector-interval-ms 250 --mode-interval-ms 2000 --mode-repeats 1 \
+              --sample-interval 0.25 --scenarios prompt-rename \
+              > "$RUNNER_TEMP/d035/run-$i.log" 2>&1 || true
+            cat "$RUNNER_TEMP/d035/run-$i.log"
+          done
+      - name: Run full probe
+        shell: bash
+        run: |
+          set -uo pipefail
+          rm -rf "$RUNNER_TEMP/d035/work-full"
+          "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py \
+            --binary-dir "$RUNNER_TEMP/d035-target/release" \
+            --work-dir "$RUNNER_TEMP/d035/work-full" \
+            --report "$RUNNER_TEMP/d035/report-full.json" \
+            --seed 35035 --observations 20000 --runs 12 --duration 5 \
+            --burst-rate 200 --burst-seconds 2 \
+            --collector-interval-ms 250 --mode-interval-ms 2000 --mode-repeats 1 \
+            --sample-interval 0.25 \
+            > "$RUNNER_TEMP/d035/run-full.log" 2>&1 || true
+          cat "$RUNNER_TEMP/d035/run-full.log"
+      - name: Upload probe reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: d035-reader-final-probe
+          path: |
+            ${{ runner.temp }}/d035/report-1.json
+            ${{ runner.temp }}/d035/report-2.json
+            ${{ runner.temp }}/d035/report-3.json
+            ${{ runner.temp }}/d035/report-full.json
+            ${{ runner.temp }}/d035/run-1.log
+            ${{ runner.temp }}/d035/run-2.log
+            ${{ runner.temp }}/d035/run-3.log
+            ${{ runner.temp }}/d035/run-full.log
+          if-no-files-found: warn
+          compression-level: 0
