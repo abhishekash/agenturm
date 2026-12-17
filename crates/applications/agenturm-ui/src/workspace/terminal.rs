@@ -523,9 +523,9 @@ impl<W: Write> Backend for CompactBackend<W> {
             // while readers drain the frame.
             order.sort_by_key(|&index| (std::cmp::Reverse(pending[index].y), pending[index].x));
         } else {
-            // Compact frames paint the top header band and bottom footer/
-            // status band first so prompt opens and returns surface their
-            // key rows promptly, then paint the remaining body bottom-up.
+            // Compact frames paint the top chrome band and bottom footer/
+            // status band first so prompt opens/returns and inspector tabs
+            // surface promptly, then paint the remaining body bottom-up.
             // Each row keeps its cells in left-to-right order so text runs
             // stay contiguous in the output stream for terminal readers and
             // tests.
@@ -533,7 +533,7 @@ impl<W: Write> Backend for CompactBackend<W> {
                 let left_y = pending[left].y;
                 let right_y = pending[right].y;
                 let band = |y: u16| {
-                    if y < 4 {
+                    if y < 7 {
                         0
                     } else if height.saturating_sub(4) <= y {
                         1
@@ -874,7 +874,7 @@ mod tests {
                 (0, 0, cell("a", style, style, Modifier::empty())),
                 (0, 29, cell("b", style, style, Modifier::empty())),
                 (0, 7, cell("c", style, style, Modifier::empty())),
-                (0, 6, cell("d", style, style, Modifier::empty())),
+                (0, 8, cell("d", style, style, Modifier::empty())),
             ],
         );
         let bytes = backend.into_writer();
@@ -889,7 +889,7 @@ mod tests {
         let c = index(b"c");
         let d = index(b"d");
         assert!(
-            a < b && b < c && c < d,
+            a < b && b < d && d < c,
             "{:?}",
             String::from_utf8_lossy(&bytes)
         );
