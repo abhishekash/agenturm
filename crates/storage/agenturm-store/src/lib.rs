@@ -21,6 +21,7 @@ mod content_grant;
 mod eval_detail;
 mod eval_inventory;
 mod eval_outcome;
+pub mod evidence_codec;
 mod history_projection;
 mod history_read;
 mod host_inventory;
