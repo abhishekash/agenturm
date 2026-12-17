@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenturm_kernel::native_review::{NativeRequestKind, NativeRequestState};
+use agenturm_kernel::operation_lifecycle::{OperationReduction, reduce_operations};
 use agenturm_kernel::permission::PermissionDecisionKind;
 use agenturm_kernel::turn_lifecycle::{
     TurnKey, TurnLifecycle, TurnTransitionKind, reduce_turn_lifecycles,
@@ -55,6 +56,7 @@ pub(crate) fn project_session_summary(
     let snapshot_id = Some(session.snapshot_id);
     let rows = normalized_rows(session, evidence);
     let lifecycles = reduce_turn_lifecycles(&rows, snapshot_id, truncated);
+    let operations = reduce_operations(&rows, snapshot_id);
 
     let task = task_summary(session, task);
     let source_session = source_session_summary(session);
@@ -62,7 +64,7 @@ pub(crate) fn project_session_summary(
     let latest_action = latest_action_summary(session, &rows, &lifecycles, snapshot_id);
     let pending_request = pending_request_summary(session, &source_id);
     let (reported_changes, changes_truncated) =
-        reported_changes_summary(&rows, truncated, snapshot_id);
+        reported_changes_summary(&operations.reported_changes, truncated);
     let (verification, checks_truncated) = verification_summary(&rows, truncated, snapshot_id);
     let outcome = outcome_summary(session, &rows, &lifecycles, snapshot_id);
     let usage = usage_summary(&rows, truncated);
@@ -97,7 +99,9 @@ pub(crate) fn project_session_summary(
             reasons: Vec::new(),
         },
     };
-    let (evidence_refs, refs_truncated) = gather_evidence_refs(&summary);
+    let selected_turn = selected_confirmed_turn(&lifecycles, session);
+    let operation_facts = scoped_operation_facts(&operations, session, selected_turn);
+    let (evidence_refs, refs_truncated) = gather_evidence_refs(&summary, &operation_facts);
     let collection_truncated = changes_truncated || checks_truncated || refs_truncated;
     let mut reasons = Vec::new();
     if truncated {
@@ -136,6 +140,16 @@ pub(crate) fn project_session_turn_lifecycles(
 ) -> Vec<TurnLifecycle> {
     let rows = normalized_rows(session, evidence);
     reduce_turn_lifecycles(&rows, Some(session.snapshot_id), truncated)
+}
+
+/// Reduce the exact session page through the shared operation reducer,
+/// preserving session source/session filtering and newest-revision handling.
+pub(crate) fn project_session_operations(
+    session: &RecordedSession,
+    evidence: &[&Observation],
+) -> OperationReduction {
+    let rows = normalized_rows(session, evidence);
+    reduce_operations(&rows, Some(session.snapshot_id))
 }
 
 fn normalized_rows<'a>(
@@ -753,52 +767,26 @@ fn count_value(reported: bool, sum: u64, truncated: bool) -> SummaryValue<u64> {
 }
 
 fn reported_changes_summary(
-    rows: &[&Observation],
+    records: &[ReportedChangeFact],
     truncated: bool,
-    snapshot_id: Option<agenturm_kernel::ReadSnapshot>,
 ) -> (SummaryValue<ReportedChangesSummary>, bool) {
-    let mut facts = Vec::new();
+    let mut facts = records.to_vec();
     let mut edit_records = 0_u64;
     let (mut added, mut updated, mut deleted, mut moved) = (0_u64, 0_u64, 0_u64, 0_u64);
     let mut target_records = 0_u64;
     let mut reported_targets = 0_u64;
-    for row in rows {
-        match &row.kind {
-            ObservationKind::FileEdit(edit) => {
+    for record in &facts {
+        match record.evidence {
+            ChangeEvidence::ReportedEdit => {
                 edit_records += 1;
-                let (a, u, d, m) = (
-                    u64::from(edit.added),
-                    u64::from(edit.updated),
-                    u64::from(edit.deleted),
-                    u64::from(edit.moved),
-                );
-                added += a;
-                updated += u;
-                deleted += d;
-                moved += m;
-                facts.push(ReportedChangeFact {
-                    evidence: ChangeEvidence::ReportedEdit,
-                    added: SummaryValue::Known(a),
-                    updated: SummaryValue::Known(u),
-                    deleted: SummaryValue::Known(d),
-                    moved: SummaryValue::Known(m),
-                    files: SummaryValue::NotApplicable,
-                    fact: FactRef::from_observation(row, snapshot_id),
-                });
+                added += record.added.known().copied().unwrap_or(0);
+                updated += record.updated.known().copied().unwrap_or(0);
+                deleted += record.deleted.known().copied().unwrap_or(0);
+                moved += record.moved.known().copied().unwrap_or(0);
             }
-            ObservationKind::FileChange(change) => {
-                let files = u64::from(change.files);
+            ChangeEvidence::ReportedTarget => {
                 target_records += 1;
-                reported_targets += files;
-                facts.push(ReportedChangeFact {
-                    evidence: ChangeEvidence::ReportedTarget,
-                    added: SummaryValue::NotApplicable,
-                    updated: SummaryValue::NotApplicable,
-                    deleted: SummaryValue::NotApplicable,
-                    moved: SummaryValue::NotApplicable,
-                    files: SummaryValue::Known(files),
-                    fact: FactRef::from_observation(row, snapshot_id),
-                });
+                reported_targets += record.files.known().copied().unwrap_or(0);
             }
             _ => {}
         }
@@ -1006,7 +994,58 @@ fn sum_u64(value: u128) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-fn gather_evidence_refs(summary: &WorkSummary) -> (Vec<FactRef>, bool) {
+fn operation_fact_in_scope(
+    fact: &FactRef,
+    session: &RecordedSession,
+    selected_turn: Option<&TurnLifecycle>,
+) -> bool {
+    if fact.source_id.as_str() != session.harness_id
+        || fact.session_id.as_deref() != Some(session.session_id.as_str())
+    {
+        return false;
+    }
+    if let Some(turn) = selected_turn {
+        return fact.worker_id == turn.key.worker_id
+            && fact.turn_id.as_deref() == Some(turn.key.turn_id.as_str());
+    }
+    if let Some(turn_id) = session.turn_id.as_deref()
+        && fact.turn_id.as_deref() != Some(turn_id)
+    {
+        return false;
+    }
+    if let Some(worker_id) = session.worker_id.as_deref()
+        && fact.worker_id.as_deref() != Some(worker_id)
+    {
+        return false;
+    }
+    true
+}
+
+fn scoped_operation_facts(
+    reduction: &OperationReduction,
+    session: &RecordedSession,
+    selected_turn: Option<&TurnLifecycle>,
+) -> Vec<FactRef> {
+    let mut facts = Vec::new();
+    for invocation in &reduction.invocations {
+        for fact in &invocation.facts {
+            if operation_fact_in_scope(fact, session, selected_turn) {
+                facts.push(fact.clone());
+            }
+        }
+    }
+    for unbound in &reduction.unbound_results {
+        if operation_fact_in_scope(&unbound.fact, session, selected_turn) {
+            facts.push(unbound.fact.clone());
+        }
+    }
+    facts
+}
+
+fn gather_evidence_refs(
+    summary: &WorkSummary,
+    operation_facts: &[FactRef],
+) -> (Vec<FactRef>, bool) {
     let mut refs = Vec::new();
     let mut truncated = false;
     let mut push = |fact: &FactRef| {
@@ -1042,6 +1081,9 @@ fn gather_evidence_refs(summary: &WorkSummary) -> (Vec<FactRef>, bool) {
     }
     if let Some(outcome) = summary.outcome.known() {
         push(&outcome.fact);
+    }
+    for fact in operation_facts {
+        push(fact);
     }
     (refs, truncated)
 }
@@ -1099,3 +1141,6 @@ mod tests;
 
 #[cfg(test)]
 mod v2_e02_tests;
+
+#[cfg(test)]
+mod v2_e03_tests;
