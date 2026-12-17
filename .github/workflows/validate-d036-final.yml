@@ -1,0 +1,523 @@
+name: D-036 final macOS release qualification
+
+on:
+  push:
+    branches: [ci/d036-final-9f741372]
+
+permissions:
+  contents: read
+
+jobs:
+  native-qualify:
+    name: Native packaged candidate and D-035 benchmark
+    runs-on: macos-15
+    timeout-minutes: 110
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify candidate host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          system_profiler SPHardwareDataType | grep -E 'Model|Chip|Memory' || true
+          pmset -g batt || true
+          [[ $(git diff --name-only 9f74137284c864b89149323cff5fbc6e081640d1 HEAD) == '.github/workflows/validate-d036-final.yml' ]]
+          git merge-base --is-ancestor 9f74137284c864b89149323cff5fbc6e081640d1 HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: Build debug fixtures for final terminal regression suites
+        run: |
+          CARGO_BUILD_JOBS=1 cargo build --locked \
+            --bin agenturm --bin agenturm-plugin-host \
+            --bin agenturm-pi-harness --bin agenturm-codex-harness \
+            --bin agenturm-claude-harness --bin agenturm-kiro-harness \
+            --bin agenturm-opencode-harness
+      - name: D-028 terminal and signal suites on final tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          export AGENTURM_RUNTIME_PLUGIN_HOST="$GITHUB_WORKSPACE/target/debug/agenturm-plugin-host"
+          export AGENTURM_RUNTIME_PI_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-pi-harness"
+          export AGENTURM_RUNTIME_CODEX_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-codex-harness"
+          export AGENTURM_RUNTIME_CLAUDE_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-claude-harness"
+          export AGENTURM_RUNTIME_KIRO_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-kiro-harness"
+          export AGENTURM_RUNTIME_OPENCODE_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-opencode-harness"
+          run_suite() {
+            local label=$1
+            shift
+            local log="$RUNNER_TEMP/$label.log"
+            if ! CARGO_BUILD_JOBS=1 cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            tail -n 8 "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          run_suite d028-ui-lib -p agenturm-ui --lib
+          run_suite d028-new-window -p agenturm-app --test new_window
+          run_suite d028-attention -p agenturm-app --test attention
+          log="$RUNNER_TEMP/d028-terminal-workflows.log"
+          if ! CARGO_BUILD_JOBS=1 cargo test --locked -p agenturm-app --test macos_terminal_workflows -- --test-threads=1 > "$log" 2>&1; then
+            cat "$log"
+            exit 1
+          fi
+          tail -n 20 "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]+ passed; 0 failed|test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          grep -q 'test external_signal_during_cockpit_restores_terminal_and_reaps_child ... ok' "$log"
+      - name: Build canonical release candidate bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/build-rust-macos-bundle.sh "$RUNNER_TEMP/candidate"
+          archive=$(find "$RUNNER_TEMP/candidate" -maxdepth 1 -name 'agenturm-*-macos-aarch64.tar.gz' -print -quit)
+          [[ -f $archive && -f $archive.sha256 ]]
+          (cd "$(dirname "$archive")" && shasum -a 256 --check "$(basename "$archive").sha256")
+          archive_sha=$(shasum -a 256 "$archive" | awk '{print $1}')
+          printf '%s\n' "$archive" > "$RUNNER_TEMP/candidate-archive.txt"
+          printf '%s\n' "$archive_sha" > "$RUNNER_TEMP/candidate-sha.txt"
+          echo "Candidate archive: $archive"
+          echo "Candidate archive SHA-256: $archive_sha"
+          cat "$archive.sha256"
+          file "$archive"
+          tar -tzf "$archive" | sort > "$RUNNER_TEMP/candidate-inventory.txt"
+          wc -l "$RUNNER_TEMP/candidate-inventory.txt"
+          mkdir -p "$RUNNER_TEMP/verify"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/verify" \
+            agenturm-0.3.29-macos-aarch64/release-metadata.json \
+            agenturm-0.3.29-macos-aarch64/agenturm-plugins.json
+          find "$RUNNER_TEMP/verify" -name release-metadata.json -exec cat {} \;
+      - name: Verify packaged candidate and installer natively
+        shell: bash
+        env:
+          AGENTURM_TESTED_SHA: 9f74137284c864b89149323cff5fbc6e081640d1
+          AGENTURM_RUNNER_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          AGENTURM_MACOS_QUALIFICATION_OUTPUT: ${{ runner.temp }}/candidate/macos-qualification.txt
+        run: |
+          set -euo pipefail
+          archive=$(cat "$RUNNER_TEMP/candidate-archive.txt")
+          scripts/verify-rust-macos-candidate.sh "$archive" | tee "$RUNNER_TEMP/candidate-verifier.log"
+          scripts/verify-rust-macos-install.sh "$archive" | tee "$RUNNER_TEMP/candidate-install-verifier.log"
+          cat "$RUNNER_TEMP/candidate/macos-qualification.txt"
+      - name: Upload candidate qualification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: d036-candidate-evidence
+          path: |
+            ${{ runner.temp }}/candidate/
+            ${{ runner.temp }}/candidate-verifier.log
+            ${{ runner.temp }}/candidate-install-verifier.log
+            ${{ runner.temp }}/candidate-inventory.txt
+          if-no-files-found: warn
+          compression-level: 0
+      - name: Build release binaries and D-035 environment
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked \
+            --target-dir "$RUNNER_TEMP/d035-target" \
+            --bin agenturm --bin agenturm-plugin-host --bin agenturm-pi-harness
+          python3 scripts/benchmark-cockpit.py --help >/dev/null
+          python3 scripts/benchmark-cockpit-reference.py --help >/dev/null
+          python3 scripts/benchmark-macos-cockpit.py --help >/dev/null
+          python3 -m venv "$RUNNER_TEMP/d035-venv"
+          "$RUNNER_TEMP/d035-venv/bin/python" -m pip install --disable-pip-version-check pyte==0.8.2
+      - name: Run final D-035 baseline and candidate release benchmarks
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/d035"
+          args=(
+            --binary-dir "$RUNNER_TEMP/d035-target/release"
+            --seed 35035 --observations 20000 --runs 12 --duration 5
+            --burst-rate 200 --burst-seconds 2
+            --collector-interval-ms 250 --mode-interval-ms 2000 --mode-repeats 1
+            --sample-interval 0.25
+          )
+          baseline_status=0
+          "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py \
+            "${args[@]}" \
+            --work-dir "$RUNNER_TEMP/d035/work-baseline" \
+            --report "$RUNNER_TEMP/d035/baseline.json" \
+            > "$RUNNER_TEMP/d035/baseline.log" 2>&1 || baseline_status=$?
+          echo "$baseline_status" > "$RUNNER_TEMP/d035/baseline.status"
+          cat "$RUNNER_TEMP/d035/baseline.log"
+          candidate_status=0
+          if [[ -f $RUNNER_TEMP/d035/baseline.json ]]; then
+            "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py \
+              "${args[@]}" \
+              --work-dir "$RUNNER_TEMP/d035/work-candidate" \
+              --report "$RUNNER_TEMP/d035/candidate.json" \
+              --baseline "$RUNNER_TEMP/d035/baseline.json" \
+              > "$RUNNER_TEMP/d035/candidate.log" 2>&1 || candidate_status=$?
+          else
+            candidate_status=2
+          fi
+          echo "$candidate_status" > "$RUNNER_TEMP/d035/candidate.status"
+          cat "$RUNNER_TEMP/d035/candidate.log"
+          python3 - "$RUNNER_TEMP/d035/baseline.json" "$RUNNER_TEMP/d035/candidate.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          for label, raw in (('baseline', sys.argv[1]), ('candidate', sys.argv[2])):
+              path = Path(raw)
+              if not path.is_file():
+                  print(f"{label}: missing report")
+                  continue
+              report = json.loads(path.read_text(encoding='utf-8'))
+              print(f"{label}: metadata={json.dumps(report.get('metadata', {}), sort_keys=True)}")
+              print(f"{label}: decisions={json.dumps(report.get('budget_decisions', []), sort_keys=True)}")
+              print(f"{label}: regressions={json.dumps(report.get('regressions', []), sort_keys=True)} blocker={report.get('blocker_target')} measurements={len(report.get('measurements', []))} resources={len(report.get('resources', []))} drains={len(report.get('drains', []))}")
+              for item in report.get('measurements', []):
+                  if item.get('scenario') == 'prompt-rename':
+                      print(f"{label} prompt-rename {item.get('metric')}: samples={item.get('samples')} median={item.get('median')} p95={item.get('p95')} values={item.get('values')}")
+          PY
+      - name: Upload D-035 benchmark reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: d036-benchmark-reports
+          path: |
+            ${{ runner.temp }}/d035/baseline.json
+            ${{ runner.temp }}/d035/candidate.json
+            ${{ runner.temp }}/d035/baseline.log
+            ${{ runner.temp }}/d035/candidate.log
+            ${{ runner.temp }}/d035/baseline.status
+            ${{ runner.temp }}/d035/candidate.status
+          if-no-files-found: warn
+          compression-level: 0
+      - name: Assert native qualification and benchmark status
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$RUNNER_TEMP/candidate/macos-qualification.txt"
+          grep -q '^version=' "$RUNNER_TEMP/candidate/macos-qualification.txt"
+          test -f "$RUNNER_TEMP/candidate-install-verifier.log"
+          test "$(cat "$RUNNER_TEMP/d035/baseline.status" 2>/dev/null || echo missing)" = 0
+          test "$(cat "$RUNNER_TEMP/d035/candidate.status" 2>/dev/null || echo missing)" = 0
+
+  distribution-qualify:
+    name: Curl, Homebrew, and packaged cross-feature qualification
+    runs-on: macos-15
+    timeout-minutes: 80
+    env:
+      CARGO_INCREMENTAL: "0"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_FROM_API: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+      HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify candidate host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          brew --version
+          [[ $(git diff --name-only 9f74137284c864b89149323cff5fbc6e081640d1 HEAD) == '.github/workflows/validate-d036-final.yml' ]]
+          git merge-base --is-ancestor 9f74137284c864b89149323cff5fbc6e081640d1 HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: Build candidate bundle and release packaging smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/build-rust-macos-bundle.sh "$RUNNER_TEMP/candidate"
+          archive=$(find "$RUNNER_TEMP/candidate" -maxdepth 1 -name 'agenturm-*-macos-aarch64.tar.gz' -print -quit)
+          [[ -f $archive && -f $archive.sha256 ]]
+          (cd "$(dirname "$archive")" && shasum -a 256 --check "$(basename "$archive").sha256")
+          archive_sha=$(shasum -a 256 "$archive" | awk '{print $1}')
+          printf '%s\n' "$archive" > "$RUNNER_TEMP/candidate-archive.txt"
+          printf '%s\n' "$archive_sha" > "$RUNNER_TEMP/candidate-sha.txt"
+          echo "Candidate archive SHA-256: $archive_sha"
+          codesign -dv --verbose=4 "$archive" 2>&1 | head -30 || true
+          bash -n scripts/build-rust-macos-bundle.sh
+          bash -n scripts/verify-rust-macos-release.sh
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -m py_compile scripts/stage-agenturm-homebrew-formula.py
+          bash scripts/verify-rust-macos-release.sh | tee "$RUNNER_TEMP/release-staging-check.log"
+      - name: Curl route install, upgrade, rollback with candidate archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate=$(cat "$RUNNER_TEMP/candidate-archive.txt")
+          candidate_sha=$(cat "$RUNNER_TEMP/candidate-sha.txt")
+          dist="$RUNNER_TEMP/d036-dist"
+          rm -rf "$dist"
+          mkdir -p "$dist/new" "$dist/old"
+          cp "$candidate" "$candidate.sha256" "$dist/new/"
+          for asset in agenturm-0.3.19-macos-aarch64.tar.gz agenturm-0.3.19-macos-aarch64.tar.gz.sha256; do
+            url="https://github.com/abhishekash/agenturm/releases/download/rust-v0.3.19/$asset"
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+              --output "$dist/old/$asset" "$url"
+          done
+          (cd "$dist/old" && shasum -a 256 --check agenturm-0.3.19-macos-aarch64.tar.gz.sha256)
+          port=$(python3 - <<'PY'
+          import socket
+          s = socket.socket()
+          s.bind(("127.0.0.1", 0))
+          print(s.getsockname()[1])
+          s.close()
+          PY
+          )
+          python3 -m http.server "$port" --bind 127.0.0.1 --directory "$dist/new" > "$RUNNER_TEMP/http-server.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          sleep 1
+          work="$RUNNER_TEMP/d036-curl"
+          rm -rf "$work"
+          mkdir -p "$work/unpack-current" "$work/unpack-old" "$work/empty-path" "$work/tmp" "$work/fresh-home" "$work/upgrade-home" "$work/downloaded"
+          curl --proto '=http' -fsSL --retry 5 "http://127.0.0.1:$port/agenturm-0.3.29-macos-aarch64.tar.gz" \
+            -o "$work/downloaded/agenturm-0.3.29-macos-aarch64.tar.gz"
+          cp "$candidate.sha256" "$work/downloaded/agenturm-0.3.29-macos-aarch64.tar.gz.sha256"
+          downloaded_archive="$work/downloaded/agenturm-0.3.29-macos-aarch64.tar.gz"
+          downloaded_sidecar="$work/downloaded/agenturm-0.3.29-macos-aarch64.tar.gz.sha256"
+          [[ $(shasum -a 256 "$downloaded_archive" | awk '{print $1}') == "$candidate_sha" ]]
+          tar -xzf "$candidate" -C "$work/unpack-current" agenturm-0.3.29-macos-aarch64/install-rust-macos.sh
+          tar -xzf "$dist/old/agenturm-0.3.19-macos-aarch64.tar.gz" -C "$work/unpack-old" agenturm-0.3.19-macos-aarch64/install-rust-macos.sh
+          current_installer="$work/unpack-current/agenturm-0.3.29-macos-aarch64/install-rust-macos.sh"
+          previous_installer="$work/unpack-old/agenturm-0.3.19-macos-aarch64/install-rust-macos.sh"
+          [[ -f $current_installer && -f $previous_installer ]]
+          # Fresh curl route install in disposable HOME/prefix.
+          HOME="$work/fresh-home" TMPDIR="$work/tmp" bash "$current_installer" install \
+            --version 0.3.29 --archive "$downloaded_archive" --checksum "$downloaded_sidecar" \
+            > "$work/fresh-install.log"
+          fresh_root="$work/fresh-home/Library/Application Support/Agenturm/Rust"
+          fresh_launcher="$work/fresh-home/.local/bin/agenturm-rust"
+          [[ $(env -i HOME="$work/fresh-home" PATH="$work/empty-path" "$fresh_launcher" --version) == 'agenturm 0.3.29' ]]
+          release="$fresh_root/releases/agenturm-0.3.29-macos-aarch64"
+          [[ -L $fresh_launcher && $(readlink "$fresh_launcher") == "$release/bin/agenturm" ]]
+          for binary in agenturm agenturm-plugin-host agenturm-codex-harness agenturm-pi-harness agenturm-claude-harness agenturm-kiro-harness agenturm-opencode-harness; do
+            [[ -f "$release/bin/$binary" && ! -L "$release/bin/$binary" && -x "$release/bin/$binary" ]]
+          done
+          [[ $(grep -o '"plugin_id"' "$release/agenturm-plugins.json" | wc -l | tr -d '[:space:]') == 5 ]]
+          grep -q '"target": "aarch64-apple-darwin"' "$release/release-metadata.json"
+          grep -q '"minimum_macos": "13.0"' "$release/release-metadata.json"
+          grep -q '"signature": "unsigned"' "$release/release-metadata.json"
+          grep -q '"notarization": "none"' "$release/release-metadata.json"
+          # Upgrade and rollback through curl installer in a second disposable HOME.
+          HOME="$work/upgrade-home" TMPDIR="$work/tmp" bash "$previous_installer" install \
+            --version 0.3.19 --archive "$dist/old/agenturm-0.3.19-macos-aarch64.tar.gz" \
+            --checksum "$dist/old/agenturm-0.3.19-macos-aarch64.tar.gz.sha256" > "$work/old-install.log"
+          upgrade_launcher="$work/upgrade-home/.local/bin/agenturm-rust"
+          [[ $(env -i HOME="$work/upgrade-home" PATH="$work/empty-path" "$upgrade_launcher" --version) == 'agenturm 0.3.19' ]]
+          upgrade_root="$work/upgrade-home/Library/Application Support/Agenturm/Rust"
+          history="$upgrade_root/history.sqlite"
+          config="$upgrade_root/config.toml"
+          printf 'd036-history-retained\n' > "$history"
+          printf 'd036-config-retained\n' > "$config"
+          before_hashes=$(shasum -a 256 "$history" "$config")
+          HOME="$work/upgrade-home" TMPDIR="$work/tmp" bash "$current_installer" update \
+            --version 0.3.29 --archive "$downloaded_archive" --checksum "$downloaded_sidecar" \
+            > "$work/upgrade-install.log"
+          [[ $(env -i HOME="$work/upgrade-home" PATH="$work/empty-path" "$upgrade_launcher" --version) == 'agenturm 0.3.29' ]]
+          [[ $(shasum -a 256 "$history" "$config") == "$before_hashes" ]]
+          HOME="$work/upgrade-home" TMPDIR="$work/tmp" bash "$current_installer" update \
+            --version 0.3.29 --archive "$downloaded_archive" --checksum "$downloaded_sidecar" \
+            > "$work/repeat-install.log"
+          HOME="$work/upgrade-home" TMPDIR="$work/tmp" bash "$current_installer" rollback > "$work/rollback-old.log"
+          [[ $(env -i HOME="$work/upgrade-home" PATH="$work/empty-path" "$upgrade_launcher" --version) == 'agenturm 0.3.19' ]]
+          HOME="$work/upgrade-home" TMPDIR="$work/tmp" bash "$current_installer" rollback > "$work/rollback-new.log"
+          [[ $(env -i HOME="$work/upgrade-home" PATH="$work/empty-path" "$upgrade_launcher" --version) == 'agenturm 0.3.29' ]]
+          [[ $(shasum -a 256 "$history" "$config") == "$before_hashes" ]]
+          HOME="$work/upgrade-home" TMPDIR="$work/tmp" bash "$current_installer" uninstall
+          [[ ! -e $upgrade_launcher && ! -L $upgrade_launcher ]]
+          [[ $(shasum -a 256 "$history" "$config") == "$before_hashes" ]]
+          [[ $(cat "$history") == d036-history-retained && $(cat "$config") == d036-config-retained ]]
+          echo "Curl route passed: candidate digest $candidate_sha fresh install; 0.3.19 -> 0.3.29 upgrade, repeat, rollback both directions, uninstall; history/config retained"
+      - name: Homebrew route with disposable tap, audit, install, upgrade, rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate=$(cat "$RUNNER_TEMP/candidate-archive.txt")
+          candidate_sha=$(cat "$RUNNER_TEMP/candidate-sha.txt")
+          dist="$RUNNER_TEMP/d036-dist"
+          mkdir -p "$dist/new"
+          cp "$candidate" "$candidate.sha256" "$dist/new/"
+          port=$(python3 - <<'PY'
+          import socket
+          s = socket.socket()
+          s.bind(("127.0.0.1", 0))
+          print(s.getsockname()[1])
+          s.close()
+          PY
+          )
+          python3 -m http.server "$port" --bind 127.0.0.1 --directory "$dist/new" > "$RUNNER_TEMP/http-brew-server.log" 2>&1 &
+          server_pid=$!
+          tap="$RUNNER_TEMP/d036-tap"
+          tap_link="$(brew --repository)/Library/Taps/abhishekash/homebrew-tap"
+          cleanup() {
+            brew uninstall abhishekash/tap/agenturm >/dev/null 2>&1 || true
+            brew untap abhishekash/tap >/dev/null 2>&1 || true
+            [[ -L $tap_link ]] && rm -f "$tap_link" || true
+            kill "$server_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          sleep 1
+          rm -rf "$tap"
+          git clone --depth 1 --branch main https://github.com/abhishekash/homebrew-tap.git "$tap"
+          previous_formula="$RUNNER_TEMP/previous-agenturm.rb"
+          cp "$tap/Formula/agenturm.rb" "$previous_formula"
+          grep -q 'version "0.3.19"' "$previous_formula"
+          # Stage real published 0.3.29 formula for style/audit on this revision.
+          release_dir="$RUNNER_TEMP/d036-release-0.3.29"
+          rm -rf "$release_dir"
+          mkdir -p "$release_dir"
+          gh release view rust-v0.3.29 --repo abhishekash/agenturm --json assets > "$RUNNER_TEMP/d036-release-assets.json"
+          for target in macos-aarch64 linux-x86_64 linux-aarch64; do
+            for suffix in .tar.gz .tar.gz.sha256; do
+              asset="agenturm-0.3.29-$target$suffix"
+              url="https://github.com/abhishekash/agenturm/releases/download/rust-v0.3.29/$asset"
+              curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+                --output "$release_dir/$asset" "$url"
+            done
+            (cd "$release_dir" && shasum -a 256 --check "agenturm-0.3.29-$target.tar.gz.sha256")
+          done
+          status=$(python3 scripts/stage-agenturm-homebrew-formula.py \
+            --version 0.3.29 --release-dir "$release_dir" \
+            --release-assets "$RUNNER_TEMP/d036-release-assets.json" --tap-dir "$tap")
+          [[ $status == 'updated 0.3.19 -> 0.3.29' ]]
+          brew untap abhishekash/tap >/dev/null 2>&1 || true
+          rm -rf "$tap_link"
+          mkdir -p "$(dirname "$tap_link")"
+          ln -s "$tap" "$tap_link"
+          brew trust abhishekash/tap
+          brew style "$tap/Formula/agenturm.rb"
+          brew audit --strict --new --online --formula abhishekash/tap/agenturm
+          # Generate candidate formula from the D-033 template with candidate macos digest and local mirror URL.
+          python3 - "$candidate" "$candidate_sha" "$port" "$tap/Formula/agenturm.rb" <<'PY'
+          import hashlib, importlib.util, json, pathlib, re, sys
+          candidate, candidate_sha, port, formula_path = sys.argv[1:]
+          spec = importlib.util.spec_from_file_location("stage", "scripts/stage-agenturm-homebrew-formula.py")
+          stage = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(stage)
+          linux = {}
+          for target in ("linux-x86_64", "linux-aarch64"):
+              sidecar = pathlib.Path(candidate).with_name(f"agenturm-0.3.29-{target}.tar.gz.sha256")
+          digests = {"macos-aarch64": candidate_sha}
+          import urllib.request
+          for target in ("linux-x86_64", "linux-aarch64"):
+              url = f"https://github.com/abhishekash/agenturm/releases/download/rust-v0.3.29/agenturm-0.3.29-{target}.tar.gz.sha256"
+              with urllib.request.urlopen(url, timeout=30) as response:
+                  digests[target] = response.read().decode("ascii").split()[0]
+          formula = stage.render_formula("0.3.29", digests)
+          old_url = "https://github.com/abhishekash/agenturm/releases/download/rust-v0.3.29/agenturm-0.3.29-macos-aarch64.tar.gz"
+          new_url = f"http://127.0.0.1:{port}/agenturm-0.3.29-macos-aarch64.tar.gz"
+          assert old_url in formula
+          formula = formula.replace(old_url, new_url, 1)
+          pathlib.Path(formula_path).write_text(formula, encoding="utf-8")
+          PY
+          candidate_formula="$RUNNER_TEMP/candidate-agenturm.rb"
+          cp "$tap/Formula/agenturm.rb" "$candidate_formula"
+          brew style "$tap/Formula/agenturm.rb"
+          # Fresh candidate install/test/uninstall.
+          brew install abhishekash/tap/agenturm
+          [[ $(agenturm --version) == 'agenturm 0.3.29' ]]
+          [[ $(brew list --versions agenturm) == 'agenturm 0.3.29' ]]
+          brew test --verbose abhishekash/tap/agenturm
+          bundle_root="$(brew --prefix)/opt/agenturm/libexec/agenturm"
+          [[ -f "$bundle_root/agenturm-plugins.json" ]]
+          ruby -rjson -e 'c=JSON.parse(File.read(ARGV[0])); abort "bad catalog" unless c["version"]==1 && c["plugins"].length==5' "$bundle_root/agenturm-plugins.json"
+          for adapter in codex pi claude kiro opencode; do
+            test -x "$bundle_root/bin/agenturm-$adapter-harness"
+          done
+          history="$HOME/Library/Application Support/Agenturm/Rust/history.sqlite"
+          config="$HOME/.config/agenturm/config.toml"
+          mkdir -p "$(dirname "$history")" "$(dirname "$config")"
+          printf 'd036-brew-fresh-history\n' > "$history"
+          printf 'd036-brew-fresh-config\n' > "$config"
+          fresh_hashes=$(shasum -a 256 "$history" "$config")
+          brew uninstall abhishekash/tap/agenturm
+          [[ $(shasum -a 256 "$history" "$config") == "$fresh_hashes" ]]
+          # Upgrade path: old 0.3.19 formula, then candidate formula.
+          cp "$previous_formula" "$tap/Formula/agenturm.rb"
+          brew install abhishekash/tap/agenturm
+          [[ $(agenturm --version) == 'agenturm 0.3.19' ]]
+          printf 'd036-brew-upgrade-history\n' > "$history"
+          printf 'd036-brew-upgrade-config\n' > "$config"
+          upgrade_hashes=$(shasum -a 256 "$history" "$config")
+          cp "$candidate_formula" "$tap/Formula/agenturm.rb"
+          brew upgrade abhishekash/tap/agenturm
+          [[ $(agenturm --version) == 'agenturm 0.3.29' ]]
+          [[ $(brew list --versions agenturm) == 'agenturm 0.3.29' ]]
+          brew test --verbose abhishekash/tap/agenturm
+          [[ $(shasum -a 256 "$history" "$config") == "$upgrade_hashes" ]]
+          brew uninstall abhishekash/tap/agenturm
+          [[ $(shasum -a 256 "$history" "$config") == "$upgrade_hashes" ]]
+          # Roll back to previous 0.3.19 through the tap.
+          cp "$previous_formula" "$tap/Formula/agenturm.rb"
+          brew install abhishekash/tap/agenturm
+          [[ $(agenturm --version) == 'agenturm 0.3.19' ]]
+          [[ $(shasum -a 256 "$history" "$config") == "$upgrade_hashes" ]]
+          brew uninstall abhishekash/tap/agenturm
+          [[ $(shasum -a 256 "$history" "$config") == "$upgrade_hashes" ]]
+          echo "Homebrew route passed: audit actual staged formula; candidate local-tap fresh install/test/uninstall, 0.3.19 -> 0.3.29 upgrade, rollback reinstall 0.3.19; adapters/catalog and history/config retained; candidate sha $candidate_sha"
+      - name: Packaged candidate collector and UI cross-feature smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=$(cat "$RUNNER_TEMP/candidate-archive.txt")
+          mkdir -p "$RUNNER_TEMP/d036-unpacked"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/d036-unpacked"
+          bundle=$(find "$RUNNER_TEMP/d036-unpacked" -maxdepth 1 -type d -name 'agenturm-*-macos-aarch64' -print -quit)
+          [[ -d "$bundle/bin" ]]
+          python3 -m venv "$RUNNER_TEMP/d036-venv"
+          "$RUNNER_TEMP/d036-venv/bin/python" -m pip install --disable-pip-version-check pyte==0.8.2
+          "$RUNNER_TEMP/d036-venv/bin/python" scripts/benchmark-macos-cockpit.py \
+            --binary-dir "$bundle/bin" \
+            --work-dir "$RUNNER_TEMP/d036-smoke-work" \
+            --report "$RUNNER_TEMP/d036-smoke.json" \
+            --seed 35035 --observations 200 --runs 2 --duration 1.5 \
+            --burst-rate 200 --burst-seconds 0.5 \
+            --collector-interval-ms 200 --mode-interval-ms 1000 --mode-repeats 1 \
+            --sample-interval 0.25 --scenarios high-rate,missing-source,sleep-resume \
+            > "$RUNNER_TEMP/d036-smoke.log" 2>&1 || { cat "$RUNNER_TEMP/d036-smoke.log"; exit 1; }
+          cat "$RUNNER_TEMP/d036-smoke.log"
+          python3 - "$RUNNER_TEMP/d036-smoke.json" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1], encoding='utf-8'))
+          assert report.get('regressions') == [], report.get('regressions')
+          assert report.get('drains') and all(item['drain']['passed'] for item in report['drains']), report.get('drains')
+          print('Packaged candidate collector+UI smoke passed:', len(report['drains']), 'exact drains, zero regressions')
+          PY
+      - name: Record distribution evidence summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo '### D-036 distribution evidence'
+            echo "candidate_archive=$(cat "$RUNNER_TEMP/candidate-archive.txt" 2>/dev/null || true)"
+            echo "candidate_sha256=$(cat "$RUNNER_TEMP/candidate-sha.txt" 2>/dev/null || true)"
+            echo "runner_url=https://github.com/abhishekash/agenturm/actions/runs/$GITHUB_RUN_ID"
+            echo "macos=$(sw_vers -productVersion) arch=$(uname -m)"
+            echo "brew=$(brew --version | head -1)"
+          } | tee "$RUNNER_TEMP/d036-distribution-summary.txt"
+      - name: Upload distribution evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: d036-distribution-evidence
+          path: |
+            ${{ runner.temp }}/d036-distribution-summary.txt
+            ${{ runner.temp }}/release-staging-check.log
+            ${{ runner.temp }}/candidate/
+            ${{ runner.temp }}/d036-smoke.json
+            ${{ runner.temp }}/d036-smoke.log
+          if-no-files-found: warn
+          compression-level: 0
