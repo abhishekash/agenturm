@@ -90,6 +90,60 @@ fn standalone_receiver_preserves_history_with_a_legacy_age_policy() {
 }
 
 #[test]
+fn v2_b01_standalone_receiver_does_not_override_policy() {
+    let root = Scratch::new();
+    let db = root.0.join("history.sqlite");
+    let mut store = Store::open(&db).unwrap();
+    let now = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap();
+    let row = |event: &str, time| Observation {
+        harness_id: ExtensionId::parse("harness.test").unwrap(),
+        event_id: event.into(),
+        revision: 0,
+        identity: ObservationIdentity::session("fixture"),
+        observed_at_unix_ns: time,
+        kind: ObservationKind::SessionStarted,
+    };
+    let rows = [
+        row("old", now - 2 * DAY_NS),
+        row("recent", now - 1_000_000_000),
+    ];
+    store.commit("harness.test", None, "one", &rows).unwrap();
+    drop(store);
+    let set = json(run(&db, &["set", "--max-age-days", "30"]));
+    assert_eq!(set["policy"]["max_age_ns"], 30 * DAY_NS);
+    {
+        let _receiver = Receiver::start(&db);
+        assert_eq!(json(run(&db, &["status"])), set);
+        let saved = Store::open_read_only(&db).unwrap();
+        assert_eq!(
+            saved
+                .query_observations(&ObservationQuery::latest(10))
+                .unwrap()
+                .observations
+                .len(),
+            2
+        );
+    }
+    let mut reopened = Store::open(&db).unwrap();
+    reopened.initialize_managed_retention().unwrap();
+    assert_eq!(
+        reopened
+            .automatic_retention_status()
+            .unwrap()
+            .policy
+            .unwrap()
+            .max_age_ns,
+        Some(30 * DAY_NS)
+    );
+}
+
+#[test]
 fn invalid_retention_options_and_read_only_status_do_not_create_history() {
     let root = Scratch::new();
     let db = root.0.join("absent.sqlite");

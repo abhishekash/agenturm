@@ -8,12 +8,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Retained evidence is not age-pruned by default.
 pub const DEFAULT_RETENTION_AGE_NS: Option<u64> = None;
 const POLICY_KEY: &str = "automatic_retention";
+const POLICY_ORIGIN_KEY: &str = "automatic_retention_origin";
+const POLICY_MARKER_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutomaticRetentionPolicy {
     /// `None` explicitly disables age retention; absence of a policy is distinct.
     pub max_age_ns: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RetentionPolicyOrigin {
+    User,
+    ManagedCompatibility,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AutomaticRetentionOrigin {
+    version: u32,
+    origin: RetentionPolicyOrigin,
 }
 
 impl AutomaticRetentionPolicy {
@@ -49,6 +65,14 @@ impl Store {
     }
 
     pub fn set_automatic_retention(&mut self, policy: AutomaticRetentionPolicy) -> Result<()> {
+        self.write_automatic_retention(policy, RetentionPolicyOrigin::User)
+    }
+
+    fn write_automatic_retention(
+        &mut self,
+        policy: AutomaticRetentionPolicy,
+        origin: RetentionPolicyOrigin,
+    ) -> Result<()> {
         let policy = policy.validate()?;
         #[cfg(target_os = "linux")]
         if self.writer_lease.is_none() {
@@ -60,23 +84,40 @@ impl Store {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let marker = AutomaticRetentionOrigin {
+            version: POLICY_MARKER_VERSION,
+            origin,
+        };
         transaction.execute(
             "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [POLICY_KEY, &serde_json::to_string(&policy)?],
+        )?;
+        transaction.execute(
+            "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [POLICY_ORIGIN_KEY, &serde_json::to_string(&marker)?],
         )?;
         transaction.commit()?;
         Ok(())
     }
 
     /// Disable age policies from earlier collectors without moving their cutoff.
+    /// Explicitly chosen policies, including explicit disable, are preserved.
     pub fn initialize_managed_retention(&mut self) -> Result<()> {
-        if self
-            .automatic_retention_status()?
-            .policy
-            .is_some_and(|policy| policy.max_age_ns.is_some())
-        {
-            self.set_automatic_retention(AutomaticRetentionPolicy { max_age_ns: None })?;
+        let legacy_age = {
+            let transaction = self.connection.unchecked_transaction()?;
+            let has_age =
+                read_stored_policy(&transaction)?.is_some_and(|policy| policy.max_age_ns.is_some());
+            let marked = read_policy_origin(&transaction)?.is_some();
+            transaction.commit()?;
+            has_age && !marked
+        };
+        if legacy_age {
+            self.write_automatic_retention(
+                AutomaticRetentionPolicy { max_age_ns: None },
+                RetentionPolicyOrigin::ManagedCompatibility,
+            )?;
         }
         Ok(())
     }
@@ -122,7 +163,7 @@ impl Store {
     }
 }
 
-fn read_policy(connection: &Connection) -> Result<Option<AutomaticRetentionPolicy>> {
+fn read_stored_policy(connection: &Connection) -> Result<Option<AutomaticRetentionPolicy>> {
     let raw: Option<String> = connection
         .query_row(
             "SELECT value FROM agenturm_store_meta WHERE key = ?1",
@@ -134,6 +175,26 @@ fn read_policy(connection: &Connection) -> Result<Option<AutomaticRetentionPolic
         .transpose()?
         .map(AutomaticRetentionPolicy::validate)
         .transpose()
+}
+
+fn read_policy_origin(connection: &Connection) -> Result<Option<AutomaticRetentionOrigin>> {
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+            [POLICY_ORIGIN_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .and_then(|raw| serde_json::from_str::<AutomaticRetentionOrigin>(&raw).ok())
+        .filter(|marker| marker.version == POLICY_MARKER_VERSION))
+}
+
+fn read_policy(connection: &Connection) -> Result<Option<AutomaticRetentionPolicy>> {
+    if read_policy_origin(connection)?.is_none() {
+        return Ok(None);
+    }
+    read_stored_policy(connection)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -172,11 +233,12 @@ mod tests {
         let mut store = Store::open(&path).unwrap();
         store.initialize_managed_retention().unwrap();
         assert!(store.automatic_retention_status().unwrap().policy.is_none());
-        store
-            .set_automatic_retention(AutomaticRetentionPolicy {
+        write_unmarked_policy(
+            &store,
+            AutomaticRetentionPolicy {
                 max_age_ns: Some(14 * 86_400 * 1_000_000_000),
-            })
-            .unwrap();
+            },
+        );
         drop(store);
         let mut reopened = Store::open(&path).unwrap();
         reopened.initialize_managed_retention().unwrap();
@@ -299,5 +361,311 @@ mod tests {
         }
         assert!(store.apply_automatic_retention(u64::MAX).is_err());
         assert_eq!(store.automatic_retention_status().unwrap(), original);
+    }
+
+    const DAY_NS: u64 = 86_400 * 1_000_000_000;
+
+    fn row(event: &str, timestamp: u64) -> Observation {
+        Observation {
+            harness_id: ExtensionId::parse("harness.test").unwrap(),
+            event_id: event.into(),
+            revision: 0,
+            identity: ObservationIdentity::session("one"),
+            observed_at_unix_ns: timestamp,
+            kind: ObservationKind::SessionStarted,
+        }
+    }
+
+    fn stored_policy(store: &Store) -> Option<AutomaticRetentionPolicy> {
+        store
+            .connection
+            .query_row(
+                "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+                [POLICY_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .unwrap()
+            .map(|raw| serde_json::from_str(&raw).unwrap())
+    }
+
+    fn write_unmarked_policy(store: &Store, policy: AutomaticRetentionPolicy) {
+        store
+            .connection
+            .execute(
+                "DELETE FROM agenturm_store_meta WHERE key = 'automatic_retention_origin'",
+                [],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [POLICY_KEY, &serde_json::to_string(&policy).unwrap()],
+            )
+            .unwrap();
+    }
+
+    fn assert_user_origin_marker(store: &Store) {
+        let raw: String = store
+            .connection
+            .query_row(
+                "SELECT value FROM agenturm_store_meta WHERE key = 'automatic_retention_origin'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let marker: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(marker["version"], 1);
+        assert_eq!(marker["origin"], "user");
+    }
+
+    #[test]
+    fn v2_b01_explicit_30_day_policy_survives_restart() {
+        let root = Scratch::new();
+        let path = root.0.join("explicit.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        store.initialize_managed_retention().unwrap();
+        store
+            .set_automatic_retention(AutomaticRetentionPolicy {
+                max_age_ns: Some(30 * DAY_NS),
+            })
+            .unwrap();
+        drop(store);
+
+        // Both managed startup paths call initialize_managed_retention; keep
+        // the explicit policy across each reopened startup.
+        for _ in 0..2 {
+            let mut reopened = Store::open(&path).unwrap();
+            reopened.initialize_managed_retention().unwrap();
+            assert_eq!(
+                reopened
+                    .automatic_retention_status()
+                    .unwrap()
+                    .policy
+                    .unwrap()
+                    .max_age_ns,
+                Some(30 * DAY_NS)
+            );
+            drop(reopened);
+        }
+
+        let mut active = Store::open(&path).unwrap();
+        assert_user_origin_marker(&active);
+        active.initialize_managed_retention().unwrap();
+        active
+            .commit(
+                "harness.test",
+                None,
+                "cursor-one",
+                &[row("old", 1), row("recent", 31 * DAY_NS)],
+            )
+            .unwrap();
+        let outcome = active
+            .apply_automatic_retention(31 * DAY_NS + 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.removed_observations, 1);
+        assert_eq!(outcome.cutoff_unix_ns, DAY_NS + 1);
+    }
+
+    #[test]
+    fn v2_b01_disabled_policy_survives_restart() {
+        let root = Scratch::new();
+        let path = root.0.join("disabled.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        store
+            .commit("harness.test", None, "cursor-one", &[row("fixture", 1)])
+            .unwrap();
+        store
+            .set_automatic_retention(AutomaticRetentionPolicy {
+                max_age_ns: Some(DAY_NS),
+            })
+            .unwrap();
+        store
+            .set_automatic_retention(AutomaticRetentionPolicy { max_age_ns: None })
+            .unwrap();
+        assert_user_origin_marker(&store);
+        drop(store);
+
+        for _ in 0..2 {
+            let mut reopened = Store::open(&path).unwrap();
+            reopened.initialize_managed_retention().unwrap();
+            let status = reopened.automatic_retention_status().unwrap();
+            assert_eq!(
+                status.policy,
+                Some(AutomaticRetentionPolicy { max_age_ns: None })
+            );
+            assert!(
+                reopened
+                    .apply_automatic_retention(100 * DAY_NS)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                reopened
+                    .query_observations(&ObservationQuery::latest(10))
+                    .unwrap()
+                    .observations
+                    .len(),
+                1
+            );
+            drop(reopened);
+        }
+    }
+
+    #[test]
+    fn v2_b01_legacy_unmarked_policy_is_not_silently_activated() {
+        let root = Scratch::new();
+        let path = root.0.join("legacy.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        store
+            .commit(
+                "harness.test",
+                None,
+                "cursor-one",
+                &[row("old", 1), row("recent", 10 * DAY_NS)],
+            )
+            .unwrap();
+        write_unmarked_policy(
+            &store,
+            AutomaticRetentionPolicy {
+                max_age_ns: Some(DAY_NS),
+            },
+        );
+        assert!(store.automatic_retention_status().unwrap().policy.is_none());
+        assert!(
+            store
+                .apply_automatic_retention(10 * DAY_NS)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .query_observations(&ObservationQuery::latest(10))
+                .unwrap()
+                .observations
+                .len(),
+            2
+        );
+
+        store.initialize_managed_retention().unwrap();
+        let status = store.automatic_retention_status().unwrap();
+        assert_eq!(
+            status.policy,
+            Some(AutomaticRetentionPolicy { max_age_ns: None })
+        );
+        assert_eq!(status.cutoff_unix_ns, 0);
+        assert!(
+            store
+                .apply_automatic_retention(10 * DAY_NS)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            stored_policy(&store),
+            Some(AutomaticRetentionPolicy { max_age_ns: None })
+        );
+        drop(store);
+
+        let mut reopened = Store::open(&path).unwrap();
+        reopened.initialize_managed_retention().unwrap();
+        assert_eq!(
+            reopened.automatic_retention_status().unwrap().policy,
+            Some(AutomaticRetentionPolicy { max_age_ns: None })
+        );
+        assert!(
+            reopened
+                .apply_automatic_retention(10 * DAY_NS)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            reopened
+                .query_observations(&ObservationQuery::latest(10))
+                .unwrap()
+                .observations
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn v2_b01_existing_cutoff_never_moves_backwards() {
+        let root = Scratch::new();
+        let path = root.0.join("cutoff.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        store
+            .commit(
+                "harness.test",
+                None,
+                "cursor-one",
+                &[row("old", 1), row("recent", 100)],
+            )
+            .unwrap();
+        store
+            .set_automatic_retention(AutomaticRetentionPolicy {
+                max_age_ns: Some(10),
+            })
+            .unwrap();
+        let first = store.apply_automatic_retention(30).unwrap().unwrap();
+        assert_eq!(first.cutoff_unix_ns, 20);
+        assert_eq!(first.removed_observations, 1);
+        drop(store);
+
+        // An old history can carry an applied cutoff beside an unmarked age.
+        // Managed startup disables the age without moving the cutoff.
+        let mut legacy = Store::open(&path).unwrap();
+        write_unmarked_policy(
+            &legacy,
+            AutomaticRetentionPolicy {
+                max_age_ns: Some(10),
+            },
+        );
+        assert!(legacy.apply_automatic_retention(40).unwrap().is_none());
+        legacy.initialize_managed_retention().unwrap();
+        assert_eq!(
+            legacy.automatic_retention_status().unwrap().cutoff_unix_ns,
+            20
+        );
+        assert!(legacy.apply_automatic_retention(50).unwrap().is_none());
+        drop(legacy);
+
+        let mut reopened = Store::open(&path).unwrap();
+        reopened.initialize_managed_retention().unwrap();
+        assert_eq!(
+            reopened
+                .automatic_retention_status()
+                .unwrap()
+                .cutoff_unix_ns,
+            20
+        );
+        reopened
+            .set_automatic_retention(AutomaticRetentionPolicy {
+                max_age_ns: Some(100),
+            })
+            .unwrap();
+        assert!(reopened.apply_automatic_retention(31).unwrap().is_none());
+        assert_eq!(
+            reopened
+                .automatic_retention_status()
+                .unwrap()
+                .cutoff_unix_ns,
+            20
+        );
+        let forward = reopened.apply_automatic_retention(1_000).unwrap().unwrap();
+        assert_eq!(forward.cutoff_unix_ns, 900);
+        reopened
+            .set_automatic_retention(AutomaticRetentionPolicy { max_age_ns: None })
+            .unwrap();
+        assert!(reopened.apply_automatic_retention(1_001).unwrap().is_none());
+        assert_eq!(
+            reopened
+                .automatic_retention_status()
+                .unwrap()
+                .cutoff_unix_ns,
+            900
+        );
     }
 }
