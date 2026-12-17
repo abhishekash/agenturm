@@ -34,6 +34,8 @@ mod reader_interaction_tests;
 mod review_visibility;
 #[cfg(test)]
 mod roster_filter_tests;
+#[cfg(test)]
+mod v2_fixture;
 mod terminal;
 mod terminal_signal;
 mod view_io;
