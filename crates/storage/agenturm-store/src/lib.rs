@@ -16,14 +16,17 @@
 
 mod automatic_retention;
 mod backup;
+pub mod cleanup_preview;
 mod content_grant;
 mod eval_detail;
 mod eval_inventory;
 mod eval_outcome;
+pub mod evidence_codec;
 mod history_projection;
 mod history_read;
 mod host_inventory;
 mod linked_trace;
+mod maintenance;
 pub mod metric_history;
 pub mod native_attention;
 mod native_codex_metadata;
@@ -37,6 +40,7 @@ mod retention;
 mod review_ledger;
 mod session_catalog;
 pub mod storage_profile;
+pub mod storage_status;
 mod telemetry_log_text;
 mod telemetry_payload;
 pub mod usage_history;
@@ -68,6 +72,10 @@ use linked_trace::TraceLink;
 pub use linked_trace::{
     McpTraceQuery, ResolvedTraceReview, ResolvedTraceTurn, StandaloneTraceQuery, TraceReviewQuery,
     TraceTurnQuery,
+};
+pub use maintenance::{
+    MAX_MAINTENANCE_BATCH_RECORDS, RetentionMaintenanceCursor, RetentionMaintenanceState,
+    RetentionMaintenanceStatus, RetentionMaintenanceStep,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native_codex_metadata::{

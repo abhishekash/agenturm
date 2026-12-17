@@ -4,9 +4,9 @@ use agenturm_app::{
     execute_eval_detail_stdout, execute_evals, execute_ingest, execute_inspect_ui,
     execute_investigation, execute_payload_stdout, execute_prune, execute_query,
     execute_restore_workspace, execute_retention, execute_selected_review, execute_service,
-    execute_span_jsonl_import, execute_summary, execute_task_stdout, execute_trace_import,
-    execute_trace_receiver, execute_trace_run, execute_watch, parse_os_command, render,
-    with_private_stdout,
+    execute_span_jsonl_import, execute_storage, execute_summary, execute_task_stdout,
+    execute_trace_import, execute_trace_receiver, execute_trace_run, execute_watch,
+    parse_os_command, render, with_private_stdout,
 };
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -228,6 +228,18 @@ fn main() -> ExitCode {
             Err(message) => {
                 eprintln!("retention failed: {message}");
                 return ExitCode::FAILURE;
+            }
+        },
+        Command::Storage(options) => match execute_storage(&options) {
+            Ok(result) => {
+                print!("{}", result.output);
+                if result.exit_code != 0 {
+                    return ExitCode::from(result.exit_code);
+                }
+            }
+            Err(message) => {
+                eprintln!("storage failed: {message}");
+                return ExitCode::from(2);
             }
         },
         Command::Content(options) => {

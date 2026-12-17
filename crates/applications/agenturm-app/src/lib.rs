@@ -52,6 +52,7 @@ mod session_projects;
 mod session_titles;
 mod span_jsonl_follow;
 mod span_jsonl_import;
+mod storage_cli;
 mod summary_cli;
 mod task_cli;
 mod task_git;
@@ -93,6 +94,7 @@ pub use retention_cli::{RetentionOptions, execute_retention};
 pub use review_receipt::ReviewOutput;
 pub use span_jsonl_follow::{SpanJsonlFollowOptions, execute_span_jsonl_follow};
 pub use span_jsonl_import::{SpanJsonlImportOptions, execute_span_jsonl_import};
+pub use storage_cli::{StorageCommandOutput, StorageOptions, execute_storage};
 pub use summary_cli::{SummaryOptions, execute_summary};
 pub use task_cli::{TaskOptions, execute_task, execute_task_stdout};
 pub use telemetry_payload_cli::{PayloadCommand, execute_payload_stdout};
@@ -307,6 +309,7 @@ pub enum Command {
         db: PathBuf,
         before_unix_ns: u64,
     },
+    Storage(StorageOptions),
     Content(ContentOptions),
     TracePayload(PayloadCommand),
     EvalDetail(EvalDetailOptions),
@@ -966,6 +969,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
                 .map_err(|_| "--before-unix-ns requires a Unix nanosecond timestamp".to_owned())?;
             Ok(Command::Prune { db, before_unix_ns })
         }
+        Some("storage") => storage_cli::parse(&args[1..]).map(Command::Storage),
         Some("retention") => retention_cli::parse(&args[1..], false).map(Command::Retention),
         Some("content") => content_preview::parse(&args[1..]).map(Command::Content),
         Some("trace-payload") => {
@@ -5592,6 +5596,7 @@ pub fn render(command: Command) -> String {
             "       agenturm backup --db <path> --bundle <new-directory>\n",
             "       agenturm restore --bundle <directory> --output <new-directory>\n",
             "       agenturm prune --db <path> --before-unix-ns <ns>\n",
+            "       agenturm storage status [--db <path>] [--json]\n",
             "Native backfill follows the latest 10 sessions per runtime updated within 48 hours.\n",
             "Activity reports progress. History keeps retained evidence indefinitely.\n",
             "       agenturm retention <status|set|disable|run> --db <path> [--max-age-days <days>]\n",
@@ -5644,6 +5649,7 @@ pub fn render(command: Command) -> String {
             ),
             SERVICE_STATUS_LINE
         ),
+        Command::Storage(_) => String::new(),
         Command::Backup { .. }
         | Command::BackupWorkspace { .. }
         | Command::RestoreWorkspace { .. }

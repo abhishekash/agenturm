@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Storage V2 baseline qualification and design recommendation (A06)</title>
+<style>
+:root{
+  color-scheme:light dark;
+  --bg:#f2f1ec;
+  --paper:#fffdf8;
+  --fg:#1c2922;
+  --muted:#56645b;
+  --line:#d4ddd5;
+  --accent:#1d6a45;
+  --accent-soft:#e6f1e9;
+  --warn:#8a4b08;
+  --warn-soft:#fff2dd;
+  --code:#eef2ee;
+  --shadow:0 10px 30px rgba(28,41,34,.08);
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#101612;
+    --paper:#18211b;
+    --fg:#e8f0ea;
+    --muted:#adbbb1;
+    --line:#34483b;
+    --accent:#8ed4aa;
+    --accent-soft:#1d3126;
+    --warn:#ffc47b;
+    --warn-soft:#392916;
+    --code:#223026;
+    --shadow:0 10px 30px rgba(0,0,0,.3);
+  }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.65 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:1120px;margin:32px auto;padding:38px;border:1px solid var(--line);border-radius:14px;background:var(--paper);box-shadow:var(--shadow)}
+h1{font-size:clamp(1.9rem,4.6vw,3rem);line-height:1.12;letter-spacing:-.03em;margin:.2em 0 .5em}
+h2{margin-top:2em;font-size:1.45rem;line-height:1.25}
+h3{margin-top:1.5em;font-size:1.12rem}
+p,li,td,th{overflow-wrap:anywhere}
+li{margin:.45em 0}
+a{color:var(--accent);text-underline-offset:3px}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.88em}
+code{padding:.12em .32em;background:var(--code);border-radius:4px}
+pre{overflow-x:auto;padding:14px 16px;border:1px solid var(--line);border-radius:8px;background:var(--code);font-size:.88em;line-height:1.5}
+pre code{padding:0;background:transparent}
+.meta{color:var(--muted);font-size:.9em}
+.callout{padding:15px 18px;border-left:4px solid var(--accent);background:var(--accent-soft);border-radius:0 8px 8px 0}
+.callout.warn{border-left-color:var(--warn);background:var(--warn-soft)}
+.table-wrap{overflow-x:auto;margin:14px 0 20px;border:1px solid var(--line);border-radius:8px}
+table{width:100%;min-width:720px;border-collapse:collapse;font-size:.9em}
+th,td{text-align:left;vertical-align:top;padding:9px 11px;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{background:var(--accent-soft);font-weight:650}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+footer{margin-top:30px;padding-top:16px;border-top:1px solid var(--line);color:var(--muted);font-size:.9em}
+@media (max-width:720px){
+  body{font-size:16px}
+  main{margin:0;padding:22px 15px;border:0;border-radius:0;box-shadow:none}
+  h1{font-size:1.8rem}
+  h2{font-size:1.28rem}
+  table{font-size:.84em;min-width:660px}
+  th,td{padding:8px}
+}
+</style>
+</head>
+<body>
+<main>
+<p class="meta">17 December 2026 · Linux x86_64 verification host · frozen integrated source <code>f7e86a31c9bbad4c4c0a2f72062377a50b077ed2</code> · tree <code>31e4c37fe5183ac722d84c608b8c0ae3bac19c0a</code> · verified CI release artifacts + synthetic metadata/fixtures only</p>
+<h1>Storage V2 baseline qualification and storage design recommendation (A06)</h1>
+<p class="meta">Markdown source: <a href="v2-baseline.md">v2-baseline.md</a> · Script: <code>scripts/storage_v2_baseline.py</code> · Baseline schema: <code>agenturm-storage-v2-baseline/1</code> · Provenance schema: <code>agenturm-storage-v2-baseline-provenance/1</code> · Release artifact evidence schema: <code>agenturm-storage-v2-release-artifact-evidence/1</code> · Seed: <code>35035</code></p>
+
+<p class="callout"><strong>Recommended target design — eligible for orchestrator design approval; candidate qualification pending:</strong> Sponsor <strong>compact SQLite with in-store Zstd blocks</strong> as the Storage V2 target for C/D design and production-prototype work. Provenance <strong>qualifies</strong> from actual CI release artifacts at <code>f7e86a31...</code> (native Darwin/arm64 proof with 33 verifier checks, Linux x86_64 artifact, archive SHA-256s and extracted binary hashes), all seven full A01 families qualify, A05 comparison evidence qualifies with limitations, and baseline A03 parity plus A04 fault CI evidence from successful run <code>50138436454</code> at the frozen baseline supports the A06 design decision. The evidence gate is <strong>ready-for-orchestrator-approval</strong> (<code>eligible_for_approval: true</code>); A06 never writes Beads and preserves <code>approved: false</code>, so the orchestrator can independently verify and record design approval. <strong>Candidate qualification remains pending and unattached</strong> for compact+Zstd A03 parity (C10) and A04 fault (D08) before production acceptance; it is not a blocker to A06 design approval. A05's combined layout remains unmeasured and A01 full workloads were <strong>not</strong> executed on native Apple Silicon release binaries.</p>
+
+<h2>Scope and method</h2>
+<ul>
+<li><strong>Frozen integrated source:</strong> <code>f7e86a31c9bbad4c4c0a2f72062377a50b077ed2</code>, tree <code>31e4c37fe5183ac722d84c608b8c0ae3bac19c0a</code> (merged main with A01&ndash;A05, B01&ndash;B02, E01, G01&ndash;G02). Both downloaded artifact <code>source-commit.txt</code> files and <code>macos-qualification.txt</code> <code>tested_sha</code> record this SHA; git resolves the same tree. This supersedes the earlier local-only pending provenance record.</li>
+<li><strong>Actual CI release artifacts verified locally:</strong> Linux x86_64 artifact from workflow run <code>50138436489</code> and macOS arm64 candidate artifact from run <code>50138436832</code>. Archive SHA-256s, sidecars, extracted binaries and native qualification fields were re-checked with bounded local reads; repository metadata-only report output does not embed private paths.</li>
+<li><strong>Honest metadata boundaries:</strong> GitHub-hosted runner CPU, RAM, OS release, compiler versions, flags and macOS chip are <strong>not</strong> present in the downloaded artifacts and are recorded as explicit <code>null</code> with reasons rather than guessed. The Linux reference host metadata in provenance is collected on the <strong>local Linux x86_64 verification host</strong> and is explicitly labeled <code>metadata_scope: local-verification-host</code>, distinct from <code>ci-release-artifact</code> workflow/runner proof. The native Apple Silicon record is <code>metadata_scope: ci-release-artifact</code>; Linux is never labeled Mac or arm64.</li>
+<li><strong>No private data or network:</strong> no operator database, provider file, private content, network request, provider-name branch, or Beads write is used. Fixture counts/digests and comparison numbers are bounded synthetic metadata plus repository evidence.</li>
+<li><strong>Seven frozen A01 families:</strong> all seven full families are qualified with frozen counts and logical SHA-256 digests; smoke variants are CI proxies only and never substitute for the full set for final approval. The runner uses the deterministic A01 expected projection in Python (streaming, constant memory). <strong>No claim is made that A01 full workloads were run on native Apple Silicon or Linux release binaries</strong>; binary archive execution remains explicit follow-up evidence.</li>
+<li><strong>No cherry-picking:</strong> all seven families remain required; a missing family, duplicate, malformed digest, wrong seed, changed count, or a smoke <code>fixture_set</code> cannot pass the final gate.</li>
+<li><strong>A05 citation with provenance and limits:</strong> one bounded fresh-process sample per operation on <code>standard-smoke</code>, one Linux x86_64 host. Timings are not used to rank engines, and no new measurements are invented.</li>
+</ul>
+
+<h2>Frozen CI release artifact evidence</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Item</th><th>Linux x86_64 artifact</th><th>macOS arm64 candidate artifact</th></tr></thead>
+<tbody>
+<tr><td>Workflow run</td><td><code>50138436489</code> · <code>https://github.com/abhishekash/agenturm/actions/runs/50138436489</code></td><td><code>50138436832</code> · <code>https://github.com/abhishekash/agenturm/actions/runs/50138436832</code></td></tr>
+<tr><td>Runner / job URL</td><td>workflow run URL above</td><td><code>https://github.com/abhishekash/agenturm/actions/runs/50138436832/job/candidate</code></td></tr>
+<tr><td>Artifact name</td><td><code>agenturm-rust-linux-x86_64</code></td><td><code>agenturm-rust-macos-aarch64-candidate</code></td></tr>
+<tr><td>Archive name</td><td><code>agenturm-0.3.30-linux-x86_64.tar.gz</code></td><td><code>agenturm-0.3.30-macos-aarch64.tar.gz</code></td></tr>
+<tr><td>Archive bytes</td><td class="num">19,171,496</td><td class="num">11,261,161</td></tr>
+<tr><td>Archive SHA-256</td><td class="mono">6a21e0184bf1bd5d73e20f93b63261a4bea29312bc55241cff0e394f34bfc95d</td><td class="mono">5a8551a4cbcff065dc891327e16ea89f3941b92d7e4cd1926ff03745e0c55efc</td></tr>
+<tr><td>Sidecar verification</td><td><code>sha256sum -c agenturm-0.3.30-linux-x86_64.tar.gz.sha256</code> → OK; SHA-256 and filename match archive</td><td><code>sha256sum -c agenturm-0.3.30-macos-aarch64.tar.gz.sha256</code> → OK; SHA-256 and filename match archive</td></tr>
+<tr><td>Source commit proof</td><td><code>source-commit.txt</code> = <code>f7e86a31c9bbad4c4c0a2f72062377a50b077ed2</code></td><td><code>source-commit.txt</code> = <code>f7e86a31c9bbad4c4c0a2f72062377a50b077ed2</code>; <code>tested_sha</code> matches</td></tr>
+<tr><td>Version</td><td><code>0.3.30</code> (archive filename)</td><td><code>agenturm 0.3.30</code> (<code>macos-qualification.txt</code> and <code>release-metadata.json</code>)</td></tr>
+<tr><td>Release metadata</td><td><code>release-metadata.json</code> absent; schema version <code>null</code> with reason recorded</td><td><code>release-metadata.json</code> schema version <code>1</code>: target <code>aarch64-apple-darwin</code>, architectures <code>["arm64"]</code>, minimum macOS <code>13.0</code>, distribution <code>direct-github-release</code>, signature <code>unsigned</code>, notarization <code>none</code>, integrity <code>HTTPS download plus SHA-256 sidecar</code>, collection mode <code>foreground-cockpit</code></td></tr>
+<tr><td>Extracted binaries</td><td>9 <code>bin/*</code> regular files hashed and matched recorded hashes</td><td>7 <code>bin/*</code> regular files hashed and matched recorded hashes</td></tr>
+<tr><td>Live verification</td><td><code>live_verified: true</code>; source commit, archive sidecar/hash/bytes, all extracted binaries matched</td><td><code>live_verified: true</code>; source commit, archive sidecar/hash/bytes, extracted binaries, release metadata, qualification fields and both verifier logs matched</td></tr>
+</tbody>
+</table>
+</div>
+
+<p><code>macos-qualification.txt</code> native proof fields recorded verbatim:</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Field</th><th>Recorded value</th></tr></thead>
+<tbody>
+<tr><td><code>version</code></td><td><code>agenturm 0.3.30</code></td></tr>
+<tr><td><code>archive_name</code></td><td><code>agenturm-0.3.30-macos-aarch64.tar.gz</code></td></tr>
+<tr><td><code>archive_sha256</code></td><td class="mono">5a8551a4cbcff065dc891327e16ea89f3941b92d7e4cd1926ff03745e0c55efc</td></tr>
+<tr><td><code>verifier_checks</code></td><td><code>33</code></td></tr>
+<tr><td><code>platform</code></td><td><code>Darwin</code></td></tr>
+<tr><td><code>architecture</code></td><td><code>arm64</code></td></tr>
+<tr><td><code>tested_sha</code></td><td class="mono">f7e86a31c9bbad4c4c0a2f72062377a50b077ed2</td></tr>
+<tr><td><code>runner_url</code></td><td><code>https://github.com/abhishekash/agenturm/actions/runs/50138436832/job/candidate</code></td></tr>
+<tr><td><code>explicit_entry_path</code></td><td><code>passed</code></td></tr>
+<tr><td><code>live_entry_path</code></td><td><code>passed</code></td></tr>
+<tr><td><code>doctor_capabilities</code></td><td><code>prompt_history,native_names</code></td></tr>
+<tr><td><code>pagination_101</code></td><td><code>passed</code></td></tr>
+<tr><td><code>local_calendar_boundary</code></td><td><code>passed</code></td></tr>
+<tr><td><code>source_mutation_refusal</code></td><td><code>passed</code></td></tr>
+<tr><td><code>private_sentinel_absence</code></td><td><code>passed</code></td></tr>
+<tr><td><code>private_operation_denial</code></td><td><code>passed</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>Verifier logs confirmed <code>agenturm-0.3.30-macos-aarch64.tar.gz: OK</code>, the archive SHA-256, the native Apple Silicon candidate summary, and <code>33 checks</code>; the install verifier log confirmed archive SHA-256 OK and repeated direct-download install/launch/uninstall with retained configuration/history.</p>
+
+<h3>Extracted release binary SHA-256s</h3>
+<p>Required fixture/host binaries are listed first per platform; all extracted <code>bin/*</code> members were hashed.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Platform</th><th>Path</th><th class="num">Bytes</th><th>SHA-256</th></tr></thead>
+<tbody>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm</code></td><td class="num">28,106,968</td><td class="mono">1aa25f6b458d5280e09872f25caa321eb26b5d6e71d85f8b0e1ca9b9006d679b</td></tr>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm-plugin-host</code></td><td class="num">891,072</td><td class="mono">c95fbb61f7c2999e19e8d9e91eee9d299e618a5276a687cbf48d2a3884260d4f</td></tr>
+<tr><td>macOS arm64</td><td><code>bin/agenturm</code></td><td class="num">22,255,936</td><td class="mono">8c5d7a6b46e9a3107b13710cc773232167d988b7a8533b8bd8701f090176a20c</td></tr>
+<tr><td>macOS arm64</td><td><code>bin/agenturm-plugin-host</code></td><td class="num">804,112</td><td class="mono">7761b28ccab023484465ca1f282e6a536657c7f65f763b3254a3b14f43f59fca</td></tr>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm-claude-harness</code></td><td class="num">1,098,712</td><td class="mono">71f48b09d2d8194559a00741315bf6e6e0d464d1e9a8c53b866c0dbb47d9f88f</td></tr>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm-codex-harness</code></td><td class="num">1,279,248</td><td class="mono">8c1671f61c8ea0f98b030c764015af211c0ba4bc37d72fd580f2bf241398cd99</td></tr>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm-connector</code></td><td class="num">5,326,472</td><td class="mono">b105e783052790dd0170b555b4502cc73d3d5ac67997a8394881fdd75418437a</td></tr>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm-kiro-harness</code></td><td class="num">996,304</td><td class="mono">d06bd02f067e6084b76e23d860def30d023b70eeb35615fc1e8dbfdf26a0725c</td></tr>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm-opencode-harness</code></td><td class="num">3,215,464</td><td class="mono">6a0d947cc325ae172ed3a508c6ca2094ce9a2f7eea64d5e15f33fbdbf476dab2</td></tr>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm-pi-harness</code></td><td class="num">1,338,144</td><td class="mono">10ae5986cffbec613c4fb0b804d086ffc1c8824aba16cc676f679e004459c10e</td></tr>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm-storage-service</code></td><td class="num">10,543,104</td><td class="mono">b6f940d8fb3a41058c932aa894d07ff8f78e34d6638b5c2cc5c5ab50ba436ef0</td></tr>
+<tr><td>macOS arm64</td><td><code>bin/agenturm-claude-harness</code></td><td class="num">979,600</td><td class="mono">0411a25e00c2a264efe3708d3472cf8a8bcbd0526de5a34414f5073e221dfa6c</td></tr>
+<tr><td>macOS arm64</td><td><code>bin/agenturm-codex-harness</code></td><td class="num">1,120,880</td><td class="mono">3d6f5d7871b8a9ab09ff0ca03bfa71b3d655cb76fd36f238f44964ee3f42b91e</td></tr>
+<tr><td>macOS arm64</td><td><code>bin/agenturm-kiro-harness</code></td><td class="num">879,568</td><td class="mono">c64da385fe36b37d8fec8ee7ce08f15a3d200935b9ffb498d4558e61cffc0f70</td></tr>
+<tr><td>macOS arm64</td><td><code>bin/agenturm-opencode-harness</code></td><td class="num">2,832,048</td><td class="mono">9dfa7d2090cfebecf59ac0330e5d4e0c1188f5dfd461bf2480cb21387aed6d33</td></tr>
+<tr><td>macOS arm64</td><td><code>bin/agenturm-pi-harness</code></td><td class="num">1,161,200</td><td class="mono">81b94bbaf658b2e9e69d80216d3621c2c9af6a8f27c64a853371f4f5eb0e0075</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>Provenance and qualification</h2>
+<p>Provenance schema <code>agenturm-storage-v2-baseline-provenance/1</code> / version <code>1</code>, seed <code>35035</code>, generated at <code>2026-12-17T20:11:12Z</code>; live artifact verification completed at <code>2026-12-17T20:11:14Z</code> with <code>verification_status: live-verified</code>.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Field</th><th>Recorded value</th><th>Qualification</th></tr></thead>
+<tbody>
+<tr><td>Source SHA / tree</td><td class="mono">f7e86a31c9bbad4c4c0a2f72062377a50b077ed2 / 31e4c37fe5183ac722d84c608b8c0ae3bac19c0a</td><td>matches frozen integrated base; source-commit proofs match</td></tr>
+<tr><td>Platform role(s)</td><td><code>linux-reference</code>, <code>native-apple-silicon</code></td><td>distinct; Linux is not Mac</td></tr>
+<tr><td>Linux local verification host</td><td>Linux <code>7.0.0-44-generic</code>, <code>x86_64</code>, Intel i7-1165G7 @ 2.80GHz, RAM <code>16449536000</code> B, rustc/cargo <code>1.100.0</code>, profile <code>release</code> / <code>--locked</code>, target <code>x86_64-unknown-linux-gnu</code>, Python <code>3.12.3</code> / SQLite <code>3.45.1</code></td><td><code>metadata_scope: local-verification-host</code>; complete local host reference metadata</td></tr>
+<tr><td>GitHub Linux runner metadata</td><td>OS Linux / <code>x86_64</code> target; CPU <code>null</code> (runner CPU not in artifact), RAM <code>null</code> (runner RAM not in artifact), OS release <code>null</code>, compiler/flags <code>null</code> with reasons</td><td><code>metadata_scope: ci-release-artifact</code>; null + reason, never guessed</td></tr>
+<tr><td>Native Apple Silicon artifact platform</td><td>OS <code>Darwin</code>, arch <code>arm64</code>; OS release <code>null</code>, CPU/RAM <code>null</code>, compiler/flags <code>null</code> with reasons; chip <code>null</code> with reason (not in qualification file/artifact)</td><td><code>metadata_scope: ci-release-artifact</code>; native Darwin/arm64 proof present</td></tr>
+<tr><td>Native Apple Silicon proof</td><td><code>source_sha</code> matches <code>f7e86a31...</code>; <code>os_system=Darwin</code>; <code>arch=arm64</code>; <code>verifier_checks=33</code>; <code>tested_sha</code> matches; runner URL and qualification fields recorded; <code>collected_at=2026-12-17T20:11:12Z</code></td><td><code>proven: true</code>, <code>distinct_from_linux: true</code></td></tr>
+<tr><td>Binary hashes</td><td>Both platforms' extracted <code>agenturm</code> and <code>agenturm-plugin-host</code> SHA-256s present and live-verified</td><td>present</td></tr>
+<tr><td>Provenance status</td><td><code>qualified</code> (<code>qualified: true</code>)</td><td><strong>qualified from verified CI release artifacts</strong></td></tr>
+</tbody>
+</table>
+</div>
+<p>What remains unknown and is explicitly not fabricated: GitHub-hosted Linux runner CPU/RAM/OS release/compiler/flags, and macOS runner OS release/CPU/RAM/chip/compiler/flags are absent from the downloaded artifacts; provenance records explicit <code>null</code> values with reasons. Local Linux host metadata describes the verification machine, not the GitHub Linux runner.</p>
+
+<h2>Frozen A01 fixture workloads, counts and digests</h2>
+<p>All seven full A01 families are frozen before optimization. The logical SHA-256 is the A01 canonical digest over retained facts for each owner, matching A01 <code>verify()</code> digest format; the bounded CI smoke set is studied separately and never replaces these denominators.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Family</th><th>Mode</th><th class="num">Producer records</th><th class="num">Retained observations</th><th class="num">Distinct scoped events</th><th class="num">Corrections</th><th class="num">Sessions</th><th>Key profile counts</th><th>Logical SHA-256</th></tr></thead>
+<tbody>
+<tr><td><code>tiny</code></td><td><code>usage</code></td><td class="num">1,000</td><td class="num">1,000</td><td class="num">998</td><td class="num">2</td><td class="num">10</td><td><code>by_kind</code>: <code>usage: 1000</code>; 2 sources</td><td class="mono">6e4e00c08e2ec32788b8a605dc8f1cb2f804389ec399f8bd636c9a351f874ea2</td></tr>
+<tr><td><code>standard</code></td><td><code>usage</code></td><td class="num">20,000</td><td class="num">20,000</td><td class="num">19,924</td><td class="num">76</td><td class="num">200</td><td><code>by_kind</code>: <code>usage: 20000</code>; 2 sources</td><td class="mono">6dff434cc11573f83ac8b471ac42819eb0ce3b147f250eba45a96b6703be29e5</td></tr>
+<tr><td><code>large</code></td><td><code>usage</code></td><td class="num">1,000,000</td><td class="num">1,000,000</td><td class="num">996,110</td><td class="num">3,890</td><td class="num">2,000</td><td><code>by_kind</code>: <code>usage: 1000000</code>; 2 sources</td><td class="mono">0efa9ed8eae8981395fd1b69ac00cb0817614c679667a9a817940a46da4d29a2</td></tr>
+<tr><td><code>tool-heavy</code></td><td><code>tool-heavy</code></td><td class="num">20,000</td><td class="num">20,000</td><td class="num">20,000</td><td class="num">0</td><td class="num">200</td><td><code>by_kind</code>: <code>tool: 20000</code>; <code>tool_turns: 10000</code></td><td class="mono">dcc4c3f5c2007dc2bcb97f2fcc932023d751c0092ddbf691a64cc09df58c1f37</td></tr>
+<tr><td><code>telemetry-heavy</code></td><td><code>telemetry-heavy</code></td><td class="num">100,000</td><td class="num">150,000</td><td class="num">150,000</td><td class="num">0</td><td class="num">200</td><td><code>by_kind</code>: <code>metric_point: 50000</code>, <code>trace_span: 50000</code>, <code>trace_span_summary: 50000</code></td><td class="mono">84227835e1f6ac5db3ab0053f0b406da82816abe45e458b1ebb96cba0bce9b7c</td></tr>
+<tr><td><code>payload-heavy</code></td><td><code>payload-heavy</code></td><td class="num">4,000</td><td class="num">8,000</td><td class="num">8,000</td><td class="num">0</td><td class="num">200</td><td><code>by_kind</code>: <code>trace_span: 4000</code>, <code>trace_span_summary: 4000</code>; <code>payload_items: 2000</code>, <code>payload_rows: 4000</code>, <code>payload_bytes: 16384000</code></td><td class="mono">fa30a2e16b36c8df635115907da2e693de503fe5354dfb3c5e30fc3121dc45ae</td></tr>
+<tr><td><code>long-id</code></td><td><code>long-id</code></td><td class="num">20,000</td><td class="num">20,000</td><td class="num">20,000</td><td class="num">0</td><td class="num">200</td><td><code>by_kind</code>: <code>usage: 20000</code>; long event IDs 255 B, session IDs 511 B</td><td class="mono">98612220c8564644da558516ed0f2ed7ae3fed9d60622d7c673133311d20e19e</td></tr>
+</tbody>
+</table>
+</div>
+<p>Coverage metadata retained for the same seven frozen families:</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Family</th><th class="num">Shared session IDs</th><th class="num">Scoped workers</th><th class="num">Adjacent timestamp ties</th><th class="num">Long event ID bytes</th><th class="num">Long session ID bytes</th></tr></thead>
+<tbody>
+<tr><td><code>tiny</code></td><td class="num">5</td><td class="num">30</td><td class="num">750</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td></tr>
+<tr><td><code>standard</code></td><td class="num">100</td><td class="num">150</td><td class="num">15,000</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td></tr>
+<tr><td><code>large</code></td><td class="num">1,000</td><td class="num">1,500</td><td class="num">750,000</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td></tr>
+<tr><td><code>tool-heavy</code></td><td class="num">100</td><td class="num">150</td><td class="num">17,500</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td></tr>
+<tr><td><code>telemetry-heavy</code></td><td class="num">100</td><td class="num">0</td><td class="num">87,500</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td></tr>
+<tr><td><code>payload-heavy</code></td><td class="num">100</td><td class="num">0</td><td class="num">7,000</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td></tr>
+<tr><td><code>long-id</code></td><td class="num">100</td><td class="num">150</td><td class="num">15,000</td><td class="num">255</td><td class="num">511</td></tr>
+</tbody>
+</table>
+</div>
+<p>Fixture qualification result: <code>qualified</code> for <code>fixture_set: full</code> — 7 of 7 required families passed, zero missing families, zero mismatches. The exercise method is <code>a01-expected-projection</code>, <code>archive_generated: false</code>, <code>private_content: false</code>; <strong>binary archive execution with release binaries was not performed</strong>, including on native Apple Silicon, and is not claimed.</p>
+
+<h2>Linked evidence</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Stage</th><th>Commit</th><th>Evidence paths</th><th>Tests / status</th><th>Limitation for A06 gate</th></tr></thead>
+<tbody>
+<tr><td>A01</td><td><code>ded7f71c47e08e75f7f53c6e517435bd3702c8b9</code></td><td><code>scripts/storage_v2_fixtures.py</code>, <code>scripts/storage_v2/{expected,source,workspace}.py</code></td><td><code>v2_a01_repeat</code>, <code>v2_a01_scope</code>, <code>v2_a01_safety</code>, <code>v2_a01_counts</code></td><td>Fixture definitions/expected projection linked; full binary archive run on release binaries pending</td></tr>
+<tr><td>A03</td><td><code>5ed31bbd0335bfbc0b01a4f6cceb1af3051e815f</code></td><td><code>crates/storage/agenturm-store/tests/v2_equivalence.rs</code>, <code>v2_equivalence/fixture.rs</code>, <code>v2_equivalence/oracle.rs</code></td><td><code>v2_a03_identical...</code>, <code>v2_a03_negative...</code>, <code>v2_a03_scope...</code>, <code>v2_a03_revision...</code>, <code>v2_a03_unknown...</code>; CI run <code>50138436454</code> success at head <code>f7e86a31...</code></td><td>Passing baseline SQLite CI evidence supports A06 design decision; candidate compact+Zstd parity result is not attached and is deferred to C10 qualification</td></tr>
+<tr><td>A04</td><td><code>d37a25a55f95f6a690753a808600736767118858</code></td><td><code>crates/storage/agenturm-store/src/v2_fault_tests.rs</code>, <code>lib.rs</code></td><td><code>v2_a04_precommit...</code>, <code>v2_a04_postcommit...</code>, <code>v2_a04_failed_commit...</code>, <code>v2_a04_full...</code>, <code>v2_a04_reader...</code>, <code>v2_a04_lease...</code>, <code>v2_a04_maintenance...</code>; CI run <code>50138436454</code> success at head <code>f7e86a31...</code></td><td>Passing baseline SQLite CI evidence supports A06 design decision; candidate compact+Zstd fault result is not attached and is deferred to D08 qualification</td></tr>
+<tr><td>A05</td><td><code>e9104354ddc5c126b137efe87885271733107515</code></td><td><code>docs/reviews/v2-engine-comparison.{md,html}</code>, <code>scripts/storage_v2_compare.py</code> (<code>514d2a9191c9d998286e6b47a3bdfd25fa0908fb56ea1b587fd6176eb71cb5d1</code>)</td><td>Synthetic engine/layout comparison <code>standard-smoke</code>, seed <code>35035</code>; report base <code>5ed31bbd0335bfbc0b01a4f6cceb1af3051e815f</code></td><td>Reference study only: one Linux host, single fresh-process samples, separate compact and Zstd prototypes, no production wiring or cross-platform proof</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>A05 comparison and compact/archived targets vs measured baseline</h2>
+<p>The A05 comparison used one equivalent synthetic fixture for every engine: <code>standard-smoke</code>, seed <code>35035</code>, 520 retained observations, 10 batches, fixture digest <code>c0d986708fce4d76e1c597d6a8576899c03ad4665cdf6a75207e6d6c57c3b3cf</code>, logical digest <code>50957a9d109fcb83f4669b021267dc02437fc18d815611caf735b7c3ebfe8f33</code>, page-order digest <code>2ccefd5cd26b620d20576e4e7ebf4ad6ae2adc6005b20cced5403a884acd32d3</code>. All SQLite layouts were counted once recursively, including indexes, WAL/SHM/journal, known sidecars, replay/receipt tables, locators and compressed blocks; SQLite <code>dbstat</code> is a subset of main-file bytes and is never added twice.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine / target</th><th>Status / classification</th><th class="num">Counted layout bytes</th><th class="num">Main bytes</th><th class="num">WAL bytes</th><th class="num">SHM bytes</th><th>vs measured baseline</th></tr></thead>
+<tbody>
+<tr><td><code>sqlite-current</code> (measured baseline)</td><td>equivalent; production-ready</td><td class="num">446,464</td><td class="num">413,696</td><td class="num">0</td><td class="num">32,768</td><td>baseline</td></tr>
+<tr><td><code>sqlite-compact</code> (compact target, measured separately)</td><td>exploratory prototype; all 6 parity checks true</td><td class="num">344,064</td><td class="num">311,296</td><td class="num">0</td><td class="num">32,768</td><td>&minus;102,400 B (&minus;22.9%)</td></tr>
+<tr><td><code>sqlite-zstd-blocks</code> (archived-block target, measured separately)</td><td>exploratory prototype; all 6 parity checks true</td><td class="num">225,280</td><td class="num">192,512</td><td class="num">0</td><td class="num">32,768</td><td>&minus;221,184 B (&minus;49.5%)</td></tr>
+<tr><td>combined compact + in-store Zstd</td><td>proposed target</td><td class="num"><strong>not measured</strong></td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td>no A05 measurement; prototype only</td></tr>
+<tr><td><code>duckdb-parquet</code> (default)</td><td>unsupported (module absent); null, never zero</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td>excluded</td></tr>
+<tr><td><code>duckdb-parquet</code> (optional 2.0.1 exploratory)</td><td>non-equivalent (<code>concurrent_reader</code> false); excluded</td><td class="num">45,033</td><td class="num">43,171 Parquet</td><td class="num">0</td><td class="num">0</td><td>&minus;89.9% but not equivalent</td></tr>
+<tr><td><code>redb</code></td><td>unsupported; null, never zero</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td>excluded/unmeasured</td></tr>
+<tr><td>Dolt</td><td>separate task-memory assessment; not benchmarked</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td>no comparison measurement</td></tr>
+</tbody>
+</table>
+</div>
+<p>SQLite <code>dbstat</code> attribution (subset of already-counted main bytes; not added a second time):</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th class="num">Tables</th><th class="num">Indexes</th><th class="num">Compressed blocks</th><th class="num">Locators</th><th class="num">Replay</th><th class="num">Auxiliary</th><th class="num">Other</th><th class="num">Sum = main</th></tr></thead>
+<tbody>
+<tr><td><code>sqlite-current</code></td><td class="num">184,320</td><td class="num">188,416</td><td class="num">0</td><td class="num">0</td><td class="num">16,384</td><td class="num">24,576</td><td class="num">0</td><td class="num">413,696</td></tr>
+<tr><td><code>sqlite-compact</code></td><td class="num">135,168</td><td class="num">122,880</td><td class="num">0</td><td class="num">0</td><td class="num">16,384</td><td class="num">36,864</td><td class="num">0</td><td class="num">311,296</td></tr>
+<tr><td><code>sqlite-zstd-blocks</code></td><td class="num">16,384</td><td class="num">28,672</td><td class="num">36,864</td><td class="num">69,632</td><td class="num">16,384</td><td class="num">24,576</td><td class="num">0</td><td class="num">192,512</td></tr>
+</tbody>
+</table>
+</div>
+<p>Raw A05 single-run fresh-process timings (milliseconds, including interpreter startup; informational only, <strong>not</strong> used to rank engines because repeat runs differed materially):</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th class="num">Ingest</th><th class="num">Random lookup</th><th class="num">Page order</th><th class="num">Concurrent reader</th><th class="num">Backup</th><th class="num">Maintenance</th></tr></thead>
+<tbody>
+<tr><td><code>sqlite-current</code></td><td class="num">416.682</td><td class="num">229.345</td><td class="num">237.273</td><td class="num">264.057</td><td class="num">279.232</td><td class="num">289.944</td></tr>
+<tr><td><code>sqlite-compact</code></td><td class="num">496.131</td><td class="num">254.782</td><td class="num">240.508</td><td class="num">269.529</td><td class="num">408.121</td><td class="num">286.893</td></tr>
+<tr><td><code>sqlite-zstd-blocks</code></td><td class="num">1393.707</td><td class="num">238.703</td><td class="num">236.245</td><td class="num">240.187</td><td class="num">265.207</td><td class="num">290.538</td></tr>
+</tbody>
+</table>
+</div>
+<p>Honest comparison boundary: A05 demonstrates equivalent synthetic parity and byte headroom for two <strong>separate</strong> prototypes on one fixture and one Linux host. It does not measure the combined compact+Zstd layout, production migration/crash behavior, retention soak, native Apple Silicon behavior, or repeated timing distributions.</p>
+
+<h2>Baseline CI evidence and candidate qualification split</h2>
+<p>A06 is the design-approval gate that precedes and unblocks C/D. It therefore requires passing <strong>baseline SQLite</strong> A03/A04 evidence with frozen-SHA CI provenance, while candidate compact+Zstd A03/A04 qualification is tracked separately for production acceptance in C10/D08.</p>
+<ul>
+<li><strong>CI baseline run:</strong> <code>CI</code> run <code>50138436454</code> at <code>https://github.com/abhishekash/agenturm/actions/runs/50138436454</code>, head <code>f7e86a31c9bbad4c4c0a2f72062377a50b077ed2</code>, conclusion <code>success</code>; job <code>Rust protocol and plugin adapters</code> (<code>https://github.com/abhishekash/agenturm/actions/runs/50138436454/job/154604177448</code>) conclusion <code>success</code>. Workflow <code>.github/workflows/ci.yml</code> SHA-256 <code>f81a3c3e1d3c70f22c4d34802a0b16988647b665cfb92f999f6d4315a1495b1c</code> records <code>cargo test --workspace --locked</code>. Run metadata was verified read-only with <code>gh run view 50138436454 --json headSha,conclusion,url,name,jobs</code>.</li>
+<li><strong>Baseline A03 parity evidence</strong> (schema <code>agenturm-storage-v2-baseline-ci-evidence/1</code>, kind <code>a03-baseline-parity</code>): commit <code>5ed31bbd0335bfbc0b01a4f6cceb1af3051e815f</code>, linked paths/tests/file hashes as above, frozen <code>source_sha</code> match, <code>result_present: true</code>, <code>passed: true</code>, CI run <code>50138436454</code> result recorded, <code>candidate_result_claimed: false</code>. Scope: <code>baseline-sqlite</code> &mdash; “Baseline SQLite at frozen f7e86a31; candidate compact+Zstd parity deferred to C10 qualification”.</li>
+<li><strong>Baseline A04 fault evidence</strong> (schema <code>agenturm-storage-v2-baseline-ci-evidence/1</code>, kind <code>a04-baseline-fault</code>): commit <code>d37a25a55f95f6a690753a808600736767118858</code>, linked paths/tests/file hashes, frozen <code>source_sha</code> match, <code>result_present: true</code>, <code>passed: true</code>, same successful CI run result, <code>candidate_result_claimed: false</code>. Scope: <code>baseline-sqlite</code> &mdash; “Baseline SQLite at frozen f7e86a31; candidate compact+Zstd fault evidence deferred to D08 qualification”.</li>
+<li><strong>Candidate qualification</strong> (schema <code>agenturm-storage-v2-candidate-qualification/1</code>): <code>status: pending-candidate-qualification</code>, <code>result_present: false</code>, <code>passed: null</code>, <code>blocks_design_approval: false</code>, <code>blocks_production_acceptance: true</code>, <code>required_for: ["C10", "D08"]</code>. Candidate compact+Zstd A03 parity (C10) and A04 fault (D08) results are <strong>not attached and not claimed</strong>; they are required before production acceptance, not before A06 design approval. Production acceptance status is <code>pending-candidate-qualification</code>, <code>eligible: false</code>.</li>
+</ul>
+
+<h2>Recommended storage design and qualification gate status</h2>
+<p><strong>Recommendation:</strong> target <code>sqlite-compact-in-store-zstd-blocks</code> (compact SQLite reference layout with in-store Zstd observation blocks) for C/D design and production-prototype work. Comparison evidence passes the tightened gate (equivalent fixture, measured compact and archived targets with parity, includes indexes/WAL/auxiliary/replay bytes), records <code>measured_combined_layout: false</code>, and does not authorize production behavior changes or weaken existing SQLite parity.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Gate requirement</th><th>Status</th><th>Evidence / missing item</th></tr></thead>
+<tbody>
+<tr><td>Frozen source SHA/tree</td><td><strong>passed</strong></td><td><code>f7e86a31c9bbad4c4c0a2f72062377a50b077ed2</code> / <code>31e4c37fe5183ac722d84c608b8c0ae3bac19c0a</code>; source-commit and tested_sha proofs match</td></tr>
+<tr><td>Release artifact provenance</td><td><strong>qualified</strong></td><td>Live-verified Linux x86_64 + macOS arm64 archives, sidecars, extracted binary hashes and native proof; <code>verification_status: live-verified</code></td></tr>
+<tr><td>Native Apple Silicon proof</td><td><strong>qualified</strong></td><td>Darwin/arm64, <code>source_sha</code> match, <code>verifier_checks=33</code>, runner URL and qualification fields; Linux reference distinct</td></tr>
+<tr><td>Full seven-family A01 fixture set</td><td><strong>qualified</strong></td><td><code>fixture_set=full</code>, 7/7 families match frozen counts and logical digests; smoke set rejected for final approval</td></tr>
+<tr><td>A05 comparison evidence</td><td><strong>qualified with limitations</strong></td><td>Equivalent fixture, measured compact/archived targets with parity and exact-once bytes; single Linux host, separate prototypes, combined layout unmeasured</td></tr>
+<tr><td>Baseline A03 parity evidence</td><td><strong>passed</strong></td><td>5ed31bbd oracle/tests and CI run <code>50138436454</code> success at frozen f7e86a31; scope baseline SQLite, candidate parity deferred to C10</td></tr>
+<tr><td>Baseline A04 fault evidence</td><td><strong>passed</strong></td><td>d37a25a5 fault harness/tests and CI run <code>50138436454</code> success at frozen f7e86a31; scope baseline SQLite, candidate fault deferred to D08</td></tr>
+<tr><td>A06 evidence gate</td><td><strong>ready-for-orchestrator-approval</strong></td><td><code>eligible_for_approval: true</code>, <code>approved: false</code>; missing baseline gate items: none; candidate qualification intentionally separate</td></tr>
+<tr><td>Candidate compact+Zstd qualification</td><td><strong>pending-candidate-qualification</strong></td><td>Candidate A03 parity (C10) and A04 fault (D08) results not attached/not claimed; required for production acceptance, not a blocker to A06 design approval</td></tr>
+<tr><td>Final Beads design approval</td><td><strong>eligible for orchestrator action — orchestrator-owned</strong></td><td>A06 performs no Beads writes and never auto-approves (<code>approved: false</code>); orchestrator verifies and records design approval in Beads; C10/D08 retain candidate production-acceptance obligations</td></tr>
+</tbody>
+</table>
+</div>
+<p><strong>Can design approval be granted now?</strong> <strong>Yes — by the orchestrator after independent verification, not by this script.</strong> Provenance, native Apple Silicon proof, release binary hashes, full seven-family fixture qualification, A05 comparison reference and passing baseline A03/A04 CI evidence now satisfy the A06 design-approval gate (<code>ready-for-orchestrator-approval</code>, <code>eligible_for_approval: true</code>, <code>approved: false</code>). The orchestrator can honestly record that the compact SQLite with in-store Zstd target design is <strong>approved as the Storage V2 design to unblock C/D</strong>, explicitly scoped to baseline evidence and exploratory A05 comparison, while <strong>candidate production acceptance remains pending</strong>. C10 must attach candidate-layout A03 parity qualification and D08 must attach candidate-layout A04 fault qualification before production acceptance; the combined layout's footprint/performance also remains unmeasured in A05 and must be measured during C/D validation. If the orchestrator rejects the design, C/D must be explicitly revised or blocked before coding.</p>
+
+<h2>Reproduce and validate</h2>
+<pre><code>PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_v2_a06_*.py' -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_benchmark_macos_cockpit.py' -v
+(cd /tmp/opencode/a06-linux-artifact &amp;&amp; sha256sum -c agenturm-0.3.30-linux-x86_64.tar.gz.sha256)
+(cd /tmp/opencode/a06-mac-artifact &amp;&amp; sha256sum -c agenturm-0.3.30-macos-aarch64.tar.gz.sha256)
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/storage_v2_baseline.py \
+  --fixture-set smoke --pretty \
+  --linux-artifact-dir /tmp/opencode/a06-linux-artifact \
+  --macos-artifact-dir /tmp/opencode/a06-mac-artifact \
+  --output /tmp/opencode/storage-v2-a06-smoke.json
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/storage_v2_baseline.py \
+  --fixture-set full --pretty \
+  --linux-artifact-dir /tmp/opencode/a06-linux-artifact \
+  --macos-artifact-dir /tmp/opencode/a06-mac-artifact \
+  --output /tmp/opencode/storage-v2-a06-full.json
+git diff --check</code></pre>
+<p>The CLI expected qualification tree defaults to the frozen base tree <code>31e4c37fe5183ac722d84c608b8c0ae3bac19c0a</code>; an explicit tree override requires <code>--tree-override-reason</code>. The gate requires <code>fixture_set: full</code>, validates measured/parity comparison targets, and validates passing baseline A03/A04 CI evidence at the frozen SHA with scope <code>baseline-sqlite</code>; it always preserves <code>approved: false</code>. <code>--require-qualified</code> exits 2 only when the gate is not eligible. Candidate qualifier results are separate and reported as pending without claiming them. Named regression tests cover provenance/source-SHA/binary-digest/native-arm64-proof controls (<code>v2_a06_provenance</code>), all-seven-family count/digest requirements with favorable-subset and tamper negatives (<code>v2_a06_fixtures</code>), gate controls requiring full fixture set, measured/parity comparison targets, missing/failed/malformed baseline A03/A04 CI evidence, candidate-qualification separation and orchestrator ownership (<code>v2_a06_gate</code>), and self-contained responsive light/dark report validation (<code>v2_a06_reports_present_and_self_contained</code>).</p>
+
+<h2>Artifact verification and candidate evidence handoff</h2>
+<p>The release artifacts were downloaded from the workflow runs above and verified locally with the commands in Reproduce and validate. Re-running artifact verification is bounded to explicit supplied directories and never accesses the network. If future CI artifacts are rebuilt for a new frozen SHA, run the same script on the integrated base with the new artifact directories; a future native rebuild must keep Darwin/arm64 proof distinct from Linux and record unavailable runner fields as null plus reasons rather than guessing.</p>
+<p>The orchestrator may now independently verify the baseline CI result (<code>CI</code> run <code>50138436454</code> at <code>f7e86a31...</code>, conclusion <code>success</code>) and record approval of the compact SQLite with in-store Zstd design in Beads to unblock C/D. Candidate compact+Zstd qualification remains deferred: C10 must run and attach the linked A03 equivalence suite against the implemented candidate layout, and D08 must run and attach the linked A04 fault suite against that layout before production acceptance. For example after wiring:</p>
+<pre><code>cargo test --locked -p agenturm-store v2_a03_ -- --nocapture
+cargo test --locked -p agenturm-store v2_a04_ -- --nocapture</code></pre>
+<p>A06 performed no production code changes, no Beads writes, no push, and does not claim those candidate tests ran here.</p>
+
+<h2>Open risks and limitations</h2>
+<ul>
+<li>Native Apple Silicon proof is CI workflow/verifier evidence (<code>macos-qualification.txt</code>, 33 checks, tested SHA) for the release archive, not a fresh A01 storage workload run on native arm64; runner OS release/CPU/RAM/chip/compiler/flags are absent and recorded as explicit <code>null</code> with reasons.</li>
+<li>A01 full workloads were not executed against release binaries on native Apple Silicon or Linux; fixture counts/digests are exact for the deterministic synthetic expected projection, not archive-generation or OS behavior proof. Local Linux host metadata describes this verification machine, not the GitHub-hosted Linux runner.</li>
+<li>Baseline A03/A04 evidence is CI run metadata plus linked committed tests/workflow (<code>cargo test --workspace --locked</code> success at frozen f7e86a31), not a fresh A06 local test run or a candidate compact+Zstd run.</li>
+<li>A05 covers only <code>standard-smoke</code> on one Linux x86_64 host with single fresh-process samples; repeat-run ingest timings varied materially, and there is no sustained load, retention soak, migration, crash-recovery, or combined-layout measurement.</li>
+<li>Compact SQLite and in-store Zstd blocks were measured separately; the combined design's footprint and performance remain unmeasured hypotheses for C/D.</li>
+<li>Candidate compact+Zstd A03 parity (C10) and A04 fault (D08) results are not attached/not claimed; production acceptance remains pending until they qualify the implemented candidate layout. This is not a blocker to A06 design approval.</li>
+<li><code>redb</code> and Dolt are unsupported/unmeasured (<code>null</code>, never zero), and optional DuckDB/Parquet is non-equivalent for transactional concurrent readers.</li>
+<li>Final design approval still belongs to the orchestrator in Beads and is not auto-approved (<code>approved: false</code>); A06 does not write Beads or authorize production changes.</li>
+</ul>
+<footer>Storage V2 A06 baseline qualification · Verified CI release artifacts · Gate ready-for-orchestrator-approval · Candidate qualification pending C10/D08 · Orchestrator-owned approval.</footer>
+</main>
+</body>
+</html>

@@ -465,7 +465,9 @@ fn v2_e01_scope_duplicate_ids_across_sources_never_merge() {
     let SummaryValue::Known(second_verification) = &second.verification else {
         panic!("second source verification");
     };
-    assert_eq!(first_verification.status, VerificationStatus::Passed);
+    // The first source check at t10 precedes its edit at t11, so completion
+    // and the reported pass remain separate from stale verification.
+    assert_eq!(first_verification.status, VerificationStatus::Stale);
     assert_eq!(second_verification.status, VerificationStatus::Failed);
 
     let SummaryValue::Known(first_changes) = &first.reported_changes else {
@@ -567,7 +569,9 @@ fn v2_e01_synthetic_configured_provider_uses_normal_registration_without_provide
     let SummaryValue::Known(verification) = &summary.verification else {
         panic!("synthetic check must be summarized");
     };
-    assert_eq!(verification.status, VerificationStatus::Passed);
+    // The synthetic check precedes the synthetic change, so the check is not
+    // current verification for that later change.
+    assert_eq!(verification.status, VerificationStatus::Stale);
     let SummaryValue::Known(changes) = &summary.reported_changes else {
         panic!("synthetic reported change must be summarized");
     };

@@ -7,7 +7,10 @@ use crate::{
 use agenturm_kernel::{ReadIncarnation, ReadSnapshot};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(super) const MAX_RETENTION_BATCH_RECORDS: usize = 500;
 
 /// Keep this predicate aligned with `observation_age_time`. `request_id`
 /// identifies the batch that first admitted the observation revision.
@@ -65,6 +68,23 @@ pub(super) struct RetentionState {
     pub cutoff_unix_ns: i64,
     pub snapshot_offset: i64,
     pub minimum_snapshot_id: i64,
+}
+
+/// Stable primary-key position of the last observation consumed by a bounded
+/// retention transaction. A resumed worker continues after this key.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RetentionCursor {
+    pub source_id: String,
+    pub event_id: String,
+    pub revision: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct RetentionBatchOutcome {
+    pub removed_observations: usize,
+    pub cursor: Option<RetentionCursor>,
+    pub exhausted: bool,
 }
 
 pub(super) fn create_schema(connection: &Connection) -> Result<()> {
@@ -313,6 +333,203 @@ impl Store {
     }
 }
 
+struct SelectedObservation {
+    source_id: String,
+    event_id: String,
+    revision: u32,
+    session_id: Option<String>,
+    request_id: String,
+}
+
+/// Removes at most `limit` eligible observations for one batch. Caller owns an
+/// immediate transaction and has verified the writer lease. Selected rows are
+/// read in primary-key order into a bounded vector, retired and removed
+/// atomically with their affected summaries, request intervals, payloads and
+/// proofs. The cursor is returned for caller-owned durable progress.
+pub(super) fn prune_bounded_in(
+    transaction: &Transaction<'_>,
+    cutoff_unix_ns: u64,
+    mut cursor: Option<RetentionCursor>,
+    limit: usize,
+) -> Result<RetentionBatchOutcome> {
+    if !(1..=MAX_RETENTION_BATCH_RECORDS).contains(&limit) {
+        return Err(StoreError::Invalid(
+            "retention maintenance batch limit must be 1..=500",
+        ));
+    }
+    let cutoff = i64::try_from(cutoff_unix_ns)
+        .map_err(|_| StoreError::Invalid("retention cutoff exceeds SQLite INTEGER"))?;
+    let select_sql = format!(
+        "SELECT source_id, event_id, revision, session_id, request_id
+         FROM agenturm_observations
+         WHERE {PRUNABLE_OBSERVATION}
+           AND (?2 IS NULL OR (source_id, event_id, revision) > (?2, ?3, ?4))
+         ORDER BY source_id, event_id, revision
+         LIMIT ?5"
+    );
+    let mut remaining = limit;
+    let mut removed_observations = 0usize;
+    let mut exhausted = false;
+    let mut affected_sessions = BTreeSet::<(String, String)>::new();
+    let mut affected_requests = BTreeSet::<String>::new();
+
+    while remaining > 0 {
+        let requested = remaining;
+        let rows = {
+            let mut statement = transaction.prepare_cached(&select_sql)?;
+            let cursor_source = cursor.as_ref().map(|cursor| cursor.source_id.as_str());
+            let cursor_event = cursor.as_ref().map(|cursor| cursor.event_id.as_str());
+            let cursor_revision = cursor.as_ref().map(|cursor| i64::from(cursor.revision));
+            let mapped = statement.query_map(
+                params![
+                    cutoff,
+                    cursor_source,
+                    cursor_event,
+                    cursor_revision,
+                    i64::try_from(requested)
+                        .map_err(|_| StoreError::Invalid("retention batch budget is invalid"))?,
+                ],
+                |row| {
+                    let revision: i64 = row.get(2)?;
+                    let revision = u32::try_from(revision).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Integer,
+                            Box::new(error),
+                        )
+                    })?;
+                    Ok(SelectedObservation {
+                        source_id: row.get(0)?,
+                        event_id: row.get(1)?,
+                        revision,
+                        session_id: row.get(3)?,
+                        request_id: row.get(4)?,
+                    })
+                },
+            )?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if rows.is_empty() {
+            if cursor.is_some() {
+                // Wrap once to catch rows admitted below an earlier cursor
+                // while this job was paused between opportunities.
+                cursor = None;
+                continue;
+            }
+            exhausted = true;
+            break;
+        }
+        let cursor_was_some = cursor.is_some();
+        let selected = rows.len();
+        for row in &rows {
+            transaction.execute(
+                "INSERT OR IGNORE INTO agenturm_retired_observations
+                    (source_id, event_id, revision, event_digest)
+                 SELECT source_id, event_id, revision, event_digest
+                 FROM agenturm_observations
+                 WHERE source_id = ?1 AND event_id = ?2 AND revision = ?3",
+                params![row.source_id, row.event_id, i64::from(row.revision)],
+            )?;
+            transaction.execute(
+                "UPDATE agenturm_telemetry_payloads SET payload_json = NULL
+                 WHERE source_id = ?1 AND event_id = ?2 AND revision = ?3
+                   AND payload_json IS NOT NULL",
+                params![row.source_id, row.event_id, i64::from(row.revision)],
+            )?;
+            let deleted = transaction.execute(
+                "DELETE FROM agenturm_observations
+                 WHERE source_id = ?1 AND event_id = ?2 AND revision = ?3",
+                params![row.source_id, row.event_id, i64::from(row.revision)],
+            )?;
+            if deleted != 1 {
+                return Err(StoreError::Invalid(
+                    "retention batch changed an unexpected observation count",
+                ));
+            }
+            if let Some(session_id) = &row.session_id {
+                affected_sessions.insert((row.source_id.clone(), session_id.clone()));
+            }
+            affected_requests.insert(row.request_id.clone());
+        }
+        removed_observations += selected;
+        remaining -= selected;
+        cursor = rows.last().map(|row| RetentionCursor {
+            source_id: row.source_id.clone(),
+            event_id: row.event_id.clone(),
+            revision: row.revision,
+        });
+        if selected < requested {
+            if cursor_was_some {
+                cursor = None;
+                continue;
+            }
+            exhausted = true;
+            break;
+        }
+    }
+
+    let head = receipt_head(transaction)?;
+    if removed_observations > 0 {
+        let affected_sessions = affected_sessions.into_iter().collect::<Vec<_>>();
+        crate::request_index::rebuild(transaction, &affected_sessions, head)?;
+        crate::session_catalog::backfill::recompute_removed_keys(transaction, &affected_sessions)?;
+        crate::eval_outcome::purge_unretained(transaction)?;
+        crate::eval_detail::purge_unretained(transaction)?;
+        for request_id in affected_requests {
+            transaction.execute(
+                "DELETE FROM agenturm_content_cursor_proofs AS proof
+                 WHERE proof.request_id = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agenturm_observations AS observation
+                       WHERE observation.request_id = proof.request_id
+                         AND ((json_extract(observation.kind_json, '$.kind') = 'message'
+                               AND json_extract(observation.kind_json, '$.role') = 'user')
+                           OR json_extract(observation.kind_json, '$.kind')
+                               IN ('mcp_call', 'file_edit', 'file_change')
+                           OR (json_extract(observation.kind_json, '$.kind') = 'tool'
+                               AND json_extract(observation.kind_json, '$.category') = 'shell'))
+                   )",
+                [request_id],
+            )?;
+        }
+    }
+    crate::request_index::discard_old_intervals(transaction, head)?;
+    Ok(RetentionBatchOutcome {
+        removed_observations,
+        cursor,
+        exhausted,
+    })
+}
+
+/// Allocates a new visibility barrier and optionally advances the applied
+/// cutoff in the same transaction as the caller's retention changes.
+pub(super) fn advance_retention_state(
+    transaction: &Transaction<'_>,
+    cutoff_unix_ns: Option<u64>,
+) -> Result<ReadSnapshot> {
+    let state = read_state(transaction)?;
+    let incarnation = read_incarnation(transaction)?;
+    let offset = snapshot_id(state.snapshot_offset, 1)?;
+    let barrier = snapshot_id(receipt_head(transaction)?, offset)?;
+    let cutoff = match cutoff_unix_ns {
+        Some(cutoff) => {
+            let cutoff = i64::try_from(cutoff)
+                .map_err(|_| StoreError::Invalid("retention cutoff exceeds SQLite INTEGER"))?;
+            if cutoff < state.cutoff_unix_ns {
+                return Err(StoreError::Invalid("retention cutoff cannot decrease"));
+            }
+            cutoff
+        }
+        None => state.cutoff_unix_ns,
+    };
+    transaction.execute(
+        "UPDATE agenturm_retention_state SET cutoff_unix_ns = ?1,
+                snapshot_offset = ?2, minimum_snapshot_id = ?3 WHERE singleton = 1",
+        params![cutoff, offset, barrier],
+    )?;
+    Ok(ReadSnapshot::new(barrier as u64, incarnation))
+}
+
 /// Caller owns an immediate transaction and has verified the writer lease.
 pub(super) fn prune_in(
     transaction: &Transaction<'_>,
@@ -333,55 +550,29 @@ pub(super) fn prune_in(
         });
     }
 
-    let offset = snapshot_id(state.snapshot_offset, 1)?;
-    let barrier = snapshot_id(receipt_head(transaction)?, offset)?;
-    let affected_sessions = transaction
-        .prepare(&format!(
-            "SELECT DISTINCT source_id, session_id FROM agenturm_observations
-             WHERE {PRUNABLE_OBSERVATION} AND session_id IS NOT NULL",
-        ))?
-        .query_map([cutoff], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    transaction.execute(
-        &format!("INSERT INTO agenturm_retired_observations (source_id, event_id, revision, event_digest)
-         SELECT source_id, event_id, revision, event_digest FROM agenturm_observations
-         WHERE {PRUNABLE_OBSERVATION}"),
-        [cutoff],
-    )?;
+    let mut removed_observations = 0usize;
+    let mut cursor = None;
+    loop {
+        let batch = prune_bounded_in(
+            transaction,
+            cutoff_unix_ns,
+            cursor,
+            MAX_RETENTION_BATCH_RECORDS,
+        )?;
+        removed_observations = removed_observations
+            .checked_add(batch.removed_observations)
+            .ok_or(StoreError::Invalid("retention removed count overflow"))?;
+        cursor = batch.cursor;
+        if batch.exhausted {
+            break;
+        }
+    }
     crate::telemetry_payload::purge_before(transaction, cutoff)?;
     crate::native_attention::prune_before(transaction, cutoff)?;
-    let removed_observations = transaction.execute(
-        &format!("DELETE FROM agenturm_observations WHERE {PRUNABLE_OBSERVATION}"),
-        [cutoff],
-    )?;
-    let head = receipt_head(transaction)?;
-    if removed_observations > 0 {
-        crate::request_index::rebuild(transaction, &affected_sessions, head)?;
-        crate::session_catalog::backfill::recompute_removed_keys(transaction, &affected_sessions)?;
-        crate::eval_outcome::purge_unretained(transaction)?;
-        crate::eval_detail::purge_unretained(transaction)?;
-        transaction.execute(
-            "DELETE FROM agenturm_content_cursor_proofs AS proof
-             WHERE proof.request_id NOT IN (
-                SELECT request_id FROM agenturm_observations
-                WHERE (json_extract(kind_json, '$.kind') = 'message'
-                       AND json_extract(kind_json, '$.role') = 'user')
-                   OR json_extract(kind_json, '$.kind') IN ('mcp_call', 'file_edit', 'file_change')
-                   OR (json_extract(kind_json, '$.kind') = 'tool'
-                       AND json_extract(kind_json, '$.category') = 'shell')
-             )",
-            [],
-        )?;
-    }
-    crate::request_index::discard_old_intervals(transaction, head)?;
-    transaction.execute(
-        "UPDATE agenturm_retention_state SET cutoff_unix_ns = ?1,
-                snapshot_offset = ?2, minimum_snapshot_id = ?3 WHERE singleton = 1",
-        params![cutoff, offset, barrier],
-    )?;
+    let minimum_snapshot_id = advance_retention_state(transaction, Some(cutoff_unix_ns))?;
     Ok(RetentionOutcome {
         cutoff_unix_ns,
         removed_observations,
-        minimum_snapshot_id: ReadSnapshot::new(barrier as u64, incarnation),
+        minimum_snapshot_id,
     })
 }
