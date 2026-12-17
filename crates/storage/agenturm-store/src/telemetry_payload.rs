@@ -673,11 +673,23 @@ mod tests {
     }
 
     fn scratch(case: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "agenturm-telemetry-payload-{}-{case}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        root
+        use std::io::ErrorKind;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let root = std::env::temp_dir().join(format!(
+                "agenturm-telemetry-payload-{}-{case}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            match std::fs::create_dir(&root) {
+                Ok(()) => {
+                    return std::fs::canonicalize(&root)
+                        .expect("canonicalize telemetry payload scratch root");
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create telemetry payload scratch root: {error}"),
+            }
+        }
     }
 }

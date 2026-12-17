@@ -3499,7 +3499,7 @@ fn run(args: &[&str]) -> Output {
     command.args(args);
     let output_dir = std::env::temp_dir()
         .canonicalize()
-        .unwrap_or_else(|_| std::env::temp_dir());
+        .expect("canonicalize CLI output directory");
     run_bounded(
         command,
         &format!("agenturm {}", args.join(" ")),

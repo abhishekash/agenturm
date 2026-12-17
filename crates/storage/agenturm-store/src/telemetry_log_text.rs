@@ -655,16 +655,24 @@ mod tests {
     }
 
     fn scratch(case: &str) -> PathBuf {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock is after the Unix epoch")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "agenturm-telemetry-log-text-{}-{case}-{nonce}",
-            std::process::id(),
-        ));
-        std::fs::create_dir(&root).unwrap();
-        root
+        use std::io::ErrorKind;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let root = std::env::temp_dir().join(format!(
+                "agenturm-telemetry-log-text-{}-{case}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            match std::fs::create_dir(&root) {
+                Ok(()) => {
+                    return std::fs::canonicalize(&root)
+                        .expect("canonicalize telemetry log text scratch root");
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create telemetry log text scratch root: {error}"),
+            }
+        }
     }
 
     fn binding(target: Option<&str>) -> TelemetryLogTextBinding {
