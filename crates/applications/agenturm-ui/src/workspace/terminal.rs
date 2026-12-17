@@ -122,6 +122,7 @@ pub(super) struct CompactBackend<W: Write> {
     frame: Vec<u8>,
     width: Dimension<u16>,
     height: Dimension<u16>,
+    cursor_hidden: bool,
 }
 
 impl<W: Write> CompactBackend<W> {
@@ -132,6 +133,7 @@ impl<W: Write> CompactBackend<W> {
             frame: Vec::with_capacity(FRAME_CAPACITY),
             width: Dimension::new(0),
             height: Dimension::new(0),
+            cursor_hidden: false,
         }
     }
 
@@ -552,49 +554,17 @@ impl<W: Write> Backend for CompactBackend<W> {
                 (edge_distance, y, pending[index].x)
             });
         }
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/d035-frame-debug.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(
-                f,
-                "DEBUG draw pending={} width={} height={} full={} order0={:?}",
-                pending.len(),
-                width,
-                height,
-                full_frame,
-                order.first().map(|&i| (pending[i].x, pending[i].y))
-            );
-        }
         let Self {
             rows,
             frame,
             writer: _,
             width: _,
             height: _,
+            cursor_hidden: _,
         } = self;
         paint(&pending, &order, rows, frame);
         let frame = std::mem::take(frame);
-        let len = frame.len();
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/d035-frame-debug.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(f, "DEBUG write_start len={len}");
-        }
         let result = self.writer.write_all(&frame);
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/d035-frame-debug.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(f, "DEBUG write_done len={len} ok={}", result.is_ok());
-        }
         self.frame = frame;
         result
     }
@@ -605,27 +575,15 @@ impl<W: Write> Backend for CompactBackend<W> {
     }
 
     fn hide_cursor(&mut self) -> io::Result<()> {
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/d035-frame-debug.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(f, "DEBUG hide_start");
+        if self.cursor_hidden {
+            return Ok(());
         }
-        let result = self.writer.write_all(b"\x1b[?25l");
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/d035-frame-debug.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(f, "DEBUG hide_done ok={}", result.is_ok());
-        }
-        result
+        self.cursor_hidden = true;
+        self.writer.write_all(b"\x1b[?25l")
     }
 
     fn show_cursor(&mut self) -> io::Result<()> {
+        self.cursor_hidden = false;
         self.writer.write_all(b"\x1b[?25h")
     }
 
@@ -680,24 +638,7 @@ impl<W: Write> Backend for CompactBackend<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/d035-frame-debug.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(f, "DEBUG flush_start");
-        }
-        let result = self.writer.flush();
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/d035-frame-debug.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(f, "DEBUG flush_done ok={}", result.is_ok());
-        }
-        result
+        self.writer.flush()
     }
 }
 
@@ -875,6 +816,24 @@ mod tests {
         assert!(!text.contains("\x1b[1C"), "{text:?}");
         assert!(!text.contains("\x1b[1;3H"), "{text:?}");
     }
+    #[test]
+    fn repeated_hide_cursor_is_not_reemitted_until_shown() {
+        let mut backend = CompactBackend::<Vec<u8>>::new(Vec::new());
+        backend.hide_cursor().unwrap();
+        backend.hide_cursor().unwrap();
+        let count = |bytes: &[u8], needle: &[u8]| {
+            bytes
+                .windows(needle.len())
+                .filter(|window| *window == needle)
+                .count()
+        };
+        assert_eq!(count(backend.writer(), b"\x1b[?25l"), 1);
+        backend.show_cursor().unwrap();
+        backend.hide_cursor().unwrap();
+        assert_eq!(count(backend.writer(), b"\x1b[?25l"), 2);
+        assert_eq!(count(backend.writer(), b"\x1b[?25h"), 1);
+    }
+
     #[test]
     fn edge_rows_are_painted_before_middle_rows() {
         let mut backend = CompactBackend::<Vec<u8>>::new(Vec::new());
