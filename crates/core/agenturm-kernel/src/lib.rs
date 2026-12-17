@@ -3107,6 +3107,7 @@ pub mod operation_lifecycle;
 pub mod retained_history;
 pub mod session_scope;
 pub mod turn_lifecycle;
+pub mod verification_outcome;
 pub mod work_summary;
 pub mod workflow_alerts;
 pub mod workflow_notifications;
