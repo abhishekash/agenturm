@@ -793,6 +793,14 @@ impl PromptNavigator {
         self.load_generation
     }
 
+    /// True only while the first prompt page has not arrived yet, so callers
+    /// can avoid painting a full-screen placeholder frame for fast loads.
+    pub(crate) fn loading_initial_page(&self) -> bool {
+        self.load_generation != 0
+            && self.requests.is_empty()
+            && matches!(self.status, PromptStatus::Loading { older: false })
+    }
+
     /// Loads older retained references. Returns `None` when there is nothing to
     /// ask for; the shell must not invent a page request.
     pub(crate) fn begin_older(&mut self) -> Option<u64> {
@@ -2019,6 +2027,20 @@ mod tests {
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn initial_page_loading_is_distinct_from_loaded_empty_and_missing_history() {
+        let mut navigator = PromptNavigator::new(scope());
+        assert!(!navigator.loading_initial_page());
+        let token = navigator.begin_load();
+        assert!(navigator.loading_initial_page());
+        assert!(navigator.accept_page(token, Vec::new(), PromptPageMeta::default()));
+        assert!(!navigator.loading_initial_page());
+        navigator.begin_load();
+        assert!(navigator.loading_initial_page());
+        navigator.missing_identity();
+        assert!(!navigator.loading_initial_page());
     }
 
     #[test]

@@ -5673,6 +5673,9 @@ pub enum WorkspaceExit {
 }
 
 const PROMPT_RESULT_POLL: Duration = Duration::from_millis(1);
+/// Avoid a redundant full-screen loading frame when the first prompt page
+/// returns quickly; slow loads still show the placeholder after this delay.
+const PROMPT_LOADING_RENDER_DELAY: Duration = Duration::from_millis(50);
 /// Keep the reader shell and its prompt body as distinct rendered updates:
 /// a fast cached reveal must not land in the same PTY burst as the shell that
 /// announces the reader. Slow reveals are unaffected once this gap elapsed.
@@ -5904,6 +5907,7 @@ fn run_workspace_internal(
             let idle_poll = Duration::from_millis(80);
             let mut result_poll = idle_poll;
             let mut prompt_shell_frame: Option<Instant> = None;
+            let mut prompt_loading_since: Option<Instant> = None;
             loop {
                 if let Some(signal) = signals.take() {
                     stop.store(true, Ordering::Release);
@@ -6008,7 +6012,19 @@ fn run_workspace_internal(
                         .as_ref()
                         .is_some_and(|nav| nav.reader_open() || nav.read_pending())
                     && !appearance.active();
-                if dirty {
+                let loading_initial = workspace
+                    .prompt_nav
+                    .as_ref()
+                    .is_some_and(prompt::PromptNavigator::loading_initial_page);
+                if loading_initial {
+                    prompt_loading_since.get_or_insert_with(Instant::now);
+                } else {
+                    prompt_loading_since = None;
+                }
+                let defer_loading_render = loading_initial
+                    && prompt_loading_since
+                        .is_some_and(|started| started.elapsed() < PROMPT_LOADING_RENDER_DELAY);
+                if dirty && !defer_loading_render {
                     result_poll = Duration::from_millis(8);
                     let active = workspace.private_display_gate();
                     let gate = active.as_ref().and_then(|active| active.lock().ok());
