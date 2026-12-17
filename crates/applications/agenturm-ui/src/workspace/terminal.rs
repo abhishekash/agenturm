@@ -523,19 +523,19 @@ impl<W: Write> Backend for CompactBackend<W> {
             // while readers drain the frame.
             order.sort_by_key(|&index| (std::cmp::Reverse(pending[index].y), pending[index].x));
         } else {
-            // Compact frames paint the top chrome band and bottom footer/
-            // status band first so prompt opens/returns and inspector tabs
-            // surface promptly, then paint the remaining body bottom-up.
-            // Each row keeps its cells in left-to-right order so text runs
-            // stay contiguous in the output stream for terminal readers and
-            // tests.
+            // Compact frames paint the bottom footer/status band first and
+            // then the top chrome band so prompt returns/open tokens and
+            // inspector tabs surface promptly, then paint the remaining body
+            // bottom-up. Each row keeps its cells in left-to-right order so
+            // text runs stay contiguous in the output stream for terminal
+            // readers and tests.
             order.sort_by(|&left, &right| {
                 let left_y = pending[left].y;
                 let right_y = pending[right].y;
                 let band = |y: u16| {
-                    if y < 7 {
+                    if height.saturating_sub(4) <= y {
                         0
-                    } else if height.saturating_sub(4) <= y {
+                    } else if y < 7 {
                         1
                     } else {
                         2
@@ -889,7 +889,7 @@ mod tests {
         let c = index(b"c");
         let d = index(b"d");
         assert!(
-            a < b && b < d && d < c,
+            b < a && a < d && d < c,
             "{:?}",
             String::from_utf8_lossy(&bytes)
         );
