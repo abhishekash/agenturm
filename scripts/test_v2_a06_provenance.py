@@ -103,6 +103,119 @@ class ProvenanceTests(unittest.TestCase):
         self.assertIsNone(baseline.platform_role_for("Linux", "arm64"))
         json.dumps(qualified, allow_nan=False)
 
+        # Actual frozen CI release artifacts at the integrated source SHA:
+        # verified archive/binary hashes and the macos-qualification.txt
+        # Darwin/arm64 proof qualify, while unknown runner CPU/RAM/chip remain
+        # explicit nulls with reasons rather than guessed values.
+        self.assertEqual(
+            baseline.FROZEN_BASE_SHA,
+            "f7e86a31c9bbad4c4c0a2f72062377a50b077ed2",
+        )
+        self.assertEqual(
+            baseline.FROZEN_BASE_TREE,
+            "31e4c37fe5183ac722d84c608b8c0ae3bac19c0a",
+        )
+        artifacts = copy.deepcopy(baseline.FROZEN_RELEASE_ARTIFACT_EVIDENCE)
+        artifact_check = baseline.validate_release_artifact_evidence(artifacts)
+        self.assertTrue(artifact_check["valid"], artifact_check)
+        self.assertEqual(
+            artifacts["linux"]["archive_sha256"],
+            "6a21e0184bf1bd5d73e20f93b63261a4bea29312bc55241cff0e394f34bfc95d",
+        )
+        self.assertEqual(
+            artifacts["macos"]["archive_sha256"],
+            "5a8551a4cbcff065dc891327e16ea89f3941b92d7e4cd1926ff03745e0c55efc",
+        )
+        linux_binaries = baseline._binary_by_name(artifacts["linux"]["binaries"])
+        macos_binaries = baseline._binary_by_name(artifacts["macos"]["binaries"])
+        self.assertEqual(
+            linux_binaries["agenturm"]["sha256"],
+            "1aa25f6b458d5280e09872f25caa321eb26b5d6e71d85f8b0e1ca9b9006d679b",
+        )
+        self.assertEqual(
+            linux_binaries["agenturm-plugin-host"]["sha256"],
+            "c95fbb61f7c2999e19e8d9e91eee9d299e618a5276a687cbf48d2a3884260d4f",
+        )
+        self.assertEqual(
+            macos_binaries["agenturm"]["sha256"],
+            "8c5d7a6b46e9a3107b13710cc773232167d988b7a8533b8bd8701f090176a20c",
+        )
+        self.assertEqual(
+            macos_binaries["agenturm-plugin-host"]["sha256"],
+            "7761b28ccab023484465ca1f282e6a536657c7f65f763b3254a3b14f43f59fca",
+        )
+        self.assertEqual(artifacts["macos"]["macos_qualification"]["platform"], "Darwin")
+        self.assertEqual(artifacts["macos"]["macos_qualification"]["architecture"], "arm64")
+        self.assertEqual(artifacts["macos"]["macos_qualification"]["verifier_checks"], 33)
+        self.assertIsNone(artifacts["linux"]["runner_metadata"]["cpu"])
+        self.assertTrue(artifacts["linux"]["runner_metadata"]["cpu_reason"])
+        local_linux = platform_record(
+            "linux-reference", "Linux", "x86_64",
+            "Synthetic Linux CPU", 16_000_000_000,
+        )
+        artifact_provenance = baseline.artifact_provenance_from_evidence(
+            artifacts,
+            local_platform=local_linux,
+            generated_at="2026-12-17T20:10:00Z",
+        )
+        result = baseline.validate_provenance(
+            artifact_provenance,
+            expected_source_sha=SOURCE_SHA,
+            expected_tree_sha=SOURCE_TREE,
+        )
+        self.assertTrue(result["qualified"], result)
+        self.assertEqual(result["status"], "qualified")
+        self.assertTrue(result["native_apple_silicon"]["proven"])
+        self.assertTrue(result["native_apple_silicon"]["distinct_from_linux"])
+        self.assertEqual(result["native_apple_silicon"]["verifier_checks"], 33)
+        self.assertIsNone(result["native_apple_silicon"]["chip"])
+        self.assertTrue(result["native_apple_silicon"]["unavailable"]["chip"])
+        self.assertEqual(
+            result["platform_roles"]["native-apple-silicon"]["metadata_scope"],
+            "ci-release-artifact",
+        )
+        self.assertIsNone(result["platform_roles"]["native-apple-silicon"]["cpu"])
+        self.assertIsNone(result["platform_roles"]["native-apple-silicon"]["ram_bytes"])
+        self.assertEqual(
+            result["platform_roles"]["linux-reference"]["metadata_scope"],
+            "local-verification-host",
+        )
+        self.assertEqual(
+            result["platform_roles"]["native-apple-silicon"]["binary_hashes"]["agenturm"],
+            "8c5d7a6b46e9a3107b13710cc773232167d988b7a8533b8bd8701f090176a20c",
+        )
+
+        # Artifact-evidence negatives: missing source-commit proof, archive
+        # digest, or extracted binary digest cannot qualify.
+        missing_artifact_source = copy.deepcopy(artifacts)
+        missing_artifact_source["source"]["linux_source_commit_file"] = ""
+        check = baseline.validate_release_artifact_evidence(missing_artifact_source)
+        self.assertFalse(check["valid"])
+        self.assertTrue(any("linux_source_commit_file" in item for item in check["missing"]))
+        missing_archive_digest = copy.deepcopy(artifacts)
+        missing_archive_digest["macos"]["archive_sha256"] = ""
+        check = baseline.validate_release_artifact_evidence(missing_archive_digest)
+        self.assertFalse(check["valid"])
+        self.assertTrue(any("macos release archive SHA-256" in item for item in check["missing"]))
+        missing_artifact_binary = copy.deepcopy(artifacts)
+        for binary in missing_artifact_binary["macos"]["binaries"]:
+            if binary["name"] == "agenturm":
+                del binary["sha256"]
+                break
+        check = baseline.validate_release_artifact_evidence(missing_artifact_binary)
+        self.assertFalse(check["valid"])
+        self.assertTrue(any("macos extracted binary digest agenturm" in item for item in check["missing"]))
+        with self.assertRaises(ValueError):
+            baseline.artifact_provenance_from_evidence(
+                missing_artifact_binary, local_platform=local_linux,
+                generated_at="2026-12-17T20:10:00Z",
+            )
+        missing_proof_artifact = copy.deepcopy(artifact_provenance)
+        del missing_proof_artifact["native_apple_silicon_proof"]
+        result = baseline.validate_provenance(missing_proof_artifact)
+        self.assertFalse(result["qualified"])
+        self.assertTrue(any("native Apple Silicon" in item for item in result["missing"]))
+
         # Missing frozen source SHA fails qualification.
         missing_sha = copy.deepcopy(provenance)
         del missing_sha["source"]["sha"]

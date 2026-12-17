@@ -23,6 +23,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tarfile
 
 sys.dont_write_bytecode = True
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -35,11 +36,14 @@ from storage_v2 import expected as a01_expected, source as a01_source  # noqa: E
 SCHEMA = "agenturm-storage-v2-baseline/1"
 SCHEMA_VERSION = 1
 PROVENANCE_SCHEMA = "agenturm-storage-v2-baseline-provenance/1"
+RELEASE_ARTIFACT_SCHEMA = "agenturm-storage-v2-release-artifact-evidence/1"
 FIXTURE_REPORT_SCHEMA = "agenturm-storage-v2-fixture-report/1"
 GATE_SCHEMA = "agenturm-storage-v2-qualification-gate/1"
 DEFAULT_SEED = 35035
-FROZEN_BASE_SHA = "4898aa107708ccbde590e810ddee3940c84861fa"
-FROZEN_BASE_TREE = "3922e8a788232672cc55d3c328178d76c39d4863"
+FROZEN_BASE_SHA = "f7e86a31c9bbad4c4c0a2f72062377a50b077ed2"
+FROZEN_BASE_TREE = "31e4c37fe5183ac722d84c608b8c0ae3bac19c0a"
+FROZEN_RELEASE_VERSION = "0.3.30"
+RELEASE_METADATA_SCHEMA_VERSION = 1
 FAMILY_ORDER = (
     "tiny",
     "standard",
@@ -55,6 +59,7 @@ DESIGN_NAME = "compact SQLite with in-store Zstd blocks"
 REQUIRED_BINARIES = ("agenturm", "agenturm-plugin-host")
 MAX_EVIDENCE_FILE_BYTES = 4 * 1024 * 1024
 MAX_PROVENANCE_FILE_BYTES = 1024 * 1024
+MAX_ARTIFACT_READ_BYTES = 512 * 1024 * 1024
 MAX_TEXT_LENGTH = 1024
 
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
@@ -445,6 +450,817 @@ A05_REFERENCE = {
         "redb and Dolt are unsupported/unmeasured and reported null, never zero; optional DuckDB/Parquet lacks transactional concurrent-reader parity",
     ),
 }
+
+A06_PREVIOUS_BASE_SHA = "4898aa107708ccbde590e810ddee3940c84861fa"
+
+FROZEN_RELEASE_ARTIFACT_EVIDENCE = {
+    "schema": RELEASE_ARTIFACT_SCHEMA,
+    "schema_version": SCHEMA_VERSION,
+    "source": {
+        "sha": FROZEN_BASE_SHA,
+        "tree": FROZEN_BASE_TREE,
+        "linux_source_commit_file": FROZEN_BASE_SHA,
+        "macos_source_commit_file": FROZEN_BASE_SHA,
+        "macos_qualification_tested_sha": FROZEN_BASE_SHA,
+    },
+    "linux": {
+        "platform_role": "linux-reference",
+        "workflow_run_id": "50138436489",
+        "workflow_run_url": (
+            "https://github.com/abhishekash/agenturm/actions/runs/50138436489"
+        ),
+        "artifact_name": "agenturm-rust-linux-x86_64",
+        "source_commit_file": FROZEN_BASE_SHA,
+        "archive_name": "agenturm-0.3.30-linux-x86_64.tar.gz",
+        "archive_sha256_sidecar":
+            "6a21e0184bf1bd5d73e20f93b63261a4bea29312bc55241cff0e394f34bfc95d",
+        "archive_sha256":
+            "6a21e0184bf1bd5d73e20f93b63261a4bea29312bc55241cff0e394f34bfc95d",
+        "archive_bytes": 19171496,
+        "version": FROZEN_RELEASE_VERSION,
+        "version_source": "release archive filename",
+        "release_metadata": {
+            "present": False,
+            "reason": (
+                "release-metadata.json is not present in the Linux x86_64 archive"
+            ),
+        },
+        "release_metadata_schema_version": None,
+        "release_metadata_schema_reason": (
+            "not present in the Linux x86_64 archive"
+        ),
+        "binaries": [
+            {
+                "name": "agenturm", "path": "bin/agenturm", "bytes": 28106968,
+                "sha256": "1aa25f6b458d5280e09872f25caa321eb26b5d6e71d85f8b0e1ca9b9006d679b",
+            },
+            {
+                "name": "agenturm-plugin-host", "path": "bin/agenturm-plugin-host",
+                "bytes": 891072,
+                "sha256": "c95fbb61f7c2999e19e8d9e91eee9d299e618a5276a687cbf48d2a3884260d4f",
+            },
+            {
+                "name": "agenturm-claude-harness",
+                "path": "bin/agenturm-claude-harness", "bytes": 1098712,
+                "sha256": "71f48b09d2d8194559a00741315bf6e6e0d464d1e9a8c53b866c0dbb47d9f88f",
+            },
+            {
+                "name": "agenturm-codex-harness",
+                "path": "bin/agenturm-codex-harness", "bytes": 1279248,
+                "sha256": "8c1671f61c8ea0f98b030c764015af211c0ba4bc37d72fd580f2bf241398cd99",
+            },
+            {
+                "name": "agenturm-connector",
+                "path": "bin/agenturm-connector", "bytes": 5326472,
+                "sha256": "b105e783052790dd0170b555b4502cc73d3d5ac67997a8394881fdd75418437a",
+            },
+            {
+                "name": "agenturm-kiro-harness",
+                "path": "bin/agenturm-kiro-harness", "bytes": 996304,
+                "sha256": "d06bd02f067e6084b76e23d860def30d023b70eeb35615fc1e8dbfdf26a0725c",
+            },
+            {
+                "name": "agenturm-opencode-harness",
+                "path": "bin/agenturm-opencode-harness", "bytes": 3215464,
+                "sha256": "6a0d947cc325ae172ed3a508c6ca2094ce9a2f7eea64d5e15f33fbdbf476dab2",
+            },
+            {
+                "name": "agenturm-pi-harness",
+                "path": "bin/agenturm-pi-harness", "bytes": 1338144,
+                "sha256": "10ae5986cffbec613c4fb0b804d086ffc1c8824aba16cc676f679e004459c10e",
+            },
+            {
+                "name": "agenturm-storage-service",
+                "path": "bin/agenturm-storage-service", "bytes": 10543104,
+                "sha256": "b6f940d8fb3a41058c932aa894d07ff8f78e34d6638b5c2cc5c5ab50ba436ef0",
+            },
+        ],
+        "runner_metadata": {
+            "metadata_scope": "ci-release-artifact",
+            "platform_role": "linux-reference",
+            "os_system": "Linux",
+            "os_release": None,
+            "os_release_reason": (
+                "GitHub-hosted Linux runner OS release is not included in the "
+                "downloaded artifact"
+            ),
+            "arch": "x86_64",
+            "cpu": None,
+            "cpu_reason": (
+                "GitHub-hosted Linux runner CPU model is not included in the "
+                "downloaded artifact"
+            ),
+            "ram_bytes": None,
+            "ram_bytes_reason": (
+                "GitHub-hosted Linux runner RAM is not included in the "
+                "downloaded artifact"
+            ),
+            "compiler": None,
+            "compiler_reason": (
+                "rustc/cargo compiler versions are not included in the "
+                "downloaded artifact"
+            ),
+            "flags": None,
+            "flags_reason": (
+                "exact CI cargo/rustflags are not included in the downloaded artifact"
+            ),
+        },
+        "host_note": (
+            "Linux reference host metadata in baseline provenance is collected "
+            "on the local verification host (Linux x86_64), not on the GitHub "
+            "Linux runner; runner CPU/RAM/compiler/flags remain null with reasons."
+        ),
+    },
+    "macos": {
+        "platform_role": "native-apple-silicon",
+        "workflow_run_id": "50138436832",
+        "workflow_run_url": (
+            "https://github.com/abhishekash/agenturm/actions/runs/50138436832"
+        ),
+        "runner_url": (
+            "https://github.com/abhishekash/agenturm/actions/runs/50138436832/job/candidate"
+        ),
+        "artifact_name": "agenturm-rust-macos-aarch64-candidate",
+        "source_commit_file": FROZEN_BASE_SHA,
+        "archive_name": "agenturm-0.3.30-macos-aarch64.tar.gz",
+        "archive_sha256_sidecar":
+            "5a8551a4cbcff065dc891327e16ea89f3941b92d7e4cd1926ff03745e0c55efc",
+        "archive_sha256":
+            "5a8551a4cbcff065dc891327e16ea89f3941b92d7e4cd1926ff03745e0c55efc",
+        "archive_bytes": 11261161,
+        "version": "agenturm 0.3.30",
+        "version_source": (
+            "macos-qualification.txt version field and release-metadata.json"
+        ),
+        "release_metadata": {
+            "schema_version": 1,
+            "target": "aarch64-apple-darwin",
+            "architectures": ["arm64"],
+            "minimum_macos": "13.0",
+            "distribution": "direct-github-release",
+            "signature": "unsigned",
+            "notarization": "none",
+            "integrity": "HTTPS download plus SHA-256 sidecar",
+            "collection_mode": "foreground-cockpit",
+            "unsupported": [
+                "x86_64-apple-darwin", "Rosetta", "systemd",
+                "managed-background-service", "Linux-only-process-inspection",
+                "workspace-backup-restore", "private-content-capture",
+            ],
+        },
+        "release_metadata_schema_version": 1,
+        "binaries": [
+            {
+                "name": "agenturm", "path": "bin/agenturm", "bytes": 22255936,
+                "sha256": "8c5d7a6b46e9a3107b13710cc773232167d988b7a8533b8bd8701f090176a20c",
+            },
+            {
+                "name": "agenturm-plugin-host", "path": "bin/agenturm-plugin-host",
+                "bytes": 804112,
+                "sha256": "7761b28ccab023484465ca1f282e6a536657c7f65f763b3254a3b14f43f59fca",
+            },
+            {
+                "name": "agenturm-claude-harness",
+                "path": "bin/agenturm-claude-harness", "bytes": 979600,
+                "sha256": "0411a25e00c2a264efe3708d3472cf8a8bcbd0526de5a34414f5073e221dfa6c",
+            },
+            {
+                "name": "agenturm-codex-harness",
+                "path": "bin/agenturm-codex-harness", "bytes": 1120880,
+                "sha256": "3d6f5d7871b8a9ab09ff0ca03bfa71b3d655cb76fd36f238f44964ee3f42b91e",
+            },
+            {
+                "name": "agenturm-kiro-harness",
+                "path": "bin/agenturm-kiro-harness", "bytes": 879568,
+                "sha256": "c64da385fe36b37d8fec8ee7ce08f15a3d200935b9ffb498d4558e61cffc0f70",
+            },
+            {
+                "name": "agenturm-opencode-harness",
+                "path": "bin/agenturm-opencode-harness", "bytes": 2832048,
+                "sha256": "9dfa7d2090cfebecf59ac0330e5d4e0c1188f5dfd461bf2480cb21387aed6d33",
+            },
+            {
+                "name": "agenturm-pi-harness",
+                "path": "bin/agenturm-pi-harness", "bytes": 1161200,
+                "sha256": "81b94bbaf658b2e9e69d80216d3621c2c9af6a8f27c64a853371f4f5eb0e0075",
+            },
+        ],
+        "macos_qualification": {
+            "version": "agenturm 0.3.30",
+            "archive_name": "agenturm-0.3.30-macos-aarch64.tar.gz",
+            "archive_sha256":
+                "5a8551a4cbcff065dc891327e16ea89f3941b92d7e4cd1926ff03745e0c55efc",
+            "verifier_checks": 33,
+            "platform": "Darwin",
+            "architecture": "arm64",
+            "tested_sha": FROZEN_BASE_SHA,
+            "runner_url": (
+                "https://github.com/abhishekash/agenturm/actions/runs/50138436832/job/candidate"
+            ),
+            "explicit_entry_path": "passed",
+            "live_entry_path": "passed",
+            "doctor_capabilities": "prompt_history,native_names",
+            "pagination_101": "passed",
+            "local_calendar_boundary": "passed",
+            "source_mutation_refusal": "passed",
+            "private_sentinel_absence": "passed",
+            "private_operation_denial": "passed",
+        },
+        "verifier_log": {
+            "archive_sha256_line_ok": True,
+            "native_apple_silicon_candidate_verified": True,
+            "verifier_checks": 33,
+            "archive_sha256":
+                "5a8551a4cbcff065dc891327e16ea89f3941b92d7e4cd1926ff03745e0c55efc",
+            "summary": (
+                "Verified native Apple Silicon candidate agenturm 0.3.30: "
+                "isolated CLI, discovery/collection, doctor, five-provider prompts, "
+                "101-prompt pagination, live cockpit, local calendar date, source "
+                "mutation refusal, reopen and backup (33 checks); archive SHA-256 "
+                "5a8551a4cbcff065dc891327e16ea89f3941b92d7e4cd1926ff03745e0c55efc"
+            ),
+        },
+        "install_verifier_log": {
+            "archive_sha256_line_ok": True,
+            "direct_download_install_repeated_install_uninstall_verified": True,
+            "summary": (
+                "Verified direct-download install 0.3.30, repeated install, launch "
+                "without Python/toolchain, uninstall, retained history/config and "
+                "unrelated files"
+            ),
+        },
+        "runner_metadata": {
+            "metadata_scope": "ci-release-artifact",
+            "platform_role": "native-apple-silicon",
+            "os_system": "Darwin",
+            "os_release": None,
+            "os_release_reason": (
+                "GitHub macOS runner OS release is not included in the downloaded "
+                "artifact; macos-qualification.txt records platform=Darwin only"
+            ),
+            "arch": "arm64",
+            "cpu": None,
+            "cpu_reason": (
+                "GitHub macOS runner CPU/chip model is not included in the "
+                "downloaded artifact or macos-qualification.txt"
+            ),
+            "ram_bytes": None,
+            "ram_bytes_reason": (
+                "GitHub macOS runner RAM is not included in the downloaded artifact"
+            ),
+            "compiler": None,
+            "compiler_reason": (
+                "rustc/cargo compiler versions are not included in the downloaded "
+                "artifact; release-metadata.json records target aarch64-apple-darwin "
+                "but not compiler versions"
+            ),
+            "flags": None,
+            "flags_reason": (
+                "exact CI cargo/rustflags are not included in the downloaded artifact"
+            ),
+        },
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Release artifact verification and artifact-backed provenance
+
+
+def _read_regular_bounded(path, limit):
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise ValueError(f"required artifact file is missing: {Path(path).name}") from error
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"artifact path is not a regular file: {Path(path).name}")
+    if info.st_size > limit:
+        raise ValueError(f"artifact file exceeds size limit: {Path(path).name}")
+    try:
+        with open(path, "rb") as stream:
+            raw = stream.read(limit + 1)
+    except OSError as error:
+        raise ValueError(f"artifact file could not be read: {Path(path).name}") from error
+    if len(raw) > limit:
+        raise ValueError(f"artifact file exceeds size limit: {Path(path).name}")
+    return raw
+
+
+def parse_key_value_file(text):
+    values = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if "=" not in line:
+            raise ValueError("artifact metadata line is not key=value")
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key or key in values:
+            raise ValueError("artifact metadata key is invalid or duplicated")
+        values[key] = value.strip()
+    return values
+
+
+def parse_sha256_sidecar(text, expected_archive_name):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise ValueError("archive SHA-256 sidecar must contain exactly one line")
+    parts = lines[0].split()
+    if len(parts) != 2:
+        raise ValueError("archive SHA-256 sidecar format is invalid")
+    digest, name = parts
+    if not HEX64.fullmatch(digest):
+        raise ValueError("archive SHA-256 sidecar digest is malformed")
+    if name.lstrip("*") != expected_archive_name:
+        raise ValueError("archive SHA-256 sidecar name does not match archive")
+    return digest
+
+
+def _hash_stream_bounded(stream, label):
+    digest = hashlib.sha256()
+    total = 0
+    while True:
+        chunk = stream.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_ARTIFACT_READ_BYTES:
+            raise ValueError(f"artifact member exceeds bounded read limit: {label}")
+        digest.update(chunk)
+    return digest.hexdigest(), total
+
+
+def _hash_regular_file_bounded(path):
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise ValueError(f"artifact archive is missing: {Path(path).name}") from error
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"artifact archive is not a regular file: {Path(path).name}")
+    if info.st_size > MAX_ARTIFACT_READ_BYTES:
+        raise ValueError("artifact archive exceeds bounded read limit")
+    try:
+        with open(path, "rb") as stream:
+            digest, total = _hash_stream_bounded(stream, Path(path).name)
+    except OSError as error:
+        raise ValueError("artifact archive could not be read") from error
+    return digest, total
+
+
+def _binary_by_name(binaries):
+    return {item["name"]: item for item in binaries if isinstance(item, dict)
+            and isinstance(item.get("name"), str)}
+
+
+def _verify_archive_binaries(archive_path, expected_binaries):
+    expected_by_path = {
+        item["path"]: item for item in expected_binaries if "path" in item
+    }
+    found = {}
+    release_metadata = None
+    with tarfile.open(archive_path, "r:gz") as archive:
+        for member in archive:
+            if not member.isfile():
+                continue
+            name = member.name
+            parts = name.split("/")
+            if len(parts) == 3 and parts[1] == "bin":
+                path = f"{parts[1]}/{parts[2]}"
+                if path not in expected_by_path:
+                    raise ValueError(f"unexpected release binary in archive: {path}")
+                stream = archive.extractfile(member)
+                if stream is None:
+                    raise ValueError(f"release binary could not be read: {path}")
+                digest, total = _hash_stream_bounded(stream, path)
+                if total != member.size:
+                    raise ValueError(f"release binary size mismatch: {path}")
+                found[path] = {
+                    "name": parts[2],
+                    "path": path,
+                    "bytes": total,
+                    "sha256": digest,
+                }
+            elif name.endswith("/release-metadata.json"):
+                stream = archive.extractfile(member)
+                raw = stream.read(64 * 1024 + 1) if stream is not None else b""
+                if len(raw) > 64 * 1024:
+                    raise ValueError("release-metadata.json exceeds size limit")
+                try:
+                    release_metadata = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError, RecursionError, OverflowError) as error:
+                    raise ValueError("release-metadata.json is not valid JSON") from error
+    missing = sorted(set(expected_by_path) - set(found))
+    if missing:
+        raise ValueError("release archive is missing expected binaries: " + ", ".join(missing))
+    for path, expected in expected_by_path.items():
+        actual = found[path]
+        for field in ("name", "bytes", "sha256"):
+            if actual[field] != expected[field]:
+                raise ValueError(f"release binary {field} mismatch for {path}")
+    return list(found.values()), release_metadata
+
+
+def verify_release_artifact(platform_key, artifact_dir, *, expected=None):
+    """Verify one downloaded CI release artifact against recorded frozen evidence."""
+    if platform_key not in ("linux", "macos"):
+        raise ValueError("unknown release artifact platform")
+    evidence = copy.deepcopy(
+        expected if expected is not None else FROZEN_RELEASE_ARTIFACT_EVIDENCE
+    )
+    spec = evidence[platform_key]
+    directory = Path(artifact_dir)
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError(f"--{platform_key}-artifact-dir is not a regular directory")
+    source_text = _read_regular_bounded(directory / "source-commit.txt", 4096).decode(
+        "utf-8", errors="strict"
+    ).strip()
+    if source_text != FROZEN_BASE_SHA or source_text != spec["source_commit_file"]:
+        raise ValueError(f"{platform_key} source-commit.txt does not match frozen source SHA")
+    archive_path = directory / spec["archive_name"]
+    archive_sha, archive_bytes = _hash_regular_file_bounded(archive_path)
+    if archive_sha != spec["archive_sha256"]:
+        raise ValueError(f"{platform_key} archive SHA-256 does not match recorded evidence")
+    if archive_bytes != spec["archive_bytes"]:
+        raise ValueError(f"{platform_key} archive byte size does not match recorded evidence")
+    sidecar_path = directory / (spec["archive_name"] + ".sha256")
+    sidecar_text = _read_regular_bounded(sidecar_path, 4096).decode(
+        "utf-8", errors="strict"
+    )
+    sidecar_sha = parse_sha256_sidecar(sidecar_text, spec["archive_name"])
+    if sidecar_sha != spec["archive_sha256_sidecar"] or sidecar_sha != archive_sha:
+        raise ValueError(f"{platform_key} archive SHA-256 sidecar mismatch")
+    binaries, metadata = _verify_archive_binaries(archive_path, spec["binaries"])
+    live = {
+        "artifact_dir_supplied": True,
+        "live_verified": True,
+        "source_commit_file_matches": True,
+        "archive_sha256_sidecar_matches": True,
+        "archive_sha256_matches_recorded": True,
+        "archive_bytes_match_recorded": True,
+        "extracted_binaries_match_recorded": True,
+        "binaries_verified": len(binaries),
+    }
+    if platform_key == "macos":
+        if not isinstance(metadata, dict):
+            raise ValueError("macOS release-metadata.json is missing from archive")
+        if metadata.get("schema_version") != RELEASE_METADATA_SCHEMA_VERSION:
+            raise ValueError("macOS release-metadata.json schema version mismatch")
+        for key, value in spec["release_metadata"].items():
+            if metadata.get(key) != value:
+                raise ValueError(f"macOS release-metadata.json mismatch for {key}")
+        qualification_path = directory / "macos-qualification.txt"
+        parsed_qualification = parse_key_value_file(
+            _read_regular_bounded(qualification_path, 64 * 1024).decode(
+                "utf-8", errors="strict"
+            )
+        )
+        expected_qualification = spec["macos_qualification"]
+        if parsed_qualification.get("verifier_checks") != str(
+            expected_qualification["verifier_checks"]
+        ):
+            raise ValueError("macOS qualification verifier_checks mismatch")
+        for key, value in expected_qualification.items():
+            raw_expected = str(value)
+            if key == "verifier_checks":
+                continue
+            if parsed_qualification.get(key) != raw_expected:
+                raise ValueError(f"macOS qualification field mismatch for {key}")
+        if parsed_qualification.get("tested_sha") != FROZEN_BASE_SHA:
+            raise ValueError("macOS qualification tested_sha does not match frozen source")
+        verifier_text = _read_regular_bounded(
+            directory / "verifier.log", 64 * 1024
+        ).decode("utf-8", errors="replace")
+        install_text = _read_regular_bounded(
+            directory / "install-verifier.log", 64 * 1024
+        ).decode("utf-8", errors="replace")
+        archive_ok_line = f"{spec['archive_name']}: OK"
+        if archive_ok_line not in verifier_text or spec["archive_sha256"] not in verifier_text:
+            raise ValueError("macOS verifier.log does not confirm archive SHA-256")
+        if "native Apple Silicon" not in verifier_text or "33 checks" not in verifier_text:
+            raise ValueError("macOS verifier.log does not confirm native Apple Silicon 33 checks")
+        if archive_ok_line not in install_text:
+            raise ValueError("macOS install-verifier.log does not confirm archive SHA-256")
+        live.update({
+            "release_metadata_matches_recorded": True,
+            "macos_qualification_fields_match_recorded": True,
+            "macos_qualification_tested_sha_matches": True,
+            "verifier_log_confirms_native_apple_silicon_33_checks": True,
+            "install_verifier_log_confirms_archive_ok": True,
+        })
+    else:
+        if metadata is not None:
+            raise ValueError("unexpected release-metadata.json in Linux archive")
+        spec["release_metadata"] = {
+            "present": False,
+            "reason": "release-metadata.json is not present in the Linux x86_64 archive",
+        }
+    spec["source_commit_file"] = source_text
+    spec["live_verification"] = live
+    return evidence
+
+
+def verify_release_artifacts(
+    linux_dir=None,
+    macos_dir=None,
+    *,
+    expected=None,
+    expected_source_sha=FROZEN_BASE_SHA,
+):
+    evidence = copy.deepcopy(
+        expected if expected is not None else FROZEN_RELEASE_ARTIFACT_EVIDENCE
+    )
+    if not isinstance(evidence, dict) or evidence.get("schema") != RELEASE_ARTIFACT_SCHEMA:
+        raise ValueError("release artifact evidence schema is not supported")
+    if not isinstance(evidence.get("source"), dict) or (
+        evidence["source"].get("sha") != expected_source_sha
+    ):
+        raise ValueError("release artifact evidence source does not match frozen source")
+    if evidence["source"].get("linux_source_commit_file") != expected_source_sha or (
+        evidence["source"].get("macos_source_commit_file") != expected_source_sha
+    ) or evidence["source"].get("macos_qualification_tested_sha") != expected_source_sha:
+        raise ValueError("recorded source commit proof does not match frozen source")
+    if linux_dir is not None:
+        evidence = verify_release_artifact("linux", linux_dir, expected=evidence)
+    else:
+        evidence["linux"]["live_verification"] = {
+            "artifact_dir_supplied": False,
+            "live_verified": False,
+            "reason": "Linux artifact directory not supplied; recorded frozen evidence used",
+        }
+    if macos_dir is not None:
+        evidence = verify_release_artifact("macos", macos_dir, expected=evidence)
+    else:
+        evidence["macos"]["live_verification"] = {
+            "artifact_dir_supplied": False,
+            "live_verified": False,
+            "reason": "macOS artifact directory not supplied; recorded frozen evidence used",
+        }
+    linux_live = evidence["linux"]["live_verification"].get("live_verified") is True
+    macos_live = evidence["macos"]["live_verification"].get("live_verified") is True
+    if linux_live and macos_live:
+        status = "live-verified"
+    elif linux_live or macos_live:
+        status = "partial-live-verified"
+    else:
+        status = "frozen-recorded"
+    evidence["verification_status"] = status
+    evidence["verified_at"] = _utc_now()
+    return evidence
+
+
+def validate_release_artifact_evidence(evidence, *, expected_source_sha=FROZEN_BASE_SHA):
+    missing = []
+    reasons = []
+
+    def add_missing(message):
+        if message not in missing:
+            missing.append(message)
+
+    def add_reason(message):
+        if message not in reasons:
+            reasons.append(message)
+
+    if not isinstance(evidence, dict):
+        add_reason("release artifact evidence is not an object")
+        return {"valid": False, "missing": missing, "reasons": reasons}
+    if evidence.get("schema") != RELEASE_ARTIFACT_SCHEMA:
+        add_reason("release artifact evidence schema is not supported")
+    source = evidence.get("source")
+    if not isinstance(source, dict):
+        add_missing("release artifact source proof")
+    else:
+        if source.get("sha") in (None, ""):
+            add_missing("release artifact source SHA")
+        elif source.get("sha") != expected_source_sha:
+            add_reason("release artifact source SHA does not match frozen source")
+        if not isinstance(source.get("tree"), str) or not HEX40.fullmatch(source["tree"]):
+            add_missing("release artifact source tree")
+        for key in (
+            "linux_source_commit_file", "macos_source_commit_file",
+            "macos_qualification_tested_sha",
+        ):
+            if source.get(key) in (None, ""):
+                add_missing(f"release artifact {key}")
+            elif source.get(key) != expected_source_sha:
+                add_reason(f"release artifact {key} does not match frozen source")
+    for platform_key, role in (
+        ("linux", "linux-reference"), ("macos", "native-apple-silicon")
+    ):
+        item = evidence.get(platform_key)
+        if not isinstance(item, dict):
+            add_missing(f"{platform_key} release artifact evidence")
+            continue
+        if item.get("platform_role") != role:
+            add_reason(f"{platform_key} release artifact platform role mismatch")
+        for field in ("workflow_run_url", "artifact_name", "archive_name", "version"):
+            if not _valid_text(item.get(field), 512):
+                add_missing(f"{platform_key} release artifact {field}")
+        archive_sha = item.get("archive_sha256")
+        if not isinstance(archive_sha, str) or not HEX64.fullmatch(archive_sha):
+            add_missing(f"{platform_key} release archive SHA-256")
+        sidecar = item.get("archive_sha256_sidecar")
+        if isinstance(archive_sha, str) and sidecar != archive_sha:
+            add_reason(f"{platform_key} archive SHA-256 sidecar does not match archive")
+        if item.get("source_commit_file") != expected_source_sha:
+            add_missing(f"{platform_key} source-commit.txt proof")
+        binaries = _binary_by_name(item.get("binaries"))
+        for required_name in REQUIRED_BINARIES:
+            binary = binaries.get(required_name)
+            if binary is None:
+                add_missing(f"{platform_key} extracted binary {required_name}")
+                continue
+            if not isinstance(binary.get("sha256"), str) or not HEX64.fullmatch(
+                binary["sha256"]
+            ):
+                add_missing(f"{platform_key} extracted binary digest {required_name}")
+        runner = item.get("runner_metadata")
+        if not isinstance(runner, dict):
+            add_missing(f"{platform_key} runner metadata")
+        else:
+            expected_arch = "x86_64" if platform_key == "linux" else "arm64"
+            expected_system = "Linux" if platform_key == "linux" else "Darwin"
+            if runner.get("os_system") != expected_system or runner.get("arch") != expected_arch:
+                add_reason(f"{platform_key} runner OS/architecture mismatch")
+            for field, reason_field in (
+                ("cpu", "cpu_reason"), ("ram_bytes", "ram_bytes_reason"),
+                ("os_release", "os_release_reason"), ("compiler", "compiler_reason"),
+                ("flags", "flags_reason"),
+            ):
+                if runner.get(field) is None:
+                    if not _valid_text(runner.get(reason_field), 512):
+                        add_missing(f"{platform_key} runner {field} unavailable reason")
+                elif field in ("cpu", "os_release") and not isinstance(runner[field], str):
+                    add_reason(f"{platform_key} runner {field} is invalid")
+    mac = evidence.get("macos") if isinstance(evidence.get("macos"), dict) else {}
+    qualification = mac.get("macos_qualification")
+    if not isinstance(qualification, dict):
+        add_missing("macos qualification proof fields")
+    else:
+        if qualification.get("platform") != "Darwin" or (
+            qualification.get("architecture") != "arm64"
+        ):
+            add_reason("macOS qualification must be Darwin/arm64")
+        if qualification.get("tested_sha") != expected_source_sha:
+            add_reason("macOS qualification tested_sha does not match frozen source")
+        if qualification.get("verifier_checks") != 33:
+            add_missing("macOS qualification verifier_checks = 33")
+        if qualification.get("archive_sha256") != mac.get("archive_sha256"):
+            add_reason("macOS qualification archive SHA-256 mismatch")
+        if not _valid_text(qualification.get("runner_url"), 512):
+            add_missing("macOS qualification runner URL")
+        for key in (
+            "explicit_entry_path", "live_entry_path", "pagination_101",
+            "local_calendar_boundary", "source_mutation_refusal",
+            "private_sentinel_absence", "private_operation_denial",
+        ):
+            if qualification.get(key) != "passed":
+                add_missing(f"macOS qualification check {key}")
+    valid = not missing and not reasons
+    return {"valid": valid, "missing": missing, "reasons": reasons}
+
+
+def artifact_provenance_from_evidence(
+    artifacts,
+    *,
+    local_platform=None,
+    generated_at=None,
+    seed=DEFAULT_SEED,
+    command=None,
+):
+    """Build provenance from verified release artifacts plus honest local host metadata."""
+    check = validate_release_artifact_evidence(artifacts)
+    if not check["valid"]:
+        detail = "; ".join(check["missing"] + check["reasons"])
+        raise ValueError(f"release artifact evidence is incomplete or invalid: {detail}")
+    timestamp = generated_at or artifacts.get("verified_at") or _utc_now()
+    artifacts_copy = copy.deepcopy(artifacts)
+    artifacts_copy.setdefault("verification_status", "frozen-recorded")
+    artifacts_copy.setdefault("verified_at", timestamp)
+    if local_platform is None:
+        local_platform = collect_local_platform(generated_at=timestamp)
+    local_ok = (
+        isinstance(local_platform, dict)
+        and local_platform.get("role") == "linux-reference"
+        and isinstance(local_platform.get("os"), dict)
+        and local_platform["os"].get("system") == "Linux"
+        and local_platform.get("arch") == "x86_64"
+    )
+    linux = artifacts["linux"]
+    macos = artifacts["macos"]
+    linux_binaries = copy.deepcopy(linux["binaries"])
+    macos_binaries = copy.deepcopy(macos["binaries"])
+    linux_unavailable = {} if local_ok else {
+        "os.release": "local verification host is not Linux/x86_64",
+        "cpu": "local verification host is not Linux/x86_64",
+        "ram_bytes": "local verification host is not Linux/x86_64",
+        "compiler": "local verification host is not Linux/x86_64",
+        "flags": "local verification host is not Linux/x86_64",
+    }
+    linux_platform = {
+        "role": "linux-reference",
+        "metadata_scope": "local-verification-host",
+        "os": {
+            "system": "Linux",
+            "release": local_platform["os"].get("release") if local_ok else None,
+        },
+        "arch": "x86_64",
+        "cpu": local_platform.get("cpu") if local_ok else None,
+        "ram_bytes": local_platform.get("ram_bytes") if local_ok else None,
+        "compiler": (
+            copy.deepcopy(local_platform.get("compiler")) if local_ok else None
+        ),
+        "flags": copy.deepcopy(local_platform.get("flags")) if local_ok else None,
+        "binaries": linux_binaries,
+        "python": local_platform.get("python") if local_ok else None,
+        "sqlite": local_platform.get("sqlite") if local_ok else None,
+        "unavailable": linux_unavailable,
+        "host_metadata_source": "local-verification-host",
+        "ci_runner_metadata": copy.deepcopy(linux["runner_metadata"]),
+        "ci_release_artifact": {
+            "workflow_run_url": linux["workflow_run_url"],
+            "workflow_run_id": linux["workflow_run_id"],
+            "artifact_name": linux["artifact_name"],
+            "archive_name": linux["archive_name"],
+            "archive_sha256": linux["archive_sha256"],
+            "version": linux["version"],
+        },
+    }
+    macos_unavailable = {
+        "os.release": macos["runner_metadata"]["os_release_reason"],
+        "cpu": macos["runner_metadata"]["cpu_reason"],
+        "ram_bytes": macos["runner_metadata"]["ram_bytes_reason"],
+        "compiler": macos["runner_metadata"]["compiler_reason"],
+        "flags": macos["runner_metadata"]["flags_reason"],
+    }
+    native_platform = {
+        "role": "native-apple-silicon",
+        "metadata_scope": "ci-release-artifact",
+        "os": {"system": "Darwin", "release": None},
+        "arch": "arm64",
+        "cpu": None,
+        "ram_bytes": None,
+        "compiler": None,
+        "flags": None,
+        "binaries": macos_binaries,
+        "unavailable": macos_unavailable,
+        "ci_runner_metadata": copy.deepcopy(macos["runner_metadata"]),
+        "ci_release_artifact": {
+            "workflow_run_url": macos["workflow_run_url"],
+            "runner_url": macos["runner_url"],
+            "workflow_run_id": macos["workflow_run_id"],
+            "artifact_name": macos["artifact_name"],
+            "archive_name": macos["archive_name"],
+            "archive_sha256": macos["archive_sha256"],
+            "version": macos["version"],
+            "release_metadata_schema_version": macos[
+                "release_metadata_schema_version"
+            ],
+        },
+    }
+    qualification = copy.deepcopy(macos["macos_qualification"])
+    proof = {
+        "source_sha": qualification["tested_sha"],
+        "os_system": qualification["platform"],
+        "os_release": None,
+        "arch": qualification["architecture"],
+        "chip": None,
+        "unavailable": {
+            "os_release": "not recorded in macos-qualification.txt",
+            "chip": (
+                "not recorded in macos-qualification.txt or the downloaded "
+                "release artifact"
+            ),
+        },
+        "collected_at": timestamp,
+        "command": command or (
+            "sha256sum -c agenturm-0.3.30-macos-aarch64.tar.gz.sha256; "
+            "python3 scripts/storage_v2_baseline.py --linux-artifact-dir "
+            "<linux-artifact> --macos-artifact-dir <macos-artifact>"
+        ),
+        "version": qualification["version"],
+        "tested_sha": qualification["tested_sha"],
+        "archive_name": qualification["archive_name"],
+        "archive_sha256": qualification["archive_sha256"],
+        "verifier_checks": qualification["verifier_checks"],
+        "runner_url": qualification["runner_url"],
+        "qualification_fields": qualification,
+        "verifier_log": copy.deepcopy(macos["verifier_log"]),
+        "install_verifier_log": copy.deepcopy(macos["install_verifier_log"]),
+    }
+    return {
+        "schema": PROVENANCE_SCHEMA,
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": timestamp,
+        "seed": seed,
+        "source": {
+            "sha": artifacts["source"]["sha"],
+            "tree": artifacts["source"]["tree"],
+            "source_commit_proof": copy.deepcopy(artifacts["source"]),
+        },
+        "platforms": [linux_platform, native_platform],
+        "native_apple_silicon_proof": proof,
+        "release_artifacts": artifacts_copy,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -883,6 +1699,14 @@ def validate_provenance(
         else:
             role_label = role
 
+        unavailable = item.get("unavailable")
+        if not isinstance(unavailable, dict):
+            unavailable = {}
+
+        def unavailable_reason(field):
+            value = unavailable.get(field)
+            return value if _valid_text(value, 512) else None
+
         os_info = item.get("os")
         system = None
         release = None
@@ -895,8 +1719,14 @@ def validate_provenance(
                 add_missing(f"OS system for {role_label}")
                 system = None
             if not _valid_text(release, 256):
-                add_missing(f"OS release for {role_label}")
-                release = None
+                if release is None and unavailable_reason("os.release"):
+                    release = None
+                elif release is not None:
+                    add_reason(f"OS release for {role_label} is invalid")
+                    release = None
+                else:
+                    add_missing(f"OS release for {role_label}")
+                    release = None
         arch = item.get("arch")
         if not _valid_text(arch, 64):
             add_missing(f"architecture for {role_label}")
@@ -928,13 +1758,15 @@ def validate_provenance(
 
         cpu = item.get("cpu")
         if cpu is None or cpu == "":
-            add_missing(f"CPU metadata for {role_label}")
+            if not unavailable_reason("cpu"):
+                add_missing(f"CPU metadata for {role_label}")
         elif not _valid_text(cpu, MAX_TEXT_LENGTH):
             add_reason(f"CPU metadata for {role_label} is invalid")
 
         ram_bytes = item.get("ram_bytes")
         if ram_bytes is None:
-            add_missing(f"RAM bytes for {role_label}")
+            if not unavailable_reason("ram_bytes"):
+                add_missing(f"RAM bytes for {role_label}")
         elif (
             isinstance(ram_bytes, bool)
             or not isinstance(ram_bytes, int)
@@ -943,21 +1775,41 @@ def validate_provenance(
             add_reason(f"RAM bytes for {role_label} is invalid")
 
         compiler = item.get("compiler")
-        if not isinstance(compiler, dict):
-            add_missing(f"compiler metadata for {role_label}")
+        if compiler is None:
+            if not unavailable_reason("compiler"):
+                add_missing(f"compiler metadata for {role_label}")
+        elif not isinstance(compiler, dict):
+            add_reason(f"compiler metadata for {role_label} is invalid")
         else:
             for tool in ("rustc", "cargo"):
-                if not _valid_text(compiler.get(tool), MAX_TEXT_LENGTH):
+                value = compiler.get(tool)
+                if _valid_text(value, MAX_TEXT_LENGTH):
+                    continue
+                if value is None and unavailable_reason("compiler"):
+                    continue
+                if value is None:
                     add_missing(f"compiler {tool} version for {role_label}")
+                else:
+                    add_reason(f"compiler {tool} version for {role_label} is invalid")
 
         flags = item.get("flags")
-        if not isinstance(flags, dict):
-            add_missing(f"build flags for {role_label}")
+        if flags is None:
+            if not unavailable_reason("flags"):
+                add_missing(f"build flags for {role_label}")
+        elif not isinstance(flags, dict):
+            add_reason(f"build flags for {role_label} is invalid")
         else:
             if not _valid_text(flags.get("profile"), 64):
-                add_missing(f"build profile flag for {role_label}")
+                if flags.get("profile") is None and unavailable_reason("flags"):
+                    pass
+                elif flags.get("profile") is not None:
+                    add_reason(f"build profile flag for {role_label} is invalid")
+                else:
+                    add_missing(f"build profile flag for {role_label}")
             cargo_flags = flags.get("cargo_flags")
-            if not isinstance(cargo_flags, list) or any(
+            if cargo_flags is None and unavailable_reason("flags"):
+                pass
+            elif not isinstance(cargo_flags, list) or any(
                 not isinstance(flag, str) or len(flag) > 256 for flag in cargo_flags
             ):
                 add_missing(f"cargo flags for {role_label}")
@@ -1028,6 +1880,8 @@ def validate_provenance(
             "compiler": compiler if isinstance(compiler, dict) else None,
             "flags": flags if isinstance(flags, dict) else None,
             "binary_hashes": dict(sorted(binary_hashes.items())),
+            "metadata_scope": item.get("metadata_scope"),
+            "unavailable": copy.deepcopy(unavailable),
             "complete": platform_complete[role_label],
         }
 
@@ -1082,10 +1936,14 @@ def validate_provenance(
                 "native Apple Silicon proof source_sha does not match frozen source"
             )
             native_proof_ok = False
+        proof_unavailable = proof.get("unavailable")
+        if not isinstance(proof_unavailable, dict):
+            proof_unavailable = {}
         chip = proof.get("chip")
         if chip in (None, ""):
-            add_missing("native_apple_silicon_proof.chip")
-            native_proof_ok = False
+            if not _valid_text(proof_unavailable.get("chip"), 512):
+                add_missing("native_apple_silicon_proof.chip")
+                native_proof_ok = False
         elif not _valid_text(chip, MAX_TEXT_LENGTH):
             add_reason("native Apple Silicon proof chip is invalid")
             native_proof_ok = False
@@ -1107,6 +1965,11 @@ def validate_provenance(
             "os_system": p_os if isinstance(p_os, str) else None,
             "arch": p_arch if isinstance(p_arch, str) else None,
             "chip": chip if isinstance(chip, str) else None,
+            "verifier_checks": proof.get("verifier_checks"),
+            "runner_url": proof.get("runner_url") if isinstance(
+                proof.get("runner_url"), str
+            ) else None,
+            "unavailable": copy.deepcopy(proof_unavailable),
             "source_sha_matches": (
                 isinstance(p_source, str)
                 and source_sha is not None
@@ -1703,10 +2566,27 @@ def _comparison_gate_check(comparison, missing, reasons):
     ):
         problems.append("comparison measured baseline bytes are missing")
     targets = comparison.get("targets")
-    if not isinstance(targets, dict) or not isinstance(targets.get("compact"), dict) or (
-        not isinstance(targets.get("archived_zstd_blocks"), dict)
-    ):
+    if not isinstance(targets, dict):
         problems.append("comparison compact/archived target measurements are missing")
+    else:
+        for key, label in (
+            ("compact", "compact"), ("archived_zstd_blocks", "archived zstd-blocks")
+        ):
+            target = targets.get(key)
+            if not isinstance(target, dict):
+                problems.append(f"comparison {label} target measurements are missing")
+                continue
+            if target.get("measured") is not True:
+                problems.append(f"comparison {label} target measurement is missing")
+            if target.get("parity_checks_all_true") is not True:
+                problems.append(f"comparison {label} target parity evidence is missing")
+            counted = target.get("counted_bytes")
+            if not (
+                isinstance(counted, int)
+                and not isinstance(counted, bool)
+                and counted > 0
+            ):
+                problems.append(f"comparison {label} target counted bytes are missing")
     if problems:
         for problem in problems:
             missing.append(problem)
@@ -1773,8 +2653,16 @@ def evaluate_qualification_gate(
                    for item in missing):
             missing.append(marker)
 
-    f_ok = isinstance(fixtures_result, dict) and fixtures_result.get("qualified") is True
-    if not f_ok:
+    fixtures_qualified = (
+        isinstance(fixtures_result, dict) and fixtures_result.get("qualified") is True
+    )
+    fixtures_full = bool(
+        fixtures_qualified
+        and fixtures_result.get("fixture_set") == "full"
+        and fixtures_result.get("all_seven_required") is True
+        and list(fixtures_result.get("required_families") or []) == list(FAMILY_ORDER)
+    )
+    if not fixtures_qualified:
         for item in (fixtures_result or {}).get("missing") or []:
             if item not in missing:
                 missing.append(item)
@@ -1790,8 +2678,21 @@ def evaluate_qualification_gate(
         ) != 7:
             missing.append("all seven A01 fixture families")
     elif len(fixtures_result.get("passed_families") or []) != 7:
-        f_ok = False
         missing.append("all seven A01 fixture families")
+        fixtures_full = False
+    if fixtures_qualified and not fixtures_full:
+        if fixtures_result.get("fixture_set") != "full":
+            missing.append(
+                f"fixture_set {fixtures_result.get('fixture_set')!r} is not full "
+                "for final approval"
+            )
+        if fixtures_result.get("all_seven_required") is not True:
+            missing.append("full seven-family A01 fixture set")
+        if list(fixtures_result.get("required_families") or []) != list(FAMILY_ORDER):
+            missing.append("all seven full A01 fixture families")
+    f_ok = bool(fixtures_qualified and fixtures_full and len(
+        fixtures_result.get("passed_families") or []
+    ) == 7)
 
     comparison_check = _comparison_gate_check(comparison_evidence, missing, reasons)
     parity_check = _result_gate_check("parity", parity_evidence, missing)
@@ -1826,7 +2727,12 @@ def evaluate_qualification_gate(
         "requirements": {
             "provenance": {"passed": p_ok, "status": (provenance_result or {}).get("status")},
             "native_apple_silicon": {"passed": native_ok},
-            "fixtures": {"passed": f_ok, "status": (fixtures_result or {}).get("status")},
+            "fixtures": {
+                "passed": f_ok,
+                "status": (fixtures_result or {}).get("status"),
+                "fixture_set": (fixtures_result or {}).get("fixture_set"),
+                "full_set_required": True,
+            },
             "comparison": comparison_check,
             "parity": parity_check,
             "fault": fault_check,
@@ -1862,6 +2768,8 @@ def build_baseline_report(
     expected_source_sha=None,
     expected_tree_sha=None,
     generated_at=None,
+    release_artifacts=None,
+    tree_override_reason=None,
 ):
     provenance_result = validate_provenance(
         provenance,
@@ -1883,6 +2791,10 @@ def build_baseline_report(
         parity_evidence=parity,
         fault_evidence=fault,
     )
+    if release_artifacts is None and isinstance(provenance, dict):
+        embedded = provenance.get("release_artifacts")
+        if isinstance(embedded, dict):
+            release_artifacts = embedded
     report = {
         "schema": SCHEMA,
         "schema_version": SCHEMA_VERSION,
@@ -1898,6 +2810,7 @@ def build_baseline_report(
             ),
             "expected_source_sha": expected_source_sha,
             "expected_tree_sha": expected_tree_sha,
+            "tree_override_reason": tree_override_reason,
         },
         "provenance": {
             "schema": PROVENANCE_SCHEMA,
@@ -1905,6 +2818,10 @@ def build_baseline_report(
             "record": copy.deepcopy(provenance),
             "qualification": provenance_result,
         },
+        "release_artifacts": (
+            copy.deepcopy(release_artifacts) if isinstance(release_artifacts, dict)
+            else None
+        ),
         "fixtures": _format_fixture_metadata_for_output(fixtures_result),
         "evidence": {
             "a01": copy.deepcopy(A01_EVIDENCE),
@@ -1923,18 +2840,18 @@ def build_baseline_report(
         },
         "limitations": [
             "metadata-only synthetic baseline; no operator database or provider files",
-            "no native Apple Silicon proof or frozen-source release binary hashes are fabricated",
+            "release artifact hashes and native proof are never fabricated; check release_artifacts verification status for live-verified versus recorded frozen evidence",
+            "A01 full workloads were not executed on the native Apple Silicon release binaries; fixture counts/digests come from the deterministic expected projection",
             "A05 comparison is a reference study on standard-smoke; no combined compact+Zstd layout measurement exists",
             "A03 parity and A04 fault results for the proposed production layout are not attached in this run",
         ],
         "handoff": {
             "native_apple_silicon": (
-                "On a native Darwin/arm64 Apple Silicon host, check out the frozen "
-                "source SHA, build release --locked binaries for agenturm and "
-                "agenturm-plugin-host, then run storage_v2_baseline.py "
-                "--emit-provenance --binary-dir <release-dir> --source-sha "
-                f"{FROZEN_BASE_SHA}; pass the emitted JSON with --provenance on "
-                "the qualifying host."
+                "Verify downloaded CI release artifacts with --linux-artifact-dir "
+                "and --macos-artifact-dir against the frozen source SHA "
+                f"{FROZEN_BASE_SHA}; for future rebuilds, run storage_v2_baseline.py "
+                "--emit-provenance on Darwin/arm64 with release binaries from the "
+                "frozen source and attach candidate A03/A04 results."
             ),
             "beads": "orchestrator-owned; A06 does not write Beads",
         },
@@ -1967,7 +2884,18 @@ def _git_tree_sha(repo_root, source_sha):
     return None
 
 
-def main(argv=None):
+def validate_tree_override(args):
+    """Require an explicit justification for overriding the frozen base tree."""
+    override = (
+        args.expected_tree_sha != FROZEN_BASE_TREE
+        or (args.tree_sha is not None and args.tree_sha != FROZEN_BASE_TREE)
+    )
+    if override and not _valid_text(args.tree_override_reason, 512):
+        raise ValueError("explicit tree SHA override requires --tree-override-reason")
+    return True
+
+
+def build_arg_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--repo-root", type=Path, default=SCRIPT_DIR.parent,
@@ -1975,7 +2903,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--source-sha", default=FROZEN_BASE_SHA,
-        help="frozen integrated source commit SHA (default: A06 base)",
+        help="frozen integrated source commit SHA (default: A06 frozen base)",
     )
     parser.add_argument(
         "--tree-sha", default=None,
@@ -1986,8 +2914,15 @@ def main(argv=None):
         help="required frozen integrated source SHA for qualification",
     )
     parser.add_argument(
-        "--expected-tree-sha", default=None,
-        help="optional required frozen tree SHA for qualification",
+        "--expected-tree-sha", default=FROZEN_BASE_TREE,
+        help=(
+            "required frozen tree SHA for qualification "
+            "(default: frozen A06 base tree)"
+        ),
+    )
+    parser.add_argument(
+        "--tree-override-reason", default=None,
+        help="required justification when overriding the frozen tree SHA explicitly",
     )
     parser.add_argument(
         "--seed", type=int, default=DEFAULT_SEED,
@@ -2000,6 +2935,14 @@ def main(argv=None):
     parser.add_argument(
         "--binary-dir", type=Path, default=None,
         help="explicit release binary directory containing agenturm and agenturm-plugin-host",
+    )
+    parser.add_argument(
+        "--linux-artifact-dir", type=Path, default=None,
+        help="downloaded Linux x86_64 CI release artifact directory to verify live",
+    )
+    parser.add_argument(
+        "--macos-artifact-dir", type=Path, default=None,
+        help="downloaded macOS arm64 CI release artifact directory to verify live",
     )
     parser.add_argument(
         "--provenance", action="append", default=[],
@@ -2025,6 +2968,11 @@ def main(argv=None):
         "--require-qualified", action="store_true",
         help="exit 2 unless the qualification gate is eligible for approval",
     )
+    return parser
+
+
+def main(argv=None):
+    parser = build_arg_parser()
     args = parser.parse_args(argv)
     if not 0 <= args.seed < 2**32:
         parser.error("--seed must be an unsigned 32-bit integer")
@@ -2034,6 +2982,14 @@ def main(argv=None):
         args.expected_source_sha
     ):
         parser.error("--expected-source-sha must be a 40-character lowercase hex SHA")
+    if not isinstance(args.expected_tree_sha, str) or not HEX40.fullmatch(
+        args.expected_tree_sha
+    ):
+        parser.error("--expected-tree-sha must be a 40-character lowercase hex tree SHA")
+    try:
+        validate_tree_override(args)
+    except ValueError as error:
+        parser.error(str(error))
     tree_sha = args.tree_sha
     if tree_sha is None:
         tree_sha = _git_tree_sha(args.repo_root, args.source_sha)
@@ -2081,16 +3037,51 @@ def main(argv=None):
         print(json.dumps(summary, sort_keys=True))
         return 0
 
+    timestamp = _utc_now()
+    release_artifacts = None
     try:
         if args.provenance:
             provenance = load_provenance_files(args.provenance)
-        else:
+            if args.linux_artifact_dir or args.macos_artifact_dir:
+                release_artifacts = verify_release_artifacts(
+                    args.linux_artifact_dir, args.macos_artifact_dir,
+                    expected_source_sha=FROZEN_BASE_SHA,
+                )
+        elif args.binary_dir is not None:
             provenance = build_local_provenance(
                 source_sha=args.source_sha,
                 tree_sha=tree_sha,
                 seed=args.seed,
                 binary_dir=args.binary_dir,
                 build_command=args.build_command,
+                generated_at=timestamp,
+                command=(
+                    "python3 scripts/storage_v2_baseline.py --source-sha "
+                    f"{args.source_sha}"
+                ),
+            )
+        elif args.source_sha == FROZEN_BASE_SHA:
+            release_artifacts = verify_release_artifacts(
+                args.linux_artifact_dir, args.macos_artifact_dir,
+                expected_source_sha=FROZEN_BASE_SHA,
+            )
+            provenance = artifact_provenance_from_evidence(
+                release_artifacts,
+                generated_at=timestamp,
+                seed=args.seed,
+            )
+        else:
+            if args.linux_artifact_dir or args.macos_artifact_dir:
+                raise ValueError(
+                    "release artifact directories require the frozen integrated source SHA"
+                )
+            provenance = build_local_provenance(
+                source_sha=args.source_sha,
+                tree_sha=tree_sha,
+                seed=args.seed,
+                binary_dir=args.binary_dir,
+                build_command=args.build_command,
+                generated_at=timestamp,
                 command=(
                     "python3 scripts/storage_v2_baseline.py --source-sha "
                     f"{args.source_sha}"
@@ -2109,6 +3100,8 @@ def main(argv=None):
         fixture_reports=fixture_reports,
         expected_source_sha=args.expected_source_sha,
         expected_tree_sha=args.expected_tree_sha,
+        release_artifacts=release_artifacts,
+        tree_override_reason=args.tree_override_reason,
     )
     text = json.dumps(
         report, sort_keys=True, allow_nan=False,

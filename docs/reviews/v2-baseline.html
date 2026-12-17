@@ -70,56 +70,117 @@ footer{margin-top:30px;padding-top:16px;border-top:1px solid var(--line);color:v
 </head>
 <body>
 <main>
-<p class="meta">17 December 2026 · Linux x86_64 qualification run · frozen integrated source <code>4898aa107708ccbde590e810ddee3940c84861fa</code> · tree <code>3922e8a788232672cc55d3c328178d76c39d4863</code> · synthetic metadata and fixtures only</p>
+<p class="meta">17 December 2026 · Linux x86_64 verification host · frozen integrated source <code>f7e86a31c9bbad4c4c0a2f72062377a50b077ed2</code> · tree <code>31e4c37fe5183ac722d84c608b8c0ae3bac19c0a</code> · verified CI release artifacts + synthetic metadata/fixtures only</p>
 <h1>Storage V2 baseline qualification and storage design recommendation (A06)</h1>
-<p class="meta">Markdown source: <a href="v2-baseline.md">v2-baseline.md</a> · Script: <code>scripts/storage_v2_baseline.py</code> · Baseline schema: <code>agenturm-storage-v2-baseline/1</code> · Provenance schema: <code>agenturm-storage-v2-baseline-provenance/1</code> · Seed: <code>35035</code></p>
+<p class="meta">Markdown source: <a href="v2-baseline.md">v2-baseline.md</a> · Script: <code>scripts/storage_v2_baseline.py</code> · Baseline schema: <code>agenturm-storage-v2-baseline/1</code> · Provenance schema: <code>agenturm-storage-v2-baseline-provenance/1</code> · Release artifact evidence schema: <code>agenturm-storage-v2-release-artifact-evidence/1</code> · Seed: <code>35035</code></p>
 
-<p class="callout warn"><strong>Recommended target design — qualification pending:</strong> Sponsor <strong>compact SQLite with in-store Zstd blocks</strong> as the Storage V2 target for C/D prototyping, based on A05's equivalent-synthetic-fixture parity and exact-once byte headroom. This is <strong>not</strong> a production approval: the A06 qualification gate is <strong>pending</strong> because native Apple Silicon (Darwin/arm64) provenance and proof, frozen-source release binary hashes, candidate A03 parity results and candidate A04 fault results are missing. A05 measured compact SQLite and SQLite+Zstd blocks <strong>separately</strong>; the combined compact+in-store-Zstd layout has no direct measurement. Final Beads design approval is <strong>orchestrator-owned and pending</strong>; A06 does not write Beads.</p>
+<p class="callout warn"><strong>Recommended target design — evidence gate pending candidate parity/fault results:</strong> Sponsor <strong>compact SQLite with in-store Zstd blocks</strong> as the Storage V2 target for C/D design and production-prototype work, conditional on the remaining gates. Provenance now <strong>qualifies</strong> from actual CI release artifacts at <code>f7e86a31...</code> (native Darwin/arm64 proof with 33 verifier checks, Linux x86_64 artifact, archive SHA-256s and extracted binary hashes). Final approval <strong>cannot honestly be granted now</strong> and remains <strong>orchestrator-owned in Beads (pending)</strong>: A03 parity and A04 fault results for the proposed production compact+in-store-Zstd layout are still not attached; A05 remains an exploratory synthetic comparison, the combined compact+Zstd layout is unmeasured, and A01 full workloads were <strong>not</strong> executed on native Apple Silicon release binaries. A06 never writes Beads and does not auto-approve (<code>approved: false</code>).</p>
 
 <h2>Scope and method</h2>
 <ul>
-<li><strong>Frozen source:</strong> <code>4898aa107708ccbde590e810ddee3940c84861fa</code>, tree <code>3922e8a788232672cc55d3c328178d76c39d4863</code>. Records schema/version, generated-at, seed <code>35035</code>, platform role, OS, architecture, CPU, RAM, compiler versions, build flags and binary-hash slots (empty and explicitly missing, never fabricated).</li>
-<li><strong>Metadata only:</strong> no operator database, provider file, private content, network request, provider-name branch, or Beads write is used. Fixture counts, digests and comparison values are bounded synthetic metadata plus linked repository evidence.</li>
-<li><strong>Seven frozen A01 families:</strong> all seven full A01 families are named and qualified together with frozen counts and logical SHA-256 digests; smoke variants are CI proxies only and never replace full denominators. The runner exercises the deterministic A01 expected projection in Python without requiring a Rust build; native/archive binary fixture execution remains an explicit follow-up.</li>
-<li><strong>No cherry-picking:</strong> all seven families are required; a missing family, duplicate, malformed digest, wrong seed or changed count fails qualification.</li>
-<li><strong>A05 cited with provenance and limits:</strong> one bounded fresh-process sample per operation on <code>standard-smoke</code> on one Linux x86_64 host. Timings are not used to rank engines, and no new measurements are invented.</li>
+<li><strong>Frozen integrated source:</strong> <code>f7e86a31c9bbad4c4c0a2f72062377a50b077ed2</code>, tree <code>31e4c37fe5183ac722d84c608b8c0ae3bac19c0a</code> (merged main with A01&ndash;A05, B01&ndash;B02, E01, G01&ndash;G02). Both downloaded artifact <code>source-commit.txt</code> files and <code>macos-qualification.txt</code> <code>tested_sha</code> record this SHA; git resolves the same tree. This supersedes the earlier local-only pending provenance record.</li>
+<li><strong>Actual CI release artifacts verified locally:</strong> Linux x86_64 artifact from workflow run <code>50138436489</code> and macOS arm64 candidate artifact from run <code>50138436832</code>. Archive SHA-256s, sidecars, extracted binaries and native qualification fields were re-checked with bounded local reads; repository metadata-only report output does not embed private paths.</li>
+<li><strong>Honest metadata boundaries:</strong> GitHub-hosted runner CPU, RAM, OS release, compiler versions, flags and macOS chip are <strong>not</strong> present in the downloaded artifacts and are recorded as explicit <code>null</code> with reasons rather than guessed. The Linux reference host metadata in provenance is collected on the <strong>local Linux x86_64 verification host</strong> and is explicitly labeled <code>metadata_scope: local-verification-host</code>, distinct from <code>ci-release-artifact</code> workflow/runner proof. The native Apple Silicon record is <code>metadata_scope: ci-release-artifact</code>; Linux is never labeled Mac or arm64.</li>
+<li><strong>No private data or network:</strong> no operator database, provider file, private content, network request, provider-name branch, or Beads write is used. Fixture counts/digests and comparison numbers are bounded synthetic metadata plus repository evidence.</li>
+<li><strong>Seven frozen A01 families:</strong> all seven full families are qualified with frozen counts and logical SHA-256 digests; smoke variants are CI proxies only and never substitute for the full set for final approval. The runner uses the deterministic A01 expected projection in Python (streaming, constant memory). <strong>No claim is made that A01 full workloads were run on native Apple Silicon or Linux release binaries</strong>; binary archive execution remains explicit follow-up evidence.</li>
+<li><strong>No cherry-picking:</strong> all seven families remain required; a missing family, duplicate, malformed digest, wrong seed, changed count, or a smoke <code>fixture_set</code> cannot pass the final gate.</li>
+<li><strong>A05 citation with provenance and limits:</strong> one bounded fresh-process sample per operation on <code>standard-smoke</code>, one Linux x86_64 host. Timings are not used to rank engines, and no new measurements are invented.</li>
 </ul>
 
+<h2>Frozen CI release artifact evidence</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Item</th><th>Linux x86_64 artifact</th><th>macOS arm64 candidate artifact</th></tr></thead>
+<tbody>
+<tr><td>Workflow run</td><td><code>50138436489</code> · <code>https://github.com/abhishekash/agenturm/actions/runs/50138436489</code></td><td><code>50138436832</code> · <code>https://github.com/abhishekash/agenturm/actions/runs/50138436832</code></td></tr>
+<tr><td>Runner / job URL</td><td>workflow run URL above</td><td><code>https://github.com/abhishekash/agenturm/actions/runs/50138436832/job/candidate</code></td></tr>
+<tr><td>Artifact name</td><td><code>agenturm-rust-linux-x86_64</code></td><td><code>agenturm-rust-macos-aarch64-candidate</code></td></tr>
+<tr><td>Archive name</td><td><code>agenturm-0.3.30-linux-x86_64.tar.gz</code></td><td><code>agenturm-0.3.30-macos-aarch64.tar.gz</code></td></tr>
+<tr><td>Archive bytes</td><td class="num">19,171,496</td><td class="num">11,261,161</td></tr>
+<tr><td>Archive SHA-256</td><td class="mono">6a21e0184bf1bd5d73e20f93b63261a4bea29312bc55241cff0e394f34bfc95d</td><td class="mono">5a8551a4cbcff065dc891327e16ea89f3941b92d7e4cd1926ff03745e0c55efc</td></tr>
+<tr><td>Sidecar verification</td><td><code>sha256sum -c agenturm-0.3.30-linux-x86_64.tar.gz.sha256</code> → OK; SHA-256 and filename match archive</td><td><code>sha256sum -c agenturm-0.3.30-macos-aarch64.tar.gz.sha256</code> → OK; SHA-256 and filename match archive</td></tr>
+<tr><td>Source commit proof</td><td><code>source-commit.txt</code> = <code>f7e86a31c9bbad4c4c0a2f72062377a50b077ed2</code></td><td><code>source-commit.txt</code> = <code>f7e86a31c9bbad4c4c0a2f72062377a50b077ed2</code>; <code>tested_sha</code> matches</td></tr>
+<tr><td>Version</td><td><code>0.3.30</code> (archive filename)</td><td><code>agenturm 0.3.30</code> (<code>macos-qualification.txt</code> and <code>release-metadata.json</code>)</td></tr>
+<tr><td>Release metadata</td><td><code>release-metadata.json</code> absent; schema version <code>null</code> with reason recorded</td><td><code>release-metadata.json</code> schema version <code>1</code>: target <code>aarch64-apple-darwin</code>, architectures <code>["arm64"]</code>, minimum macOS <code>13.0</code>, distribution <code>direct-github-release</code>, signature <code>unsigned</code>, notarization <code>none</code>, integrity <code>HTTPS download plus SHA-256 sidecar</code>, collection mode <code>foreground-cockpit</code></td></tr>
+<tr><td>Extracted binaries</td><td>9 <code>bin/*</code> regular files hashed and matched recorded hashes</td><td>7 <code>bin/*</code> regular files hashed and matched recorded hashes</td></tr>
+<tr><td>Live verification</td><td><code>live_verified: true</code>; source commit, archive sidecar/hash/bytes, all extracted binaries matched</td><td><code>live_verified: true</code>; source commit, archive sidecar/hash/bytes, extracted binaries, release metadata, qualification fields and both verifier logs matched</td></tr>
+</tbody>
+</table>
+</div>
+
+<p><code>macos-qualification.txt</code> native proof fields recorded verbatim:</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Field</th><th>Recorded value</th></tr></thead>
+<tbody>
+<tr><td><code>version</code></td><td><code>agenturm 0.3.30</code></td></tr>
+<tr><td><code>archive_name</code></td><td><code>agenturm-0.3.30-macos-aarch64.tar.gz</code></td></tr>
+<tr><td><code>archive_sha256</code></td><td class="mono">5a8551a4cbcff065dc891327e16ea89f3941b92d7e4cd1926ff03745e0c55efc</td></tr>
+<tr><td><code>verifier_checks</code></td><td><code>33</code></td></tr>
+<tr><td><code>platform</code></td><td><code>Darwin</code></td></tr>
+<tr><td><code>architecture</code></td><td><code>arm64</code></td></tr>
+<tr><td><code>tested_sha</code></td><td class="mono">f7e86a31c9bbad4c4c0a2f72062377a50b077ed2</td></tr>
+<tr><td><code>runner_url</code></td><td><code>https://github.com/abhishekash/agenturm/actions/runs/50138436832/job/candidate</code></td></tr>
+<tr><td><code>explicit_entry_path</code></td><td><code>passed</code></td></tr>
+<tr><td><code>live_entry_path</code></td><td><code>passed</code></td></tr>
+<tr><td><code>doctor_capabilities</code></td><td><code>prompt_history,native_names</code></td></tr>
+<tr><td><code>pagination_101</code></td><td><code>passed</code></td></tr>
+<tr><td><code>local_calendar_boundary</code></td><td><code>passed</code></td></tr>
+<tr><td><code>source_mutation_refusal</code></td><td><code>passed</code></td></tr>
+<tr><td><code>private_sentinel_absence</code></td><td><code>passed</code></td></tr>
+<tr><td><code>private_operation_denial</code></td><td><code>passed</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>Verifier logs confirmed <code>agenturm-0.3.30-macos-aarch64.tar.gz: OK</code>, the archive SHA-256, the native Apple Silicon candidate summary, and <code>33 checks</code>; the install verifier log confirmed archive SHA-256 OK and repeated direct-download install/launch/uninstall with retained configuration/history.</p>
+
+<h3>Extracted release binary SHA-256s</h3>
+<p>Required fixture/host binaries are listed first per platform; all extracted <code>bin/*</code> members were hashed.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Platform</th><th>Path</th><th class="num">Bytes</th><th>SHA-256</th></tr></thead>
+<tbody>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm</code></td><td class="num">28,106,968</td><td class="mono">1aa25f6b458d5280e09872f25caa321eb26b5d6e71d85f8b0e1ca9b9006d679b</td></tr>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm-plugin-host</code></td><td class="num">891,072</td><td class="mono">c95fbb61f7c2999e19e8d9e91eee9d299e618a5276a687cbf48d2a3884260d4f</td></tr>
+<tr><td>macOS arm64</td><td><code>bin/agenturm</code></td><td class="num">22,255,936</td><td class="mono">8c5d7a6b46e9a3107b13710cc773232167d988b7a8533b8bd8701f090176a20c</td></tr>
+<tr><td>macOS arm64</td><td><code>bin/agenturm-plugin-host</code></td><td class="num">804,112</td><td class="mono">7761b28ccab023484465ca1f282e6a536657c7f65f763b3254a3b14f43f59fca</td></tr>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm-claude-harness</code></td><td class="num">1,098,712</td><td class="mono">71f48b09d2d8194559a00741315bf6e6e0d464d1e9a8c53b866c0dbb47d9f88f</td></tr>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm-codex-harness</code></td><td class="num">1,279,248</td><td class="mono">8c1671f61c8ea0f98b030c764015af211c0ba4bc37d72fd580f2bf241398cd99</td></tr>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm-connector</code></td><td class="num">5,326,472</td><td class="mono">b105e783052790dd0170b555b4502cc73d3d5ac67997a8394881fdd75418437a</td></tr>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm-kiro-harness</code></td><td class="num">996,304</td><td class="mono">d06bd02f067e6084b76e23d860def30d023b70eeb35615fc1e8dbfdf26a0725c</td></tr>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm-opencode-harness</code></td><td class="num">3,215,464</td><td class="mono">6a0d947cc325ae172ed3a508c6ca2094ce9a2f7eea64d5e15f33fbdbf476dab2</td></tr>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm-pi-harness</code></td><td class="num">1,338,144</td><td class="mono">10ae5986cffbec613c4fb0b804d086ffc1c8824aba16cc676f679e004459c10e</td></tr>
+<tr><td>Linux x86_64</td><td><code>bin/agenturm-storage-service</code></td><td class="num">10,543,104</td><td class="mono">b6f940d8fb3a41058c932aa894d07ff8f78e34d6638b5c2cc5c5ab50ba436ef0</td></tr>
+<tr><td>macOS arm64</td><td><code>bin/agenturm-claude-harness</code></td><td class="num">979,600</td><td class="mono">0411a25e00c2a264efe3708d3472cf8a8bcbd0526de5a34414f5073e221dfa6c</td></tr>
+<tr><td>macOS arm64</td><td><code>bin/agenturm-codex-harness</code></td><td class="num">1,120,880</td><td class="mono">3d6f5d7871b8a9ab09ff0ca03bfa71b3d655cb76fd36f238f44964ee3f42b91e</td></tr>
+<tr><td>macOS arm64</td><td><code>bin/agenturm-kiro-harness</code></td><td class="num">879,568</td><td class="mono">c64da385fe36b37d8fec8ee7ce08f15a3d200935b9ffb498d4558e61cffc0f70</td></tr>
+<tr><td>macOS arm64</td><td><code>bin/agenturm-opencode-harness</code></td><td class="num">2,832,048</td><td class="mono">9dfa7d2090cfebecf59ac0330e5d4e0c1188f5dfd461bf2480cb21387aed6d33</td></tr>
+<tr><td>macOS arm64</td><td><code>bin/agenturm-pi-harness</code></td><td class="num">1,161,200</td><td class="mono">81b94bbaf658b2e9e69d80216d3621c2c9af6a8f27c64a853371f4f5eb0e0075</td></tr>
+</tbody>
+</table>
+</div>
+
 <h2>Provenance and qualification</h2>
+<p>Provenance schema <code>agenturm-storage-v2-baseline-provenance/1</code> / version <code>1</code>, seed <code>35035</code>, generated at <code>2026-12-17T20:11:12Z</code>; live artifact verification completed at <code>2026-12-17T20:11:14Z</code> with <code>verification_status: live-verified</code>.</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Field</th><th>Recorded value</th><th>Qualification</th></tr></thead>
 <tbody>
-<tr><td>Schema / version</td><td><code>agenturm-storage-v2-baseline-provenance/1</code> / <code>1</code></td><td>present</td></tr>
-<tr><td>Generated at</td><td><code>2026-12-17T19:37:15Z</code></td><td>present (UTC)</td></tr>
-<tr><td>Seed</td><td><code>35035</code></td><td>present</td></tr>
-<tr><td>Source SHA / tree</td><td><code>4898aa107708ccbde590e810ddee3940c84861fa</code> / <code>3922e8a788232672cc55d3c328178d76c39d4863</code></td><td>matches frozen integrated base</td></tr>
-<tr><td>Platform role</td><td><code>linux-reference</code></td><td>distinct from native Apple Silicon; Linux is never labeled Mac</td></tr>
-<tr><td>OS</td><td>Linux <code>7.0.0-44-generic</code></td><td>present</td></tr>
-<tr><td>Architecture</td><td><code>x86_64</code></td><td>present; not arm64</td></tr>
-<tr><td>CPU</td><td>11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz</td><td>present</td></tr>
-<tr><td>RAM</td><td><code>16449536000</code> bytes (16,449,536,000 B)</td><td>present</td></tr>
-<tr><td>Compiler</td><td>rustc <code>1.100.0 (0ef1bc386 2026-11-09)</code> · cargo <code>1.100.0 (3acc79c0f 2026-11-05)</code></td><td>present</td></tr>
-<tr><td>Build flags</td><td>profile <code>release</code>; cargo flags <code>--locked</code>; rustflags empty; target <code>x86_64-unknown-linux-gnu</code>; build command <code>null</code></td><td>declared flags present; no release build attached</td></tr>
-<tr><td>Python / SQLite runtime</td><td>Python <code>3.12.3</code> / SQLite <code>3.45.1</code></td><td>present</td></tr>
-<tr><td>Binary hashes</td><td><code>agenturm</code>, <code>agenturm-plugin-host</code>: <strong>missing</strong> (<code>binaries: []</code>)</td><td><strong>pending</strong></td></tr>
-<tr><td>Native Apple Silicon platform</td><td>Darwin/arm64 platform record with chip, CPU, RAM, compiler, flags, binary hashes</td><td><strong>missing</strong></td></tr>
-<tr><td>Native Apple Silicon proof</td><td>explicit Darwin/arm64 proof with chip, matching source SHA, collected-at and command</td><td><strong>missing</strong></td></tr>
-<tr><td>Provenance status</td><td><code>pending</code> (<code>qualified: false</code>)</td><td><strong>fails qualification honestly</strong></td></tr>
+<tr><td>Source SHA / tree</td><td class="mono">f7e86a31c9bbad4c4c0a2f72062377a50b077ed2 / 31e4c37fe5183ac722d84c608b8c0ae3bac19c0a</td><td>matches frozen integrated base; source-commit proofs match</td></tr>
+<tr><td>Platform role(s)</td><td><code>linux-reference</code>, <code>native-apple-silicon</code></td><td>distinct; Linux is not Mac</td></tr>
+<tr><td>Linux local verification host</td><td>Linux <code>7.0.0-44-generic</code>, <code>x86_64</code>, Intel i7-1165G7 @ 2.80GHz, RAM <code>16449536000</code> B, rustc/cargo <code>1.100.0</code>, profile <code>release</code> / <code>--locked</code>, target <code>x86_64-unknown-linux-gnu</code>, Python <code>3.12.3</code> / SQLite <code>3.45.1</code></td><td><code>metadata_scope: local-verification-host</code>; complete local host reference metadata</td></tr>
+<tr><td>GitHub Linux runner metadata</td><td>OS Linux / <code>x86_64</code> target; CPU <code>null</code> (runner CPU not in artifact), RAM <code>null</code> (runner RAM not in artifact), OS release <code>null</code>, compiler/flags <code>null</code> with reasons</td><td><code>metadata_scope: ci-release-artifact</code>; null + reason, never guessed</td></tr>
+<tr><td>Native Apple Silicon artifact platform</td><td>OS <code>Darwin</code>, arch <code>arm64</code>; OS release <code>null</code>, CPU/RAM <code>null</code>, compiler/flags <code>null</code> with reasons; chip <code>null</code> with reason (not in qualification file/artifact)</td><td><code>metadata_scope: ci-release-artifact</code>; native Darwin/arm64 proof present</td></tr>
+<tr><td>Native Apple Silicon proof</td><td><code>source_sha</code> matches <code>f7e86a31...</code>; <code>os_system=Darwin</code>; <code>arch=arm64</code>; <code>verifier_checks=33</code>; <code>tested_sha</code> matches; runner URL and qualification fields recorded; <code>collected_at=2026-12-17T20:11:12Z</code></td><td><code>proven: true</code>, <code>distinct_from_linux: true</code></td></tr>
+<tr><td>Binary hashes</td><td>Both platforms' extracted <code>agenturm</code> and <code>agenturm-plugin-host</code> SHA-256s present and live-verified</td><td>present</td></tr>
+<tr><td>Provenance status</td><td><code>qualified</code> (<code>qualified: true</code>)</td><td><strong>qualified from verified CI release artifacts</strong></td></tr>
 </tbody>
 </table>
 </div>
-<p>Exact provenance evidence still missing:</p>
-<ol>
-<li>Release binaries built from the frozen source SHA on Linux, with SHA-256 digests and byte sizes for <code>agenturm</code> and <code>agenturm-plugin-host</code> (<code>--emit-provenance</code>/<code>--binary-dir</code> collects these without inventing values).</li>
-<li>A native Apple Silicon platform record: OS <code>Darwin</code>, architecture <code>arm64</code>, chip, CPU/RAM, compiler/flags and the same two release binary hashes built from the same frozen SHA.</li>
-<li>A distinct native Apple Silicon proof record whose <code>source_sha</code> matches the frozen source, whose <code>os_system</code> is <code>Darwin</code> and <code>arch</code> is <code>arm64</code>, with chip, collection timestamp and reproducible command. A Linux record, an <code>x86_64</code> record or a Linux-labeled-Mac proof is rejected as invalid; it can never satisfy the native arm64 requirement.</li>
-<li>Candidate A03 parity results and candidate A04 fault results for the proposed production compact+in-store-Zstd layout (linked test suites exist, but no candidate results are attached).</li>
-<li>Contradictory platform records are rejected rather than normalized; qualification remains pending until native/fault/parity evidence is collected.</li>
-</ol>
+<p>What remains unknown and is explicitly not fabricated: GitHub-hosted Linux runner CPU/RAM/OS release/compiler/flags, and macOS runner OS release/CPU/RAM/chip/compiler/flags are absent from the downloaded artifacts; provenance records explicit <code>null</code> values with reasons. Local Linux host metadata describes the verification machine, not the GitHub Linux runner.</p>
 
 <h2>Frozen A01 fixture workloads, counts and digests</h2>
-<p>All seven full A01 families are frozen before optimization. The logical SHA-256 is the A01 canonical digest over retained facts for each owner, matching A01 <code>verify()</code> digest format; the bounded CI smoke set is separate and never replaces these denominators.</p>
+<p>All seven full A01 families are frozen before optimization. The logical SHA-256 is the A01 canonical digest over retained facts for each owner, matching A01 <code>verify()</code> digest format; the bounded CI smoke set is studied separately and never replaces these denominators.</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Family</th><th>Mode</th><th class="num">Producer records</th><th class="num">Retained observations</th><th class="num">Distinct scoped events</th><th class="num">Corrections</th><th class="num">Sessions</th><th>Key profile counts</th><th>Logical SHA-256</th></tr></thead>
@@ -149,17 +210,17 @@ footer{margin-top:30px;padding-top:16px;border-top:1px solid var(--line);color:v
 </tbody>
 </table>
 </div>
-<p>Fixture qualification result: <code>qualified</code> — 7 of 7 required families passed, zero missing families, zero mismatches. Exercise method is <code>a01-expected-projection</code>, <code>archive_generated: false</code>, <code>private_content: false</code>; binary archive execution with frozen release binaries is not claimed.</p>
+<p>Fixture qualification result: <code>qualified</code> for <code>fixture_set: full</code> — 7 of 7 required families passed, zero missing families, zero mismatches. The exercise method is <code>a01-expected-projection</code>, <code>archive_generated: false</code>, <code>private_content: false</code>; <strong>binary archive execution with release binaries was not performed</strong>, including on native Apple Silicon, and is not claimed.</p>
 
 <h2>Linked evidence</h2>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Stage</th><th>Commit</th><th>Evidence paths</th><th>Tests / status</th><th>Limitation for A06 gate</th></tr></thead>
 <tbody>
-<tr><td>A01</td><td><code>ded7f71c47e08e75f7f53c6e517435bd3702c8b9</code></td><td><code>scripts/storage_v2_fixtures.py</code>, <code>scripts/storage_v2/{expected,source,workspace}.py</code></td><td><code>v2_a01_repeat</code>, <code>v2_a01_scope</code>, <code>v2_a01_safety</code>, <code>v2_a01_counts</code></td><td>Fixture definitions/expected projection linked; full binary archive run pending</td></tr>
+<tr><td>A01</td><td><code>ded7f71c47e08e75f7f53c6e517435bd3702c8b9</code></td><td><code>scripts/storage_v2_fixtures.py</code>, <code>scripts/storage_v2/{expected,source,workspace}.py</code></td><td><code>v2_a01_repeat</code>, <code>v2_a01_scope</code>, <code>v2_a01_safety</code>, <code>v2_a01_counts</code></td><td>Fixture definitions/expected projection linked; full binary archive run on release binaries pending</td></tr>
 <tr><td>A03</td><td><code>5ed31bbd0335bfbc0b01a4f6cceb1af3051e815f</code></td><td><code>crates/storage/agenturm-store/tests/v2_equivalence.rs</code>, <code>v2_equivalence/fixture.rs</code>, <code>v2_equivalence/oracle.rs</code></td><td><code>v2_a03_identical...</code>, <code>v2_a03_negative...</code>, <code>v2_a03_scope...</code>, <code>v2_a03_revision...</code>, <code>v2_a03_unknown...</code></td><td>Tests committed; no candidate parity result attached for production compact+Zstd layout; A05 prototype parity is exploratory</td></tr>
 <tr><td>A04</td><td><code>d37a25a55f95f6a690753a808600736767118858</code></td><td><code>crates/storage/agenturm-store/src/v2_fault_tests.rs</code>, <code>lib.rs</code></td><td><code>v2_a04_precommit...</code>, <code>v2_a04_postcommit...</code>, <code>v2_a04_failed_commit...</code>, <code>v2_a04_full...</code>, <code>v2_a04_reader...</code>, <code>v2_a04_lease...</code>, <code>v2_a04_maintenance...</code></td><td>Tests committed for current SQLite baseline; no candidate fault result attached for proposed layout</td></tr>
-<tr><td>A05</td><td><code>e9104354ddc5c126b137efe87885271733107515</code></td><td><code>docs/reviews/v2-engine-comparison.{md,html}</code>, <code>scripts/storage_v2_compare.py</code> (<code>514d2a9191c9d998286e6b47a3bdfd25fa0908fb56ea1b587fd6176eb71cb5d1</code>)</td><td>Synthetic engine/layout comparison <code>standard-smoke</code>, seed <code>35035</code>; study base <code>5ed31bbd0335bfbc0b01a4f6cceb1af3051e815f</code></td><td>Reference only: one Linux host, single fresh-process samples, separate compact and Zstd prototypes, no production wiring or cross-platform proof</td></tr>
+<tr><td>A05</td><td><code>e9104354ddc5c126b137efe87885271733107515</code></td><td><code>docs/reviews/v2-engine-comparison.{md,html}</code>, <code>scripts/storage_v2_compare.py</code> (<code>514d2a9191c9d998286e6b47a3bdfd25fa0908fb56ea1b587fd6176eb71cb5d1</code>)</td><td>Synthetic engine/layout comparison <code>standard-smoke</code>, seed <code>35035</code>; report base <code>5ed31bbd0335bfbc0b01a4f6cceb1af3051e815f</code></td><td>Reference study only: one Linux host, single fresh-process samples, separate compact and Zstd prototypes, no production wiring or cross-platform proof</td></tr>
 </tbody>
 </table>
 </div>
@@ -206,85 +267,61 @@ footer{margin-top:30px;padding-top:16px;border-top:1px solid var(--line);color:v
 <p>Honest comparison boundary: A05 demonstrates equivalent synthetic parity and byte headroom for two <strong>separate</strong> prototypes on one fixture and one Linux host. It does not measure the combined compact+Zstd layout, production migration/crash behavior, retention soak, native Apple Silicon behavior, or repeated timing distributions.</p>
 
 <h2>Recommended storage design and qualification gate status</h2>
-<p><strong>Recommendation:</strong> target <code>sqlite-compact-in-store-zstd-blocks</code> (compact SQLite reference layout with in-store Zstd observation blocks) for C/D design and production-prototype work, conditional on completing the gates below. The recommendation is supported by A05 comparison evidence (<code>supported_by_comparison_evidence: true</code>, <code>status: recommended-target-pending-qualification</code>), explicitly records <code>measured_combined_layout: false</code>, and does not authorize production behavior changes or weaken existing SQLite parity.</p>
+<p><strong>Recommendation:</strong> target <code>sqlite-compact-in-store-zstd-blocks</code> (compact SQLite reference layout with in-store Zstd observation blocks) for C/D design and production-prototype work, conditional on the remaining candidate evidence. Comparison evidence passes the tightened gate (equivalent fixture, measured compact and archived targets with parity, includes indexes/WAL/auxiliary/replay bytes), records <code>measured_combined_layout: false</code>, and does not authorize production behavior changes or weaken existing SQLite parity.</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Gate requirement</th><th>Status</th><th>Evidence / missing item</th></tr></thead>
 <tbody>
-<tr><td>Frozen source SHA/tree</td><td>present</td><td><code>4898aa107708ccbde590e810ddee3940c84861fa</code> / <code>3922e8a788232672cc55d3c328178d76c39d4863</code></td></tr>
-<tr><td>Linux reference platform record</td><td>present but incomplete</td><td>OS/arch/CPU/RAM/compiler/flags recorded; release binary hashes missing for <code>agenturm</code> and <code>agenturm-plugin-host</code></td></tr>
-<tr><td>Native Apple Silicon proof</td><td><strong>pending</strong></td><td>Darwin/arm64 platform record and explicit <code>native_apple_silicon_proof</code> missing; Linux is not Mac evidence</td></tr>
-<tr><td>All seven A01 fixture families</td><td>qualified</td><td>7/7 families match frozen counts and logical digests</td></tr>
-<tr><td>A05 comparison reference</td><td>qualified with limitations</td><td>equivalent fixture, includes indexes/WAL/auxiliary/replay bytes; single Linux run, separate compact/Zstd prototypes, no combined measurement</td></tr>
-<tr><td>A03 parity result for candidate layout</td><td><strong>pending</strong></td><td>linked oracle tests exist at A03 commit, but no candidate result covers a production compact+Zstd layout</td></tr>
-<tr><td>A04 fault result for candidate layout</td><td><strong>pending</strong></td><td>linked fault harness tests cover current SQLite baseline, but no candidate result covers proposed layout</td></tr>
-<tr><td>A06 evidence gate</td><td><strong>pending</strong></td><td><code>eligible_for_approval: false</code>, <code>approved: false</code>; missing native proof, Linux binary hashes, candidate parity and candidate fault evidence</td></tr>
-<tr><td>Final Beads design approval</td><td><strong>pending — orchestrator-owned</strong></td><td>A06 performs no Beads writes; orchestrator records/approves after independent verification</td></tr>
+<tr><td>Frozen source SHA/tree</td><td><strong>passed</strong></td><td><code>f7e86a31c9bbad4c4c0a2f72062377a50b077ed2</code> / <code>31e4c37fe5183ac722d84c608b8c0ae3bac19c0a</code>; source-commit and tested_sha proofs match</td></tr>
+<tr><td>Release artifact provenance</td><td><strong>qualified</strong></td><td>Live-verified Linux x86_64 + macOS arm64 archives, sidecars, extracted binary hashes and native proof; <code>verification_status: live-verified</code></td></tr>
+<tr><td>Native Apple Silicon proof</td><td><strong>qualified</strong></td><td>Darwin/arm64, <code>source_sha</code> match, <code>verifier_checks=33</code>, runner URL and qualification fields; Linux reference distinct</td></tr>
+<tr><td>Full seven-family A01 fixture set</td><td><strong>qualified</strong></td><td><code>fixture_set=full</code>, 7/7 families match frozen counts and logical digests; smoke set rejected for final approval</td></tr>
+<tr><td>A05 comparison evidence</td><td><strong>qualified with limitations</strong></td><td>Equivalent fixture, measured compact/archived targets with parity and exact-once bytes; single Linux host, separate prototypes, combined layout unmeasured</td></tr>
+<tr><td>A03 parity result for candidate layout</td><td><strong>pending</strong></td><td>Linked oracle tests exist at A03 commit, but no candidate parity result covers a production compact+Zstd layout</td></tr>
+<tr><td>A04 fault result for candidate layout</td><td><strong>pending</strong></td><td>Linked fault harness tests cover current SQLite baseline, but no candidate result covers proposed layout</td></tr>
+<tr><td>A06 evidence gate</td><td><strong>pending</strong></td><td><code>eligible_for_approval: false</code>, <code>approved: false</code>; only missing evidence is candidate A03 parity and A04 fault results (plus full-run limitations above)</td></tr>
+<tr><td>Final Beads design approval</td><td><strong>pending — orchestrator-owned</strong></td><td>A06 performs no Beads writes and never auto-approves; orchestrator verifies and records approval after candidate results</td></tr>
 </tbody>
 </table>
 </div>
-<p>No component of this report claims production readiness from exploratory A05 prototypes. C/D remain dependent on orchestrator-owned design approval; if the orchestrator rejects compact SQLite with in-store Zstd, C/D must be explicitly revised or blocked before coding.</p>
+<p><strong>Can design approval be granted now? No.</strong> Provenance, native Apple Silicon proof, release binary hashes, full seven-family fixture qualification and comparison reference are now recorded and pass their gate checks, but the gate still requires <strong>A03 parity results and A04 fault results covering the proposed production compact+in-store-Zstd layout</strong>. Those tests must be run against the implemented candidate layout and attached for independent verification; the orchestrator then decides and records Beads approval. The combined layout's footprint/performance also remains unmeasured in A05 and should be measured during C/D validation. If the orchestrator rejects the design, C/D must be explicitly revised or blocked before coding.</p>
 
 <h2>Reproduce and validate</h2>
 <pre><code>PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_v2_a06_*.py' -v
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_benchmark_macos_cockpit.py' -v
+(cd /tmp/opencode/a06-linux-artifact &amp;&amp; sha256sum -c agenturm-0.3.30-linux-x86_64.tar.gz.sha256)
+(cd /tmp/opencode/a06-mac-artifact &amp;&amp; sha256sum -c agenturm-0.3.30-macos-aarch64.tar.gz.sha256)
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/storage_v2_baseline.py \
-  --fixture-set smoke --pretty --output /tmp/opencode/storage-v2-a06-smoke.json
+  --fixture-set smoke --pretty \
+  --linux-artifact-dir /tmp/opencode/a06-linux-artifact \
+  --macos-artifact-dir /tmp/opencode/a06-mac-artifact \
+  --output /tmp/opencode/storage-v2-a06-smoke.json
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/storage_v2_baseline.py \
-  --fixture-set full --pretty --output /tmp/opencode/storage-v2-a06-full.json
+  --fixture-set full --pretty \
+  --linux-artifact-dir /tmp/opencode/a06-linux-artifact \
+  --macos-artifact-dir /tmp/opencode/a06-mac-artifact \
+  --output /tmp/opencode/storage-v2-a06-full.json
 git diff --check</code></pre>
-<p>Named regression tests cover provenance/source-SHA/binary-digest/native-arm64-proof controls (<code>v2_a06_provenance</code>), all-seven-family count/digest requirements with favorable-subset and tamper negatives (<code>v2_a06_fixtures</code>), gate approval controls requiring comparison, parity and fault evidence plus orchestrator ownership (<code>v2_a06_gate</code>), and self-contained responsive light/dark report validation (<code>v2_a06_reports_present_and_self_contained</code>).</p>
+<p>The CLI expected qualification tree defaults to the frozen base tree <code>31e4c37fe5183ac722d84c608b8c0ae3bac19c0a</code>; an explicit tree override requires <code>--tree-override-reason</code>. The gate requires <code>fixture_set: full</code> and validates that compact/archived comparison targets are marked measured with parity evidence. Named regression tests cover provenance/source-SHA/binary-digest/native-arm64-proof controls (<code>v2_a06_provenance</code>), all-seven-family count/digest requirements with favorable-subset and tamper negatives (<code>v2_a06_fixtures</code>), gate controls requiring full fixture set, measured/parity comparison targets, parity/fault evidence and orchestrator ownership (<code>v2_a06_gate</code>), and self-contained responsive light/dark report validation (<code>v2_a06_reports_present_and_self_contained</code>).</p>
 
-<h2>Native Apple Silicon and release-binary handoff</h2>
-<pre><code>set -euo pipefail
-BASE=4898aa107708ccbde590e810ddee3940c84861fa
-
-# 1. Native Apple Silicon host only — fail rather than mislabel Linux.
-test "$(uname -s)" = Darwin
-test "$(uname -m)" = arm64
-git checkout --detach "$BASE"
-rustup toolchain install 1.100.0 --profile minimal
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
-  cargo build --release --locked --target-dir "$RUNNER_TEMP/a06-target" \
-  --bin agenturm --bin agenturm-plugin-host
-shasum -a 256 "$RUNNER_TEMP/a06-target/release/agenturm" \
-  "$RUNNER_TEMP/a06-target/release/agenturm-plugin-host"
-python3 scripts/storage_v2_baseline.py \
-  --emit-provenance "$RUNNER_TEMP/a06-provenance-macos.json" \
-  --source-sha "$BASE" --binary-dir "$RUNNER_TEMP/a06-target/release" \
-  --build-command "cargo build --release --locked --bin agenturm --bin agenturm-plugin-host"
-
-# 2. Linux reference host.
-git checkout --detach "$BASE"
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" \
-  cargo build --release --locked --target-dir /tmp/opencode/agenturm-v2-target-A06 \
-  --bin agenturm --bin agenturm-plugin-host
-python3 scripts/storage_v2_baseline.py \
-  --emit-provenance /tmp/opencode/a06-provenance-linux.json \
-  --source-sha "$BASE" --binary-dir /tmp/opencode/agenturm-v2-target-A06/release \
-  --build-command "cargo build --release --locked --bin agenturm --bin agenturm-plugin-host"
-
-# 3. Combine on one qualifying host; Linux-only input remains pending.
-PYTHONDONTWRITEBYTECODE=1 python3 scripts/storage_v2_baseline.py \
-  --source-sha "$BASE" --fixture-set full --pretty \
-  --provenance /tmp/opencode/a06-provenance-linux.json \
-  --provenance "$RUNNER_TEMP/a06-provenance-macos.json" \
-  --output /tmp/opencode/storage-v2-a06-combined.json
-# Check provenance.qualification.status == "qualified" and
-# qualification_gate still requires candidate parity/fault results.</code></pre>
-<p>The readiness for A03/A04 candidate results still requires running the linked equivalence and fault suites against the implemented compact+Zstd layout (for example <code>cargo test --locked -p agenturm-store v2_a03_ -- --nocapture</code> and <code>cargo test --locked -p agenturm-store v2_a04_ -- --nocapture</code> after production wiring) and attaching their results before orchestrator approval.</p>
+<h2>Artifact verification and candidate evidence handoff</h2>
+<p>The release artifacts were downloaded from the workflow runs above and verified locally with the commands in Reproduce and validate. Re-running artifact verification is bounded to explicit supplied directories and never accesses the network. If future CI artifacts are rebuilt for a new frozen SHA, run the same script on the integrated base with the new artifact directories; a future native rebuild must keep Darwin/arm64 proof distinct from Linux and record unavailable runner fields as null plus reasons rather than guessing.</p>
+<p>Remaining candidate evidence still requires running the linked A03 equivalence and A04 fault suites against an implemented production compact+Zstd layout, for example after wiring:</p>
+<pre><code>cargo test --locked -p agenturm-store v2_a03_ -- --nocapture
+cargo test --locked -p agenturm-store v2_a04_ -- --nocapture</code></pre>
+<p>Attach those candidate results (covering the proposed layout, not only the current SQLite baseline) for orchestrator verification before design approval. A06 performed no production code changes, no Beads writes, no push, and does not claim those candidate tests ran here.</p>
 
 <h2>Open risks and limitations</h2>
 <ul>
-<li>Native Apple Silicon evidence is absent in this environment; the Linux x86_64 record is explicitly <code>linux-reference</code> and cannot satisfy the Mac hardware/provenance gate.</li>
-<li>Release binaries were not built for this Python/docs qualification; binary hashes are missing and no full binary A01 archive was generated. A01 projection counts/digests are exact for frozen synthetic expected data, not native packaging or OS behavior.</li>
-<li>A05 covers only <code>standard-smoke</code> on one Linux x86_64 host with single fresh-process samples; repeat-run ingest timings varied materially, and there is no sustained load, retention soak, migration, crash-recovery, or Windows/macOS measurement.</li>
+<li>Native Apple Silicon proof is CI workflow/verifier evidence (<code>macos-qualification.txt</code>, 33 checks, tested SHA) for the release archive, not a fresh A01 storage workload run on native arm64; runner OS release/CPU/RAM/chip/compiler/flags are absent and recorded as explicit <code>null</code> with reasons.</li>
+<li>A01 full workloads were not executed against release binaries on native Apple Silicon or Linux; fixture counts/digests are exact for the deterministic synthetic expected projection, not archive-generation or OS behavior proof. Local Linux host metadata describes this verification machine, not the GitHub-hosted Linux runner.</li>
+<li>A05 covers only <code>standard-smoke</code> on one Linux x86_64 host with single fresh-process samples; repeat-run ingest timings varied materially, and there is no sustained load, retention soak, migration, crash-recovery, or combined-layout measurement.</li>
 <li>Compact SQLite and in-store Zstd blocks were measured separately; the combined design's footprint and performance remain unmeasured hypotheses for C/D.</li>
-<li>A03 equivalence tests and A04 fault tests are linked at their commits but have no candidate results attached and do not yet exercise the proposed production layout.</li>
+<li>A03 equivalence tests and A04 fault tests are linked at their commits but have no candidate results attached and do not yet exercise the proposed production layout; this is the blocking gate residual.</li>
 <li><code>redb</code> and Dolt are unsupported/unmeasured (<code>null</code>, never zero), and optional DuckDB/Parquet is non-equivalent for transactional concurrent readers.</li>
 <li>Final design approval belongs to the orchestrator in Beads and remains pending; A06 does not write Beads or authorize production changes.</li>
 </ul>
-<footer>Storage V2 A06 baseline qualification · Frozen synthetic metadata · Qualification pending orchestrator approval · Not production implementation authorization.</footer>
+<footer>Storage V2 A06 baseline qualification · Verified CI release artifacts · Evidence gate pending candidate parity/fault results · Orchestrator-owned approval pending.</footer>
 </main>
 </body>
 </html>

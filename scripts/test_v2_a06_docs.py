@@ -56,10 +56,27 @@ class DocumentTests(unittest.TestCase):
         required_terms = (
             baseline.FROZEN_BASE_SHA,
             baseline.FROZEN_BASE_TREE,
+            baseline.RELEASE_ARTIFACT_SCHEMA,
             "A01", "A03", "A04", "A05",
             "pending", "orchestrator", "native Apple Silicon",
             "compact SQLite", "Zstd", "indexes", "WAL", "auxiliary", "replay",
-            "seven", "approval",
+            "seven", "approval", "not measured", "orchestrator-owned",
+            "macos-qualification.txt", "release-metadata.json",
+            "verifier_checks", "Darwin", "arm64",
+            "agenturm-rust-linux-x86_64",
+            "agenturm-rust-macos-aarch64-candidate",
+            "agenturm-0.3.30-linux-x86_64.tar.gz",
+            "agenturm-0.3.30-macos-aarch64.tar.gz",
+            "https://github.com/abhishekash/agenturm/actions/runs/50138436489",
+            "https://github.com/abhishekash/agenturm/actions/runs/50138436832",
+            "https://github.com/abhishekash/agenturm/actions/runs/50138436832/job/candidate",
+            "6a21e0184bf1bd5d73e20f93b63261a4bea29312bc55241cff0e394f34bfc95d",
+            "5a8551a4cbcff065dc891327e16ea89f3941b92d7e4cd1926ff03745e0c55efc",
+            "1aa25f6b458d5280e09872f25caa321eb26b5d6e71d85f8b0e1ca9b9006d679b",
+            "c95fbb61f7c2999e19e8d9e91eee9d299e618a5276a687cbf48d2a3884260d4f",
+            "8c5d7a6b46e9a3107b13710cc773232167d988b7a8533b8bd8701f090176a20c",
+            "7761b28ccab023484465ca1f282e6a536657c7f65f763b3254a3b14f43f59fca",
+            "live-verified",
         )
         for term in required_terms:
             self.assertIn(term, markdown)
@@ -73,14 +90,17 @@ class DocumentTests(unittest.TestCase):
             formatted = f"{expectation['counts']['observations']:,}"
             self.assertIn(formatted, markdown)
             self.assertIn(formatted, html)
-        for value in ("446,464", "344,064", "225,280", "22.9%", "49.5%", "265.207"):
+        for platform in ("linux", "macos"):
+            for binary in baseline.FROZEN_RELEASE_ARTIFACT_EVIDENCE[platform]["binaries"]:
+                self.assertIn(binary["sha256"], markdown)
+                self.assertIn(binary["sha256"], html)
+        for value in (
+            "446,464", "344,064", "225,280", "22.9%", "49.5%", "265.207",
+            "33", "live-verified", "eligible_for_approval: false",
+        ):
             self.assertIn(value, markdown)
             self.assertIn(value, html)
         self.assertNotIn("267.207", html)
-        self.assertIn("not measured", markdown)
-        self.assertIn("not measured", html)
-        self.assertIn("orchestrator-owned", markdown)
-        self.assertIn("orchestrator-owned", html)
 
         self.assertTrue(lower.startswith("<!doctype html>"))
         self.assertIn('name="viewport"', lower)
@@ -89,12 +109,14 @@ class DocumentTests(unittest.TestCase):
         self.assertIn("max-width", lower)
         self.assertIn("<style>", lower)
         self.assertNotIn("<script", lower)
-        self.assertNotIn("http://", lower)
-        self.assertNotIn("https://", lower)
         self.assertNotIn("<link", lower)
         self.assertNotIn("<img", lower)
         self.assertNotIn("@import", lower)
         self.assertNotIn("url(", lower)
+        self.assertNotIn('src="http', lower)
+        self.assertNotIn("src='http", lower)
+        self.assertNotIn('href="http', lower)
+        self.assertNotIn("href='http", lower)
 
         parser = _BalanceParser()
         parser.feed(html)
