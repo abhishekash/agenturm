@@ -530,6 +530,9 @@ fn failure_candidates_stay_source_scoped_for_duplicate_ids_and_reported_evidence
     );
 }
 
+// Reap through bounded `try_wait`/`kill` loops: blocking `Child::wait()` after
+// a blocked PTY write can hang in Darwin's process-exit path.
+#[allow(clippy::zombie_processes)]
 fn cockpit_reads_revoked_prompt_without_an_extra_key(db: &str, config: &str) {
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -585,46 +588,143 @@ fn cockpit_reads_revoked_prompt_without_an_extra_key(db: &str, config: &str) {
             Ok(())
         });
     }
+    let flags = unsafe { libc::fcntl(parent.as_raw_fd(), libc::F_GETFL) };
+    assert!(
+        flags >= 0,
+        "read PTY master flags: {}",
+        io::Error::last_os_error()
+    );
+    assert_eq!(
+        unsafe { libc::fcntl(parent.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK,) },
+        0,
+        "make PTY master nonblocking: {}",
+        io::Error::last_os_error()
+    );
     let mut cockpit = cockpit.spawn().unwrap();
     let mut output = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut pressed = false;
-    let read = (|| -> io::Result<bool> {
-        while Instant::now() < deadline {
-            let mut poll = libc::pollfd {
-                fd: parent.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: a single initialized pollfd is passed for the live terminal.
-            if unsafe { libc::poll(&mut poll, 1, 100) } <= 0 {
-                continue;
-            }
-            let mut buf = [0; 4096];
-            let n = parent.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            output.extend_from_slice(&buf[..n]);
-            let text = String::from_utf8_lossy(&output);
-            if !pressed && text.contains("Pi session") {
-                parent.write_all(b"P")?;
-                pressed = true;
-            }
-            if text.contains("second private prompt") {
-                parent.write_all(b"q")?;
-                return Ok(true);
+    let mut quit = false;
+    let mut read_failed = None;
+    let mut status = None;
+    let write_key = |parent: &mut fs::File, key: &[u8]| -> io::Result<()> {
+        let write_deadline = Instant::now() + Duration::from_secs(2);
+        let mut written = 0;
+        while written < key.len() {
+            match parent.write(&key[written..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "PTY accepted no input",
+                    ));
+                }
+                Ok(count) => written += count,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= write_deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "PTY input remained blocked",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
             }
         }
-        Ok(false)
-    })();
-    while Instant::now() < deadline && matches!(cockpit.try_wait(), Ok(None)) {
-        std::thread::sleep(Duration::from_millis(10));
+        Ok(())
+    };
+    // Drain output continuously until the cockpit exits: stopping at the
+    // prompt frame can fill the PTY master and block the child's final draw or
+    // terminal restoration, leaving a blocking `wait()` stuck on macOS.
+    while Instant::now() < deadline {
+        loop {
+            let mut buffer = [0; 4096];
+            match parent.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    output.extend_from_slice(&buffer[..count]);
+                    let text = String::from_utf8_lossy(&output);
+                    if !pressed && text.contains("Pi session") {
+                        if let Err(error) = write_key(&mut parent, b"P") {
+                            read_failed = Some(error);
+                            break;
+                        }
+                        pressed = true;
+                    }
+                    if !quit && text.contains("second private prompt") {
+                        if let Err(error) = write_key(&mut parent, b"q") {
+                            read_failed = Some(error);
+                            break;
+                        }
+                        quit = true;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) => {
+                    read_failed = Some(error);
+                    break;
+                }
+            }
+        }
+        if read_failed.is_some() {
+            break;
+        }
+        match cockpit.try_wait() {
+            Ok(Some(exit)) => {
+                status = Some(exit);
+                break;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                read_failed = Some(error);
+                break;
+            }
+        }
+        let mut poll = libc::pollfd {
+            fd: parent.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: a single initialized pollfd is passed for the live terminal.
+        let timeout = if quit { 20 } else { 100 };
+        if unsafe { libc::poll(&mut poll, 1, timeout) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                read_failed = Some(error);
+                break;
+            }
+        }
     }
-    let _ = cockpit.kill();
+    if status.is_none() {
+        let _ = cockpit.kill();
+        let kill_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < kill_deadline {
+            let mut buffer = [0; 4096];
+            loop {
+                match parent.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => output.extend_from_slice(&buffer[..count]),
+                    Err(_) => break,
+                }
+            }
+            match cockpit.try_wait() {
+                Ok(Some(exit)) => {
+                    status = Some(exit);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(error) => {
+                    read_failed.get_or_insert(error);
+                    break;
+                }
+            }
+        }
+    }
+    let read_ok = read_failed.is_none() && pressed && quit;
     assert!(
-        cockpit.wait().unwrap().success() && matches!(read, Ok(true)),
-        "P did not immediately display the prompt after revocation: {read:?}; {}",
+        status.is_some_and(|exit| exit.success()) && read_ok,
+        "P did not immediately display the prompt after revocation: pressed={pressed}, quit={quit}, read_failed={read_failed:?}, status={status:?}; {}",
         String::from_utf8_lossy(&output)
     );
 }
