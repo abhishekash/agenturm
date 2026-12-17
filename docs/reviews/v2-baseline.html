@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Storage V2 baseline qualification and design recommendation (A06)</title>
+<style>
+:root{
+  color-scheme:light dark;
+  --bg:#f2f1ec;
+  --paper:#fffdf8;
+  --fg:#1c2922;
+  --muted:#56645b;
+  --line:#d4ddd5;
+  --accent:#1d6a45;
+  --accent-soft:#e6f1e9;
+  --warn:#8a4b08;
+  --warn-soft:#fff2dd;
+  --code:#eef2ee;
+  --shadow:0 10px 30px rgba(28,41,34,.08);
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#101612;
+    --paper:#18211b;
+    --fg:#e8f0ea;
+    --muted:#adbbb1;
+    --line:#34483b;
+    --accent:#8ed4aa;
+    --accent-soft:#1d3126;
+    --warn:#ffc47b;
+    --warn-soft:#392916;
+    --code:#223026;
+    --shadow:0 10px 30px rgba(0,0,0,.3);
+  }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.65 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:1120px;margin:32px auto;padding:38px;border:1px solid var(--line);border-radius:14px;background:var(--paper);box-shadow:var(--shadow)}
+h1{font-size:clamp(1.9rem,4.6vw,3rem);line-height:1.12;letter-spacing:-.03em;margin:.2em 0 .5em}
+h2{margin-top:2em;font-size:1.45rem;line-height:1.25}
+h3{margin-top:1.5em;font-size:1.12rem}
+p,li,td,th{overflow-wrap:anywhere}
+li{margin:.45em 0}
+a{color:var(--accent);text-underline-offset:3px}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.88em}
+code{padding:.12em .32em;background:var(--code);border-radius:4px}
+pre{overflow-x:auto;padding:14px 16px;border:1px solid var(--line);border-radius:8px;background:var(--code);font-size:.88em;line-height:1.5}
+pre code{padding:0;background:transparent}
+.meta{color:var(--muted);font-size:.9em}
+.callout{padding:15px 18px;border-left:4px solid var(--accent);background:var(--accent-soft);border-radius:0 8px 8px 0}
+.callout.warn{border-left-color:var(--warn);background:var(--warn-soft)}
+.table-wrap{overflow-x:auto;margin:14px 0 20px;border:1px solid var(--line);border-radius:8px}
+table{width:100%;min-width:720px;border-collapse:collapse;font-size:.9em}
+th,td{text-align:left;vertical-align:top;padding:9px 11px;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+th{background:var(--accent-soft);font-weight:650}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+footer{margin-top:30px;padding-top:16px;border-top:1px solid var(--line);color:var(--muted);font-size:.9em}
+@media (max-width:720px){
+  body{font-size:16px}
+  main{margin:0;padding:22px 15px;border:0;border-radius:0;box-shadow:none}
+  h1{font-size:1.8rem}
+  h2{font-size:1.28rem}
+  table{font-size:.84em;min-width:660px}
+  th,td{padding:8px}
+}
+</style>
+</head>
+<body>
+<main>
+<p class="meta">17 December 2026 · Linux x86_64 qualification run · frozen integrated source <code>4898aa107708ccbde590e810ddee3940c84861fa</code> · tree <code>3922e8a788232672cc55d3c328178d76c39d4863</code> · synthetic metadata and fixtures only</p>
+<h1>Storage V2 baseline qualification and storage design recommendation (A06)</h1>
+<p class="meta">Markdown source: <a href="v2-baseline.md">v2-baseline.md</a> · Script: <code>scripts/storage_v2_baseline.py</code> · Baseline schema: <code>agenturm-storage-v2-baseline/1</code> · Provenance schema: <code>agenturm-storage-v2-baseline-provenance/1</code> · Seed: <code>35035</code></p>
+
+<p class="callout warn"><strong>Recommended target design — qualification pending:</strong> Sponsor <strong>compact SQLite with in-store Zstd blocks</strong> as the Storage V2 target for C/D prototyping, based on A05's equivalent-synthetic-fixture parity and exact-once byte headroom. This is <strong>not</strong> a production approval: the A06 qualification gate is <strong>pending</strong> because native Apple Silicon (Darwin/arm64) provenance and proof, frozen-source release binary hashes, candidate A03 parity results and candidate A04 fault results are missing. A05 measured compact SQLite and SQLite+Zstd blocks <strong>separately</strong>; the combined compact+in-store-Zstd layout has no direct measurement. Final Beads design approval is <strong>orchestrator-owned and pending</strong>; A06 does not write Beads.</p>
+
+<h2>Scope and method</h2>
+<ul>
+<li><strong>Frozen source:</strong> <code>4898aa107708ccbde590e810ddee3940c84861fa</code>, tree <code>3922e8a788232672cc55d3c328178d76c39d4863</code>. Records schema/version, generated-at, seed <code>35035</code>, platform role, OS, architecture, CPU, RAM, compiler versions, build flags and binary-hash slots (empty and explicitly missing, never fabricated).</li>
+<li><strong>Metadata only:</strong> no operator database, provider file, private content, network request, provider-name branch, or Beads write is used. Fixture counts, digests and comparison values are bounded synthetic metadata plus linked repository evidence.</li>
+<li><strong>Seven frozen A01 families:</strong> all seven full A01 families are named and qualified together with frozen counts and logical SHA-256 digests; smoke variants are CI proxies only and never replace full denominators. The runner exercises the deterministic A01 expected projection in Python without requiring a Rust build; native/archive binary fixture execution remains an explicit follow-up.</li>
+<li><strong>No cherry-picking:</strong> all seven families are required; a missing family, duplicate, malformed digest, wrong seed or changed count fails qualification.</li>
+<li><strong>A05 cited with provenance and limits:</strong> one bounded fresh-process sample per operation on <code>standard-smoke</code> on one Linux x86_64 host. Timings are not used to rank engines, and no new measurements are invented.</li>
+</ul>
+
+<h2>Provenance and qualification</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Field</th><th>Recorded value</th><th>Qualification</th></tr></thead>
+<tbody>
+<tr><td>Schema / version</td><td><code>agenturm-storage-v2-baseline-provenance/1</code> / <code>1</code></td><td>present</td></tr>
+<tr><td>Generated at</td><td><code>2026-12-17T19:37:15Z</code></td><td>present (UTC)</td></tr>
+<tr><td>Seed</td><td><code>35035</code></td><td>present</td></tr>
+<tr><td>Source SHA / tree</td><td><code>4898aa107708ccbde590e810ddee3940c84861fa</code> / <code>3922e8a788232672cc55d3c328178d76c39d4863</code></td><td>matches frozen integrated base</td></tr>
+<tr><td>Platform role</td><td><code>linux-reference</code></td><td>distinct from native Apple Silicon; Linux is never labeled Mac</td></tr>
+<tr><td>OS</td><td>Linux <code>7.0.0-44-generic</code></td><td>present</td></tr>
+<tr><td>Architecture</td><td><code>x86_64</code></td><td>present; not arm64</td></tr>
+<tr><td>CPU</td><td>11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz</td><td>present</td></tr>
+<tr><td>RAM</td><td><code>16449536000</code> bytes (16,449,536,000 B)</td><td>present</td></tr>
+<tr><td>Compiler</td><td>rustc <code>1.100.0 (0ef1bc386 2026-11-09)</code> · cargo <code>1.100.0 (3acc79c0f 2026-11-05)</code></td><td>present</td></tr>
+<tr><td>Build flags</td><td>profile <code>release</code>; cargo flags <code>--locked</code>; rustflags empty; target <code>x86_64-unknown-linux-gnu</code>; build command <code>null</code></td><td>declared flags present; no release build attached</td></tr>
+<tr><td>Python / SQLite runtime</td><td>Python <code>3.12.3</code> / SQLite <code>3.45.1</code></td><td>present</td></tr>
+<tr><td>Binary hashes</td><td><code>agenturm</code>, <code>agenturm-plugin-host</code>: <strong>missing</strong> (<code>binaries: []</code>)</td><td><strong>pending</strong></td></tr>
+<tr><td>Native Apple Silicon platform</td><td>Darwin/arm64 platform record with chip, CPU, RAM, compiler, flags, binary hashes</td><td><strong>missing</strong></td></tr>
+<tr><td>Native Apple Silicon proof</td><td>explicit Darwin/arm64 proof with chip, matching source SHA, collected-at and command</td><td><strong>missing</strong></td></tr>
+<tr><td>Provenance status</td><td><code>pending</code> (<code>qualified: false</code>)</td><td><strong>fails qualification honestly</strong></td></tr>
+</tbody>
+</table>
+</div>
+<p>Exact provenance evidence still missing:</p>
+<ol>
+<li>Release binaries built from the frozen source SHA on Linux, with SHA-256 digests and byte sizes for <code>agenturm</code> and <code>agenturm-plugin-host</code> (<code>--emit-provenance</code>/<code>--binary-dir</code> collects these without inventing values).</li>
+<li>A native Apple Silicon platform record: OS <code>Darwin</code>, architecture <code>arm64</code>, chip, CPU/RAM, compiler/flags and the same two release binary hashes built from the same frozen SHA.</li>
+<li>A distinct native Apple Silicon proof record whose <code>source_sha</code> matches the frozen source, whose <code>os_system</code> is <code>Darwin</code> and <code>arch</code> is <code>arm64</code>, with chip, collection timestamp and reproducible command. A Linux record, an <code>x86_64</code> record or a Linux-labeled-Mac proof is rejected as invalid; it can never satisfy the native arm64 requirement.</li>
+<li>Candidate A03 parity results and candidate A04 fault results for the proposed production compact+in-store-Zstd layout (linked test suites exist, but no candidate results are attached).</li>
+<li>Contradictory platform records are rejected rather than normalized; qualification remains pending until native/fault/parity evidence is collected.</li>
+</ol>
+
+<h2>Frozen A01 fixture workloads, counts and digests</h2>
+<p>All seven full A01 families are frozen before optimization. The logical SHA-256 is the A01 canonical digest over retained facts for each owner, matching A01 <code>verify()</code> digest format; the bounded CI smoke set is separate and never replaces these denominators.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Family</th><th>Mode</th><th class="num">Producer records</th><th class="num">Retained observations</th><th class="num">Distinct scoped events</th><th class="num">Corrections</th><th class="num">Sessions</th><th>Key profile counts</th><th>Logical SHA-256</th></tr></thead>
+<tbody>
+<tr><td><code>tiny</code></td><td><code>usage</code></td><td class="num">1,000</td><td class="num">1,000</td><td class="num">998</td><td class="num">2</td><td class="num">10</td><td><code>by_kind</code>: <code>usage: 1000</code>; 2 sources</td><td class="mono">6e4e00c08e2ec32788b8a605dc8f1cb2f804389ec399f8bd636c9a351f874ea2</td></tr>
+<tr><td><code>standard</code></td><td><code>usage</code></td><td class="num">20,000</td><td class="num">20,000</td><td class="num">19,924</td><td class="num">76</td><td class="num">200</td><td><code>by_kind</code>: <code>usage: 20000</code>; 2 sources</td><td class="mono">6dff434cc11573f83ac8b471ac42819eb0ce3b147f250eba45a96b6703be29e5</td></tr>
+<tr><td><code>large</code></td><td><code>usage</code></td><td class="num">1,000,000</td><td class="num">1,000,000</td><td class="num">996,110</td><td class="num">3,890</td><td class="num">2,000</td><td><code>by_kind</code>: <code>usage: 1000000</code>; 2 sources</td><td class="mono">0efa9ed8eae8981395fd1b69ac00cb0817614c679667a9a817940a46da4d29a2</td></tr>
+<tr><td><code>tool-heavy</code></td><td><code>tool-heavy</code></td><td class="num">20,000</td><td class="num">20,000</td><td class="num">20,000</td><td class="num">0</td><td class="num">200</td><td><code>by_kind</code>: <code>tool: 20000</code>; <code>tool_turns: 10000</code></td><td class="mono">dcc4c3f5c2007dc2bcb97f2fcc932023d751c0092ddbf691a64cc09df58c1f37</td></tr>
+<tr><td><code>telemetry-heavy</code></td><td><code>telemetry-heavy</code></td><td class="num">100,000</td><td class="num">150,000</td><td class="num">150,000</td><td class="num">0</td><td class="num">200</td><td><code>by_kind</code>: <code>metric_point: 50000</code>, <code>trace_span: 50000</code>, <code>trace_span_summary: 50000</code></td><td class="mono">84227835e1f6ac5db3ab0053f0b406da82816abe45e458b1ebb96cba0bce9b7c</td></tr>
+<tr><td><code>payload-heavy</code></td><td><code>payload-heavy</code></td><td class="num">4,000</td><td class="num">8,000</td><td class="num">8,000</td><td class="num">0</td><td class="num">200</td><td><code>by_kind</code>: <code>trace_span: 4000</code>, <code>trace_span_summary: 4000</code>; <code>payload_items: 2000</code>, <code>payload_rows: 4000</code>, <code>payload_bytes: 16384000</code></td><td class="mono">fa30a2e16b36c8df635115907da2e693de503fe5354dfb3c5e30fc3121dc45ae</td></tr>
+<tr><td><code>long-id</code></td><td><code>long-id</code></td><td class="num">20,000</td><td class="num">20,000</td><td class="num">20,000</td><td class="num">0</td><td class="num">200</td><td><code>by_kind</code>: <code>usage: 20000</code>; long event IDs 255 B, session IDs 511 B</td><td class="mono">98612220c8564644da558516ed0f2ed7ae3fed9d60622d7c673133311d20e19e</td></tr>
+</tbody>
+</table>
+</div>
+<p>Coverage metadata retained for the same seven frozen families:</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Family</th><th class="num">Shared session IDs</th><th class="num">Scoped workers</th><th class="num">Adjacent timestamp ties</th><th class="num">Long event ID bytes</th><th class="num">Long session ID bytes</th></tr></thead>
+<tbody>
+<tr><td><code>tiny</code></td><td class="num">5</td><td class="num">30</td><td class="num">750</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td></tr>
+<tr><td><code>standard</code></td><td class="num">100</td><td class="num">150</td><td class="num">15,000</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td></tr>
+<tr><td><code>large</code></td><td class="num">1,000</td><td class="num">1,500</td><td class="num">750,000</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td></tr>
+<tr><td><code>tool-heavy</code></td><td class="num">100</td><td class="num">150</td><td class="num">17,500</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td></tr>
+<tr><td><code>telemetry-heavy</code></td><td class="num">100</td><td class="num">0</td><td class="num">87,500</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td></tr>
+<tr><td><code>payload-heavy</code></td><td class="num">100</td><td class="num">0</td><td class="num">7,000</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td></tr>
+<tr><td><code>long-id</code></td><td class="num">100</td><td class="num">150</td><td class="num">15,000</td><td class="num">255</td><td class="num">511</td></tr>
+</tbody>
+</table>
+</div>
+<p>Fixture qualification result: <code>qualified</code> — 7 of 7 required families passed, zero missing families, zero mismatches. Exercise method is <code>a01-expected-projection</code>, <code>archive_generated: false</code>, <code>private_content: false</code>; binary archive execution with frozen release binaries is not claimed.</p>
+
+<h2>Linked evidence</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Stage</th><th>Commit</th><th>Evidence paths</th><th>Tests / status</th><th>Limitation for A06 gate</th></tr></thead>
+<tbody>
+<tr><td>A01</td><td><code>ded7f71c47e08e75f7f53c6e517435bd3702c8b9</code></td><td><code>scripts/storage_v2_fixtures.py</code>, <code>scripts/storage_v2/{expected,source,workspace}.py</code></td><td><code>v2_a01_repeat</code>, <code>v2_a01_scope</code>, <code>v2_a01_safety</code>, <code>v2_a01_counts</code></td><td>Fixture definitions/expected projection linked; full binary archive run pending</td></tr>
+<tr><td>A03</td><td><code>5ed31bbd0335bfbc0b01a4f6cceb1af3051e815f</code></td><td><code>crates/storage/agenturm-store/tests/v2_equivalence.rs</code>, <code>v2_equivalence/fixture.rs</code>, <code>v2_equivalence/oracle.rs</code></td><td><code>v2_a03_identical...</code>, <code>v2_a03_negative...</code>, <code>v2_a03_scope...</code>, <code>v2_a03_revision...</code>, <code>v2_a03_unknown...</code></td><td>Tests committed; no candidate parity result attached for production compact+Zstd layout; A05 prototype parity is exploratory</td></tr>
+<tr><td>A04</td><td><code>d37a25a55f95f6a690753a808600736767118858</code></td><td><code>crates/storage/agenturm-store/src/v2_fault_tests.rs</code>, <code>lib.rs</code></td><td><code>v2_a04_precommit...</code>, <code>v2_a04_postcommit...</code>, <code>v2_a04_failed_commit...</code>, <code>v2_a04_full...</code>, <code>v2_a04_reader...</code>, <code>v2_a04_lease...</code>, <code>v2_a04_maintenance...</code></td><td>Tests committed for current SQLite baseline; no candidate fault result attached for proposed layout</td></tr>
+<tr><td>A05</td><td><code>e9104354ddc5c126b137efe87885271733107515</code></td><td><code>docs/reviews/v2-engine-comparison.{md,html}</code>, <code>scripts/storage_v2_compare.py</code> (<code>514d2a9191c9d998286e6b47a3bdfd25fa0908fb56ea1b587fd6176eb71cb5d1</code>)</td><td>Synthetic engine/layout comparison <code>standard-smoke</code>, seed <code>35035</code>; study base <code>5ed31bbd0335bfbc0b01a4f6cceb1af3051e815f</code></td><td>Reference only: one Linux host, single fresh-process samples, separate compact and Zstd prototypes, no production wiring or cross-platform proof</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>A05 comparison and compact/archived targets vs measured baseline</h2>
+<p>The A05 comparison used one equivalent synthetic fixture for every engine: <code>standard-smoke</code>, seed <code>35035</code>, 520 retained observations, 10 batches, fixture digest <code>c0d986708fce4d76e1c597d6a8576899c03ad4665cdf6a75207e6d6c57c3b3cf</code>, logical digest <code>50957a9d109fcb83f4669b021267dc02437fc18d815611caf735b7c3ebfe8f33</code>, page-order digest <code>2ccefd5cd26b620d20576e4e7ebf4ad6ae2adc6005b20cced5403a884acd32d3</code>. All SQLite layouts were counted once recursively, including indexes, WAL/SHM/journal, known sidecars, replay/receipt tables, locators and compressed blocks; SQLite <code>dbstat</code> is a subset of main-file bytes and is never added twice.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine / target</th><th>Status / classification</th><th class="num">Counted layout bytes</th><th class="num">Main bytes</th><th class="num">WAL bytes</th><th class="num">SHM bytes</th><th>vs measured baseline</th></tr></thead>
+<tbody>
+<tr><td><code>sqlite-current</code> (measured baseline)</td><td>equivalent; production-ready</td><td class="num">446,464</td><td class="num">413,696</td><td class="num">0</td><td class="num">32,768</td><td>baseline</td></tr>
+<tr><td><code>sqlite-compact</code> (compact target, measured separately)</td><td>exploratory prototype; all 6 parity checks true</td><td class="num">344,064</td><td class="num">311,296</td><td class="num">0</td><td class="num">32,768</td><td>&minus;102,400 B (&minus;22.9%)</td></tr>
+<tr><td><code>sqlite-zstd-blocks</code> (archived-block target, measured separately)</td><td>exploratory prototype; all 6 parity checks true</td><td class="num">225,280</td><td class="num">192,512</td><td class="num">0</td><td class="num">32,768</td><td>&minus;221,184 B (&minus;49.5%)</td></tr>
+<tr><td>combined compact + in-store Zstd</td><td>proposed target</td><td class="num"><strong>not measured</strong></td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td>no A05 measurement; prototype only</td></tr>
+<tr><td><code>duckdb-parquet</code> (default)</td><td>unsupported (module absent); null, never zero</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td>excluded</td></tr>
+<tr><td><code>duckdb-parquet</code> (optional 2.0.1 exploratory)</td><td>non-equivalent (<code>concurrent_reader</code> false); excluded</td><td class="num">45,033</td><td class="num">43,171 Parquet</td><td class="num">0</td><td class="num">0</td><td>&minus;89.9% but not equivalent</td></tr>
+<tr><td><code>redb</code></td><td>unsupported; null, never zero</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td>excluded/unmeasured</td></tr>
+<tr><td>Dolt</td><td>separate task-memory assessment; not benchmarked</td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td class="num"><code>null</code></td><td>no comparison measurement</td></tr>
+</tbody>
+</table>
+</div>
+<p>SQLite <code>dbstat</code> attribution (subset of already-counted main bytes; not added a second time):</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th class="num">Tables</th><th class="num">Indexes</th><th class="num">Compressed blocks</th><th class="num">Locators</th><th class="num">Replay</th><th class="num">Auxiliary</th><th class="num">Other</th><th class="num">Sum = main</th></tr></thead>
+<tbody>
+<tr><td><code>sqlite-current</code></td><td class="num">184,320</td><td class="num">188,416</td><td class="num">0</td><td class="num">0</td><td class="num">16,384</td><td class="num">24,576</td><td class="num">0</td><td class="num">413,696</td></tr>
+<tr><td><code>sqlite-compact</code></td><td class="num">135,168</td><td class="num">122,880</td><td class="num">0</td><td class="num">0</td><td class="num">16,384</td><td class="num">36,864</td><td class="num">0</td><td class="num">311,296</td></tr>
+<tr><td><code>sqlite-zstd-blocks</code></td><td class="num">16,384</td><td class="num">28,672</td><td class="num">36,864</td><td class="num">69,632</td><td class="num">16,384</td><td class="num">24,576</td><td class="num">0</td><td class="num">192,512</td></tr>
+</tbody>
+</table>
+</div>
+<p>Raw A05 single-run fresh-process timings (milliseconds, including interpreter startup; informational only, <strong>not</strong> used to rank engines because repeat runs differed materially):</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th class="num">Ingest</th><th class="num">Random lookup</th><th class="num">Page order</th><th class="num">Concurrent reader</th><th class="num">Backup</th><th class="num">Maintenance</th></tr></thead>
+<tbody>
+<tr><td><code>sqlite-current</code></td><td class="num">416.682</td><td class="num">229.345</td><td class="num">237.273</td><td class="num">264.057</td><td class="num">279.232</td><td class="num">289.944</td></tr>
+<tr><td><code>sqlite-compact</code></td><td class="num">496.131</td><td class="num">254.782</td><td class="num">240.508</td><td class="num">269.529</td><td class="num">408.121</td><td class="num">286.893</td></tr>
+<tr><td><code>sqlite-zstd-blocks</code></td><td class="num">1393.707</td><td class="num">238.703</td><td class="num">236.245</td><td class="num">240.187</td><td class="num">265.207</td><td class="num">290.538</td></tr>
+</tbody>
+</table>
+</div>
+<p>Honest comparison boundary: A05 demonstrates equivalent synthetic parity and byte headroom for two <strong>separate</strong> prototypes on one fixture and one Linux host. It does not measure the combined compact+Zstd layout, production migration/crash behavior, retention soak, native Apple Silicon behavior, or repeated timing distributions.</p>
+
+<h2>Recommended storage design and qualification gate status</h2>
+<p><strong>Recommendation:</strong> target <code>sqlite-compact-in-store-zstd-blocks</code> (compact SQLite reference layout with in-store Zstd observation blocks) for C/D design and production-prototype work, conditional on completing the gates below. The recommendation is supported by A05 comparison evidence (<code>supported_by_comparison_evidence: true</code>, <code>status: recommended-target-pending-qualification</code>), explicitly records <code>measured_combined_layout: false</code>, and does not authorize production behavior changes or weaken existing SQLite parity.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Gate requirement</th><th>Status</th><th>Evidence / missing item</th></tr></thead>
+<tbody>
+<tr><td>Frozen source SHA/tree</td><td>present</td><td><code>4898aa107708ccbde590e810ddee3940c84861fa</code> / <code>3922e8a788232672cc55d3c328178d76c39d4863</code></td></tr>
+<tr><td>Linux reference platform record</td><td>present but incomplete</td><td>OS/arch/CPU/RAM/compiler/flags recorded; release binary hashes missing for <code>agenturm</code> and <code>agenturm-plugin-host</code></td></tr>
+<tr><td>Native Apple Silicon proof</td><td><strong>pending</strong></td><td>Darwin/arm64 platform record and explicit <code>native_apple_silicon_proof</code> missing; Linux is not Mac evidence</td></tr>
+<tr><td>All seven A01 fixture families</td><td>qualified</td><td>7/7 families match frozen counts and logical digests</td></tr>
+<tr><td>A05 comparison reference</td><td>qualified with limitations</td><td>equivalent fixture, includes indexes/WAL/auxiliary/replay bytes; single Linux run, separate compact/Zstd prototypes, no combined measurement</td></tr>
+<tr><td>A03 parity result for candidate layout</td><td><strong>pending</strong></td><td>linked oracle tests exist at A03 commit, but no candidate result covers a production compact+Zstd layout</td></tr>
+<tr><td>A04 fault result for candidate layout</td><td><strong>pending</strong></td><td>linked fault harness tests cover current SQLite baseline, but no candidate result covers proposed layout</td></tr>
+<tr><td>A06 evidence gate</td><td><strong>pending</strong></td><td><code>eligible_for_approval: false</code>, <code>approved: false</code>; missing native proof, Linux binary hashes, candidate parity and candidate fault evidence</td></tr>
+<tr><td>Final Beads design approval</td><td><strong>pending — orchestrator-owned</strong></td><td>A06 performs no Beads writes; orchestrator records/approves after independent verification</td></tr>
+</tbody>
+</table>
+</div>
+<p>No component of this report claims production readiness from exploratory A05 prototypes. C/D remain dependent on orchestrator-owned design approval; if the orchestrator rejects compact SQLite with in-store Zstd, C/D must be explicitly revised or blocked before coding.</p>
+
+<h2>Reproduce and validate</h2>
+<pre><code>PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_v2_a06_*.py' -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_benchmark_macos_cockpit.py' -v
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/storage_v2_baseline.py \
+  --fixture-set smoke --pretty --output /tmp/opencode/storage-v2-a06-smoke.json
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/storage_v2_baseline.py \
+  --fixture-set full --pretty --output /tmp/opencode/storage-v2-a06-full.json
+git diff --check</code></pre>
+<p>Named regression tests cover provenance/source-SHA/binary-digest/native-arm64-proof controls (<code>v2_a06_provenance</code>), all-seven-family count/digest requirements with favorable-subset and tamper negatives (<code>v2_a06_fixtures</code>), gate approval controls requiring comparison, parity and fault evidence plus orchestrator ownership (<code>v2_a06_gate</code>), and self-contained responsive light/dark report validation (<code>v2_a06_reports_present_and_self_contained</code>).</p>
+
+<h2>Native Apple Silicon and release-binary handoff</h2>
+<pre><code>set -euo pipefail
+BASE=4898aa107708ccbde590e810ddee3940c84861fa
+
+# 1. Native Apple Silicon host only — fail rather than mislabel Linux.
+test "$(uname -s)" = Darwin
+test "$(uname -m)" = arm64
+git checkout --detach "$BASE"
+rustup toolchain install 1.100.0 --profile minimal
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
+  cargo build --release --locked --target-dir "$RUNNER_TEMP/a06-target" \
+  --bin agenturm --bin agenturm-plugin-host
+shasum -a 256 "$RUNNER_TEMP/a06-target/release/agenturm" \
+  "$RUNNER_TEMP/a06-target/release/agenturm-plugin-host"
+python3 scripts/storage_v2_baseline.py \
+  --emit-provenance "$RUNNER_TEMP/a06-provenance-macos.json" \
+  --source-sha "$BASE" --binary-dir "$RUNNER_TEMP/a06-target/release" \
+  --build-command "cargo build --release --locked --bin agenturm --bin agenturm-plugin-host"
+
+# 2. Linux reference host.
+git checkout --detach "$BASE"
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" \
+  cargo build --release --locked --target-dir /tmp/opencode/agenturm-v2-target-A06 \
+  --bin agenturm --bin agenturm-plugin-host
+python3 scripts/storage_v2_baseline.py \
+  --emit-provenance /tmp/opencode/a06-provenance-linux.json \
+  --source-sha "$BASE" --binary-dir /tmp/opencode/agenturm-v2-target-A06/release \
+  --build-command "cargo build --release --locked --bin agenturm --bin agenturm-plugin-host"
+
+# 3. Combine on one qualifying host; Linux-only input remains pending.
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/storage_v2_baseline.py \
+  --source-sha "$BASE" --fixture-set full --pretty \
+  --provenance /tmp/opencode/a06-provenance-linux.json \
+  --provenance "$RUNNER_TEMP/a06-provenance-macos.json" \
+  --output /tmp/opencode/storage-v2-a06-combined.json
+# Check provenance.qualification.status == "qualified" and
+# qualification_gate still requires candidate parity/fault results.</code></pre>
+<p>The readiness for A03/A04 candidate results still requires running the linked equivalence and fault suites against the implemented compact+Zstd layout (for example <code>cargo test --locked -p agenturm-store v2_a03_ -- --nocapture</code> and <code>cargo test --locked -p agenturm-store v2_a04_ -- --nocapture</code> after production wiring) and attaching their results before orchestrator approval.</p>
+
+<h2>Open risks and limitations</h2>
+<ul>
+<li>Native Apple Silicon evidence is absent in this environment; the Linux x86_64 record is explicitly <code>linux-reference</code> and cannot satisfy the Mac hardware/provenance gate.</li>
+<li>Release binaries were not built for this Python/docs qualification; binary hashes are missing and no full binary A01 archive was generated. A01 projection counts/digests are exact for frozen synthetic expected data, not native packaging or OS behavior.</li>
+<li>A05 covers only <code>standard-smoke</code> on one Linux x86_64 host with single fresh-process samples; repeat-run ingest timings varied materially, and there is no sustained load, retention soak, migration, crash-recovery, or Windows/macOS measurement.</li>
+<li>Compact SQLite and in-store Zstd blocks were measured separately; the combined design's footprint and performance remain unmeasured hypotheses for C/D.</li>
+<li>A03 equivalence tests and A04 fault tests are linked at their commits but have no candidate results attached and do not yet exercise the proposed production layout.</li>
+<li><code>redb</code> and Dolt are unsupported/unmeasured (<code>null</code>, never zero), and optional DuckDB/Parquet is non-equivalent for transactional concurrent readers.</li>
+<li>Final design approval belongs to the orchestrator in Beads and remains pending; A06 does not write Beads or authorize production changes.</li>
+</ul>
+<footer>Storage V2 A06 baseline qualification · Frozen synthetic metadata · Qualification pending orchestrator approval · Not production implementation authorization.</footer>
+</main>
+</body>
+</html>
