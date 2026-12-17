@@ -31,6 +31,10 @@ pub(crate) const NAVIGATION: &[(char, Destination, &str)] = &[
     ('7', Destination::Findings, "Findings"),
 ];
 
+/// Unoccupied action key for the primary Inspect picker. Lowercase `i` stays
+/// owned by the MCP operation inventory; numeric 1..7 stay on their views.
+pub(crate) const INSPECT_PICKER_KEY: char = 'I';
+
 /// Rust-only destinations. They stay outside `1`..`7` so the reference root
 /// destinations remain recognizable, and are exposed through help and the
 /// command palette even when the terminal clips the numbered strip.
@@ -54,6 +58,7 @@ pub(crate) mod id {
     pub(crate) const GO_HOME: &str = "go.home";
     pub(crate) const GO_AGENTS: &str = "go.agents";
     pub(crate) const GO_ACTIVITY: &str = "go.activity";
+    pub(crate) const GO_INSPECT: &str = "go.inspect";
     pub(crate) const GO_MCP: &str = "go.mcp";
     pub(crate) const GO_TRACES: &str = "go.traces";
     pub(crate) const GO_HOST: &str = "go.host";
@@ -267,6 +272,14 @@ pub(crate) const ACTIONS: &[Action] = &[
         "2",
         "Work log",
         "Developer work log across authorized sources. For one exact agent, choose Work log in its inspector",
+        Group::Navigate,
+        GO_CONTEXTS,
+    ),
+    action(
+        id::GO_INSPECT,
+        "I",
+        "Inspect destinations",
+        "Open the one Inspect picker for secondary destinations; type to filter, Tab/Shift+Tab focus, Enter opens",
         Group::Navigate,
         GO_CONTEXTS,
     ),
@@ -1190,6 +1203,7 @@ pub(crate) enum Focus {
     PromptChooser,
     PromptReader,
     Palette,
+    InspectPicker,
     Help,
 }
 
@@ -1204,6 +1218,7 @@ impl Focus {
                 | Self::Investigation
                 | Self::ExportForm
                 | Self::SessionChooser
+                | Self::InspectPicker
         )
     }
 
@@ -1211,7 +1226,11 @@ impl Focus {
     pub(crate) fn chooser(self) -> bool {
         matches!(
             self,
-            Self::SessionChooser | Self::HistoryChooser | Self::Palette | Self::PromptChooser
+            Self::SessionChooser
+                | Self::HistoryChooser
+                | Self::Palette
+                | Self::PromptChooser
+                | Self::InspectPicker
         )
     }
 

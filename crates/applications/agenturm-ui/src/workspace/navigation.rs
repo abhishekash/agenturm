@@ -1,12 +1,454 @@
 //! Cockpit navigation targets use the same cell bounds as the rendered controls.
 use super::*;
-use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::text::Line;
+use ratatui::widgets::Paragraph;
 use std::io::Write;
 use std::panic::PanicHookInfo;
+
+/// Secondary destinations live behind the primary Inspect control. Their
+/// numeric keys remain independent mappings owned by keymap::NAVIGATION.
+pub(super) const INSPECT_DESTINATIONS: [Destination; 5] = [
+    Destination::Mcp,
+    Destination::Traces,
+    Destination::Host,
+    Destination::Metrics,
+    Destination::Findings,
+];
+
+const INSPECT_DETAILS: [(&str, &str); 5] = [
+    ("MCP", "MCP calls across authorized sources"),
+    ("Traces", "Recorded execution traces"),
+    ("Host", "Current or recorded host evidence"),
+    ("Metrics", "Retained metric instruments"),
+    ("Findings", "Grouped findings and recorded diagnostics"),
+];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum PickerControl {
+    #[default]
+    Search,
+    Destination(Destination),
+    Back,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PickerOutcome {
+    None,
+    Close,
+    Open(Destination),
+    Help,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct InspectPicker {
+    open: bool,
+    query: String,
+    focus: PickerControl,
+    selected: usize,
+}
+
+impl InspectPicker {
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(super) fn open(&mut self) {
+        self.open = true;
+        self.query.clear();
+        self.focus = PickerControl::Search;
+        self.selected = 0;
+    }
+
+    pub(super) fn close(&mut self) {
+        self.open = false;
+        self.query.clear();
+        self.focus = PickerControl::Search;
+        self.selected = 0;
+    }
+
+    fn visible(&self) -> Vec<Destination> {
+        let query = self.query.to_lowercase();
+        let words: Vec<_> = query.split_whitespace().collect();
+        INSPECT_DESTINATIONS
+            .iter()
+            .copied()
+            .filter(|destination| {
+                let (label, detail) = inspect_destination_copy(*destination);
+                let haystack = format!("{label} {detail}").to_lowercase();
+                words.iter().all(|word| {
+                    haystack
+                        .split_whitespace()
+                        .any(|candidate| fuzzy_subsequence(word, candidate))
+                })
+            })
+            .collect()
+    }
+
+    fn controls(&self) -> Vec<PickerControl> {
+        let mut controls = vec![PickerControl::Search];
+        controls.extend(self.visible().into_iter().map(PickerControl::Destination));
+        controls.push(PickerControl::Back);
+        controls
+    }
+
+    fn refresh(&mut self) {
+        let visible = self.visible();
+        self.selected = self.selected.min(visible.len().saturating_sub(1));
+        if let PickerControl::Destination(destination) = self.focus
+            && !visible.contains(&destination)
+        {
+            self.focus = PickerControl::Search;
+        }
+        if self.focus == PickerControl::Search {
+            // Search has no highlighted destination row, so Enter always
+            // activates the first visible match rather than a remembered row.
+            self.selected = 0;
+        }
+    }
+
+    fn cycle_focus(&mut self, forward: bool) {
+        let controls = self.controls();
+        if controls.is_empty() {
+            self.focus = PickerControl::Search;
+            self.selected = 0;
+            return;
+        }
+        let current = controls
+            .iter()
+            .position(|control| *control == self.focus)
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % controls.len()
+        } else {
+            (current + controls.len() - 1) % controls.len()
+        };
+        self.focus = controls[next];
+        match self.focus {
+            PickerControl::Destination(destination) => {
+                if let Some(position) = self.visible().iter().position(|item| *item == destination)
+                {
+                    self.selected = position;
+                }
+            }
+            PickerControl::Search => {
+                self.selected = 0;
+            }
+            PickerControl::Back => {}
+        }
+    }
+
+    fn move_focus(&mut self, down: bool) {
+        let visible = self.visible();
+        if visible.is_empty() {
+            return;
+        }
+        let current = match self.focus {
+            PickerControl::Destination(destination) => {
+                visible.iter().position(|item| *item == destination)
+            }
+            PickerControl::Search | PickerControl::Back => None,
+        };
+        let next = match (current, down) {
+            (Some(index), true) => (index + 1) % visible.len(),
+            (Some(index), false) => (index + visible.len() - 1) % visible.len(),
+            (None, true) => 0,
+            (None, false) => visible.len() - 1,
+        };
+        self.selected = next;
+        self.focus = PickerControl::Destination(visible[next]);
+    }
+
+    fn activate(&mut self) -> PickerOutcome {
+        let destination = match self.focus {
+            PickerControl::Back => {
+                self.close();
+                return PickerOutcome::Close;
+            }
+            PickerControl::Destination(destination) => Some(destination),
+            PickerControl::Search => {
+                let visible = self.visible();
+                visible
+                    .get(self.selected.min(visible.len().saturating_sub(1)))
+                    .copied()
+            }
+        };
+        match destination {
+            Some(destination) => {
+                self.close();
+                PickerOutcome::Open(destination)
+            }
+            None => PickerOutcome::None,
+        }
+    }
+
+    fn push_text(&mut self, ch: char) {
+        if self.query.len() + ch.len_utf8() > 128 {
+            return;
+        }
+        self.query.push(ch);
+        self.focus = PickerControl::Search;
+        self.selected = 0;
+        self.refresh();
+    }
+
+    fn backspace(&mut self) {
+        if self.query.pop().is_some() {
+            self.focus = PickerControl::Search;
+            self.selected = 0;
+            self.refresh();
+        }
+    }
+
+    /// Consumes every key while open. Typing is always search text, including
+    /// digits, `q`, `?`, `:`, and action letters.
+    pub(super) fn key(&mut self, key: KeyEvent) -> PickerOutcome {
+        if !self.open {
+            return PickerOutcome::None;
+        }
+        if key.code == KeyCode::BackTab
+            || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
+        {
+            self.cycle_focus(false);
+            return PickerOutcome::None;
+        }
+        let code = keymap::plain(key).unwrap_or(KeyCode::Null);
+        match code {
+            KeyCode::Esc => {
+                self.close();
+                PickerOutcome::Close
+            }
+            KeyCode::F(1) => PickerOutcome::Help,
+            KeyCode::Tab => {
+                self.cycle_focus(true);
+                PickerOutcome::None
+            }
+            KeyCode::BackTab => {
+                self.cycle_focus(false);
+                PickerOutcome::None
+            }
+            KeyCode::Down => {
+                self.move_focus(true);
+                PickerOutcome::None
+            }
+            KeyCode::Up => {
+                self.move_focus(false);
+                PickerOutcome::None
+            }
+            KeyCode::Enter => self.activate(),
+            KeyCode::Backspace => {
+                self.backspace();
+                PickerOutcome::None
+            }
+            _ => {
+                if let Some(ch) = keymap::text_key(key) {
+                    self.push_text(ch);
+                }
+                PickerOutcome::None
+            }
+        }
+    }
+
+    pub(super) fn click(&mut self, control: PickerControl) -> PickerOutcome {
+        if !self.open {
+            return PickerOutcome::None;
+        }
+        match control {
+            PickerControl::Search => {
+                self.focus = PickerControl::Search;
+                self.selected = 0;
+                PickerOutcome::None
+            }
+            PickerControl::Back => {
+                self.close();
+                PickerOutcome::Close
+            }
+            PickerControl::Destination(destination) => {
+                let visible = self.visible();
+                if let Some(position) = visible.iter().position(|item| *item == destination) {
+                    self.focus = PickerControl::Destination(destination);
+                    self.selected = position;
+                    self.close();
+                    PickerOutcome::Open(destination)
+                } else {
+                    PickerOutcome::None
+                }
+            }
+        }
+    }
+
+    pub(super) fn draw(&mut self, frame: &mut Frame, pointer: &mut Pointer) {
+        if !self.open {
+            return;
+        }
+        let area = frame.area();
+        let width = area.width.saturating_sub(2).min(76);
+        let height = area.height.saturating_sub(2).min(13);
+        if width < 24 || height < 8 {
+            theme::resize_notice(frame, "26×10 for inspect");
+            return;
+        }
+        let popup = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        );
+        crate::components::open_overlay(frame, area, popup);
+        let block = crate::components::dialog(" Inspect ", popup.width);
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        let [search, count, list, back, hint] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+
+        let search_focused = self.focus == PickerControl::Search;
+        let search_label = if search_focused {
+            "› Search"
+        } else {
+            "  Search"
+        };
+        crate::components::draw_field(
+            frame,
+            search,
+            search_label,
+            &self.query,
+            "type to filter destinations…",
+            search_focused,
+        );
+        pointer.add(search, Target::InspectPicker(PickerControl::Search));
+
+        let visible = self.visible();
+        let count_text = format!(
+            " {} destinations · {} visible",
+            INSPECT_DESTINATIONS.len(),
+            visible.len()
+        );
+        frame.render_widget(Paragraph::new(count_text).style(theme::muted()), count);
+
+        if visible.is_empty() {
+            frame.render_widget(
+                Paragraph::new("  No matching destination · Backspace or Esc")
+                    .style(theme::muted()),
+                Rect::new(list.x, list.y, list.width, 1),
+            );
+        } else {
+            for (y, destination) in (list.y..).zip(visible.iter()) {
+                if y >= list.bottom() {
+                    break;
+                }
+                let focused = self.focus == PickerControl::Destination(*destination);
+                let (label, detail) = inspect_destination_copy(*destination);
+                let marker = if focused { "› " } else { "  " };
+                let row_style = if focused {
+                    selection_style()
+                } else {
+                    surface(theme::palette().surface)
+                };
+                let marker_style = if focused {
+                    selection_style()
+                } else {
+                    theme::muted()
+                };
+                let label_style = if focused {
+                    selection_style()
+                } else {
+                    theme::foreground(theme::palette().text)
+                };
+                let detail_style = if focused {
+                    selection_style()
+                } else {
+                    theme::muted()
+                };
+                let line = Line::from(vec![
+                    Span::styled(marker, marker_style),
+                    Span::styled(label, label_style),
+                    Span::styled(format!("  {detail}"), detail_style),
+                ]);
+                let row = Rect::new(list.x, y, list.width, 1);
+                frame.render_widget(Paragraph::new(line).style(row_style), row);
+                pointer.add(
+                    row,
+                    Target::InspectPicker(PickerControl::Destination(*destination)),
+                );
+            }
+        }
+
+        let back_focused = self.focus == PickerControl::Back;
+        let back_style = if back_focused {
+            selection_style()
+        } else {
+            theme::foreground(theme::palette().text)
+        };
+        let back_line = Line::from(vec![
+            Span::styled(
+                if back_focused { "› " } else { "  " },
+                if back_focused {
+                    selection_style()
+                } else {
+                    theme::muted()
+                },
+            ),
+            Span::styled("Back", back_style),
+            Span::styled(
+                "  Esc returns to the exact origin",
+                if back_focused {
+                    selection_style()
+                } else {
+                    theme::muted()
+                },
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(back_line).style(if back_focused {
+                selection_style()
+            } else {
+                surface(theme::palette().surface)
+            }),
+            back,
+        );
+        pointer.add(back, Target::InspectPicker(PickerControl::Back));
+
+        let hints = if hint.width >= 66 {
+            "type to filter · Tab/Shift+Tab focus · ↑↓ move · Enter open · Esc back"
+        } else {
+            "Tab focus · Enter open · Esc back"
+        };
+        frame.render_widget(Paragraph::new(hints).centered().style(theme::muted()), hint);
+    }
+}
+
+fn inspect_destination_copy(destination: Destination) -> (&'static str, &'static str) {
+    match INSPECT_DESTINATIONS
+        .iter()
+        .position(|candidate| *candidate == destination)
+    {
+        Some(index) => INSPECT_DETAILS[index],
+        None => ("", ""),
+    }
+}
+
+fn fuzzy_subsequence(query: &str, candidate: &str) -> bool {
+    let mut chars = candidate.chars();
+    query
+        .chars()
+        .all(|wanted| chars.any(|actual| actual == wanted))
+}
+
+fn inspect_destination(destination: Destination) -> bool {
+    INSPECT_DESTINATIONS.contains(&destination)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Target {
     View(Destination),
+    Inspect,
+    InspectPicker(PickerControl),
     Section(inspector::Tab),
     Pane(usize),
     Filter(Filter),
@@ -67,23 +509,24 @@ pub(super) fn view_bar(
     let prefix = " ";
     let mut x = area.x + prefix.len() as u16;
     let mut spans = vec![Span::styled(prefix, theme::muted())];
-    for ((key, destination, label), (short, tiny)) in keymap::NAVIGATION.iter().zip([
-        ("Agents", "Agts"),
-        ("Work log", "Log"),
-        ("MCP", "MCP"),
-        ("Traces", "Tr"),
-        ("Host", "H"),
-        ("Metrics", "M"),
-        ("Find", "F"),
-    ]) {
-        let label = if full {
-            label
-        } else if compact {
-            short
-        } else {
-            tiny
-        };
-        let text = if *destination == Destination::Activity && pointer.backfilling {
+    let primary = [
+        (
+            keymap::NAVIGATION[0].0,
+            "Agents",
+            "Agts",
+            Some(Destination::Agents),
+        ),
+        (
+            keymap::NAVIGATION[1].0,
+            "Work log",
+            "Log",
+            Some(Destination::Activity),
+        ),
+        (keymap::INSPECT_PICKER_KEY, "Inspect", "Insp", None),
+    ];
+    for (key, label, tiny, destination) in primary {
+        let label = if compact { label } else { tiny };
+        let text = if destination == Some(Destination::Activity) && pointer.backfilling {
             if full {
                 "2 Work log · Backfilling".to_owned()
             } else {
@@ -92,8 +535,15 @@ pub(super) fn view_bar(
         } else {
             format!("{key} {label}")
         };
-        let span = crate::components::tab(text, *destination == selected);
-        pointer.span(area, x, &span, Target::View(*destination));
+        let active = match destination {
+            Some(destination) => destination == selected,
+            None => inspect_destination(selected),
+        };
+        let span = crate::components::tab(text, active);
+        match destination {
+            Some(destination) => pointer.span(area, x, &span, Target::View(destination)),
+            None => pointer.span(area, x, &span, Target::Inspect),
+        }
         x += span.width() as u16 + if full { 2 } else { 1 };
         spans.push(span);
         spans.push(Span::raw(if full { "  " } else { " " }));
@@ -147,11 +597,12 @@ impl Workspace {
             return false;
         }
         let position = ratatui::layout::Position::new(event.column, event.row);
-        // Prompt content has its own rendered row/reader bounds. Modal help
-        // and palettes must not click through to those underlying regions.
+        // Prompt content has its own rendered row/reader bounds. Modal help,
+        // palettes and the Inspect picker must not click through.
         if self.prompt.is_none()
             && !self.help.is_open()
             && !self.palette.is_open()
+            && !self.inspect_picker.is_open()
             && let Some(nav) = &mut self.prompt_nav
             && let Some(code) = nav.mouse(event)
         {
@@ -184,6 +635,14 @@ impl Workspace {
                 }
                 match target {
                     Target::View(destination) => self.switch_view(sender, destination),
+                    Target::Inspect => self.open_inspect_picker(),
+                    Target::InspectPicker(control) => match self.inspect_picker.click(control) {
+                        PickerOutcome::None | PickerOutcome::Close => {}
+                        PickerOutcome::Open(destination) => {
+                            self.switch_view(sender, destination);
+                        }
+                        PickerOutcome::Help => self.open_help(),
+                    },
                     Target::Section(tab) => self.select_inspector_tab(sender, tab),
                     Target::Pane(index) => {
                         if let Some(view) = self.history.last_mut()
