@@ -272,7 +272,9 @@ public final class LoopbackHTTPTransport: StatusTransport {
                 }
             } else if count == 0 {
                 if isCancelled() { throw HTTPTransportError.cancelled }
-                throw HTTPTransportError.invalidResponse
+                throw received.isEmpty
+                    ? HTTPTransportError.connectionFailed
+                    : HTTPTransportError.invalidResponse
             } else if errno == EINTR {
                 continue
             } else if errno == EAGAIN || errno == EWOULDBLOCK {

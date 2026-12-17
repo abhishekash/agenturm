@@ -1,7 +1,7 @@
 import Foundation
 @testable import AgenturmStatusCore
 
-let testToken = String(repeating: "1", count: 64)
+let testToken = String(repeating: "0123456789abcdef", count: 4)
 let testIdentity = String(repeating: "a", count: 32)
 let testIncarnation = String(repeating: "b", count: 32)
 let testBinding = testIdentity + ":" + testIncarnation
