@@ -36,6 +36,8 @@ mod review_visibility;
 mod roster_filter_tests;
 mod terminal;
 mod terminal_signal;
+#[cfg(test)]
+mod v2_fixture;
 mod view_io;
 
 use command_center::{HomeRow, HomeSections};
