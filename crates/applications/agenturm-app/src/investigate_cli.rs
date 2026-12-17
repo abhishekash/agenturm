@@ -25,7 +25,7 @@ const MAX_QUERY_BYTES: usize = 4_096;
 const MAX_TOKEN_BYTES: usize = 4_096;
 const MAX_ID_BYTES: usize = 256;
 const MAX_PAGE: usize = 100;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const COCKPIT_PAGE_LIMIT: usize = 30;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -132,7 +132,6 @@ fn validate_query(kind: EvidenceKind, query: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn pinned_snapshot(
     selected: Option<ReadSnapshot>,
     before: Option<&ObservationPosition>,
@@ -309,24 +308,27 @@ pub fn execute_investigation(
     output: impl Write,
 ) -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    {
-        if let Action::Legacy(options) = &options.action {
-            return crate::remote_history::legacy_investigation::execute(options, output);
-        }
-        linux::execute_local(options, output)
+    if let Action::Legacy(options) = &options.action {
+        return crate::remote_history::legacy_investigation::execute(options, output);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        native::execute_local(options, output)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (options, output);
-        Err("Native source investigations require Linux".into())
+        Err("Native source investigations require Linux or macOS".into())
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(super) use linux::{cockpit, execute_broker};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) use native::cockpit;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) use native::execute_broker;
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod native {
     pub(crate) mod cockpit;
 
     use super::*;
@@ -641,6 +643,7 @@ mod linux {
             }
             Action::Search(search) => search_page(search, &authority, history, &mut output),
             Action::Source(reference) => source(reference, &authority, history, &mut output),
+            #[cfg(target_os = "linux")]
             Action::Legacy(_) => Err("Python investigation needs an explicit receiver".into()),
         }
     }

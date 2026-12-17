@@ -1,35 +1,37 @@
-//! Explicit Linux storage-service endpoints.
+//! Explicit Linux and macOS storage-service endpoints.
 //!
 //! Default mode serves only the v1 protocol probe with an empty private data
 //! root. An explicit experimental mode admits v2 lifecycle requests only to
 //! marked disposable databases. The separate opt-in native endpoint admits
-//! Rust history for configured sources.
+//! Rust history for configured sources. Linux verifies peers with kernel
+//! `SO_PEERCRED`; macOS uses `getpeereid` UID/GID credentials and permits
+//! same-user local brokers, denying any peer the kernel cannot verify.
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native_admin;
 pub mod native_admission;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native_content;
 pub mod native_read;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native_store;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod reader_history;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native_admin::{AdminFailure, BackupReceipt, GrantBinding, GrantStatus};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native_content::{PrivateEvidenceFailure, PrivateEvidenceKind, PrivateEvidenceSelection};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native_store::{
     NativeClientError, NativeSelection, NativeStore, ProjectedHistoryScope, logical_read_identity,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use reader_history::{ReaderHistoryReply, ReaderHistoryRequest};
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix {
     use crate::native_admin::Role;
     use crate::native_content::{Disclosure, PrivateConfig};
     use crate::native_store::{self, NativeOperation};
@@ -552,7 +554,13 @@ mod linux {
             (Role::Maintenance, roles.maintenance),
         ] {
             if let Some(identity) = identity {
-                if config.native_sources.is_empty() || !users.insert(identity.uid) {
+                let duplicate_uid = !users.insert(identity.uid);
+                // Linux requires distinct accounts per role. A per-user local
+                // macOS broker may explicitly grant several roles to the same
+                // kernel-verified UID; operation permissions still apply to
+                // the union of the roles configured for that identity.
+                if config.native_sources.is_empty() || (duplicate_uid && !cfg!(target_os = "macos"))
+                {
                     return Err(denied("native roles require distinct client UIDs"));
                 }
                 let policy = PeerPolicy::for_current_service(identity.uid, identity.gid)
@@ -766,14 +774,15 @@ mod linux {
             instance.verify()?;
             socket.verify()?;
             if let Some(store) = native_store.as_mut() {
-                if let Ok((role, request, identity)) =
-                    native::read_authorized_native_message::<NativeOperation, Role>(
+                if let Ok((roles, request, identity)) =
+                    native::read_authorized_native_message_roles::<NativeOperation, Role>(
                         &mut stream,
                         &policies,
                         &config.receiver_id,
                         NativeOperation::delivers_private,
                     )
                 {
+                    let role = roles.into_iter().fold(Role::none(), Role::union);
                     data.verify()?;
                     instance.verify()?;
                     socket.verify()?;
@@ -865,27 +874,53 @@ mod linux {
     }
 
     #[cfg(test)]
+    pub(crate) mod test_support {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::DirBuilderExt;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        /// Create a unique, owner-only canonical test root. The atomic sequence
+        /// plus PID plus nanosecond suffix avoids collisions from macOS's coarse
+        /// wall clock and create_new fails rather than reusing an existing dir.
+        pub(crate) fn temp_root(tag: &str) -> PathBuf {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let base = std::env::temp_dir();
+            loop {
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+                let root = base.join(format!(
+                    "agenturm-d30b-{tag}-{}-{:09}-{sequence}",
+                    std::process::id(),
+                    nonce % 1_000_000_000
+                ));
+                match std::fs::DirBuilder::new().mode(0o700).create(&root) {
+                    Ok(()) => {
+                        return std::fs::canonicalize(&root).unwrap();
+                    }
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("create test temp root {}: {error}", root.display()),
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     mod tests {
         use super::*;
         use std::os::unix::fs::symlink;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
         #[test]
         fn offline_restore_accepts_only_private_detached_backup_into_fresh_root() {
             const BACKUP: &str =
                 "history-0123456789abcdef0123456789abcdef-00000001-0000000000000001.sqlite";
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let root = std::env::temp_dir().join(format!(
-                "agenturm-offline-restore-{}-{nonce}",
-                std::process::id()
-            ));
+            let root = crate::unix::test_support::temp_root("offline-restore");
             let data_path = root.join("data");
             let transport_path = root.join("transport");
             let backup_path = root.join("backup");
-            fs::create_dir(&root).unwrap();
             for path in [&root, &data_path, &transport_path, &backup_path] {
                 if path != &root {
                     fs::create_dir(path).unwrap();
@@ -928,15 +963,7 @@ mod linux {
 
         #[test]
         fn direct_root_rejects_symlink_and_parent_swap_risk() {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let base = std::env::temp_dir().join(format!(
-                "agenturm-service-root-{}-{nonce}",
-                std::process::id()
-            ));
-            fs::create_dir(&base).unwrap();
+            let base = crate::unix::test_support::temp_root("service-root");
             fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
             let real = base.join("real");
             fs::create_dir(&real).unwrap();
@@ -952,15 +979,7 @@ mod linux {
 
         #[test]
         fn scratch_root_accepts_only_pinned_private_files() {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let base = std::env::temp_dir().join(format!(
-                "agenturm-service-scratch-{}-{nonce}",
-                std::process::id()
-            ));
-            fs::create_dir(&base).unwrap();
+            let base = crate::unix::test_support::temp_root("service-scratch");
             fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
             let scratch = base.join(SCRATCH_NAME);
             fs::write(&scratch, b"disposable fixture").unwrap();
@@ -982,15 +1001,7 @@ mod linux {
 
         #[test]
         fn real_clone_root_rejects_same_bytes_at_replaced_inode() {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let root = std::env::temp_dir().join(format!(
-                "agenturm-real-clone-root-{}-{nonce}",
-                std::process::id()
-            ));
-            fs::create_dir(&root).unwrap();
+            let root = crate::unix::test_support::temp_root("real-clone-root");
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
             let clone = root.join(CLONE_NAME);
             fs::write(&clone, b"detached candidate").unwrap();
@@ -1009,5 +1020,5 @@ mod linux {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub use linux::{ClientIdentity, NativeRolesConfig, ServiceConfig, run};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use unix::{ClientIdentity, NativeRolesConfig, ServiceConfig, run};

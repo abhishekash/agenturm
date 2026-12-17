@@ -171,7 +171,7 @@ impl PrivateConfig {
         if !direct_path(&self.path) || fs::canonicalize(&self.path)? != self.path {
             return Err(invalid());
         }
-        crate::linux::secure_ancestors(&self.path)?;
+        crate::unix::secure_ancestors(&self.path)?;
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -261,7 +261,10 @@ impl PrivateConfig {
         // Reuse the runtime's bounded SHA verifier on the opened inode. The
         // configured artifact path itself remains part of the source binding.
         if verified.borrow().as_ref() != Some(&proof) {
+            #[cfg(target_os = "linux")]
             let pinned = PathBuf::from(format!("/proc/self/fd/{}", artifact.as_raw_fd()));
+            #[cfg(target_os = "macos")]
+            let pinned = PathBuf::from(format!("/dev/fd/{}", artifact.as_raw_fd()));
             agenturm_runtime::verify_artifact_sha256(&pinned, hash).map_err(|_| unavailable())?;
         }
         let named = fs::symlink_metadata(&source.adapter).map_err(|_| unavailable())?;
@@ -677,10 +680,10 @@ mod tests {
     };
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::Duration;
 
     const HEADER: &str = "{\"type\":\"session\",\"id\":\"proof-session\"}\n";
     const BODY: &str = "{\"type\":\"message\",\"id\":\"user-one\",\"timestamp\":\"1970-01-01T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":\"review note fixture\"}}\n";
@@ -700,15 +703,7 @@ mod tests {
         }
 
         fn with_seed_backup(backup: Option<&str>) -> Self {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let root = std::env::temp_dir().join(format!(
-                "agenturm-private-broker-{}-{now}",
-                std::process::id()
-            ));
-            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let root = crate::unix::test_support::temp_root("private-broker");
             let source = root.join("native.jsonl");
             let source_bytes = format!("{HEADER}{BODY}");
             fs::write(&source, &source_bytes).unwrap();

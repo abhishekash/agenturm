@@ -137,8 +137,9 @@ pub(super) fn parse(args: &[String], broker: bool) -> Result<InvestigationOption
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl FailureSearch {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn for_cockpit(request: &agenturm_ui::InvestigationRead) -> Result<Self, String> {
         let owner = request.owner.as_ref();
         let source_id = owner
@@ -174,7 +175,7 @@ impl FailureSearch {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) struct FailureCandidate<'a> {
     pub row: &'a agenturm_kernel::Observation,
     kind: Kind,
@@ -183,8 +184,9 @@ pub(super) struct FailureCandidate<'a> {
     pub snapshot_id: ReadSnapshot,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl FailureCandidate<'_> {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn label(&self) -> &'static str {
         match (self.kind, self.result) {
             (Kind::Lifecycle, "interrupted") => "Lifecycle interrupted",
@@ -208,7 +210,7 @@ impl FailureCandidate<'_> {
         {
             return None;
         }
-        let mut reference = super::linux::candidate(
+        let mut reference = super::native::candidate(
             self.row,
             super::EvidenceKind::Command,
             history_binding,
@@ -224,12 +226,12 @@ impl FailureCandidate<'_> {
     ) -> Result<Option<String>, String> {
         self.reference(history_binding)
             .as_ref()
-            .map(super::linux::encoded)
+            .map(super::native::encoded)
             .transpose()
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) struct Coverage {
     pub snapshot_id: ReadSnapshot,
     pub inspected: usize,
@@ -237,14 +239,14 @@ pub(super) struct Coverage {
     pub next_cursor: Option<String>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn scan(
     search: &FailureSearch,
     history: &dyn agenturm_kernel::ObservationStore,
     history_binding: &str,
     mut visit: impl FnMut(FailureCandidate<'_>) -> Result<(), String>,
 ) -> Result<Coverage, String> {
-    use super::linux::{encoded, hash, position};
+    use super::native::{encoded, hash, position};
     use agenturm_kernel::{ObservationKind, ObservationQuery, TraceStatus};
 
     let binding = hash((
@@ -349,14 +351,14 @@ pub(super) fn scan(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn emit_page(
     search: &FailureSearch,
     history: &dyn agenturm_kernel::ObservationStore,
     history_binding: &str,
     output: &mut dyn std::io::Write,
 ) -> Result<(), String> {
-    use super::linux::{emit, position};
+    use super::native::{emit, position};
     use agenturm_kernel::ObservationKind;
     use serde_json::json;
 
@@ -397,7 +399,7 @@ pub(super) fn emit_page(
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn reported_tool_failure(row: &agenturm_kernel::Observation) -> bool {
     matches!(&row.kind, agenturm_kernel::ObservationKind::Tool { result, .. } if matches!(result.as_str(), "failed" | "denied"))
 }

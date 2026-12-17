@@ -224,7 +224,7 @@ fn tasks_share_the_cockpit_ledger_and_validate_exact_history_links() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn source_backed_task_drafts_bind_exact_local_prompts_and_keep_authored_state() {
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -545,6 +545,145 @@ fn source_backed_task_drafts_bind_exact_local_prompts_and_keep_authored_state() 
     assert_failure(approve(unbound_path, &restored_db));
     assert_eq!(self::json(&restored_db, &reveal_args)["excerpt"], content);
     assert_eq!(self::json(&restored_db, &["continuity", &id]), metadata);
+}
+
+#[test]
+fn saved_task_title_project_and_worker_owner_survive_restart_without_git() {
+    let scratch = Scratch::new();
+    let history_dir = scratch.0.join("saved history");
+    let project_dir = scratch.0.join("saved project");
+    std::fs::create_dir_all(&history_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let db = history_dir.join("history.sqlite");
+    let project = project_dir.to_str().unwrap();
+    drop(Store::open(&db).unwrap());
+    assert!(!project_dir.join(".git").exists());
+
+    let created = json(
+        &db,
+        &[
+            "create",
+            "--title",
+            "Synthetic restart task",
+            "--notes",
+            "Persist title and project without Git",
+            "--workspace",
+            project,
+        ],
+    );
+    let id = created["id"].as_u64().unwrap().to_string();
+    assert_eq!(created["title"], "Synthetic restart task");
+    assert_eq!(created["workspace_directory"], project);
+    assert!(created["anchor"].is_null());
+    assert_eq!(created["revision"], 1);
+
+    // Every CLI invocation is a separate process and reopens the saved
+    // history/project directories without touching a Git repository.
+    let reopened = json(&db, &["show", &id]);
+    assert_eq!(reopened["task"]["title"], "Synthetic restart task");
+    assert_eq!(reopened["task"]["workspace_directory"], project);
+    assert_eq!(reopened["task"]["completed"], false);
+    assert!(reopened["git_snapshot"].is_null());
+
+    let completed = json(&db, &["complete", &id, "--expected-revision", "1"]);
+    assert_eq!(completed["completed"], true);
+    assert_eq!(completed["revision"], 2);
+    assert_eq!(json(&db, &["show", &id])["task"]["completed"], true);
+    let reopened_task = json(&db, &["reopen", &id, "--expected-revision", "2"]);
+    assert_eq!(reopened_task["completed"], false);
+    assert_eq!(reopened_task["revision"], 3);
+    let resolved = json(&db, &["complete", &id, "--expected-revision", "3"]);
+    assert_eq!(resolved["completed"], true);
+    assert_eq!(resolved["revision"], 4);
+    let updated = json(
+        &db,
+        &[
+            "update",
+            &id,
+            "--title",
+            "Resolved restart task",
+            "--workspace",
+            project,
+            "--expected-revision",
+            "4",
+        ],
+    );
+    assert_eq!(updated["revision"], 5);
+    let persisted = json(&db, &["show", &id]);
+    assert_eq!(persisted["task"]["title"], "Resolved restart task");
+    assert_eq!(persisted["task"]["workspace_directory"], project);
+    assert_eq!(persisted["task"]["completed"], true);
+    assert!(persisted["git_snapshot"].is_null());
+
+    // A parent-anchored worker task stays on its exact worker owner and is
+    // not projected as the session's task title for a child worker.
+    let mut writer = Store::open(&db).unwrap();
+    let worker = seed(&mut writer, "harness.codex");
+    // seed records one worker turn; a child worker observation shares the session.
+    let mut child_identity = ObservationIdentity::session(&worker.session_id);
+    child_identity.worker_id = Some("child".into());
+    child_identity.turn_id = Some("child-turn".into());
+    ObservationStore::commit(
+        &mut writer,
+        "harness.codex",
+        Some("first"),
+        "second",
+        &[Observation {
+            harness_id: ExtensionId::parse("harness.codex").unwrap(),
+            event_id: "child-start".into(),
+            revision: 0,
+            identity: child_identity,
+            observed_at_unix_ns: 2,
+            kind: ObservationKind::Lifecycle {
+                state: "running".into(),
+                reason_code: None,
+            },
+        }],
+    )
+    .unwrap();
+    drop(writer);
+    let worker_task = json(
+        &db,
+        &[
+            "add",
+            "--title",
+            "Exact worker task",
+            "--workspace",
+            project,
+        ],
+    );
+    let worker_task_id = worker_task["id"].as_u64().unwrap().to_string();
+    let linked = json(
+        &db,
+        &[
+            "link",
+            &worker_task_id,
+            "--source-id",
+            "harness.codex",
+            "--session-id",
+            &worker.session_id,
+            "--turn-id",
+            "turn",
+            "--worker-id",
+            "worker",
+        ],
+    );
+    assert_eq!(linked["changed"], true);
+    assert_eq!(linked["anchor"]["worker_id"], "worker");
+    assert_eq!(linked["anchor"]["turn_id"], "turn");
+    let ledger = WorkspaceLedger::open(&db).unwrap();
+    let history = Store::open_read_only(&db).unwrap();
+    let visible_titles = ledger.session_task_titles(Some(&history)).unwrap();
+    assert!(
+        visible_titles
+            .iter()
+            .all(|(_, _, title)| title != "Exact worker task"),
+        "an exact worker task must not become a session/child title"
+    );
+    assert_eq!(
+        json(&db, &["show", &worker_task_id])["task"]["workspace_directory"],
+        project
+    );
 }
 
 #[test]

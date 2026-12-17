@@ -14,7 +14,7 @@ agenturm-store = { path = "../agenturm-store" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 agenturm-content = { path = "../../plugins/host/agenturm-content" }
 agenturm-runtime = { path = "../../plugins/host/agenturm-runtime" }
 serde_json = "1.0"

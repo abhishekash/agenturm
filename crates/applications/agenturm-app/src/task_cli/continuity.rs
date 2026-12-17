@@ -11,14 +11,13 @@ pub(super) mod legacy;
 mod review;
 pub(super) use review::ReviewFile;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::content_preview::PromptSelection;
 
 const FORMAT: &str = "agenturm-rust-task-draft/1";
 const MAX_DRAFT_BYTES: u64 = 64 * 1024;
 
 pub(crate) trait TaskPromptVerifier {
-    #[cfg(target_os = "linux")]
     fn with_prompt(
         &self,
         source: &ExtensionId,
@@ -27,7 +26,7 @@ pub(crate) trait TaskPromptVerifier {
     ) -> Result<(), String>;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl TaskPromptVerifier for agenturm_storage_service::NativeStore {
     fn with_prompt(
         &self,
@@ -413,12 +412,12 @@ fn with_source<T>(
     source: &ExactSource,
     use_source: impl FnOnce(TaskSourceProof, &str) -> TaskResult<T>,
 ) -> TaskResult<T> {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (access, config, source, use_source);
-        Err("Source-backed tasks are available on Linux".into())
+        Err("Source-backed tasks are available on Linux and macOS".into())
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use crate::content_preview::with_verified_prompt;
         let selected = &source.anchor;

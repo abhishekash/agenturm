@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() {
     if let Err(error) = start() {
         eprintln!("Agenturm storage service unavailable: {error}");
@@ -6,7 +6,7 @@ fn main() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn start() -> std::io::Result<()> {
     use agenturm_storage_service::{ClientIdentity, NativeRolesConfig, ServiceConfig, run};
     use std::collections::{BTreeSet, HashMap};
@@ -132,8 +132,8 @@ fn start() -> std::io::Result<()> {
     run(&config)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn main() {
-    eprintln!("Agenturm storage service requires Linux peer credentials");
+    eprintln!("Agenturm storage service requires Linux or macOS kernel peer credentials");
     std::process::exit(1);
 }

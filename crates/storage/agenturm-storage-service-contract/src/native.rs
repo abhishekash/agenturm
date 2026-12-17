@@ -128,23 +128,27 @@ pub fn read_authorized_role_request<T: DeserializeOwned, Role: Copy>(
     read_authorized_native_message(stream, policies, expected_receiver_id, |_| false)
 }
 
-/// Delimited first message shared by ordinary requests and private delivery.
-/// Only the server's recognized delivery operation may leave the peer write
-/// side open. Ordinary requests retain their strict one-frame rule.
-pub fn read_authorized_native_message<T: DeserializeOwned, Role: Copy>(
-    stream: &mut UnixStream,
+fn matched_native_roles<Role: Copy>(
+    stream: &UnixStream,
     policies: &[(Role, PeerPolicy)],
+) -> Result<Vec<Role>> {
+    let peer = kernel_peer(stream)?;
+    let roles: Vec<_> = policies
+        .iter()
+        .filter_map(|(role, policy)| policy.authorize(peer).ok().map(|_| *role))
+        .collect();
+    if roles.is_empty() {
+        return Err(ContractError::Denied("peer has no configured native role"));
+    }
+    Ok(roles)
+}
+
+fn read_native_message<T: DeserializeOwned, Role: Copy>(
+    stream: &mut UnixStream,
+    roles: Vec<Role>,
     expected_receiver_id: &str,
     is_delivery: impl FnOnce(&T) -> bool,
-) -> Result<(Role, T, ReplyIdentity)> {
-    let peer = kernel_peer(stream)?;
-    let mut allowed = policies
-        .iter()
-        .filter_map(|(role, policy)| policy.authorize(peer).ok().map(|_| *role));
-    let role = allowed
-        .next()
-        .filter(|_| allowed.next().is_none())
-        .ok_or(ContractError::Denied("peer has no unique native role"))?;
+) -> Result<(Vec<Role>, T, ReplyIdentity)> {
     let mut reader = DeadlineIo::new(stream, IO_TIMEOUT);
     let frame = read_sized_frame(&mut reader, MAX_FRAME_BYTES)?;
     let request: Request<T> = decode(&frame)?;
@@ -164,7 +168,40 @@ pub fn read_authorized_native_message<T: DeserializeOwned, Role: Copy>(
         require_frame_eof(&mut reader)?;
     }
     let identity = ReplyIdentity::new(&request, &frame);
-    Ok((role, request.operation, identity))
+    Ok((roles, request.operation, identity))
+}
+
+/// Delimited first message shared by ordinary requests and private delivery.
+/// Only the server's recognized delivery operation may leave the peer write
+/// side open. Ordinary requests retain their strict one-frame rule.
+pub fn read_authorized_native_message<T: DeserializeOwned, Role: Copy>(
+    stream: &mut UnixStream,
+    policies: &[(Role, PeerPolicy)],
+    expected_receiver_id: &str,
+    is_delivery: impl FnOnce(&T) -> bool,
+) -> Result<(Role, T, ReplyIdentity)> {
+    let roles = matched_native_roles(stream, policies)?;
+    if roles.len() != 1 {
+        return Err(ContractError::Denied("peer has no unique native role"));
+    }
+    let (mut roles, operation, identity) =
+        read_native_message(stream, roles, expected_receiver_id, is_delivery)?;
+    Ok((roles.pop().expect("one role"), operation, identity))
+}
+
+/// Variant for a local Darwin broker where one kernel-verified OS identity may
+/// be configured for several roles. Every returned role matched the same
+/// kernel peer credentials; Linux distinct-account deployments return one.
+/// The server still enforces each role's operation permissions before any
+/// read or write.
+pub fn read_authorized_native_message_roles<T: DeserializeOwned, Role: Copy>(
+    stream: &mut UnixStream,
+    policies: &[(Role, PeerPolicy)],
+    expected_receiver_id: &str,
+    is_delivery: impl FnOnce(&T) -> bool,
+) -> Result<(Vec<Role>, T, ReplyIdentity)> {
+    let roles = matched_native_roles(stream, policies)?;
+    read_native_message(stream, roles, expected_receiver_id, is_delivery)
 }
 
 pub fn send_reply<T: Serialize>(
@@ -273,7 +310,7 @@ fn receive_delivery_ack_with_timeout(
 }
 
 /// Connects without waiting on a full local listener backlog.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn connect(path: &std::path::Path) -> std::io::Result<UnixStream> {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -288,28 +325,49 @@ pub fn connect(path: &std::path::Path) -> std::io::Result<UnixStream> {
             "native service socket path is invalid",
         ));
     }
+    #[cfg(target_os = "macos")]
+    {
+        address.sun_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + name.len() + 1)
+            .try_into()
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "native service socket path is invalid",
+                )
+            })?;
+    }
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (target, byte) in address.sun_path.iter_mut().zip(name) {
         *target = *byte as libc::c_char;
     }
     let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + name.len() + 1;
-    // SAFETY: socket arguments use the Linux Unix stream protocol. The
+    // Darwin has no SOCK_NONBLOCK/SOCK_CLOEXEC socket type flags, so create a
+    // plain stream socket and apply both descriptor flags explicitly.
+    #[cfg(target_os = "linux")]
+    let socket_type = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+    #[cfg(target_os = "macos")]
+    let socket_type = libc::SOCK_STREAM;
+    // SAFETY: socket arguments use the platform Unix stream protocol. The
     // successful descriptor is owned by this call and closed by OwnedFd.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
+    let fd = unsafe { libc::socket(libc::AF_UNIX, socket_type, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: fd is a live socket descriptor and F_SETFD/FD_CLOEXEC take
+        // an integer flag with no pointer arguments.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(true)?;
     // SAFETY: address and length describe the initialized pathname above.
     let status = unsafe {
         libc::connect(
-            fd.as_raw_fd(),
+            stream.as_raw_fd(),
             (&raw const address).cast(),
             length as libc::socklen_t,
         )
@@ -317,7 +375,6 @@ pub fn connect(path: &std::path::Path) -> std::io::Result<UnixStream> {
     if status < 0 {
         return Err(io::Error::last_os_error());
     }
-    let stream = UnixStream::from(fd);
     stream.set_nonblocking(false)?;
     Ok(stream)
 }
@@ -364,7 +421,7 @@ fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     Ok(frame.0)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
@@ -502,6 +559,27 @@ mod tests {
         assert_eq!(role, 1);
         assert_eq!(verified, identity);
         assert_eq!(operation.value, 42);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_configured_same_user_roles_are_all_returned_by_kernel_identity() {
+        let (mut client, mut service) = UnixStream::pair().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        let policy = PeerPolicy::for_current_service(uid, gid).unwrap();
+        let server_policy = ServerPolicy::for_current_client(uid, gid).unwrap();
+        let identity = send_request(&mut client, &request(42), server_policy).unwrap();
+        let (roles, operation, verified) = read_authorized_native_message_roles::<Operation, _>(
+            &mut service,
+            &[(0, policy), (1, policy)],
+            "receiver:native",
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(roles, vec![0, 1]);
+        assert_eq!(operation.value, 42);
+        assert_eq!(verified, identity);
     }
 
     #[test]

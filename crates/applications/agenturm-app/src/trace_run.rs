@@ -24,7 +24,7 @@ const USAGE: &str = concat!(
     "       agenturm run --endpoint http://<loopback-IP:port> --token-file <path> ",
     "-- <program> [args...]",
 );
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const BROKER_USAGE: &str = "agenturm broker run --broker-config <json> --source-id otlp.<id> [--payload-scope <standalone|harness-id>] -- <program> [args...]";
 const SIGNAL_GRACE: Duration = Duration::from_secs(2);
 
@@ -60,7 +60,7 @@ pub(super) fn parse_trace_run(args: &[OsString]) -> Result<TraceRunOptions, Stri
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn parse_broker_run(args: &[OsString]) -> Result<TraceInvocation, String> {
     parse_invocation(args, false, BROKER_USAGE).map(|(invocation, _)| invocation)
 }

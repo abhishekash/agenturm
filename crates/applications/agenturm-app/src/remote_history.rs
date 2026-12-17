@@ -1,6 +1,6 @@
 //! Portable read-only remote history client and Linux broker reader.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod api;
 mod client;
 pub(crate) mod http;
@@ -18,36 +18,36 @@ pub use client::{RemoteHistoryOptions, execute_remote_cockpit};
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 pub(crate) use client::{open_workspace, parse as parse_attach};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::WatchSignalRegistrations;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::trace_receiver::ProducerToken;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use agenturm_storage_service::native_read::ReadFailure;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use agenturm_storage_service::{
     NativeClientError, NativeStore, ReaderHistoryReply, ReaderHistoryRequest, logical_read_identity,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io::BufReader;
 use std::net::SocketAddr;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Instant;
 
 pub(super) const VERSION: u8 = 1;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const SERVER_USAGE: &str = "agenturm broker serve-history --broker-config <json> --listen <loopback-IP:port> --token-file <path> [--include-host]";
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct ReadServerOptions {
     listen: SocketAddr,
@@ -55,7 +55,7 @@ pub(super) struct ReadServerOptions {
     include_host: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -64,7 +64,7 @@ struct Request {
     request: ReaderHistoryRequest,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
@@ -73,7 +73,7 @@ struct Reply {
     result: Result<ReaderHistoryReply, ReadFailure>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn parse_server(args: &[String]) -> Result<ReadServerOptions, String> {
     let mut args = args.to_vec();
     let include_host = if let Some(index) = args.iter().position(|arg| arg == "--include-host") {
@@ -136,7 +136,7 @@ fn loopback_address(value: &str, allow_ephemeral: bool) -> Result<SocketAddr, St
         .ok_or_else(|| "History read transport requires a literal loopback IP and port".to_owned())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn execute_server(
     options: &ReadServerOptions,
     store: NativeStore,
@@ -179,7 +179,7 @@ pub(super) fn execute_server(
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn serve(
     listener: TcpListener,
     stop: &AtomicBool,
@@ -203,7 +203,7 @@ fn serve(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn handle(
     stream: &TcpStream,
     token: &ProducerToken,
@@ -313,7 +313,7 @@ fn handle(
     let _ = http::write(stream, Instant::now() + http::IO_BUDGET, &head, &bytes);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn bound_read(
     frame: Request,
     binding: &str,
@@ -334,26 +334,48 @@ fn bound_read(
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn unique_temp_root(tag: &str) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    loop {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = base.join(format!(
+            "agenturm-d30b-{tag}-{}-{:09}-{}",
+            std::process::id(),
+            nonce % 1_000_000_000,
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::DirBuilder::new().mode(0o700).create(&root) {
+            Ok(()) => return std::fs::canonicalize(&root).unwrap(),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!(
+                "create remote history test root {}: {error}",
+                root.display()
+            ),
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod broker_compatibility_tests {
     use super::*;
     use crate::HistoryReader;
     use agenturm_store::SessionQuery;
     use std::os::unix::fs::PermissionsExt;
 
-    // The portable client protocol and the Linux broker's storage-service
-    // request/reply types must stay on the same v1 wire contract.
+    // The portable client protocol and the broker's storage-service
+    // request/reply types must stay on the same v1 wire contract on Linux and
+    // macOS.
     #[test]
-    fn portable_client_frames_are_accepted_by_the_linux_broker_reader() {
-        let root = std::env::temp_dir().join(format!(
-            "agenturm-broker-wire-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
+    fn portable_client_frames_are_accepted_by_the_broker_reader() {
+        let root = super::unique_temp_root("broker-wire");
         let token_path = root.join("token");
         std::fs::write(&token_path, "1".repeat(64)).unwrap();
         std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -395,9 +417,74 @@ mod broker_compatibility_tests {
         std::fs::remove_file(token_path).unwrap();
         std::fs::remove_dir(root).unwrap();
     }
+
+    #[test]
+    fn authenticated_loopback_server_round_trips_portable_client_and_rejects_wrong_token() {
+        let root = super::unique_temp_root("broker-live");
+        let token_path = root.join("token");
+        std::fs::write(&token_path, "1".repeat(64)).unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let wrong_path = root.join("wrong-token");
+        std::fs::write(&wrong_path, "2".repeat(64)).unwrap();
+        std::fs::set_permissions(&wrong_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let token = ProducerToken::from_file(&token_path).unwrap();
+        let identity = "a".repeat(32);
+        let binding = format!("{identity}:{}", "b".repeat(32));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let server_identity = identity.clone();
+        let server_binding = binding.clone();
+        let server = std::thread::spawn(move || {
+            let read = move |request| match request {
+                ReaderHistoryRequest::Identity => {
+                    Ok(ReaderHistoryReply::Identity(server_identity.clone()))
+                }
+                ReaderHistoryRequest::Sessions { .. } => {
+                    Ok(ReaderHistoryReply::Sessions(Default::default()))
+                }
+                _ => Err(ReadFailure::InvalidRequest),
+            };
+            serve(listener, &thread_stop, &token, &server_binding, false, read).unwrap();
+        });
+        let options = parse_attach(&[
+            "--endpoint".into(),
+            format!("http://{address}"),
+            "--token-file".into(),
+            token_path.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let store = crate::remote_history::RemoteStore::open(&options).unwrap();
+        assert_eq!(store.read_binding(), binding);
+        assert_eq!(store.workspace_history_identity(), Some(identity));
+        assert!(
+            HistoryReader::query_sessions(&store, &SessionQuery::latest(2))
+                .unwrap()
+                .sessions
+                .is_empty()
+        );
+        let wrong_options = parse_attach(&[
+            "--endpoint".into(),
+            format!("http://{address}"),
+            "--token-file".into(),
+            wrong_path.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let error = crate::remote_history::RemoteStore::open(&wrong_options)
+            .err()
+            .unwrap();
+        assert!(error.contains("denied the bearer token"), "{error}");
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        std::fs::remove_file(token_path).unwrap();
+        std::fs::remove_file(wrong_path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod http_api_tests {
     use super::*;
     use std::io::{Read, Write};
@@ -478,8 +565,7 @@ mod http_api_tests {
 
     #[test]
     fn metadata_get_requires_bearer_and_current_binding_without_bodies_or_writes() {
-        let root = std::env::temp_dir().join(format!("agenturm-get-api-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        let root = super::unique_temp_root("get-api");
         let token_path = root.join("token");
         std::fs::write(&token_path, "1".repeat(64)).unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -560,5 +646,45 @@ mod http_api_tests {
         assert_eq!(calls.load(Ordering::Relaxed), read_count);
         std::fs::remove_file(token_path).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn oversized_post_request_is_rejected_before_reader_access() {
+        let root = super::unique_temp_root("oversized-post");
+        let token_path = root.join("token");
+        std::fs::write(&token_path, "1".repeat(64)).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let token = ProducerToken::from_file(&token_path).unwrap();
+        let calls = AtomicUsize::new(0);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (stream, _) = listener.accept().unwrap();
+                handle(&stream, &token, &"a".repeat(32), false, &|_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Err(ReadFailure::Unavailable)
+                });
+            });
+            let mut client = TcpStream::connect(address).unwrap();
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            write!(
+                client,
+                "POST {} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                super::http::PATH,
+                "1".repeat(64),
+                super::http::MAX_REQUEST + 1,
+            )
+            .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        std::fs::remove_file(token_path).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
