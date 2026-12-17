@@ -1,0 +1,46 @@
+name: Temporary D-035 reader native diagnostic
+
+on:
+  push:
+    branches: [tmp/d035-reader-diag]
+
+permissions:
+  contents: read
+
+jobs:
+  native-diag:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build release binaries
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          cargo build --release --locked --target-dir "$RUNNER_TEMP/d035-target" --bin agenturm --bin agenturm-plugin-host --bin agenturm-pi-harness
+          python3 -m venv "$RUNNER_TEMP/d035-venv"
+          "$RUNNER_TEMP/d035-venv/bin/python" -m pip install --disable-pip-version-check pyte==0.8.2
+      - name: Run prompt-rename diagnostic
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/d035"
+          "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py             --binary-dir "$RUNNER_TEMP/d035-target/release"             --work-dir "$RUNNER_TEMP/d035/work"             --report "$RUNNER_TEMP/d035/report.json"             --seed 35035 --observations 20000 --runs 12 --duration 5             --burst-rate 200 --burst-seconds 2             --collector-interval-ms 250 --mode-interval-ms 2000 --mode-repeats 1             --sample-interval 0.25 --scenarios prompt-rename             > "$RUNNER_TEMP/d035/run.log" 2>&1 || true
+          cat "$RUNNER_TEMP/d035/run.log"
+          ls -l /tmp/d035-reader-debug.log || true
+      - name: Upload diagnostic
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: d035-reader-diag
+          path: |
+            ${{ runner.temp }}/d035/report.json
+            ${{ runner.temp }}/d035/run.log
+            /tmp/d035-reader-debug.log
+          if-no-files-found: warn
+          compression-level: 0

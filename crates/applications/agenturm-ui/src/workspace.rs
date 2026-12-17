@@ -2689,6 +2689,7 @@ impl Workspace {
         }
         let token = nav.begin_load();
         self.prompt_nav = Some(nav);
+        d035_diag_event(&format!("show_prompts direct={direct}"));
         self.request(
             sender,
             WorkspaceRequest::Work(WorkCommand::Prompts(anchor)),
@@ -2933,6 +2934,11 @@ impl Workspace {
         open_selected: bool,
     ) {
         use crate::workbench::PromptAvailability;
+        d035_diag_event(&format!(
+            "accept_prompt_page entries={} available={:?}",
+            page.entries.len(),
+            page.availability
+        ));
         let mut read = None;
         let Some(nav) = &mut self.prompt_nav else {
             return;
@@ -5806,6 +5812,26 @@ pub fn run_workspace_with_tracing(
     )
 }
 
+fn d035_diag_event(event: &str) {
+    use std::io::Write as _;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/d035-reader-debug.log")
+    {
+        let _ = writeln!(
+            file,
+            "{} pid={} {}",
+            now.as_micros(),
+            std::process::id(),
+            event
+        );
+    }
+}
+
 fn run_workspace_internal(
     mut load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
     readers: Option<(ReadLoader<'_>, RefreshLoader<'_>)>,
@@ -6071,6 +6097,9 @@ fn run_workspace_internal(
                                 continue;
                             }
                             workspace.pointer.reset_click();
+                            if matches!(key.code, KeyCode::Char('P' | 'q' | 'c') | KeyCode::Esc) {
+                                d035_diag_event(&format!("key {:?}", key.code));
+                            }
                             let quit = workspace.key(&request, key);
                             if std::mem::take(&mut workspace.theme_request) {
                                 appearance.open();

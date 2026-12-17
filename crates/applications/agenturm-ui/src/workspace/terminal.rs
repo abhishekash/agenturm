@@ -555,6 +555,7 @@ impl<W: Write> Backend for CompactBackend<W> {
                     .then_with(|| pending[left].x.cmp(&pending[right].x))
             });
         }
+        let diag_start = std::time::SystemTime::now();
         let Self {
             rows,
             frame,
@@ -565,7 +566,31 @@ impl<W: Write> Backend for CompactBackend<W> {
         } = self;
         paint(&pending, &order, rows, frame);
         let frame = std::mem::take(frame);
+        let len = frame.len();
         let result = self.writer.write_all(&frame);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/d035-reader-debug.log")
+        {
+            use std::io::Write as _;
+            let now = diag_start
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let after = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let _ = writeln!(
+                file,
+                "{} pid={} frame len={} pending={} full={} write_us={}",
+                now.as_micros(),
+                std::process::id(),
+                len,
+                pending.len(),
+                full_frame,
+                after.as_micros().saturating_sub(now.as_micros())
+            );
+        }
         self.frame = frame;
         result
     }
