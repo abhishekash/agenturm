@@ -44,6 +44,31 @@ FROZEN_BASE_SHA = "f7e86a31c9bbad4c4c0a2f72062377a50b077ed2"
 FROZEN_BASE_TREE = "31e4c37fe5183ac722d84c608b8c0ae3bac19c0a"
 FROZEN_RELEASE_VERSION = "0.3.30"
 RELEASE_METADATA_SCHEMA_VERSION = 1
+BASELINE_CI_EVIDENCE_SCHEMA = "agenturm-storage-v2-baseline-ci-evidence/1"
+CANDIDATE_QUALIFICATION_SCHEMA = "agenturm-storage-v2-candidate-qualification/1"
+
+CI_BASELINE_EVIDENCE = {
+    "provider": "github-actions",
+    "run_id": "50138436454",
+    "run_url": "https://github.com/abhishekash/agenturm/actions/runs/50138436454",
+    "run_name": "CI",
+    "head_sha": FROZEN_BASE_SHA,
+    "conclusion": "success",
+    "job_name": "Rust protocol and plugin adapters",
+    "job_conclusion": "success",
+    "job_url": (
+        "https://github.com/abhishekash/agenturm/actions/runs/50138436454/job/154604177448"
+    ),
+    "workflow_path": ".github/workflows/ci.yml",
+    "workflow_sha256": (
+        "f81a3c3e1d3c70f22c4d34802a0b16988647b665cfb92f999f6d4315a1495b1c"
+    ),
+    "test_step": "cargo test --workspace --locked",
+    "metadata_verified_read_only": True,
+    "metadata_verification_command": (
+        "gh run view 50138436454 --json headSha,conclusion,url,name,jobs"
+    ),
+}
 FAMILY_ORDER = (
     "tiny",
     "standard",
@@ -2507,40 +2532,115 @@ def recommend_storage_design(comparison):
     return base
 
 
-def actual_parity_evidence():
+def baseline_ci_result():
+    return copy.deepcopy(CI_BASELINE_EVIDENCE)
+
+
+def baseline_parity_evidence():
+    """Passing A03 baseline-SQLite CI evidence; candidate parity is deferred."""
     return {
-        "result_present": False,
-        "passed": False,
-        "covers_proposed_design": False,
-        "linked_tests_present": True,
+        "schema": BASELINE_CI_EVIDENCE_SCHEMA,
+        "schema_version": SCHEMA_VERSION,
+        "kind": "a03-baseline-parity",
+        "ticket": A03_EVIDENCE["ticket"],
         "evidence_commit": A03_EVIDENCE["commit"],
         "paths": list(A03_EVIDENCE["paths"]),
         "tests": list(A03_EVIDENCE["tests"]),
         "file_sha256": dict(A03_EVIDENCE["file_sha256"]),
-        "reason": (
-            "A03 equivalence tests are linked at the frozen base, but no parity "
-            "run result for a production compact+in-store-Zstd layout is attached; "
-            "A05 prototype parity is exploratory"
+        "source_sha": FROZEN_BASE_SHA,
+        "scope": "baseline-sqlite",
+        "scope_statement": (
+            "Baseline SQLite at frozen f7e86a31; candidate compact+Zstd parity "
+            "deferred to C10 qualification"
         ),
+        "covers_baseline_design_decision": True,
+        "candidate_result_claimed": False,
+        "candidate_qualification_deferred_to": "C10",
+        "result_present": True,
+        "passed": True,
+        "result": baseline_ci_result(),
+        "reason": None,
     }
 
 
-def actual_fault_evidence():
+def baseline_fault_evidence():
+    """Passing A04 baseline-SQLite CI evidence; candidate fault is deferred."""
     return {
-        "result_present": False,
-        "passed": False,
-        "covers_proposed_design": False,
-        "linked_tests_present": True,
+        "schema": BASELINE_CI_EVIDENCE_SCHEMA,
+        "schema_version": SCHEMA_VERSION,
+        "kind": "a04-baseline-fault",
+        "ticket": A04_EVIDENCE["ticket"],
         "evidence_commit": A04_EVIDENCE["commit"],
         "paths": list(A04_EVIDENCE["paths"]),
         "tests": list(A04_EVIDENCE["tests"]),
         "file_sha256": dict(A04_EVIDENCE["file_sha256"]),
-        "reason": (
-            "A04 fault harness tests are linked at the frozen base and cover the "
-            "current SQLite store, but no fault run result covers the proposed "
-            "compact+in-store-Zstd layout"
+        "source_sha": FROZEN_BASE_SHA,
+        "scope": "baseline-sqlite",
+        "scope_statement": (
+            "Baseline SQLite at frozen f7e86a31; candidate compact+Zstd fault "
+            "evidence deferred to D08 qualification"
+        ),
+        "covers_baseline_design_decision": True,
+        "candidate_result_claimed": False,
+        "candidate_qualification_deferred_to": "D08",
+        "result_present": True,
+        "passed": True,
+        "result": baseline_ci_result(),
+        "reason": None,
+    }
+
+
+def candidate_qualification_status():
+    """Candidate compact+Zstd qualification remains pending and unattached."""
+    return {
+        "schema": CANDIDATE_QUALIFICATION_SCHEMA,
+        "schema_version": SCHEMA_VERSION,
+        "design_id": DESIGN_ID,
+        "design_name": DESIGN_NAME,
+        "status": "pending-candidate-qualification",
+        "result_present": False,
+        "passed": None,
+        "blocks_design_approval": False,
+        "blocks_production_acceptance": True,
+        "required_for": ["C10", "D08"],
+        "a03_candidate_parity": {
+            "status": "pending",
+            "result_present": False,
+            "passed": None,
+            "scope": "candidate compact SQLite with in-store Zstd blocks",
+            "deferred_to": "C10",
+            "required_evidence": (
+                "A03 cross-store equivalence tests and passing result for the "
+                "implemented compact+Zstd candidate layout"
+            ),
+        },
+        "a04_candidate_fault": {
+            "status": "pending",
+            "result_present": False,
+            "passed": None,
+            "scope": "candidate compact SQLite with in-store Zstd blocks",
+            "deferred_to": "D08",
+            "required_evidence": (
+                "A04 crash/writer-race fault tests and passing result for the "
+                "implemented compact+Zstd candidate layout"
+            ),
+        },
+        "note": (
+            "Candidate compact+Zstd A03/A04 results are not attached and are not "
+            "claimed; baseline CI evidence supports design approval only. C10/D08 "
+            "must qualify the candidate layout before production acceptance."
         ),
     }
+
+
+# Backward-compatible names retained for existing callers/tests; both now
+# return baseline CI evidence rather than fabricated candidate results.
+def actual_parity_evidence():
+    return baseline_parity_evidence()
+
+
+def actual_fault_evidence():
+    return baseline_fault_evidence()
 
 
 def _comparison_gate_check(comparison, missing, reasons):
@@ -2594,27 +2694,120 @@ def _comparison_gate_check(comparison, missing, reasons):
     return {"passed": True, "reason": None}
 
 
-def _result_gate_check(name, evidence, missing):
+BASELINE_EVIDENCE_EXPECTATIONS = {
+    "a03-baseline-parity": {
+        "commit": A03_EVIDENCE["commit"],
+        "paths": A03_EVIDENCE["paths"],
+        "tests": A03_EVIDENCE["tests"],
+        "file_sha256": A03_EVIDENCE["file_sha256"],
+        "deferred_to": "C10",
+        "scope_terms": ("baseline sqlite", "candidate compact+zstd", "parity", "c10"),
+    },
+    "a04-baseline-fault": {
+        "commit": A04_EVIDENCE["commit"],
+        "paths": A04_EVIDENCE["paths"],
+        "tests": A04_EVIDENCE["tests"],
+        "file_sha256": A04_EVIDENCE["file_sha256"],
+        "deferred_to": "D08",
+        "scope_terms": ("baseline sqlite", "candidate compact+zstd", "fault", "d08"),
+    },
+}
+
+CI_PROVENANCE_KEYS = (
+    "provider", "run_id", "run_url", "run_name", "head_sha", "conclusion",
+    "job_name", "job_conclusion", "job_url", "workflow_path",
+    "workflow_sha256", "test_step", "metadata_verification_command",
+)
+
+
+def _baseline_evidence_gate_check(label, evidence, kind, missing, reasons):
+    """Validate baseline-SQLite A03/A04 CI evidence for the design decision.
+
+    Missing/malformed/failed baseline CI evidence blocks design approval; the
+    candidate compact+Zstd qualification is tracked separately and never
+    fabricated as present here.
+    """
     if not isinstance(evidence, dict):
-        missing.append(f"{name} evidence")
-        return {"passed": False, "reason": f"{name} evidence is missing"}
+        missing.append(f"{label} evidence")
+        return {"passed": False, "reason": f"{label} evidence is missing"}
+    expected = BASELINE_EVIDENCE_EXPECTATIONS[kind]
     problems = []
+    if evidence.get("schema") != BASELINE_CI_EVIDENCE_SCHEMA:
+        problems.append(f"{label} evidence schema is not supported")
+    if evidence.get("schema_version") != SCHEMA_VERSION:
+        problems.append(f"{label} evidence schema version is not supported")
+    if evidence.get("kind") != kind:
+        problems.append(f"{label} evidence kind does not match")
+    if evidence.get("source_sha") != FROZEN_BASE_SHA:
+        problems.append(
+            f"{label} evidence frozen source SHA does not match {FROZEN_BASE_SHA}"
+        )
+    if evidence.get("scope") != "baseline-sqlite":
+        problems.append(f"{label} evidence scope must be baseline-sqlite")
+    scope_statement = evidence.get("scope_statement")
+    if not _valid_text(scope_statement, 512) or not all(
+        term in scope_statement.lower() for term in expected["scope_terms"]
+    ):
+        problems.append(
+            f"{label} evidence scope statement is missing or does not defer "
+            f"candidate compact+Zstd qualification to {expected['deferred_to']}"
+        )
+    if evidence.get("covers_baseline_design_decision") is not True:
+        problems.append(f"{label} evidence does not cover the baseline design decision")
+    if evidence.get("candidate_result_claimed") is not False:
+        problems.append(f"{label} evidence must not claim candidate compact+Zstd results")
+    if evidence.get("candidate_qualification_deferred_to") != expected["deferred_to"]:
+        problems.append(
+            f"{label} evidence must defer candidate qualification to "
+            f"{expected['deferred_to']}"
+        )
+    if evidence.get("evidence_commit") != expected["commit"]:
+        problems.append(
+            f"{label} evidence commit does not match linked evidence "
+            f"{expected['commit']}"
+        )
+    if list(evidence.get("paths") or []) != list(expected["paths"]):
+        problems.append(f"{label} evidence paths do not match linked files")
+    if list(evidence.get("tests") or []) != list(expected["tests"]):
+        problems.append(f"{label} evidence tests do not match linked tests")
+    if evidence.get("file_sha256") != expected["file_sha256"]:
+        problems.append(f"{label} evidence file hashes do not match linked files")
     if evidence.get("result_present") is not True:
-        problems.append(f"{name} evidence result is missing")
-    if evidence.get("covers_proposed_design") is not True:
-        problems.append(f"{name} evidence does not cover the proposed design")
+        problems.append(f"{label} evidence result is missing")
     if evidence.get("passed") is not True:
-        problems.append(f"{name} evidence did not pass")
+        problems.append(f"{label} evidence did not pass")
+    result = evidence.get("result")
+    if not isinstance(result, dict):
+        problems.append(f"{label} evidence CI result provenance is missing")
+    else:
+        for key in CI_PROVENANCE_KEYS:
+            if result.get(key) != CI_BASELINE_EVIDENCE[key]:
+                problems.append(
+                    f"{label} evidence CI provenance {key} does not match the "
+                    "frozen baseline CI run"
+                )
+        if result.get("metadata_verified_read_only") is not True:
+            problems.append(
+                f"{label} evidence CI metadata verification is not recorded"
+            )
     if problems:
         for problem in problems:
-            missing.append(problem)
+            if problem not in missing:
+                missing.append(problem)
         reason = evidence.get("reason")
         return {
             "passed": False,
             "reason": "; ".join(problems),
+            "result_present": evidence.get("result_present") is True,
+            "scope": evidence.get("scope") if isinstance(evidence.get("scope"), str) else None,
             "evidence_reason": reason if isinstance(reason, str) else None,
         }
-    return {"passed": True, "reason": None}
+    return {
+        "passed": True,
+        "reason": None,
+        "result_present": True,
+        "scope": "baseline-sqlite",
+    }
 
 
 def evaluate_qualification_gate(
@@ -2622,10 +2815,22 @@ def evaluate_qualification_gate(
     provenance_result,
     fixtures_result,
     comparison_evidence,
-    parity_evidence,
-    fault_evidence,
+    baseline_parity_evidence=None,
+    baseline_fault_evidence=None,
+    parity_evidence=None,
+    fault_evidence=None,
 ):
-    """Evaluate design approval eligibility; final approval is orchestrator-owned."""
+    """Evaluate design approval eligibility; final approval is orchestrator-owned.
+
+    Baseline A03/A04 CI evidence supports the A06 design decision. Candidate
+    compact+Zstd parity/fault qualification remains pending for C10/D08 and is
+    reported separately, never fabricated as present and never blocking A06
+    design approval once baseline evidence and A05 comparison are qualified.
+    """
+    if baseline_parity_evidence is None:
+        baseline_parity_evidence = parity_evidence
+    if baseline_fault_evidence is None:
+        baseline_fault_evidence = fault_evidence
     missing = []
     reasons = []
 
@@ -2695,8 +2900,14 @@ def evaluate_qualification_gate(
     ) == 7)
 
     comparison_check = _comparison_gate_check(comparison_evidence, missing, reasons)
-    parity_check = _result_gate_check("parity", parity_evidence, missing)
-    fault_check = _result_gate_check("fault", fault_evidence, missing)
+    parity_check = _baseline_evidence_gate_check(
+        "baseline A03 parity", baseline_parity_evidence,
+        "a03-baseline-parity", missing, reasons,
+    )
+    fault_check = _baseline_evidence_gate_check(
+        "baseline A04 fault", baseline_fault_evidence,
+        "a04-baseline-fault", missing, reasons,
+    )
 
     eligible = bool(
         p_ok and native_ok and f_ok
@@ -2710,6 +2921,7 @@ def evaluate_qualification_gate(
     else:
         status = "pending"
     recommendation = recommend_storage_design(comparison_evidence)
+    candidate_qualification = candidate_qualification_status()
     return {
         "schema": GATE_SCHEMA,
         "schema_version": SCHEMA_VERSION,
@@ -2724,6 +2936,26 @@ def evaluate_qualification_gate(
             "status": "pending",
             "beads_write_performed": False,
         },
+        "design_approval": {
+            "status": "eligible-for-orchestrator-approval" if eligible else "pending",
+            "eligible_for_approval": eligible,
+            "approved": False,
+            "owner": "orchestrator (Beads; not written by A06)",
+            "orchestrator_action_required": True,
+            "beads_write_performed": False,
+        },
+        "candidate_qualification": copy.deepcopy(candidate_qualification),
+        "production_acceptance": {
+            "status": "pending-candidate-qualification",
+            "eligible": False,
+            "required_for": ["C10", "D08"],
+            "blocked_until": [
+                "C10 candidate compact+Zstd A03 parity qualification",
+                "D08 candidate compact+Zstd A04 fault qualification",
+            ],
+            "blocks_design_approval": False,
+            "design_approval_does_not_imply_production_acceptance": True,
+        },
         "requirements": {
             "provenance": {"passed": p_ok, "status": (provenance_result or {}).get("status")},
             "native_apple_silicon": {"passed": native_ok},
@@ -2734,8 +2966,8 @@ def evaluate_qualification_gate(
                 "full_set_required": True,
             },
             "comparison": comparison_check,
-            "parity": parity_check,
-            "fault": fault_check,
+            "baseline_a03_parity": parity_check,
+            "baseline_a04_fault": fault_check,
         },
         "missing": missing,
         "reasons": reasons,
@@ -2782,14 +3014,14 @@ def build_baseline_report(
         fixture_reports, fixture_set=fixture_set, seed=seed
     )
     comparison = comparison_evidence_from_a05_reference()
-    parity = actual_parity_evidence()
-    fault = actual_fault_evidence()
+    parity = baseline_parity_evidence()
+    fault = baseline_fault_evidence()
     gate = evaluate_qualification_gate(
         provenance_result=provenance_result,
         fixtures_result=fixtures_result,
         comparison_evidence=comparison,
-        parity_evidence=parity,
-        fault_evidence=fault,
+        baseline_parity_evidence=parity,
+        baseline_fault_evidence=fault,
     )
     if release_artifacts is None and isinstance(provenance, dict):
         embedded = provenance.get("release_artifacts")
@@ -2825,35 +3057,54 @@ def build_baseline_report(
         "fixtures": _format_fixture_metadata_for_output(fixtures_result),
         "evidence": {
             "a01": copy.deepcopy(A01_EVIDENCE),
-            "a03_parity": parity,
-            "a04_fault": fault,
+            "baseline_a03_parity": parity,
+            "baseline_a04_fault": fault,
             "a05_comparison": comparison,
         },
+        "baseline_evidence": {
+            "schema": BASELINE_CI_EVIDENCE_SCHEMA,
+            "schema_version": SCHEMA_VERSION,
+            "scope": "baseline-sqlite",
+            "a03_parity": copy.deepcopy(parity),
+            "a04_fault": copy.deepcopy(fault),
+            "candidate_compact_zstd_results_attached": False,
+        },
+        "candidate_qualification": copy.deepcopy(gate["candidate_qualification"]),
+        "production_acceptance": copy.deepcopy(gate["production_acceptance"]),
         "comparison": comparison,
         "recommendation": gate["recommendation"],
         "qualification_gate": gate,
         "design_approval": {
-            "status": "pending",
+            "status": (
+                "ready-for-orchestrator-approval"
+                if gate["eligible_for_approval"] else "pending"
+            ),
             "owner": "orchestrator (Beads; A06 never writes Beads)",
             "approved": False,
             "eligible_for_approval": gate["eligible_for_approval"],
+            "orchestrator_action_required": True,
+            "beads_write_performed": False,
         },
         "limitations": [
             "metadata-only synthetic baseline; no operator database or provider files",
             "release artifact hashes and native proof are never fabricated; check release_artifacts verification status for live-verified versus recorded frozen evidence",
             "A01 full workloads were not executed on the native Apple Silicon release binaries; fixture counts/digests come from the deterministic expected projection",
             "A05 comparison is a reference study on standard-smoke; no combined compact+Zstd layout measurement exists",
-            "A03 parity and A04 fault results for the proposed production layout are not attached in this run",
+            "baseline A03 parity and A04 fault evidence comes from successful CI run 50138436454 at frozen f7e86a31 for baseline SQLite; candidate compact+Zstd A03/A04 results are not attached and remain pending for C10/D08 production acceptance",
         ],
         "handoff": {
             "native_apple_silicon": (
                 "Verify downloaded CI release artifacts with --linux-artifact-dir "
                 "and --macos-artifact-dir against the frozen source SHA "
-                f"{FROZEN_BASE_SHA}; for future rebuilds, run storage_v2_baseline.py "
-                "--emit-provenance on Darwin/arm64 with release binaries from the "
-                "frozen source and attach candidate A03/A04 results."
+                f"{FROZEN_BASE_SHA}; candidate compact+Zstd parity/fault qualification "
+                "is deferred to C10/D08 production acceptance."
             ),
-            "beads": "orchestrator-owned; A06 does not write Beads",
+            "beads": (
+                "orchestrator-owned; once baseline CI evidence, provenance, full "
+                "fixtures and A05 comparison are independently verified, orchestrator "
+                "may record design approval in Beads; candidate layout results remain "
+                "required for C10/D08 production acceptance"
+            ),
         },
     }
     report["generated_at"] = (

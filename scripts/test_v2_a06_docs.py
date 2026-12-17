@@ -70,6 +70,8 @@ class DocumentTests(unittest.TestCase):
             "https://github.com/abhishekash/agenturm/actions/runs/50138436489",
             "https://github.com/abhishekash/agenturm/actions/runs/50138436832",
             "https://github.com/abhishekash/agenturm/actions/runs/50138436832/job/candidate",
+            "https://github.com/abhishekash/agenturm/actions/runs/50138436454",
+            "https://github.com/abhishekash/agenturm/actions/runs/50138436454/job/154604177448",
             "6a21e0184bf1bd5d73e20f93b63261a4bea29312bc55241cff0e394f34bfc95d",
             "5a8551a4cbcff065dc891327e16ea89f3941b92d7e4cd1926ff03745e0c55efc",
             "1aa25f6b458d5280e09872f25caa321eb26b5d6e71d85f8b0e1ca9b9006d679b",
@@ -77,6 +79,16 @@ class DocumentTests(unittest.TestCase):
             "8c5d7a6b46e9a3107b13710cc773232167d988b7a8533b8bd8701f090176a20c",
             "7761b28ccab023484465ca1f282e6a536657c7f65f763b3254a3b14f43f59fca",
             "live-verified",
+            baseline.BASELINE_CI_EVIDENCE_SCHEMA,
+            baseline.CANDIDATE_QUALIFICATION_SCHEMA,
+            "a03-baseline-parity",
+            "a04-baseline-fault",
+            "pending-candidate-qualification",
+            "ready-for-orchestrator-approval",
+            "50138436454",
+            "f81a3c3e1d3c70f22c4d34802a0b16988647b665cfb92f999f6d4315a1495b1c",
+            "C10",
+            "D08",
         )
         for term in required_terms:
             self.assertIn(term, markdown)
@@ -96,11 +108,17 @@ class DocumentTests(unittest.TestCase):
                 self.assertIn(binary["sha256"], html)
         for value in (
             "446,464", "344,064", "225,280", "22.9%", "49.5%", "265.207",
-            "33", "live-verified", "eligible_for_approval: false",
+            "33", "live-verified", "eligible_for_approval: true",
+            "approved: false", "pending-candidate-qualification",
+            "blocks_design_approval: false", "blocks_production_acceptance: true",
         ):
             self.assertIn(value, markdown)
             self.assertIn(value, html)
         self.assertNotIn("267.207", html)
+        self.assertNotIn("Can design approval be granted now? No.", markdown)
+        self.assertNotIn("Can design approval be granted now? No.", html)
+        self.assertNotIn("eligible_for_approval: false", markdown)
+        self.assertNotIn("eligible_for_approval: false", html)
 
         self.assertTrue(lower.startswith("<!doctype html>"))
         self.assertIn('name="viewport"', lower)
