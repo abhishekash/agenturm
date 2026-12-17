@@ -35,6 +35,10 @@ jobs:
       - run: cargo build --locked --bin agenturm-opencode-harness
       - run: cargo build --locked --bin agenturm-plugin-host
       - run: cargo build --locked --bin agenturm
+      - name: Verify deterministic storage V2 fixtures and admission
+        run: python3 -B -m unittest discover -s scripts -p 'test_v2_a01_*.py' -v
+        env:
+          AGENTURM_A01_BINARY_DIR: ${{ github.workspace }}/target/debug
       - name: Build the independent harness from its own workspace
         working-directory: crates/applications/agenturm-app/tests/fixtures/standalone_harness
         run: |
