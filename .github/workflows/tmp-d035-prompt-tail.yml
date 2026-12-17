@@ -48,9 +48,9 @@ jobs:
             --burst-rate 200 --burst-seconds 2
             --collector-interval-ms 250 --mode-interval-ms 2000 --mode-repeats 1
             --sample-interval 0.25
-            --scenarios large-history,prompt-rename
+            --scenarios large-history
           )
-          for i in 1 2 3; do
+          for i in 1; do
             "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py \
               "${args[@]}" \
               --work-dir "$RUNNER_TEMP/d035/work-$i" \
@@ -74,5 +74,6 @@ jobs:
           path: |
             ${{ runner.temp }}/d035/report-*.json
             ${{ runner.temp }}/d035/run-*.log
+            /tmp/d035-frame-debug.log
           if-no-files-found: warn
           compression-level: 0
