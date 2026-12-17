@@ -210,9 +210,8 @@ mod conversions {
 mod linux {
     // Numeric Linux procfs sampling for explicit local and broker collectors.
 
-    use crate::cockpit_host::{
-        MAX_PROCESS_ENTRIES, PROCESS_SCAN_BUDGET, proc_field, read_kib, read_proc,
-    };
+    use crate::cockpit_host::process::{MAX_PROCESS_ENTRIES, PROCESS_SCAN_BUDGET};
+    use crate::cockpit_host::{proc_field, read_kib, read_proc};
     use agenturm_kernel::{
         HostCpu, HostPlatform, HostProcess, HostProcessState, HostRuntime, HostSample,
         MAX_HOST_PROCESSES,
@@ -494,24 +493,7 @@ mod linux {
     }
 
     pub(crate) fn recognized_runtime(name: &str) -> Option<HostRuntime> {
-        use HostRuntime::*;
-        match name {
-            "agenturm" => Some(Agenturm),
-            "agenturm-plugin-host" => Some(PluginHost),
-            "agenturm-storage-service" => Some(StorageService),
-            "agenturm-codex-harness" => Some(CodexAdapter),
-            "agenturm-pi-harness" => Some(PiAdapter),
-            "agenturm-claude-harness" => Some(ClaudeAdapter),
-            "agenturm-kiro-harness" => Some(KiroAdapter),
-            "agenturm-opencode-harness" => Some(OpenCodeAdapter),
-            "agenturm-connector" => Some(Connector),
-            "codex" => Some(Codex),
-            "pi" => Some(Pi),
-            "claude" | "claude-code" => Some(Claude),
-            "kiro-cli" | "kiro-cli-chat" => Some(Kiro),
-            "opencode" => Some(OpenCode),
-            _ => None,
-        }
+        crate::cockpit_host::process::recognized_runtime(name)
     }
 
     #[cfg(test)]
@@ -589,7 +571,7 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{capture, hostname, recognized_runtime};
+pub(crate) use linux::{capture, hostname};
 
 #[cfg(target_os = "macos")]
 mod darwin;

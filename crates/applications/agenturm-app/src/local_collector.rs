@@ -251,6 +251,10 @@ fn add_deadline(base: Instant, duration: Duration) -> Instant {
 /// cursor-based poll. The durable store cursor is owned by the kernel/store
 /// and is never rewritten here.
 fn prepare_resume(collector: &mut ConfiguredCollector) {
+    // Process samples are transient evidence; never reuse them across a
+    // suspend/wake or collector resume boundary.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::cockpit_host::invalidate_process_cache();
     if let Some(watch) = &collector.watch {
         watch.resume();
     }

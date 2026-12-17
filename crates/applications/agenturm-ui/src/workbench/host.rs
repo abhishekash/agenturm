@@ -380,11 +380,14 @@ impl HostLevel {
                 table.context.push(detail(
                     "Latest loaded sample",
                     match newest_presence(page, sample, process) {
-                        Some(true) => {
+                        Some(ProcessPresence::Present) => {
                             "Present in the newest loaded sample for this exact source and boot"
                         }
-                        Some(false) => {
-                            "Not present in the newest loaded sample · exited or unreadable"
+                        Some(ProcessPresence::Exited) => {
+                            "Not present in the newest complete sample · exited or no longer recognized"
+                        }
+                        Some(ProcessPresence::Unknown) => {
+                            "Not observed in the newest partial sample · unknown (may have exited or be inaccessible)"
                         }
                         None => "Exact process identity is unavailable in loaded samples",
                     },
@@ -457,12 +460,13 @@ fn occurrences(
 }
 
 /// Whether the exact source/boot/pid/start identity appears in the newest
-/// loaded sample for its stream. `None` means the loaded page lacks it.
+/// loaded sample for its stream. `None` means the loaded page lacks it;
+/// absence in a partial sample stays unknown instead of claiming exit.
 fn newest_presence(
     page: &ObservationPage,
     sample_index: usize,
     process_index: usize,
-) -> Option<bool> {
+) -> Option<ProcessPresence> {
     let (source, data) = sample(page, sample_index)?;
     let process = data.processes.get(process_index)?;
     let source = &source.harness_id;
@@ -475,14 +479,25 @@ fn newest_presence(
         if &row.harness_id != source || loaded.boot_id != boot_id {
             continue;
         }
-        return Some(
-            loaded
-                .processes
-                .iter()
-                .any(|process| process.pid == pid && process.start_ticks == start_ticks),
-        );
+        let present = loaded
+            .processes
+            .iter()
+            .any(|process| process.pid == pid && process.start_ticks == start_ticks);
+        return Some(if present {
+            ProcessPresence::Present
+        } else if loaded.processes_partial {
+            ProcessPresence::Unknown
+        } else {
+            ProcessPresence::Exited
+        });
     }
     None
+}
+
+enum ProcessPresence {
+    Present,
+    Exited,
+    Unknown,
 }
 
 fn sample_coverage(sample: &HostSample) -> &'static str {
@@ -683,8 +698,14 @@ mod tests {
             ..ObservationPage::default()
         };
         // Newest first: sample 0 is `newer`, which no longer contains PID 42.
-        assert_eq!(newest_presence(&page, 1, 0), Some(false));
-        assert_eq!(newest_presence(&page, 0, 0), Some(true));
+        assert!(matches!(
+            newest_presence(&page, 1, 0),
+            Some(ProcessPresence::Exited)
+        ));
+        assert!(matches!(
+            newest_presence(&page, 0, 0),
+            Some(ProcessPresence::Present)
+        ));
         let view = HostLevel::ProcessHistory {
             sample: 1,
             process: 0,
@@ -704,8 +725,16 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(screen.contains("exited or unre"), "{screen}");
+        assert!(screen.contains("exited or no"), "{screen}");
         assert!(screen.contains("Recorded process history"), "{screen}");
+        let mut partial = page.clone();
+        if let ObservationKind::HostSample(sample) = &mut partial.observations[1].kind {
+            sample.processes_partial = true;
+        }
+        assert!(matches!(
+            newest_presence(&partial, 1, 0),
+            Some(ProcessPresence::Unknown)
+        ));
     }
 
     #[test]
