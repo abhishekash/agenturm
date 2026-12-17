@@ -1852,8 +1852,8 @@ exit 0
         .iter()
         .find(|row| row["event_id"] == "codex:mac-fixture:4:lifecycle")
         .expect("unavailable delivery receipt is retained");
-    assert_eq!(receipt["delivery"]["state"], "unavailable");
-    assert_eq!(receipt["delivery"]["attempts"], "1");
+    assert_eq!(receipt["state"], "unavailable");
+    assert_eq!(receipt["attempts"], "1");
 
     let raw = std::fs::read(&capture).unwrap();
     assert!(!String::from_utf8_lossy(&raw).contains(PRIVATE_SENTINEL));
@@ -1934,16 +1934,25 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "agenturm-attention-test-{}-{nonce}",
-            std::process::id(),
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
+        use std::io::ErrorKind;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "agenturm-attention-test-{}-{nonce}-{sequence}",
+                std::process::id(),
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("create attention test scratch directory: {error}"),
+            }
+        }
     }
 }
 

@@ -386,16 +386,25 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "agenturm-workflow-status-{}-{stamp}",
-            std::process::id()
-        ));
-        fs::create_dir(&directory).unwrap();
-        Self(directory)
+        use std::io::ErrorKind;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+            let directory = std::env::temp_dir().join(format!(
+                "agenturm-workflow-status-{}-{stamp}-{sequence}",
+                std::process::id()
+            ));
+            match fs::create_dir(&directory) {
+                Ok(()) => return Self(directory),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("create workflow status test scratch directory: {error}"),
+            }
+        }
     }
 }
 
