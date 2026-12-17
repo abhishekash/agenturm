@@ -99,6 +99,7 @@ struct Input {
 impl Input {
     fn bind(options: &SpanJsonlImportOptions) -> Result<Self, String> {
         let path = std::path::absolute(&options.file).map_err(|_| PATH_ERROR)?;
+        let path = resolve_watched_path(path)?;
         let dir = open_directory(path.parent().ok_or(PATH_ERROR)?)?;
         let parent_identity = identity(&dir.metadata().map_err(|_| PATH_ERROR)?);
         let db = std::path::absolute(&options.db).map_err(|_| ISOLATION_ERROR)?;
@@ -190,6 +191,26 @@ impl Input {
         let (opened, opened_metadata) = (file, metadata);
         Ok(Some((opened, Stamp::from(&opened_metadata))))
     }
+}
+
+/// Resolve only the canonical parent on Darwin before walking it with
+/// O_NOFOLLOW. Darwin system temp paths live below /var or /tmp, which are
+/// symlinks to /private/var and /private/tmp; the final watched component
+/// remains an O_NOFOLLOW openat beneath the pinned parent. Linux keeps its
+/// existing lexical no-symlink component check.
+#[cfg(target_os = "macos")]
+fn resolve_watched_path(path: PathBuf) -> Result<PathBuf, String> {
+    let name = path.file_name().ok_or(PATH_ERROR)?;
+    let parent = std::fs::canonicalize(path.parent().ok_or(PATH_ERROR)?).map_err(|_| PATH_ERROR)?;
+    if name.is_empty() {
+        return Err(PATH_ERROR.into());
+    }
+    Ok(parent.join(name))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_watched_path(path: PathBuf) -> Result<PathBuf, String> {
+    Ok(path)
 }
 
 #[cfg(target_os = "linux")]
