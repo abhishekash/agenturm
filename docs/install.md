@@ -1,6 +1,6 @@
 # Install Agenturm
 
-Agenturm 0.3.29 is a native Rust application. The installer detects your system,
+Agenturm 0.3.30 is a native Rust application. The installer detects your system,
 fetches the matching release, verifies its pinned SHA-256, and installs the
 `agenturm` command. No compiler or runtime is required.
 
@@ -43,14 +43,8 @@ See the [usage guide](usage.md) or [privacy notes](privacy.md).
 
 Open an agent and choose Prompts (or press P from the agent list). The latest request opens automatically; use [ and ] to browse. Local prompt reading has no enable step, display timeout or acknowledgement, even if content access was revoked earlier. Tool payload permissions remain separate. See [local prompt history and privacy boundaries](default-prompt-history.html).
 
-## Upgrading to 0.3.29
+## Upgrading to 0.3.30
 
-Quit older cockpits and stop older collectors. Before opening history with a new writer, use the old executable to back up the workspace (choose a new destination):
+Quit older cockpits and stop older collectors before replacing the executable. Existing 0.3.29 histories use schema 35; this release keeps schema 35, so no history migration is required. Older binaries that predate schema 35 cannot open that store; keep a backup if you need to roll back across that boundary.
 
-```sh
-agenturm backup --db /absolute/path/to/history.sqlite --bundle /absolute/path/to/new-backup
-```
-
-The new collector migrates history to schema 35. A cockpit can still open saved sessions while an older collector holds the writer lease, but some run states are unavailable until the upgrade. The old binary cannot open the upgraded database. To go back, restore the pre-upgrade bundle to a new directory rather than pointing the old writer at the upgraded store. If you pinned embedded collection through a `sources.json` file beside the database, use `live-sources.json` for that selection.
-
-Confirm `agenturm --version` reports `agenturm 0.3.29`, then start a new cockpit. See the [0.3.29 release notes](releases/rust-0.3.29.html) for the startup changes.
+Confirm `agenturm --version` reports `agenturm 0.3.30`, then start a new cockpit. See the [0.3.30 release notes](releases/rust-0.3.30.html) for the native macOS qualification, cockpit responsiveness and release-automation changes.
