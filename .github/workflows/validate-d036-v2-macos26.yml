@@ -51,7 +51,7 @@ jobs:
           (cd "$(dirname "$archive")" && shasum -a 256 --check "$(basename "$archive").sha256")
           actual_sha=$(shasum -a 256 "$archive" | awk '{print $1}')
           [[ $actual_sha == 01ced56880471e8ed28c2344beeabb0a5c52a19958c937f3b9fae0120430a279 ]]
-          [[ $(cat "$RUNNER_TEMP/artifact/source-commit.txt") == adcd134672ec4c056a377c1fec515671143cd84b ]]
+          [[ $(cat "$RUNNER_TEMP/artifact/source-commit.txt") == 9f74137284c864b89149323cff5fbc6e081640d1 ]]
           grep -q "^archive_sha256=$actual_sha$" "$RUNNER_TEMP/artifact/macos-qualification.txt"
           tar -xzf "$archive" -C "$RUNNER_TEMP/bundle"
           bundle="$RUNNER_TEMP/bundle/agenturm-0.3.29-macos-aarch64"
@@ -136,7 +136,7 @@ jobs:
           (cd "$(dirname "$archive")" && shasum -a 256 --check "$(basename "$archive").sha256")
           actual_sha=$(shasum -a 256 "$archive" | awk '{print $1}')
           [[ $actual_sha == 01ced56880471e8ed28c2344beeabb0a5c52a19958c937f3b9fae0120430a279 ]]
-          [[ $(cat "$RUNNER_TEMP/artifact/source-commit.txt") == adcd134672ec4c056a377c1fec515671143cd84b ]]
+          [[ $(cat "$RUNNER_TEMP/artifact/source-commit.txt") == 9f74137284c864b89149323cff5fbc6e081640d1 ]]
           grep -q "^archive_sha256=$actual_sha$" "$RUNNER_TEMP/artifact/macos-qualification.txt"
           tar -xzf "$archive" -C "$RUNNER_TEMP/bundle"
           bundle="$RUNNER_TEMP/bundle/agenturm-0.3.29-macos-aarch64"
@@ -336,7 +336,7 @@ jobs:
           (cd "$(dirname "$archive")" && shasum -a 256 --check "$(basename "$archive").sha256")
           actual_sha=$(shasum -a 256 "$archive" | awk '{print $1}')
           [[ $actual_sha == 01ced56880471e8ed28c2344beeabb0a5c52a19958c937f3b9fae0120430a279 ]]
-          [[ $(cat "$RUNNER_TEMP/artifact/source-commit.txt") == adcd134672ec4c056a377c1fec515671143cd84b ]]
+          [[ $(cat "$RUNNER_TEMP/artifact/source-commit.txt") == 9f74137284c864b89149323cff5fbc6e081640d1 ]]
           grep -q "^archive_sha256=$actual_sha$" "$RUNNER_TEMP/artifact/macos-qualification.txt"
           cp "$archive" "$archive.sha256" "$RUNNER_TEMP/candidate/"
           cp "$RUNNER_TEMP/artifact/macos-qualification.txt" "$RUNNER_TEMP/artifact/verifier.log" \
