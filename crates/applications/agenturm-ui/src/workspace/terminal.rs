@@ -197,27 +197,28 @@ fn paint(
         let (x, y, cell) = (item.x, item.y, item.cell);
         if cursor != Some((x, y)) {
             let mut moved = false;
-            if let Some((cx, cy)) = cursor {
-                if cy == y && cx < x {
-                    let gap = x - cx;
-                    if bridgeable(rows, y, cx, x, ansi.bg, ansi.modifier) {
-                        for column in cx..x {
-                            ansi.frame.push(b' ');
-                            let bridged = VisualCell {
-                                blank: true,
-                                fg: ansi.fg,
-                                bg: ansi.bg,
-                                modifier: ansi.modifier,
-                            };
-                            set_visual(rows, column, y, bridged);
-                        }
-                        moved = true;
-                    } else {
-                        ansi.frame.extend_from_slice(b"\x1b[");
-                        push_number(ansi.frame, gap);
-                        ansi.frame.push(b'C');
-                        moved = true;
+            if let Some((cx, cy)) = cursor
+                && cy == y
+                && cx < x
+            {
+                let gap = x - cx;
+                if bridgeable(rows, y, cx, x, ansi.bg, ansi.modifier) {
+                    for column in cx..x {
+                        ansi.frame.push(b' ');
+                        let bridged = VisualCell {
+                            blank: true,
+                            fg: ansi.fg,
+                            bg: ansi.bg,
+                            modifier: ansi.modifier,
+                        };
+                        set_visual(rows, column, y, bridged);
                     }
+                    moved = true;
+                } else {
+                    ansi.frame.extend_from_slice(b"\x1b[");
+                    push_number(ansi.frame, gap);
+                    ansi.frame.push(b'C');
+                    moved = true;
                 }
             }
             if !moved {
