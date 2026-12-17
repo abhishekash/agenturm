@@ -39,6 +39,8 @@ mod session_catalog;
 mod telemetry_log_text;
 mod telemetry_payload;
 pub mod usage_history;
+#[cfg(test)]
+mod v2_fault_tests;
 mod workspace_ledger;
 
 pub use automatic_retention::{
@@ -2056,7 +2058,11 @@ impl Store {
         if let Some(before_commit) = before_commit {
             before_commit();
         }
+        #[cfg(test)]
+        v2_fault_tests::v2_a04_before_commit()?;
         transaction.commit()?;
+        #[cfg(test)]
+        v2_fault_tests::v2_a04_after_commit()?;
         Ok(CommitOutcome::Committed { inserted })
     }
 
