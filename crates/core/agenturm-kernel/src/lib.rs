@@ -3103,6 +3103,7 @@ mod tests {
     }
 }
 
+pub mod operation_lifecycle;
 pub mod retained_history;
 pub mod session_scope;
 pub mod turn_lifecycle;
