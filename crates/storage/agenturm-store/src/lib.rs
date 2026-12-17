@@ -24,6 +24,7 @@ mod history_projection;
 mod history_read;
 mod host_inventory;
 mod linked_trace;
+mod maintenance;
 pub mod metric_history;
 pub mod native_attention;
 mod native_codex_metadata;
@@ -68,6 +69,10 @@ use linked_trace::TraceLink;
 pub use linked_trace::{
     McpTraceQuery, ResolvedTraceReview, ResolvedTraceTurn, StandaloneTraceQuery, TraceReviewQuery,
     TraceTurnQuery,
+};
+pub use maintenance::{
+    MAX_MAINTENANCE_BATCH_RECORDS, RetentionMaintenanceCursor, RetentionMaintenanceState,
+    RetentionMaintenanceStatus, RetentionMaintenanceStep,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native_codex_metadata::{
