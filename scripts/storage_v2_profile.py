@@ -9,16 +9,20 @@ never emitted. Missing or unsupported measurements are null with a reason.
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
 import stat
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 
 SCHEMA = "agenturm-storage-v2-profile/1"
 MAX_BASELINE_BYTES = 1024 * 1024
+MAX_SUPPORTED_INTEGER = (1 << 63) - 1
+SNAPSHOT_CHUNK_BYTES = 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 1.0
 
 CATEGORIES = (
@@ -187,43 +191,124 @@ def _file_snapshots(db_path):
     return files, state
 
 
-def _header_prefix(db_path):
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+class SnapshotError(Exception):
+    """The caller's files could not be copied consistently without opening them in SQLite."""
+
+
+def _file_identity(info):
+    mtime_ns = getattr(info, "st_mtime_ns", None)
+    if mtime_ns is None:
+        mtime_ns = int(info.st_mtime * 1_000_000_000)
+    return info.st_dev, info.st_ino, info.st_size, mtime_ns
+
+
+def _copy_snapshot_file(source, destination, expected_info):
+    read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(db_path, flags)
-    except OSError:
-        return b""
+        source_fd = os.open(source, read_flags)
+    except OSError as error:
+        raise SnapshotError from error
     try:
-        return os.read(fd, 100)
-    except OSError:
-        return b""
+        before = os.fstat(source_fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise SnapshotError
+        if _file_identity(before) != _file_identity(expected_info):
+            raise SnapshotError
+        write_flags = (
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        )
+        try:
+            output_fd = os.open(destination, write_flags, 0o600)
+        except OSError as error:
+            raise SnapshotError from error
+        try:
+            with os.fdopen(output_fd, "wb") as output:
+                while True:
+                    chunk = os.read(source_fd, SNAPSHOT_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    output.write(chunk)
+        except OSError as error:
+            raise SnapshotError from error
+        after = os.fstat(source_fd)
+        if _file_identity(after) != _file_identity(before):
+            raise SnapshotError
+        try:
+            current = os.lstat(source)
+        except OSError as error:
+            raise SnapshotError from error
+        if _file_identity(current) != _file_identity(before):
+            raise SnapshotError
     finally:
-        os.close(fd)
+        os.close(source_fd)
 
 
-def _read_only_uri(db_path, files):
+def _copy_snapshot(db_path, files, target_dir):
     raw = os.fspath(db_path)
-    header = _header_prefix(db_path)
-    wal_like = len(header) >= 20 and (header[18] == 2 or header[19] == 2)
-    journal = files["sidecars"]["journal"]
-    live_sidecars = any(
-        snap["present"] is not False
-        for snap in (files["wal"], files["shm"], journal)
-    )
-    # A WAL-format file with no WAL/SHM/journal present is self-contained.
-    # Avoiding the immutable flag whenever a live sidecar might exist is
-    # critical: immutable mode would ignore uncheckpointed WAL frames.
-    if wal_like and not live_sidecars:
-        query = "mode=ro&immutable=1"
-    else:
-        query = "mode=ro"
-    return Path(raw).absolute().as_uri() + "?" + query, query
+    snapshot = Path(target_dir) / "snapshot.sqlite"
+    try:
+        main_info = os.lstat(db_path)
+    except OSError as error:
+        raise SnapshotError from error
+    if not stat.S_ISREG(main_info.st_mode):
+        raise SnapshotError
+    if main_info.st_size != files["main"]["bytes"]:
+        raise SnapshotError
+    copied = ["main"]
+    expected_identities = {"main": _file_identity(main_info)}
+    _copy_snapshot_file(db_path, snapshot, main_info)
+    for label, suffix, recorded in (
+        ("wal", "-wal", files["wal"]),
+        ("journal", "-journal", files["sidecars"]["journal"]),
+    ):
+        if recorded["present"] is False:
+            expected_identities[label] = None
+            continue
+        if recorded["present"] is not True or recorded["bytes"] is None:
+            raise SnapshotError
+        source = raw + suffix
+        try:
+            info = os.lstat(source)
+        except OSError as error:
+            raise SnapshotError from error
+        if not stat.S_ISREG(info.st_mode) or info.st_size != recorded["bytes"]:
+            raise SnapshotError
+        expected_identities[label] = _file_identity(info)
+        _copy_snapshot_file(source, Path(str(snapshot) + suffix), info)
+        copied.append(label)
+    # Verify no required source file changed or appeared while later files
+    # were copied; otherwise the copy could mix two WAL positions.
+    for label, suffix in (("main", ""), ("wal", "-wal"), ("journal", "-journal")):
+        source = raw + suffix
+        expected = expected_identities[label]
+        try:
+            current = os.lstat(source)
+        except FileNotFoundError:
+            if expected is None:
+                continue
+            raise SnapshotError from None
+        except OSError as error:
+            raise SnapshotError from error
+        if expected is None or _file_identity(current) != expected:
+            raise SnapshotError
+    # SHM is a transient lock/read-mark file; SQLite can reconstruct or use a
+    # heap wal-index on the private copy without touching the caller's SHM.
+    return snapshot, copied
 
 
 def _connect_read_only(uri, timeout):
     return sqlite3.connect(
         uri, uri=True, timeout=timeout, isolation_level=None
     )
+
+
+def _dbstat_unavailable_reason(error):
+    message = str(error).lower()
+    if ("no such table: dbstat" in message
+            or "no such module: dbstat" in message
+            or ("no such vtab" in message and "dbstat" in message)):
+        return "dbstat accounting is unavailable in this SQLite build"
+    return "dbstat accounting could not be queried"
 
 
 def _collect_dbstat(connection):
@@ -365,7 +450,7 @@ def _load_baseline(baseline):
         return result
     try:
         value = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, ValueError, RecursionError, OverflowError):
         result["reason"] = "baseline file is not valid JSON"
         return result
     if not isinstance(value, dict):
@@ -383,6 +468,9 @@ def _load_baseline(baseline):
     if isinstance(raw_bytes, bool) or not isinstance(raw_bytes, int) or raw_bytes < 0:
         result["reason"] = "baseline raw allocation is missing"
         return result
+    if raw_bytes > MAX_SUPPORTED_INTEGER:
+        result["reason"] = "baseline raw allocation exceeds the supported range"
+        return result
     result["raw_allocation_bytes"] = raw_bytes
     workload = value.get("workload")
     if not isinstance(workload, dict):
@@ -395,10 +483,23 @@ def _load_baseline(baseline):
         if isinstance(count, bool) or not isinstance(count, int) or count < 0:
             result["reason"] = "baseline workload count is invalid"
             return result
+        if count > MAX_SUPPORTED_INTEGER:
+            result["reason"] = "baseline workload count exceeds the supported range"
+            return result
         result[key] = count
     result["valid"] = True
     result["reason"] = None
     return result
+
+
+def _bounded_ratio(numerator, denominator, scale=1):
+    try:
+        value = (numerator / denominator) * scale
+    except (OverflowError, ZeroDivisionError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return value
 
 
 def _ratios(footprint, workload, baseline):
@@ -416,8 +517,11 @@ def _ratios(footprint, workload, baseline):
         per_obs_reason = "observation count is zero"
         per_obs_value = None
     else:
-        per_obs_reason = None
-        per_obs_value = raw_bytes / observations
+        per_obs_value = _bounded_ratio(raw_bytes, observations)
+        per_obs_reason = (
+            None if per_obs_value is not None
+            else "bytes per observation exceeds the numeric range"
+        )
 
     growth = {
         "value": None,
@@ -446,7 +550,9 @@ def _ratios(footprint, workload, baseline):
         elif delta_turns < 0:
             growth["reason"] = "baseline has more turns than the current profile"
         else:
-            growth["value"] = delta_bytes / delta_turns * 1000
+            growth["value"] = _bounded_ratio(delta_bytes, delta_turns, 1000)
+            if growth["value"] is None:
+                growth["reason"] = "growth ratio exceeds the numeric range"
 
     return {
         "bytes_per_observation": {
@@ -460,7 +566,8 @@ def _ratios(footprint, workload, baseline):
     }
 
 
-def _build_footprint(files, page_count=None, free_pages=None, page_size=None):
+def _build_footprint(files, page_count=None, free_pages=None, page_size=None,
+                     journal_mode=None):
     main_bytes = files["main"]["bytes"]
     wal_bytes = files["wal"]["bytes"]
     shm_bytes = files["shm"]["bytes"]
@@ -522,8 +629,14 @@ def _build_footprint(files, page_count=None, free_pages=None, page_size=None):
             "profiling does not reclaim them"
         ),
         "wal_accounting": {
+            "journal_mode": journal_mode,
             "wal_bytes_in_raw_allocation": files["wal"]["present"] is not False,
-            "wal_frames_in_sqlite_page_count": True,
+            "wal_frames_in_sqlite_page_count": bool(
+                journal_mode == "wal"
+                and files["wal"]["present"] is True
+                and isinstance(files["wal"]["bytes"], int)
+                and files["wal"]["bytes"] > 0
+            ),
             "double_counted": False,
             "reason": None,
         },
@@ -536,6 +649,8 @@ def _workload(observations, turns):
             return None, f"{label} count was not supplied"
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             return None, f"{label} count is invalid"
+        if value > MAX_SUPPORTED_INTEGER:
+            return None, f"{label} count exceeds the supported range"
         return value, None
 
     observations, observation_reason = checked(observations, "observation")
@@ -548,7 +663,8 @@ def _workload(observations, turns):
     }
 
 
-def _non_ok_report(status, reason, files, baseline_info, observations, turns):
+def _non_ok_report(status, reason, files, baseline_info, observations, turns,
+                   include_dbstat=False):
     workload = _workload(observations, turns)
     footprint = {
         "raw_allocation_bytes": None,
@@ -566,13 +682,14 @@ def _non_ok_report(status, reason, files, baseline_info, observations, turns):
         "physical_savings_bytes": None,
         "physical_savings_reason": reason,
         "wal_accounting": {
-            "wal_bytes_in_raw_allocation": False,
-            "wal_frames_in_sqlite_page_count": False,
+            "journal_mode": None,
+            "wal_bytes_in_raw_allocation": None,
+            "wal_frames_in_sqlite_page_count": None,
             "double_counted": False,
             "reason": reason,
         },
     }
-    dbstat = _dbstat_unknown(reason, requested=False)
+    dbstat = _dbstat_unknown(reason, requested=bool(include_dbstat))
     ratios = _ratios(footprint, workload, baseline_info)
     return {
         "schema": SCHEMA,
@@ -582,6 +699,7 @@ def _non_ok_report(status, reason, files, baseline_info, observations, turns):
             "present": files["main"]["present"],
             "read_only": None,
             "user_version": None,
+            "journal_mode": None,
             "page_size": None,
             "page_count": None,
             "free_pages": None,
@@ -600,7 +718,12 @@ def _non_ok_report(status, reason, files, baseline_info, observations, turns):
 
 def profile_database(db_path, *, include_dbstat=False, observations=None,
                      turns=None, baseline=None, timeout=DEFAULT_TIMEOUT_SECONDS):
-    """Profile one explicit existing SQLite database without modifying it."""
+    """Profile one explicit existing SQLite database without modifying it.
+
+    Only a private temporary snapshot copy is opened by SQLite. The caller's
+    main file, WAL, SHM, journals and directory are never opened as a SQLite
+    database and are never checkpointed or written.
+    """
     path = Path(os.fspath(db_path))
     files, state = _file_snapshots(path)
     baseline_info = _load_baseline(baseline)
@@ -609,96 +732,137 @@ def profile_database(db_path, *, include_dbstat=False, observations=None,
     if state == "missing":
         return _non_ok_report(
             "missing", "database path does not exist", files,
-            baseline_info, observations, turns,
+            baseline_info, observations, turns, include_dbstat,
         )
     if state == "error":
         return _non_ok_report(
             "error", files["main"]["reason"] or "database path is not readable",
-            files, baseline_info, observations, turns,
+            files, baseline_info, observations, turns, include_dbstat,
         )
 
-    uri, query = _read_only_uri(path, files)
-    connection = None
     try:
-        connection = _connect_read_only(uri, timeout)
-        connection.execute("PRAGMA query_only=ON")
-        connection.execute("BEGIN")
-        try:
-            user_version = connection.execute("PRAGMA user_version").fetchone()[0]
-            page_size = connection.execute("PRAGMA page_size").fetchone()[0]
-            page_count = connection.execute("PRAGMA page_count").fetchone()[0]
-            free_pages = connection.execute("PRAGMA freelist_count").fetchone()[0]
-            values = (user_version, page_size, page_count, free_pages)
-            if any(isinstance(value, bool) or not isinstance(value, int) or value < 0
-                   for value in values):
-                raise sqlite3.DatabaseError("non-integer pragma result")
-            if page_size == 0:
-                raise sqlite3.DatabaseError("zero page size")
-            if include_dbstat:
-                try:
-                    categories, attributed_pages, attributed_bytes = _collect_dbstat(
-                        connection
-                    )
-                except sqlite3.Error:
-                    dbstat = _dbstat_unknown(
-                        "dbstat accounting is unavailable in this SQLite build",
-                        requested=True,
-                    )
-                else:
-                    dbstat = _dbstat_available(
-                        categories, attributed_pages, attributed_bytes,
-                        page_count, free_pages, page_size,
-                    )
-            else:
-                dbstat = _dbstat_unknown(
-                    "dbstat accounting was not requested; pass --dbstat",
-                    requested=False,
-                )
-        finally:
+        with tempfile.TemporaryDirectory(prefix="agenturm-profile-") as snapshot_dir:
             try:
-                connection.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-    except (sqlite3.Error, OSError):
-        return _non_ok_report(
-            "error", "database could not be read in read-only mode", files,
-            baseline_info, observations, turns,
-        )
-    finally:
-        if connection is not None:
-            connection.close()
+                snapshot_db, copied_labels = _copy_snapshot(
+                    path, files, Path(snapshot_dir)
+                )
+            except (SnapshotError, OSError):
+                return _non_ok_report(
+                    "error", "database snapshot could not be created", files,
+                    baseline_info, observations, turns, include_dbstat,
+                )
+            uri = snapshot_db.absolute().as_uri() + "?mode=ro"
+            connection = None
+            try:
+                connection = _connect_read_only(uri, timeout)
+                connection.execute("PRAGMA query_only=ON")
+                connection.execute("BEGIN")
+                try:
+                    user_version = connection.execute(
+                        "PRAGMA user_version"
+                    ).fetchone()[0]
+                    journal_mode = connection.execute(
+                        "PRAGMA journal_mode"
+                    ).fetchone()[0]
+                    page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+                    page_count = connection.execute("PRAGMA page_count").fetchone()[0]
+                    free_pages = connection.execute(
+                        "PRAGMA freelist_count"
+                    ).fetchone()[0]
+                    values = (user_version, page_size, page_count, free_pages)
+                    if any(
+                        isinstance(value, bool)
+                        or not isinstance(value, int)
+                        or value < 0
+                        for value in values
+                    ):
+                        raise sqlite3.DatabaseError("non-integer pragma result")
+                    if page_size == 0:
+                        raise sqlite3.DatabaseError("zero page size")
+                    if (
+                        not isinstance(journal_mode, str)
+                        or not journal_mode.isascii()
+                        or len(journal_mode) > 32
+                    ):
+                        raise sqlite3.DatabaseError("invalid journal mode result")
+                    journal_mode = journal_mode.lower()
+                    if include_dbstat:
+                        try:
+                            (
+                                categories,
+                                attributed_pages,
+                                attributed_bytes,
+                            ) = _collect_dbstat(connection)
+                        except sqlite3.Error as error:
+                            dbstat = _dbstat_unknown(
+                                _dbstat_unavailable_reason(error),
+                                requested=True,
+                            )
+                        else:
+                            dbstat = _dbstat_available(
+                                categories, attributed_pages, attributed_bytes,
+                                page_count, free_pages, page_size,
+                            )
+                    else:
+                        dbstat = _dbstat_unknown(
+                            "dbstat accounting was not requested; pass --dbstat",
+                            requested=False,
+                        )
+                finally:
+                    try:
+                        connection.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+            except (sqlite3.Error, OSError):
+                return _non_ok_report(
+                    "error", "database could not be read in read-only mode", files,
+                    baseline_info, observations, turns, include_dbstat,
+                )
+            finally:
+                if connection is not None:
+                    connection.close()
 
-    footprint = _build_footprint(files, page_count, free_pages, page_size)
-    report = {
-        "schema": SCHEMA,
-        "status": "ok",
-        "reason": None,
-        "database": {
-            "present": True,
-            "read_only": True,
-            "user_version": user_version,
-            "page_size": page_size,
-            "page_count": page_count,
-            "free_pages": free_pages,
-            "used_pages": page_count - free_pages,
-            "sqlite_page_bytes": page_count * page_size,
-            "reason": None,
-        },
-        "files": files,
-        "footprint": footprint,
-        "dbstat": dbstat,
-        "workload": workload,
-        "ratios": _ratios(footprint, workload, baseline_info),
-        "baseline": baseline_info,
-        "inspection": {
-            "read_only": True,
-            "uri_query": query,
-            "immutable_used": "immutable=1" in query,
-            "dbstat_requested": include_dbstat,
-            "created_paths": False,
-        },
-    }
-    return report
+            footprint = _build_footprint(
+                files, page_count, free_pages, page_size, journal_mode
+            )
+            return {
+                "schema": SCHEMA,
+                "status": "ok",
+                "reason": None,
+                "database": {
+                    "present": True,
+                    "read_only": True,
+                    "user_version": user_version,
+                    "journal_mode": journal_mode,
+                    "page_size": page_size,
+                    "page_count": page_count,
+                    "free_pages": free_pages,
+                    "used_pages": page_count - free_pages,
+                    "sqlite_page_bytes": page_count * page_size,
+                    "reason": None,
+                },
+                "files": files,
+                "footprint": footprint,
+                "dbstat": dbstat,
+                "workload": workload,
+                "ratios": _ratios(footprint, workload, baseline_info),
+                "baseline": baseline_info,
+                "inspection": {
+                    "read_only": True,
+                    "snapshot_copy": True,
+                    "snapshot_sidecars_copied": copied_labels,
+                    "caller_opened_by_sqlite": False,
+                    "uri_query": "mode=ro",
+                    "immutable_used": False,
+                    "dbstat_requested": include_dbstat,
+                    "created_paths": False,
+                },
+            }
+    except OSError:
+        return _non_ok_report(
+            "error", "database snapshot could not be created", files,
+            baseline_info, observations, turns, include_dbstat,
+        )
 
 
 def _nonnegative_int(text):

@@ -7,7 +7,10 @@ No test opens an operator store or inspects private row content.
 import hashlib
 import importlib.util
 import json
+import math
+import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -27,12 +30,21 @@ def _temporary_directory():
     return tempfile.TemporaryDirectory(dir=root if root.is_dir() else None)
 
 
+def _digest_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _snapshot(directory):
-    return {
-        entry.name: (entry.stat().st_size, hashlib.sha256(entry.read_bytes()).hexdigest())
-        for entry in sorted(Path(directory).iterdir(), key=lambda item: item.name)
-        if entry.is_file()
-    }
+    result = {}
+    for entry in sorted(Path(directory).iterdir(), key=lambda item: item.name):
+        info = entry.lstat()
+        if entry.is_file() and not entry.is_symlink():
+            result[entry.name] = (info.st_size, _digest_file(entry))
+    return result
 
 
 def _make_plain_db(path, rows=120, payload_bytes=400):
@@ -54,6 +66,42 @@ def _make_plain_db(path, rows=120, payload_bytes=400):
     return path
 
 
+def _make_live_wal_db(path, rows=400):
+    connection = sqlite3.connect(path)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA wal_autocheckpoint=0")
+    connection.execute(
+        "CREATE TABLE agenturm_observations ("
+        "id INTEGER PRIMARY KEY, event_id TEXT, payload TEXT)"
+    )
+    connection.executemany(
+        "INSERT INTO agenturm_observations(event_id, payload) VALUES (?, ?)",
+        [(f"event-{index}", "p" * 300) for index in range(rows)],
+    )
+    connection.commit()
+    return connection
+
+
+def _make_wal_only_fixture(tmp, rows=400):
+    source_dir = Path(tmp) / "wal-source"
+    source_dir.mkdir()
+    source_db = source_dir / "history.sqlite"
+    connection = _make_live_wal_db(source_db, rows=rows)
+    try:
+        wal = Path(str(source_db) + "-wal")
+        shm = Path(str(source_db) + "-shm")
+        if not wal.is_file() or not shm.is_file():
+            raise AssertionError("live WAL fixture missing sidecars")
+        dest_dir = Path(tmp) / "wal-only"
+        dest_dir.mkdir()
+        dest_db = dest_dir / "history.sqlite"
+        shutil.copyfile(source_db, dest_db)
+        shutil.copyfile(wal, Path(str(dest_db) + "-wal"))
+    finally:
+        connection.close()
+    return dest_dir, dest_db
+
+
 def _write_baseline(path, *, raw_bytes, observations, turns, schema=profile.SCHEMA, extra=None):
     value = {
         "schema": schema,
@@ -68,6 +116,18 @@ def _write_baseline(path, *, raw_bytes, observations, turns, schema=profile.SCHE
 
 
 class FootprintTests(unittest.TestCase):
+    def _assert_dbstat_unavailable(self, report):
+        dbstat = report["dbstat"]
+        self.assertFalse(dbstat["available"])
+        self.assertFalse(dbstat["coverage"]["complete"])
+        self.assertIsNone(dbstat["attributed_pages"])
+        self.assertIsNone(dbstat["attributed_bytes"])
+        self.assertTrue(dbstat["reason"])
+        for category in dbstat["categories"].values():
+            self.assertIsNone(category["pages"])
+            self.assertIsNone(category["bytes"])
+            self.assertTrue(category["reason"])
+
     def test_v2_a02_empty(self):
         with _temporary_directory() as tmp:
             db = Path(tmp) / "history.sqlite"
@@ -96,6 +156,11 @@ class FootprintTests(unittest.TestCase):
             self.assertGreaterEqual(report["database"]["page_count"], 1)
             self.assertGreater(report["database"]["page_size"], 0)
             self.assertEqual(report["database"]["free_pages"], 0)
+            self.assertFalse(
+                report["footprint"]["wal_accounting"]
+                ["wal_frames_in_sqlite_page_count"]
+            )
+            self.assertNotEqual(report["database"]["journal_mode"], "wal")
             per_observation = report["ratios"]["bytes_per_observation"]
             self.assertIsNone(per_observation["value"])
             self.assertTrue(per_observation["reason"])
@@ -133,19 +198,8 @@ class FootprintTests(unittest.TestCase):
     def test_v2_a02_wal(self):
         with _temporary_directory() as tmp:
             db = Path(tmp) / "history.sqlite"
-            connection = sqlite3.connect(db)
+            connection = _make_live_wal_db(db, rows=400)
             try:
-                connection.execute("PRAGMA journal_mode=WAL")
-                connection.execute("PRAGMA wal_autocheckpoint=0")
-                connection.execute(
-                    "CREATE TABLE agenturm_observations ("
-                    "id INTEGER PRIMARY KEY, event_id TEXT, payload TEXT)"
-                )
-                connection.executemany(
-                    "INSERT INTO agenturm_observations(event_id, payload) VALUES (?, ?)",
-                    [(f"event-{index}", "p" * 300) for index in range(400)],
-                )
-                connection.commit()
                 wal = Path(str(db) + "-wal")
                 shm = Path(str(db) + "-shm")
                 self.assertTrue(wal.is_file())
@@ -156,27 +210,48 @@ class FootprintTests(unittest.TestCase):
                     "shm": shm.stat().st_size,
                 }
                 self.assertGreater(before["wal"], 0)
+                before_state = _snapshot(tmp)
 
                 real_connect = sqlite3.connect
                 seen_uris = []
+                snapshot_paths = []
+                real_temporary_directory = profile.tempfile.TemporaryDirectory
 
                 def recording_connect(*args, **kwargs):
                     seen_uris.append(str(args[0]))
                     return real_connect(*args, **kwargs)
 
+                def recording_temporary_directory(*args, **kwargs):
+                    directory = real_temporary_directory(*args, **kwargs)
+                    snapshot_paths.append(directory.name)
+                    return directory
+
                 with mock.patch.object(profile.sqlite3, "connect",
-                                       side_effect=recording_connect):
+                                       side_effect=recording_connect), \
+                        mock.patch.object(
+                            profile.tempfile, "TemporaryDirectory",
+                            side_effect=recording_temporary_directory,
+                        ):
                     first = profile.profile_database(
                         db, include_dbstat=True, observations=400, turns=200
                     )
                 self.assertTrue(any("mode=ro" in uri for uri in seen_uris))
                 self.assertFalse(any("immutable=1" in uri for uri in seen_uris))
                 self.assertEqual(first["status"], "ok")
-                # A read-only inspection neither checkpoints nor rewrites live WAL.
-                self.assertEqual(db.stat().st_size, before["main"])
-                self.assertEqual(wal.stat().st_size, before["wal"])
-                self.assertEqual(shm.stat().st_size, before["shm"])
-                self.assertTrue(wal.is_file())
+                self.assertTrue(snapshot_paths)
+                for snapshot_path in snapshot_paths:
+                    self.assertFalse(Path(snapshot_path).exists())
+                    self.assertNotIn(snapshot_path, json.dumps(first))
+                # A read-only inspection neither checkpoints nor rewrites the
+                # caller's main DB, live WAL or SHM read marks.
+                self.assertEqual(_snapshot(tmp), before_state)
+                self.assertEqual(first["inspection"]["snapshot_copy"], True)
+                self.assertEqual(first["inspection"]["immutable_used"], False)
+                self.assertEqual(first["database"]["journal_mode"], "wal")
+                self.assertTrue(
+                    first["footprint"]["wal_accounting"]
+                    ["wal_frames_in_sqlite_page_count"]
+                )
                 self.assertEqual(first["files"]["wal"]["bytes"], before["wal"])
                 self.assertEqual(first["files"]["shm"]["bytes"], before["shm"])
                 raw = first["footprint"]["raw_allocation_bytes"]
@@ -204,9 +279,11 @@ class FootprintTests(unittest.TestCase):
                 self.assertGreater(wal_grown, before["wal"])
                 main_after = db.stat().st_size
                 shm_after = shm.stat().st_size
+                grown_state = _snapshot(tmp)
                 second = profile.profile_database(
                     db, include_dbstat=True, observations=800, turns=400
                 )
+                self.assertEqual(_snapshot(tmp), grown_state)
                 self.assertEqual(second["files"]["wal"]["bytes"], wal_grown)
                 delta_raw = (
                     second["footprint"]["raw_allocation_bytes"]
@@ -221,6 +298,62 @@ class FootprintTests(unittest.TestCase):
                 self.assertEqual(wal.stat().st_size, wal_grown)
             finally:
                 connection.close()
+
+    def test_v2_a02_wal_without_shm(self):
+        with _temporary_directory() as tmp:
+            dest_dir, db = _make_wal_only_fixture(tmp, rows=300)
+            wal = Path(str(db) + "-wal")
+            self.assertFalse(Path(str(db) + "-shm").exists())
+            before_state = _snapshot(dest_dir)
+            report = profile.profile_database(
+                db, include_dbstat=True, observations=300, turns=150
+            )
+            self.assertEqual(report["status"], "ok")
+            self.assertEqual(_snapshot(dest_dir), before_state)
+            self.assertFalse(Path(str(db) + "-shm").exists())
+            self.assertEqual(report["inspection"]["snapshot_copy"], True)
+            self.assertEqual(report["files"]["shm"]["present"], False)
+            self.assertEqual(report["files"]["shm"]["bytes"], 0)
+            self.assertEqual(report["files"]["wal"]["bytes"], wal.stat().st_size)
+            self.assertGreater(report["database"]["page_count"], 1)
+            self.assertEqual(
+                report["footprint"]["raw_allocation_bytes"],
+                db.stat().st_size + wal.stat().st_size,
+            )
+            self.assertEqual(report["database"]["journal_mode"], "wal")
+            self.assertTrue(
+                report["footprint"]["wal_accounting"]
+                ["wal_frames_in_sqlite_page_count"]
+            )
+            if report["dbstat"]["available"]:
+                self.assertTrue(report["dbstat"]["coverage"]["complete"])
+            else:
+                self._assert_dbstat_unavailable(report)
+
+    def test_v2_a02_read_only_directory(self):
+        with _temporary_directory() as tmp:
+            dest_dir, db = _make_wal_only_fixture(tmp, rows=120)
+            wal = Path(str(db) + "-wal")
+            before_state = _snapshot(dest_dir)
+            for path in (db, wal):
+                os.chmod(path, 0o444)
+            os.chmod(dest_dir, 0o555)
+            try:
+                report = profile.profile_database(
+                    db, include_dbstat=True, observations=120, turns=60
+                )
+                self.assertEqual(report["status"], "ok")
+                self.assertEqual(_snapshot(dest_dir), before_state)
+                self.assertFalse(Path(str(db) + "-shm").exists())
+                self.assertEqual(report["files"]["wal"]["bytes"], wal.stat().st_size)
+                self.assertEqual(
+                    report["footprint"]["raw_allocation_bytes"],
+                    db.stat().st_size + wal.stat().st_size,
+                )
+            finally:
+                os.chmod(dest_dir, 0o700)
+                for path in (db, wal):
+                    os.chmod(path, 0o600)
 
     def test_v2_a02_free(self):
         with _temporary_directory() as tmp:
@@ -260,11 +393,19 @@ class FootprintTests(unittest.TestCase):
             )
             self.assertIsNone(report["footprint"]["physical_savings_bytes"])
             self.assertIn("reusable", report["footprint"]["physical_savings_reason"])
-            self.assertTrue(report["dbstat"]["coverage"]["complete"])
-            self.assertEqual(
-                report["dbstat"]["attributed_pages"],
-                report["database"]["page_count"] - free_pages,
+            self.assertNotEqual(report["database"]["journal_mode"], "wal")
+            self.assertFalse(
+                report["footprint"]["wal_accounting"]
+                ["wal_frames_in_sqlite_page_count"]
             )
+            if report["dbstat"]["available"]:
+                self.assertTrue(report["dbstat"]["coverage"]["complete"])
+                self.assertEqual(
+                    report["dbstat"]["attributed_pages"],
+                    report["database"]["page_count"] - free_pages,
+                )
+            else:
+                self._assert_dbstat_unavailable(report)
             # The free pages are reusable by later inserts without file growth.
             connection = sqlite3.connect(db)
             try:
@@ -297,9 +438,18 @@ class FootprintTests(unittest.TestCase):
             self.assertIsNone(report["database"]["free_pages"])
             self.assertIsNone(report["ratios"]["bytes_per_observation"]["value"])
             self.assertTrue(report["ratios"]["bytes_per_observation"]["reason"])
+            self.assertEqual(report["dbstat"]["requested"], False)
             self.assertFalse(missing.exists())
             self.assertEqual(sorted(path.name for path in Path(tmp).iterdir()),
                              before_entries)
+
+            missing_requested = profile.profile_database(
+                missing, include_dbstat=True
+            )
+            self.assertEqual(missing_requested["status"], "missing")
+            self.assertEqual(missing_requested["dbstat"]["requested"], True)
+            self.assertFalse(missing_requested["dbstat"]["available"])
+            self._assert_dbstat_unavailable(missing_requested)
 
             existing = _make_plain_db(Path(tmp) / "existing.sqlite", rows=30)
             with mock.patch.object(
@@ -326,6 +476,25 @@ class FootprintTests(unittest.TestCase):
             self.assertIsInstance(
                 partial["ratios"]["bytes_per_observation"]["value"], float
             )
+
+            # An arbitrary SQL failure is not misreported as a SQLite build
+            # lacking dbstat; it gets its own honest fixed reason.
+            with mock.patch.object(
+                profile,
+                "_collect_dbstat",
+                side_effect=sqlite3.OperationalError("synthetic SQL failure"),
+            ):
+                sql_error = profile.profile_database(
+                    existing, include_dbstat=True, observations=30, turns=15
+                )
+            self.assertEqual(sql_error["status"], "ok")
+            self.assertTrue(sql_error["dbstat"]["requested"])
+            self.assertFalse(sql_error["dbstat"]["available"])
+            self.assertNotIn(
+                "unavailable in this SQLite build", sql_error["dbstat"]["reason"]
+            )
+            self.assertTrue(sql_error["dbstat"]["reason"])
+            self._assert_dbstat_unavailable(sql_error)
 
             # Partial attribution: available dbstat that omits pages is
             # reported as incomplete coverage, never as full or zero.
@@ -404,7 +573,10 @@ class FootprintTests(unittest.TestCase):
                 self.assertNotIn(sentinel, output)
             report = json.loads(result.stdout)
             self.assertEqual(report["status"], "ok")
-            self.assertTrue(report["dbstat"]["available"])
+            if report["dbstat"]["available"]:
+                self.assertTrue(report["dbstat"]["coverage"]["complete"])
+            else:
+                self._assert_dbstat_unavailable(report)
             self.assertEqual(report["files"]["sidecars"]["workspace_ledger"]["bytes"],
                              len(sentinel_content.encode()))
 
@@ -459,6 +631,97 @@ class FootprintTests(unittest.TestCase):
             self.assertIsNone(rejected_growth["value"])
             self.assertEqual(rejected["baseline"]["valid"], False)
             self.assertIn("schema", rejected_growth["reason"])
+
+    def test_v2_a02_baseline_hostile(self):
+        with _temporary_directory() as tmp:
+            db = _make_plain_db(Path(tmp) / "history.sqlite", rows=30)
+            raw = profile.profile_database(db)["footprint"]["raw_allocation_bytes"]
+
+            # Python's integer string limit rejects 5,000 digits during
+            # parsing; this must become a structured invalid baseline.
+            digits = Path(tmp) / "digits.json"
+            digits.write_text(
+                '{"schema":"%s","footprint":{"raw_allocation_bytes":%s},'
+                '"workload":{"observations":30,"turns":20}}'
+                % (profile.SCHEMA, "9" * 5000),
+                encoding="utf-8",
+            )
+            report = profile.profile_database(
+                db, observations=30, turns=20, baseline=digits
+            )
+            self.assertEqual(report["status"], "ok")
+            self.assertEqual(report["baseline"]["supplied"], True)
+            self.assertEqual(report["baseline"]["valid"], False)
+            self.assertTrue(report["baseline"]["reason"])
+            self.assertIsNone(report["baseline"]["raw_allocation_bytes"])
+            growth = report["ratios"]["baseline_growth_per_1000_turns"]
+            self.assertIsNone(growth["value"])
+            self.assertTrue(growth["reason"])
+            result = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT), "--db", str(db),
+                 "--observations", "30", "--turns", "20", "--baseline", str(digits)],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0)
+            parsed = json.loads(result.stdout)
+            self.assertEqual(parsed["baseline"]["valid"], False)
+            self.assertNotIn("Traceback", result.stdout + result.stderr)
+
+            # Deeply nested JSON raises RecursionError in json.loads.
+            nested = Path(tmp) / "nested.json"
+            nested.write_text("[" * 4000 + "]" * 4000, encoding="utf-8")
+            nested_report = profile.profile_database(
+                db, observations=30, turns=20, baseline=nested
+            )
+            self.assertEqual(nested_report["baseline"]["valid"], False)
+            self.assertTrue(nested_report["baseline"]["reason"])
+            self.assertIsNone(
+                nested_report["ratios"]["baseline_growth_per_1000_turns"]["value"]
+            )
+
+            # A 4,001-digit integer parses under the digit limit but must be
+            # rejected before overflow-prone arithmetic.
+            enormous = Path(tmp) / "enormous.json"
+            enormous.write_text(
+                '{"schema":"%s","footprint":{"raw_allocation_bytes":%s},'
+                '"workload":{"observations":30,"turns":20}}'
+                % (profile.SCHEMA, "1" + "0" * 4000),
+                encoding="utf-8",
+            )
+            enormous_report = profile.profile_database(
+                db, observations=30, turns=20, baseline=enormous
+            )
+            self.assertEqual(enormous_report["baseline"]["valid"], False)
+            self.assertTrue(enormous_report["baseline"]["reason"])
+            self.assertIsNone(
+                enormous_report["ratios"]["baseline_growth_per_1000_turns"]["value"]
+            )
+            json.dumps(enormous_report, allow_nan=False)
+
+            # Largest supported signed-64-bit counts still yield finite,
+            # serializable ratios rather than overflow.
+            max_integer = 2**63 - 1
+            largest = _write_baseline(
+                Path(tmp) / "largest.json",
+                raw_bytes=max_integer,
+                observations=max_integer,
+                turns=max_integer - 1,
+            )
+            largest_report = profile.profile_database(
+                db,
+                observations=max_integer,
+                turns=max_integer,
+                baseline=largest,
+            )
+            largest_growth = largest_report["ratios"][
+                "baseline_growth_per_1000_turns"
+            ]
+            self.assertEqual(largest_growth["delta_turns"], 1)
+            self.assertEqual(largest_growth["delta_bytes"], raw - max_integer)
+            self.assertTrue(math.isfinite(largest_growth["value"]))
+            per_observation = largest_report["ratios"]["bytes_per_observation"]
+            self.assertTrue(math.isfinite(per_observation["value"]))
+            json.dumps(largest_report, allow_nan=False)
 
     def test_v2_a02_read_only_and_categories(self):
         with _temporary_directory() as tmp:
@@ -520,21 +783,24 @@ class FootprintTests(unittest.TestCase):
                 db, include_dbstat=True, observations=120, turns=60
             )
             self.assertEqual(_snapshot(tmp), before)
-            self.assertTrue(report["dbstat"]["available"])
-            self.assertTrue(report["dbstat"]["coverage"]["complete"])
-            categories = report["dbstat"]["categories"]
-            for name in ("tables", "indexes", "receipts", "retired_identities",
-                         "auxiliary_metadata", "other"):
-                self.assertIn(name, categories)
-                self.assertIsInstance(categories[name]["pages"], int)
-                self.assertIsInstance(categories[name]["bytes"], int)
-            for name in ("tables", "indexes", "receipts", "retired_identities",
-                         "auxiliary_metadata"):
-                self.assertGreater(categories[name]["bytes"], 0, name)
-            self.assertEqual(
-                sum(category["pages"] for category in categories.values()),
-                report["database"]["page_count"] - report["database"]["free_pages"],
-            )
+            self.assertEqual(report["inspection"]["snapshot_copy"], True)
+            if report["dbstat"]["available"]:
+                self.assertTrue(report["dbstat"]["coverage"]["complete"])
+                categories = report["dbstat"]["categories"]
+                for name in ("tables", "indexes", "receipts", "retired_identities",
+                             "auxiliary_metadata", "other"):
+                    self.assertIn(name, categories)
+                    self.assertIsInstance(categories[name]["pages"], int)
+                    self.assertIsInstance(categories[name]["bytes"], int)
+                for name in ("tables", "indexes", "receipts", "retired_identities",
+                             "auxiliary_metadata"):
+                    self.assertGreater(categories[name]["bytes"], 0, name)
+                self.assertEqual(
+                    sum(category["pages"] for category in categories.values()),
+                    report["database"]["page_count"] - report["database"]["free_pages"],
+                )
+            else:
+                self._assert_dbstat_unavailable(report)
 
             # A clean WAL-format store with no sidecars stays sidecar-free.
             wal_db = Path(tmp) / "offline-wal.sqlite"
