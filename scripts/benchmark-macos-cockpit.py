@@ -24,6 +24,7 @@ import shutil
 import signal
 import sqlite3
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -711,20 +712,13 @@ class ResourceSampler:
         # Allocate extra room for newer rusage_info versions; parse the stable v2 prefix.
         buffer = ctypes.create_string_buffer(1024)
         try:
-            if library.proc_pid_rusage(self.pid, 2, buffer) != 0:
+            if library.proc_pid_rusage(
+                self.pid, 2, ctypes.cast(buffer, ctypes.c_void_p)
+            ) != 0:
                 return None
         except OSError:
             return None
-        data = buffer.raw
-        user_ns, system_ns, pkg_wakeups, interrupt_wakeups = struct.unpack_from("<QQQQ", data, 16)
-        resident, _phys_footprint = struct.unpack_from("<QQ", data, 64)
-        disk_read, _disk_written = struct.unpack_from("<QQ", data, 144)
-        return {
-            "cpu_s": (user_ns + system_ns) / 1_000_000_000,
-            "rss_bytes": resident,
-            "disk_read_bytes": disk_read,
-            "wakeups": pkg_wakeups + interrupt_wakeups,
-        }
+        return parse_macos_rusage_v2(buffer.raw)
 
     def _macos_open_fds(self):
         lsof = shutil.which("lsof") or "/usr/sbin/lsof"
@@ -771,6 +765,50 @@ class ResourceSampler:
 
     def sample(self):
         return self.snapshot()
+
+
+def parse_macos_rusage_v2(data):
+    """Parse the stable rusage_info_v2 prefix returned by proc_pid_rusage."""
+    if len(data) < 160:
+        return None
+    try:
+        user_ns, system_ns, pkg_wakeups, interrupt_wakeups = struct.unpack_from(
+            "<QQQQ", data, 16
+        )
+        resident, _phys_footprint = struct.unpack_from("<QQ", data, 64)
+        disk_read, _disk_written = struct.unpack_from("<QQ", data, 144)
+    except struct.error:
+        return None
+    return {
+        "cpu_s": (user_ns + system_ns) / 1_000_000_000,
+        "rss_bytes": resident,
+        "disk_read_bytes": disk_read,
+        "wakeups": pkg_wakeups + interrupt_wakeups,
+    }
+
+
+def parse_pmset_state(power_text, battery_text):
+    """Parse pmset -g / -g batt output without assuming single-space fields."""
+    low = None
+    for line in power_text.splitlines():
+        fields = line.strip().split()
+        if len(fields) >= 2 and fields[0].lower() == "lowpowermode":
+            low = fields[1]
+            break
+    mode = "low-power" if low == "1" else ("normal" if low == "0" else "unknown")
+    battery_lower = battery_text.lower()
+    if "battery power" in battery_lower:
+        source = "battery"
+    elif "ac power" in battery_lower:
+        source = "ac"
+    else:
+        source = "unknown"
+    return {
+        "mode": mode,
+        "source": source,
+        "lowpowermode": low,
+        "source_command": "pmset -g / pmset -g batt",
+    }
 
 
 def summarize_resources(samples, duration_s, scenario, role, arm):
@@ -1517,27 +1555,19 @@ def environment_metadata(args, fixture):
             memory = int(subprocess.check_output([sysctl, "-n", "hw.memsize"], text=True, timeout=3).strip())
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
+        pmset = shutil.which("pmset") or "/usr/bin/pmset"
+        power_text = ""
+        battery_text = ""
         try:
-            pmset = shutil.which("pmset") or "/usr/bin/pmset"
             power_text = subprocess.check_output([pmset, "-g"], text=True, timeout=3)
-            low = next(
-                (line.split()[1] for line in power_text.splitlines() if line.strip().startswith("lowpowermode")),
-                None,
-            )
-            battery_text = ""
-            try:
-                battery_text = subprocess.check_output([pmset, "-g", "batt"], text=True, timeout=3)
-            except (OSError, subprocess.SubprocessError):
-                pass
-            source = "battery" if "Battery Power" in battery_text else ("ac" if "AC Power" in battery_text else "unknown")
-            power = {
-                "mode": "low-power" if low == "1" else ("normal" if low == "0" else "unknown"),
-                "source": source,
-                "lowpowermode": low,
-                "source_command": "pmset -g / pmset -g batt",
-            }
         except (OSError, subprocess.SubprocessError):
             pass
+        try:
+            battery_text = subprocess.check_output([pmset, "-g", "batt"], text=True, timeout=3)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if power_text or battery_text:
+            power = parse_pmset_state(power_text, battery_text)
     elif system == "Linux":
         try:
             for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
@@ -1955,7 +1985,6 @@ def main(argv=None):
         "drains": [],
         "process_lifecycle": [],
     }
-    created_temp = args.work_dir is None
     if args.work_dir is None:
         temp = tempfile.TemporaryDirectory(prefix="agenturm-d035-")
         work = Path(temp.name).resolve()
