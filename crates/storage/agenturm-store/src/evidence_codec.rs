@@ -20,8 +20,11 @@
 //! a `u32` little-endian byte length followed by the exact record bytes. Every
 //! block is compressed independently so no shared dictionary or cross-block
 //! state exists. Decoding validates all header fields and limits before
-//! allocation, then streams decompression into a bounded buffer capped at the
-//! declared length and rejects trailing compressed or uncompressed data.
+//! allocation, rejects legacy Zstd magic and standard frame headers declaring a
+//! window above 256 KiB before invoking the Zstd C decoder, then streams
+//! decompression into a bounded buffer capped at the declared length and
+//! rejects trailing compressed or uncompressed data. The `zstd` dependency is
+//! built with `default-features = false` so legacy formats are not compiled.
 
 use sha2::{Digest, Sha256};
 use std::fmt::{self, Display, Formatter};
@@ -37,6 +40,8 @@ pub const CODEC_ID_ZSTD_LEVEL_3: u8 = 1;
 pub const ZSTD_LEVEL: i32 = 3;
 /// Maximum Zstd window log accepted while decoding a bounded block.
 pub const ZSTD_WINDOW_LOG_MAX: u32 = 18;
+/// Maximum Zstd window size accepted while decoding a bounded block.
+pub const MAX_ZSTD_WINDOW_BYTES: usize = 1 << ZSTD_WINDOW_LOG_MAX;
 /// Fixed frame header length in bytes.
 pub const HEADER_BYTES: usize = 56;
 /// Bytes in each uncompressed record length prefix.
@@ -60,6 +65,19 @@ const OFF_RECORD_COUNT: usize = 12;
 const OFF_UNCOMPRESSED_LEN: usize = 16;
 const OFF_COMPRESSED_LEN: usize = 20;
 const OFF_CHECKSUM: usize = 24;
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+/// Legacy v0.1-v0.7 magic numbers, including both v0.1 byte orders.
+/// Frames with these magic values are never valid codec-ID-1 payloads.
+const LEGACY_ZSTD_MAGICS: [[u8; 4]; 8] = [
+    [0xfd, 0x2f, 0xb5, 0x1e],
+    [0x1e, 0xb5, 0x2f, 0xfd],
+    [0x22, 0xb5, 0x2f, 0xfd],
+    [0x23, 0xb5, 0x2f, 0xfd],
+    [0x24, 0xb5, 0x2f, 0xfd],
+    [0x25, 0xb5, 0x2f, 0xfd],
+    [0x26, 0xb5, 0x2f, 0xfd],
+    [0x27, 0xb5, 0x2f, 0xfd],
+];
 
 /// Deterministic failures from block encoding, decoding and batch routing.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -78,6 +96,8 @@ pub enum CodecError {
     InvalidCompressedLength(u32),
     Truncated,
     TrailingData,
+    LegacyZstdUnsupported,
+    ZstdWindowTooLarge { window_size: u64, limit: u64 },
     CorruptPayload,
     ChecksumMismatch,
     ExpansionExceedsDeclared,
@@ -125,6 +145,15 @@ impl Display for CodecError {
             }
             Self::Truncated => write!(formatter, "evidence block is truncated"),
             Self::TrailingData => write!(formatter, "evidence block has trailing data"),
+            Self::LegacyZstdUnsupported => {
+                write!(formatter, "legacy Zstd frames are not supported")
+            }
+            Self::ZstdWindowTooLarge { window_size, limit } => {
+                write!(
+                    formatter,
+                    "Zstd frame window {window_size} exceeds the {limit}-byte limit"
+                )
+            }
             Self::CorruptPayload => write!(formatter, "evidence block payload is corrupt"),
             Self::ChecksumMismatch => write!(formatter, "evidence block checksum does not match"),
             Self::ExpansionExceedsDeclared => {
@@ -358,7 +387,109 @@ pub fn decode_block(bytes: &[u8]) -> Result<DecodedBlock, CodecError> {
     })
 }
 
+/// Rejects legacy Zstd magic and oversized/truncated standard frame headers in
+/// Rust before invoking the C decoder or allocating its window.
+///
+/// `zstd` is built with `default-features = false` (no legacy support), and the
+/// decoder also sets `window_log_max(18)` as defense in depth. This check makes
+/// the bound explicit before any C heap allocation: standard frames may declare
+/// at most `MAX_ZSTD_WINDOW_BYTES` (256 KiB) through either the window
+/// descriptor or a single-segment content size.
+fn validate_zstd_frame_header(compressed: &[u8]) -> Result<(), CodecError> {
+    if compressed.len() < 4 {
+        return Err(CodecError::CorruptPayload);
+    }
+    let magic = &compressed[..4];
+    if LEGACY_ZSTD_MAGICS.iter().any(|legacy| magic == legacy) {
+        return Err(CodecError::LegacyZstdUnsupported);
+    }
+    if magic != ZSTD_MAGIC {
+        return Err(CodecError::CorruptPayload);
+    }
+    if compressed.len() < 5 {
+        return Err(CodecError::CorruptPayload);
+    }
+    let descriptor = compressed[4];
+    if descriptor & 0x08 != 0 {
+        return Err(CodecError::CorruptPayload);
+    }
+    let dictionary_id_flag = descriptor & 0x03;
+    let single_segment = (descriptor & 0x20) != 0;
+    let content_size_flag = descriptor >> 6;
+    let mut offset = 5usize;
+    if !single_segment {
+        let window_descriptor = *compressed.get(offset).ok_or(CodecError::CorruptPayload)?;
+        offset += 1;
+        let exponent = u32::from(window_descriptor >> 3) + 10;
+        let base = 1u64
+            .checked_shl(exponent)
+            .ok_or(CodecError::CorruptPayload)?;
+        let window_size = base + (base >> 3) * u64::from(window_descriptor & 7);
+        if window_size > MAX_ZSTD_WINDOW_BYTES as u64 {
+            return Err(CodecError::ZstdWindowTooLarge {
+                window_size,
+                limit: MAX_ZSTD_WINDOW_BYTES as u64,
+            });
+        }
+    }
+    let dictionary_id_bytes = match dictionary_id_flag {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    offset = offset
+        .checked_add(dictionary_id_bytes)
+        .ok_or(CodecError::CorruptPayload)?;
+    if offset > compressed.len() {
+        return Err(CodecError::CorruptPayload);
+    }
+    let content_size_bytes = match content_size_flag {
+        0 => usize::from(single_segment),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let header_end = offset
+        .checked_add(content_size_bytes)
+        .ok_or(CodecError::CorruptPayload)?;
+    if header_end > compressed.len() {
+        return Err(CodecError::CorruptPayload);
+    }
+    if single_segment {
+        let frame_content_size = match content_size_bytes {
+            1 => u64::from(compressed[offset]),
+            2 => {
+                u64::from(u16::from_le_bytes([
+                    compressed[offset],
+                    compressed[offset + 1],
+                ])) + 256
+            }
+            4 => u64::from(u32::from_le_bytes([
+                compressed[offset],
+                compressed[offset + 1],
+                compressed[offset + 2],
+                compressed[offset + 3],
+            ])),
+            8 => u64::from_le_bytes(
+                compressed[offset..offset + 8]
+                    .try_into()
+                    .map_err(|_| CodecError::CorruptPayload)?,
+            ),
+            _ => return Err(CodecError::CorruptPayload),
+        };
+        if frame_content_size > MAX_ZSTD_WINDOW_BYTES as u64 {
+            return Err(CodecError::ZstdWindowTooLarge {
+                window_size: frame_content_size,
+                limit: MAX_ZSTD_WINDOW_BYTES as u64,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn decompress_bounded(compressed: &[u8], declared_len: usize) -> Result<Vec<u8>, CodecError> {
+    validate_zstd_frame_header(compressed)?;
     let mut decoder = zstd::stream::read::Decoder::with_buffer(compressed)
         .map_err(|_| CodecError::CorruptPayload)?
         .single_frame();

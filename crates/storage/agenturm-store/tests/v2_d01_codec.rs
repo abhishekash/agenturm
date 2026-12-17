@@ -1,10 +1,6 @@
 //! Contract and adversarial tests for the D01 bounded versioned Zstd block codec.
 
-#[allow(dead_code)]
-#[path = "../src/evidence_codec.rs"]
-mod evidence_codec;
-
-use evidence_codec::{
+use agenturm_store::evidence_codec::{
     CODEC_ID_ZSTD_LEVEL_3, CodecError, EncodedBatch, FRAME_VERSION, HEADER_BYTES,
     MAX_BLOCK_COMPRESSED_BYTES, MAX_BLOCK_FRAME_BYTES, MAX_BLOCK_RECORDS,
     MAX_BLOCK_UNCOMPRESSED_BYTES, MAX_RECORD_BYTES, OversizedRecord, decode_block, encode_batch,
@@ -249,6 +245,22 @@ fn v2_d01_invalid() {
     inner_trailing.extend_from_slice(compressed);
     inner_trailing.push(0);
     assert_eq!(decode_block(&inner_trailing), Err(CodecError::TrailingData));
+
+    // Truncation inside the Zstd compressed stream with an adjusted outer
+    // compressed_len is rejected by the decoder instead of being mistaken for
+    // a complete payload.
+    let mut inner_truncated = block.clone();
+    inner_truncated.pop();
+    let truncated_compressed_len = inner_truncated.len() - HEADER_BYTES;
+    write_u32(
+        &mut inner_truncated,
+        OFF_COMPRESSED_LEN,
+        truncated_compressed_len as u32,
+    );
+    assert_eq!(
+        decode_block(&inner_truncated),
+        Err(CodecError::CorruptPayload)
+    );
 
     // Unknown magic, version, codec, flags and reserved byte are rejected.
     let mut bad_magic = block.clone();

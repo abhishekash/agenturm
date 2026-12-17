@@ -12,7 +12,7 @@ rusqlite = { version = "0.37", features = ["backup", "bundled", "hooks"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
-zstd = "0.14"
+zstd = { version = "0.14", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 agenturm-storage-lease = { path = "../agenturm-storage-lease" }
