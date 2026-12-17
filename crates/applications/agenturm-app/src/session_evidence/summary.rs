@@ -15,21 +15,26 @@ use agenturm_kernel::permission::PermissionDecisionKind;
 use agenturm_kernel::turn_lifecycle::{
     TurnKey, TurnLifecycle, TurnTransitionKind, reduce_turn_lifecycles,
 };
+use agenturm_kernel::verification_outcome::{
+    OutcomeScopeKey, ScopedVerificationOutcome, VerificationOutcomeReduction, WaitResolutionKind,
+    parse_check_result, reduce_verification_outcomes,
+};
 use agenturm_kernel::work_summary::{
     ActionResult, ActionSummary, ChangeEvidence, CheckFact, CheckResult, CoverageReason,
-    CoverageState, EvidenceCoverage, FactRef, MAX_WORK_SUMMARY_CHANGES, MAX_WORK_SUMMARY_CHECKS,
-    MAX_WORK_SUMMARY_FACTS, MAX_WORK_SUMMARY_LABEL_BYTES, MAX_WORK_SUMMARY_TEXT_BYTES,
-    MAX_WORK_TASK_TITLE_BYTES, OutcomeState, OutcomeSummary, PendingRequestReason,
-    PendingRequestSummary, RecordedLifecycle, RelationshipSummary, ReportedChangeFact,
-    ReportedChangesSummary, SourceSessionKey, SourceSessionSummary, SummaryAnchor, SummaryTotal,
-    SummaryValue, TaskOrigin, TurnWorkerKey, TurnWorkerSummary, UsageSummary, VerificationStatus,
-    VerificationSummary, WORK_SUMMARY_CONTRACT_VERSION, WorkActionKind, WorkSummary,
-    WorkSummaryScope, WorkTask, WorkTaskReference, recorded_time,
+    CoverageState, EvidenceCoverage, FactRef, MAX_WORK_SUMMARY_CHANGES, MAX_WORK_SUMMARY_FACTS,
+    MAX_WORK_SUMMARY_LABEL_BYTES, MAX_WORK_SUMMARY_TEXT_BYTES, MAX_WORK_TASK_TITLE_BYTES,
+    OutcomeState, OutcomeSummary, PendingRequestReason, PendingRequestSummary, RecordedLifecycle,
+    RelationshipSummary, ReportedChangeFact, ReportedChangesSummary, SourceSessionKey,
+    SourceSessionSummary, SummaryAnchor, SummaryTotal, SummaryValue, TaskOrigin, TurnWorkerKey,
+    TurnWorkerSummary, UsageSummary, VerificationSummary, WORK_SUMMARY_CONTRACT_VERSION,
+    WorkActionKind, WorkSummary, WorkSummaryScope, WorkTask, WorkTaskReference, recorded_time,
 };
+#[cfg(test)]
+use agenturm_kernel::work_summary::{MAX_WORK_SUMMARY_CHECKS, VerificationStatus};
 use agenturm_kernel::{
     ExtensionId, Observation, ObservationKind, ObservationScope, is_lifecycle_state,
 };
-use agenturm_ui::RecordedSession;
+use agenturm_ui::{RecordedSession, RequestEntry};
 
 /// Explicit operator-authored task metadata supplied to the adapter. The
 /// private note and brief text of the stored task are intentionally absent.
@@ -57,7 +62,10 @@ pub(crate) fn project_session_summary(
     let rows = normalized_rows(session, evidence);
     let lifecycles = reduce_turn_lifecycles(&rows, snapshot_id, truncated);
     let operations = reduce_operations(&rows, snapshot_id);
+    let verification_outcomes = reduce_verification_outcomes(&rows, snapshot_id, truncated);
     let selected_turn = selected_confirmed_turn(&lifecycles, session);
+    let scoped_outcome =
+        selected_outcome_scope(&verification_outcomes, session, selected_turn, &lifecycles);
     let scoped_changes =
         scoped_reported_changes(&operations.reported_changes, session, selected_turn);
 
@@ -65,11 +73,18 @@ pub(crate) fn project_session_summary(
     let source_session = source_session_summary(session);
     let turn_worker = turn_worker_summary(session, &rows, &lifecycles, truncated, snapshot_id);
     let latest_action = latest_action_summary(session, &rows, &lifecycles, snapshot_id);
-    let pending_request = pending_request_summary(session, &source_id);
+    let pending_request = pending_request_summary(
+        session,
+        &source_id,
+        &verification_outcomes,
+        scoped_outcome,
+        selected_turn,
+        &lifecycles,
+    );
     let (reported_changes, changes_truncated) =
         reported_changes_summary(&scoped_changes, truncated);
-    let (verification, checks_truncated) = verification_summary(&rows, truncated, snapshot_id);
-    let outcome = outcome_summary(session, &rows, &lifecycles, snapshot_id);
+    let (verification, checks_truncated) = verification_summary(scoped_outcome, truncated);
+    let outcome = outcome_summary(scoped_outcome);
     let usage = usage_summary(&rows, truncated);
 
     let mut summary = WorkSummary {
@@ -103,9 +118,16 @@ pub(crate) fn project_session_summary(
         },
     };
     let operation_facts = scoped_operation_facts(&operations, session, selected_turn);
+    let scoped_evidence = scoped_outcome.map_or(&[][..], |outcome| &outcome.evidence_refs[..]);
     let (evidence_refs, refs_truncated) =
-        gather_evidence_refs(&summary, &scoped_changes, &operation_facts);
-    let collection_truncated = changes_truncated || checks_truncated || refs_truncated;
+        gather_evidence_refs(&summary, &scoped_changes, &operation_facts, scoped_evidence);
+    let scope_truncated = scoped_outcome.is_some_and(|outcome| {
+        outcome
+            .coverage
+            .has_reason(CoverageReason::CollectionLimitReached)
+    });
+    let collection_truncated =
+        changes_truncated || checks_truncated || refs_truncated || scope_truncated;
     let mut reasons = Vec::new();
     if truncated {
         reasons.push(CoverageReason::EarlierObservationsOmitted);
@@ -483,41 +505,53 @@ fn selected_confirmed_turn<'a>(
         })
 }
 
-fn outcome_summary(
+fn selected_outcome_scope<'a>(
+    reduction: &'a VerificationOutcomeReduction,
     session: &RecordedSession,
-    rows: &[&Observation],
+    selected_turn: Option<&TurnLifecycle>,
     lifecycles: &[TurnLifecycle],
-    snapshot_id: Option<agenturm_kernel::ReadSnapshot>,
-) -> SummaryValue<OutcomeSummary> {
-    if let Some(turn) = selected_confirmed_turn(lifecycles, session) {
-        return SummaryValue::Known(OutcomeSummary {
-            state: turn.outcome.state,
-            reason_code: turn
-                .outcome
-                .reason_code
-                .as_deref()
-                .and_then(safe_reason_code),
-            fact: turn.outcome.fact.clone(),
-        });
+) -> Option<&'a ScopedVerificationOutcome> {
+    if let Some(turn) = selected_turn {
+        let key = OutcomeScopeKey::from_turn_key(&turn.key);
+        return reduction.scope(&key);
     }
     if !lifecycles.is_empty() {
-        // Never borrow another confirmed turn's outcome for a selected turn
-        // that is absent from this page.
-        return SummaryValue::Unknown;
+        // Never borrow another confirmed turn's verification or outcome for a
+        // selected turn that is absent from this page.
+        return None;
     }
-    rows.iter()
-        .rev()
-        .find_map(|row| match &row.kind {
-            ObservationKind::Lifecycle { state, reason_code } if is_lifecycle_state(state) => {
-                Some(SummaryValue::Known(OutcomeSummary {
-                    state: OutcomeState::from_recorded_state(state),
-                    reason_code: reason_code.as_deref().and_then(safe_reason_code),
-                    fact: FactRef::from_observation(row, snapshot_id),
-                }))
-            }
-            _ => None,
+    reduction
+        .scopes
+        .iter()
+        .filter(|entry| scope_in_session(&entry.scope, session))
+        .max_by(|left, right| {
+            (left.last_observed_at_unix_ns, &left.scope)
+                .cmp(&(right.last_observed_at_unix_ns, &right.scope))
         })
-        .unwrap_or(SummaryValue::Unknown)
+}
+
+fn scope_in_session(scope: &OutcomeScopeKey, session: &RecordedSession) -> bool {
+    scope.source_id.as_str() == session.harness_id
+        && scope.session_id == session.session_id
+        && session
+            .turn_id
+            .as_deref()
+            .is_none_or(|turn| scope.turn_id.as_deref() == Some(turn))
+        && session
+            .worker_id
+            .as_deref()
+            .is_none_or(|worker| scope.worker_id.as_deref() == Some(worker))
+}
+
+fn outcome_summary(scoped: Option<&ScopedVerificationOutcome>) -> SummaryValue<OutcomeSummary> {
+    match scoped.and_then(|entry| entry.outcome.as_ref()) {
+        Some(outcome) => SummaryValue::Known(OutcomeSummary {
+            state: outcome.state,
+            reason_code: outcome.reason_code.as_deref().and_then(safe_reason_code),
+            fact: outcome.fact.clone(),
+        }),
+        None => SummaryValue::Unknown,
+    }
 }
 
 fn action_summary(
@@ -633,7 +667,7 @@ fn action_for(row: &Observation) -> Option<(WorkActionKind, ActionResult, &'stat
         },
         ObservationKind::Check { category, result } => (
             WorkActionKind::Verification,
-            match check_result(result) {
+            match parse_check_result(result) {
                 CheckResult::Passed => ActionResult::Passed,
                 CheckResult::Failed => ActionResult::Failed,
                 CheckResult::Unknown => ActionResult::Unknown,
@@ -702,14 +736,6 @@ fn parse_result(raw: &str) -> ActionResult {
     }
 }
 
-fn check_result(raw: &str) -> CheckResult {
-    match raw {
-        "passed" => CheckResult::Passed,
-        "failed" => CheckResult::Failed,
-        _ => CheckResult::Unknown,
-    }
-}
-
 fn check_label(category: &str) -> &'static str {
     match category {
         "test" => "Test check",
@@ -726,51 +752,197 @@ fn safe_check_category(category: &str) -> String {
     }
 }
 
+type WaitIdentity = (String, String, Option<String>, Option<String>, String);
+
+struct PendingCandidate {
+    kind: Option<NativeRequestKind>,
+    reason: PendingRequestReason,
+    seen: Option<bool>,
+    fact: FactRef,
+}
+
 fn pending_request_summary(
     session: &RecordedSession,
     source_id: &ExtensionId,
+    reduction: &VerificationOutcomeReduction,
+    selected_outcome: Option<&ScopedVerificationOutcome>,
+    selected_turn: Option<&TurnLifecycle>,
+    lifecycles: &[TurnLifecycle],
 ) -> SummaryValue<PendingRequestSummary> {
-    let request = session
+    let mut candidates = Vec::new();
+    let mut represented: BTreeSet<WaitIdentity> = BTreeSet::new();
+    for entry in session
         .pending_requests
         .iter()
-        .filter(|request| {
-            request.owner.source == session.harness_id
-                && request.owner.session == session.session_id
-        })
-        .max_by(|a, b| {
-            (a.timestamp, a.event_id.as_str(), a.revision).cmp(&(
-                b.timestamp,
-                b.event_id.as_str(),
-                b.revision,
-            ))
-        });
-    match request {
-        Some(request) => {
-            let reason = match request.kind {
-                Some(NativeRequestKind::Approval) => PendingRequestReason::Approval,
-                Some(NativeRequestKind::UserInput) => PendingRequestReason::UserInput,
-                None => PendingRequestReason::Recorded,
-            };
-            SummaryValue::Known(PendingRequestSummary {
-                kind: request.kind,
-                reason,
-                seen: Some(request.seen),
-                fact: FactRef {
-                    source_id: source_id.clone(),
-                    session_id: Some(request.owner.session.clone()),
-                    worker_id: request.owner.worker.clone(),
-                    turn_id: request.owner.turn.clone(),
-                    operation_id: None,
-                    event_id: request.event_id.clone(),
-                    revision: request.revision,
-                    observed_at_unix_ns: recorded_time(request.timestamp),
-                    snapshot_id: Some(session.snapshot_id),
-                },
-            })
+        .filter(|entry| request_entry_in_scope(entry, session, selected_turn, lifecycles))
+    {
+        if session_entry_resolved(entry, source_id, reduction) {
+            continue;
         }
+        represented.insert((
+            entry.owner.source.clone(),
+            entry.owner.session.clone(),
+            entry.owner.worker.clone(),
+            entry.owner.turn.clone(),
+            entry.event_id.clone(),
+        ));
+        candidates.push(PendingCandidate {
+            kind: entry.kind,
+            reason: pending_reason_for(entry.kind),
+            seen: Some(entry.seen),
+            fact: FactRef {
+                source_id: source_id.clone(),
+                session_id: Some(entry.owner.session.clone()),
+                worker_id: entry.owner.worker.clone(),
+                turn_id: entry.owner.turn.clone(),
+                operation_id: None,
+                event_id: entry.event_id.clone(),
+                revision: entry.revision,
+                observed_at_unix_ns: recorded_time(entry.timestamp),
+                snapshot_id: Some(session.snapshot_id),
+            },
+        });
+    }
+    if let Some(scoped) = selected_outcome {
+        for wait in &scoped.pending_requests {
+            if !wait.is_pending() {
+                continue;
+            }
+            let key = (
+                wait.owner.source_id.as_str().to_owned(),
+                wait.owner.session_id.clone(),
+                wait.owner.worker_id.clone(),
+                wait.owner.turn_id.clone(),
+                wait.fact.event_id.clone(),
+            );
+            if represented.contains(&key) {
+                continue;
+            }
+            represented.insert(key);
+            candidates.push(PendingCandidate {
+                kind: Some(wait.kind),
+                reason: wait.reason,
+                seen: None,
+                fact: wait.fact.clone(),
+            });
+        }
+    }
+    match candidates.into_iter().max_by(|left, right| {
+        (
+            left.fact.observed_at_unix_ns.unwrap_or(0),
+            left.fact.event_id.as_str(),
+            left.fact.revision,
+        )
+            .cmp(&(
+                right.fact.observed_at_unix_ns.unwrap_or(0),
+                right.fact.event_id.as_str(),
+                right.fact.revision,
+            ))
+    }) {
+        Some(candidate) => SummaryValue::Known(PendingRequestSummary {
+            kind: candidate.kind,
+            reason: candidate.reason,
+            seen: candidate.seen,
+            fact: candidate.fact,
+        }),
         None if session.pending_status_known => SummaryValue::Absent,
         None => SummaryValue::Unknown,
     }
+}
+
+fn pending_reason_for(kind: Option<NativeRequestKind>) -> PendingRequestReason {
+    match kind {
+        Some(NativeRequestKind::Approval) => PendingRequestReason::Approval,
+        Some(NativeRequestKind::UserInput) => PendingRequestReason::UserInput,
+        None => PendingRequestReason::Recorded,
+    }
+}
+
+fn request_entry_in_scope(
+    request: &RequestEntry,
+    session: &RecordedSession,
+    selected_turn: Option<&TurnLifecycle>,
+    lifecycles: &[TurnLifecycle],
+) -> bool {
+    if request.owner.source != session.harness_id || request.owner.session != session.session_id {
+        return false;
+    }
+    if let Some(turn) = selected_turn {
+        return request.owner.worker.as_deref() == turn.key.worker_id.as_deref()
+            && request.owner.turn.as_deref() == Some(turn.key.turn_id.as_str());
+    }
+    if !lifecycles.is_empty() {
+        return session
+            .turn_id
+            .as_deref()
+            .is_some_and(|turn_id| request.owner.turn.as_deref() == Some(turn_id))
+            && session
+                .worker_id
+                .as_deref()
+                .is_none_or(|worker_id| request.owner.worker.as_deref() == Some(worker_id));
+    }
+    session
+        .turn_id
+        .as_deref()
+        .is_none_or(|turn_id| request.owner.turn.as_deref() == Some(turn_id))
+        && session
+            .worker_id
+            .as_deref()
+            .is_none_or(|worker_id| request.owner.worker.as_deref() == Some(worker_id))
+}
+
+fn session_entry_resolved(
+    entry: &RequestEntry,
+    source_id: &ExtensionId,
+    reduction: &VerificationOutcomeReduction,
+) -> bool {
+    let key = OutcomeScopeKey {
+        source_id: source_id.clone(),
+        session_id: entry.owner.session.clone(),
+        worker_id: entry.owner.worker.clone(),
+        turn_id: entry.owner.turn.clone(),
+    };
+    let Some(scope) = reduction.scope(&key) else {
+        return false;
+    };
+    let end_after_entry = entry.timestamp != 0
+        && scope.outcome.as_ref().is_some_and(|outcome| {
+            matches!(
+                outcome.state,
+                OutcomeState::Completed | OutcomeState::Failed | OutcomeState::Interrupted
+            ) && outcome
+                .fact
+                .observed_at_unix_ns
+                .is_some_and(|at| at > entry.timestamp)
+        });
+    if end_after_entry {
+        return true;
+    }
+    scope.pending_requests.iter().any(|wait| {
+        if entry.kind.is_some_and(|kind| wait.kind != kind) {
+            return false;
+        }
+        let Some(resolution) = &wait.resolution else {
+            return false;
+        };
+        if !matches!(
+            resolution.kind,
+            WaitResolutionKind::PermissionDecision
+                | WaitResolutionKind::RequestClosed
+                | WaitResolutionKind::AuthoritativeTurnEnd
+        ) {
+            return false;
+        }
+        let same_fact =
+            wait.fact.event_id == entry.event_id && wait.fact.revision == entry.revision;
+        let same_time =
+            entry.timestamp != 0 && wait.fact.observed_at_unix_ns == Some(entry.timestamp);
+        let resolution_after_entry = resolution
+            .fact
+            .observed_at_unix_ns
+            .is_none_or(|at| entry.timestamp == 0 || at >= entry.timestamp);
+        (same_fact || same_time) && resolution_after_entry
+    })
 }
 
 fn count_value(reported: bool, sum: u64, truncated: bool) -> SummaryValue<u64> {
@@ -854,63 +1026,37 @@ fn reported_changes_summary(
 }
 
 fn verification_summary(
-    rows: &[&Observation],
+    scoped: Option<&ScopedVerificationOutcome>,
     truncated: bool,
-    snapshot_id: Option<agenturm_kernel::ReadSnapshot>,
 ) -> (SummaryValue<VerificationSummary>, bool) {
-    let mut checks = Vec::new();
-    let mut total_checks = 0_u64;
-    let mut failed_checks = 0_u64;
-    for row in rows {
-        let ObservationKind::Check { category, result } = &row.kind else {
-            continue;
-        };
-        total_checks += 1;
-        let result = check_result(result);
-        if result == CheckResult::Failed {
-            failed_checks += 1;
-        }
-        checks.push(CheckFact {
-            category: safe_check_category(category),
-            result,
-            fact: FactRef::from_observation(row, snapshot_id),
-        });
-    }
-    if total_checks == 0 {
+    let Some(scoped) = scoped else {
+        return (SummaryValue::Unknown, false);
+    };
+    if scoped.checks.is_empty() {
         return (SummaryValue::Unknown, false);
     }
-    let status = match checks.last().expect("check list is non-empty").result {
-        CheckResult::Passed => VerificationStatus::Passed,
-        CheckResult::Failed => VerificationStatus::Failed,
-        CheckResult::Unknown => VerificationStatus::Unknown,
-    };
-    let checks_truncated = checks.len() > MAX_WORK_SUMMARY_CHECKS;
-    let checks = if checks_truncated {
-        checks.split_off(checks.len() - MAX_WORK_SUMMARY_CHECKS)
-    } else {
-        checks
-    };
+    let checks = scoped
+        .checks
+        .iter()
+        .map(|check| CheckFact {
+            category: safe_check_category(&check.category),
+            result: check.result,
+            fact: check.fact.clone(),
+        })
+        .collect();
     let summary = VerificationSummary {
-        status,
-        checks_total: if truncated {
-            SummaryValue::Unknown
-        } else {
-            SummaryValue::Known(total_checks)
-        },
-        failed_checks: if truncated {
-            SummaryValue::Unknown
-        } else {
-            SummaryValue::Known(failed_checks)
-        },
+        status: scoped.verification_status,
+        checks_total: scoped.checks_total.clone(),
+        failed_checks: scoped.failed_checks.clone(),
         checks,
-        checks_truncated,
+        checks_truncated: scoped.checks_truncated,
     };
     let value = if truncated {
         SummaryValue::Partial(summary)
     } else {
         SummaryValue::Known(summary)
     };
-    (value, checks_truncated)
+    (value, scoped.checks_truncated)
 }
 
 fn usage_summary(rows: &[&Observation], truncated: bool) -> SummaryValue<UsageSummary> {
@@ -1075,6 +1221,7 @@ fn gather_evidence_refs(
     summary: &WorkSummary,
     reported_changes: &[ReportedChangeFact],
     operation_facts: &[FactRef],
+    scoped_evidence: &[FactRef],
 ) -> (Vec<FactRef>, bool) {
     let mut refs = Vec::new();
     let mut truncated = false;
@@ -1109,6 +1256,9 @@ fn gather_evidence_refs(
     }
     if let Some(outcome) = summary.outcome.known() {
         push(&outcome.fact);
+    }
+    for fact in scoped_evidence {
+        push(fact);
     }
     for fact in operation_facts {
         push(fact);
@@ -1172,3 +1322,6 @@ mod v2_e02_tests;
 
 #[cfg(test)]
 mod v2_e03_tests;
+
+#[cfg(test)]
+mod v2_e04_tests;
