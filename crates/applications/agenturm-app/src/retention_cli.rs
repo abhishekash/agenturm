@@ -140,3 +140,99 @@ pub(super) fn execute_broker(
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod v2_b01_tests {
+    use crate::{ConfiguredCollector, ValidatedCollectionConfig};
+    use agenturm_store::{AutomaticRetentionPolicy, Store};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    const DAY_NS: u64 = 86_400 * 1_000_000_000;
+    static UNIQUE: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "agenturm-retention-startup-{}-{}",
+                std::process::id(),
+                UNIQUE.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn empty_config(root: &Path) -> ValidatedCollectionConfig {
+        ValidatedCollectionConfig {
+            provider_display_names: BTreeMap::new(),
+            roster_formats: BTreeMap::new(),
+            plugin_host: root.join("plugin-host"),
+            sources: Vec::new(),
+            follow: None,
+            native_scope: None,
+            host_capture: None,
+        }
+    }
+
+    fn start_managed_collector(deferred: bool, db: &Path, config: ValidatedCollectionConfig) {
+        let store = Store::open_collector(db).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let collector = if deferred {
+            ConfiguredCollector::with_local_store_deferred(
+                config,
+                db.to_owned(),
+                store,
+                Some(&stop),
+            )
+        } else {
+            ConfiguredCollector::with_local_store(config, db.to_owned(), store, Some(&stop))
+        }
+        .unwrap();
+        drop(collector);
+    }
+
+    #[test]
+    fn v2_b01_explicit_retention_survives_both_managed_startup_paths() {
+        for deferred in [false, true] {
+            let root = Scratch::new();
+            let db = root.0.join("history.sqlite");
+            let mut store = Store::open_collector(&db).unwrap();
+            store
+                .set_automatic_retention(AutomaticRetentionPolicy {
+                    max_age_ns: Some(30 * DAY_NS),
+                })
+                .unwrap();
+            drop(store);
+            start_managed_collector(deferred, &db, empty_config(&root.0));
+            let saved = Store::open_read_only(&db).unwrap();
+            assert_eq!(
+                saved.automatic_retention_status().unwrap().policy,
+                Some(AutomaticRetentionPolicy {
+                    max_age_ns: Some(30 * DAY_NS)
+                })
+            );
+            drop(saved);
+
+            let mut store = Store::open_collector(&db).unwrap();
+            store
+                .set_automatic_retention(AutomaticRetentionPolicy { max_age_ns: None })
+                .unwrap();
+            drop(store);
+            start_managed_collector(deferred, &db, empty_config(&root.0));
+            let saved = Store::open_read_only(&db).unwrap();
+            assert_eq!(
+                saved.automatic_retention_status().unwrap().policy,
+                Some(AutomaticRetentionPolicy { max_age_ns: None })
+            );
+        }
+    }
+}
