@@ -80,6 +80,9 @@ impl Reader {
                 if job.cancelled.load(Ordering::Acquire) {
                     continue;
                 }
+                let diag_started = std::time::Instant::now();
+                let lane = Arc::as_ptr(&worker) as usize;
+                super::d035_diag_event(&format!("reader_start lane={lane}"));
                 let result = load(job.request, Arc::clone(&job.cancelled), &mut |response| {
                     !job.cancelled.load(Ordering::Acquire)
                         && send
@@ -90,6 +93,10 @@ impl Reader {
                             })
                             .is_ok()
                 });
+                super::d035_diag_event(&format!(
+                    "reader_done lane={lane} us={}",
+                    diag_started.elapsed().as_micros()
+                ));
                 if !job.cancelled.load(Ordering::Acquire)
                     && send
                         .send(Completion {

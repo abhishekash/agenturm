@@ -1524,6 +1524,9 @@ impl Workspace {
             return false;
         };
         let foreground = readers.foreground.completed();
+        if foreground.is_some() {
+            d035_diag_event("foreground_completed");
+        }
         let refresh = readers.refresh.completed();
         self.reconcile_reads();
         let foreground = foreground.is_some_and(|result| self.accept_read(result));
@@ -5812,7 +5815,7 @@ pub fn run_workspace_with_tracing(
     )
 }
 
-fn d035_diag_event(event: &str) {
+pub(super) fn d035_diag_event(event: &str) {
     use std::io::Write as _;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -6056,19 +6059,29 @@ fn run_workspace_internal(
                 }
                 // A completed loader request cannot wake crossterm. Check soon
                 // after dispatch, then back off while a slow read is running.
+                let fast_poll = std::env::var_os("AGENTURM_D035_FAST_POLL").is_some();
+                let active_poll = if fast_poll {
+                    Duration::from_millis(1)
+                } else {
+                    result_poll
+                };
                 let wait = if workspace
                     .prompt_nav
                     .as_ref()
                     .is_some_and(|nav| nav.read_pending())
                 {
-                    Duration::from_millis(8)
+                    if fast_poll {
+                        Duration::from_millis(1)
+                    } else {
+                        Duration::from_millis(8)
+                    }
                 } else if workspace.pending.is_some()
                     || workspace.prompt_receiver.is_some()
                     || workspace.roster_refresh.is_some()
                     || workspace.view_io.clipboard.is_some()
                     || workspace.view_io.native_copy.is_some()
                 {
-                    result_poll
+                    active_poll
                 } else {
                     idle_poll
                 };
