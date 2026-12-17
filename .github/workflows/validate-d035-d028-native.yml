@@ -1,0 +1,130 @@
+name: D-035 and D-028 macOS native final qualification
+
+on:
+  push:
+    branches: [ci/d035-d028-native-ee3927a2]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          system_profiler SPHardwareDataType | grep -E 'Model|Chip|Memory' || true
+          pmset -g batt || true
+          [[ $(git diff --name-only ee3927a224f97a3e3a65790227454091dae34efc HEAD) == '.github/workflows/validate-d035-d028-native.yml' ]]
+          git merge-base --is-ancestor ee3927a224f97a3e3a65790227454091dae34efc HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: Build debug fixtures for D-028 terminal tests
+        run: |
+          CARGO_BUILD_JOBS=1 cargo build --locked \
+            --bin agenturm --bin agenturm-plugin-host \
+            --bin agenturm-pi-harness --bin agenturm-codex-harness \
+            --bin agenturm-claude-harness --bin agenturm-kiro-harness \
+            --bin agenturm-opencode-harness
+      - name: D-028 native terminal suites after compact backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          export AGENTURM_RUNTIME_PLUGIN_HOST="$GITHUB_WORKSPACE/target/debug/agenturm-plugin-host"
+          export AGENTURM_RUNTIME_PI_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-pi-harness"
+          export AGENTURM_RUNTIME_CODEX_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-codex-harness"
+          export AGENTURM_RUNTIME_CLAUDE_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-claude-harness"
+          export AGENTURM_RUNTIME_KIRO_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-kiro-harness"
+          export AGENTURM_RUNTIME_OPENCODE_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-opencode-harness"
+          run_suite() {
+            local label=$1
+            shift
+            local log="$RUNNER_TEMP/$label.log"
+            if ! CARGO_BUILD_JOBS=1 cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            tail -n 10 "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          run_suite d028-ui-lib -p agenturm-ui --lib
+          run_suite d028-new-window -p agenturm-app --test new_window
+          run_suite d028-attention -p agenturm-app --test attention
+          log="$RUNNER_TEMP/d028-terminal-workflows.log"
+          if ! CARGO_BUILD_JOBS=1 cargo test --locked -p agenturm-app --test macos_terminal_workflows -- --test-threads=1 > "$log" 2>&1; then
+            cat "$log"
+            exit 1
+          fi
+          tail -n 20 "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          grep -q 'test external_signal_during_cockpit_restores_terminal_and_reaps_child ... ok' "$log"
+      - name: Build release binaries for D-035
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked \
+            --target-dir "$RUNNER_TEMP/d035-target" \
+            --bin agenturm --bin agenturm-plugin-host --bin agenturm-pi-harness
+          python3 scripts/benchmark-cockpit.py --help >/dev/null
+          python3 scripts/benchmark-cockpit-reference.py --help >/dev/null
+          python3 scripts/benchmark-macos-cockpit.py --help >/dev/null
+          python3 -m venv "$RUNNER_TEMP/d035-venv"
+          "$RUNNER_TEMP/d035-venv/bin/python" -m pip install --disable-pip-version-check pyte==0.8.2
+      - name: Run baseline and candidate D-035 release benchmarks
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/d035"
+          args=(
+            --binary-dir "$RUNNER_TEMP/d035-target/release"
+            --seed 35035 --observations 20000 --runs 12 --duration 5
+            --burst-rate 200 --burst-seconds 2
+            --collector-interval-ms 250 --mode-interval-ms 2000 --mode-repeats 1
+            --sample-interval 0.25
+          )
+          "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py \
+            "${args[@]}" \
+            --work-dir "$RUNNER_TEMP/d035/work-baseline" \
+            --report "$RUNNER_TEMP/d035/baseline.json" \
+            > "$RUNNER_TEMP/d035/baseline.log" 2>&1 || { cat "$RUNNER_TEMP/d035/baseline.log"; exit 1; }
+          cat "$RUNNER_TEMP/d035/baseline.log"
+          "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py \
+            "${args[@]}" \
+            --work-dir "$RUNNER_TEMP/d035/work-candidate" \
+            --report "$RUNNER_TEMP/d035/candidate.json" \
+            --baseline "$RUNNER_TEMP/d035/baseline.json" \
+            > "$RUNNER_TEMP/d035/candidate.log" 2>&1 || { cat "$RUNNER_TEMP/d035/candidate.log"; exit 1; }
+          cat "$RUNNER_TEMP/d035/candidate.log"
+          python3 - "$RUNNER_TEMP/d035/baseline.json" "$RUNNER_TEMP/d035/candidate.json" <<'PY'
+          import json, sys
+          for label, path in (('baseline', sys.argv[1]), ('candidate', sys.argv[2])):
+              report = json.load(open(path, encoding='utf-8'))
+              print(f"{label}: metadata={json.dumps(report.get('metadata', {}), sort_keys=True)}")
+              print(f"{label}: regression_count={len(report.get('regressions', []))} blocker={report.get('blocker_target')} decisions={len(report.get('budget_decisions', []))} measurements={len(report.get('measurements', []))} resources={len(report.get('resources', []))} drains={len(report.get('drains', []))}")
+          PY
+      - name: Upload D-035 benchmark reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: d035-benchmark-reports
+          path: |
+            ${{ runner.temp }}/d035/baseline.json
+            ${{ runner.temp }}/d035/candidate.json
+            ${{ runner.temp }}/d035/baseline.log
+            ${{ runner.temp }}/d035/candidate.log
+          if-no-files-found: warn
+          compression-level: 0
