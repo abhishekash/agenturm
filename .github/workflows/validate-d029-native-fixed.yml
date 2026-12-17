@@ -1,0 +1,56 @@
+name: D-029 macOS native telemetry qualification fixed
+
+on:
+  push:
+    branches: [ci/d029-native-76d129eb]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 50
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          [[ $(git diff --name-only 76d129eb6c3b4128f2cd34db0d8d02bb107c8f35 HEAD) == '.github/workflows/validate-d029-native-fixed.yml' ]]
+          git merge-base --is-ancestor 76d129eb6c3b4128f2cd34db0d8d02bb107c8f35 HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: Darwin workspace all-targets check
+        run: CARGO_BUILD_JOBS=1 cargo check --locked --workspace --all-targets --target aarch64-apple-darwin
+      - name: D-029 native telemetry suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_suite() {
+            local label=$1
+            shift
+            local log="$RUNNER_TEMP/$label.log"
+            if ! CARGO_BUILD_JOBS=1 cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            cat "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          run_suite d029-trace-receiver -p agenturm-app --test trace_receiver
+          run_suite d029-trace-run -p agenturm-app --test trace_run
+          run_suite d029-span-follow -p agenturm-app --test span_jsonl_follow
+          run_suite d029-span-import -p agenturm-app --test span_jsonl_import
+          run_suite d029-trace-review -p agenturm-app --test standalone_trace_review
+          run_suite d029-lib-receiver -p agenturm-app --lib trace_receiver
+          run_suite d029-lib-import -p agenturm-app --lib trace_import
+          run_suite d029-lib-tracing -p agenturm-app --lib tracing_setup
