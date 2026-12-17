@@ -1,8 +1,9 @@
 //! Native Darwin host-level sampling through sysctl, getloadavg and Mach host APIs.
 //!
-//! Only host-level readings are captured here. Per-process identity belongs to
-//! D-023; an empty, explicitly partial process list keeps that absence honest.
-//! No subprocess is started for a sample.
+//! Host-level readings are captured here; bounded same-user process identity
+//! comes from the dedicated process sampler. An inaccessible process sample
+//! remains explicitly partial rather than being reported as an empty complete
+//! list. No subprocess is started for a sample.
 
 use super::conversions::{
     CpuCounters, aggregate_cpu, available_memory_bytes, load_milli_from_f64, parse_boot_id,
@@ -76,6 +77,8 @@ pub(crate) fn capture() -> Result<HostSample, String> {
     let cpu = clock_ticks_per_second
         .and(host_port.as_ref())
         .and_then(|port| cpu_ticks(port.0));
+    let (processes, processes_partial) =
+        crate::cockpit_host::process::darwin_host_sample().host_sample_fields();
     let sample = HostSample {
         boot_id,
         hostname: hostname(),
@@ -87,10 +90,8 @@ pub(crate) fn capture() -> Result<HostSample, String> {
         load_15m_milli: load_milli(2),
         memory_total_bytes: total_memory,
         memory_available_bytes: available_memory,
-        processes: Vec::new(),
-        // D-023 owns Darwin process identity. Do not report an unsupported
-        // process sample as an empty complete sample.
-        processes_partial: true,
+        processes,
+        processes_partial,
     };
     if !sample.is_valid() {
         return Err("Invalid macOS boot identity or host sample".into());
