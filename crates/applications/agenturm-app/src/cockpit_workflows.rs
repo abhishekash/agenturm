@@ -91,7 +91,7 @@ pub(super) fn execute(
             directory,
         } => crate::view_export::export(&document, &directory),
         WorkCommand::Evaluations(request) => crate::eval_import::workspace_evals(store, *request),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         WorkCommand::Investigate(request) if !request.kind.is_private() => {
             crate::investigate_cli::cockpit::failures(&request, store, db)
         }
@@ -643,13 +643,13 @@ pub(super) fn execute_prompt_with_config(
             .map_err(Clone::clone),
     };
     match command {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         command @ (WorkCommand::Investigate(_) | WorkCommand::RevealInvestigation { .. }) => {
             crate::investigate_cli::cockpit::local(command, db, writer, config()?)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         WorkCommand::Investigate(_) | WorkCommand::RevealInvestigation { .. } => {
-            Err("Retained investigations require Linux".into())
+            Err("Retained investigations require Linux or macOS".into())
         }
         WorkCommand::Prompts(owner) => prompt_history_page(db, writer, owner, None, config()),
         WorkCommand::PromptPage { anchor, before } => {

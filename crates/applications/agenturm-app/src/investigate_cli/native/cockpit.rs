@@ -228,6 +228,7 @@ pub(crate) fn local(
     private_command(command, &Authority::Local(store, &resolver), db, &identity)
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn broker(
     command: agenturm_ui::WorkCommand,
     store: &NativeStore,

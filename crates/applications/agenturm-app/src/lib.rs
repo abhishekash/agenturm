@@ -2853,7 +2853,7 @@ trait HistoryReader: ObservationStore {
         query: &agenturm_store::SelectedEvalQuery,
     ) -> Result<Option<agenturm_store::SelectedEvalPage>, String>;
     fn allows_private_capture(&self) -> bool {
-        cfg!(target_os = "linux")
+        cfg!(any(target_os = "linux", target_os = "macos"))
     }
     fn private_telemetry_history(&self) -> Option<String> {
         None
@@ -3553,7 +3553,7 @@ fn load_workspace_history(
             }
             let history_identity = store.workspace_history_identity();
             let mut findings = findings::project(&page.snapshot, |row, snapshot_id| {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if store.allows_private_capture() {
                     if let Some(reference) = investigate_cli::cockpit::finding_reference(
                         row,
@@ -3571,7 +3571,7 @@ fn load_workspace_history(
                             .or_else(|| findings::log_source(row, snapshot_id, &identity));
                     }
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 let _ = (row, snapshot_id, &history_identity);
                 None
             });
