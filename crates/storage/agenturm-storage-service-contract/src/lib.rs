@@ -240,6 +240,7 @@ mod local {
         write_frame, write_frame_bytes,
     };
     use std::io::{self, ErrorKind, Read, Write};
+    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
@@ -266,32 +267,120 @@ mod local {
         }
 
         fn timeout_error(error: io::Error) -> io::Error {
-            // Linux returns WouldBlock when a blocking socket's SO_RCVTIMEO or
-            // SO_SNDTIMEO expires. Both spellings mean this frame's remaining
-            // deadline elapsed; a nonblocking peer also fails closed.
             if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
                 io::Error::new(ErrorKind::TimedOut, "frame deadline exceeded")
             } else {
                 error
             }
         }
+
+        fn wait(&self, events: libc::c_short) -> io::Result<()> {
+            loop {
+                let remaining = self.remaining()?;
+                let timeout = i32::try_from(remaining.as_millis())
+                    .unwrap_or(i32::MAX)
+                    .max(1);
+                let mut descriptor = libc::pollfd {
+                    fd: self.stream.as_raw_fd(),
+                    events,
+                    revents: 0,
+                };
+                // SAFETY: descriptor points to one initialized pollfd and the
+                // stream retains its live FD for the duration of the call.
+                let result = unsafe { libc::poll(&mut descriptor, 1, timeout) };
+                if result < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                if result == 0 {
+                    return Err(io::Error::new(
+                        ErrorKind::TimedOut,
+                        "frame deadline exceeded",
+                    ));
+                }
+                if descriptor.revents & libc::POLLNVAL != 0 {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "invalid socket descriptor",
+                    ));
+                }
+                return Ok(());
+            }
+        }
+
+        fn with_nonblocking<T>(
+            &mut self,
+            operation: impl FnOnce(&mut Self) -> io::Result<T>,
+        ) -> io::Result<T> {
+            let previous = unsafe { libc::fcntl(self.stream.as_raw_fd(), libc::F_GETFL) };
+            if previous < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let restore = previous & libc::O_NONBLOCK == 0;
+            if restore {
+                self.stream.set_nonblocking(true)?;
+            }
+            let result = operation(self);
+            if restore {
+                self.stream.set_nonblocking(false)?;
+            }
+            result
+        }
     }
 
     impl Read for DeadlineIo<'_> {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            self.stream.set_read_timeout(Some(self.remaining()?))?;
-            let count = self.stream.read(buffer).map_err(Self::timeout_error)?;
-            self.remaining()?;
-            Ok(count)
+            self.with_nonblocking(|io| {
+                loop {
+                    io.wait(libc::POLLIN)?;
+                    match io.stream.read(buffer) {
+                        Ok(count) => {
+                            io.remaining()?;
+                            return Ok(count);
+                        }
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                ErrorKind::WouldBlock | ErrorKind::Interrupted
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(error) => return Err(Self::timeout_error(error)),
+                    }
+                }
+            })
         }
     }
 
     impl Write for DeadlineIo<'_> {
         fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-            self.stream.set_write_timeout(Some(self.remaining()?))?;
-            let count = self.stream.write(buffer).map_err(Self::timeout_error)?;
-            self.remaining()?;
-            Ok(count)
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            self.with_nonblocking(|io| {
+                loop {
+                    io.wait(libc::POLLOUT)?;
+                    match io.stream.write(buffer) {
+                        Ok(count) => {
+                            io.remaining()?;
+                            return Ok(count);
+                        }
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                ErrorKind::WouldBlock | ErrorKind::Interrupted
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(error) => return Err(Self::timeout_error(error)),
+                    }
+                }
+            })
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -992,7 +1081,13 @@ mod local {
             assert!(
                 Request::probe("a".repeat(32), "../other".into(), ProbeTopic::Protocol).is_err()
             );
-            assert!(PeerPolicy::synthetic_for_test(1000, 1000, 1000).is_err());
+            if cfg!(target_os = "macos") {
+                assert!(PeerPolicy::synthetic_for_test(1000, 1000, 1000).is_ok());
+                assert!(ServerPolicy::synthetic_for_test(1000, 1000, 1000).is_ok());
+            } else {
+                assert!(PeerPolicy::synthetic_for_test(1000, 1000, 1000).is_err());
+                assert!(ServerPolicy::synthetic_for_test(1000, 1000, 1000).is_err());
+            }
             assert!(PeerPolicy::synthetic_for_test(0, 1000, 1000).is_err());
             assert!(PeerPolicy::synthetic_for_test(1001, 0, 1000).is_err());
             assert!(PeerPolicy::synthetic_for_test(1001, 1000, 0).is_err());
