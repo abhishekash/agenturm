@@ -72,6 +72,8 @@ jobs:
           mkdir -p "$history" "$project" "$root/home" "$root/tmp" "$root/empty-path"
           db="$history/history.sqlite"
           bin="$GITHUB_WORKSPACE/target/debug/agenturm"
+          printf '%s\n' '{"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","span_id":"bbbbbbbbbbbbbbbb","start_unix_nano":"100","end_unix_nano":"200","status":"OK","attributes":{"session.id":"d017-native"}}' > "$root/span.jsonl"
+          "$bin" import-jsonl --file "$root/span.jsonl" --db "$db" --source-id otlp.d017-native > /dev/null
           "$bin" task add --db "$db" --title "D-017 native task" \
             --notes "D-017 cockpit note" --workspace "$project" > "$root/created.json"
           python3 - "$bin" "$root" "$db" "$project" "$GITHUB_WORKSPACE/scripts" <<'PY'
