@@ -21,8 +21,14 @@ impl Listener {
         fs::write(&token_file, format!("{BEARER}\n")).unwrap();
         fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_agenturm"));
+        // macOS loopback has no 127.0.0.2 alias by default; keep the alternate
+        // loopback address exercise on Linux and use 127.0.0.1 on Darwin.
+        #[cfg(target_os = "linux")]
+        const LISTEN: &str = "127.0.0.2:0";
+        #[cfg(target_os = "macos")]
+        const LISTEN: &str = "127.0.0.1:0";
         command
-            .args(["serve-traces", "--listen", "127.0.0.2:0", "--db"])
+            .args(["serve-traces", "--listen", LISTEN, "--db"])
             .arg(&database)
             .args(["--source-id", SOURCE]);
         if authenticated {
