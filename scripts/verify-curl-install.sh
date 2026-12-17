@@ -27,7 +27,7 @@ case "$host_os:$host_arch" in
     Linux:aarch64|Linux:arm64) host_target=linux-aarch64 ;;
     *) fail "unsupported verification host: $host_os $host_arch" ;;
 esac
-expected_version=0.3.29
+expected_version=0.3.30
 pinned_version=$(sed -n 's/^version=//p' "$bootstrap_src" | head -1)
 [[ $pinned_version == "$expected_version" ]] || fail "bootstrap pinned version $pinned_version differs from expected $expected_version"
 
