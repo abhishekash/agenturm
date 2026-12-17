@@ -1674,7 +1674,7 @@ mod tests {
         }
         let day = &fixture.catalog.local_day;
         if day.end.saturating_sub(day.start) != DAY_NS
-            || day.start % DAY_NS != 0
+            || !day.start.is_multiple_of(DAY_NS)
             || !day.contains(&fixture.now_unix_ns)
         {
             return Err("catalog local_day is not a bounded day containing now".into());
@@ -1994,8 +1994,10 @@ mod tests {
             "repeated names across sources must not collapse identity"
         );
 
-        let mut agents = AgentList::default();
-        agents.filter = Filter::Active;
+        let mut agents = AgentList {
+            filter: Filter::Active,
+            ..AgentList::default()
+        };
         agents.update(fixture.catalog.clone());
         assert_eq!(
             agents.visible.len(),
