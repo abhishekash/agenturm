@@ -1,0 +1,362 @@
+name: D-036 D-035 repeated benchmark qualification (macos-26)
+
+on:
+  push:
+    branches: [ci/d036-repeats-macos26]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  benchmark-baseline-2:
+    name: D-035 baseline benchmark repeat 2 on fresh native runner
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          system_profiler SPHardwareDataType | grep -E 'Model|Chip|Memory' || true
+          pmset -g batt || true
+          [[ $(git diff --name-only adcd134672ec4c056a377c1fec515671143cd84b HEAD) == '.github/workflows/qualify-d036-repeats.yml' ]]
+          git merge-base --is-ancestor adcd134672ec4c056a377c1fec515671143cd84b HEAD
+          git rev-parse HEAD
+          python3 --version
+      - name: Download and verify canonical candidate artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/artifact" "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/d035"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/abhishekash/agenturm/actions/artifacts/17099996646/zip" \
+            -o "$RUNNER_TEMP/artifact.zip"
+          unzip -q "$RUNNER_TEMP/artifact.zip" -d "$RUNNER_TEMP/artifact"
+          find "$RUNNER_TEMP/artifact" -maxdepth 2 -type f -print
+          archive="$RUNNER_TEMP/artifact/agenturm-0.3.29-macos-aarch64.tar.gz"
+          [[ -f $archive && -f $archive.sha256 ]]
+          (cd "$(dirname "$archive")" && shasum -a 256 --check "$(basename "$archive").sha256")
+          actual_sha=$(shasum -a 256 "$archive" | awk '{print $1}')
+          [[ $actual_sha == 01ced56880471e8ed28c2344beeabb0a5c52a19958c937f3b9fae0120430a279 ]]
+          [[ $(cat "$RUNNER_TEMP/artifact/source-commit.txt") == 9f74137284c864b89149323cff5fbc6e081640d1 ]]
+          grep -q "^archive_sha256=$actual_sha$" "$RUNNER_TEMP/artifact/macos-qualification.txt"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bundle"
+          bundle="$RUNNER_TEMP/bundle/agenturm-0.3.29-macos-aarch64"
+          for binary in agenturm agenturm-plugin-host agenturm-pi-harness; do
+            [[ -x "$bundle/bin/$binary" ]]
+          done
+          echo "Canonical candidate archive SHA-256: $actual_sha"
+          shasum -a 256 "$bundle/bin/agenturm" "$bundle/bin/agenturm-plugin-host" "$bundle/bin/agenturm-pi-harness"
+      - name: Set up benchmark Python environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/d035-venv"
+          "$RUNNER_TEMP/d035-venv/bin/python" -m pip install --disable-pip-version-check pyte==0.8.2
+          "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py --help >/dev/null
+      - name: Run full ARM release benchmark
+        shell: bash
+        env:
+          ARM: baseline
+          RUN_LABEL: 2
+        run: |
+          set -uo pipefail
+          bundle="$RUNNER_TEMP/bundle/agenturm-0.3.29-macos-aarch64"
+          status=0
+          "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py \
+            --binary-dir "$bundle/bin" \
+            --work-dir "$RUNNER_TEMP/d035/work-$ARM-$RUN_LABEL" \
+            --report "$RUNNER_TEMP/d035/$ARM-$RUN_LABEL.json" \
+            --seed 35035 --observations 20000 --runs 12 --duration 5 \
+            --burst-rate 200 --burst-seconds 2 \
+            --collector-interval-ms 250 --mode-interval-ms 2000 --mode-repeats 1 \
+            --sample-interval 0.25 \
+            > "$RUNNER_TEMP/d035/$ARM-$RUN_LABEL.log" 2>&1 || status=$?
+          echo "$status" > "$RUNNER_TEMP/d035/$ARM-$RUN_LABEL.status"
+          cat "$RUNNER_TEMP/d035/$ARM-$RUN_LABEL.log"
+          echo "$ARM-$RUN_LABEL status=$status"
+      - name: Upload repeat benchmark artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: d036-repeat-baseline-2
+          path: ${{ runner.temp }}/d035/
+          if-no-files-found: warn
+          compression-level: 0
+
+  benchmark-baseline-3:
+    name: D-035 baseline benchmark repeat 3 on fresh native runner
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          system_profiler SPHardwareDataType | grep -E 'Model|Chip|Memory' || true
+          pmset -g batt || true
+          [[ $(git diff --name-only adcd134672ec4c056a377c1fec515671143cd84b HEAD) == '.github/workflows/qualify-d036-repeats.yml' ]]
+          git merge-base --is-ancestor adcd134672ec4c056a377c1fec515671143cd84b HEAD
+          git rev-parse HEAD
+          python3 --version
+      - name: Download and verify canonical candidate artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/artifact" "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/d035"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/abhishekash/agenturm/actions/artifacts/17099996646/zip" \
+            -o "$RUNNER_TEMP/artifact.zip"
+          unzip -q "$RUNNER_TEMP/artifact.zip" -d "$RUNNER_TEMP/artifact"
+          find "$RUNNER_TEMP/artifact" -maxdepth 2 -type f -print
+          archive="$RUNNER_TEMP/artifact/agenturm-0.3.29-macos-aarch64.tar.gz"
+          [[ -f $archive && -f $archive.sha256 ]]
+          (cd "$(dirname "$archive")" && shasum -a 256 --check "$(basename "$archive").sha256")
+          actual_sha=$(shasum -a 256 "$archive" | awk '{print $1}')
+          [[ $actual_sha == 01ced56880471e8ed28c2344beeabb0a5c52a19958c937f3b9fae0120430a279 ]]
+          [[ $(cat "$RUNNER_TEMP/artifact/source-commit.txt") == 9f74137284c864b89149323cff5fbc6e081640d1 ]]
+          grep -q "^archive_sha256=$actual_sha$" "$RUNNER_TEMP/artifact/macos-qualification.txt"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bundle"
+          bundle="$RUNNER_TEMP/bundle/agenturm-0.3.29-macos-aarch64"
+          for binary in agenturm agenturm-plugin-host agenturm-pi-harness; do
+            [[ -x "$bundle/bin/$binary" ]]
+          done
+          echo "Canonical candidate archive SHA-256: $actual_sha"
+          shasum -a 256 "$bundle/bin/agenturm" "$bundle/bin/agenturm-plugin-host" "$bundle/bin/agenturm-pi-harness"
+      - name: Set up benchmark Python environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/d035-venv"
+          "$RUNNER_TEMP/d035-venv/bin/python" -m pip install --disable-pip-version-check pyte==0.8.2
+          "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py --help >/dev/null
+      - name: Run full ARM release benchmark
+        shell: bash
+        env:
+          ARM: baseline
+          RUN_LABEL: 3
+        run: |
+          set -uo pipefail
+          bundle="$RUNNER_TEMP/bundle/agenturm-0.3.29-macos-aarch64"
+          status=0
+          "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py \
+            --binary-dir "$bundle/bin" \
+            --work-dir "$RUNNER_TEMP/d035/work-$ARM-$RUN_LABEL" \
+            --report "$RUNNER_TEMP/d035/$ARM-$RUN_LABEL.json" \
+            --seed 35035 --observations 20000 --runs 12 --duration 5 \
+            --burst-rate 200 --burst-seconds 2 \
+            --collector-interval-ms 250 --mode-interval-ms 2000 --mode-repeats 1 \
+            --sample-interval 0.25 \
+            > "$RUNNER_TEMP/d035/$ARM-$RUN_LABEL.log" 2>&1 || status=$?
+          echo "$status" > "$RUNNER_TEMP/d035/$ARM-$RUN_LABEL.status"
+          cat "$RUNNER_TEMP/d035/$ARM-$RUN_LABEL.log"
+          echo "$ARM-$RUN_LABEL status=$status"
+      - name: Upload repeat benchmark artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: d036-repeat-baseline-3
+          path: ${{ runner.temp }}/d035/
+          if-no-files-found: warn
+          compression-level: 0
+
+  benchmark-candidate-2:
+    name: D-035 candidate benchmark repeat 2 on fresh native runner
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          system_profiler SPHardwareDataType | grep -E 'Model|Chip|Memory' || true
+          pmset -g batt || true
+          [[ $(git diff --name-only adcd134672ec4c056a377c1fec515671143cd84b HEAD) == '.github/workflows/qualify-d036-repeats.yml' ]]
+          git merge-base --is-ancestor adcd134672ec4c056a377c1fec515671143cd84b HEAD
+          git rev-parse HEAD
+          python3 --version
+      - name: Download and verify canonical candidate artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/artifact" "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/d035"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/abhishekash/agenturm/actions/artifacts/17099996646/zip" \
+            -o "$RUNNER_TEMP/artifact.zip"
+          unzip -q "$RUNNER_TEMP/artifact.zip" -d "$RUNNER_TEMP/artifact"
+          find "$RUNNER_TEMP/artifact" -maxdepth 2 -type f -print
+          archive="$RUNNER_TEMP/artifact/agenturm-0.3.29-macos-aarch64.tar.gz"
+          [[ -f $archive && -f $archive.sha256 ]]
+          (cd "$(dirname "$archive")" && shasum -a 256 --check "$(basename "$archive").sha256")
+          actual_sha=$(shasum -a 256 "$archive" | awk '{print $1}')
+          [[ $actual_sha == 01ced56880471e8ed28c2344beeabb0a5c52a19958c937f3b9fae0120430a279 ]]
+          [[ $(cat "$RUNNER_TEMP/artifact/source-commit.txt") == 9f74137284c864b89149323cff5fbc6e081640d1 ]]
+          grep -q "^archive_sha256=$actual_sha$" "$RUNNER_TEMP/artifact/macos-qualification.txt"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bundle"
+          bundle="$RUNNER_TEMP/bundle/agenturm-0.3.29-macos-aarch64"
+          for binary in agenturm agenturm-plugin-host agenturm-pi-harness; do
+            [[ -x "$bundle/bin/$binary" ]]
+          done
+          echo "Canonical candidate archive SHA-256: $actual_sha"
+          shasum -a 256 "$bundle/bin/agenturm" "$bundle/bin/agenturm-plugin-host" "$bundle/bin/agenturm-pi-harness"
+      - name: Set up benchmark Python environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/d035-venv"
+          "$RUNNER_TEMP/d035-venv/bin/python" -m pip install --disable-pip-version-check pyte==0.8.2
+          "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py --help >/dev/null
+      - name: Run full ARM release benchmark
+        shell: bash
+        env:
+          ARM: candidate
+          RUN_LABEL: 2
+        run: |
+          set -uo pipefail
+          bundle="$RUNNER_TEMP/bundle/agenturm-0.3.29-macos-aarch64"
+          status=0
+          "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py \
+            --binary-dir "$bundle/bin" \
+            --work-dir "$RUNNER_TEMP/d035/work-$ARM-$RUN_LABEL" \
+            --report "$RUNNER_TEMP/d035/$ARM-$RUN_LABEL.json" \
+            --seed 35035 --observations 20000 --runs 12 --duration 5 \
+            --burst-rate 200 --burst-seconds 2 \
+            --collector-interval-ms 250 --mode-interval-ms 2000 --mode-repeats 1 \
+            --sample-interval 0.25 \
+            > "$RUNNER_TEMP/d035/$ARM-$RUN_LABEL.log" 2>&1 || status=$?
+          echo "$status" > "$RUNNER_TEMP/d035/$ARM-$RUN_LABEL.status"
+          cat "$RUNNER_TEMP/d035/$ARM-$RUN_LABEL.log"
+          echo "$ARM-$RUN_LABEL status=$status"
+      - name: Upload repeat benchmark artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: d036-repeat-candidate-2
+          path: ${{ runner.temp }}/d035/
+          if-no-files-found: warn
+          compression-level: 0
+
+  benchmark-candidate-3:
+    name: D-035 candidate benchmark repeat 3 on fresh native runner
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          system_profiler SPHardwareDataType | grep -E 'Model|Chip|Memory' || true
+          pmset -g batt || true
+          [[ $(git diff --name-only adcd134672ec4c056a377c1fec515671143cd84b HEAD) == '.github/workflows/qualify-d036-repeats.yml' ]]
+          git merge-base --is-ancestor adcd134672ec4c056a377c1fec515671143cd84b HEAD
+          git rev-parse HEAD
+          python3 --version
+      - name: Download and verify canonical candidate artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/artifact" "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/d035"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/abhishekash/agenturm/actions/artifacts/17099996646/zip" \
+            -o "$RUNNER_TEMP/artifact.zip"
+          unzip -q "$RUNNER_TEMP/artifact.zip" -d "$RUNNER_TEMP/artifact"
+          find "$RUNNER_TEMP/artifact" -maxdepth 2 -type f -print
+          archive="$RUNNER_TEMP/artifact/agenturm-0.3.29-macos-aarch64.tar.gz"
+          [[ -f $archive && -f $archive.sha256 ]]
+          (cd "$(dirname "$archive")" && shasum -a 256 --check "$(basename "$archive").sha256")
+          actual_sha=$(shasum -a 256 "$archive" | awk '{print $1}')
+          [[ $actual_sha == 01ced56880471e8ed28c2344beeabb0a5c52a19958c937f3b9fae0120430a279 ]]
+          [[ $(cat "$RUNNER_TEMP/artifact/source-commit.txt") == 9f74137284c864b89149323cff5fbc6e081640d1 ]]
+          grep -q "^archive_sha256=$actual_sha$" "$RUNNER_TEMP/artifact/macos-qualification.txt"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bundle"
+          bundle="$RUNNER_TEMP/bundle/agenturm-0.3.29-macos-aarch64"
+          for binary in agenturm agenturm-plugin-host agenturm-pi-harness; do
+            [[ -x "$bundle/bin/$binary" ]]
+          done
+          echo "Canonical candidate archive SHA-256: $actual_sha"
+          shasum -a 256 "$bundle/bin/agenturm" "$bundle/bin/agenturm-plugin-host" "$bundle/bin/agenturm-pi-harness"
+      - name: Set up benchmark Python environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/d035-venv"
+          "$RUNNER_TEMP/d035-venv/bin/python" -m pip install --disable-pip-version-check pyte==0.8.2
+          "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py --help >/dev/null
+      - name: Run full ARM release benchmark
+        shell: bash
+        env:
+          ARM: candidate
+          RUN_LABEL: 3
+        run: |
+          set -uo pipefail
+          bundle="$RUNNER_TEMP/bundle/agenturm-0.3.29-macos-aarch64"
+          status=0
+          "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py \
+            --binary-dir "$bundle/bin" \
+            --work-dir "$RUNNER_TEMP/d035/work-$ARM-$RUN_LABEL" \
+            --report "$RUNNER_TEMP/d035/$ARM-$RUN_LABEL.json" \
+            --seed 35035 --observations 20000 --runs 12 --duration 5 \
+            --burst-rate 200 --burst-seconds 2 \
+            --collector-interval-ms 250 --mode-interval-ms 2000 --mode-repeats 1 \
+            --sample-interval 0.25 \
+            > "$RUNNER_TEMP/d035/$ARM-$RUN_LABEL.log" 2>&1 || status=$?
+          echo "$status" > "$RUNNER_TEMP/d035/$ARM-$RUN_LABEL.status"
+          cat "$RUNNER_TEMP/d035/$ARM-$RUN_LABEL.log"
+          echo "$ARM-$RUN_LABEL status=$status"
+      - name: Upload repeat benchmark artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: d036-repeat-candidate-3
+          path: ${{ runner.temp }}/d035/
+          if-no-files-found: warn
+          compression-level: 0
