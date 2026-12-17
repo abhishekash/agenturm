@@ -2057,9 +2057,7 @@ mod tests {
 
     #[test]
     fn telemetry_log_policy_checks_exact_configured_pair_advancing_only_collector() {
-        let directory =
-            std::env::temp_dir().join(format!("agenturm-broker-log-policy-{}", std::process::id()));
-        std::fs::create_dir(&directory).unwrap();
+        let directory = crate::unix::test_support::temp_root("broker-log-policy");
         let mut store = Store::open_collector(directory.join("history.sqlite")).unwrap();
         let binding = TelemetryBinding {
             source_id: ExtensionId::parse("otlp.error").unwrap(),
@@ -2173,9 +2171,7 @@ mod tests {
 
     #[test]
     fn evaluation_transport_checks_collector_role_and_exact_source_allowlist() {
-        let directory =
-            std::env::temp_dir().join(format!("agenturm-broker-evaluation-{}", std::process::id()));
-        std::fs::create_dir(&directory).unwrap();
+        let directory = crate::unix::test_support::temp_root("broker-evaluation");
         let mut store = Store::open_collector(directory.join("history.sqlite")).unwrap();
         let allowed_source = ExtensionId::parse("otlp.allowed").unwrap();
         let sibling_source = ExtensionId::parse("otlp.sibling").unwrap();
@@ -2389,11 +2385,7 @@ mod tests {
 
     #[test]
     fn trace_review_resolves_and_reads_under_the_same_incarnation_after_rollback() {
-        let directory = std::env::temp_dir().join(format!(
-            "agenturm-broker-trace-rollback-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&directory).unwrap();
+        let directory = crate::unix::test_support::temp_root("broker-trace-rollback");
         let source = "harness.codex";
         let trace_source = "otlp.test";
         let trace_id = "11111111111111111111111111111111";
@@ -2619,11 +2611,7 @@ mod tests {
 
     #[test]
     fn trace_review_requests_reject_a_replacement_history_at_the_same_snapshot() {
-        let directory = std::env::temp_dir().join(format!(
-            "agenturm-broker-trace-history-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&directory).unwrap();
+        let directory = crate::unix::test_support::temp_root("broker-trace-history");
         let mut original = Store::open_collector(directory.join("original.sqlite")).unwrap();
         let identity = original.ensure_history_identity().unwrap();
         let mut replacement = Store::open_collector(directory.join("replacement.sqlite")).unwrap();

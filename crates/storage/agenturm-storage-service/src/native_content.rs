@@ -680,10 +680,10 @@ mod tests {
     };
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::Duration;
 
     const HEADER: &str = "{\"type\":\"session\",\"id\":\"proof-session\"}\n";
     const BODY: &str = "{\"type\":\"message\",\"id\":\"user-one\",\"timestamp\":\"1970-01-01T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":\"review note fixture\"}}\n";
@@ -703,16 +703,7 @@ mod tests {
         }
 
         fn with_seed_backup(backup: Option<&str>) -> Self {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let root = std::env::temp_dir().join(format!(
-                "agenturm-private-broker-{}-{now}",
-                std::process::id()
-            ));
-            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-            let root = fs::canonicalize(&root).unwrap();
+            let root = crate::unix::test_support::temp_root("private-broker");
             let source = root.join("native.jsonl");
             let source_bytes = format!("{HEADER}{BODY}");
             fs::write(&source, &source_bytes).unwrap();

@@ -148,15 +148,7 @@ mod tests {
 
     #[test]
     fn authenticated_source_admission_replays_after_reopen_and_later_commit() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "agenturm-native-admission-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&directory).unwrap();
+        let directory = crate::unix::test_support::temp_root("native-admission");
         let path = directory.join("history.sqlite");
         let source = "harness.authorized";
         let allowed = BTreeSet::from([ExtensionId::parse(source).unwrap()]);

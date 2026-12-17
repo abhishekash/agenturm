@@ -427,15 +427,7 @@ mod tests {
 
     #[test]
     fn scoped_queries_preserve_the_snapshot_and_report_expiry() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "agenturm-native-read-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&directory).unwrap();
+        let directory = crate::unix::test_support::temp_root("native-read");
         let mut store = Store::open_collector(directory.join("history.sqlite")).unwrap();
         let source = "harness.authorized";
         let allowed = BTreeSet::from([ExtensionId::parse(source).unwrap()]);
