@@ -515,11 +515,21 @@ impl<W: Write> Backend for CompactBackend<W> {
                 pending.push(Pending { x, y, cell, space });
             }
         }
-        // Paint rows bottom-up so footer/status rows update first while each
-        // row keeps its cells in left-to-right order (keeping text runs
-        // contiguous in the output stream for terminal readers and tests).
+        // Paint rows closest to the top or bottom edge first so header,
+        // footer and status rows update promptly on both prompt opens and
+        // returns, while each row keeps its cells in left-to-right order
+        // (keeping text runs contiguous in the output stream for terminal
+        // readers and tests).
+        let max_row = pending.iter().map(|item| item.y).max().unwrap_or(0);
+        let height = u16::try_from(self.rows.len())
+            .unwrap_or(u16::MAX)
+            .max(max_row.saturating_add(1));
         let mut order: Vec<usize> = (0..pending.len()).collect();
-        order.sort_by_key(|&index| (std::cmp::Reverse(pending[index].y), pending[index].x));
+        order.sort_by_key(|&index| {
+            let y = pending[index].y;
+            let edge_distance = y.min(height.saturating_sub(1).saturating_sub(y));
+            (edge_distance, y, pending[index].x)
+        });
         let Self {
             rows,
             frame,
@@ -769,6 +779,37 @@ mod tests {
         assert!(!text.contains("\x1b[1C"), "{text:?}");
         assert!(!text.contains("\x1b[1;3H"), "{text:?}");
     }
+    #[test]
+    fn edge_rows_are_painted_before_middle_rows() {
+        let mut backend = CompactBackend::<Vec<u8>>::new(Vec::new());
+        let style = Color::Reset;
+        draw(
+            &mut backend,
+            &[
+                (0, 0, cell("a", style, style, Modifier::empty())),
+                (0, 1, cell("b", style, style, Modifier::empty())),
+                (0, 2, cell("c", style, style, Modifier::empty())),
+                (0, 3, cell("d", style, style, Modifier::empty())),
+            ],
+        );
+        let bytes = backend.into_writer();
+        let index = |needle: &[u8]| {
+            bytes
+                .windows(needle.len())
+                .position(|window| window == needle)
+                .unwrap()
+        };
+        let a = index(b"a");
+        let b = index(b"b");
+        let c = index(b"c");
+        let d = index(b"d");
+        assert!(
+            a < d && d < b && b < c,
+            "{:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+
     #[test]
     fn blank_space_keeps_invisible_foreground_and_bold_out_of_the_stream() {
         let mut backend = CompactBackend::<Vec<u8>>::new(Vec::new());
