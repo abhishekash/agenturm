@@ -31,6 +31,7 @@ pub mod native_attention;
 mod native_codex_metadata;
 #[cfg(target_os = "linux")]
 pub mod native_outbox;
+pub mod physical_compaction;
 mod private_text;
 mod request_index;
 pub mod request_index_page;

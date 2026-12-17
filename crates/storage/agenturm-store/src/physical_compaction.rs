@@ -1,0 +1,2063 @@
+//! Offline physical compaction for Agenturm V2 local histories.
+//!
+//! Compaction reclaims SQLite free pages left by retention and other logical
+//! cleanup. It requires a supported local Linux or macOS history, an exclusive
+//! cooperative writer lease and exclusive SQLite access, owner-only file
+//! permissions and enough free space for a private staging snapshot and a
+//! compacted candidate. The compacted candidate is checked for SQLite
+//! integrity, semantic logical equivalence and owner-only permissions before
+//! cutover; SQLite's transactional backup applies it to the original file so
+//! failures leave the prior logical history recoverable at every point.
+//!
+//! Compaction is not secure erasure. Reorganized pages may leave old bytes in
+//! filesystem snapshots, copies, storage media or existing backups, and this
+//! operation never deletes or overwrites backups.
+
+use rusqlite::Connection;
+use rusqlite::types::ValueRef;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Versioned JSON contract for `agenturm storage compact`.
+pub const COMPACTION_SCHEMA: &str = "agenturm-storage-v2-compaction/1";
+
+/// Fixed disclosure included in every report.
+pub const COMPACTION_NOTE: &str = "Compaction reorganizes SQLite pages to reclaim free space. It is not secure erasure: old bytes may remain in storage media, snapshots, copies or backups. Existing backups are never overwritten or removed.";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionStatus {
+    Ok,
+    Missing,
+    Error,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CompactionFootprint {
+    pub main_bytes: u64,
+    pub wal_bytes: u64,
+    pub shm_bytes: u64,
+    pub journal_bytes: u64,
+    pub other_sidecar_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CompactionSpaceStatus {
+    pub required_bytes: Option<u64>,
+    pub available_bytes: Option<u64>,
+    pub sufficient: Option<bool>,
+    pub reason: Option<String>,
+}
+
+impl CompactionSpaceStatus {
+    pub(crate) fn unavailable(reason: &str) -> Self {
+        Self {
+            required_bytes: None,
+            available_bytes: None,
+            sufficient: None,
+            reason: Some(reason.to_owned()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CompactionPageStatus {
+    pub page_size: u64,
+    pub page_count: u64,
+    pub free_pages: u64,
+    pub used_pages: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CompactionReport {
+    pub schema: &'static str,
+    pub status: CompactionStatus,
+    pub dry_run: bool,
+    pub reason: Option<String>,
+    pub supported_local_mode: bool,
+    pub active_exclusion_verified: Option<bool>,
+    pub owner_only_permissions: Option<bool>,
+    pub free_space: CompactionSpaceStatus,
+    pub before: Option<CompactionFootprint>,
+    pub after: Option<CompactionFootprint>,
+    pub reclaimed_bytes: Option<u64>,
+    pub pages_before: Option<CompactionPageStatus>,
+    pub pages_after: Option<CompactionPageStatus>,
+    pub integrity_verified: Option<bool>,
+    pub logical_equivalence_verified: Option<bool>,
+    pub note: &'static str,
+}
+
+impl CompactionReport {
+    fn new(dry_run: bool) -> Self {
+        Self {
+            schema: COMPACTION_SCHEMA,
+            status: CompactionStatus::Error,
+            dry_run,
+            reason: None,
+            supported_local_mode: false,
+            active_exclusion_verified: None,
+            owner_only_permissions: None,
+            free_space: CompactionSpaceStatus::unavailable("free space was not checked"),
+            before: None,
+            after: None,
+            reclaimed_bytes: None,
+            pages_before: None,
+            pages_after: None,
+            integrity_verified: None,
+            logical_equivalence_verified: None,
+            note: COMPACTION_NOTE,
+        }
+    }
+}
+
+/// Fault points used by deterministic interruption tests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FaultPoint {
+    AfterSnapshotCopy,
+    DuringCandidateBackup,
+    AfterCandidateBuilt,
+    AfterCandidateVerified,
+    BeforeCutover,
+    DuringCutover,
+    AfterCutoverCommit,
+    AfterCutover,
+}
+
+/// Compacts one local history path. `dry_run` performs the same validation,
+/// candidate build and verification work in a private temporary directory
+/// without acquiring or writing any caller state.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn compact_database(path: &Path, dry_run: bool) -> CompactionReport {
+    platform::compact_database(path, dry_run)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn compact_database(path: &Path, dry_run: bool) -> CompactionReport {
+    let _ = path;
+    let mut report = CompactionReport::new(dry_run);
+    report.reason = Some("offline compaction is supported only on Linux and macOS".to_owned());
+    report
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod platform {
+    use super::{
+        CompactionFootprint, CompactionPageStatus, CompactionReport, CompactionStatus, FaultPoint,
+        LogicalDigest, logical_digest, test_faults, verify_database_integrity,
+    };
+    use crate::{Store, StoreError};
+    use agenturm_storage_lease::WriterLease;
+    use rusqlite::backup::{Backup, StepResult};
+    use rusqlite::{Connection, ErrorCode, OpenFlags};
+    use std::ffi::OsString;
+    use std::fs::{self, Metadata, OpenOptions};
+    use std::io::{self, ErrorKind, Read, Write};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    const OTHER_SIDECARS: [(&str, &str); 12] = [
+        ("workspace_ledger", ".workspace.sqlite"),
+        ("workspace_ledger_wal", ".workspace.sqlite-wal"),
+        ("workspace_ledger_shm", ".workspace.sqlite-shm"),
+        ("workspace_ledger_journal", ".workspace.sqlite-journal"),
+        ("review_ledger", ".reviews.sqlite"),
+        ("review_ledger_wal", ".reviews.sqlite-wal"),
+        ("review_ledger_shm", ".reviews.sqlite-shm"),
+        ("review_ledger_journal", ".reviews.sqlite-journal"),
+        ("desktop_attention_ledger", ".desktop-attention.sqlite"),
+        (
+            "desktop_attention_ledger_wal",
+            ".desktop-attention.sqlite-wal",
+        ),
+        (
+            "desktop_attention_ledger_shm",
+            ".desktop-attention.sqlite-shm",
+        ),
+        (
+            "desktop_attention_ledger_journal",
+            ".desktop-attention.sqlite-journal",
+        ),
+    ];
+    const SNAPSHOT_ATTEMPTS: usize = 3;
+    const SNAPSHOT_CHUNK_BYTES: usize = 1024 * 1024;
+    const PAGES_PER_STEP: i32 = 128;
+    const STAGING_PREFIX: &str = ".agenturm-compact-";
+    const DRY_RUN_PREFIX: &str = "agenturm-storage-compact-";
+
+    static PRIVATE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Clone, Copy, Debug)]
+    struct Failure {
+        status: CompactionStatus,
+        reason: &'static str,
+    }
+
+    impl Failure {
+        fn error(reason: &'static str) -> Self {
+            Self {
+                status: CompactionStatus::Error,
+                reason,
+            }
+        }
+
+        fn busy(reason: &'static str) -> Self {
+            Self::error(reason)
+        }
+
+        fn missing() -> Self {
+            Self {
+                status: CompactionStatus::Missing,
+                reason: "database path does not exist",
+            }
+        }
+    }
+
+    pub(super) fn compact_database(path: &Path, dry_run: bool) -> CompactionReport {
+        let mut report = CompactionReport::new(dry_run);
+        report.supported_local_mode = true;
+        match execute(path, dry_run, &mut report) {
+            Ok(()) => {
+                report.status = CompactionStatus::Ok;
+                report.reason = None;
+            }
+            Err(failure) => {
+                report.status = failure.status;
+                report.reason = Some(failure.reason.to_owned());
+            }
+        }
+        report
+    }
+
+    fn execute(path: &Path, dry_run: bool, report: &mut CompactionReport) -> Result<(), Failure> {
+        let absolute = std::path::absolute(path)
+            .map_err(|_| Failure::error("database path could not be resolved"))?;
+        let metadata = match fs::symlink_metadata(&absolute) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Err(Failure::missing()),
+            Err(_) => return Err(Failure::error("database path could not be inspected")),
+        };
+        if !metadata.is_file() {
+            return Err(Failure::error("database path is not a regular file"));
+        }
+        let before = collect_footprint(&absolute, report)?;
+        report.before = Some(before.clone());
+
+        let canonical = fs::canonicalize(&absolute)
+            .map_err(|_| Failure::error("database path identity is unavailable"))?;
+        probe_existing_writer_lock(&canonical)?;
+
+        let required = required_space(&before)?;
+        report.free_space.required_bytes = Some(required);
+        let parent = absolute
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let available = available_space(parent)?;
+        report.free_space.available_bytes = Some(available);
+        if available < required {
+            report.free_space.sufficient = Some(false);
+            report.free_space.reason = Some(
+                "insufficient free space for a staging snapshot and compacted candidate".into(),
+            );
+            return Err(Failure::error(
+                "insufficient free space for a staging snapshot and compacted candidate",
+            ));
+        }
+        report.free_space.sufficient = Some(true);
+        report.free_space.reason = None;
+
+        if dry_run {
+            let work = PrivateDir::create_in(&std::env::temp_dir(), DRY_RUN_PREFIX)?;
+            let snapshot_db = work.path().join("snapshot.sqlite");
+            let _ = take_consistent_snapshot(&absolute, &snapshot_db)?;
+            maybe_fault(FaultPoint::AfterSnapshotCopy, None)?;
+            let snapshot_digest = inspect_snapshot(&snapshot_db, report)?;
+            let candidate = work.path().join("candidate.sqlite");
+            let snapshot_connection = Connection::open_with_flags(
+                &snapshot_db,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .map_err(|_| Failure::error("staged snapshot could not be opened"))?;
+            build_candidate_from(&snapshot_connection, &candidate)?;
+            drop(snapshot_connection);
+            let candidate_pages = verify_candidate(&candidate, &snapshot_digest, report)?;
+            maybe_fault(FaultPoint::AfterCandidateVerified, None)?;
+            let candidate_bytes = fs::symlink_metadata(&candidate)
+                .map_err(|_| Failure::error("compacted candidate could not be measured"))?
+                .len();
+            let projected = project_after(&before, candidate_bytes)?;
+            report.after = Some(projected.clone());
+            report.reclaimed_bytes = Some(before.total_bytes.saturating_sub(projected.total_bytes));
+            report.pages_after = Some(candidate_pages);
+            report.integrity_verified = Some(true);
+            report.logical_equivalence_verified = Some(true);
+            report.owner_only_permissions = Some(true);
+            return Ok(());
+        }
+
+        let lease = WriterLease::acquire(&absolute).map_err(map_lease_error)?;
+        lease
+            .verify_admission()
+            .map_err(|_| Failure::error("writer lease became invalid before compaction"))?;
+        let destination = open_exclusive_destination(&lease, report)?;
+
+        let under_lock = collect_footprint(&absolute, report)?;
+        report.before = Some(under_lock.clone());
+        let required = required_space(&under_lock)?;
+        report.free_space.required_bytes = Some(required);
+        let target_parent = canonical
+            .parent()
+            .ok_or_else(|| Failure::error("database path has no parent directory"))?;
+        let available = available_space(target_parent)?;
+        report.free_space.available_bytes = Some(available);
+        if available < required {
+            report.free_space.sufficient = Some(false);
+            report.free_space.reason = Some(
+                "insufficient free space for a staging snapshot and compacted candidate".into(),
+            );
+            return Err(Failure::error(
+                "insufficient free space for a staging snapshot and compacted candidate",
+            ));
+        }
+        report.free_space.sufficient = Some(true);
+        report.free_space.reason = None;
+
+        cleanup_stale_staging(target_parent);
+        let staging = PrivateDir::create_in(target_parent, STAGING_PREFIX)?;
+        let source_digest = inspect_live_destination(&destination, report)?;
+        maybe_fault(FaultPoint::AfterSnapshotCopy, None)?;
+
+        let candidate = staging.path().join("candidate.sqlite");
+        build_candidate_from(&destination, &candidate)?;
+        let _candidate_pages = verify_candidate(&candidate, &source_digest, report)?;
+        maybe_fault(FaultPoint::AfterCandidateVerified, None)?;
+        lease
+            .verify_admission()
+            .map_err(|_| Failure::error("writer lease became invalid before cutover"))?;
+        maybe_fault(FaultPoint::BeforeCutover, None)?;
+
+        let after_pages = cutover_candidate(&candidate, destination, &source_digest)?;
+        maybe_fault(FaultPoint::AfterCutover, None)?;
+        lease
+            .verify_admission()
+            .map_err(|_| Failure::error("writer lease became invalid after cutover"))?;
+
+        let after = collect_footprint(&absolute, report)?;
+        let reclaimed = report
+            .before
+            .as_ref()
+            .map(|before| before.total_bytes.saturating_sub(after.total_bytes));
+        report.after = Some(after);
+        report.reclaimed_bytes = reclaimed;
+        report.pages_after = Some(after_pages);
+        report.integrity_verified = Some(true);
+        report.logical_equivalence_verified = Some(true);
+        report.owner_only_permissions = Some(true);
+        report.active_exclusion_verified = Some(true);
+        Ok(())
+    }
+
+    fn maybe_fault(point: FaultPoint, candidate: Option<&Path>) -> Result<(), Failure> {
+        test_faults::maybe_fault(point, candidate).map_err(Failure::error)
+    }
+
+    fn available_space(path: &Path) -> Result<u64, Failure> {
+        #[cfg(test)]
+        if let Some(bytes) = test_faults::space_override() {
+            return Ok(bytes);
+        }
+        let stat = rustix::fs::statvfs(path).map_err(|_| {
+            Failure::error("free space on the database filesystem could not be measured")
+        })?;
+        stat.f_bavail
+            .checked_mul(stat.f_frsize)
+            .ok_or_else(|| Failure::error("available free space exceeds the supported range"))
+    }
+
+    fn required_space(footprint: &CompactionFootprint) -> Result<u64, Failure> {
+        let snapshot = footprint
+            .main_bytes
+            .checked_add(footprint.wal_bytes)
+            .and_then(|value| value.checked_add(footprint.journal_bytes))
+            .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
+        let candidate_upper = footprint
+            .main_bytes
+            .checked_add(footprint.wal_bytes)
+            .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
+        snapshot
+            .checked_add(candidate_upper)
+            .ok_or_else(|| Failure::error("required free space exceeds the supported range"))
+    }
+
+    fn project_after(
+        before: &CompactionFootprint,
+        candidate_bytes: u64,
+    ) -> Result<CompactionFootprint, Failure> {
+        let total = candidate_bytes
+            .checked_add(before.other_sidecar_bytes)
+            .ok_or_else(|| Failure::error("projected footprint exceeds the supported range"))?;
+        Ok(CompactionFootprint {
+            main_bytes: candidate_bytes,
+            wal_bytes: 0,
+            shm_bytes: 0,
+            journal_bytes: 0,
+            other_sidecar_bytes: before.other_sidecar_bytes,
+            total_bytes: total,
+        })
+    }
+
+    fn current_euid() -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut file = fs::File::open("/proc/self/status").ok()?;
+            let mut buffer = [0u8; 8192];
+            let mut filled = 0usize;
+            loop {
+                let read = file.read(&mut buffer[filled..]).ok()?;
+                if read == 0 || filled == buffer.len() {
+                    break;
+                }
+                filled += read;
+            }
+            let text = std::str::from_utf8(&buffer[..filled]).ok()?;
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("Uid:") {
+                    let mut parts = rest.split_whitespace();
+                    let _real = parts.next()?;
+                    let effective = parts.next()?;
+                    return effective.parse().ok();
+                }
+            }
+            None
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for _ in 0..16 {
+                let sequence = PRIVATE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    ".agenturm-compaction-euid-{}-{sequence}",
+                    std::process::id()
+                ));
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&path) {
+                    Ok(()) => {
+                        let uid = fs::symlink_metadata(&path).ok().map(|meta| meta.uid());
+                        let _ = fs::remove_dir_all(&path);
+                        return uid;
+                    }
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(_) => return None,
+                }
+            }
+            None
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            None
+        }
+    }
+
+    fn current_euid_or_failure() -> Result<u32, Failure> {
+        current_euid().ok_or_else(|| Failure::error("current process ownership is unavailable"))
+    }
+
+    fn is_private_owner(metadata: &Metadata, euid: u32) -> bool {
+        metadata.is_file()
+            && metadata.uid() == euid
+            && metadata.permissions().mode() & 0o7777 == 0o600
+    }
+
+    fn is_owner_only(metadata: &Metadata, euid: u32) -> bool {
+        metadata.is_file() && metadata.uid() == euid && metadata.permissions().mode() & 0o077 == 0
+    }
+
+    fn optional_metadata(path: &Path) -> Result<Option<Metadata>, Failure> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if !metadata.is_file() {
+                    return Err(Failure::error("known sidecar is not a regular file"));
+                }
+                Ok(Some(metadata))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(Failure::error("known sidecar could not be inspected")),
+        }
+    }
+
+    fn collect_footprint(
+        path: &Path,
+        report: &mut CompactionReport,
+    ) -> Result<CompactionFootprint, Failure> {
+        let euid = current_euid_or_failure()?;
+        let main = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Err(Failure::missing()),
+            Err(_) => return Err(Failure::error("database path could not be inspected")),
+        };
+        if !main.is_file() {
+            return Err(Failure::error("database path is not a regular file"));
+        }
+        if !is_private_owner(&main, euid) {
+            report.owner_only_permissions = Some(false);
+            return Err(Failure::error(
+                "database or sidecar permissions are not owner-only (0600)",
+            ));
+        }
+        if main.nlink() != 1 {
+            return Err(Failure::error("database file has multiple hard links"));
+        }
+        let wal = optional_metadata(&suffixed(path, "-wal"))?;
+        let shm = optional_metadata(&suffixed(path, "-shm"))?;
+        let journal = optional_metadata(&suffixed(path, "-journal"))?;
+        let mut other_sidecar_bytes = 0u64;
+        let mut permissions_ok = true;
+        for (_, suffix) in OTHER_SIDECARS {
+            if let Some(metadata) = optional_metadata(&suffixed(path, suffix))? {
+                if !is_owner_only(&metadata, euid) {
+                    permissions_ok = false;
+                }
+                other_sidecar_bytes =
+                    other_sidecar_bytes
+                        .checked_add(metadata.len())
+                        .ok_or_else(|| {
+                            Failure::error("database footprint exceeds the supported range")
+                        })?;
+            }
+        }
+        for metadata in [&wal, &shm, &journal].into_iter().flatten() {
+            if !is_owner_only(metadata, euid) {
+                permissions_ok = false;
+            }
+        }
+        if !permissions_ok {
+            report.owner_only_permissions = Some(false);
+            return Err(Failure::error(
+                "database or sidecar permissions are not owner-only (0600)",
+            ));
+        }
+        let main_bytes = main.len();
+        let wal_bytes = wal.as_ref().map_or(0, Metadata::len);
+        let shm_bytes = shm.as_ref().map_or(0, Metadata::len);
+        let journal_bytes = journal.as_ref().map_or(0, Metadata::len);
+        let total_bytes = main_bytes
+            .checked_add(wal_bytes)
+            .and_then(|value| value.checked_add(shm_bytes))
+            .and_then(|value| value.checked_add(journal_bytes))
+            .and_then(|value| value.checked_add(other_sidecar_bytes))
+            .ok_or_else(|| Failure::error("database footprint exceeds the supported range"))?;
+        report.owner_only_permissions = Some(true);
+        Ok(CompactionFootprint {
+            main_bytes,
+            wal_bytes,
+            shm_bytes,
+            journal_bytes,
+            other_sidecar_bytes,
+            total_bytes,
+        })
+    }
+
+    fn writer_lock_path(target: &Path) -> Option<PathBuf> {
+        let parent = target.parent()?;
+        let basename = target.file_name()?;
+        let mut filename = OsString::from(".");
+        filename.push(basename);
+        filename.push(".agenturm-writer.lock");
+        Some(parent.join(filename))
+    }
+
+    fn probe_existing_writer_lock(target: &Path) -> Result<(), Failure> {
+        let Some(lock_path) = writer_lock_path(target) else {
+            return Err(Failure::error("writer lease lock path is unavailable"));
+        };
+        let metadata = match fs::symlink_metadata(&lock_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(_) => {
+                return Err(Failure::error(
+                    "writer lease lock path could not be inspected",
+                ));
+            }
+        };
+        let euid = current_euid_or_failure()?;
+        if !metadata.is_file()
+            || metadata.uid() != euid
+            || metadata.permissions().mode() & 0o7777 != 0o600
+        {
+            return Err(Failure::error("writer lease lock permissions are unsafe"));
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(
+                rustix::fs::OFlags::NOFOLLOW.bits() as i32
+                    | rustix::fs::OFlags::CLOEXEC.bits() as i32
+                    | rustix::fs::OFlags::NONBLOCK.bits() as i32,
+            )
+            .open(&lock_path)
+            .map_err(|_| Failure::error("writer lease lock could not be inspected"))?;
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::ResourceBusy
+                ) =>
+            {
+                Err(Failure::busy(
+                    "active writer lease is held; compaction requires exclusive access",
+                ))
+            }
+            Err(_) => Err(Failure::error("writer lease lock could not be inspected")),
+        }
+    }
+
+    fn map_lease_error(error: io::Error) -> Failure {
+        match error.kind() {
+            ErrorKind::WouldBlock => {
+                Failure::busy("active writer lease is held; compaction requires exclusive access")
+            }
+            ErrorKind::PermissionDenied => {
+                Failure::error("writer lease identity or permissions are unsafe")
+            }
+            _ => Failure::error("writer lease is unavailable"),
+        }
+    }
+
+    fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
+        matches!(
+            error.sqlite_error_code(),
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+        )
+    }
+
+    fn open_exclusive_destination(
+        lease: &WriterLease,
+        report: &mut CompactionReport,
+    ) -> Result<Connection, Failure> {
+        lease
+            .verify_admission()
+            .map_err(|_| Failure::error("writer lease became invalid before opening database"))?;
+        let connection = Connection::open_with_flags(
+            lease.database_path(),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|error| {
+            if is_sqlite_busy(&error) {
+                Failure::busy("database is busy; active reader or writer could not be excluded")
+            } else {
+                Failure::error("database could not be opened exclusively")
+            }
+        })?;
+        connection
+            .busy_timeout(Duration::from_millis(0))
+            .map_err(|_| Failure::error("database busy timeout could not be configured"))?;
+        lease
+            .verify_admission()
+            .map_err(|_| Failure::error("writer lease became invalid while opening database"))?;
+        let mode: String = connection
+            .query_row("PRAGMA locking_mode = EXCLUSIVE", [], |row| row.get(0))
+            .map_err(|error| {
+                if is_sqlite_busy(&error) {
+                    Failure::busy("database is busy; active reader or writer could not be excluded")
+                } else {
+                    Failure::error("database locking mode could not be configured")
+                }
+            })?;
+        if !mode.eq_ignore_ascii_case("exclusive") {
+            return Err(Failure::error("database locking mode is unavailable"));
+        }
+        match connection.execute_batch("BEGIN EXCLUSIVE") {
+            Ok(()) => {}
+            Err(error) if is_sqlite_busy(&error) => {
+                report.active_exclusion_verified = Some(false);
+                return Err(Failure::busy(
+                    "database is busy; active reader or writer could not be excluded",
+                ));
+            }
+            Err(_) => {
+                report.active_exclusion_verified = Some(false);
+                return Err(Failure::error("database could not be opened exclusively"));
+            }
+        }
+        if let Err(error) = connection.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| {
+            row.get::<_, i64>(0)
+        }) {
+            let _ = connection.execute_batch("ROLLBACK");
+            report.active_exclusion_verified = Some(false);
+            if is_sqlite_busy(&error) {
+                return Err(Failure::busy(
+                    "database is busy; active reader or writer could not be excluded",
+                ));
+            }
+            return Err(Failure::error(
+                "database could not be read exclusively; source may be corrupted",
+            ));
+        }
+        connection.execute_batch("COMMIT").map_err(|_| {
+            Failure::error("database exclusive lock could not be released to writer mode")
+        })?;
+        report.active_exclusion_verified = Some(true);
+        Ok(connection)
+    }
+
+    struct PrivateDir {
+        path: PathBuf,
+    }
+
+    impl PrivateDir {
+        fn create_in(parent: &Path, prefix: &str) -> Result<Self, Failure> {
+            for _ in 0..64 {
+                let sequence = PRIVATE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                let stamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_nanos());
+                let path =
+                    parent.join(format!("{prefix}{}-{stamp}-{sequence}", std::process::id()));
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&path) {
+                    Ok(()) => {
+                        let metadata = fs::symlink_metadata(&path).map_err(|_| {
+                            Failure::error("private compaction staging directory is unavailable")
+                        })?;
+                        let euid = current_euid_or_failure()?;
+                        if !metadata.is_dir()
+                            || metadata.uid() != euid
+                            || metadata.permissions().mode() & 0o777 != 0o700
+                        {
+                            let _ = fs::remove_dir_all(&path);
+                            return Err(Failure::error(
+                                "private compaction staging directory permissions are unsafe",
+                            ));
+                        }
+                        return Ok(Self { path });
+                    }
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(_) => {
+                        return Err(Failure::error(
+                            "private compaction staging directory is unavailable",
+                        ));
+                    }
+                }
+            }
+            Err(Failure::error(
+                "private compaction staging directory is unavailable",
+            ))
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for PrivateDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn cleanup_stale_staging(parent: &Path) {
+        let Ok(euid) = current_euid_or_failure() else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(parent) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(STAGING_PREFIX) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == euid
+                && metadata.permissions().mode() & 0o777 == 0o700
+            {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
+
+    fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+        let mut raw: OsString = path.as_os_str().to_os_string();
+        raw.push(suffix);
+        PathBuf::from(raw)
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct FileIdentity {
+        dev: u64,
+        ino: u64,
+        size: u64,
+        mtime: i64,
+        mtime_nsec: i64,
+    }
+
+    impl FileIdentity {
+        fn from_metadata(metadata: &Metadata) -> Self {
+            Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                size: metadata.len(),
+                mtime: metadata.mtime(),
+                mtime_nsec: metadata.mtime_nsec(),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct SourceIdentities {
+        main: FileIdentity,
+        wal: Option<FileIdentity>,
+        journal: Option<FileIdentity>,
+    }
+
+    fn capture_source_identities(source: &Path) -> Result<SourceIdentities, Failure> {
+        let main = match fs::symlink_metadata(source) {
+            Ok(metadata) if metadata.is_file() => FileIdentity::from_metadata(&metadata),
+            Ok(_) => {
+                return Err(Failure::error(
+                    "database snapshot source is not a regular file",
+                ));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Err(Failure::missing()),
+            Err(_) => return Err(Failure::error("database snapshot source is unavailable")),
+        };
+        let optional = |suffix: &str| -> Result<Option<FileIdentity>, Failure> {
+            match fs::symlink_metadata(suffixed(source, suffix)) {
+                Ok(metadata) if metadata.is_file() => {
+                    Ok(Some(FileIdentity::from_metadata(&metadata)))
+                }
+                Ok(_) => Err(Failure::error(
+                    "database snapshot source sidecar is not a regular file",
+                )),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+                Err(_) => Err(Failure::error(
+                    "database snapshot source sidecar is unavailable",
+                )),
+            }
+        };
+        Ok(SourceIdentities {
+            main,
+            wal: optional("-wal")?,
+            journal: optional("-journal")?,
+        })
+    }
+
+    fn remove_snapshot_paths(destination: &Path) -> Result<(), Failure> {
+        for suffix in ["", "-wal", "-journal"] {
+            match fs::remove_file(suffixed(destination, suffix)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(_) => return Err(Failure::error("snapshot staging file could not be reset")),
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_snapshot_file(
+        source: &Path,
+        destination: &Path,
+        expected: FileIdentity,
+    ) -> Result<bool, Failure> {
+        let mut input = match OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                rustix::fs::OFlags::NOFOLLOW.bits() as i32
+                    | rustix::fs::OFlags::CLOEXEC.bits() as i32,
+            )
+            .open(source)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(_) => {
+                return Err(Failure::error(
+                    "database snapshot source could not be opened",
+                ));
+            }
+        };
+        let before = input
+            .metadata()
+            .map_err(|_| Failure::error("database snapshot source could not be inspected"))?;
+        if !before.is_file() || FileIdentity::from_metadata(&before) != expected {
+            return Ok(false);
+        }
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(
+                rustix::fs::OFlags::NOFOLLOW.bits() as i32
+                    | rustix::fs::OFlags::CLOEXEC.bits() as i32,
+            )
+            .open(destination)
+            .map_err(|_| Failure::error("snapshot staging file could not be created"))?;
+        let mut buffer = vec![0u8; SNAPSHOT_CHUNK_BYTES];
+        loop {
+            let read = input
+                .read(&mut buffer)
+                .map_err(|_| Failure::error("database snapshot copy failed"))?;
+            if read == 0 {
+                break;
+            }
+            output
+                .write_all(&buffer[..read])
+                .map_err(|_| Failure::error("database snapshot copy failed"))?;
+        }
+        output
+            .flush()
+            .map_err(|_| Failure::error("database snapshot copy failed"))?;
+        let after = input
+            .metadata()
+            .map_err(|_| Failure::error("database snapshot source could not be inspected"))?;
+        let source_metadata = match fs::symlink_metadata(source) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => return Ok(false),
+        };
+        let before_identity = FileIdentity::from_metadata(&before);
+        Ok(FileIdentity::from_metadata(&after) == before_identity
+            && FileIdentity::from_metadata(&source_metadata) == before_identity)
+    }
+
+    fn copy_snapshot_set_once(
+        source: &Path,
+        destination: &Path,
+    ) -> Result<Option<SourceIdentities>, Failure> {
+        let identities = capture_source_identities(source)?;
+        if !copy_snapshot_file(source, destination, identities.main)? {
+            return Ok(None);
+        }
+        for (suffix, expected) in [("-wal", identities.wal), ("-journal", identities.journal)] {
+            if let Some(identity) = expected
+                && !copy_snapshot_file(
+                    &suffixed(source, suffix),
+                    &suffixed(destination, suffix),
+                    identity,
+                )?
+            {
+                return Ok(None);
+            }
+        }
+        let after = capture_source_identities(source)?;
+        if after != identities {
+            return Ok(None);
+        }
+        Ok(Some(after))
+    }
+
+    fn take_consistent_snapshot(
+        source: &Path,
+        destination: &Path,
+    ) -> Result<SourceIdentities, Failure> {
+        for _ in 0..SNAPSHOT_ATTEMPTS {
+            remove_snapshot_paths(destination)?;
+            if let Some(identities) = copy_snapshot_set_once(source, destination)? {
+                return Ok(identities);
+            }
+        }
+        Err(Failure::busy(
+            "database changed while taking a consistent snapshot; retry compaction",
+        ))
+    }
+
+    fn read_pages(connection: &Connection) -> Result<CompactionPageStatus, Failure> {
+        let page_size: i64 = connection
+            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .map_err(|_| Failure::error("database page measurements are unavailable"))?;
+        let page_count: i64 = connection
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .map_err(|_| Failure::error("database page measurements are unavailable"))?;
+        let free_pages: i64 = connection
+            .pragma_query_value(None, "freelist_count", |row| row.get(0))
+            .map_err(|_| Failure::error("database page measurements are unavailable"))?;
+        if page_size <= 0 || page_count < 0 || free_pages < 0 || free_pages > page_count {
+            return Err(Failure::error("database page measurements are unavailable"));
+        }
+        let page_size = page_size as u64;
+        let page_count = page_count as u64;
+        let free_pages = free_pages as u64;
+        Ok(CompactionPageStatus {
+            page_size,
+            page_count,
+            free_pages,
+            used_pages: page_count - free_pages,
+        })
+    }
+
+    fn map_store_open_error(error: StoreError) -> Failure {
+        match error {
+            StoreError::UnsupportedSchema(_) => {
+                Failure::error("database schema version is not supported")
+            }
+            StoreError::UnrecognizedDatabase => {
+                Failure::error("database is not a recognized Agenturm store")
+            }
+            _ => Failure::error("database could not be read in read-only mode"),
+        }
+    }
+
+    fn inspect_snapshot(
+        snapshot_db: &Path,
+        report: &mut CompactionReport,
+    ) -> Result<LogicalDigest, Failure> {
+        Store::open_read_only(snapshot_db).map_err(map_store_open_error)?;
+        let connection = Connection::open_with_flags(
+            snapshot_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| Failure::error("database could not be opened for integrity verification"))?;
+        let integrity = verify_database_integrity(&connection)
+            .map_err(|_| Failure::error("database integrity verification failed"))?;
+        if !integrity {
+            return Err(Failure::error("database integrity check failed"));
+        }
+        report.pages_before = Some(read_pages(&connection)?);
+        logical_digest(&connection)
+            .map_err(|_| Failure::error("database logical contents could not be read"))
+    }
+
+    fn sync_file(path: &Path) -> Result<(), Failure> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(
+                rustix::fs::OFlags::NOFOLLOW.bits() as i32
+                    | rustix::fs::OFlags::CLOEXEC.bits() as i32,
+            )
+            .open(path)
+            .map_err(|_| Failure::error("compaction staging file could not be opened for sync"))?;
+        file.sync_all()
+            .map_err(|_| Failure::error("compaction staging file could not be synced"))
+    }
+
+    fn inspect_live_destination(
+        connection: &Connection,
+        report: &mut CompactionReport,
+    ) -> Result<LogicalDigest, Failure> {
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|_| Failure::error("database schema version could not be read"))?;
+        if !(8..=crate::SCHEMA_VERSION).contains(&version) {
+            return Err(Failure::error("database schema version is not supported"));
+        }
+        crate::validate_marked_shape(connection, version).map_err(|error| match error {
+            StoreError::UnsupportedSchema(_) => {
+                Failure::error("database schema version is not supported")
+            }
+            StoreError::UnrecognizedDatabase => {
+                Failure::error("database is not a recognized Agenturm store")
+            }
+            _ => Failure::error("database is not a recognized Agenturm store"),
+        })?;
+        let integrity = verify_database_integrity(connection)
+            .map_err(|_| Failure::error("database integrity verification failed"))?;
+        if !integrity {
+            return Err(Failure::error("database integrity check failed"));
+        }
+        report.pages_before = Some(read_pages(connection)?);
+        logical_digest(connection)
+            .map_err(|_| Failure::error("database logical contents could not be read"))
+    }
+
+    fn build_candidate_from(source: &Connection, candidate_path: &Path) -> Result<(), Failure> {
+        let candidate_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(
+                rustix::fs::OFlags::NOFOLLOW.bits() as i32
+                    | rustix::fs::OFlags::CLOEXEC.bits() as i32,
+            )
+            .open(candidate_path)
+            .map_err(|_| Failure::error("compacted candidate could not be created"))?;
+        drop(candidate_file);
+        let mut candidate = Connection::open_with_flags(
+            candidate_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| Failure::error("compacted candidate could not be opened"))?;
+        candidate
+            .busy_timeout(Duration::from_millis(0))
+            .map_err(|_| Failure::error("compacted candidate busy timeout failed"))?;
+        {
+            let backup = Backup::new(source, &mut candidate)
+                .map_err(|_| Failure::error("compacted candidate backup could not start"))?;
+            loop {
+                match backup.step(PAGES_PER_STEP).map_err(|error| {
+                    if is_sqlite_busy(&error) {
+                        Failure::busy("compacted candidate backup remained busy")
+                    } else {
+                        Failure::error("compacted candidate backup failed")
+                    }
+                })? {
+                    StepResult::Done => break,
+                    StepResult::More => {
+                        maybe_fault(FaultPoint::DuringCandidateBackup, Some(candidate_path))?;
+                    }
+                    StepResult::Busy | StepResult::Locked => {
+                        return Err(Failure::busy("compacted candidate backup remained busy"));
+                    }
+                    _ => return Err(Failure::error("compacted candidate backup failed")),
+                }
+            }
+        }
+        let journal_mode: String = candidate
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .map_err(|_| Failure::error("compacted candidate journal mode could not be reset"))?;
+        if !journal_mode.eq_ignore_ascii_case("delete") {
+            return Err(Failure::error(
+                "compacted candidate journal mode could not be reset",
+            ));
+        }
+        candidate
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 PRAGMA secure_delete = ON;
+                 PRAGMA trusted_schema = OFF;
+                 VACUUM;",
+            )
+            .map_err(|_| Failure::error("compacted candidate VACUUM failed"))?;
+        candidate
+            .close()
+            .map_err(|_| Failure::error("compacted candidate could not be closed"))?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            if fs::symlink_metadata(suffixed(candidate_path, suffix)).is_ok() {
+                return Err(Failure::error("compacted candidate left SQLite sidecars"));
+            }
+        }
+        sync_file(candidate_path)?;
+        maybe_fault(FaultPoint::AfterCandidateBuilt, Some(candidate_path))?;
+        Ok(())
+    }
+
+    fn verify_candidate(
+        candidate_path: &Path,
+        expected: &LogicalDigest,
+        report: &mut CompactionReport,
+    ) -> Result<CompactionPageStatus, Failure> {
+        let metadata = fs::symlink_metadata(candidate_path)
+            .map_err(|_| Failure::error("compacted candidate could not be inspected"))?;
+        let euid = current_euid_or_failure()?;
+        if !is_private_owner(&metadata, euid) || metadata.nlink() != 1 {
+            report.owner_only_permissions = Some(false);
+            return Err(Failure::error(
+                "compacted candidate permissions are not owner-only (0600)",
+            ));
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            if fs::symlink_metadata(suffixed(candidate_path, suffix)).is_ok() {
+                return Err(Failure::error("compacted candidate left SQLite sidecars"));
+            }
+        }
+        if let Err(error) = Store::open_read_only(candidate_path) {
+            return Err(match error {
+                StoreError::UnsupportedSchema(_) | StoreError::UnrecognizedDatabase => {
+                    Failure::error("compacted candidate is not a recognized Agenturm store")
+                }
+                _ => Failure::error("compacted candidate failed integrity verification"),
+            });
+        }
+        let connection = Connection::open_with_flags(
+            candidate_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| Failure::error("compacted candidate failed integrity verification"))?;
+        let integrity = verify_database_integrity(&connection)
+            .map_err(|_| Failure::error("compacted candidate failed integrity verification"))?;
+        if !integrity {
+            return Err(Failure::error(
+                "compacted candidate failed integrity verification",
+            ));
+        }
+        let pages = read_pages(&connection)
+            .map_err(|_| Failure::error("compacted candidate page measurements failed"))?;
+        let digest = logical_digest(&connection)
+            .map_err(|_| Failure::error("compacted candidate logical contents failed"))?;
+        if digest != *expected {
+            report.logical_equivalence_verified = Some(false);
+            return Err(Failure::error("logical equivalence verification failed"));
+        }
+        report.logical_equivalence_verified = Some(true);
+        Ok(pages)
+    }
+
+    fn cutover_candidate(
+        candidate_path: &Path,
+        mut destination: Connection,
+        expected: &LogicalDigest,
+    ) -> Result<CompactionPageStatus, Failure> {
+        let candidate = Connection::open_with_flags(
+            candidate_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| Failure::error("compacted candidate could not be opened for cutover"))?;
+        {
+            let backup = Backup::new(&candidate, &mut destination)
+                .map_err(|_| Failure::error("cutover backup could not start"))?;
+            loop {
+                match backup.step(PAGES_PER_STEP).map_err(|error| {
+                    if is_sqlite_busy(&error) {
+                        Failure::busy("database became busy during cutover")
+                    } else {
+                        Failure::error("cutover backup failed")
+                    }
+                })? {
+                    StepResult::Done => break,
+                    StepResult::More => maybe_fault(FaultPoint::DuringCutover, None)?,
+                    StepResult::Busy | StepResult::Locked => {
+                        return Err(Failure::busy("database became busy during cutover"));
+                    }
+                    _ => return Err(Failure::error("cutover backup failed")),
+                }
+            }
+        }
+        drop(candidate);
+        maybe_fault(FaultPoint::AfterCutoverCommit, None)?;
+        let journal_mode: String = destination
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(|_| Failure::error("database journal mode could not be read after cutover"))?;
+        if journal_mode.eq_ignore_ascii_case("wal") {
+            let busy: i64 = destination
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .map_err(|_| Failure::error("WAL checkpoint failed after cutover"))?;
+            if busy != 0 {
+                return Err(Failure::error(
+                    "WAL checkpoint did not complete after cutover",
+                ));
+            }
+        }
+        let integrity = verify_database_integrity(&destination)
+            .map_err(|_| Failure::error("compacted history integrity verification failed"))?;
+        if !integrity {
+            return Err(Failure::error(
+                "compacted history failed integrity verification",
+            ));
+        }
+        let pages = read_pages(&destination)
+            .map_err(|_| Failure::error("compacted history page measurements failed"))?;
+        let digest = logical_digest(&destination)
+            .map_err(|_| Failure::error("compacted history logical contents failed"))?;
+        if digest != *expected {
+            return Err(Failure::error(
+                "post-cutover logical equivalence verification failed",
+            ));
+        }
+        destination
+            .close()
+            .map_err(|_| Failure::error("database connection could not be closed after cutover"))?;
+        Ok(pages)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TableDigest {
+    rows: u64,
+    digest: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LogicalDigest {
+    user_version: i64,
+    application_id: i64,
+    encoding: String,
+    schema: String,
+    tables: BTreeMap<String, TableDigest>,
+}
+
+fn hash_value(hash: &mut Sha256, value: ValueRef<'_>) {
+    match value {
+        ValueRef::Null => hash.update([0u8]),
+        ValueRef::Integer(value) => {
+            hash.update([1u8]);
+            hash.update(value.to_be_bytes());
+        }
+        ValueRef::Real(value) => {
+            hash.update([2u8]);
+            hash.update(value.to_bits().to_be_bytes());
+        }
+        ValueRef::Text(value) => {
+            hash.update([3u8]);
+            hash.update((value.len() as u64).to_be_bytes());
+            hash.update(value);
+        }
+        ValueRef::Blob(value) => {
+            hash.update([4u8]);
+            hash.update((value.len() as u64).to_be_bytes());
+            hash.update(value);
+        }
+    }
+}
+
+fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn logical_digest(connection: &Connection) -> rusqlite::Result<LogicalDigest> {
+    let user_version: i64 =
+        connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let application_id: i64 =
+        connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let encoding: String = connection.pragma_query_value(None, "encoding", |row| row.get(0))?;
+    let schema = {
+        let mut hash = Sha256::new();
+        let mut statement = connection.prepare(
+            "SELECT type, name, tbl_name, COALESCE(sql, '')
+             FROM sqlite_schema
+             ORDER BY type, name, tbl_name, COALESCE(sql, '')",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            for index in 0..4 {
+                hash_value(&mut hash, row.get_ref(index)?);
+            }
+        }
+        format!("{:x}", hash.finalize())
+    };
+    let mut tables = BTreeMap::new();
+    let names = {
+        let mut statement = connection
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")?;
+        let mapped = statement.query_map([], |row| row.get::<_, String>(0))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for name in names {
+        let column_count = {
+            let mut statement =
+                connection.prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?;
+            let mapped = statement.query_map([&name], |row| row.get::<_, String>(0))?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?.len()
+        };
+        let order = (1..=column_count)
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = if column_count == 0 {
+            format!("SELECT * FROM {}", quote_identifier(&name))
+        } else {
+            format!("SELECT * FROM {} ORDER BY {order}", quote_identifier(&name))
+        };
+        let mut hash = Sha256::new();
+        let mut rows_count = 0u64;
+        let mut statement = connection.prepare(&sql)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            rows_count = rows_count.saturating_add(1);
+            hash.update(rows_count.to_be_bytes());
+            for index in 0..column_count {
+                hash_value(&mut hash, row.get_ref(index)?);
+            }
+        }
+        tables.insert(
+            name,
+            TableDigest {
+                rows: rows_count,
+                digest: format!("{:x}", hash.finalize()),
+            },
+        );
+    }
+    Ok(LogicalDigest {
+        user_version,
+        application_id,
+        encoding,
+        schema,
+        tables,
+    })
+}
+
+fn verify_database_integrity(connection: &Connection) -> rusqlite::Result<bool> {
+    let mut statement = connection.prepare("PRAGMA integrity_check")?;
+    let mut rows = statement.query([])?;
+    let mut rows_seen = 0usize;
+    let mut ok = true;
+    while let Some(row) = rows.next()? {
+        rows_seen += 1;
+        if rows_seen > 1 {
+            ok = false;
+            break;
+        }
+        let value: String = row.get(0)?;
+        if value != "ok" {
+            ok = false;
+        }
+    }
+    if rows_seen != 1 {
+        ok = false;
+    }
+    if !ok {
+        return Ok(false);
+    }
+    let has_foreign_key_violation = connection
+        .prepare("PRAGMA foreign_key_check")?
+        .query([])?
+        .next()?
+        .is_some();
+    Ok(!has_foreign_key_violation)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) mod test_faults {
+    use super::FaultPoint;
+    use std::cell::{Cell, RefCell};
+    use std::path::Path;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum FaultAction {
+        Fail,
+        CorruptCandidate,
+        DivergeCandidate,
+        InsecureCandidate,
+    }
+
+    thread_local! {
+        static PLAN: RefCell<Option<(FaultPoint, FaultAction)>> = const { RefCell::new(None) };
+        static SPACE: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    pub(crate) struct FaultGuard;
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            PLAN.with(|plan| *plan.borrow_mut() = None);
+        }
+    }
+
+    pub(crate) struct SpaceGuard;
+
+    impl Drop for SpaceGuard {
+        fn drop(&mut self) {
+            SPACE.with(|space| space.set(None));
+        }
+    }
+
+    pub(crate) fn install(point: FaultPoint, action: FaultAction) -> FaultGuard {
+        PLAN.with(|plan| *plan.borrow_mut() = Some((point, action)));
+        FaultGuard
+    }
+
+    pub(crate) fn set_space_override(bytes: Option<u64>) -> SpaceGuard {
+        SPACE.with(|space| space.set(bytes));
+        SpaceGuard
+    }
+
+    pub(crate) fn space_override() -> Option<u64> {
+        SPACE.with(Cell::get)
+    }
+
+    pub(crate) fn maybe_fault(
+        point: FaultPoint,
+        candidate: Option<&Path>,
+    ) -> Result<(), &'static str> {
+        let action = PLAN.with(|plan| {
+            plan.borrow()
+                .filter(|(expected, _)| *expected == point)
+                .map(|(_, action)| action)
+        });
+        let Some(action) = action else {
+            return Ok(());
+        };
+        match action {
+            FaultAction::Fail => Err("injected compaction interruption"),
+            FaultAction::CorruptCandidate if point == FaultPoint::AfterCandidateBuilt => {
+                if let Some(path) = candidate {
+                    let _ = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(path)
+                        .and_then(|file| file.set_len(256));
+                }
+                Ok(())
+            }
+            FaultAction::DivergeCandidate if point == FaultPoint::AfterCandidateBuilt => {
+                if let Some(path) = candidate
+                    && let Ok(connection) = rusqlite::Connection::open(path)
+                {
+                    let _ = connection.execute(
+                        "DELETE FROM agenturm_observations
+                         WHERE rowid = (SELECT MIN(rowid) FROM agenturm_observations)",
+                        [],
+                    );
+                }
+                Ok(())
+            }
+            FaultAction::InsecureCandidate if point == FaultPoint::AfterCandidateBuilt => {
+                if let Some(path) = candidate {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
+mod test_faults {
+    use super::FaultPoint;
+    use std::path::Path;
+
+    pub(crate) fn maybe_fault(
+        _point: FaultPoint,
+        _candidate: Option<&Path>,
+    ) -> Result<(), &'static str> {
+        Ok(())
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::test_faults::{FaultAction, install as install_fault, set_space_override};
+    use super::*;
+    use crate::{
+        ObservationBatch, ObservationIdentity, ObservationKind, Store, StoredObservation,
+        StoredScope,
+    };
+    use rusqlite::OpenFlags;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch {
+        root: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let base = Path::new("/tmp/opencode");
+            let base = if base.is_dir() {
+                base.to_path_buf()
+            } else {
+                std::env::temp_dir()
+            };
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let root = base.join(format!(
+                "agenturm-v2-b06-{label}-{}-{stamp}-{sequence}",
+                std::process::id()
+            ));
+            fs::create_dir(&root).unwrap();
+            Self { root }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn add_padding(db: &Path, keep_bytes: usize, free_bytes: usize) {
+        let connection = Connection::open(db).unwrap();
+        connection
+            .execute_batch("PRAGMA journal_mode=WAL;")
+            .unwrap();
+        if free_bytes > 0 {
+            connection
+                .execute(
+                    "INSERT INTO agenturm_store_meta(key, value)
+                     VALUES ('v2_b06_temporary_padding', zeroblob(?1))",
+                    [free_bytes as i64],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "DELETE FROM agenturm_store_meta WHERE key = 'v2_b06_temporary_padding'",
+                    [],
+                )
+                .unwrap();
+        }
+        if keep_bytes > 0 {
+            connection
+                .execute(
+                    "INSERT INTO agenturm_store_meta(key, value)
+                     VALUES ('v2_b06_kept_padding', zeroblob(?1))",
+                    [keep_bytes as i64],
+                )
+                .unwrap();
+        }
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(connection);
+    }
+
+    fn create_database(
+        scratch: &Scratch,
+        keep_bytes: usize,
+        free_bytes: usize,
+        rows: usize,
+    ) -> PathBuf {
+        let db = scratch.root.join("history.sqlite");
+        {
+            let mut store = Store::open_collector(&db).unwrap();
+            if rows > 0 {
+                let observations = (0..rows)
+                    .map(|index| StoredObservation {
+                        event_id: format!("event-{index:03}"),
+                        revision: 0,
+                        identity: ObservationIdentity {
+                            scope: StoredScope::Session,
+                            session_id: Some("session".into()),
+                            worker_id: None,
+                            turn_id: None,
+                            operation_id: None,
+                        },
+                        observed_at_unix_ns: index as u64 + 1,
+                        kind: ObservationKind::Activity {
+                            category: format!("fixture-row-{index:03}"),
+                        },
+                    })
+                    .collect::<Vec<_>>();
+                let batch = ObservationBatch::new_deterministic(
+                    "harness.fixture",
+                    None,
+                    "cursor-1",
+                    observations,
+                )
+                .unwrap();
+                store.commit_batch(&batch).unwrap();
+            }
+        }
+        if keep_bytes > 0 || free_bytes > 0 {
+            add_padding(&db, keep_bytes, free_bytes);
+        }
+        db
+    }
+
+    fn remove_writer_lock(db: &Path) {
+        let lock = db.parent().unwrap().join(format!(
+            ".{}.agenturm-writer.lock",
+            db.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = fs::remove_file(lock);
+    }
+
+    fn database_digest(db: &Path) -> LogicalDigest {
+        let connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let digest = logical_digest(&connection).unwrap();
+        assert!(verify_database_integrity(&connection).unwrap());
+        digest
+    }
+
+    fn open_consistent(db: &Path, expected: &LogicalDigest) {
+        let store = Store::open_read_only(db).unwrap();
+        store.check_history_integrity().unwrap();
+        drop(store);
+        let connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert!(verify_database_integrity(&connection).unwrap());
+        assert_eq!(logical_digest(&connection).unwrap(), *expected);
+    }
+
+    fn assert_no_staging(root: &Path) {
+        let leftovers = fs::read_dir(root)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".agenturm-compact-"))
+            .collect::<Vec<_>>();
+        assert!(
+            leftovers.is_empty(),
+            "staging directories remain: {leftovers:?}"
+        );
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum EntryState {
+        Dir { mode: u32 },
+        File { mode: u32, len: u64, sha256: String },
+    }
+
+    fn directory_snapshot(root: &Path) -> BTreeMap<PathBuf, EntryState> {
+        let mut result = BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(&directory).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let metadata = fs::symlink_metadata(&path).unwrap();
+                let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                let mode = entry_mode(&metadata);
+                if metadata.is_dir() {
+                    result.insert(relative, EntryState::Dir { mode });
+                    pending.push(path);
+                } else if metadata.is_file() {
+                    result.insert(
+                        relative,
+                        EntryState::File {
+                            mode,
+                            len: metadata.len(),
+                            sha256: sha256_file(&path),
+                        },
+                    );
+                } else {
+                    panic!("unexpected non-regular fixture entry {}", path.display());
+                }
+            }
+        }
+        result
+    }
+
+    fn sha256_file(path: &Path) -> String {
+        let digest = Sha256::digest(fs::read(path).unwrap());
+        format!("{digest:x}")
+    }
+
+    fn entry_mode(metadata: &fs::Metadata) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn v2_b06_dry_run() {
+        let scratch = Scratch::new("dry-run");
+        let db = create_database(&scratch, 0, 512 * 1024, 4);
+        remove_writer_lock(&db);
+        let digest = database_digest(&db);
+        let before = directory_snapshot(&scratch.root);
+
+        let report = compact_database(&db, true);
+        assert_eq!(
+            report.status,
+            CompactionStatus::Ok,
+            "{}",
+            report.reason.as_deref().unwrap_or("missing reason")
+        );
+        assert_eq!(report.schema, COMPACTION_SCHEMA);
+        assert!(report.dry_run);
+        assert!(report.supported_local_mode);
+        assert_eq!(report.owner_only_permissions, Some(true));
+        assert_eq!(report.integrity_verified, Some(true));
+        assert_eq!(report.logical_equivalence_verified, Some(true));
+        assert!(report.before.as_ref().unwrap().main_bytes > 0);
+        assert!(report.after.is_some());
+        assert_eq!(
+            directory_snapshot(&scratch.root),
+            before,
+            "dry-run mutated caller files"
+        );
+        assert_no_staging(&scratch.root);
+        open_consistent(&db, &digest);
+
+        let repeated = compact_database(&db, true);
+        assert_eq!(
+            repeated.status,
+            CompactionStatus::Ok,
+            "{}",
+            repeated.reason.as_deref().unwrap_or("missing reason")
+        );
+        assert_eq!(repeated.before, report.before);
+        assert_eq!(repeated.after, report.after);
+        assert_eq!(directory_snapshot(&scratch.root), before);
+        open_consistent(&db, &digest);
+
+        // Positive control: a real compaction changes physical files and
+        // preserves the logical history and owner-only permissions.
+        let actual = compact_database(&db, false);
+        assert_eq!(
+            actual.status,
+            CompactionStatus::Ok,
+            "{}",
+            actual.reason.as_deref().unwrap_or("missing reason")
+        );
+        assert!(!actual.dry_run);
+        let after = actual.after.as_ref().unwrap();
+        assert!(after.total_bytes < actual.before.as_ref().unwrap().total_bytes);
+        assert_eq!(entry_mode(&fs::metadata(&db).unwrap()), 0o600);
+        open_consistent(&db, &digest);
+    }
+
+    #[test]
+    fn v2_b06_busy() {
+        let scratch = Scratch::new("busy");
+        let db = create_database(&scratch, 0, 512 * 1024, 4);
+        let digest = database_digest(&db);
+        let connection =
+            Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        drop(connection);
+
+        // Active cooperative writer lease: refused without touching history.
+        {
+            let writer = Store::open_collector(&db).unwrap();
+            let report = compact_database(&db, false);
+            assert_eq!(report.status, CompactionStatus::Error);
+            let reason = report.reason.as_deref().unwrap_or("");
+            assert!(
+                reason.contains("writer lease")
+                    || reason.contains("busy")
+                    || reason.contains("exclusive"),
+                "unexpected busy reason: {reason}"
+            );
+            assert_no_staging(&scratch.root);
+            writer.check_history_integrity().unwrap();
+            drop(writer);
+        }
+        open_consistent(&db, &digest);
+
+        // Unsafe active reader holding a SQLite read transaction: refused.
+        let reader = Connection::open(&db).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let count: i64 = reader
+            .query_row("SELECT COUNT(*) FROM agenturm_observations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(count > 0);
+        let main_before = fs::read(&db).unwrap();
+        let report = compact_database(&db, false);
+        assert_eq!(report.status, CompactionStatus::Error);
+        let reason = report.reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains("busy") || reason.contains("exclusive") || reason.contains("reader"),
+            "unexpected active-reader reason: {reason}"
+        );
+        assert_eq!(fs::read(&db).unwrap(), main_before);
+        assert_no_staging(&scratch.root);
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+        open_consistent(&db, &digest);
+    }
+
+    #[test]
+    fn v2_b06_space() {
+        let scratch = Scratch::new("space");
+        let db = create_database(&scratch, 0, 512 * 1024, 4);
+        remove_writer_lock(&db);
+        let digest = database_digest(&db);
+        let before = directory_snapshot(&scratch.root);
+
+        let guard = set_space_override(Some(1));
+        let report = compact_database(&db, false);
+        assert_eq!(report.status, CompactionStatus::Error);
+        let reason = report.reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains("free space"),
+            "unexpected space reason: {reason}"
+        );
+        assert_eq!(report.free_space.sufficient, Some(false));
+        assert!(
+            report.free_space.required_bytes.unwrap() > report.free_space.available_bytes.unwrap()
+        );
+        assert_eq!(directory_snapshot(&scratch.root), before);
+        assert_no_staging(&scratch.root);
+        open_consistent(&db, &digest);
+        drop(guard);
+
+        // Positive control: available space allows a full compaction.
+        let ok = compact_database(&db, false);
+        assert_eq!(
+            ok.status,
+            CompactionStatus::Ok,
+            "{}",
+            ok.reason.as_deref().unwrap_or("missing reason")
+        );
+        open_consistent(&db, &digest);
+    }
+
+    #[test]
+    fn v2_b06_integrity() {
+        let scratch = Scratch::new("integrity");
+        let db = create_database(&scratch, 0, 512 * 1024, 4);
+        let digest = database_digest(&db);
+        let main_before = fs::read(&db).unwrap();
+
+        // Positive control: a normal compaction succeeds.
+        let baseline = compact_database(&db, false);
+        assert_eq!(
+            baseline.status,
+            CompactionStatus::Ok,
+            "{}",
+            baseline.reason.as_deref().unwrap_or("missing reason")
+        );
+        open_consistent(&db, &digest);
+        let main_before = fs::read(&db).unwrap_or(main_before);
+
+        // Logical divergence in the candidate must be refused before cutover.
+        {
+            let _fault = install_fault(
+                FaultPoint::AfterCandidateBuilt,
+                FaultAction::DivergeCandidate,
+            );
+            let report = compact_database(&db, false);
+            assert_eq!(report.status, CompactionStatus::Error);
+            let reason = report.reason.as_deref().unwrap_or("");
+            assert!(
+                reason.contains("logical equivalence"),
+                "unexpected divergence reason: {reason}"
+            );
+            assert_eq!(fs::read(&db).unwrap(), main_before);
+            assert_no_staging(&scratch.root);
+            open_consistent(&db, &digest);
+        }
+
+        // Corrupt compacted candidate must be refused before cutover.
+        {
+            let _fault = install_fault(
+                FaultPoint::AfterCandidateBuilt,
+                FaultAction::CorruptCandidate,
+            );
+            let report = compact_database(&db, false);
+            assert_eq!(report.status, CompactionStatus::Error);
+            let reason = report.reason.as_deref().unwrap_or("");
+            assert!(
+                reason.contains("candidate"),
+                "unexpected corrupt candidate reason: {reason}"
+            );
+            assert_eq!(fs::read(&db).unwrap(), main_before);
+            assert_no_staging(&scratch.root);
+            open_consistent(&db, &digest);
+        }
+
+        // Deliberately corrupt original database: refused without rewriting it.
+        let corrupt = scratch.root.join("corrupt.sqlite");
+        fs::copy(&db, &corrupt).unwrap();
+        let corrupted_bytes = {
+            let connection = Connection::open(&corrupt).unwrap();
+            connection
+                .execute_batch("PRAGMA journal_mode=DELETE;")
+                .unwrap();
+            drop(connection);
+            let metadata = fs::metadata(&corrupt).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(&corrupt).unwrap();
+            file.set_len((metadata.len() / 2).max(4096)).unwrap();
+            drop(file);
+            fs::read(&corrupt).unwrap()
+        };
+        let report = compact_database(&corrupt, false);
+        assert_eq!(report.status, CompactionStatus::Error);
+        assert_eq!(fs::read(&corrupt).unwrap(), corrupted_bytes);
+        assert_no_staging(&scratch.root);
+    }
+
+    #[test]
+    fn v2_b06_permissions() {
+        let scratch = Scratch::new("permissions");
+        let db = create_database(&scratch, 0, 512 * 1024, 4);
+        let digest = database_digest(&db);
+        let main_bytes = fs::read(&db).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o644)).unwrap();
+        let report = compact_database(&db, false);
+        assert_eq!(report.status, CompactionStatus::Error);
+        assert_eq!(report.owner_only_permissions, Some(false));
+        let reason = report.reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains("owner-only") || reason.contains("permission"),
+            "unexpected permission reason: {reason}"
+        );
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&db).unwrap(), main_bytes);
+        open_consistent(&db, &digest);
+
+        // Candidate permissions are verified before cutover.
+        {
+            let _fault = install_fault(
+                FaultPoint::AfterCandidateBuilt,
+                FaultAction::InsecureCandidate,
+            );
+            let report = compact_database(&db, false);
+            assert_eq!(report.status, CompactionStatus::Error);
+            let reason = report.reason.as_deref().unwrap_or("");
+            assert!(
+                reason.contains("candidate") && reason.contains("owner-only"),
+                "unexpected candidate permission reason: {reason}"
+            );
+            assert_eq!(fs::read(&db).unwrap(), main_bytes);
+            assert_no_staging(&scratch.root);
+            open_consistent(&db, &digest);
+        }
+        let ok = compact_database(&db, false);
+        assert_eq!(
+            ok.status,
+            CompactionStatus::Ok,
+            "{}",
+            ok.reason.as_deref().unwrap_or("missing reason")
+        );
+        open_consistent(&db, &digest);
+    }
+
+    #[test]
+    fn v2_b06_interrupt() {
+        let points = [
+            FaultPoint::AfterSnapshotCopy,
+            FaultPoint::DuringCandidateBackup,
+            FaultPoint::AfterCandidateBuilt,
+            FaultPoint::AfterCandidateVerified,
+            FaultPoint::BeforeCutover,
+            FaultPoint::DuringCutover,
+            FaultPoint::AfterCutoverCommit,
+            FaultPoint::AfterCutover,
+        ];
+        for point in points {
+            let scratch = Scratch::new(&format!("interrupt-{point:?}"));
+            let db = create_database(&scratch, 2 * 1024 * 1024, 512 * 1024, 4);
+            let digest = database_digest(&db);
+            let stale = scratch.root.join(".agenturm-compact-stale");
+            fs::create_dir(&stale).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stale, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(stale.join("leftover"), b"stale staging").unwrap();
+            {
+                let _fault = install_fault(point, FaultAction::Fail);
+                let report = compact_database(&db, false);
+                assert_eq!(
+                    report.status,
+                    CompactionStatus::Error,
+                    "fault point {point:?} did not interrupt: {:?}",
+                    report.reason
+                );
+                assert_eq!(
+                    report.reason.as_deref(),
+                    Some("injected compaction interruption"),
+                    "fault point {point:?} failed for wrong reason"
+                );
+            }
+            assert_no_staging(&scratch.root);
+            let reopened = Store::open(&db).unwrap();
+            reopened.check_history_integrity().unwrap();
+            drop(reopened);
+            let connection =
+                Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert!(
+                verify_database_integrity(&connection).unwrap(),
+                "fault point {point:?} left an inconsistent database"
+            );
+            assert_eq!(
+                logical_digest(&connection).unwrap(),
+                digest,
+                "fault point {point:?} changed logical history"
+            );
+            drop(connection);
+            let retry = compact_database(&db, false);
+            assert_eq!(
+                retry.status,
+                CompactionStatus::Ok,
+                "fault point {point:?} retry failed: {}",
+                retry.reason.as_deref().unwrap_or("missing reason")
+            );
+            assert_no_staging(&scratch.root);
+            open_consistent(&db, &digest);
+        }
+    }
+}
