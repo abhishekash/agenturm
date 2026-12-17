@@ -1,0 +1,200 @@
+name: Verify published Agenturm Rust 0.3.30 routes
+
+on:
+  push:
+    branches: [ci/verify-published-0.3.30]
+
+permissions:
+  contents: read
+
+jobs:
+  published-routes:
+    name: Live website curl and real Homebrew tap on macOS 26 arm64
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_FROM_API: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+      HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          brew --version
+          [[ $(git diff --name-only 27f4947d5b5657f6ac2f56a458af3896b12b8371 HEAD) == '.github/workflows/verify-published-0.3.30.yml' ]]
+          git merge-base --is-ancestor 27f4947d5b5657f6ac2f56a458af3896b12b8371 HEAD
+          git rev-parse HEAD
+      - name: Verify live website installer and public release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fsSL https://www.agenturm.dev/install.sh -o "$RUNNER_TEMP/live-install.sh"
+          curl --proto '=https' --tlsv1.2 -fsSL https://www.agenturm.dev/install-rust.sh -o "$RUNNER_TEMP/live-install-rust.sh"
+          cmp scripts/install-rust-bootstrap.sh "$RUNNER_TEMP/live-install.sh"
+          cmp scripts/install-rust-bootstrap.sh "$RUNNER_TEMP/live-install-rust.sh"
+          grep -q '^version=0.3.30$' "$RUNNER_TEMP/live-install.sh"
+          grep -q '^  macos-aarch64) digest=d52db233e22c0c93c922c776140f812301ce3b85255ea7e7b27ade0541e535e4;;$' "$RUNNER_TEMP/live-install.sh"
+          grep -q '^  linux-x86_64) digest=ffe00b442444712b7cb31442f8f524c9995b344fbf47383fe6ee13a8d33fff09;;$' "$RUNNER_TEMP/live-install.sh"
+          grep -q '^  linux-aarch64) digest=c167400faefc6f58b24d51d73712fa48b38b5966836265234f38753f1c39aa09;;$' "$RUNNER_TEMP/live-install.sh"
+          for asset in \
+            agenturm-0.3.30-macos-aarch64.tar.gz.sha256:d52db233e22c0c93c922c776140f812301ce3b85255ea7e7b27ade0541e535e4 \
+            agenturm-0.3.30-linux-x86_64.tar.gz.sha256:ffe00b442444712b7cb31442f8f524c9995b344fbf47383fe6ee13a8d33fff09 \
+            agenturm-0.3.30-linux-aarch64.tar.gz.sha256:c167400faefc6f58b24d51d73712fa48b38b5966836265234f38753f1c39aa09; do
+            file=${asset%%:*}
+            digest=${asset##*:}
+            line=$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 5 \
+              "https://github.com/abhishekash/agenturm/releases/download/rust-v0.3.30/$file")
+            [[ $line == "$digest  ${file%.sha256}" ]]
+          done
+          echo "Live website installers match pinned 0.3.30 bootstrap and public sidecars match digests"
+      - name: Install through live website curl command on Apple Silicon
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/published-curl"
+          rm -rf "$work"
+          mkdir -p "$work/home" "$work/tmp" "$work/root" "$work/bin"
+          chmod 775 "$work/bin"
+          output=$(HOME="$work/home" TMPDIR="$work/tmp" \
+            AGENTURM_INSTALL_DIR="$work/root" AGENTURM_BIN_DIR="$work/bin" \
+            bash -c 'curl --proto "=https" -fsSL https://www.agenturm.dev/install.sh | bash')
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" | grep -Fq "export PATH=\"$work/bin:\$PATH\""
+          [[ $("$work/bin/agenturm" --version) == 'agenturm 0.3.30' ]]
+          selected=$(readlink "$work/bin/agenturm")
+          bundle=${selected%/bin/agenturm}
+          [[ ${bundle##*/} == agenturm-0.3.30-macos-aarch64-d52db233e22c0c93c922c776140f812301ce3b85255ea7e7b27ade0541e535e4 ]]
+          for binary in agenturm-plugin-host agenturm-codex-harness agenturm-pi-harness agenturm-claude-harness agenturm-kiro-harness agenturm-opencode-harness; do
+            test -x "$bundle/bin/$binary"
+          done
+          [[ -f "$bundle/agenturm-plugins.json" && -f "$bundle/release-metadata.json" && -x "$bundle/install-rust-macos.sh" ]]
+          [[ $(grep -o '"plugin_id"' "$bundle/agenturm-plugins.json" | wc -l | tr -d '[:space:]') == 5 ]]
+          grep -Fq '"signature": "unsigned"' "$bundle/release-metadata.json"
+          grep -Fq '"notarization": "none"' "$bundle/release-metadata.json"
+          echo "Live website curl install verified agenturm 0.3.30 with complete bundle"
+      - name: Install, test, audit, and remove real Homebrew tap formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            brew uninstall --force agenturm >/dev/null 2>&1 || true
+            brew untap abhishekash/tap >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          brew uninstall --force agenturm >/dev/null 2>&1 || true
+          brew tap abhishekash/tap
+          tap_path="$(brew --repository)/Library/Taps/abhishekash/homebrew-tap"
+          formula="$tap_path/Formula/agenturm.rb"
+          [[ -f $formula ]]
+          grep -Fq 'version "0.3.30"' "$formula"
+          grep -Fq 'd52db233e22c0c93c922c776140f812301ce3b85255ea7e7b27ade0541e535e4' "$formula"
+          grep -Fq 'ffe00b442444712b7cb31442f8f524c9995b344fbf47383fe6ee13a8d33fff09' "$formula"
+          grep -Fq 'c167400faefc6f58b24d51d73712fa48b38b5966836265234f38753f1c39aa09' "$formula"
+          brew trust abhishekash/tap || true
+          brew style "$formula"
+          brew audit --strict --new --online --formula abhishekash/tap/agenturm
+          brew install abhishekash/tap/agenturm
+          [[ $(agenturm --version) == 'agenturm 0.3.30' ]]
+          [[ $(brew list --versions agenturm) == 'agenturm 0.3.30' ]]
+          brew test --verbose abhishekash/tap/agenturm
+          prefix="$(brew --prefix)/opt/agenturm"
+          app=""
+          for candidate in "$prefix/libexec/agenturm" "$prefix/libexec"; do
+            if [[ -f "$candidate/agenturm-plugins.json" ]]; then
+              app=$candidate
+              break
+            fi
+          done
+          [[ -n $app && -f "$app/agenturm-plugins.json" ]]
+          ruby -rjson -e 'c=JSON.parse(File.read(ARGV[0])); abort "bad catalog" unless c["version"]==1 && c["plugins"].length==5' "$app/agenturm-plugins.json"
+          for adapter in codex pi claude kiro opencode; do
+            test -x "$app/bin/agenturm-$adapter-harness"
+          done
+          history="$HOME/Library/Application Support/Agenturm/Rust/history.sqlite"
+          config="$HOME/Library/Application Support/Agenturm/config.toml"
+          xdg_config="$HOME/.config/agenturm/config.toml"
+          mkdir -p "$(dirname "$history")" "$(dirname "$config")" "$(dirname "$xdg_config")"
+          printf 'published-brew-history\n' > "$history"
+          printf 'published-brew-config\n' > "$config"
+          printf 'published-brew-xdg-config\n' > "$xdg_config"
+          before=$(shasum -a 256 "$history" "$config" "$xdg_config")
+          brew uninstall abhishekash/tap/agenturm
+          [[ $(shasum -a 256 "$history" "$config" "$xdg_config") == "$before" ]]
+          [[ ! -e "$(brew --prefix)/bin/agenturm" ]]
+          echo "Published Homebrew formula audit/style/install/test/uninstall passed for agenturm 0.3.30 with files retained"
+      - name: Summary
+        shell: bash
+        run: echo "Published rust-v0.3.30 live website curl and Homebrew tap verified on $(sw_vers -productVersion) $(uname -m)" | tee "$RUNNER_TEMP/published-summary.txt"
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-0.3.30-routes
+          path: ${{ runner.temp }}/published-summary.txt
+          if-no-files-found: warn
+          compression-level: 0
+
+  tmux-native:
+    name: Native macOS tmux new-window workflow
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_FROM_API: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          [[ $(git diff --name-only 27f4947d5b5657f6ac2f56a458af3896b12b8371 HEAD) == '.github/workflows/verify-published-0.3.30.yml' ]]
+          git merge-base --is-ancestor 27f4947d5b5657f6ac2f56a458af3896b12b8371 HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: Install tmux and build native test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install tmux
+          tmux -V
+          CARGO_BUILD_JOBS=4 cargo build --locked \
+            --bin agenturm --bin agenturm-plugin-host --bin agenturm-pi-harness
+      - name: Run native macOS tmux new-window test
+        shell: bash
+        run: |
+          set -euo pipefail
+          export AGENTURM_RUNTIME_PLUGIN_HOST="$PWD/target/debug/agenturm-plugin-host"
+          export AGENTURM_RUNTIME_PI_ADAPTER="$PWD/target/debug/agenturm-pi-harness"
+          log="$RUNNER_TEMP/tmux-native.log"
+          CARGO_BUILD_JOBS=4 cargo test --locked -p agenturm-app --test macos_terminal_workflows \
+            tmux_new_window_opens_exactly_one_named_cockpit_window -- --exact --nocapture > "$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -Eq 'test result: ok\. 1 passed; 0 failed' "$log"
+          ! grep -Fq 'skipping tmux window workflow' "$log"
+      - name: Upload tmux evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-0.3.30-tmux
+          path: ${{ runner.temp }}/tmux-native.log
+          if-no-files-found: warn
+          compression-level: 0
