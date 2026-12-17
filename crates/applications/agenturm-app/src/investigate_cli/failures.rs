@@ -210,7 +210,7 @@ impl FailureCandidate<'_> {
         {
             return None;
         }
-        let mut reference = super::linux::candidate(
+        let mut reference = super::native::candidate(
             self.row,
             super::EvidenceKind::Command,
             history_binding,
@@ -226,7 +226,7 @@ impl FailureCandidate<'_> {
     ) -> Result<Option<String>, String> {
         self.reference(history_binding)
             .as_ref()
-            .map(super::linux::encoded)
+            .map(super::native::encoded)
             .transpose()
     }
 }
@@ -246,7 +246,7 @@ pub(super) fn scan(
     history_binding: &str,
     mut visit: impl FnMut(FailureCandidate<'_>) -> Result<(), String>,
 ) -> Result<Coverage, String> {
-    use super::linux::{encoded, hash, position};
+    use super::native::{encoded, hash, position};
     use agenturm_kernel::{ObservationKind, ObservationQuery, TraceStatus};
 
     let binding = hash((
@@ -358,7 +358,7 @@ pub(super) fn emit_page(
     history_binding: &str,
     output: &mut dyn std::io::Write,
 ) -> Result<(), String> {
-    use super::linux::{emit, position};
+    use super::native::{emit, position};
     use agenturm_kernel::ObservationKind;
     use serde_json::json;
 

@@ -145,20 +145,22 @@ pub(crate) fn parse(args: &[String]) -> Result<RemoteHistoryOptions, String> {
     })
 }
 
-pub fn execute_remote_cockpit(options: &RemoteHistoryOptions) -> Result<(), String> {
+pub fn execute_remote_cockpit(
+    options: &RemoteHistoryOptions,
+) -> Result<std::process::ExitCode, String> {
     if options.is_python() {
         if options.route_file.is_some() {
             return Err("Host routes require the native receiver protocol".into());
         }
         #[cfg(target_os = "linux")]
-        return super::legacy::cockpit(options);
+        return super::legacy::cockpit(options).map(|()| std::process::ExitCode::SUCCESS);
         #[cfg(not(target_os = "linux"))]
         return Err("Python receiver protocol is unavailable on this platform".into());
     }
     if options.forget_route() {
         crate::workflow_route::forget_saved_route(options.endpoint())?;
         println!("Removed the saved terminal route for this endpoint.");
-        return Ok(());
+        return Ok(std::process::ExitCode::SUCCESS);
     }
     let (store, marker) = open_workspace(options)?;
     let explicit_route = options
@@ -181,7 +183,7 @@ pub fn execute_remote_cockpit(options: &RemoteHistoryOptions) -> Result<(), Stri
     let mut app = AgenturmApp::default_composition();
     let ui_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let loader_stop = std::sync::Arc::clone(&ui_stop);
-    agenturm_ui::run_workspace_with_stop(move |request| {
+    let exit = agenturm_ui::run_workspace_with_stop(move |request| {
         match &request {
             WorkspaceRequest::Work(command) if cockpit_workflows::is_prompt_command(command) => {
                 return Err("This receiver supplies metadata only. Use a local or broker content reader for protected evidence.".into());
@@ -193,7 +195,8 @@ pub fn execute_remote_cockpit(options: &RemoteHistoryOptions) -> Result<(), Stri
         }
         workspace_response(&mut app, &store, &marker, request, || None, &loader_stop)
     }, ui_stop)
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    Ok(crate::workspace_exit_code(exit))
 }
 
 pub(crate) fn open_workspace(

@@ -18,7 +18,6 @@ const FORMAT: &str = "agenturm-rust-task-draft/1";
 const MAX_DRAFT_BYTES: u64 = 64 * 1024;
 
 pub(crate) trait TaskPromptVerifier {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn with_prompt(
         &self,
         source: &ExtensionId,
@@ -416,7 +415,7 @@ fn with_source<T>(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (access, config, source, use_source);
-        Err("Source-backed tasks require Linux or macOS".into())
+        Err("Source-backed tasks are available on Linux and macOS".into())
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {

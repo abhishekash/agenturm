@@ -1186,7 +1186,6 @@ fn pty_interrupt_during_launch_restores_terminal_and_reaps_child() {
 }
 
 #[test]
-#[ignore = "blocking defect: external SIGINT/SIGTERM during cockpit leave raw mode and alternate screen active"]
 fn external_signal_during_cockpit_restores_terminal_and_reaps_child() {
     let history = NamedHistory::new();
     let started = now_ns();

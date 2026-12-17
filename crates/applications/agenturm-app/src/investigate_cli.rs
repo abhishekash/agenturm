@@ -132,7 +132,6 @@ fn validate_query(kind: EvidenceKind, query: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pinned_snapshot(
     selected: Option<ReadSnapshot>,
     before: Option<&ObservationPosition>,
@@ -308,13 +307,13 @@ pub fn execute_investigation(
     options: &InvestigationOptions,
     output: impl Write,
 ) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if let Action::Legacy(options) = &options.action {
+        return crate::remote_history::legacy_investigation::execute(options, output);
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        #[cfg(target_os = "linux")]
-        if let Action::Legacy(options) = &options.action {
-            return crate::remote_history::legacy_investigation::execute(options, output);
-        }
-        linux::execute_local(options, output)
+        native::execute_local(options, output)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -324,10 +323,12 @@ pub fn execute_investigation(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) use linux::{cockpit, execute_broker};
+pub(super) use native::cockpit;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) use native::execute_broker;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod linux {
+mod native {
     pub(crate) mod cockpit;
 
     use super::*;

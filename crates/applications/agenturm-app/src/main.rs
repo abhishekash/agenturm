@@ -66,12 +66,13 @@ fn main() -> ExitCode {
             };
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Command::RemoteCockpit(options) => {
-            if let Err(message) = agenturm_app::execute_remote_cockpit(&options) {
+        Command::RemoteCockpit(options) => match agenturm_app::execute_remote_cockpit(&options) {
+            Ok(code) => return code,
+            Err(message) => {
                 eprintln!("cockpit failed: {message}");
                 return ExitCode::FAILURE;
             }
-        }
+        },
         Command::Task(options) => {
             if let Err(message) = execute_task_stdout(&options) {
                 eprintln!("task failed: {message}");
@@ -101,17 +102,21 @@ fn main() -> ExitCode {
             }
         }
         Command::Cockpit { db, extensions } => {
-            if let Err(message) = execute_cockpit_with_extensions(db.as_deref(), extensions) {
-                eprintln!("cockpit failed: {message}");
-                return ExitCode::FAILURE;
+            match execute_cockpit_with_extensions(db.as_deref(), extensions) {
+                Ok(code) => return code,
+                Err(message) => {
+                    eprintln!("cockpit failed: {message}");
+                    return ExitCode::FAILURE;
+                }
             }
         }
-        Command::Inspect(options) => {
-            if let Err(message) = execute_inspect_ui(&options) {
+        Command::Inspect(options) => match execute_inspect_ui(&options) {
+            Ok(code) => return code,
+            Err(message) => {
                 eprintln!("inspect failed: {message}");
                 return ExitCode::FAILURE;
             }
-        }
+        },
         Command::Ingest(options) => match execute_ingest(&options) {
             Ok(summary) => print!("{summary}"),
             Err(message) => {

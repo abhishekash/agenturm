@@ -18,7 +18,6 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "linux")]
 #[test]
 fn failure_investigation_includes_only_reported_log_errors_with_exact_scope() {
     use agenturm_kernel::telemetry_summary::{OtlpActivityLog, OtlpErrorLog};
@@ -129,7 +128,6 @@ fn failure_investigation_includes_only_reported_log_errors_with_exact_scope() {
     assert_eq!(next[1]["matched"], 1);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn failure_candidates_page_retained_metadata_at_one_snapshot() {
     use agenturm_kernel::{
@@ -282,7 +280,6 @@ fn failure_candidates_page_retained_metadata_at_one_snapshot() {
     assert!(!scratch.0.join("history.sqlite.workspace.sqlite").exists());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn pi_failure_and_codex_abort_are_both_investigable_with_exact_identity() {
     use agenturm_kernel::{
@@ -360,28 +357,201 @@ fn pi_failure_and_codex_abort_are_both_investigable_with_exact_identity() {
     assert_eq!(codex["identity"]["turn_id"], "codex-turn");
 }
 
-#[cfg(target_os = "linux")]
+#[test]
+fn failure_candidates_stay_source_scoped_for_duplicate_ids_and_reported_evidence_only() {
+    use agenturm_kernel::telemetry_summary::OtlpErrorLog;
+    use agenturm_kernel::{
+        ExtensionId, Observation, ObservationIdentity, ObservationKind, ObservationStore,
+    };
+    use agenturm_store::Store;
+
+    let scratch = Scratch::new();
+    let db = scratch.0.join("cross-source.sqlite");
+    let db_arg = db.to_str().unwrap();
+    let mut store = Store::open(&db).unwrap();
+    let identity = |session: &str, worker: &str, turn: &str| {
+        let mut identity = ObservationIdentity::session(session);
+        identity.worker_id = Some(worker.into());
+        identity.turn_id = Some(turn.into());
+        identity
+    };
+    let lifecycle = |source: &str, state: &str, reason: &str| Observation {
+        harness_id: ExtensionId::parse(source).unwrap(),
+        event_id: "shared-event".into(),
+        revision: 0,
+        identity: identity("shared-session", "shared-worker", "shared-turn"),
+        observed_at_unix_ns: 10,
+        kind: ObservationKind::Lifecycle {
+            state: state.into(),
+            reason_code: Some(reason.into()),
+        },
+    };
+    for (source, state, reason) in [
+        ("harness.pi", "failed", "pi_stop_error"),
+        ("harness.codex", "interrupted", "codex_turn_aborted"),
+    ] {
+        ObservationStore::commit(
+            &mut store,
+            source,
+            None,
+            "one",
+            &[lifecycle(source, state, reason)],
+        )
+        .unwrap();
+    }
+    // An unrelated log error and non-failure lifecycle records are retained
+    // but must never be attributed to another source/session or inferred as
+    // a failure of the shared identity.
+    ObservationStore::commit(
+        &mut store,
+        "otlp.logs",
+        None,
+        "two",
+        &[Observation {
+            harness_id: ExtensionId::parse("otlp.logs").unwrap(),
+            event_id: format!("otlp-error-log:{}", "9".repeat(64)),
+            revision: 0,
+            identity: ObservationIdentity::session("unrelated-session"),
+            observed_at_unix_ns: 11,
+            kind: ObservationKind::OtlpErrorLog(OtlpErrorLog {
+                severity_number: 24,
+                source_time_unix_ns: Some(11),
+                observed_time_unix_ns: None,
+                trace_id: Some("aa".repeat(16)),
+                span_id: Some("bb".repeat(8)),
+                target_source_id: None,
+            }),
+        }],
+    )
+    .unwrap();
+    ObservationStore::commit(
+        &mut store,
+        "harness.codex",
+        Some("one"),
+        "three",
+        &[Observation {
+            harness_id: ExtensionId::parse("harness.codex").unwrap(),
+            event_id: "running-session".into(),
+            revision: 0,
+            identity: identity("shared-session", "shared-worker", "shared-turn"),
+            observed_at_unix_ns: 12,
+            kind: ObservationKind::Lifecycle {
+                state: "running".into(),
+                reason_code: None,
+            },
+        }],
+    )
+    .unwrap();
+    let search = |flags: &[&str]| {
+        let mut args = vec!["investigate", "failures", "--db", db_arg];
+        args.extend_from_slice(flags);
+        records(run(&args))
+    };
+    let all = records(run(&[
+        "investigate",
+        "failures",
+        "--db",
+        db_arg,
+        "--kind",
+        "lifecycle",
+    ]));
+    let candidates: Vec<_> = all
+        .iter()
+        .filter(|row| row["type"] == "failure_candidate")
+        .collect();
+    assert_eq!(candidates.len(), 2);
+    let mut sources: Vec<_> = candidates
+        .iter()
+        .map(|row| {
+            (
+                row["source_id"].as_str().unwrap(),
+                row["reported_result"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    sources.sort_unstable();
+    assert_eq!(
+        sources,
+        [("harness.codex", "interrupted"), ("harness.pi", "failed"),]
+    );
+    for candidate in &candidates {
+        assert_eq!(candidate["identity"]["session_id"], "shared-session");
+        assert_eq!(candidate["identity"]["worker_id"], "shared-worker");
+        assert_eq!(candidate["identity"]["turn_id"], "shared-turn");
+        assert_eq!(candidate["position"]["event_id"], "shared-event");
+    }
+    let codex = records(run(&[
+        "investigate",
+        "failures",
+        "--db",
+        db_arg,
+        "--source-id",
+        "harness.codex",
+        "--kind",
+        "lifecycle",
+    ]));
+    assert_eq!(codex.len(), 2);
+    assert_eq!(codex[0]["source_id"], "harness.codex");
+    assert_eq!(codex[0]["position"]["event_id"], "shared-event");
+    assert_eq!(codex[1]["matched"], 1);
+    let logs = search(&["--kind", "log", "--session-id", "shared-session"]);
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0]["matched"], 0);
+    assert_eq!(logs[0]["scope_exhausted"], true);
+    assert_eq!(logs[0]["retained_reported_evidence_only"], true);
+    assert_eq!(logs[0]["format"], "agenturm-investigation-failures/1");
+    let first = records(run(&[
+        "investigate",
+        "failures",
+        "--db",
+        db_arg,
+        "--kind",
+        "lifecycle",
+        "--limit",
+        "1",
+    ]));
+    let cursor = first[0]["next_cursor"].as_str().unwrap();
+    denied(
+        run(&[
+            "investigate",
+            "failures",
+            "--db",
+            db_arg,
+            "--source-id",
+            "harness.pi",
+            "--kind",
+            "lifecycle",
+            "--limit",
+            "1",
+            "--cursor",
+            cursor,
+        ]),
+        "cursor",
+    );
+}
+
 fn cockpit_reads_revoked_prompt_without_an_extra_key(db: &str, config: &str) {
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
 
-    let size = libc::winsize {
+    let mut size = libc::winsize {
         ws_row: 24,
         ws_col: 100,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
     let (mut parent, mut child) = (-1, -1);
-    // SAFETY: valid output pointers for the descriptors and input for the size.
+    let size_ptr: *mut libc::winsize = &mut size;
+    // SAFETY: valid output pointers for the descriptors and mutable termios/size storage.
     assert_eq!(
         unsafe {
             libc::openpty(
                 &mut parent,
                 &mut child,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                &size,
+                std::ptr::null_mut(),
+                size_ptr,
             )
         },
         0
@@ -407,7 +577,9 @@ fn cockpit_reads_revoked_prompt_without_an_extra_key(db: &str, config: &str) {
     // SAFETY: the post-fork callback calls only async-signal-safe libc APIs.
     unsafe {
         cockpit.pre_exec(|| {
-            if libc::setsid() == -1 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) == -1 {
+            if libc::setsid() == -1
+                || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as libc::c_ulong, 0) == -1
+            {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -457,7 +629,6 @@ fn cockpit_reads_revoked_prompt_without_an_extra_key(db: &str, config: &str) {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn prompts_are_grant_free_and_require_exact_committed_pi_bytes() {
     let (Some(plugin_host), Some(adapter)) = (
@@ -1298,7 +1469,6 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
         run_command_preview(db_path, event_turn, operation_turn, event_turn)
     };
     let command_preview = || select_command(db_arg, "turn-command", "turn-command");
-    #[cfg(target_os = "linux")]
     let investigate = |path: &str| {
         run(&[
             "investigate",
@@ -1314,7 +1484,6 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
             "edit-fixture",
         ])
     };
-    #[cfg(target_os = "linux")]
     let find_command = |query: &str, history: &str| {
         records(run(&[
             "investigate",
@@ -1330,7 +1499,6 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
             "edit-fixture",
         ]))
     };
-    #[cfg(target_os = "linux")]
     let command_source = |event: &str, reference: &str, history: &str| {
         run(&[
             "investigate",
@@ -1344,7 +1512,6 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
             config_arg,
         ])
     };
-    #[cfg(target_os = "linux")]
     let failed_command = |query: &str| {
         records(run(&[
             "investigate",
@@ -1382,13 +1549,10 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
     grant("codex.mcp_payload");
     denied(preview(), "requires approval");
     denied(command_preview(), "requires approval");
-    #[cfg(target_os = "linux")]
-    {
-        let denied_paths = records(investigate("fixture/new.txt"));
-        assert_eq!(denied_paths.len(), 1);
-        assert_eq!(denied_paths[0]["matched"], 0);
-        assert!(denied_paths[0]["unavailable_candidates"].as_u64().unwrap() > 0);
-    }
+    let denied_paths = records(investigate("fixture/new.txt"));
+    assert_eq!(denied_paths.len(), 1);
+    assert_eq!(denied_paths[0]["matched"], 0);
+    assert!(denied_paths[0]["unavailable_candidates"].as_u64().unwrap() > 0);
     grant("codex.edit_detail");
     denied(
         select(db_arg, "turn-first", "turn-second", "turn-first"),
@@ -1486,7 +1650,6 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
         serde_json::from_str::<Value>(&checked(preview())).unwrap(),
         details
     );
-    #[cfg(target_os = "linux")]
     {
         for path in ["fixture/path.txt", "fixture/new.txt"] {
             let results = records(investigate(path));
@@ -1638,6 +1801,21 @@ fn codex_edit_and_command_details_require_exact_occurrences_and_independent_appr
             "source evidence is unavailable",
         );
         assert_eq!(find_command("pytest suite", db_arg)[0]["matched"], 0);
+        let revoked_summary = records(run(&[
+            "investigate",
+            "failures",
+            "--db",
+            db_arg,
+            "--kind",
+            "tool",
+        ]));
+        assert!(
+            revoked_summary
+                .iter()
+                .any(|row| row["position"]["event_id"] == failed_event
+                    && row["reported_result"] == "failed")
+        );
+        assert!(!json!(revoked_summary).to_string().contains("cargo check"));
         assert_eq!(
             serde_json::from_str::<Value>(&checked(preview())).unwrap(),
             details
@@ -2226,7 +2404,6 @@ fn opencode_patch_paths_require_committed_content_and_separate_approval() {
         expected
     );
     // Review and broker delivery use this same VerifiedEdit proof shape.
-    #[cfg(target_os = "linux")]
     {
         let matches = records(run(&[
             "investigate",
