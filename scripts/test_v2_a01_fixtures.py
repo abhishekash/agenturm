@@ -67,7 +67,7 @@ class FixtureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             parent = Path(tmp).resolve()
             home = parent / "home"
-            home.mkdir()
+            home.mkdir(mode=0o700)
             db_root = parent / "occupied"
             db_root.mkdir()
             db = db_root / "history.sqlite"

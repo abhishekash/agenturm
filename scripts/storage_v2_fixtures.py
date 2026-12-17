@@ -240,9 +240,10 @@ def verify_facts(actual, wanted):
     for index, (seen, fact) in enumerate(zip_longest(actual, wanted)):
         if seen is None or fact is None or seen[:2] != fact[:2]:
             raise ValueError(f"event key mismatch at sorted position {index}")
-        if seen != fact:
+        encoded = source.canonical(seen)
+        if encoded != source.canonical(fact):
             raise ValueError(f"retained fact mismatch at sorted position {index}")
-        yield seen
+        yield seen, encoded
 
 
 def verify(db, profile, seed):
@@ -261,7 +262,8 @@ def verify(db, profile, seed):
             previous = None
             previous_time = None
             active_tool = None
-            for row in verify_facts(retained_facts(conn, owner), wanted):
+            prefix = b"[" + source.canonical(owner) + b","
+            for row, encoded in verify_facts(retained_facts(conn, owner), wanted):
                 event, revision, at, _, session, worker, _, _, kind, payload = row
                 if revision and (previous is None or previous[0] != event or
                                  previous[3:8] != row[3:8] or previous[8] == kind):
@@ -291,7 +293,8 @@ def verify(db, profile, seed):
                     payload_rows += 1
                     payload_bytes += sum(len(text.encode("utf-8")) for text in payload.values())
                     payload_items += "parent_span_id" in kind
-                digest.update(source.canonical((owner, *row)) + b"\n")
+                # Keep the existing canonical [owner, ...fact] digest format.
+                digest.update(prefix + encoded[1:] + b"\n")
             if active_tool is not None:
                 raise ValueError("tool start has no retained result")
         rows = sum(kinds.values())
@@ -325,7 +328,7 @@ def verify(db, profile, seed):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, required=True,
-                        help="canonical, new or empty disposable directory outside HOME")
+                        help="new or empty disposable directory with trusted ancestors outside HOME")
     parser.add_argument("--binary-dir", type=Path, required=True,
                         help="directory with agenturm and agenturm-plugin-host")
     parser.add_argument("--seed", type=int, default=SEED, help="unsigned 32-bit seed (default: 35035)")
@@ -334,14 +337,18 @@ def main(argv=None):
     if not 0 <= args.seed < 2**32:
         parser.error("--seed must be an unsigned 32-bit integer")
     profile = FIXTURES[args.fixture]
+    termination = workspace.Termination()
     try:
-        root, previous = workspace.directory_candidate(args.work_dir)
-        # Refuse occupied or replaced output paths before invoking binaries.
-        with workspace.reserve_root(root, previous) as area:
-            report = generate(area, args.binary_dir, profile, args.seed)
-            report.update(schema="agenturm-storage-v2-fixture/1", seed=args.seed, fixture=args.fixture,
-                          history_db_bytes=area.db.stat().st_size)
+        with termination.handle_signals():
+            root, previous = workspace.directory_candidate(args.work_dir)
+            # Refuse occupied or replaced output paths before invoking binaries.
+            with workspace.reserve_root(root, previous, termination=termination) as area:
+                report = generate(area, args.binary_dir, profile, args.seed)
+                report.update(schema="agenturm-storage-v2-fixture/1", seed=args.seed,
+                              fixture=args.fixture, history_db_bytes=area.db.stat().st_size)
         print(json.dumps(report, sort_keys=True))
+    except workspace.TerminationRequested as error:
+        parser.exit(128 + error.signum, f"fixture interrupted: {error}\n")
     except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError,
             http.client.HTTPException) as error:
         parser.exit(1, f"fixture failed: {error}\n")
