@@ -40,6 +40,8 @@ mod terminal_signal;
 mod v2_fixture;
 #[cfg(test)]
 mod v2_g02_tests;
+#[cfg(test)]
+mod v2_g03_tests;
 mod view_io;
 
 use command_center::{HomeRow, HomeSections};
