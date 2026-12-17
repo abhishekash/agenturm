@@ -1,0 +1,115 @@
+name: D-017 macOS native investigations and saved tasks qualification
+
+on:
+  push:
+    branches: [ci/d017-native-c9317b24]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 50
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          [[ $(git diff --name-only c9317b24eb58d561c510a6e18f63d03e64d64c8b HEAD) == '.github/workflows/validate-d017-native.yml' ]]
+          git merge-base --is-ancestor c9317b24eb58d561c510a6e18f63d03e64d64c8b HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: Build runtime fixtures for D-017
+        run: |
+          CARGO_BUILD_JOBS=1 cargo build --locked \
+            --bin agenturm --bin agenturm-plugin-host \
+            --bin agenturm-pi-harness --bin agenturm-codex-harness \
+            --bin agenturm-claude-harness --bin agenturm-kiro-harness \
+            --bin agenturm-opencode-harness
+      - name: D-017 native investigation and task suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          export AGENTURM_RUNTIME_PLUGIN_HOST="$GITHUB_WORKSPACE/target/debug/agenturm-plugin-host"
+          export AGENTURM_RUNTIME_PI_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-pi-harness"
+          export AGENTURM_RUNTIME_CODEX_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-codex-harness"
+          export AGENTURM_RUNTIME_CLAUDE_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-claude-harness"
+          export AGENTURM_RUNTIME_KIRO_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-kiro-harness"
+          export AGENTURM_RUNTIME_OPENCODE_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-opencode-harness"
+          run_suite() {
+            local label=$1
+            shift
+            local log="$RUNNER_TEMP/$label.log"
+            if ! CARGO_BUILD_JOBS=1 cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            tail -n 10 "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          run_suite d017-task-cli -p agenturm-app --test task_cli
+          run_suite d017-prompt-content -p agenturm-app --test prompt_content
+          run_suite d017-investigate-lib -p agenturm-app --lib investigate_cli
+          run_suite d017-task-lib -p agenturm-app --lib task_cli
+      - name: D-017 CLI-to-cockpit saved task round trip on macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=$(mktemp -d "$RUNNER_TEMP/agenturm-d017-native.XXXXXX")
+          root=$(cd "$root" && pwd -P)
+          history="$root/saved-history"
+          project="$root/saved-project"
+          mkdir -p "$history" "$project" "$root/home" "$root/tmp" "$root/empty-path"
+          db="$history/history.sqlite"
+          bin="$GITHUB_WORKSPACE/target/debug/agenturm"
+          "$bin" task add --db "$db" --title "D-017 native task" \
+            --notes "D-017 cockpit note" --workspace "$project" > "$root/created.json"
+          python3 - "$bin" "$root" "$db" "$project" "$GITHUB_WORKSPACE/scripts" <<'PY'
+          import sys
+          from pathlib import Path
+          binary, root, db, project, scripts = sys.argv[1:]
+          root = Path(root).resolve()
+          sys.path.insert(0, str(Path(scripts).resolve()))
+          from macos_candidate_cockpit import Cockpit
+          cockpit = Cockpit(binary, root / "home", root / "empty-path", root / "tmp",
+                            ["cockpit", "--db", db], width=132, height=38)
+          try:
+              cockpit.wait(["command center"])
+              cockpit.key("b")
+              cockpit.wait(["Saved tasks", "D-017 native task", "D-017 cockpit note"])
+              cockpit.key("c")
+              cockpit.wait(["Done  D-017 native task"])
+              cockpit.quit()
+          finally:
+              cockpit.close()
+          assert not Path(project, ".git").exists()
+          PY
+          id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$root/created.json")
+          "$bin" task show "$id" --db "$db" > "$root/shown.json"
+          python3 - "$root/shown.json" "$project" <<'PY'
+          import json, sys
+          task = json.load(open(sys.argv[1]))["task"]
+          assert task["title"] == "D-017 native task", task
+          assert task["workspace_directory"] == sys.argv[2], task
+          assert task["completed"] is True, task
+          assert task["anchor"] is None, task
+          PY
+          "$bin" task reopen "$id" --db "$db"
+          "$bin" task show "$id" --db "$db" > "$root/reopened.json"
+          python3 - "$root/reopened.json" "$project" <<'PY'
+          import json, sys
+          task = json.load(open(sys.argv[1]))["task"]
+          assert task["completed"] is False, task
+          assert task["workspace_directory"] == sys.argv[2], task
+          PY
+          echo "D-017 CLI-to-cockpit round trip passed with separate history and non-Git project directories"
