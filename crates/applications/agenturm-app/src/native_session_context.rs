@@ -109,10 +109,9 @@ pub(super) fn configured_sources(history: &Path) -> Option<SourceAuthority> {
     sources_from_config(&path)
 }
 
-/// Read the roots and pinned adapters without selecting the daemon's batch of
-/// follow members. Readers resolve just the retained source IDs they need.
-pub(super) fn sources_from_config(path: &Path) -> Option<SourceAuthority> {
-    let config = super::load_collection_config_mode(path, false).ok()?;
+/// Projects one already-validated collection config into the native roster
+/// authority without re-reading files or re-validating pinned adapters.
+pub(super) fn authority_from_config(config: &super::ValidatedCollectionConfig) -> SourceAuthority {
     let codex_home = config
         .follow
         .as_ref()
@@ -130,25 +129,32 @@ pub(super) fn sources_from_config(path: &Path) -> Option<SourceAuthority> {
                         .and_then(codex_home_from_sessions_root)
                 })
         });
-    Some(SourceAuthority {
+    SourceAuthority {
         follow: config
             .follow
             .as_ref()
             .map(|follow| follow.selection.clone()),
         sources: config
             .sources
-            .into_iter()
+            .iter()
             .filter(|source| source.artifact_sha256.is_some())
             .map(|source| AuthorizedSource {
-                source_id: source.source_id,
-                plugin_id: source.plugin_id,
-                source_root: source.source_root,
+                source_id: source.source_id.clone(),
+                plugin_id: source.plugin_id.clone(),
+                source_root: source.source_root.clone(),
             })
             .collect(),
         codex_home,
-        provider_display_names: config.provider_display_names,
-        roster_formats: config.roster_formats,
-    })
+        provider_display_names: config.provider_display_names.clone(),
+        roster_formats: config.roster_formats.clone(),
+    }
+}
+
+/// Read the roots and pinned adapters without selecting the daemon's batch of
+/// follow members. Readers resolve just the retained source IDs they need.
+pub(super) fn sources_from_config(path: &Path) -> Option<SourceAuthority> {
+    let config = super::load_collection_config_mode(path, false).ok()?;
+    Some(authority_from_config(&config))
 }
 
 fn codex_home_from_sessions_root(root: &Path) -> Option<PathBuf> {

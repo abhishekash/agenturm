@@ -5672,6 +5672,23 @@ pub enum WorkspaceExit {
     Signal(i32),
 }
 
+const PROMPT_RESULT_POLL: Duration = Duration::from_millis(1);
+
+fn next_poll_wait(
+    prompt_waiting: bool,
+    waiting: bool,
+    result_poll: Duration,
+    idle_poll: Duration,
+) -> Duration {
+    if prompt_waiting {
+        PROMPT_RESULT_POLL
+    } else if waiting {
+        result_poll
+    } else {
+        idle_poll
+    }
+}
+
 /// Run the interactive session workspace. All database and extension work
 /// runs on the loader thread while the terminal handles input and resize.
 pub fn run_workspace(
@@ -6028,24 +6045,23 @@ fn run_workspace_internal(
                             workspace.view_io.queued_clipboard.pop_front();
                     }
                 }
-                // A completed loader request cannot wake crossterm. Check soon
-                // after dispatch, then back off while a slow read is running.
-                let wait = if workspace
-                    .prompt_nav
-                    .as_ref()
-                    .is_some_and(|nav| nav.read_pending())
-                {
-                    Duration::from_millis(8)
-                } else if workspace.pending.is_some()
+                // A completed loader request cannot wake crossterm. Keep the
+                // prompt open/reveal lane on a short bounded poll instead of
+                // the idle backoff so page and reveal results surface promptly
+                // even when the host timer is coarse.
+                let prompt_waiting = workspace.prompt_nav.is_some()
+                    && (workspace.pending.is_some()
+                        || workspace.prompt_receiver.is_some()
+                        || workspace
+                            .prompt_nav
+                            .as_ref()
+                            .is_some_and(|nav| nav.read_pending()));
+                let waiting = workspace.pending.is_some()
                     || workspace.prompt_receiver.is_some()
                     || workspace.roster_refresh.is_some()
                     || workspace.view_io.clipboard.is_some()
-                    || workspace.view_io.native_copy.is_some()
-                {
-                    result_poll
-                } else {
-                    idle_poll
-                };
+                    || workspace.view_io.native_copy.is_some();
+                let wait = next_poll_wait(prompt_waiting, waiting, result_poll, idle_poll);
                 result_poll = (result_poll * 2).min(idle_poll);
                 if event::poll(wait)? {
                     match event::read()? {
@@ -12852,6 +12868,24 @@ mod tests {
         workspace.run_action(&sender, keymap::id::PROMPT_EARLIER_PAGE);
         assert!(
             matches!(requests.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::PromptPage { anchor: selected, before: Some(_) })) if selected == anchor)
+        );
+    }
+    #[test]
+    fn prompt_result_polling_stays_bounded_while_prompt_ui_is_active() {
+        let result_poll = Duration::from_millis(32);
+        let idle_poll = Duration::from_millis(80);
+        assert_eq!(
+            next_poll_wait(true, true, result_poll, idle_poll),
+            PROMPT_RESULT_POLL
+        );
+        assert_eq!(PROMPT_RESULT_POLL, Duration::from_millis(1));
+        assert_eq!(
+            next_poll_wait(false, true, result_poll, idle_poll),
+            result_poll
+        );
+        assert_eq!(
+            next_poll_wait(false, false, result_poll, idle_poll),
+            idle_poll
         );
     }
 }

@@ -19,6 +19,113 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(super) struct CockpitStartup {
     pub(super) db: PathBuf,
     live: Option<Arc<LiveStartup>>,
+    prompt_content: PromptContentCache,
+    prompt_store: Mutex<Option<Store>>,
+}
+
+/// A validated collection config shared by roster enrichment and prompt
+/// reads. Validation pins the adapter artifact hashes once instead of hashing
+/// every configured adapter again for each prompt page or reveal.
+struct CachedPromptContent {
+    config: super::ValidatedCollectionConfig,
+    authority: discovery::SourceAuthority,
+    watch: Vec<(PathBuf, Option<FileStamp>)>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some(FileStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+fn prompt_config_watch(
+    path: &Path,
+    config: &super::ValidatedCollectionConfig,
+) -> Vec<(PathBuf, Option<FileStamp>)> {
+    let mut watch = vec![(path.to_path_buf(), file_stamp(path))];
+    if let Ok(bytes) = fs::read(path)
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(catalog) = value.get("plugin_catalog").and_then(|value| value.as_str())
+    {
+        let catalog = PathBuf::from(catalog);
+        let catalog = if catalog.is_absolute() {
+            catalog
+        } else {
+            path.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join(catalog)
+        };
+        watch.push((catalog.clone(), file_stamp(&catalog)));
+    }
+    for source in &config.sources {
+        watch.push((source.adapter.clone(), file_stamp(&source.adapter)));
+    }
+    watch
+}
+
+impl CachedPromptContent {
+    fn unchanged(&self, path: &Path) -> bool {
+        self.watch == prompt_config_watch(path, &self.config)
+    }
+}
+
+impl super::content_preview::ContentSourceConfig for CachedPromptContent {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn resolve_content_source(
+        &self,
+        id: &agenturm_kernel::ExtensionId,
+    ) -> Result<agenturm_content::ResolvedSource, String> {
+        self.config.content_source(id)
+    }
+}
+
+#[derive(Default)]
+struct PromptContentCache {
+    loaded: Mutex<Option<(PathBuf, Arc<CachedPromptContent>)>>,
+}
+
+impl PromptContentCache {
+    fn load(&self, db: &Path) -> Result<Arc<CachedPromptContent>, String> {
+        let path = env::var_os("AGENTURM_CONTENT_CONFIG")
+            .map_or_else(|| db.with_file_name("sources.json"), PathBuf::from);
+        self.load_path(&path)
+    }
+
+    fn load_path(&self, path: &Path) -> Result<Arc<CachedPromptContent>, String> {
+        let mut loaded = self
+            .loaded
+            .lock()
+            .map_err(|_| "Collection config cache unavailable".to_owned())?;
+        if let Some((cached_path, content)) = loaded.as_ref()
+            && cached_path == path
+            && content.unchanged(path)
+        {
+            return Ok(Arc::clone(content));
+        }
+        *loaded = None;
+        let config = super::load_collection_config_mode(path, false)?;
+        let watch = prompt_config_watch(path, &config);
+        let authority = native_session_context::authority_from_config(&config);
+        let content = Arc::new(CachedPromptContent {
+            config,
+            authority,
+            watch,
+        });
+        *loaded = Some((path.to_path_buf(), Arc::clone(&content)));
+        Ok(content)
+    }
 }
 
 struct LiveStartup {
@@ -32,6 +139,7 @@ struct StartupStatus {
     receiver_error: Option<String>,
     config: Option<PathBuf>,
     authority: Option<discovery::SourceAuthority>,
+    content: Option<Result<Arc<super::ValidatedCollectionConfig>, String>>,
     startup_error: Option<String>,
     private_requests: Option<mpsc::SyncSender<PrivateRequest>>,
 }
@@ -43,11 +151,17 @@ struct PrivateRequest {
 
 impl LiveStartup {
     fn set_config(&self, path: PathBuf) {
-        // Validate authority outside both the ingest queue and the UI lock.
-        let authority = native_session_context::sources_from_config(&path);
+        // Validate once outside both the ingest queue and the UI lock, then
+        // share the validated config with prompt reads.
+        let content = super::load_collection_config_mode(&path, false).map(Arc::new);
+        let authority = content
+            .as_ref()
+            .ok()
+            .map(|config| native_session_context::authority_from_config(config));
         if let Ok(mut status) = self.status.lock() {
             status.config = Some(path);
             status.authority = authority;
+            status.content = Some(content);
             self.config_ready.notify_all();
         }
     }
@@ -83,28 +197,51 @@ impl super::content_preview::ContentSourceConfig for LiveStartup {
                 .clone()
                 .unwrap_or_else(|| "Collection unavailable".into())
         })?;
+        let content = status.content.clone();
         drop(status);
-        path.resolve_content_source(id)
+        match content {
+            Some(Ok(config)) => config.content_source(id),
+            Some(Err(error)) => Err(error),
+            None => path.resolve_content_source(id),
+        }
+    }
+}
+
+fn ensure_prompt_store(slot: &mut Option<Store>, db: &Path) {
+    if slot.is_none() {
+        *slot = Store::open_read_only(db).ok();
     }
 }
 
 impl CockpitStartup {
     pub(super) fn source_authority(&self) -> Option<discovery::SourceAuthority> {
-        // A pending live startup is not an archive. Don't fall through to
-        // loading archive config synchronously on a first roster read.
-        let status = self.live.as_ref()?.status.lock().ok()?;
-        Some(
-            status
-                .authority
-                .clone()
-                .unwrap_or(discovery::SourceAuthority {
-                    follow: None,
-                    sources: Vec::new(),
-                    codex_home: None,
-                    provider_display_names: Default::default(),
-                    roster_formats: Default::default(),
-                }),
-        )
+        if let Ok(mut store) = self.prompt_store.lock() {
+            ensure_prompt_store(&mut store, &self.db);
+        }
+        if let Some(live) = &self.live {
+            // A pending live startup is not an archive. Don't fall through to
+            // loading archive config synchronously on a first roster read.
+            let status = live.status.lock().ok()?;
+            return Some(
+                status
+                    .authority
+                    .clone()
+                    .unwrap_or(discovery::SourceAuthority {
+                        follow: None,
+                        sources: Vec::new(),
+                        codex_home: None,
+                        provider_display_names: Default::default(),
+                        roster_formats: Default::default(),
+                    }),
+            );
+        }
+        // Warm the same validated config that prompt reads reuse; invalid or
+        // missing archive config still returns None so the existing fallback
+        // and diagnostics keep their behavior.
+        self.prompt_content
+            .load(&self.db)
+            .ok()
+            .map(|content| content.authority.clone())
     }
 
     pub(super) fn prompt(&self, command: WorkCommand) -> Result<WorkResult, String> {
@@ -127,14 +264,37 @@ impl CockpitStartup {
                 .map_err(|_| "Embedded collector is busy or stopped")?;
             return result.recv().map_err(|_| "Embedded collector stopped")?;
         }
-        super::cockpit_workflows::execute_prompt_with_config(
-            &self.db,
-            None,
+        let plain_prompt = matches!(
             command,
-            self.live
-                .as_deref()
-                .map(|live| live as &dyn super::content_preview::ContentSourceConfig),
-        )
+            WorkCommand::Prompts(_)
+                | WorkCommand::PromptPage { .. }
+                | WorkCommand::RevealPrompt(..)
+        );
+        let prompt_content = if self.live.is_none() {
+            self.prompt_content.load(&self.db).ok()
+        } else {
+            None
+        };
+        let active: Option<&dyn super::content_preview::ContentSourceConfig> =
+            if let Some(content) = &prompt_content {
+                Some(content.as_ref())
+            } else {
+                self.live
+                    .as_deref()
+                    .map(|live| live as &dyn super::content_preview::ContentSourceConfig)
+            };
+        let mut prompt_store = if plain_prompt {
+            let mut guard = self
+                .prompt_store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            ensure_prompt_store(&mut guard, &self.db);
+            Some(guard)
+        } else {
+            None
+        };
+        let writer = prompt_store.as_deref_mut().and_then(|store| store.as_ref());
+        super::cockpit_workflows::execute_prompt_with_config(&self.db, writer, command, active)
     }
 
     pub(super) fn notice(&self) -> Option<String> {
@@ -168,6 +328,8 @@ pub(super) fn prepare_cockpit_store(db: Option<&Path>) -> Result<CockpitStartup,
         return Ok(CockpitStartup {
             db: db.to_owned(),
             live: None,
+            prompt_content: PromptContentCache::default(),
+            prompt_store: Mutex::new(None),
         });
     }
     let state_home = env::var_os("XDG_STATE_HOME");
@@ -190,6 +352,7 @@ fn prepare_live_store(
             receiver_error: None,
             config: None,
             authority: None,
+            content: None,
             startup_error: None,
             private_requests: None,
         }),
@@ -197,6 +360,8 @@ fn prepare_live_store(
     let startup = CockpitStartup {
         db: db.clone(),
         live: Some(Arc::clone(&live)),
+        prompt_content: PromptContentCache::default(),
+        prompt_store: Mutex::new(None),
     };
     let worker_live = Arc::clone(&live);
     thread::Builder::new()
@@ -537,5 +702,91 @@ mod tests {
         let startup = prepare_cockpit_store(Some(path)).unwrap();
         assert_eq!(startup.db, path);
         assert!(startup.live.is_none());
+    }
+
+    #[test]
+    fn archive_roster_and_prompt_share_one_validated_content_config_and_store() {
+        use sha2::{Digest, Sha256};
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = env::temp_dir().join(format!(
+            "agenturm-prompt-cache-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let adapter = directory.join("adapter");
+        fs::write(&adapter, b"pinned-adapter").unwrap();
+        let sha = format!("{:x}", Sha256::digest(fs::read(&adapter).unwrap()));
+        let catalog = directory.join("catalog.json");
+        fs::write(
+            &catalog,
+            serde_json::json!({
+                "version": 1,
+                "plugins": [{
+                    "plugin_id": "example.rust-pi-harness",
+                    "adapter": adapter,
+                    "sha256": sha,
+                    "protocol": 1,
+                    "features": ["source-adapter/1", "configured-root/1"],
+                    "observation_format": "agenturm-observations/1",
+                }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let source = directory.join("source.jsonl");
+        fs::write(&source, b"").unwrap();
+        let config = directory.join("sources.json");
+        fs::write(
+            &config,
+            serde_json::json!({
+                "version": 2,
+                "plugin_host": directory.join("plugin-host"),
+                "plugin_catalog": catalog,
+                "sources": [{
+                    "plugin_id": "example.rust-pi-harness",
+                    "source_root": source,
+                    "source_id": "harness.pi",
+                }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let db = directory.join("history.sqlite");
+        drop(Store::open_collector(&db).unwrap());
+        let startup = prepare_cockpit_store(Some(&db)).unwrap();
+        let authority = startup.source_authority().expect("cached authority");
+        assert_eq!(authority.sources.len(), 1);
+        assert_eq!(authority.sources[0].source_id, "harness.pi");
+        let first = startup.prompt_content.load(&db).unwrap();
+        let second = startup.prompt_content.load(&db).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.authority.sources[0].source_id, "harness.pi");
+        let anchor = agenturm_ui::WorkAnchor {
+            source: "harness.pi".into(),
+            session: "session".into(),
+            worker: None,
+            turn: None,
+        };
+        for _ in 0..2 {
+            let result = startup
+                .prompt(WorkCommand::Prompts(anchor.clone()))
+                .unwrap();
+            let WorkResult::PromptHistory(page) = result else {
+                panic!("prompt history");
+            };
+            assert_eq!(
+                page.availability,
+                agenturm_ui::PromptAvailability::Available
+            );
+            assert!(page.entries.is_empty());
+        }
+        assert!(startup.prompt_store.lock().unwrap().is_some());
+        fs::write(&adapter, b"replaced-adapter-bytes").unwrap();
+        assert!(startup.prompt_content.load(&db).is_err());
+        drop(startup);
+        fs::remove_dir_all(directory).unwrap();
     }
 }
