@@ -57,6 +57,9 @@ pub(crate) fn project_session_summary(
     let rows = normalized_rows(session, evidence);
     let lifecycles = reduce_turn_lifecycles(&rows, snapshot_id, truncated);
     let operations = reduce_operations(&rows, snapshot_id);
+    let selected_turn = selected_confirmed_turn(&lifecycles, session);
+    let scoped_changes =
+        scoped_reported_changes(&operations.reported_changes, session, selected_turn);
 
     let task = task_summary(session, task);
     let source_session = source_session_summary(session);
@@ -64,7 +67,7 @@ pub(crate) fn project_session_summary(
     let latest_action = latest_action_summary(session, &rows, &lifecycles, snapshot_id);
     let pending_request = pending_request_summary(session, &source_id);
     let (reported_changes, changes_truncated) =
-        reported_changes_summary(&operations.reported_changes, truncated);
+        reported_changes_summary(&scoped_changes, truncated);
     let (verification, checks_truncated) = verification_summary(&rows, truncated, snapshot_id);
     let outcome = outcome_summary(session, &rows, &lifecycles, snapshot_id);
     let usage = usage_summary(&rows, truncated);
@@ -99,9 +102,9 @@ pub(crate) fn project_session_summary(
             reasons: Vec::new(),
         },
     };
-    let selected_turn = selected_confirmed_turn(&lifecycles, session);
     let operation_facts = scoped_operation_facts(&operations, session, selected_turn);
-    let (evidence_refs, refs_truncated) = gather_evidence_refs(&summary, &operation_facts);
+    let (evidence_refs, refs_truncated) =
+        gather_evidence_refs(&summary, &scoped_changes, &operation_facts);
     let collection_truncated = changes_truncated || checks_truncated || refs_truncated;
     let mut reasons = Vec::new();
     if truncated {
@@ -144,6 +147,10 @@ pub(crate) fn project_session_turn_lifecycles(
 
 /// Reduce the exact session page through the shared operation reducer,
 /// preserving session source/session filtering and newest-revision handling.
+/// This is a whole-session page projection: callers selecting one turn or
+/// worker scope filter invocations and reported changes by exact key (the
+/// summary adapter applies the session's pinned/selected scope before
+/// projecting reported changes and evidence links).
 pub(crate) fn project_session_operations(
     session: &RecordedSession,
     evidence: &[&Observation],
@@ -265,6 +272,14 @@ fn turn_worker_summary(
     truncated: bool,
     snapshot_id: Option<agenturm_kernel::ReadSnapshot>,
 ) -> SummaryValue<TurnWorkerSummary> {
+    let selected_turn = selected_confirmed_turn(lifecycles, session);
+    let in_scope = |row: &Observation| {
+        operation_fact_in_scope(
+            &FactRef::from_observation(row, snapshot_id),
+            session,
+            selected_turn,
+        )
+    };
     let turns: BTreeSet<(Option<&str>, &str)> = rows
         .iter()
         .filter_map(|row| {
@@ -274,16 +289,16 @@ fn turn_worker_summary(
                 .map(|turn| (row.identity.worker_id.as_deref(), turn))
         })
         .collect();
-    let latest_lifecycle_row = rows.iter().rev().find(|row| {
-        matches!(
-            &row.kind,
-            ObservationKind::Lifecycle { state, .. } if is_lifecycle_state(state)
-        )
+    let latest_lifecycle_row = rows.iter().rev().copied().find(|row| {
+        in_scope(row)
+            && matches!(
+                &row.kind,
+                ObservationKind::Lifecycle { state, .. } if is_lifecycle_state(state)
+            )
     });
-    let latest_turn_row = rows
-        .iter()
-        .rev()
-        .find(|row| row.identity.turn_id.is_some() || row.identity.worker_id.is_some());
+    let latest_turn_row = rows.iter().rev().copied().find(|row| {
+        in_scope(row) && (row.identity.turn_id.is_some() || row.identity.worker_id.is_some())
+    });
     if session.worker_id.is_none()
         && session.turn_id.is_none()
         && turns.is_empty()
@@ -305,7 +320,6 @@ fn turn_worker_summary(
     } else {
         SummaryValue::Known(turn_count as u64)
     };
-    let selected_turn = selected_confirmed_turn(lifecycles, session);
     let state = if let Some(turn) = selected_turn {
         SummaryValue::Known(RecordedLifecycle {
             state: turn.outcome.recorded_state.clone(),
@@ -409,9 +423,12 @@ fn latest_action_summary(
     }
     rows.iter()
         .rev()
-        .filter(|row| match selected_turn {
-            Some(turn) => TurnKey::from_observation(row).as_ref() == Some(&turn.key),
-            None => true,
+        .filter(|row| {
+            operation_fact_in_scope(
+                &FactRef::from_observation(row, snapshot_id),
+                session,
+                selected_turn,
+            )
         })
         .find_map(|row| {
             if let ObservationKind::Lifecycle { state, .. } = &row.kind
@@ -1021,6 +1038,18 @@ fn operation_fact_in_scope(
     true
 }
 
+fn scoped_reported_changes(
+    records: &[ReportedChangeFact],
+    session: &RecordedSession,
+    selected_turn: Option<&TurnLifecycle>,
+) -> Vec<ReportedChangeFact> {
+    records
+        .iter()
+        .filter(|record| operation_fact_in_scope(&record.fact, session, selected_turn))
+        .cloned()
+        .collect()
+}
+
 fn scoped_operation_facts(
     reduction: &OperationReduction,
     session: &RecordedSession,
@@ -1044,6 +1073,7 @@ fn scoped_operation_facts(
 
 fn gather_evidence_refs(
     summary: &WorkSummary,
+    reported_changes: &[ReportedChangeFact],
     operation_facts: &[FactRef],
 ) -> (Vec<FactRef>, bool) {
     let mut refs = Vec::new();
@@ -1069,10 +1099,8 @@ fn gather_evidence_refs(
     {
         push(fact);
     }
-    if let Some(changes) = summary.reported_changes.known() {
-        for change in &changes.records {
-            push(&change.fact);
-        }
+    for change in reported_changes {
+        push(&change.fact);
     }
     if let Some(verification) = summary.verification.known() {
         for check in &verification.checks {

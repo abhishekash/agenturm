@@ -102,6 +102,33 @@ fn with_source(mut row: Observation, source: &str) -> Observation {
     row
 }
 
+fn with_scope(
+    mut row: Observation,
+    turn_id: &str,
+    worker_id: &str,
+    operation_id: &str,
+) -> Observation {
+    row.identity.turn_id = Some(turn_id.into());
+    row.identity.worker_id = Some(worker_id.into());
+    row.identity.operation_id = Some(operation_id.into());
+    row
+}
+
+fn lifecycle(event_id: &str, at: u64, state: &str, turn_id: &str, worker_id: &str) -> Observation {
+    let mut row = observation(
+        event_id,
+        0,
+        at,
+        ObservationKind::Lifecycle {
+            state: state.into(),
+            reason_code: None,
+        },
+    );
+    row.identity.turn_id = Some(turn_id.into());
+    row.identity.worker_id = Some(worker_id.into());
+    row
+}
+
 fn refs(rows: &[Observation]) -> Vec<&Observation> {
     rows.iter().collect()
 }
@@ -1139,4 +1166,430 @@ fn v2_e03_edit() {
         edit_changes.records[0].evidence,
         ChangeEvidence::VerifiedMutation
     );
+}
+
+#[test]
+fn v2_e03_scope_pinned_reported_changes() {
+    let mut pinned = session_record();
+    pinned.turn_id = Some("turn-1".into());
+    pinned.worker_id = Some("worker-a".into());
+    let rows = vec![
+        with_scope(
+            observation(
+                "selected-edit",
+                0,
+                10,
+                ObservationKind::FileEdit(FileEdit {
+                    added: 2,
+                    updated: 1,
+                    ..FileEdit::default()
+                }),
+            ),
+            "turn-1",
+            "worker-a",
+            "edit-selected",
+        ),
+        with_scope(
+            observation(
+                "selected-target",
+                0,
+                11,
+                ObservationKind::FileChange(FileChange {
+                    files: 3,
+                    digest: "a".repeat(64),
+                }),
+            ),
+            "turn-1",
+            "worker-a",
+            "target-selected",
+        ),
+        tool(
+            "selected-file-start",
+            0,
+            12,
+            "file",
+            "started",
+            "turn-1",
+            "worker-a",
+            "file-selected",
+        ),
+        tool(
+            "selected-file-finish",
+            0,
+            13,
+            "file",
+            "succeeded",
+            "turn-1",
+            "worker-a",
+            "file-selected",
+        ),
+        with_scope(
+            observation(
+                "outside-edit",
+                0,
+                20,
+                ObservationKind::FileEdit(FileEdit {
+                    added: 9,
+                    updated: 8,
+                    deleted: 7,
+                    moved: 6,
+                }),
+            ),
+            "turn-2",
+            "worker-b",
+            "edit-outside",
+        ),
+        with_scope(
+            observation(
+                "outside-target",
+                0,
+                21,
+                ObservationKind::FileChange(FileChange {
+                    files: 7,
+                    digest: "b".repeat(64),
+                }),
+            ),
+            "turn-2",
+            "worker-b",
+            "target-outside",
+        ),
+        tool(
+            "outside-file-start",
+            0,
+            22,
+            "file",
+            "started",
+            "turn-2",
+            "worker-b",
+            "file-outside",
+        ),
+        tool(
+            "outside-file-finish",
+            0,
+            23,
+            "file",
+            "succeeded",
+            "turn-2",
+            "worker-b",
+            "file-outside",
+        ),
+    ];
+    let evidence = refs(&rows);
+    let summary = project_session_summary(&pinned, &evidence, None, false);
+    let SummaryValue::Known(changes) = &summary.reported_changes else {
+        panic!("pinned turn file changes are summarized");
+    };
+    assert_eq!(changes.records_total, SummaryValue::Known(4));
+    assert_eq!(changes.added, SummaryValue::Known(2));
+    assert_eq!(changes.updated, SummaryValue::Known(1));
+    assert_eq!(changes.deleted, SummaryValue::Known(0));
+    assert_eq!(changes.moved, SummaryValue::Known(0));
+    assert_eq!(changes.reported_targets, SummaryValue::Known(3));
+    assert_eq!(changes.records.len(), 4);
+    for record in &changes.records {
+        assert_eq!(record.fact.turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(record.fact.worker_id.as_deref(), Some("worker-a"));
+        assert!(
+            record.fact.event_id.starts_with("selected-"),
+            "out-of-scope change record leaked: {}",
+            record.fact.event_id
+        );
+    }
+    assert!(changes.records.iter().any(|record| {
+        record.evidence == ChangeEvidence::ReportedEdit && record.fact.event_id == "selected-edit"
+    }));
+    assert!(changes.records.iter().any(|record| {
+        record.evidence == ChangeEvidence::ReportedTarget
+            && record.fact.event_id == "selected-target"
+    }));
+    assert_eq!(
+        changes
+            .records
+            .iter()
+            .filter(|record| record.evidence == ChangeEvidence::AttemptedFileOperation)
+            .count(),
+        2
+    );
+    let contains = |event_id: &str| {
+        summary
+            .evidence_refs
+            .iter()
+            .any(|fact| fact.event_id == event_id)
+    };
+    for event_id in [
+        "selected-edit",
+        "selected-target",
+        "selected-file-start",
+        "selected-file-finish",
+    ] {
+        assert!(contains(event_id), "missing selected evidence {event_id}");
+    }
+    for event_id in [
+        "outside-edit",
+        "outside-target",
+        "outside-file-start",
+        "outside-file-finish",
+    ] {
+        assert!(
+            !contains(event_id),
+            "out-of-scope evidence leaked into refs: {event_id}"
+        );
+    }
+    assert!(!summary.evidence_refs.is_empty());
+    for fact in &summary.evidence_refs {
+        assert_eq!(fact.turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(fact.worker_id.as_deref(), Some("worker-a"));
+    }
+
+    // Positive control: selecting the other pinned scope summarizes its
+    // changes and evidence instead, proving the filter is scope-driven.
+    let mut pinned_other = pinned.clone();
+    pinned_other.turn_id = Some("turn-2".into());
+    pinned_other.worker_id = Some("worker-b".into());
+    let other = project_session_summary(&pinned_other, &evidence, None, false);
+    let SummaryValue::Known(other_changes) = &other.reported_changes else {
+        panic!("other pinned scope changes are summarized");
+    };
+    assert_eq!(other_changes.records_total, SummaryValue::Known(4));
+    assert_eq!(other_changes.added, SummaryValue::Known(9));
+    assert_eq!(other_changes.updated, SummaryValue::Known(8));
+    assert_eq!(other_changes.deleted, SummaryValue::Known(7));
+    assert_eq!(other_changes.moved, SummaryValue::Known(6));
+    assert_eq!(other_changes.reported_targets, SummaryValue::Known(7));
+    assert_eq!(other_changes.records.len(), 4);
+    for record in &other_changes.records {
+        assert_eq!(record.fact.turn_id.as_deref(), Some("turn-2"));
+        assert_eq!(record.fact.worker_id.as_deref(), Some("worker-b"));
+        assert!(record.fact.event_id.starts_with("outside-"));
+    }
+    assert!(
+        other
+            .evidence_refs
+            .iter()
+            .any(|fact| fact.event_id == "outside-edit")
+    );
+    assert!(
+        other
+            .evidence_refs
+            .iter()
+            .all(|fact| fact.event_id != "selected-edit")
+    );
+    for fact in &other.evidence_refs {
+        assert_eq!(fact.turn_id.as_deref(), Some("turn-2"));
+        assert_eq!(fact.worker_id.as_deref(), Some("worker-b"));
+    }
+}
+
+#[test]
+fn v2_e03_scope_parallel_worker_reported_changes() {
+    let mut parallel = session_record();
+    parallel.worker_id = None;
+    parallel.turn_id = Some(TURN.into());
+    let rows = vec![
+        lifecycle("worker-a-start", 10, "running", TURN, "worker-a"),
+        lifecycle("worker-b-start", 11, "running", TURN, "worker-b"),
+        with_scope(
+            observation(
+                "worker-a-edit",
+                0,
+                12,
+                ObservationKind::FileEdit(FileEdit {
+                    added: 4,
+                    updated: 3,
+                    deleted: 2,
+                    moved: 1,
+                }),
+            ),
+            TURN,
+            "worker-a",
+            "edit-a",
+        ),
+        with_scope(
+            observation(
+                "worker-a-target",
+                0,
+                13,
+                ObservationKind::FileChange(FileChange {
+                    files: 5,
+                    digest: "a".repeat(64),
+                }),
+            ),
+            TURN,
+            "worker-a",
+            "target-a",
+        ),
+        tool(
+            "worker-a-file-start",
+            0,
+            14,
+            "file",
+            "started",
+            TURN,
+            "worker-a",
+            "file-a",
+        ),
+        tool(
+            "worker-a-file-finish",
+            0,
+            15,
+            "file",
+            "succeeded",
+            TURN,
+            "worker-a",
+            "file-a",
+        ),
+        with_scope(
+            observation(
+                "worker-b-edit",
+                0,
+                20,
+                ObservationKind::FileEdit(FileEdit {
+                    added: 1,
+                    updated: 1,
+                    ..FileEdit::default()
+                }),
+            ),
+            TURN,
+            "worker-b",
+            "edit-b",
+        ),
+        with_scope(
+            observation(
+                "worker-b-target",
+                0,
+                21,
+                ObservationKind::FileChange(FileChange {
+                    files: 2,
+                    digest: "b".repeat(64),
+                }),
+            ),
+            TURN,
+            "worker-b",
+            "target-b",
+        ),
+        tool(
+            "worker-b-file-start",
+            0,
+            22,
+            "file",
+            "started",
+            TURN,
+            "worker-b",
+            "file-b",
+        ),
+        tool(
+            "worker-b-file-finish",
+            0,
+            23,
+            "file",
+            "succeeded",
+            TURN,
+            "worker-b",
+            "file-b",
+        ),
+        lifecycle("zz-worker-a-end", 30, "completed", TURN, "worker-a"),
+        lifecycle("aa-worker-b-end", 30, "failed", TURN, "worker-b"),
+    ];
+    let evidence = refs(&rows);
+    // With no pinned worker, deterministic exact-key selection chooses
+    // worker-b; worker-a file evidence must not leak into its summary.
+    let summary = project_session_summary(&parallel, &evidence, None, false);
+    let SummaryValue::Known(changes) = &summary.reported_changes else {
+        panic!("selected parallel worker file changes are summarized");
+    };
+    assert_eq!(changes.records_total, SummaryValue::Known(4));
+    assert_eq!(changes.added, SummaryValue::Known(1));
+    assert_eq!(changes.updated, SummaryValue::Known(1));
+    assert_eq!(changes.deleted, SummaryValue::Known(0));
+    assert_eq!(changes.moved, SummaryValue::Known(0));
+    assert_eq!(changes.reported_targets, SummaryValue::Known(2));
+    assert_eq!(changes.records.len(), 4);
+    for record in &changes.records {
+        assert_eq!(record.fact.worker_id.as_deref(), Some("worker-b"));
+        assert_eq!(record.fact.turn_id.as_deref(), Some(TURN));
+        assert!(
+            record.fact.event_id.starts_with("worker-b-"),
+            "out-of-scope worker change record leaked: {}",
+            record.fact.event_id
+        );
+    }
+    assert!(changes.records.iter().any(|record| {
+        record.evidence == ChangeEvidence::ReportedEdit && record.fact.event_id == "worker-b-edit"
+    }));
+    assert!(changes.records.iter().any(|record| {
+        record.evidence == ChangeEvidence::ReportedTarget
+            && record.fact.event_id == "worker-b-target"
+    }));
+    assert_eq!(
+        changes
+            .records
+            .iter()
+            .filter(|record| record.evidence == ChangeEvidence::AttemptedFileOperation)
+            .count(),
+        2
+    );
+    let contains = |event_id: &str| {
+        summary
+            .evidence_refs
+            .iter()
+            .any(|fact| fact.event_id == event_id)
+    };
+    for event_id in [
+        "worker-b-edit",
+        "worker-b-target",
+        "worker-b-file-start",
+        "worker-b-file-finish",
+    ] {
+        assert!(contains(event_id), "missing selected evidence {event_id}");
+    }
+    for event_id in [
+        "worker-a-edit",
+        "worker-a-target",
+        "worker-a-file-start",
+        "worker-a-file-finish",
+    ] {
+        assert!(
+            !contains(event_id),
+            "out-of-scope worker evidence leaked into refs: {event_id}"
+        );
+    }
+    assert!(!summary.evidence_refs.is_empty());
+    for fact in &summary.evidence_refs {
+        assert_eq!(fact.worker_id.as_deref(), Some("worker-b"));
+        assert_eq!(fact.turn_id.as_deref(), Some(TURN));
+    }
+
+    // Positive control: pinning worker-a selects its file evidence instead.
+    let mut pinned_a = parallel.clone();
+    pinned_a.worker_id = Some("worker-a".into());
+    let worker_a = project_session_summary(&pinned_a, &evidence, None, false);
+    let SummaryValue::Known(changes) = &worker_a.reported_changes else {
+        panic!("pinned worker-a file changes are summarized");
+    };
+    assert_eq!(changes.records_total, SummaryValue::Known(4));
+    assert_eq!(changes.added, SummaryValue::Known(4));
+    assert_eq!(changes.updated, SummaryValue::Known(3));
+    assert_eq!(changes.deleted, SummaryValue::Known(2));
+    assert_eq!(changes.moved, SummaryValue::Known(1));
+    assert_eq!(changes.reported_targets, SummaryValue::Known(5));
+    assert_eq!(changes.records.len(), 4);
+    for record in &changes.records {
+        assert_eq!(record.fact.worker_id.as_deref(), Some("worker-a"));
+        assert!(record.fact.event_id.starts_with("worker-a-"));
+    }
+    assert!(
+        worker_a
+            .evidence_refs
+            .iter()
+            .any(|fact| fact.event_id == "worker-a-edit")
+    );
+    assert!(
+        worker_a
+            .evidence_refs
+            .iter()
+            .all(|fact| fact.event_id != "worker-b-edit")
+    );
+    for fact in &worker_a.evidence_refs {
+        assert_eq!(fact.worker_id.as_deref(), Some("worker-a"));
+    }
 }
