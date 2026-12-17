@@ -1,0 +1,79 @@
+name: D-028 macOS native terminal qualification
+
+on:
+  push:
+    branches: [ci/d028-native-3e782dcd]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 50
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          [[ $(git diff --name-only 3e782dcd12947667d98c4b023fb03b7c465980f5 HEAD) == '.github/workflows/validate-d028-native.yml' ]]
+          git merge-base --is-ancestor 3e782dcd12947667d98c4b023fb03b7c465980f5 HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: Build runtime fixtures for terminal tests
+        run: |
+          CARGO_BUILD_JOBS=1 cargo build --locked \
+            --bin agenturm --bin agenturm-plugin-host \
+            --bin agenturm-pi-harness --bin agenturm-codex-harness \
+            --bin agenturm-claude-harness --bin agenturm-kiro-harness \
+            --bin agenturm-opencode-harness
+      - name: D-028 native terminal suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          export AGENTURM_RUNTIME_PLUGIN_HOST="$GITHUB_WORKSPACE/target/debug/agenturm-plugin-host"
+          export AGENTURM_RUNTIME_PI_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-pi-harness"
+          export AGENTURM_RUNTIME_CODEX_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-codex-harness"
+          export AGENTURM_RUNTIME_CLAUDE_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-claude-harness"
+          export AGENTURM_RUNTIME_KIRO_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-kiro-harness"
+          export AGENTURM_RUNTIME_OPENCODE_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-opencode-harness"
+          run_suite() {
+            local label=$1
+            shift
+            local log="$RUNNER_TEMP/$label.log"
+            if ! CARGO_BUILD_JOBS=1 cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            tail -n 12 "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          run_suite d028-ui-lib -p agenturm-ui --lib
+          run_suite d028-new-window -p agenturm-app --test new_window
+          run_suite d028-attention -p agenturm-app --test attention
+          log="$RUNNER_TEMP/d028-terminal-workflows.log"
+          if ! CARGO_BUILD_JOBS=1 cargo test --locked -p agenturm-app --test macos_terminal_workflows -- --test-threads=1 > "$log" 2>&1; then
+            cat "$log"
+            exit 1
+          fi
+          cat "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          grep -q 'test external_signal_during_cockpit_restores_terminal_and_reaps_child ... ok' "$log"
+      - name: Record native terminal environment inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "launchctl managername: $(launchctl managername 2>&1 || true)"
+          if [[ -d /Applications/Utilities/Terminal.app ]]; then echo 'Terminal.app: present'; else echo 'Terminal.app: absent'; fi
+          if [[ -d /Applications/iTerm.app || -d "$HOME/Applications/iTerm.app" ]]; then echo 'iTerm.app: present'; else echo 'iTerm.app: absent'; fi
+          if [[ -n ${TMUX:-} ]]; then echo "tmux: $TMUX"; else echo "tmux: $(command -v tmux || echo absent)"; fi
+          echo 'Real Terminal.app/iTerm2 GUI checklist actions are documented in docs/usability/cockpit-macos-terminal-matrix.md; automated native PTY/headless/fake-launcher coverage ran above.'
