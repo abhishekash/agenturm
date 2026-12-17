@@ -522,15 +522,36 @@ impl<W: Write> Backend for CompactBackend<W> {
             // while readers drain the frame.
             order.sort_by_key(|&index| (std::cmp::Reverse(pending[index].y), pending[index].x));
         } else {
-            // Compact frames paint rows closest to the top or bottom edge
-            // first so header, footer and status rows update promptly on both
-            // prompt opens and returns, while each row keeps its cells in
-            // left-to-right order (keeping text runs contiguous in the output
-            // stream for terminal readers and tests).
-            order.sort_by_key(|&index| {
-                let y = pending[index].y;
-                let edge_distance = y.min(height.saturating_sub(1).saturating_sub(y));
-                (edge_distance, y, pending[index].x)
+            // Compact frames paint the top header band and bottom footer/
+            // status band first so prompt opens and returns surface their
+            // key rows promptly, then paint the remaining body bottom-up.
+            // Each row keeps its cells in left-to-right order so text runs
+            // stay contiguous in the output stream for terminal readers and
+            // tests.
+            order.sort_by(|&left, &right| {
+                let left_y = pending[left].y;
+                let right_y = pending[right].y;
+                let band = |y: u16| {
+                    if y < 4 {
+                        0
+                    } else if height.saturating_sub(4) <= y {
+                        1
+                    } else {
+                        2
+                    }
+                };
+                let left_band = band(left_y);
+                let right_band = band(right_y);
+                left_band
+                    .cmp(&right_band)
+                    .then_with(|| {
+                        if left_band == 2 {
+                            right_y.cmp(&left_y)
+                        } else {
+                            left_y.cmp(&right_y)
+                        }
+                    })
+                    .then_with(|| pending[left].x.cmp(&pending[right].x))
             });
         }
         let Self {
@@ -841,18 +862,18 @@ mod tests {
     }
 
     #[test]
-    fn edge_rows_are_painted_before_middle_rows() {
+    fn chrome_bands_are_painted_before_body_rows_bottom_up() {
         let mut backend = CompactBackend::<Vec<u8>>::new(Vec::new());
         backend.width.set(120);
-        backend.height.set(6);
+        backend.height.set(32);
         let style = Color::Reset;
         draw(
             &mut backend,
             &[
                 (0, 0, cell("a", style, style, Modifier::empty())),
-                (0, 1, cell("b", style, style, Modifier::empty())),
-                (0, 4, cell("c", style, style, Modifier::empty())),
-                (0, 5, cell("d", style, style, Modifier::empty())),
+                (0, 29, cell("b", style, style, Modifier::empty())),
+                (0, 7, cell("c", style, style, Modifier::empty())),
+                (0, 6, cell("d", style, style, Modifier::empty())),
             ],
         );
         let bytes = backend.into_writer();
@@ -867,7 +888,7 @@ mod tests {
         let c = index(b"c");
         let d = index(b"d");
         assert!(
-            a < d && d < b && b < c,
+            a < b && b < c && c < d,
             "{:?}",
             String::from_utf8_lossy(&bytes)
         );
