@@ -214,7 +214,11 @@ public final class LoopbackHTTPTransport: StatusTransport {
             var offset = 0
             while offset < raw.count {
                 if isCancelled() { throw HTTPTransportError.cancelled }
-                let written = send(fd, base.advanced(by: offset), raw.count - offset, 0)
+                #if os(macOS)
+                let written = Darwin.send(fd, base.advanced(by: offset), raw.count - offset, 0)
+                #else
+                let written = Glibc.send(fd, base.advanced(by: offset), raw.count - offset, 0)
+                #endif
                 if written > 0 {
                     offset += written
                     continue
