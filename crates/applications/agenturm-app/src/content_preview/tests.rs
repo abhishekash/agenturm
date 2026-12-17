@@ -21,15 +21,28 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "agenturm-default-prompts-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir(&root).unwrap();
+        use std::io::ErrorKind;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = loop {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+            let candidate = std::env::temp_dir().join(format!(
+                "agenturm-default-prompts-{}-{nonce}-{sequence}",
+                std::process::id()
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    break fs::canonicalize(&candidate)
+                        .expect("canonicalize default prompt fixture root");
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create default prompt fixture root: {error}"),
+            }
+        };
         let source_root = root.join("session.jsonl");
         fs::write(&source_root, "{\"type\":\"session\",\"id\":\"fixture\"}\n").unwrap();
         Self {

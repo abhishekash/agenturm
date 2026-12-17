@@ -907,14 +907,25 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
+        use std::io::ErrorKind;
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "agenturm-span-jsonl-import-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed),
-        ));
-        std::fs::create_dir(&root).unwrap();
-        Self(root)
+        loop {
+            let root = std::env::temp_dir().join(format!(
+                "agenturm-span-jsonl-import-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed),
+            ));
+            match std::fs::create_dir(&root) {
+                Ok(()) => {
+                    return Self(
+                        std::fs::canonicalize(&root)
+                            .expect("canonicalize span JSONL import scratch root"),
+                    );
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create span JSONL import scratch root: {error}"),
+            }
+        }
     }
 }
 

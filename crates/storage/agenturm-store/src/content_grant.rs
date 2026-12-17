@@ -740,7 +740,33 @@ impl Store {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::PathBuf;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn scratch(case: &str) -> PathBuf {
+        use std::io::ErrorKind;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+            let directory = std::env::temp_dir().join(format!(
+                "agenturm-{case}-{}-{nonce}-{sequence}",
+                std::process::id()
+            ));
+            match fs::create_dir(&directory) {
+                Ok(()) => {
+                    return fs::canonicalize(&directory)
+                        .expect("canonicalize content grant test scratch root");
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create content grant test scratch root: {error}"),
+            }
+        }
+    }
 
     #[test]
     fn worker_prompt_candidates_exclude_siblings_and_root_messages() {
@@ -748,15 +774,7 @@ mod tests {
             Observation, ObservationIdentity, ObservationKind, ObservationStore,
         };
 
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "agenturm-worker-prompt-candidates-{}-{unique}",
-            std::process::id()
-        ));
-        fs::create_dir(&directory).unwrap();
+        let directory = scratch("worker-prompt-candidates");
         let db = directory.join("history.sqlite");
         let mut store = Store::open(&db).unwrap();
         let source = ExtensionId::parse("harness.codex").unwrap();
@@ -841,15 +859,7 @@ mod tests {
         use agenturm_kernel::{
             Observation, ObservationIdentity, ObservationKind, ObservationStore,
         };
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "agenturm-command-only-{}-{unique}",
-            std::process::id()
-        ));
-        fs::create_dir(&directory).unwrap();
+        let directory = scratch("command-only");
         let db = directory.join("history.sqlite");
         let mut store = Store::open(&db).unwrap();
         let source = ExtensionId::parse("harness.codex").unwrap();
@@ -954,15 +964,7 @@ mod tests {
 
     #[test]
     fn content_delivery_serializes_same_process_revocation() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "agenturm-content-fence-{}-{unique}",
-            std::process::id()
-        ));
-        fs::create_dir(&directory).unwrap();
+        let directory = scratch("content-fence");
         let db = directory.join("history.sqlite");
         let mut authorizer = Store::open(&db).unwrap();
         let mut revoker = Store::open(&db).unwrap();

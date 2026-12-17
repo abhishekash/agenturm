@@ -2780,11 +2780,43 @@ pub use reveal_operation_fenced as reveal_operation;
 mod codex_guardian_tests {
     use super::*;
     use std::fs::OpenOptions;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            use std::io::ErrorKind;
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let candidate = std::env::temp_dir().join(format!(
+                    "agenturm-guardian-proof-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed),
+                ));
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => {
+                        return Self(
+                            std::fs::canonicalize(&candidate)
+                                .expect("canonicalize guardian proof scratch root"),
+                        );
+                    }
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("create guardian proof scratch root: {error}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn exact_open_inode_and_checkpoint_cannot_authorize_guardian_content() {
-        static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+        let scratch = Scratch::new();
         let large_header = format!(
             r#"{{"id":"same-thread","source":"cli","base_instructions":"{}"}}"#,
             "x".repeat(20 * 1024)
@@ -2793,7 +2825,7 @@ mod codex_guardian_tests {
             r#"{{"id":"same-thread","source":"cli","base_instructions":"{}"}}"#,
             "x".repeat(MAX_HEADER)
         );
-        for (payload, permitted_worker) in [
+        for (index, (payload, permitted_worker)) in [
             (large_header.as_str(), Some(None)),
             (oversized_header.as_str(), None),
             (r#"{"id":"same-thread","source":"cli"}"#, Some(None)),
@@ -2813,15 +2845,14 @@ mod codex_guardian_tests {
                 r#"{"id":"same-thread","thread_source":"guardian_review","thread_source":"cli"}"#,
                 None,
             ),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let header = format!("{{\"type\":\"session_meta\",\"payload\":{payload}}}\n");
             let bytes =
                 format!("{header}{{\"type\":\"event_msg\",\"payload\":\"private fixture\"}}\n");
-            let path = std::env::temp_dir().join(format!(
-                "agenturm-guardian-proof-{}-{}.jsonl",
-                std::process::id(),
-                NEXT_FILE.fetch_add(1, Ordering::Relaxed),
-            ));
+            let path = scratch.0.join(format!("guardian-proof-{index}.jsonl"));
             let mut writer = OpenOptions::new()
                 .write(true)
                 .create_new(true)
