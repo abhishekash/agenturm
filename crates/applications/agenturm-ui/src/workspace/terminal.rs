@@ -536,8 +536,10 @@ impl<W: Write> Backend for CompactBackend<W> {
             > usize::from(width).saturating_mul(usize::from(height));
         let mut order: Vec<usize> = (0..pending.len()).collect();
         if full_frame {
-            // Large full-screen repaints stay in natural top-down row order.
-            order.sort_by_key(|&index| (pending[index].y, pending[index].x));
+            // Large full-screen repaints stay bottom-up so a fresh roster's
+            // selected row and summary are written in the final PTY chunk
+            // while readers drain the frame.
+            order.sort_by_key(|&index| (std::cmp::Reverse(pending[index].y), pending[index].x));
         } else {
             // Compact frames paint rows closest to the top or bottom edge
             // first so header, footer and status rows update promptly on both
