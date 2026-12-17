@@ -15,7 +15,7 @@ use agenturm_kernel::operation_lifecycle::{OperationKey, reduce_operations};
 use agenturm_kernel::turn_lifecycle::{
     TurnKey, TurnTransition, TurnTransitionKind, reduce_turn_lifecycles,
 };
-use agenturm_kernel::work_summary::{ActionResult, ChangeEvidence, FactRef};
+use agenturm_kernel::work_summary::{ChangeEvidence, FactRef};
 use agenturm_kernel::{
     MetricRow, Observation, ObservationKind, ObservationPosition, ReadSnapshot, is_lifecycle_state,
 };
@@ -43,6 +43,13 @@ type StandaloneKey<'a> = (
     &'a str,
     String,
 );
+
+struct ActionCandidate<'a> {
+    rows: Vec<&'a Observation>,
+    operation_key: Option<OperationKey>,
+    from_invocation: bool,
+    merged: bool,
+}
 
 /// Project one exact session page. `worker_id = None` on the session means
 /// its retained page already scopes the evidence; entries keep their own
@@ -140,8 +147,11 @@ fn project(
 
     // E03 shared operation reducer: confirmed start/result cycles display once,
     // unbound results stay standalone, and reported changes are never promoted
-    // to verified mutations. Generic file-tool rows stay in the operation path.
+    // to verified mutations. Typed enriched facts (Check, PullRequestRaised,
+    // FileEdit/FileChange) co-occurring with a generic Tool row for one exact
+    // native occurrence enrich that action instead of adding a duplicate row.
     let operations = reduce_operations(&evidence_refs, Some(snapshot_id));
+    let mut candidates: Vec<ActionCandidate<'_>> = Vec::new();
     for invocation in &operations.invocations {
         let invocation_rows: Vec<&Observation> = invocation
             .facts
@@ -151,15 +161,12 @@ fn project(
         if invocation_rows.is_empty() {
             continue;
         }
-        if let Some(mut entry) = entry_from_segment(&invocation_rows, snapshot_id) {
-            entry.result = map_action_result(invocation.outcome);
-            entries.push(entry);
-        }
-        for fact in &invocation.facts {
-            if let Some(row) = lookup_fact(&rows, fact) {
-                consumed.insert(row_key(row));
-            }
-        }
+        candidates.push(ActionCandidate {
+            rows: invocation_rows,
+            operation_key: Some(invocation.key.clone()),
+            from_invocation: true,
+            merged: false,
+        });
     }
     let mut unbound_groups: BTreeMap<(OperationKey, String), Vec<&Observation>> = BTreeMap::new();
     let mut unbound_standalone: Vec<&Observation> = Vec::new();
@@ -167,10 +174,6 @@ fn project(
         let Some(row) = lookup_fact(&rows, &unbound.fact) else {
             continue;
         };
-        consumed.insert(row_key(row));
-        if duplicate_generic_tool(row, &rows) {
-            continue;
-        }
         match &unbound.key {
             // Exact identity plus kind only: result facts of one unbound
             // operation occurrence stay together; missing identity never
@@ -182,30 +185,116 @@ fn project(
             None => unbound_standalone.push(row),
         }
     }
-    for mut group in unbound_groups.into_values() {
+    for ((key, _kind), mut group) in unbound_groups {
         group.sort_unstable_by_key(|&row| observation_order(row));
-        if let Some(entry) = entry_from_segment(&group, snapshot_id) {
-            entries.push(entry);
-        }
+        candidates.push(ActionCandidate {
+            rows: group,
+            operation_key: Some(key),
+            from_invocation: false,
+            merged: false,
+        });
     }
     for row in unbound_standalone {
-        if let Some(entry) = entry_from_segment(&[row], snapshot_id) {
-            entries.push(entry);
-        }
+        candidates.push(ActionCandidate {
+            rows: vec![row],
+            operation_key: None,
+            from_invocation: false,
+            merged: false,
+        });
     }
+
+    let mut typed_enriched: Vec<&Observation> = Vec::new();
     for change in &operations.reported_changes {
-        if !matches!(
+        if matches!(
             change.evidence,
             ChangeEvidence::ReportedEdit | ChangeEvidence::ReportedTarget
+        ) && let Some(row) = lookup_fact(&rows, &change.fact)
+        {
+            typed_enriched.push(row);
+        }
+    }
+    for &row in &rows {
+        if matches!(
+            row.kind,
+            ObservationKind::Check { .. } | ObservationKind::PullRequestRaised { .. }
         ) {
+            typed_enriched.push(row);
+        }
+    }
+    for typed in typed_enriched {
+        let best = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| !candidate.merged)
+            .filter_map(|(index, candidate)| {
+                generic_match_score(&candidate.rows, typed).map(|score| (score, index))
+            })
+            .max_by_key(|&(score, index)| (score, index));
+        if let Some((_, index)) = best {
+            candidates[index].rows.push(typed);
+        }
+    }
+
+    // A later generic tool result with the same exact operation identity (for
+    // example a tool-result kind transition) still belongs to the one typed
+    // edit action when that edit candidate has no result yet.
+    let mut edit_candidates_by_key: BTreeMap<OperationKey, Vec<usize>> = BTreeMap::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        if candidate.merged {
             continue;
         }
-        let Some(row) = lookup_fact(&rows, &change.fact) else {
+        if candidate.rows.iter().any(|row| {
+            matches!(
+                row.kind,
+                ObservationKind::FileEdit(_) | ObservationKind::FileChange(_)
+            )
+        }) && let Some(key) = &candidate.operation_key
+        {
+            edit_candidates_by_key
+                .entry(key.clone())
+                .or_default()
+                .push(index);
+        }
+    }
+    for (key, indices) in edit_candidates_by_key {
+        let [target] = indices.as_slice() else {
             continue;
         };
-        consumed.insert(row_key(row));
-        if let Some(entry) = entry_from_segment(&[row], snapshot_id) {
+        let target = *target;
+        if has_terminal_result(&candidates[target].rows) {
+            continue;
+        }
+        for index in 0..candidates.len() {
+            if index == target || candidates[index].merged || candidates[index].from_invocation {
+                continue;
+            }
+            if candidates[index].operation_key.as_ref() != Some(&key) {
+                continue;
+            }
+            if !candidates[index]
+                .rows
+                .iter()
+                .all(|row| matches!(row.kind, ObservationKind::Tool { .. }) && !is_started(row))
+            {
+                continue;
+            }
+            let source_rows = std::mem::take(&mut candidates[index].rows);
+            candidates[index].merged = true;
+            candidates[target].rows.extend(source_rows);
+        }
+    }
+
+    for candidate in &candidates {
+        if candidate.merged {
+            continue;
+        }
+        let mut candidate_rows = candidate.rows.clone();
+        candidate_rows.sort_unstable_by_key(|&row| observation_order(row));
+        if let Some(entry) = entry_from_segment(&candidate_rows, snapshot_id) {
             entries.push(entry);
+        }
+        for row in candidate_rows {
+            consumed.insert(row_key(row));
         }
     }
 
@@ -219,6 +308,11 @@ fn project(
             continue;
         }
         match &row.kind {
+            // An unconfirmed turnless running row is progress, never a
+            // confirmed start — on complete and truncated pages alike.
+            ObservationKind::Lifecycle { state, .. } if state == "running" => {
+                entries.push(entry_from_progress(row, snapshot_id));
+            }
             ObservationKind::Lifecycle { .. }
             | ObservationKind::Tool { .. }
             | ObservationKind::McpCall { .. }
@@ -353,34 +447,101 @@ fn lookup_fact<'a>(rows: &[&'a Observation], fact: &FactRef) -> Option<&'a Obser
     })
 }
 
-/// One native occurrence can emit a generic Tool fact and a typed enriched
-/// fact with the same exact identity, timestamp and result. Keep the typed
-/// entry and drop only the generic duplicate; starts stay retained.
-fn duplicate_generic_tool(row: &Observation, rows: &[&Observation]) -> bool {
-    if !matches!(row.kind, ObservationKind::Tool { .. }) || is_started(row) {
-        return false;
-    }
-    let Some(generic) = result_of(row) else {
+/// Exact occurrence identity shared by generic Tool and typed enriched facts
+/// emitted for one native action: source, session, worker, turn, operation and
+/// timestamp all match, with usable session and operation identities.
+fn same_occurrence_identity_time(left: &Observation, right: &Observation) -> bool {
+    let Some(session) = left
+        .identity
+        .session_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+    else {
         return false;
     };
-    rows.iter().copied().any(|other| {
-        !std::ptr::eq(other, row)
-            && other.observed_at_unix_ns == row.observed_at_unix_ns
-            && other.harness_id == row.harness_id
-            && other.identity.session_id == row.identity.session_id
-            && other.identity.worker_id == row.identity.worker_id
-            && other.identity.turn_id == row.identity.turn_id
-            && other.identity.operation_id == row.identity.operation_id
-            && match &other.kind {
-                ObservationKind::McpCall { result, .. } | ObservationKind::Check { result, .. } => {
-                    result.as_str() == generic.as_str()
+    let Some(operation) = left
+        .identity
+        .operation_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+    else {
+        return false;
+    };
+    left.harness_id == right.harness_id
+        && left.identity.scope == right.identity.scope
+        && right.identity.session_id.as_deref() == Some(session)
+        && left.identity.worker_id == right.identity.worker_id
+        && left.identity.turn_id == right.identity.turn_id
+        && right.identity.operation_id.as_deref() == Some(operation)
+        && left.observed_at_unix_ns == right.observed_at_unix_ns
+}
+
+fn same_outcome_class(left: WorkLogResult, right: WorkLogResult) -> bool {
+    let class = |result| match result {
+        WorkLogResult::Succeeded | WorkLogResult::Passed | WorkLogResult::Completed => 0_u8,
+        WorkLogResult::Failed => 1,
+        WorkLogResult::Interrupted => 2,
+        WorkLogResult::Denied => 3,
+        WorkLogResult::Started => 4,
+        WorkLogResult::Recorded => 5,
+        WorkLogResult::Unknown => 6,
+    };
+    class(left) == class(right)
+}
+
+/// Map generic Tool and typed result strings through the shared vocabulary so
+/// e.g. a generic shell `succeeded` and a typed Check `passed` are one outcome.
+fn same_mapped_result(generic_raw: &str, typed_raw: &str, typed_is_check: bool) -> bool {
+    same_outcome_class(
+        map_result(generic_raw, false),
+        map_result(typed_raw, typed_is_check),
+    )
+}
+
+/// Return a confidence score when a typed enriched fact co-occurs with a
+/// generic Tool row of the same exact native occurrence.
+fn generic_match_score(rows: &[&Observation], typed: &Observation) -> Option<u8> {
+    let mut best: Option<u8> = None;
+    for &row in rows {
+        let ObservationKind::Tool { category, result } = &row.kind else {
+            continue;
+        };
+        if !same_occurrence_identity_time(row, typed) {
+            continue;
+        }
+        let started = result == "started" || result == "running";
+        let score =
+            match &typed.kind {
+                ObservationKind::Check {
+                    result: typed_result,
+                    ..
+                } => {
+                    if started || !same_mapped_result(result, typed_result, true) {
+                        continue;
+                    }
+                    3
+                }
+                ObservationKind::PullRequestRaised { .. } => {
+                    if started
+                        || !same_outcome_class(map_result(result, false), WorkLogResult::Succeeded)
+                    {
+                        continue;
+                    }
+                    3
                 }
                 ObservationKind::FileEdit(_) | ObservationKind::FileChange(_) => {
-                    generic == "succeeded"
+                    if category == "file" { 3 } else { 1 }
                 }
-                _ => false,
-            }
-    })
+                _ => continue,
+            };
+        best = Some(best.map_or(score, |existing| existing.max(score)));
+    }
+    best
+}
+
+fn has_terminal_result(rows: &[&Observation]) -> bool {
+    rows.iter()
+        .any(|&row| result_of(row).is_some_and(|raw| raw != "started"))
 }
 
 /// Semantic identity for grouping repeated identical declarations that share
@@ -510,36 +671,11 @@ fn map_result(raw: &str, is_check: bool) -> WorkLogResult {
     }
 }
 
-fn map_action_result(result: ActionResult) -> WorkLogResult {
-    match result {
-        ActionResult::Started => WorkLogResult::Started,
-        ActionResult::Succeeded => WorkLogResult::Succeeded,
-        ActionResult::Passed => WorkLogResult::Passed,
-        ActionResult::Failed => WorkLogResult::Failed,
-        ActionResult::Interrupted => WorkLogResult::Interrupted,
-        ActionResult::Completed => WorkLogResult::Completed,
-        ActionResult::Recorded => WorkLogResult::Recorded,
-        ActionResult::Denied => WorkLogResult::Denied,
-        ActionResult::Unknown => WorkLogResult::Unknown,
-    }
-}
-
-/// Drop a generic Tool fact when a typed fact from the same native
-/// occurrence (same timestamp and result) already carries the operation:
-/// one occurrence, one enriched entry.
+/// Drop a generic Tool result when a typed fact with explicit result from the
+/// same native occurrence (same timestamp and mapped outcome) already carries
+/// the operation. Edits and pull requests keep the generic row because the
+/// typed fact has no result field of its own and must not lose it.
 fn dedup_occurrence<'a>(rows: &[&'a Observation]) -> Vec<&'a Observation> {
-    let typed: Vec<(u64, String)> = rows
-        .iter()
-        .filter_map(|row| match &row.kind {
-            ObservationKind::McpCall { result, .. } | ObservationKind::Check { result, .. } => {
-                Some((row.observed_at_unix_ns, result.clone()))
-            }
-            ObservationKind::FileEdit(_) | ObservationKind::FileChange(_) => {
-                Some((row.observed_at_unix_ns, "succeeded".to_owned()))
-            }
-            _ => None,
-        })
-        .collect();
     rows.iter()
         .copied()
         .filter(|row| {
@@ -550,9 +686,21 @@ fn dedup_occurrence<'a>(rows: &[&'a Observation]) -> Vec<&'a Observation> {
             if is_started(row) {
                 return true;
             }
-            let generic = result_of(row);
-            !typed.iter().any(|(at, result)| {
-                *at == row.observed_at_unix_ns && generic.as_ref() == Some(result)
+            let Some(generic) = result_of(row) else {
+                return true;
+            };
+            !rows.iter().any(|other| {
+                !std::ptr::eq(*other, *row)
+                    && other.observed_at_unix_ns == row.observed_at_unix_ns
+                    && match &other.kind {
+                        ObservationKind::McpCall { result, .. } => {
+                            same_mapped_result(&generic, result, false)
+                        }
+                        ObservationKind::Check { result, .. } => {
+                            same_mapped_result(&generic, result, true)
+                        }
+                        _ => false,
+                    }
             })
         })
         .collect()
@@ -577,6 +725,10 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
             ObservationKind::FileEdit(_) | ObservationKind::FileChange(_)
         )
     });
+    let pull_request = rows
+        .iter()
+        .copied()
+        .find(|row| matches!(row.kind, ObservationKind::PullRequestRaised { .. }));
     let tool = rows
         .iter()
         .copied()
@@ -594,27 +746,27 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
     let mut edit_counts = None;
     let mut result_reason = None;
 
-    // The terminal row decides the result; a segment with only a start
-    // stays Started and is never upgraded to success.
+    // A typed Check owns the check result vocabulary. Otherwise the terminal
+    // result row decides; a merged edit/PR without a result keeps Started when
+    // a generic tool started and Recorded for reported-only evidence.
     let terminal = rows
         .iter()
         .rev()
         .copied()
         .find(|row| result_of(row).is_some_and(|raw| raw != "started"));
-    if let Some(row) = terminal {
-        result = map_result(
-            &result_of(row).expect("terminal row has a result"),
-            check.is_some() && matches!(row.kind, ObservationKind::Check { .. }),
-        );
+    if let Some(row) = check {
+        let raw = result_of(row).expect("check row has a result");
+        result = map_result(&raw, true);
+    } else if let Some(row) = terminal {
+        result = map_result(&result_of(row).expect("terminal row has a result"), false);
+    } else if edit.is_some() || pull_request.is_some() {
+        result = if rows.iter().any(|row| is_started(row)) {
+            WorkLogResult::Started
+        } else {
+            WorkLogResult::Recorded
+        };
     } else if rows.iter().any(|row| is_started(row)) {
         result = WorkLogResult::Started;
-    }
-    if matches!(
-        first.kind,
-        ObservationKind::FileEdit(_) | ObservationKind::FileChange(_)
-    ) && terminal.is_none()
-    {
-        result = WorkLogResult::Recorded;
     }
 
     if let Some(row) = mcp {
@@ -669,6 +821,11 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
                 );
             }
             _ => unreachable!("edit rows are FileEdit or FileChange"),
+        }
+    } else if let Some(row) = pull_request {
+        action = WorkLogAction::PullRequest;
+        if let ObservationKind::PullRequestRaised { repository, number } = &row.kind {
+            label = format!("Opened PR {repository}#{number}");
         }
     } else if let Some(row) = tool {
         if let ObservationKind::Tool { category, .. } = &row.kind {
@@ -1528,12 +1685,19 @@ mod tests {
         );
 
         // Negative control: turnless running rows are never grouped into a
-        // confirmed turn or silently dropped.
+        // confirmed turn, never claim a start, and are not silently dropped.
         let turnless = vec![
             lifecycle_row(10, "running", None, None, None),
             lifecycle_row(11, "running", None, None, None),
         ];
-        assert_eq!(page(&turnless).entries.len(), 2);
+        let turnless_page = page(&turnless);
+        assert_eq!(turnless_page.entries.len(), 2);
+        for entry in &turnless_page.entries {
+            assert_eq!(entry.label, "Turn running");
+            assert_eq!(entry.result, WorkLogResult::Recorded);
+            assert_ne!(entry.result, WorkLogResult::Started);
+            assert!(!entry.copy_text(false).contains("Turn started"));
+        }
     }
 
     #[test]
@@ -1937,6 +2101,34 @@ mod tests {
             1
         );
 
+        // Negative control: turnless running rows on a truncated page also
+        // remain non-start progress; no label/result/literal invented start.
+        let turnless_rows = [
+            lifecycle_row(10, "running", None, None, None),
+            lifecycle_row(11, "running", None, None, None),
+        ];
+        let turnless_refs: Vec<&Observation> = turnless_rows.iter().collect();
+        let turnless_partial = project_session(
+            &turnless_refs,
+            WorkAgent::new("harness.codex", "session-a"),
+            ReadSnapshot::default(),
+            true,
+        );
+        assert_eq!(turnless_partial.entries.len(), 2);
+        for entry in &turnless_partial.entries {
+            assert_eq!(entry.label, "Turn running");
+            assert_eq!(entry.result, WorkLogResult::Recorded);
+            assert_ne!(entry.result, WorkLogResult::Started);
+            assert!(!entry.label.to_ascii_lowercase().contains("started"));
+            assert!(!entry.copy_text(false).contains("Turn started"));
+        }
+        let turnless_table = evidence_table(&turnless_partial, true);
+        assert!(turnless_table.rows.iter().all(|row| {
+            row.cells
+                .iter()
+                .all(|cell| !cell.contains("Turn started") && !cell.contains("Started"))
+        }));
+
         // Selection identity stays stable when a result arrives for the
         // selected start and when the read snapshot advances.
         let start_only = page(&[tool_row(
@@ -2159,5 +2351,368 @@ mod tests {
                 .iter()
                 .all(|entry| entry.action == WorkLogAction::Lifecycle)
         );
+    }
+
+    #[test]
+    fn v2_g05_codex_check_cooccurrence() {
+        // Codex/Pi/OpenCode result shape: generic Tool succeeded + typed Check
+        // passed for one exact native occurrence and timestamp.
+        let tool = tool_row(
+            1,
+            "shell",
+            "succeeded",
+            Some("worker-a"),
+            Some("turn-1"),
+            Some("call-check"),
+        );
+        let mut check = tool.clone();
+        check.event_id = "event-check".into();
+        check.kind = ObservationKind::Check {
+            category: "test".into(),
+            result: "passed".into(),
+        };
+        let projected = page(&[tool.clone(), check.clone()]);
+        assert_eq!(
+            projected.entries.len(),
+            1,
+            "one native check occurrence produces one entry: {:?}",
+            projected
+                .entries
+                .iter()
+                .map(|entry| (&entry.label, entry.result))
+                .collect::<Vec<_>>()
+        );
+        let entry = &projected.entries[0];
+        assert_eq!(entry.action, WorkLogAction::Check);
+        assert_eq!(entry.label, "test · passed");
+        assert_eq!(entry.result, WorkLogResult::Passed);
+        assert_eq!(entry.check_category.as_deref(), Some("test"));
+        assert_eq!(entry.id.operation_id.as_deref(), Some("call-check"));
+        assert_eq!(entry.id.worker_id.as_deref(), Some("worker-a"));
+
+        // Failure class also collapses (mapped vocabulary, not raw equality).
+        let failed_tool = tool_row(
+            2,
+            "shell",
+            "failed",
+            None,
+            Some("turn-1"),
+            Some("call-failed-check"),
+        );
+        let mut failed_check = failed_tool.clone();
+        failed_check.event_id = "event-failed-check".into();
+        failed_check.kind = ObservationKind::Check {
+            category: "lint".into(),
+            result: "failed".into(),
+        };
+        let failed = page(&[failed_tool, failed_check]);
+        assert_eq!(failed.entries.len(), 1);
+        assert_eq!(failed.entries[0].action, WorkLogAction::Check);
+        assert_eq!(failed.entries[0].label, "lint · failed");
+        assert_eq!(failed.entries[0].result, WorkLogResult::Failed);
+
+        // Invocation shape: an earlier generic start plus co-occurring generic
+        // result and typed Check still yields one Check entry, not Command.
+        let start = tool_row(
+            3,
+            "shell",
+            "started",
+            Some("worker-a"),
+            Some("turn-1"),
+            Some("call-check-run"),
+        );
+        let mut result = start.clone();
+        result.event_id = "event-check-run-result".into();
+        result.observed_at_unix_ns = 4_000_000_000;
+        result.kind = ObservationKind::Tool {
+            category: "shell".into(),
+            result: "succeeded".into(),
+        };
+        let mut typed = result.clone();
+        typed.event_id = "event-check-run".into();
+        typed.kind = ObservationKind::Check {
+            category: "lint".into(),
+            result: "passed".into(),
+        };
+        let invoked = page(&[start, result, typed]);
+        assert_eq!(invoked.entries.len(), 1);
+        assert_eq!(invoked.entries[0].action, WorkLogAction::Check);
+        assert_eq!(invoked.entries[0].label, "lint · passed");
+        assert_eq!(invoked.entries[0].result, WorkLogResult::Passed);
+        assert_eq!(
+            invoked.entries[0].id.operation_id.as_deref(),
+            Some("call-check-run")
+        );
+    }
+
+    #[test]
+    fn v2_g05_pull_request_cooccurrence() {
+        let tool = tool_row(
+            1,
+            "shell",
+            "succeeded",
+            Some("worker-a"),
+            Some("turn-1"),
+            Some("call-pr"),
+        );
+        let mut pull_request = tool.clone();
+        pull_request.event_id = "event-pr".into();
+        pull_request.kind = ObservationKind::PullRequestRaised {
+            repository: "owner/repo".into(),
+            number: 42,
+        };
+        let projected = page(&[tool.clone(), pull_request.clone()]);
+        assert_eq!(
+            projected.entries.len(),
+            1,
+            "generic shell + typed pull request is one action: {:?}",
+            projected
+                .entries
+                .iter()
+                .map(|entry| (&entry.label, entry.result))
+                .collect::<Vec<_>>()
+        );
+        let entry = &projected.entries[0];
+        assert_eq!(entry.action, WorkLogAction::PullRequest);
+        assert_eq!(entry.label, "Opened PR owner/repo#42");
+        assert_eq!(entry.result, WorkLogResult::Succeeded);
+        assert_eq!(entry.id.operation_id.as_deref(), Some("call-pr"));
+
+        // Invocation shape with an earlier start also keeps typed detail and
+        // the successful result once.
+        let start = tool_row(
+            2,
+            "shell",
+            "started",
+            Some("worker-a"),
+            Some("turn-1"),
+            Some("call-pr-run"),
+        );
+        let mut result = start.clone();
+        result.event_id = "event-pr-run-result".into();
+        result.observed_at_unix_ns = 3_000_000_000;
+        result.kind = ObservationKind::Tool {
+            category: "shell".into(),
+            result: "succeeded".into(),
+        };
+        let mut typed = result.clone();
+        typed.event_id = "event-pr-run".into();
+        typed.kind = ObservationKind::PullRequestRaised {
+            repository: "owner/repo".into(),
+            number: 43,
+        };
+        let invoked = page(&[start, result, typed]);
+        assert_eq!(invoked.entries.len(), 1);
+        assert_eq!(invoked.entries[0].action, WorkLogAction::PullRequest);
+        assert_eq!(invoked.entries[0].label, "Opened PR owner/repo#43");
+        assert_eq!(invoked.entries[0].result, WorkLogResult::Succeeded);
+        assert_eq!(
+            invoked.entries[0].id.operation_id.as_deref(),
+            Some("call-pr-run")
+        );
+    }
+
+    #[test]
+    fn v2_g05_claude_edit_cooccurrence() {
+        // Claude Write/Edit shape: generic file Tool started + typed FileEdit
+        // at the same identity and timestamp.
+        let tool = tool_row(
+            1,
+            "file",
+            "started",
+            Some("worker-a"),
+            Some("turn-1"),
+            Some("call-edit"),
+        );
+        let mut edit = tool.clone();
+        edit.event_id = "event-edit".into();
+        edit.kind = ObservationKind::FileEdit(agenturm_kernel::FileEdit {
+            added: 2,
+            updated: 1,
+            deleted: 0,
+            moved: 0,
+        });
+        let projected = page(&[tool.clone(), edit.clone()]);
+        assert_eq!(
+            projected.entries.len(),
+            1,
+            "generic file start + typed edit is one edit entry: {:?}",
+            projected
+                .entries
+                .iter()
+                .map(|entry| (&entry.label, entry.result))
+                .collect::<Vec<_>>()
+        );
+        let entry = &projected.entries[0];
+        assert_eq!(entry.action, WorkLogAction::FileEdit);
+        assert_eq!(
+            entry.label,
+            "Edit · target not captured · 2 added · 1 updated"
+        );
+        assert_eq!(
+            entry.edit_counts,
+            Some(WorkEditCounts {
+                added: 2,
+                updated: 1,
+                deleted: 0,
+                moved: 0,
+            })
+        );
+        assert_eq!(entry.result, WorkLogResult::Started);
+        assert_eq!(entry.id.operation_id.as_deref(), Some("call-edit"));
+
+        // Full Claude shape: a later generic tool result with the same exact
+        // operation identity enriches the same edit entry instead of adding
+        // another tool row.
+        let mut result = tool.clone();
+        result.event_id = "event-edit-result".into();
+        result.observed_at_unix_ns = 2_000_000_000;
+        result.kind = ObservationKind::Tool {
+            category: "other".into(),
+            result: "succeeded".into(),
+        };
+        let completed = page(&[tool, edit, result]);
+        assert_eq!(completed.entries.len(), 1);
+        assert_eq!(completed.entries[0].action, WorkLogAction::FileEdit);
+        assert_eq!(
+            completed.entries[0].label,
+            "Edit · target not captured · 2 added · 1 updated"
+        );
+        assert_eq!(completed.entries[0].result, WorkLogResult::Succeeded);
+        assert_eq!(
+            completed.entries[0]
+                .id
+                .result
+                .as_ref()
+                .map(|position| position.event_id.as_str()),
+            Some("event-edit-result")
+        );
+    }
+
+    #[test]
+    fn v2_g05_pi_and_codex_file_change_cooccurrence() {
+        // Pi write/edit shape: generic file Tool started + typed FileChange
+        // at the same identity and timestamp.
+        let tool = tool_row(
+            1,
+            "file",
+            "started",
+            Some("worker-a"),
+            Some("turn-1"),
+            Some("call-pi-edit"),
+        );
+        let mut change = tool.clone();
+        change.event_id = "event-file-change".into();
+        change.kind = ObservationKind::FileChange(agenturm_kernel::FileChange {
+            files: 2,
+            digest: "a".repeat(64),
+        });
+        let projected = page(&[tool.clone(), change.clone()]);
+        assert_eq!(
+            projected.entries.len(),
+            1,
+            "generic file start + typed FileChange is one edit entry: {:?}",
+            projected
+                .entries
+                .iter()
+                .map(|entry| (&entry.label, entry.result))
+                .collect::<Vec<_>>()
+        );
+        let entry = &projected.entries[0];
+        assert_eq!(entry.action, WorkLogAction::FileEdit);
+        assert_eq!(
+            entry.label,
+            "Edit · 2 reported targets · target not captured"
+        );
+        assert_eq!(entry.edit_counts, None);
+        assert_eq!(entry.target, None);
+        assert_eq!(entry.result, WorkLogResult::Started);
+        assert_eq!(entry.id.operation_id.as_deref(), Some("call-pi-edit"));
+
+        // Pi completion shape keeps the later successful result on that same
+        // edit entry.
+        let mut result = tool.clone();
+        result.event_id = "event-pi-edit-result".into();
+        result.observed_at_unix_ns = 2_000_000_000;
+        result.kind = ObservationKind::Tool {
+            category: "file".into(),
+            result: "succeeded".into(),
+        };
+        let completed = page(&[tool, change, result]);
+        assert_eq!(completed.entries.len(), 1);
+        assert_eq!(completed.entries[0].action, WorkLogAction::FileEdit);
+        assert_eq!(
+            completed.entries[0].label,
+            "Edit · 2 reported targets · target not captured"
+        );
+        assert_eq!(completed.entries[0].result, WorkLogResult::Succeeded);
+
+        // Codex FileChange shape: generic file Tool succeeded + typed FileEdit
+        // at the same identity and timestamp keeps counts and result once.
+        let codex_tool = tool_row(
+            3,
+            "file",
+            "succeeded",
+            Some("worker-a"),
+            Some("turn-1"),
+            Some("call-codex-edit"),
+        );
+        let mut codex_edit = codex_tool.clone();
+        codex_edit.event_id = "event-codex-edit".into();
+        codex_edit.kind = ObservationKind::FileEdit(agenturm_kernel::FileEdit {
+            added: 1,
+            updated: 2,
+            deleted: 0,
+            moved: 0,
+        });
+        let codex_page = page(&[codex_tool, codex_edit]);
+        assert_eq!(codex_page.entries.len(), 1);
+        assert_eq!(codex_page.entries[0].action, WorkLogAction::FileEdit);
+        assert_eq!(
+            codex_page.entries[0].label,
+            "Edit · target not captured · 1 added · 2 updated"
+        );
+        assert_eq!(codex_page.entries[0].result, WorkLogResult::Succeeded);
+        assert_eq!(
+            codex_page.entries[0]
+                .edit_counts
+                .map(|counts| (counts.added, counts.updated)),
+            Some((1, 2))
+        );
+    }
+
+    #[test]
+    fn v2_g05_completed_result() {
+        let invoked = page(&[
+            tool_row(
+                1,
+                "shell",
+                "started",
+                None,
+                Some("turn-1"),
+                Some("call-completed"),
+            ),
+            tool_row(
+                2,
+                "shell",
+                "completed",
+                None,
+                Some("turn-1"),
+                Some("call-completed"),
+            ),
+        ]);
+        assert_eq!(invoked.entries.len(), 1);
+        assert_eq!(invoked.entries[0].result, WorkLogResult::Completed);
+
+        let result_only = page(&[tool_row(
+            3,
+            "shell",
+            "completed",
+            None,
+            Some("turn-1"),
+            Some("call-only-completed"),
+        )]);
+        assert_eq!(result_only.entries.len(), 1);
+        assert_eq!(result_only.entries[0].result, WorkLogResult::Completed);
     }
 }
