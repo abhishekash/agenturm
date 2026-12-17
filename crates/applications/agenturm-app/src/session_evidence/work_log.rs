@@ -9,9 +9,16 @@
 //! arguments stay explicitly "not captured" — the projection invents
 //! nothing the retained evidence did not record.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use agenturm_kernel::{MetricRow, Observation, ObservationKind, ObservationPosition, ReadSnapshot};
+use agenturm_kernel::operation_lifecycle::{OperationKey, reduce_operations};
+use agenturm_kernel::turn_lifecycle::{
+    TurnKey, TurnTransition, TurnTransitionKind, reduce_turn_lifecycles,
+};
+use agenturm_kernel::work_summary::{ActionResult, ChangeEvidence, FactRef};
+use agenturm_kernel::{
+    MetricRow, Observation, ObservationKind, ObservationPosition, ReadSnapshot, is_lifecycle_state,
+};
 use agenturm_ui::work_log::provider_label;
 use agenturm_ui::{
     EvidenceRow, EvidenceSpec, EvidenceTable, WorkActor, WorkAgent, WorkEditCounts, WorkLogAction,
@@ -28,12 +35,13 @@ pub(super) const WORK_LOG: EvidenceSpec = EvidenceSpec {
     empty: "No recorded work on this page.",
 };
 
-type GroupKey<'a> = (
+type StandaloneKey<'a> = (
     &'a str,
     Option<&'a str>,
     Option<&'a str>,
     Option<&'a str>,
     &'a str,
+    String,
 );
 
 /// Project one exact session page. `worker_id = None` on the session means
@@ -90,39 +98,161 @@ fn project(
         .flatten()
         .map(|row| position(row, snapshot_id));
 
-    let mut groups: BTreeMap<GroupKey<'_>, Vec<&Observation>> = BTreeMap::new();
+    let evidence_refs: Vec<&Observation> = rows.to_vec();
+    let mut consumed: BTreeSet<(String, String, u32)> = BTreeSet::new();
     let mut entries: Vec<WorkLogEntry> = Vec::new();
-    let mut standalone: Vec<&Observation> = Vec::new();
-    for row in rows {
-        if excluded(&row.kind) {
-            continue;
-        }
-        match (
-            row.identity.session_id.as_deref(),
-            row.identity.operation_id.as_deref(),
-        ) {
-            (Some(_), Some(operation)) => {
-                let key = (
-                    row.harness_id.as_str(),
-                    row.identity.session_id.as_deref(),
-                    row.identity.worker_id.as_deref(),
-                    row.identity.turn_id.as_deref(),
-                    operation,
-                );
-                groups.entry(key).or_default().push(row);
-            }
-            _ => standalone.push(row),
+
+    // E02 shared turn lifecycle reducer: repeated running evidence collapses
+    // only inside one exact confirmed turn; pause/resume/failure/interruption
+    // and completion transitions stay distinct, and a truncated page never
+    // invents the initial start.
+    let lifecycles = reduce_turn_lifecycles(&evidence_refs, Some(snapshot_id), truncated);
+    let mut lifecycle_rows: BTreeMap<TurnKey, Vec<&Observation>> = BTreeMap::new();
+    for &row in &rows {
+        if matches!(&row.kind, ObservationKind::Lifecycle { state, .. } if is_lifecycle_state(state))
+            && let Some(key) = TurnKey::from_observation(row)
+        {
+            lifecycle_rows.entry(key).or_default().push(row);
         }
     }
-    for group in groups.into_values() {
-        for segment in segment_cycles(group) {
-            if let Some(entry) = entry_from_segment(&segment, snapshot_id) {
+    for turn in &lifecycles {
+        let turn_rows = lifecycle_rows.get(&turn.key);
+        for transition in &turn.transitions {
+            let Some(row) = lookup_fact(&rows, &transition.fact) else {
+                continue;
+            };
+            if let Some(entry) = entry_from_transition(transition, row, snapshot_id) {
                 entries.push(entry);
             }
         }
+        if turn.started().is_none()
+            && let Some(first) = turn_rows.and_then(|rows| rows.first().copied())
+            && matches!(&first.kind, ObservationKind::Lifecycle { state, .. } if state == "running")
+        {
+            entries.push(entry_from_progress(first, snapshot_id));
+        }
+        if let Some(turn_rows) = turn_rows {
+            for &row in turn_rows {
+                consumed.insert(row_key(row));
+            }
+        }
     }
-    for row in standalone {
+
+    // E03 shared operation reducer: confirmed start/result cycles display once,
+    // unbound results stay standalone, and reported changes are never promoted
+    // to verified mutations. Generic file-tool rows stay in the operation path.
+    let operations = reduce_operations(&evidence_refs, Some(snapshot_id));
+    for invocation in &operations.invocations {
+        let invocation_rows: Vec<&Observation> = invocation
+            .facts
+            .iter()
+            .filter_map(|fact| lookup_fact(&rows, fact))
+            .collect();
+        if invocation_rows.is_empty() {
+            continue;
+        }
+        if let Some(mut entry) = entry_from_segment(&invocation_rows, snapshot_id) {
+            entry.result = map_action_result(invocation.outcome);
+            entries.push(entry);
+        }
+        for fact in &invocation.facts {
+            if let Some(row) = lookup_fact(&rows, fact) {
+                consumed.insert(row_key(row));
+            }
+        }
+    }
+    let mut unbound_groups: BTreeMap<(OperationKey, String), Vec<&Observation>> = BTreeMap::new();
+    let mut unbound_standalone: Vec<&Observation> = Vec::new();
+    for unbound in &operations.unbound_results {
+        let Some(row) = lookup_fact(&rows, &unbound.fact) else {
+            continue;
+        };
+        consumed.insert(row_key(row));
+        if duplicate_generic_tool(row, &rows) {
+            continue;
+        }
+        match &unbound.key {
+            // Exact identity plus kind only: result facts of one unbound
+            // operation occurrence stay together; missing identity never
+            // correlates by time or text.
+            Some(key) => unbound_groups
+                .entry((key.clone(), format!("{:?}", unbound.kind)))
+                .or_default()
+                .push(row),
+            None => unbound_standalone.push(row),
+        }
+    }
+    for mut group in unbound_groups.into_values() {
+        group.sort_unstable_by_key(|&row| observation_order(row));
+        if let Some(entry) = entry_from_segment(&group, snapshot_id) {
+            entries.push(entry);
+        }
+    }
+    for row in unbound_standalone {
         if let Some(entry) = entry_from_segment(&[row], snapshot_id) {
+            entries.push(entry);
+        }
+    }
+    for change in &operations.reported_changes {
+        if !matches!(
+            change.evidence,
+            ChangeEvidence::ReportedEdit | ChangeEvidence::ReportedTarget
+        ) {
+            continue;
+        }
+        let Some(row) = lookup_fact(&rows, &change.fact) else {
+            continue;
+        };
+        consumed.insert(row_key(row));
+        if let Some(entry) = entry_from_segment(&[row], snapshot_id) {
+            entries.push(entry);
+        }
+    }
+
+    // Remaining admitted facts: unresolved starts without an operation key,
+    // turnless lifecycle rows, checks, decisions, declarations and diagnostics.
+    // Repeated identical declarations on one exact operation occurrence share
+    // one entry; distinct actions and states are never merged by time/text.
+    let mut standalone_groups: BTreeMap<StandaloneKey<'_>, Vec<&Observation>> = BTreeMap::new();
+    for &row in &rows {
+        if excluded(&row.kind) || consumed.contains(&row_key(row)) {
+            continue;
+        }
+        match &row.kind {
+            ObservationKind::Lifecycle { .. }
+            | ObservationKind::Tool { .. }
+            | ObservationKind::McpCall { .. }
+            | ObservationKind::FileEdit(_)
+            | ObservationKind::FileChange(_) => {
+                if let Some(entry) = entry_from_segment(&[row], snapshot_id) {
+                    entries.push(entry);
+                }
+            }
+            _ => {
+                if let (Some(session_id), Some(operation_id)) = (
+                    row.identity.session_id.as_deref(),
+                    row.identity.operation_id.as_deref(),
+                ) && let Some(fingerprint) = standalone_fingerprint(row)
+                {
+                    let key = (
+                        row.harness_id.as_str(),
+                        Some(session_id),
+                        row.identity.worker_id.as_deref(),
+                        row.identity.turn_id.as_deref(),
+                        operation_id,
+                        fingerprint,
+                    );
+                    standalone_groups.entry(key).or_default().push(row);
+                } else if let Some(entry) = entry_from_segment(&[row], snapshot_id) {
+                    entries.push(entry);
+                }
+            }
+        }
+    }
+    for group in standalone_groups.into_values() {
+        if let Some(first) = group.first().copied()
+            && let Some(entry) = entry_from_segment(&[first], snapshot_id)
+        {
             entries.push(entry);
         }
     }
@@ -207,23 +337,153 @@ fn is_started(row: &Observation) -> bool {
     }
 }
 
-/// Split one operation group into start/retry cycles. A fresh `started`
-/// after an earlier start begins a new attempt, so the latest result can
-/// never hide an earlier retry.
-fn segment_cycles(mut rows: Vec<&Observation>) -> Vec<Vec<&Observation>> {
-    rows.sort_unstable_by_key(|&row| observation_order(row));
-    let mut segments = Vec::new();
-    let mut current: Vec<&Observation> = Vec::new();
-    for row in rows {
-        if is_started(row) && current.iter().any(|r| is_started(r)) {
-            segments.push(std::mem::take(&mut current));
+fn row_key(row: &Observation) -> (String, String, u32) {
+    (
+        row.harness_id.as_str().to_owned(),
+        row.event_id.clone(),
+        row.revision,
+    )
+}
+
+fn lookup_fact<'a>(rows: &[&'a Observation], fact: &FactRef) -> Option<&'a Observation> {
+    rows.iter().copied().find(|row| {
+        row.harness_id.as_str() == fact.source_id.as_str()
+            && row.event_id.as_str() == fact.event_id.as_str()
+            && row.revision == fact.revision
+    })
+}
+
+/// One native occurrence can emit a generic Tool fact and a typed enriched
+/// fact with the same exact identity, timestamp and result. Keep the typed
+/// entry and drop only the generic duplicate; starts stay retained.
+fn duplicate_generic_tool(row: &Observation, rows: &[&Observation]) -> bool {
+    if !matches!(row.kind, ObservationKind::Tool { .. }) || is_started(row) {
+        return false;
+    }
+    let Some(generic) = result_of(row) else {
+        return false;
+    };
+    rows.iter().copied().any(|other| {
+        !std::ptr::eq(other, row)
+            && other.observed_at_unix_ns == row.observed_at_unix_ns
+            && other.harness_id == row.harness_id
+            && other.identity.session_id == row.identity.session_id
+            && other.identity.worker_id == row.identity.worker_id
+            && other.identity.turn_id == row.identity.turn_id
+            && other.identity.operation_id == row.identity.operation_id
+            && match &other.kind {
+                ObservationKind::McpCall { result, .. } | ObservationKind::Check { result, .. } => {
+                    result.as_str() == generic.as_str()
+                }
+                ObservationKind::FileEdit(_) | ObservationKind::FileChange(_) => {
+                    generic == "succeeded"
+                }
+                _ => false,
+            }
+    })
+}
+
+/// Semantic identity for grouping repeated identical declarations that share
+/// one exact operation occurrence. Distinct states/results remain separate.
+fn standalone_fingerprint(row: &Observation) -> Option<String> {
+    match &row.kind {
+        ObservationKind::SessionStarted => Some("session-started".into()),
+        ObservationKind::SessionEnded => Some("session-ended".into()),
+        ObservationKind::Activity { category } => Some(format!("activity:{category}")),
+        ObservationKind::Message { role } if role == "user" => Some(format!("message:{role}")),
+        ObservationKind::Message { .. } => None,
+        ObservationKind::PermissionDecision(decision) => Some(format!("permission:{decision:?}")),
+        ObservationKind::NativeRequest(request) => Some(format!("native-request:{request:?}")),
+        ObservationKind::WorkerSpawn(spawn) => {
+            Some(format!("worker-spawn:{}", spawn.child_worker_id))
         }
-        current.push(row);
+        ObservationKind::WorkerLaunch(launch) => {
+            Some(format!("worker-launch:{}", launch.child_worker_id))
+        }
+        ObservationKind::PullRequestRaised { repository, number } => {
+            Some(format!("pull-request:{repository}#{number}"))
+        }
+        ObservationKind::Diagnostic { code, severity } => {
+            Some(format!("diagnostic:{code}:{severity}"))
+        }
+        ObservationKind::Check { category, result } => Some(format!("check:{category}:{result}")),
+        _ => None,
     }
-    if !current.is_empty() {
-        segments.push(current);
+}
+
+fn entry_from_transition(
+    transition: &TurnTransition,
+    row: &Observation,
+    snapshot_id: ReadSnapshot,
+) -> Option<WorkLogEntry> {
+    let (text, result) = match transition.kind {
+        TurnTransitionKind::Started => ("Turn started", WorkLogResult::Started),
+        TurnTransitionKind::Resumed => ("Turn resumed", WorkLogResult::Started),
+        TurnTransitionKind::Paused => ("Turn paused", WorkLogResult::Recorded),
+        TurnTransitionKind::Completed => ("Turn completed", WorkLogResult::Completed),
+        TurnTransitionKind::Failed => ("Turn failed", WorkLogResult::Failed),
+        TurnTransitionKind::Interrupted => ("Turn interrupted", WorkLogResult::Interrupted),
+    };
+    let label = match transition.reason_code.as_deref() {
+        Some(reason) => format!("{text} · {reason}"),
+        None => text.into(),
+    };
+    Some(lifecycle_entry(
+        row,
+        snapshot_id,
+        label,
+        result,
+        transition.reason_code.clone(),
+    ))
+}
+
+/// A truncated page can show a leading running stretch without its initial
+/// start. Preserve that progress as a recorded non-start row.
+fn entry_from_progress(row: &Observation, snapshot_id: ReadSnapshot) -> WorkLogEntry {
+    let reason = match &row.kind {
+        ObservationKind::Lifecycle { reason_code, .. } => reason_code.clone(),
+        _ => None,
+    };
+    let label = match reason.as_deref() {
+        Some(reason) => format!("Turn running · {reason}"),
+        None => "Turn running".into(),
+    };
+    lifecycle_entry(row, snapshot_id, label, WorkLogResult::Recorded, reason)
+}
+
+fn lifecycle_entry(
+    row: &Observation,
+    snapshot_id: ReadSnapshot,
+    label: String,
+    result: WorkLogResult,
+    result_reason: Option<String>,
+) -> WorkLogEntry {
+    WorkLogEntry {
+        id: WorkLogEntryId {
+            source_id: row.harness_id.as_str().to_owned(),
+            session_id: row.identity.session_id.clone().unwrap_or_default(),
+            worker_id: row.identity.worker_id.clone(),
+            turn_id: row.identity.turn_id.clone(),
+            operation_id: row.identity.operation_id.clone(),
+            invocation: position(row, snapshot_id),
+            result: None,
+        },
+        observed_at_unix_ns: row.observed_at_unix_ns,
+        actor: WorkActor::from_worker(row.identity.worker_id.as_deref()),
+        action: WorkLogAction::Lifecycle,
+        result,
+        label,
+        target: None,
+        command: None,
+        directory: None,
+        exit_code: None,
+        mcp_server: None,
+        mcp_tool: None,
+        check_category: None,
+        edit_counts: None,
+        result_reason,
+        detail: None,
     }
-    segments
 }
 
 fn result_of(row: &Observation) -> Option<String> {
@@ -240,13 +500,27 @@ fn map_result(raw: &str, is_check: bool) -> WorkLogResult {
     match raw.to_ascii_lowercase().as_str() {
         "started" | "running" => WorkLogResult::Started,
         "passed" => WorkLogResult::Passed,
-        "succeeded" | "success" | "ok" | "completed" if !is_check => WorkLogResult::Succeeded,
         "completed" => WorkLogResult::Completed,
+        "succeeded" | "success" | "ok" if !is_check => WorkLogResult::Succeeded,
         "failed" | "failure" | "error" => WorkLogResult::Failed,
         "interrupted" => WorkLogResult::Interrupted,
         "denied" => WorkLogResult::Denied,
         "recorded" => WorkLogResult::Recorded,
         _ => WorkLogResult::Unknown,
+    }
+}
+
+fn map_action_result(result: ActionResult) -> WorkLogResult {
+    match result {
+        ActionResult::Started => WorkLogResult::Started,
+        ActionResult::Succeeded => WorkLogResult::Succeeded,
+        ActionResult::Passed => WorkLogResult::Passed,
+        ActionResult::Failed => WorkLogResult::Failed,
+        ActionResult::Interrupted => WorkLogResult::Interrupted,
+        ActionResult::Completed => WorkLogResult::Completed,
+        ActionResult::Recorded => WorkLogResult::Recorded,
+        ActionResult::Denied => WorkLogResult::Denied,
+        ActionResult::Unknown => WorkLogResult::Unknown,
     }
 }
 
@@ -746,6 +1020,45 @@ mod tests {
         )
     }
 
+    fn lifecycle_row(
+        sequence: u64,
+        state: &str,
+        reason: Option<&str>,
+        worker: Option<&str>,
+        turn: Option<&str>,
+    ) -> Observation {
+        row(
+            sequence,
+            ObservationKind::Lifecycle {
+                state: state.into(),
+                reason_code: reason.map(str::to_owned),
+            },
+            worker,
+            turn,
+            None,
+        )
+    }
+
+    fn tool_row(
+        sequence: u64,
+        category: &str,
+        result: &str,
+        worker: Option<&str>,
+        turn: Option<&str>,
+        operation: Option<&str>,
+    ) -> Observation {
+        row(
+            sequence,
+            ObservationKind::Tool {
+                category: category.into(),
+                result: result.into(),
+            },
+            worker,
+            turn,
+            operation,
+        )
+    }
+
     #[test]
     fn metrics_usage_and_host_never_appear_and_shell_start_finish_is_one_row() {
         let rows = vec![
@@ -1147,5 +1460,704 @@ mod tests {
         assert_eq!(page.entries[0].action, WorkLogAction::UserRequest);
         assert!(page.entries[0].turn_boundary());
         assert_eq!(page.entries[1].label, "Turn completed");
+    }
+
+    #[test]
+    fn v2_g05_running() {
+        let rows = vec![
+            lifecycle_row(1, "running", None, None, Some("turn-1")),
+            lifecycle_row(2, "running", None, None, Some("turn-1")),
+            tool_row(3, "shell", "started", None, Some("turn-1"), Some("call-1")),
+            lifecycle_row(4, "running", None, None, Some("turn-1")),
+            tool_row(
+                5,
+                "shell",
+                "succeeded",
+                None,
+                Some("turn-1"),
+                Some("call-1"),
+            ),
+            lifecycle_row(6, "completed", None, None, Some("turn-1")),
+        ];
+        let projected = page(&rows);
+        let starts: Vec<_> = projected
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.action == WorkLogAction::Lifecycle && entry.result == WorkLogResult::Started
+            })
+            .collect();
+        assert_eq!(
+            starts.len(),
+            1,
+            "three progress signals in one confirmed turn yield at most one start: {:?}",
+            projected
+                .entries
+                .iter()
+                .map(|entry| (&entry.label, entry.result))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(starts[0].label, "Turn started");
+        assert_eq!(
+            projected
+                .entries
+                .iter()
+                .map(|entry| entry.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Turn started", "Command not captured", "Turn completed"]
+        );
+
+        // The workspace timeline uses the same reducer and collapse rule.
+        let refs: Vec<&Observation> = rows.iter().collect();
+        let workspace = project_workspace(&refs, ReadSnapshot::default(), false);
+        assert_eq!(
+            workspace
+                .entries
+                .iter()
+                .filter(|entry| entry.label == "Turn started")
+                .count(),
+            1
+        );
+        assert_eq!(
+            workspace
+                .entries
+                .iter()
+                .filter(|entry| entry.label == "Command not captured")
+                .count(),
+            1
+        );
+
+        // Negative control: turnless running rows are never grouped into a
+        // confirmed turn or silently dropped.
+        let turnless = vec![
+            lifecycle_row(10, "running", None, None, None),
+            lifecycle_row(11, "running", None, None, None),
+        ];
+        assert_eq!(page(&turnless).entries.len(), 2);
+    }
+
+    #[test]
+    fn v2_g05_tool() {
+        let rows = vec![
+            tool_row(
+                1,
+                "shell",
+                "started",
+                Some("worker-a"),
+                Some("turn-1"),
+                Some("call-1"),
+            ),
+            tool_row(
+                2,
+                "shell",
+                "succeeded",
+                Some("worker-a"),
+                Some("turn-1"),
+                Some("call-1"),
+            ),
+        ];
+        let projected = page(&rows);
+        assert_eq!(projected.entries.len(), 1);
+        let entry = &projected.entries[0];
+        assert_eq!(entry.action, WorkLogAction::Command);
+        assert_eq!(entry.result, WorkLogResult::Succeeded);
+        assert_eq!(entry.label, "Command not captured");
+        assert_eq!(entry.id.worker_id.as_deref(), Some("worker-a"));
+        assert_eq!(entry.id.turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(entry.id.operation_id.as_deref(), Some("call-1"));
+        assert_eq!(entry.id.invocation.event_id, "event-1");
+        assert_eq!(
+            entry
+                .id
+                .result
+                .as_ref()
+                .map(|position| position.event_id.as_str()),
+            Some("event-2")
+        );
+        let table = evidence_table(&projected, true);
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.rows[0].cells[2], "Command not captured");
+        assert_eq!(table.rows[0].cells[3], "Succeeded");
+
+        // Negative control: a proven start without a finish stays Started.
+        let start_only = page(&rows[..1]);
+        assert_eq!(start_only.entries.len(), 1);
+        assert_eq!(start_only.entries[0].result, WorkLogResult::Started);
+        assert!(start_only.entries[0].id.result.is_none());
+    }
+
+    #[test]
+    fn v2_g05_unbound() {
+        let rows = vec![
+            lifecycle_row(1, "running", None, None, Some("turn-1")),
+            tool_row(
+                2,
+                "shell",
+                "started",
+                None,
+                Some("turn-1"),
+                Some("call-start"),
+            ),
+            tool_row(
+                3,
+                "shell",
+                "succeeded",
+                None,
+                Some("turn-1"),
+                Some("call-start"),
+            ),
+            tool_row(4, "shell", "failed", None, None, Some("call-orphan")),
+            tool_row(
+                5,
+                "shell",
+                "succeeded",
+                None,
+                Some("turn-2"),
+                Some("call-start"),
+            ),
+        ];
+        let projected = page(&rows);
+        assert_eq!(projected.entries.len(), 4);
+        let orphan = projected
+            .entries
+            .iter()
+            .find(|entry| entry.id.operation_id.as_deref() == Some("call-orphan"))
+            .expect("standalone unbound result remains visible");
+        assert_eq!(orphan.id.turn_id, None);
+        assert_eq!(orphan.id.worker_id, None);
+        assert_eq!(orphan.result, WorkLogResult::Failed);
+        assert!(orphan.id.result.is_none());
+
+        let other_turn = projected
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.id.operation_id.as_deref() == Some("call-start")
+                    && entry.id.turn_id.as_deref() == Some("turn-2")
+            })
+            .expect("result in another turn is not paired with turn-1 start");
+        assert_eq!(other_turn.result, WorkLogResult::Succeeded);
+        assert!(other_turn.id.result.is_none());
+
+        let paired = projected
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.id.operation_id.as_deref() == Some("call-start")
+                    && entry.id.turn_id.as_deref() == Some("turn-1")
+            })
+            .expect("matching start and finish pair once");
+        assert_eq!(paired.result, WorkLogResult::Succeeded);
+        assert_eq!(
+            paired
+                .id
+                .result
+                .as_ref()
+                .map(|position| position.event_id.as_str()),
+            Some("event-3")
+        );
+
+        // A result of a different operation kind cannot bind to the command
+        // start; both admitted facts remain visible with their real kinds.
+        let mixed = vec![
+            tool_row(
+                10,
+                "shell",
+                "started",
+                None,
+                Some("turn-1"),
+                Some("call-mixed"),
+            ),
+            tool_row(
+                11,
+                "file",
+                "succeeded",
+                None,
+                Some("turn-1"),
+                Some("call-mixed"),
+            ),
+        ];
+        let mixed_page = page(&mixed);
+        assert_eq!(
+            mixed_page.entries.len(),
+            2,
+            "unbound result is not swallowed: {:?}",
+            mixed_page
+                .entries
+                .iter()
+                .map(|entry| (&entry.label, entry.result))
+                .collect::<Vec<_>>()
+        );
+        assert!(mixed_page.entries.iter().any(|entry| {
+            entry.action == WorkLogAction::Command && entry.result == WorkLogResult::Started
+        }));
+        assert!(mixed_page.entries.iter().any(|entry| {
+            entry.action == WorkLogAction::FileOperation
+                && entry.label == "File operation · target not captured"
+                && entry.result == WorkLogResult::Succeeded
+        }));
+    }
+
+    #[test]
+    fn v2_g05_reuse() {
+        let rows = vec![
+            tool_row(
+                1,
+                "shell",
+                "started",
+                Some("worker-a"),
+                Some("turn-1"),
+                Some("call-reuse"),
+            ),
+            tool_row(
+                2,
+                "shell",
+                "failed",
+                Some("worker-a"),
+                Some("turn-1"),
+                Some("call-reuse"),
+            ),
+            tool_row(
+                3,
+                "shell",
+                "started",
+                Some("worker-a"),
+                Some("turn-1"),
+                Some("call-reuse"),
+            ),
+            tool_row(
+                4,
+                "shell",
+                "succeeded",
+                Some("worker-a"),
+                Some("turn-1"),
+                Some("call-reuse"),
+            ),
+            tool_row(
+                5,
+                "shell",
+                "started",
+                Some("worker-b"),
+                Some("turn-1"),
+                Some("call-reuse"),
+            ),
+            tool_row(
+                6,
+                "shell",
+                "succeeded",
+                Some("worker-b"),
+                Some("turn-1"),
+                Some("call-reuse"),
+            ),
+            tool_row(
+                7,
+                "shell",
+                "started",
+                None,
+                Some("turn-2"),
+                Some("call-reuse"),
+            ),
+            tool_row(
+                8,
+                "shell",
+                "started",
+                None,
+                Some("turn-2"),
+                Some("call-reuse"),
+            ),
+        ];
+        let projected = page(&rows);
+        assert_eq!(projected.entries.len(), 5);
+        let worker_a: Vec<_> = projected
+            .entries
+            .iter()
+            .filter(|entry| entry.id.worker_id.as_deref() == Some("worker-a"))
+            .map(|entry| entry.result)
+            .collect();
+        assert_eq!(
+            worker_a,
+            [WorkLogResult::Failed, WorkLogResult::Succeeded],
+            "retry cycles keep the failed attempt and the successful retry separate"
+        );
+        let worker_b: Vec<_> = projected
+            .entries
+            .iter()
+            .filter(|entry| entry.id.worker_id.as_deref() == Some("worker-b"))
+            .map(|entry| entry.result)
+            .collect();
+        assert_eq!(worker_b, [WorkLogResult::Succeeded]);
+        let main_turn_2: Vec<_> = projected
+            .entries
+            .iter()
+            .filter(|entry| entry.id.turn_id.as_deref() == Some("turn-2"))
+            .map(|entry| entry.result)
+            .collect();
+        assert_eq!(
+            main_turn_2,
+            [WorkLogResult::Started, WorkLogResult::Started],
+            "reused operation IDs split into proven start cycles"
+        );
+        assert_eq!(
+            projected.coverage.known_workers,
+            [Some("worker-a".into()), Some("worker-b".into()), None]
+        );
+        let table = evidence_table(&projected, true);
+        assert!(table.rows.iter().all(|row| {
+            !row.cells
+                .iter()
+                .any(|cell| cell.contains("worker-a") || cell.contains("worker-b"))
+        }));
+
+        // Workspace projection keeps colliding operation/session IDs separate
+        // by exact source identity.
+        let mut other_source = tool_row(
+            9,
+            "shell",
+            "started",
+            Some("worker-a"),
+            Some("turn-1"),
+            Some("call-reuse"),
+        );
+        other_source.harness_id = ExtensionId::parse("harness.pi").unwrap();
+        let mut all: Vec<&Observation> = rows.iter().collect();
+        all.push(&other_source);
+        let workspace = project_workspace(&all, ReadSnapshot::default(), false);
+        assert_eq!(
+            workspace
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.id.source_id == "harness.codex"
+                        && entry.id.operation_id.as_deref() == Some("call-reuse")
+                })
+                .count(),
+            5
+        );
+        assert_eq!(
+            workspace
+                .entries
+                .iter()
+                .filter(|entry| entry.id.source_id == "harness.pi")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn v2_g05_page() {
+        let rows = [
+            lifecycle_row(1, "running", None, None, Some("turn-1")),
+            lifecycle_row(2, "running", None, None, Some("turn-1")),
+            tool_row(
+                3,
+                "shell",
+                "failed",
+                None,
+                Some("turn-1"),
+                Some("call-result-only"),
+            ),
+        ];
+        let refs: Vec<&Observation> = rows.iter().collect();
+        let partial = project_session(
+            &refs,
+            WorkAgent::new("harness.codex", "session-a"),
+            ReadSnapshot::default(),
+            true,
+        );
+        assert!(
+            !partial.entries.iter().any(|entry| {
+                entry.label == "Turn started"
+                    || (entry.action == WorkLogAction::Lifecycle
+                        && entry.result == WorkLogResult::Started)
+            }),
+            "truncated page must not invent a start: {:?}",
+            partial
+                .entries
+                .iter()
+                .map(|entry| (&entry.label, entry.result))
+                .collect::<Vec<_>>()
+        );
+        let progress: Vec<_> = partial
+            .entries
+            .iter()
+            .filter(|entry| entry.action == WorkLogAction::Lifecycle)
+            .collect();
+        assert_eq!(progress.len(), 1);
+        assert_eq!(progress[0].label, "Turn running");
+        assert_eq!(progress[0].result, WorkLogResult::Recorded);
+        let results: Vec<_> = partial
+            .entries
+            .iter()
+            .filter(|entry| entry.id.operation_id.as_deref() == Some("call-result-only"))
+            .collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].result, WorkLogResult::Failed);
+        assert_eq!(results[0].id.turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(partial.entries.len(), 2);
+        assert!(partial.coverage.partial);
+        let older = partial
+            .older
+            .as_ref()
+            .expect("truncated page keeps the continuation cursor");
+        assert_eq!(older.event_id, "event-1");
+        assert_eq!(older.revision, 0);
+        assert!(partial.newer.is_none());
+
+        // Positive control: the complete page proves the initial start while
+        // still keeping the result-only operation evidence.
+        let complete = project_session(
+            &refs,
+            WorkAgent::new("harness.codex", "session-a"),
+            ReadSnapshot::default(),
+            false,
+        );
+        assert_eq!(
+            complete
+                .entries
+                .iter()
+                .filter(|entry| entry.label == "Turn started")
+                .count(),
+            1
+        );
+        assert_eq!(
+            complete
+                .entries
+                .iter()
+                .filter(|entry| entry.label == "Turn running")
+                .count(),
+            0
+        );
+        assert!(complete.older.is_none());
+        assert_eq!(
+            complete
+                .entries
+                .iter()
+                .filter(|entry| entry.id.operation_id.as_deref() == Some("call-result-only"))
+                .count(),
+            1
+        );
+
+        // Selection identity stays stable when a result arrives for the
+        // selected start and when the read snapshot advances.
+        let start_only = page(&[tool_row(
+            20,
+            "shell",
+            "started",
+            None,
+            Some("turn-1"),
+            Some("call-live"),
+        )]);
+        let finished = page(&[
+            tool_row(
+                20,
+                "shell",
+                "started",
+                None,
+                Some("turn-1"),
+                Some("call-live"),
+            ),
+            tool_row(
+                21,
+                "shell",
+                "succeeded",
+                None,
+                Some("turn-1"),
+                Some("call-live"),
+            ),
+        ]);
+        assert_eq!(start_only.entries.len(), 1);
+        assert_eq!(finished.entries.len(), 1);
+        assert_eq!(
+            start_only.entries[0].id, finished.entries[0].id,
+            "selection identity stays stable across a start to finish update"
+        );
+
+        let result_row = tool_row(
+            3,
+            "shell",
+            "failed",
+            None,
+            Some("turn-1"),
+            Some("call-result-only"),
+        );
+        let first = project_session(
+            &[&result_row],
+            WorkAgent::new("harness.codex", "session-a"),
+            ReadSnapshot::from(1),
+            true,
+        );
+        let next = project_session(
+            &[&result_row],
+            WorkAgent::new("harness.codex", "session-a"),
+            ReadSnapshot::from(2),
+            true,
+        );
+        assert_eq!(first.entries.len(), 1);
+        assert_eq!(next.entries.len(), 1);
+        assert_eq!(
+            first.entries[0].id, next.entries[0].id,
+            "selection identity is independent of the read snapshot watermark"
+        );
+    }
+
+    #[test]
+    fn v2_g05_refs() {
+        let rows = vec![
+            lifecycle_row(1, "running", None, Some("worker-a"), Some("turn-1")),
+            lifecycle_row(2, "running", None, Some("worker-a"), Some("turn-1")),
+            tool_row(
+                3,
+                "shell",
+                "started",
+                Some("worker-a"),
+                Some("turn-1"),
+                Some("call-secret"),
+            ),
+            tool_row(
+                4,
+                "shell",
+                "succeeded",
+                Some("worker-a"),
+                Some("turn-1"),
+                Some("call-secret"),
+            ),
+            lifecycle_row(5, "completed", None, Some("worker-a"), Some("turn-1")),
+        ];
+        let projected = page(&rows);
+        assert_eq!(
+            projected
+                .entries
+                .iter()
+                .map(|entry| entry.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Turn started", "Command not captured", "Turn completed"]
+        );
+        let table = evidence_table(&projected, true);
+        assert_eq!(table.rows.len(), 3);
+        let exact = [
+            "worker-a",
+            "turn-1",
+            "call-secret",
+            "event-1",
+            "event-2",
+            "event-3",
+            "event-4",
+            "event-5",
+        ];
+        for row in &table.rows {
+            for cell in &row.cells {
+                for needle in exact {
+                    assert!(
+                        !cell.contains(needle),
+                        "ordinary cell leaked {needle}: {cell}"
+                    );
+                }
+            }
+            for detail in &row.details {
+                for needle in exact {
+                    assert!(
+                        !detail.label.contains(needle) && !detail.value.contains(needle),
+                        "ordinary detail leaked {needle}: {detail:?}"
+                    );
+                }
+            }
+        }
+        for context in &table.context {
+            for needle in exact {
+                assert!(
+                    !context.label.contains(needle) && !context.value.contains(needle),
+                    "context leaked {needle}: {context:?}"
+                );
+            }
+        }
+
+        let command = projected
+            .entries
+            .iter()
+            .find(|entry| entry.action == WorkLogAction::Command)
+            .expect("command entry");
+        let references = command.reference_lines();
+        for expected in [
+            "Source  harness.codex",
+            "Session  session-a",
+            "Worker  worker-a",
+            "Turn  turn-1",
+            "Operation  call-secret",
+            "Invocation  event-3 · revision 0",
+            "Result event  event-4 · revision 0",
+        ] {
+            assert!(
+                references.iter().any(|line| line == expected),
+                "missing {expected:?} in {references:?}"
+            );
+        }
+        let plain = command.copy_text(false);
+        assert!(
+            !plain.contains("event-3")
+                && !plain.contains("call-secret")
+                && !plain.contains("worker-a")
+        );
+        let detailed = command.copy_text(true);
+        assert!(detailed.contains("Operation  call-secret"));
+        assert!(detailed.contains("Result event  event-4 · revision 0"));
+
+        let started = projected
+            .entries
+            .iter()
+            .find(|entry| entry.label == "Turn started")
+            .expect("turn start");
+        assert!(
+            started
+                .reference_lines()
+                .iter()
+                .any(|line| line == "Invocation  event-1 · revision 0")
+        );
+        let completed = projected
+            .entries
+            .iter()
+            .find(|entry| entry.label == "Turn completed")
+            .expect("turn completion");
+        assert!(
+            completed
+                .reference_lines()
+                .iter()
+                .any(|line| line == "Invocation  event-5 · revision 0")
+        );
+    }
+
+    #[test]
+    fn v2_g05_transitions() {
+        let rows = vec![
+            lifecycle_row(1, "running", None, None, Some("turn-1")),
+            lifecycle_row(2, "running", None, None, Some("turn-1")),
+            lifecycle_row(3, "paused", Some("waiting"), None, Some("turn-1")),
+            lifecycle_row(4, "running", None, None, Some("turn-1")),
+            lifecycle_row(5, "running", None, None, Some("turn-1")),
+            lifecycle_row(6, "interrupted", Some("user_abort"), None, Some("turn-1")),
+            lifecycle_row(7, "failed", Some("late_failure"), None, Some("turn-1")),
+            lifecycle_row(8, "completed", None, None, Some("turn-1")),
+        ];
+        let projected = page(&rows);
+        assert_eq!(
+            projected
+                .entries
+                .iter()
+                .map(|entry| (entry.label.as_str(), entry.result))
+                .collect::<Vec<_>>(),
+            [
+                ("Turn started", WorkLogResult::Started),
+                ("Turn paused · waiting", WorkLogResult::Recorded),
+                ("Turn resumed", WorkLogResult::Started),
+                ("Turn interrupted · user_abort", WorkLogResult::Interrupted),
+                ("Turn failed · late_failure", WorkLogResult::Failed),
+                ("Turn completed", WorkLogResult::Completed),
+            ]
+        );
+        assert!(
+            projected
+                .entries
+                .iter()
+                .all(|entry| entry.action == WorkLogAction::Lifecycle)
+        );
     }
 }

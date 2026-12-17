@@ -2196,7 +2196,7 @@ mod tests {
                 "Opened PR owner/repo#42",
                 "Turn interrupted · codex_task_aborted",
                 "lint · failed",
-                "Turn started",
+                "Turn running",
                 "kiro_error · error",
                 "Turn completed · worker",
                 "Edit · target not captured · 1 added · 2 updated"
