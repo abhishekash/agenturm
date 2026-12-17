@@ -157,28 +157,70 @@ impl StorePair {
     }
 }
 
-fn event(
-    event_id: &str,
-    revision: u32,
-    session: &str,
-    worker: Option<&str>,
-    turn: Option<&str>,
-    operation: Option<&str>,
+struct EventInput<'a> {
+    event_id: &'a str,
+    session: &'a str,
     observed_at_unix_ns: u64,
     kind: ObservationKind,
-) -> StoredObservation {
+    revision: u32,
+    worker: Option<&'a str>,
+    turn: Option<&'a str>,
+    operation: Option<&'a str>,
+}
+
+impl<'a> EventInput<'a> {
+    fn new(
+        event_id: &'a str,
+        session: &'a str,
+        observed_at_unix_ns: u64,
+        kind: ObservationKind,
+    ) -> Self {
+        Self {
+            event_id,
+            session,
+            observed_at_unix_ns,
+            kind,
+            revision: 0,
+            worker: None,
+            turn: None,
+            operation: None,
+        }
+    }
+
+    fn revision(mut self, revision: u32) -> Self {
+        self.revision = revision;
+        self
+    }
+
+    fn worker(mut self, worker: Option<&'a str>) -> Self {
+        self.worker = worker;
+        self
+    }
+
+    fn turn(mut self, turn: Option<&'a str>) -> Self {
+        self.turn = turn;
+        self
+    }
+
+    fn operation(mut self, operation: Option<&'a str>) -> Self {
+        self.operation = operation;
+        self
+    }
+}
+
+fn event(input: EventInput<'_>) -> StoredObservation {
     StoredObservation {
-        event_id: event_id.into(),
-        revision,
+        event_id: input.event_id.into(),
+        revision: input.revision,
         identity: ObservationIdentity {
             scope: StoredScope::Session,
-            session_id: Some(session.into()),
-            worker_id: worker.map(str::to_owned),
-            turn_id: turn.map(str::to_owned),
-            operation_id: operation.map(str::to_owned),
+            session_id: Some(input.session.into()),
+            worker_id: input.worker.map(str::to_owned),
+            turn_id: input.turn.map(str::to_owned),
+            operation_id: input.operation.map(str::to_owned),
         },
-        observed_at_unix_ns,
-        kind,
+        observed_at_unix_ns: input.observed_at_unix_ns,
+        kind: input.kind,
     }
 }
 
@@ -189,87 +231,99 @@ fn generic_events(source_index: usize) -> Vec<StoredObservation> {
         let at = BASE_TIME_NS + (session_index as u64) * 1_000;
         let prefix = format!("fixture-event-s{source_index}-s{session_index:02}");
         events.push(event(
-            &format!("{prefix}-activity"),
-            0,
-            &session,
-            None,
-            None,
-            None,
-            at + 10,
-            ObservationKind::Activity {
-                category: "work".into(),
-            },
+            EventInput::new(
+                &format!("{prefix}-activity"),
+                &session,
+                at + 10,
+                ObservationKind::Activity {
+                    category: "work".into(),
+                },
+            )
+            .revision(0)
+            .worker(None)
+            .turn(None)
+            .operation(None),
         ));
         events.push(event(
-            &format!("{prefix}-lifecycle"),
-            0,
-            &session,
-            None,
-            Some(format!("turn-main-{session_index:02}").as_str()),
-            None,
-            at + 20,
-            ObservationKind::Lifecycle {
-                state: "running".into(),
-                reason_code: None,
-            },
+            EventInput::new(
+                &format!("{prefix}-lifecycle"),
+                &session,
+                at + 20,
+                ObservationKind::Lifecycle {
+                    state: "running".into(),
+                    reason_code: None,
+                },
+            )
+            .revision(0)
+            .worker(None)
+            .turn(Some(format!("turn-main-{session_index:02}").as_str()))
+            .operation(None),
         ));
         let input = (session_index as u64 + 1) * 10;
         let output = session_index as u64 + 1;
         events.push(event(
-            &format!("{prefix}-usage"),
-            0,
-            &session,
-            None,
-            None,
-            None,
-            BASE_TIME_NS + DAY_NS + (session_index as u64) * 1_000,
-            ObservationKind::Usage {
-                input_tokens: Some(input),
-                output_tokens: Some(output),
-                cache_read_tokens: None,
-                cache_write_tokens: None,
-                total_tokens: Some(input + output),
-            },
-        ));
-        events.push(event(
-            &format!("{prefix}-request"),
-            0,
-            &session,
-            None,
-            Some(format!("turn-req-{session_index:02}").as_str()),
-            None,
-            at + 40,
-            ObservationKind::NativeRequest(NativeRequest {
-                request_id: request_id(source_index, session_index),
-                request_kind: NativeRequestKind::Approval,
-                state: NativeRequestState::Requested,
-            }),
-        ));
-        events.push(event(
-            &format!("{prefix}-tool"),
-            0,
-            &session,
-            None,
-            Some(format!("turn-work-{session_index:02}").as_str()),
-            None,
-            at + 50,
-            ObservationKind::Tool {
-                category: "shell".into(),
-                result: "succeeded".into(),
-            },
-        ));
-        if session_index % 2 == 0 {
-            events.push(event(
-                &format!("{prefix}-message"),
-                0,
+            EventInput::new(
+                &format!("{prefix}-usage"),
                 &session,
-                None,
-                Some(format!("turn-main-{session_index:02}").as_str()),
-                None,
-                at + 60,
-                ObservationKind::Message {
-                    role: "user".into(),
+                BASE_TIME_NS + DAY_NS + (session_index as u64) * 1_000,
+                ObservationKind::Usage {
+                    input_tokens: Some(input),
+                    output_tokens: Some(output),
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
+                    total_tokens: Some(input + output),
                 },
+            )
+            .revision(0)
+            .worker(None)
+            .turn(None)
+            .operation(None),
+        ));
+        events.push(event(
+            EventInput::new(
+                &format!("{prefix}-request"),
+                &session,
+                at + 40,
+                ObservationKind::NativeRequest(NativeRequest {
+                    request_id: request_id(source_index, session_index),
+                    request_kind: NativeRequestKind::Approval,
+                    state: NativeRequestState::Requested,
+                }),
+            )
+            .revision(0)
+            .worker(None)
+            .turn(Some(format!("turn-req-{session_index:02}").as_str()))
+            .operation(None),
+        ));
+        events.push(event(
+            EventInput::new(
+                &format!("{prefix}-tool"),
+                &session,
+                at + 50,
+                ObservationKind::Tool {
+                    category: "shell".into(),
+                    result: "succeeded".into(),
+                },
+            )
+            .revision(0)
+            .worker(None)
+            .turn(Some(format!("turn-work-{session_index:02}").as_str()))
+            .operation(None),
+        ));
+        if session_index.is_multiple_of(2) {
+            events.push(event(
+                EventInput::new(
+                    &format!("{prefix}-message"),
+                    &session,
+                    at + 60,
+                    ObservationKind::Message {
+                        role: "user".into(),
+                    },
+                )
+                .revision(0)
+                .worker(None)
+                .turn(Some(format!("turn-main-{session_index:02}").as_str()))
+                .operation(None),
             ));
         }
     }
@@ -279,141 +333,161 @@ fn generic_events(source_index: usize) -> Vec<StoredObservation> {
     let scope_at = BASE_TIME_NS + 20_000;
     let scope_prefix = format!("fixture-event-s{source_index}-scope");
     events.push(event(
-        &format!("{scope_prefix}-main-activity"),
-        0,
-        SCOPE_SESSION,
-        None,
-        Some(SCOPE_TURN),
-        None,
-        scope_at + 10,
-        ObservationKind::Activity {
-            category: "scope-main".into(),
-        },
+        EventInput::new(
+            &format!("{scope_prefix}-main-activity"),
+            SCOPE_SESSION,
+            scope_at + 10,
+            ObservationKind::Activity {
+                category: "scope-main".into(),
+            },
+        )
+        .revision(0)
+        .worker(None)
+        .turn(Some(SCOPE_TURN))
+        .operation(None),
     ));
     events.push(event(
-        &format!("{scope_prefix}-worker-a-activity"),
-        0,
-        SCOPE_SESSION,
-        Some("worker-a"),
-        Some(SCOPE_TURN),
-        None,
-        scope_at + 30,
-        ObservationKind::Activity {
-            category: "scope-worker-a".into(),
-        },
+        EventInput::new(
+            &format!("{scope_prefix}-worker-a-activity"),
+            SCOPE_SESSION,
+            scope_at + 30,
+            ObservationKind::Activity {
+                category: "scope-worker-a".into(),
+            },
+        )
+        .revision(0)
+        .worker(Some("worker-a"))
+        .turn(Some(SCOPE_TURN))
+        .operation(None),
     ));
     events.push(event(
-        &format!("{scope_prefix}-worker-a-tool"),
-        0,
-        SCOPE_SESSION,
-        Some("worker-a"),
-        Some(SCOPE_TURN),
-        Some("op-worker-a"),
-        scope_at + 40,
-        ObservationKind::Tool {
-            category: "shell".into(),
-            result: "succeeded".into(),
-        },
+        EventInput::new(
+            &format!("{scope_prefix}-worker-a-tool"),
+            SCOPE_SESSION,
+            scope_at + 40,
+            ObservationKind::Tool {
+                category: "shell".into(),
+                result: "succeeded".into(),
+            },
+        )
+        .revision(0)
+        .worker(Some("worker-a"))
+        .turn(Some(SCOPE_TURN))
+        .operation(Some("op-worker-a")),
     ));
     events.push(event(
-        &format!("{scope_prefix}-worker-a-lifecycle"),
-        0,
-        SCOPE_SESSION,
-        Some("worker-a"),
-        Some(SCOPE_TURN),
-        None,
-        scope_at + 50,
-        ObservationKind::Lifecycle {
-            state: "running".into(),
-            reason_code: None,
-        },
+        EventInput::new(
+            &format!("{scope_prefix}-worker-a-lifecycle"),
+            SCOPE_SESSION,
+            scope_at + 50,
+            ObservationKind::Lifecycle {
+                state: "running".into(),
+                reason_code: None,
+            },
+        )
+        .revision(0)
+        .worker(Some("worker-a"))
+        .turn(Some(SCOPE_TURN))
+        .operation(None),
     ));
     events.push(event(
-        &format!("{scope_prefix}-worker-b-activity"),
-        0,
-        SCOPE_SESSION,
-        Some("worker-b"),
-        Some(SCOPE_TURN),
-        None,
-        scope_at + 60,
-        ObservationKind::Activity {
-            category: "scope-worker-b".into(),
-        },
+        EventInput::new(
+            &format!("{scope_prefix}-worker-b-activity"),
+            SCOPE_SESSION,
+            scope_at + 60,
+            ObservationKind::Activity {
+                category: "scope-worker-b".into(),
+            },
+        )
+        .revision(0)
+        .worker(Some("worker-b"))
+        .turn(Some(SCOPE_TURN))
+        .operation(None),
     ));
     events.push(event(
-        &format!("{scope_prefix}-worker-b-lifecycle"),
-        0,
-        SCOPE_SESSION,
-        Some("worker-b"),
-        Some(SCOPE_TURN),
-        None,
-        scope_at + 70,
-        ObservationKind::Lifecycle {
-            state: "completed".into(),
-            reason_code: None,
-        },
+        EventInput::new(
+            &format!("{scope_prefix}-worker-b-lifecycle"),
+            SCOPE_SESSION,
+            scope_at + 70,
+            ObservationKind::Lifecycle {
+                state: "completed".into(),
+                reason_code: None,
+            },
+        )
+        .revision(0)
+        .worker(Some("worker-b"))
+        .turn(Some(SCOPE_TURN))
+        .operation(None),
     ));
 
     // Session 1's typed request is closed by an exact permission decision.
     events.push(event(
-        &format!("fixture-event-s{source_index}-s01-close"),
-        0,
-        "session-01",
-        None,
-        Some("turn-req-01"),
-        None,
-        BASE_TIME_NS + 1_000 + 45,
-        ObservationKind::PermissionDecision(PermissionDecision {
-            request_id: Some(request_id(source_index, 1)),
-            decision: PermissionDecisionKind::Allowed,
-            capability: "shell".into(),
-            target: "command".into(),
-            scope: PermissionScope::Session,
-            origin: PermissionOrigin::User,
-        }),
+        EventInput::new(
+            &format!("fixture-event-s{source_index}-s01-close"),
+            "session-01",
+            BASE_TIME_NS + 1_000 + 45,
+            ObservationKind::PermissionDecision(PermissionDecision {
+                request_id: Some(request_id(source_index, 1)),
+                decision: PermissionDecisionKind::Allowed,
+                capability: "shell".into(),
+                target: "command".into(),
+                scope: PermissionScope::Session,
+                origin: PermissionOrigin::User,
+            }),
+        )
+        .revision(0)
+        .worker(None)
+        .turn(Some("turn-req-01"))
+        .operation(None),
     ));
 
     // Legacy pause pending request, plus a relationship used by roster/projection reads.
     events.push(event(
-        &format!("fixture-event-s{source_index}-s06-pause"),
-        0,
-        "session-06",
-        None,
-        Some("turn-main-06"),
-        None,
-        BASE_TIME_NS + 6_000 + 90,
-        ObservationKind::Lifecycle {
-            state: "paused".into(),
-            reason_code: Some("codex_approval_request".into()),
-        },
+        EventInput::new(
+            &format!("fixture-event-s{source_index}-s06-pause"),
+            "session-06",
+            BASE_TIME_NS + 6_000 + 90,
+            ObservationKind::Lifecycle {
+                state: "paused".into(),
+                reason_code: Some("codex_approval_request".into()),
+            },
+        )
+        .revision(0)
+        .worker(None)
+        .turn(Some("turn-main-06"))
+        .operation(None),
     ));
     events.push(event(
-        &format!("fixture-event-s{source_index}-s02-relationship"),
-        0,
-        "session-02",
-        None,
-        None,
-        None,
-        BASE_TIME_NS + 2_000 + 90,
-        ObservationKind::Relationship {
-            relationship_kind: RelationshipKind::Delegated,
-            parent_session_id: "parent-session".into(),
-        },
+        EventInput::new(
+            &format!("fixture-event-s{source_index}-s02-relationship"),
+            "session-02",
+            BASE_TIME_NS + 2_000 + 90,
+            ObservationKind::Relationship {
+                relationship_kind: RelationshipKind::Delegated,
+                parent_session_id: "parent-session".into(),
+            },
+        )
+        .revision(0)
+        .worker(None)
+        .turn(None)
+        .operation(None),
     ));
 
     // Pre-correction lifecycle fact; phase 2 appends revision 1.
     events.push(event(
-        &format!("fixture-event-s{source_index}-corr"),
-        0,
-        CORR_SESSION,
-        None,
-        Some("turn-corr"),
-        None,
-        BASE_TIME_NS + 5_000,
-        ObservationKind::Lifecycle {
-            state: "running".into(),
-            reason_code: None,
-        },
+        EventInput::new(
+            &format!("fixture-event-s{source_index}-corr"),
+            CORR_SESSION,
+            BASE_TIME_NS + 5_000,
+            ObservationKind::Lifecycle {
+                state: "running".into(),
+                reason_code: None,
+            },
+        )
+        .revision(0)
+        .worker(None)
+        .turn(Some("turn-corr"))
+        .operation(None),
     ));
     events
 }
@@ -422,59 +496,67 @@ fn late_events(source_index: usize) -> Vec<StoredObservation> {
     let at = BASE_TIME_NS + 70_000 + (source_index as u64) * 10;
     vec![
         event(
-            &format!("fixture-event-s{source_index}-corr"),
-            1,
-            CORR_SESSION,
-            None,
-            Some("turn-corr"),
-            None,
-            BASE_TIME_NS + 60_000,
-            ObservationKind::Lifecycle {
-                state: "failed".into(),
-                reason_code: Some("boom".into()),
-            },
+            EventInput::new(
+                &format!("fixture-event-s{source_index}-corr"),
+                CORR_SESSION,
+                BASE_TIME_NS + 60_000,
+                ObservationKind::Lifecycle {
+                    state: "failed".into(),
+                    reason_code: Some("boom".into()),
+                },
+            )
+            .revision(1)
+            .worker(None)
+            .turn(Some("turn-corr"))
+            .operation(None),
         ),
         event(
-            &format!("fixture-event-s{source_index}-late-activity"),
-            0,
-            LATE_SESSION,
-            None,
-            None,
-            None,
-            at,
-            ObservationKind::Activity {
-                category: "late-work".into(),
-            },
+            EventInput::new(
+                &format!("fixture-event-s{source_index}-late-activity"),
+                LATE_SESSION,
+                at,
+                ObservationKind::Activity {
+                    category: "late-work".into(),
+                },
+            )
+            .revision(0)
+            .worker(None)
+            .turn(None)
+            .operation(None),
         ),
         event(
-            &format!("fixture-event-s{source_index}-late-usage"),
-            0,
-            LATE_SESSION,
-            None,
-            None,
-            None,
-            BASE_TIME_NS + DAY_NS + 70_000 + (source_index as u64) * 10,
-            ObservationKind::Usage {
-                input_tokens: Some(7),
-                output_tokens: Some(3),
-                cache_read_tokens: None,
-                cache_write_tokens: None,
-                total_tokens: Some(10),
-            },
+            EventInput::new(
+                &format!("fixture-event-s{source_index}-late-usage"),
+                LATE_SESSION,
+                BASE_TIME_NS + DAY_NS + 70_000 + (source_index as u64) * 10,
+                ObservationKind::Usage {
+                    input_tokens: Some(7),
+                    output_tokens: Some(3),
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
+                    total_tokens: Some(10),
+                },
+            )
+            .revision(0)
+            .worker(None)
+            .turn(None)
+            .operation(None),
         ),
         event(
-            &format!("fixture-event-s{source_index}-late-request"),
-            0,
-            LATE_SESSION,
-            None,
-            Some("turn-late"),
-            None,
-            at + 5,
-            ObservationKind::NativeRequest(NativeRequest {
-                request_id: request_id(source_index, 9_000),
-                request_kind: NativeRequestKind::UserInput,
-                state: NativeRequestState::Requested,
-            }),
+            EventInput::new(
+                &format!("fixture-event-s{source_index}-late-request"),
+                LATE_SESSION,
+                at + 5,
+                ObservationKind::NativeRequest(NativeRequest {
+                    request_id: request_id(source_index, 9_000),
+                    request_kind: NativeRequestKind::UserInput,
+                    state: NativeRequestState::Requested,
+                }),
+            )
+            .revision(0)
+            .worker(None)
+            .turn(Some("turn-late"))
+            .operation(None),
         ),
     ]
 }
@@ -501,8 +583,8 @@ fn split_source_events(
             1
         } else {
             match mode {
-                BoundaryMode::Coarse => usize::from(current % 2 == 1),
-                BoundaryMode::Fine => usize::from(current % 2 == 0),
+                BoundaryMode::Coarse => usize::from(!current.is_multiple_of(2)),
+                BoundaryMode::Fine => usize::from(current.is_multiple_of(2)),
             }
         };
         buckets[bucket].push(event);
