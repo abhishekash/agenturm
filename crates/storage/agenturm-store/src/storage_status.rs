@@ -1,9 +1,12 @@
 //! Read-only storage status for Agenturm V2.
 //!
-//! The status path uses filesystem metadata and cheap SQLite page pragmas. It
-//! never initializes a database, starts discovery, takes a writer lease, runs
-//! a dbstat scan, checkpoints a live WAL, or emits paths, identifiers or row
-//! content. Unknown measurements remain null with a fixed reason.
+//! The status path snapshots the caller's main, WAL and rollback journal into
+//! a private temporary directory, opens that private copy read-only, and uses
+//! caller filesystem metadata plus cheap SQLite page pragmas. It never writes
+//! or creates caller main, WAL, SHM or sidecar files, starts discovery, takes a
+//! writer lease, runs a dbstat scan, checkpoints a live WAL, or emits paths,
+//! identifiers or row content. Unknown measurements remain null with a fixed
+//! reason.
 
 use crate::storage_profile::{
     EffectiveLimit, EffectiveStorageProfile, LimitOrigin, STORAGE_PROFILE_METADATA_KEY,
@@ -14,13 +17,17 @@ use rusqlite::OptionalExtension;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{self, Metadata};
-use std::io::ErrorKind;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Versioned JSON contract for `agenturm storage status`.
 pub const STORAGE_STATUS_SCHEMA: &str = "agenturm-storage-v2-status/1";
 
+const SNAPSHOT_ATTEMPTS: usize = 3;
+const SNAPSHOT_CHUNK_BYTES: usize = 1024 * 1024;
 const MIB_BYTES: u64 = 1024 * 1024;
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 const NANOS_PER_HOUR: u64 = 60 * 60 * NANOS_PER_SECOND;
@@ -320,48 +327,191 @@ struct OpenedMeasurements {
     profile_metadata: Option<String>,
 }
 
-/// Inspects one explicit existing database path without creating state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    size: u64,
+    #[cfg(unix)]
+    mtime: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(not(unix))]
+    modified: Option<SystemTime>,
+}
+
+impl FileIdentity {
+    fn from_metadata(metadata: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                size: metadata.len(),
+                mtime: metadata.mtime(),
+                mtime_nsec: metadata.mtime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                size: metadata.len(),
+                modified: metadata.modified().ok(),
+            }
+        }
+    }
+
+    fn size(self) -> u64 {
+        self.size
+    }
+}
+
+struct CollectedFiles {
+    files: FilesStatus,
+    main_state: MainState,
+    main_identity: Option<FileIdentity>,
+    wal_identity: Option<FileIdentity>,
+    journal_identity: Option<FileIdentity>,
+}
+
+struct SnapshotFailure;
+
+struct PrivateSnapshotDir {
+    path: PathBuf,
+}
+
+static SNAPSHOT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+impl PrivateSnapshotDir {
+    fn create() -> Option<Self> {
+        let base = std::env::temp_dir();
+        for _ in 0..64 {
+            let sequence = SNAPSHOT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let path = base.join(format!(
+                "agenturm-storage-status-{}-{stamp}-{sequence}",
+                std::process::id()
+            ));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Some(Self { path }),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateSnapshotDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+enum ExpectedSnapshotFile {
+    Absent,
+    Present(FileIdentity),
+}
+
+/// Inspects one explicit existing database path without creating caller state.
 pub fn inspect_storage_status(path: &Path) -> StorageStatusReport {
-    let (files, main_state) = collect_files(path);
-    match main_state {
+    let mut collected = collect_files(path);
+    match collected.main_state {
         MainState::Missing => {
             return unavailable_report(
                 StorageStatusKind::Missing,
                 "database path does not exist",
-                files,
+                collected.files,
             );
         }
         MainState::Error(reason) => {
-            return unavailable_report(StorageStatusKind::Error, reason, files);
+            return unavailable_report(StorageStatusKind::Error, reason, collected.files);
         }
         MainState::Regular => {}
     }
-    match read_measurements(path) {
-        Ok(opened) => ok_report(files, opened),
-        Err(reason) => unavailable_report(StorageStatusKind::Error, reason, files),
+    for attempt in 0..SNAPSHOT_ATTEMPTS {
+        if attempt > 0 {
+            collected = collect_files(path);
+            match collected.main_state {
+                MainState::Missing => {
+                    return unavailable_report(
+                        StorageStatusKind::Missing,
+                        "database path does not exist",
+                        collected.files,
+                    );
+                }
+                MainState::Error(reason) => {
+                    return unavailable_report(StorageStatusKind::Error, reason, collected.files);
+                }
+                MainState::Regular => {}
+            }
+        }
+        let Some(temp) = PrivateSnapshotDir::create() else {
+            return unavailable_report(
+                StorageStatusKind::Error,
+                "private snapshot directory is unavailable",
+                collected.files,
+            );
+        };
+        let snapshot_db = match create_consistent_snapshot(path, &collected, &temp) {
+            Ok(snapshot_db) => snapshot_db,
+            Err(SnapshotFailure) => continue,
+        };
+        return match read_measurements(&snapshot_db) {
+            Ok(opened) => ok_report(collected.files, opened),
+            Err(reason) => unavailable_report(StorageStatusKind::Error, reason, collected.files),
+        };
     }
+    unavailable_report(
+        StorageStatusKind::Error,
+        "database snapshot could not be created consistently",
+        collected.files,
+    )
 }
 
-fn collect_files(path: &Path) -> (FilesStatus, MainState) {
-    let (main, main_state) = main_snapshot(path);
-    let wal = sidecar_snapshot(&suffixed(path, "-wal"));
-    let shm = sidecar_snapshot(&suffixed(path, "-shm"));
+fn collect_files(path: &Path) -> CollectedFiles {
+    let (main, main_state, main_identity) = main_snapshot(path);
+    let (wal, wal_identity) = sidecar_snapshot(&suffixed(path, "-wal"));
+    let (shm, _) = sidecar_snapshot(&suffixed(path, "-shm"));
     let mut sidecars = BTreeMap::new();
+    let mut journal_identity = None;
     for (label, suffix) in SIDECAR_SUFFIXES {
-        sidecars.insert(label, sidecar_snapshot(&suffixed(path, suffix)));
+        let (snapshot, identity) = sidecar_snapshot(&suffixed(path, suffix));
+        if label == "journal" {
+            journal_identity = identity;
+        }
+        sidecars.insert(label, snapshot);
     }
-    (
-        FilesStatus {
+    CollectedFiles {
+        files: FilesStatus {
             main,
             wal,
             shm,
             sidecars,
         },
         main_state,
-    )
+        main_identity,
+        wal_identity,
+        journal_identity,
+    }
 }
 
-fn main_snapshot(path: &Path) -> (FileSnapshot, MainState) {
+fn main_snapshot(path: &Path) -> (FileSnapshot, MainState, Option<FileIdentity>) {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => (
             FileSnapshot {
@@ -371,6 +521,7 @@ fn main_snapshot(path: &Path) -> (FileSnapshot, MainState) {
                 reason: Some("database path does not exist".into()),
             },
             MainState::Missing,
+            None,
         ),
         Err(_) => (
             FileSnapshot {
@@ -380,6 +531,7 @@ fn main_snapshot(path: &Path) -> (FileSnapshot, MainState) {
                 reason: Some("database path could not be inspected".into()),
             },
             MainState::Error("database path could not be inspected"),
+            None,
         ),
         Ok(metadata) if !metadata.is_file() => (
             FileSnapshot {
@@ -389,6 +541,7 @@ fn main_snapshot(path: &Path) -> (FileSnapshot, MainState) {
                 reason: Some("database path is not a regular file".into()),
             },
             MainState::Error("database path is not a regular file"),
+            None,
         ),
         Ok(metadata) => {
             let (allocated_bytes, reason) = disk_allocation(&metadata);
@@ -400,41 +553,197 @@ fn main_snapshot(path: &Path) -> (FileSnapshot, MainState) {
                     reason,
                 },
                 MainState::Regular,
+                Some(FileIdentity::from_metadata(&metadata)),
             )
         }
     }
 }
 
-fn sidecar_snapshot(path: &Path) -> FileSnapshot {
+fn sidecar_snapshot(path: &Path) -> (FileSnapshot, Option<FileIdentity>) {
     match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => FileSnapshot {
-            present: Some(false),
-            bytes: Some(0),
-            allocated_bytes: Some(0),
-            reason: None,
-        },
-        Err(_) => FileSnapshot {
-            present: None,
-            bytes: None,
-            allocated_bytes: None,
-            reason: Some("known sidecar could not be inspected".into()),
-        },
-        Ok(metadata) if !metadata.is_file() => FileSnapshot {
-            present: Some(true),
-            bytes: None,
-            allocated_bytes: None,
-            reason: Some("known sidecar is not a regular file".into()),
-        },
-        Ok(metadata) => {
-            let (allocated_bytes, reason) = disk_allocation(&metadata);
+        Err(error) if error.kind() == ErrorKind::NotFound => (
+            FileSnapshot {
+                present: Some(false),
+                bytes: Some(0),
+                allocated_bytes: Some(0),
+                reason: None,
+            },
+            None,
+        ),
+        Err(_) => (
+            FileSnapshot {
+                present: None,
+                bytes: None,
+                allocated_bytes: None,
+                reason: Some("known sidecar could not be inspected".into()),
+            },
+            None,
+        ),
+        Ok(metadata) if !metadata.is_file() => (
             FileSnapshot {
                 present: Some(true),
-                bytes: Some(metadata.len()),
-                allocated_bytes,
-                reason,
-            }
+                bytes: None,
+                allocated_bytes: None,
+                reason: Some("known sidecar is not a regular file".into()),
+            },
+            None,
+        ),
+        Ok(metadata) => {
+            let (allocated_bytes, reason) = disk_allocation(&metadata);
+            (
+                FileSnapshot {
+                    present: Some(true),
+                    bytes: Some(metadata.len()),
+                    allocated_bytes,
+                    reason,
+                },
+                Some(FileIdentity::from_metadata(&metadata)),
+            )
         }
     }
+}
+
+fn create_consistent_snapshot(
+    source_db: &Path,
+    collected: &CollectedFiles,
+    temp: &PrivateSnapshotDir,
+) -> Result<PathBuf, SnapshotFailure> {
+    if collected.main_state != MainState::Regular {
+        return Err(SnapshotFailure);
+    }
+    let main_identity = collected.main_identity.ok_or(SnapshotFailure)?;
+    let main_expected = expected_snapshot_file(&collected.files.main, Some(main_identity))?;
+    let ExpectedSnapshotFile::Present(main_identity) = main_expected else {
+        return Err(SnapshotFailure);
+    };
+    let wal_expected = expected_snapshot_file(&collected.files.wal, collected.wal_identity)?;
+    let journal_snapshot = collected
+        .files
+        .sidecars
+        .get("journal")
+        .ok_or(SnapshotFailure)?;
+    let journal_expected = expected_snapshot_file(journal_snapshot, collected.journal_identity)?;
+
+    let snapshot_db = temp.path().join("snapshot.sqlite");
+    copy_snapshot_file(source_db, &snapshot_db, main_identity)?;
+    copy_optional_snapshot_file(source_db, "-wal", &snapshot_db, "-wal", &wal_expected)?;
+    copy_optional_snapshot_file(
+        source_db,
+        "-journal",
+        &snapshot_db,
+        "-journal",
+        &journal_expected,
+    )?;
+    verify_source_file(source_db, &main_expected)?;
+    verify_source_file(&suffixed(source_db, "-wal"), &wal_expected)?;
+    verify_source_file(&suffixed(source_db, "-journal"), &journal_expected)?;
+    Ok(snapshot_db)
+}
+
+fn expected_snapshot_file(
+    snapshot: &FileSnapshot,
+    identity: Option<FileIdentity>,
+) -> Result<ExpectedSnapshotFile, SnapshotFailure> {
+    match (snapshot.present, snapshot.bytes, identity) {
+        (Some(false), Some(0), None) => Ok(ExpectedSnapshotFile::Absent),
+        (Some(true), Some(size), Some(identity)) if identity.size() == size => {
+            Ok(ExpectedSnapshotFile::Present(identity))
+        }
+        _ => Err(SnapshotFailure),
+    }
+}
+
+fn copy_optional_snapshot_file(
+    source_db: &Path,
+    source_suffix: &str,
+    snapshot_db: &Path,
+    snapshot_suffix: &str,
+    expected: &ExpectedSnapshotFile,
+) -> Result<(), SnapshotFailure> {
+    match expected {
+        ExpectedSnapshotFile::Absent => Ok(()),
+        ExpectedSnapshotFile::Present(identity) => copy_snapshot_file(
+            &suffixed(source_db, source_suffix),
+            &suffixed(snapshot_db, snapshot_suffix),
+            *identity,
+        ),
+    }
+}
+
+fn verify_source_file(path: &Path, expected: &ExpectedSnapshotFile) -> Result<(), SnapshotFailure> {
+    match expected {
+        ExpectedSnapshotFile::Absent => match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            _ => Err(SnapshotFailure),
+        },
+        ExpectedSnapshotFile::Present(identity) => match fs::symlink_metadata(path) {
+            Ok(metadata)
+                if metadata.is_file() && FileIdentity::from_metadata(&metadata) == *identity =>
+            {
+                Ok(())
+            }
+            _ => Err(SnapshotFailure),
+        },
+    }
+}
+
+fn copy_snapshot_file(
+    source: &Path,
+    destination: &Path,
+    expected: FileIdentity,
+) -> Result<(), SnapshotFailure> {
+    let mut input = open_source_read_only(source).map_err(|_| SnapshotFailure)?;
+    let before = input.metadata().map_err(|_| SnapshotFailure)?;
+    if !before.is_file() || FileIdentity::from_metadata(&before) != expected {
+        return Err(SnapshotFailure);
+    }
+    let mut output = create_snapshot_file(destination).map_err(|_| SnapshotFailure)?;
+    let mut buffer = vec![0u8; SNAPSHOT_CHUNK_BYTES];
+    loop {
+        let read = input.read(&mut buffer).map_err(|_| SnapshotFailure)?;
+        if read == 0 {
+            break;
+        }
+        output
+            .write_all(&buffer[..read])
+            .map_err(|_| SnapshotFailure)?;
+    }
+    output.flush().map_err(|_| SnapshotFailure)?;
+    let after = input.metadata().map_err(|_| SnapshotFailure)?;
+    if FileIdentity::from_metadata(&after) != FileIdentity::from_metadata(&before) {
+        return Err(SnapshotFailure);
+    }
+    let current = fs::symlink_metadata(source).map_err(|_| SnapshotFailure)?;
+    if !current.is_file()
+        || FileIdentity::from_metadata(&current) != FileIdentity::from_metadata(&before)
+    {
+        return Err(SnapshotFailure);
+    }
+    Ok(())
+}
+
+fn open_source_read_only(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    options.open(path)
+}
+
+fn create_snapshot_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    options.open(path)
 }
 
 #[cfg(unix)]

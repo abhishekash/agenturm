@@ -4,6 +4,8 @@ use agenturm_kernel::{
 use agenturm_store::storage_profile::{STORAGE_PROFILE_METADATA_KEY, StorageProfile};
 use agenturm_store::{Store, WorkspaceLedger};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -44,6 +46,7 @@ fn v2_b03_absent() {
     assert_eq!(entries(&scratch.root), entries_before);
     assert!(!scratch.home.exists());
     assert!(!scratch.state.exists());
+    assert_temp_clean(&scratch);
 
     // Human output follows the same missing-archive contract.
     let human = run_storage(&scratch, &["status", "--db", path(&missing)]);
@@ -94,6 +97,7 @@ fn v2_b03_absent() {
     let ok_text = String::from_utf8_lossy(&ok.stdout);
     assert!(!ok_text.contains(path(&scratch.root)));
     assert!(!ok_text.contains(path(&default_db)));
+    assert_temp_clean(&scratch);
 }
 
 #[test]
@@ -126,6 +130,7 @@ fn v2_b03_active() {
     let shm_before = fs::metadata(&shm).unwrap().len();
     assert!(wal_before > 0, "WAL must contain uncheckpointed frames");
     let wal_digest_before = digest(&wal);
+    let caller_before = directory_snapshot(&scratch.root);
 
     let output = run_storage(&scratch, &["status", "--db", path(&db), "--json"]);
     assert_eq!(
@@ -179,10 +184,22 @@ fn v2_b03_active() {
             .ends_with(" MiB")
     );
 
-    // Reading status must not checkpoint or rewrite the live WAL or main file.
+    // Reading status must not checkpoint, rewrite, or touch any caller file,
+    // including the live WAL and SHM bytes and metadata.
     assert_eq!(fs::metadata(&wal).unwrap().len(), wal_before);
     assert_eq!(fs::metadata(&db).unwrap().len(), main_before);
     assert_eq!(digest(&wal), wal_digest_before);
+    assert_eq!(directory_snapshot(&scratch.root), caller_before);
+    assert_temp_clean(&scratch);
+
+    // Repeating status is idempotent and still leaves the caller untouched.
+    let repeated = json(&run_storage_ok(
+        &scratch,
+        &["status", "--db", path(&db), "--json"],
+    ));
+    assert_eq!(repeated, report);
+    assert_eq!(directory_snapshot(&scratch.root), caller_before);
+    assert_temp_clean(&scratch);
 
     // Positive control: the writer remains usable and its cursor is intact.
     writer
@@ -210,6 +227,7 @@ fn v2_b03_active() {
     let human = String::from_utf8(human.stdout).unwrap();
     assert!(human.contains("MiB"));
     assert!(human.contains("wal"));
+    assert_temp_clean(&scratch);
 }
 
 #[test]
@@ -229,12 +247,22 @@ fn v2_b03_legacy() {
         assert_eq!(count, 0, "legacy fixture has no profile metadata");
     }
 
+    let legacy_before = directory_snapshot(&scratch.root);
     let report = json(&run_storage_ok(
         &scratch,
         &["status", "--db", path(&db), "--json"],
     ));
     assert_eq!(report["schema"], SCHEMA);
     assert_eq!(report["status"], "ok");
+    assert_eq!(directory_snapshot(&scratch.root), legacy_before);
+    assert_temp_clean(&scratch);
+    let repeated = json(&run_storage_ok(
+        &scratch,
+        &["status", "--db", path(&db), "--json"],
+    ));
+    assert_eq!(repeated, report);
+    assert_eq!(directory_snapshot(&scratch.root), legacy_before);
+    assert_temp_clean(&scratch);
     let profile = &report["profile"];
     assert_eq!(profile["state"], "legacy_unmanaged");
     assert_eq!(profile["managed"], false);
@@ -277,6 +305,8 @@ fn v2_b03_legacy() {
     assert!(human.contains("unlimited"));
     assert!(!human.contains("balanced"));
     assert!(!human.contains("lightweight"));
+    assert_eq!(directory_snapshot(&scratch.root), legacy_before);
+    assert_temp_clean(&scratch);
 
     // Positive control: selected profile metadata keeps its profile/origin
     // details distinct from unmanaged legacy history.
@@ -342,6 +372,7 @@ fn v2_b03_unknown() {
         &["status", "--db", path(&db), "--json"],
     ));
     assert_eq!(report["status"], "ok");
+    assert_temp_clean(&scratch);
     let protected = &report["protected"];
     assert_eq!(
         protected["components"]["saved_tasks"]["bytes"],
@@ -396,6 +427,7 @@ fn v2_b03_unknown() {
         &["status", "--db", path(&free_db), "--json"],
     ));
     assert_eq!(free_report["status"], "ok");
+    assert_temp_clean(&scratch);
     let free_pages = free_report["database"]["free_pages"].as_u64().unwrap();
     let page_size = free_report["database"]["page_size"].as_u64().unwrap();
     assert!(free_pages > 0, "fixture must create reusable pages");
@@ -464,6 +496,172 @@ fn v2_b03_unknown() {
     assert!(protected["components"]["saved_tasks"]["reason"].is_string());
     assert!(unknown["human"]["raw_allocation"].is_null());
     assert!(unknown["human"]["known_protected"].is_null());
+    assert_temp_clean(&scratch);
+}
+
+#[test]
+fn v2_b03_wal_only() {
+    let scratch = Scratch::new("wal-only");
+    let caller = scratch.root.join("caller");
+    let db = caller.join("history.sqlite");
+    create_wal_only_fixture(&scratch, &caller, &db);
+    let main_len = fs::metadata(&db).unwrap().len();
+    let wal_len = fs::metadata(sidecar(&db, "-wal")).unwrap().len();
+    assert_eq!(
+        entries(&caller),
+        vec!["history.sqlite".to_owned(), "history.sqlite-wal".to_owned()]
+    );
+    assert!(!sidecar(&db, "-shm").exists());
+    let caller_before = directory_snapshot(&caller);
+
+    let report = json(&run_storage_ok(
+        &scratch,
+        &["status", "--db", path(&db), "--json"],
+    ));
+    assert_eq!(report["status"], "ok");
+    assert_eq!(report["database"]["journal_mode"], "wal");
+    assert_eq!(report["files"]["main"]["bytes"], main_len);
+    assert_eq!(report["files"]["wal"]["bytes"], wal_len);
+    assert_eq!(report["files"]["shm"]["present"], false);
+    assert_eq!(report["files"]["shm"]["bytes"], 0);
+    assert_eq!(
+        report["footprint"]["raw_allocation_bytes"],
+        main_len + wal_len
+    );
+    assert_eq!(
+        report["footprint"]["wal_accounting"]["wal_bytes_in_raw_allocation"],
+        true
+    );
+    assert_eq!(
+        report["footprint"]["wal_accounting"]["wal_frames_in_sqlite_page_count"],
+        true
+    );
+    let page_bytes = report["database"]["sqlite_page_bytes"].as_u64().unwrap();
+    assert!(
+        page_bytes > main_len,
+        "WAL frames must be visible logically"
+    );
+    assert!(!sidecar(&db, "-shm").exists(), "status must not create SHM");
+    assert_eq!(directory_snapshot(&caller), caller_before);
+    assert_temp_clean(&scratch);
+
+    let repeated = json(&run_storage_ok(
+        &scratch,
+        &["status", "--db", path(&db), "--json"],
+    ));
+    assert_eq!(repeated, report);
+    assert!(!sidecar(&db, "-shm").exists());
+    assert_eq!(directory_snapshot(&caller), caller_before);
+    assert_temp_clean(&scratch);
+}
+
+#[test]
+fn v2_b03_clean_wal() {
+    let scratch = Scratch::new("clean-wal");
+    let caller = scratch.root.join("caller");
+    fs::create_dir(&caller).unwrap();
+    let db = caller.join("history.sqlite");
+    create_fixture(&db);
+    remove_writer_lock(&db);
+    for suffix in ["-wal", "-shm"] {
+        let path = sidecar(&db, suffix);
+        if path.exists() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    assert_eq!(entries(&caller), vec!["history.sqlite".to_owned()]);
+    let main_len = fs::metadata(&db).unwrap().len();
+    let caller_before = directory_snapshot(&caller);
+
+    let first = json(&run_storage_ok(
+        &scratch,
+        &["status", "--db", path(&db), "--json"],
+    ));
+    assert_eq!(first["status"], "ok");
+    assert_eq!(first["files"]["main"]["bytes"], main_len);
+    assert_eq!(first["files"]["wal"]["present"], false);
+    assert_eq!(first["files"]["wal"]["bytes"], 0);
+    assert_eq!(first["files"]["shm"]["present"], false);
+    assert_eq!(first["files"]["shm"]["bytes"], 0);
+    assert_eq!(first["footprint"]["raw_allocation_bytes"], main_len);
+    assert!(
+        first["human"]["raw_allocation"]
+            .as_str()
+            .unwrap()
+            .ends_with(" MiB")
+    );
+    assert_eq!(entries(&caller), vec!["history.sqlite".to_owned()]);
+    assert!(!sidecar(&db, "-wal").exists());
+    assert!(!sidecar(&db, "-shm").exists());
+    assert_eq!(directory_snapshot(&caller), caller_before);
+    assert_temp_clean(&scratch);
+
+    let second = json(&run_storage_ok(
+        &scratch,
+        &["status", "--db", path(&db), "--json"],
+    ));
+    assert_eq!(second, first, "clean WAL status must be idempotent");
+    assert_eq!(entries(&caller), vec!["history.sqlite".to_owned()]);
+    assert!(!sidecar(&db, "-wal").exists());
+    assert!(!sidecar(&db, "-shm").exists());
+    assert_eq!(directory_snapshot(&caller), caller_before);
+    assert_temp_clean(&scratch);
+}
+
+#[cfg(unix)]
+#[test]
+fn v2_b03_readonly_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("readonly");
+    let caller = scratch.root.join("caller");
+    let db = caller.join("history.sqlite");
+    create_wal_only_fixture(&scratch, &caller, &db);
+    let wal = sidecar(&db, "-wal");
+    let main_len = fs::metadata(&db).unwrap().len();
+    let wal_len = fs::metadata(&wal).unwrap().len();
+    assert!(!sidecar(&db, "-shm").exists());
+
+    let mut restore = RestorePermissions::default();
+    restore.record(&db);
+    restore.record(&wal);
+    restore.record(&caller);
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&wal, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&caller, fs::Permissions::from_mode(0o555)).unwrap();
+    assert_eq!(entry_mode(&fs::metadata(&caller).unwrap()), 0o555);
+    let caller_before = directory_snapshot(&caller);
+
+    let report = json(&run_storage_ok(
+        &scratch,
+        &["status", "--db", path(&db), "--json"],
+    ));
+    assert_eq!(report["status"], "ok");
+    assert_eq!(report["files"]["main"]["bytes"], main_len);
+    assert_eq!(report["files"]["wal"]["bytes"], wal_len);
+    assert_eq!(report["files"]["shm"]["present"], false);
+    assert_eq!(report["files"]["shm"]["bytes"], 0);
+    assert_eq!(
+        report["footprint"]["raw_allocation_bytes"],
+        main_len + wal_len
+    );
+    assert_eq!(report["database"]["journal_mode"], "wal");
+    assert!(report["database"]["page_count"].as_u64().unwrap() > 0);
+    assert_eq!(entry_mode(&fs::metadata(&caller).unwrap()), 0o555);
+    assert!(!sidecar(&db, "-shm").exists());
+    assert_eq!(directory_snapshot(&caller), caller_before);
+    assert_temp_clean(&scratch);
+
+    let repeated = json(&run_storage_ok(
+        &scratch,
+        &["status", "--db", path(&db), "--json"],
+    ));
+    assert_eq!(repeated, report);
+    assert_eq!(entry_mode(&fs::metadata(&caller).unwrap()), 0o555);
+    assert!(!sidecar(&db, "-shm").exists());
+    assert_eq!(directory_snapshot(&caller), caller_before);
+    assert_temp_clean(&scratch);
+    drop(restore);
 }
 
 #[test]
@@ -521,6 +719,7 @@ fn v2_b03_private() {
             .windows(CONTENT_SENTINEL.len())
             .any(|window| window == CONTENT_SENTINEL.as_bytes())
     );
+    let caller_before = directory_snapshot(&scratch.root);
 
     let json_output = run_storage(&scratch, &["status", "--db", path(&db), "--json"]);
     assert_eq!(
@@ -549,12 +748,15 @@ fn v2_b03_private() {
         path(&scratch.root),
         path(&scratch.home),
         path(&scratch.state),
+        path(&scratch.tmp),
     ] {
         assert!(
             !json_combined.contains(secret),
             "status JSON leaked private value {secret:?}"
         );
     }
+    assert_eq!(directory_snapshot(&scratch.root), caller_before);
+    assert_temp_clean(&scratch);
 
     let human = run_storage(&scratch, &["status", "--db", path(&db)]);
     assert_eq!(human.status.code(), Some(0));
@@ -570,18 +772,22 @@ fn v2_b03_private() {
         path(&scratch.root),
         path(&scratch.home),
         path(&scratch.state),
+        path(&scratch.tmp),
     ] {
         assert!(
             !human_combined.contains(secret),
             "status human output leaked private value {secret:?}"
         );
     }
+    assert_eq!(directory_snapshot(&scratch.root), caller_before);
+    assert_temp_clean(&scratch);
 }
 
 struct Scratch {
     root: PathBuf,
     home: PathBuf,
     state: PathBuf,
+    tmp: PathBuf,
 }
 
 impl Scratch {
@@ -603,7 +809,14 @@ impl Scratch {
         let root = fs::canonicalize(&root).unwrap();
         let home = root.join("home");
         let state = root.join("state");
-        Self { root, home, state }
+        let tmp = root.join("tmp");
+        fs::create_dir(&tmp).unwrap();
+        Self {
+            root,
+            home,
+            state,
+            tmp,
+        }
     }
 }
 
@@ -620,6 +833,7 @@ fn run_storage(scratch: &Scratch, args: &[&str]) -> Output {
         .env_clear()
         .env("HOME", &scratch.home)
         .env("XDG_STATE_HOME", &scratch.state)
+        .env("TMPDIR", &scratch.tmp)
         .env("PATH", "")
         .output()
         .unwrap()
@@ -690,6 +904,134 @@ fn entries(root: &Path) -> Vec<String> {
         .collect::<Vec<_>>();
     names.sort();
     names
+}
+
+fn assert_temp_clean(scratch: &Scratch) {
+    assert_eq!(
+        entries(&scratch.tmp),
+        Vec::<String>::new(),
+        "private snapshot temporary directory was not cleaned up"
+    );
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum EntryState {
+    Dir { mode: u32 },
+    File { mode: u32, len: u64, sha256: String },
+}
+
+fn directory_snapshot(root: &Path) -> BTreeMap<PathBuf, EntryState> {
+    let mut result = BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            let mode = entry_mode(&metadata);
+            if metadata.is_dir() {
+                result.insert(relative, EntryState::Dir { mode });
+                pending.push(path);
+            } else if metadata.is_file() {
+                result.insert(
+                    relative,
+                    EntryState::File {
+                        mode,
+                        len: metadata.len(),
+                        sha256: sha256_file(&path),
+                    },
+                );
+            } else {
+                panic!("unexpected non-regular fixture entry {}", path.display());
+            }
+        }
+    }
+    result
+}
+
+fn sha256_file(path: &Path) -> String {
+    let digest = Sha256::digest(fs::read(path).unwrap());
+    format!("{digest:x}")
+}
+
+fn entry_mode(metadata: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        0
+    }
+}
+
+fn create_wal_only_fixture(scratch: &Scratch, caller: &Path, db: &Path) {
+    let source_dir = scratch.root.join("wal-source");
+    let _ = fs::remove_dir_all(&source_dir);
+    fs::create_dir(&source_dir).unwrap();
+    let source_db = source_dir.join("history.sqlite");
+    let mut writer = Store::open_collector(&source_db).unwrap();
+    let observations = (0..40)
+        .map(|index| Observation {
+            harness_id: ExtensionId::parse("harness.fixture").unwrap(),
+            event_id: format!("wal-only-event-{index}"),
+            revision: 0,
+            identity: ObservationIdentity::session("wal-only-session"),
+            observed_at_unix_ns: index + 1,
+            kind: ObservationKind::Activity {
+                category: format!("wal-only-row-{index}"),
+            },
+        })
+        .collect::<Vec<_>>();
+    writer
+        .commit("harness.fixture", None, "cursor-wal-only", &observations)
+        .unwrap();
+    let source_wal = sidecar(&source_db, "-wal");
+    assert!(source_wal.is_file(), "source fixture must have a WAL");
+    assert!(sidecar(&source_db, "-shm").is_file());
+    fs::create_dir_all(caller).unwrap();
+    fs::copy(&source_db, db).unwrap();
+    fs::copy(&source_wal, sidecar(db, "-wal")).unwrap();
+    drop(writer);
+    assert!(!sidecar(db, "-shm").exists());
+}
+
+fn remove_writer_lock(db: &Path) {
+    let lock = db.parent().unwrap().join(format!(
+        ".{}.agenturm-writer.lock",
+        db.file_name().unwrap().to_string_lossy()
+    ));
+    if lock.exists() {
+        fs::remove_file(lock).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct RestorePermissions {
+    entries: Vec<(PathBuf, u32)>,
+}
+
+#[cfg(unix)]
+impl RestorePermissions {
+    fn record(&mut self, path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        self.entries.push((path.to_path_buf(), mode));
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RestorePermissions {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        for (path, mode) in &self.entries {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(*mode));
+        }
+    }
 }
 
 fn digest(path: &Path) -> Vec<u8> {
