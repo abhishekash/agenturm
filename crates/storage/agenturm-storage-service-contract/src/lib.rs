@@ -1081,7 +1081,13 @@ mod local {
             assert!(
                 Request::probe("a".repeat(32), "../other".into(), ProbeTopic::Protocol).is_err()
             );
-            assert!(PeerPolicy::synthetic_for_test(1000, 1000, 1000).is_err());
+            if cfg!(target_os = "macos") {
+                assert!(PeerPolicy::synthetic_for_test(1000, 1000, 1000).is_ok());
+                assert!(ServerPolicy::synthetic_for_test(1000, 1000, 1000).is_ok());
+            } else {
+                assert!(PeerPolicy::synthetic_for_test(1000, 1000, 1000).is_err());
+                assert!(ServerPolicy::synthetic_for_test(1000, 1000, 1000).is_err());
+            }
             assert!(PeerPolicy::synthetic_for_test(0, 1000, 1000).is_err());
             assert!(PeerPolicy::synthetic_for_test(1001, 0, 1000).is_err());
             assert!(PeerPolicy::synthetic_for_test(1001, 1000, 0).is_err());
