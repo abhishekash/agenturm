@@ -16,6 +16,7 @@
 
 mod automatic_retention;
 mod backup;
+pub mod cleanup_preview;
 mod content_grant;
 mod eval_detail;
 mod eval_inventory;
