@@ -3272,10 +3272,15 @@ impl Workspace {
     }
 
     fn open_inspect_picker(&mut self) {
+        let inline_prompt_supports_picker = self
+            .prompt_nav
+            .as_ref()
+            .is_none_or(|nav| nav.focus() == prompt::PromptFocus::Navigator && !nav.chooser_open());
         if self.prompt.is_none()
             && !self.help.is_open()
             && !self.palette.is_open()
             && !self.inspect_picker.is_open()
+            && inline_prompt_supports_picker
         {
             self.inspect_picker.open();
         }
@@ -3336,6 +3341,32 @@ impl Workspace {
             }
             return true;
         }
+        if self.help.is_open() {
+            if keymap::plain(key) == Some(KeyCode::Char('q')) && self.prompt.is_none() {
+                return true;
+            }
+            self.help.key(key);
+            return false;
+        }
+        if self.palette.is_open() {
+            return match self.palette.key(key) {
+                palette::Outcome::Open => false,
+                palette::Outcome::Help => {
+                    self.open_help();
+                    false
+                }
+                palette::Outcome::Cancel => {
+                    self.message = None;
+                    false
+                }
+                palette::Outcome::Run(id) => self.run_action(sender, &id),
+            };
+        }
+        // The Inspect picker is a modal over inline prompts too: its search,
+        // focus cycle and Escape precede navigator sections and the reader.
+        if self.inspect_picker.is_open() {
+            return self.inspect_picker_key(sender, key);
+        }
         // Explicit shell navigation must remain available while an inline
         // prompt is loading or displayed. Navigation closes the reader and
         // cancels its pending delivery before changing the section/view.
@@ -3365,8 +3396,8 @@ impl Workspace {
                 return false;
             }
         }
-        // Inline readers still own content keys before help, palette, export
-        // and filtering, just like the full-screen reader.
+        // Inline readers still own content keys before export and filtering,
+        // just like the full-screen reader.
         if self
             .prompt_nav
             .as_ref()
@@ -3377,30 +3408,6 @@ impl Workspace {
             }
             self.prompt_nav_key(sender, key);
             return false;
-        }
-        if self.help.is_open() {
-            if keymap::plain(key) == Some(KeyCode::Char('q')) && self.prompt.is_none() {
-                return true;
-            }
-            self.help.key(key);
-            return false;
-        }
-        if self.palette.is_open() {
-            return match self.palette.key(key) {
-                palette::Outcome::Open => false,
-                palette::Outcome::Help => {
-                    self.open_help();
-                    false
-                }
-                palette::Outcome::Cancel => {
-                    self.message = None;
-                    false
-                }
-                palette::Outcome::Run(id) => self.run_action(sender, &id),
-            };
-        }
-        if self.inspect_picker.is_open() {
-            return self.inspect_picker_key(sender, key);
         }
         let focus = self.focus();
         let colon_shortcut = key.code == KeyCode::Char(':')

@@ -100,12 +100,18 @@ impl InspectPicker {
         {
             self.focus = PickerControl::Search;
         }
+        if self.focus == PickerControl::Search {
+            // Search has no highlighted destination row, so Enter always
+            // activates the first visible match rather than a remembered row.
+            self.selected = 0;
+        }
     }
 
     fn cycle_focus(&mut self, forward: bool) {
         let controls = self.controls();
         if controls.is_empty() {
             self.focus = PickerControl::Search;
+            self.selected = 0;
             return;
         }
         let current = controls
@@ -118,10 +124,17 @@ impl InspectPicker {
             (current + controls.len() - 1) % controls.len()
         };
         self.focus = controls[next];
-        if let PickerControl::Destination(destination) = self.focus
-            && let Some(position) = self.visible().iter().position(|item| *item == destination)
-        {
-            self.selected = position;
+        match self.focus {
+            PickerControl::Destination(destination) => {
+                if let Some(position) = self.visible().iter().position(|item| *item == destination)
+                {
+                    self.selected = position;
+                }
+            }
+            PickerControl::Search => {
+                self.selected = 0;
+            }
+            PickerControl::Back => {}
         }
     }
 
@@ -243,6 +256,7 @@ impl InspectPicker {
         match control {
             PickerControl::Search => {
                 self.focus = PickerControl::Search;
+                self.selected = 0;
                 PickerOutcome::None
             }
             PickerControl::Back => {

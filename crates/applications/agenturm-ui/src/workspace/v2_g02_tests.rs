@@ -3,7 +3,9 @@
 //! These tests are black-box at the Workspace boundary so they can establish
 //! the red state before the navigation implementation changes.
 
-use super::tests::{catalog, mouse_at, press, session, workspace_text};
+use super::tests::{
+    catalog, mouse_at, press, prompt_page, session, session_history_page, workspace_text,
+};
 use super::*;
 use std::collections::BTreeSet;
 
@@ -331,6 +333,22 @@ fn v2_g02_picker() {
         workspace.history[0].selection,
         HistorySelection::All(WorkspaceView::Metrics)
     ));
+
+    // Host is explicitly reachable through the same picker focus order.
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('I')));
+    for _ in 0..3 {
+        assert!(!press(&mut workspace, &sender, KeyCode::Tab));
+    }
+    assert!(
+        workspace_text(&mut workspace, 80, 24).contains("› Host"),
+        "Host is reachable through the Inspect picker"
+    );
+    assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(WorkspaceRequest::Work(WorkCommand::HostHistory(None)))
+    ));
+    workspace.pending = None;
 }
 
 #[test]
@@ -521,6 +539,145 @@ fn v2_g02_focus() {
     assert!(workspace_text(&mut workspace, 120, 32).contains("› Search"));
     assert!(!press(&mut workspace, &sender, KeyCode::Esc));
     assert_eq!(workspace_text(&mut workspace, 120, 32), findings_origin);
+}
+
+#[test]
+fn v2_g02_search_focus() {
+    let (sender, requests) = mpsc::channel();
+    let mut workspace = fixture_workspace();
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('I')));
+    for _ in 0..5 {
+        assert!(!press(&mut workspace, &sender, KeyCode::Down));
+    }
+    let screen = workspace_text(&mut workspace, 80, 24);
+    assert!(screen.contains("› Findings"), "{screen}");
+    assert!(mouse_at(
+        &mut workspace,
+        &sender,
+        &screen,
+        "Search",
+        click()
+    ));
+    let search = workspace_text(&mut workspace, 80, 24);
+    assert!(search.contains("› Search"), "{search}");
+    assert!(!search.contains("› Findings"));
+    assert!(requests.try_recv().is_err());
+    assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(WorkspaceRequest::History {
+            selection: HistorySelection::All(WorkspaceView::Mcp),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn v2_g02_prompts_isolation() {
+    let (sender, requests) = mpsc::channel();
+    let mut workspace = fixture_workspace();
+    assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(WorkspaceRequest::History {
+            selection: HistorySelection::Session(_, SessionView::Overview),
+            ..
+        })
+    ));
+    workspace.finish(Ok(WorkspaceResponse::History(session_history_page(&[
+        "Session overview",
+        "Session details",
+    ]))));
+    assert!(!press(&mut workspace, &sender, KeyCode::Right));
+    assert_eq!(workspace.inspector_tab(), inspector::Tab::Prompts);
+    let anchor = match requests.try_recv().expect("prompts request") {
+        WorkspaceRequest::Work(WorkCommand::Prompts(anchor)) => anchor,
+        _ => panic!("expected the Prompts navigator request"),
+    };
+    workspace.finish(Ok(WorkspaceResponse::Work(WorkResult::PromptHistory(
+        prompt_page(anchor),
+    ))));
+    assert_eq!(workspace.focus(), keymap::Focus::PromptNavigator);
+    assert!(workspace.prompt_nav.is_some());
+    assert!(requests.try_recv().is_err());
+
+    let origin = workspace_text(&mut workspace, 120, 32);
+    assert!(
+        origin.lines().next().unwrap().contains("I Inspect"),
+        "Prompts inspector keeps the primary bar: {origin}"
+    );
+
+    // Open from Prompts via the action key. Picker keys win over inline
+    // prompt navigation and reader interception.
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('I')));
+    let picker = workspace_text(&mut workspace, 120, 32);
+    assert!(picker.contains("5 destinations"), "{picker}");
+    assert!(!press(&mut workspace, &sender, KeyCode::Tab));
+    let tabbed = workspace_text(&mut workspace, 120, 32);
+    assert!(tabbed.contains("› MCP"), "{tabbed}");
+    assert_eq!(workspace.inspector_tab(), inspector::Tab::Prompts);
+    assert_eq!(workspace.focus(), keymap::Focus::InspectPicker);
+    assert!(
+        requests.try_recv().is_err(),
+        "Tab must not move inspector sections"
+    );
+
+    for ch in "23?:q[5]".chars() {
+        assert!(
+            !press(&mut workspace, &sender, KeyCode::Char(ch)),
+            "{ch:?} must be picker search text"
+        );
+    }
+    assert!(
+        requests.try_recv().is_err(),
+        "typing digits and punctuation in the picker must not request a view or move prompts"
+    );
+    assert_eq!(workspace.inspector_tab(), inspector::Tab::Prompts);
+    assert_eq!(workspace.focus(), keymap::Focus::InspectPicker);
+    assert!(workspace.prompt_nav.is_some());
+    assert!(!workspace.help.is_open());
+    assert!(!workspace.palette.is_open());
+    let typed = workspace_text(&mut workspace, 120, 32);
+    assert!(typed.contains("23?:q[5]"), "{typed}");
+    assert!(!press(&mut workspace, &sender, KeyCode::Esc));
+    assert_eq!(workspace_text(&mut workspace, 120, 32), origin);
+    assert_eq!(workspace.focus(), keymap::Focus::PromptNavigator);
+    assert_eq!(workspace.inspector_tab(), inspector::Tab::Prompts);
+    assert!(workspace.prompt_nav.is_some());
+    assert!(requests.try_recv().is_err());
+
+    // Palette path run_action(GO_INSPECT) uses the same safe gate and isolation.
+    assert!(!workspace.key(&sender, ctrl(KeyCode::Char('p'))));
+    assert!(workspace.palette.is_open());
+    for ch in "inspect destinations".chars() {
+        assert!(!press(&mut workspace, &sender, KeyCode::Char(ch)));
+    }
+    assert!(!press(&mut workspace, &sender, KeyCode::Enter));
+    assert!(!workspace.palette.is_open());
+    let picker = workspace_text(&mut workspace, 120, 32);
+    assert!(picker.contains("5 destinations"), "{picker}");
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('4')));
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('?')));
+    assert!(requests.try_recv().is_err());
+    assert!(!press(&mut workspace, &sender, KeyCode::Esc));
+    assert_eq!(workspace_text(&mut workspace, 120, 32), origin);
+    assert_eq!(workspace.focus(), keymap::Focus::PromptNavigator);
+
+    // Mouse activation of the primary Inspect control has the same isolation.
+    assert!(mouse_at(
+        &mut workspace,
+        &sender,
+        &origin,
+        "Inspect",
+        click()
+    ));
+    let picker = workspace_text(&mut workspace, 120, 32);
+    assert!(picker.contains("5 destinations"), "{picker}");
+    assert!(!press(&mut workspace, &sender, KeyCode::Char('2')));
+    assert!(requests.try_recv().is_err());
+    assert!(!press(&mut workspace, &sender, KeyCode::Esc));
+    assert_eq!(workspace_text(&mut workspace, 120, 32), origin);
+    assert_eq!(workspace.focus(), keymap::Focus::PromptNavigator);
 }
 
 #[test]
