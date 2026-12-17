@@ -253,11 +253,22 @@ fn paint(
         } else {
             ansi.style(cell);
         }
-        ansi.frame.extend_from_slice(cell.symbol().as_bytes());
-        let width = u16::try_from(UnicodeWidthStr::width(cell.symbol()))
+        let symbol = cell.symbol();
+        ansi.frame.extend_from_slice(symbol.as_bytes());
+        let width = u16::try_from(UnicodeWidthStr::width(symbol))
             .unwrap_or(u16::MAX)
             .max(1);
-        cursor = Some((x.saturating_add(width), y));
+        let mut characters = symbol.chars();
+        let single_width_one =
+            characters.next().is_some() && characters.next().is_none() && width == 1;
+        // Wide or multi-codepoint symbols do not leave the cursor at x + 1
+        // on every terminal/parser. Force an explicit position before the
+        // next cell instead of relying on implicit cursor advance.
+        cursor = if single_width_one {
+            Some((x.saturating_add(1), y))
+        } else {
+            None
+        };
         let stored = VisualCell {
             blank: item.space || is_blank(cell),
             fg: ansi.fg,
@@ -837,6 +848,38 @@ mod tests {
         let output = &backend.writer()[before..];
         let text = String::from_utf8_lossy(output);
         assert!(text.contains(' '), "{text:?}");
+    }
+
+    #[test]
+    fn wide_glyph_uses_explicit_position_before_the_following_cell() {
+        let mut backend = CompactBackend::<Vec<u8>>::new(Vec::new());
+        draw(
+            &mut backend,
+            &[
+                (
+                    0,
+                    0,
+                    cell("支", Color::Rgb(1, 2, 3), Color::Reset, Modifier::empty()),
+                ),
+                (
+                    2,
+                    0,
+                    cell("x", Color::Rgb(1, 2, 3), Color::Reset, Modifier::empty()),
+                ),
+            ],
+        );
+        let bytes = backend.into_writer();
+        let wide = "支".as_bytes();
+        let position = bytes
+            .windows(wide.len())
+            .position(|window| window == wide)
+            .expect("wide glyph emitted");
+        let after_wide = &bytes[position + wide.len()..];
+        assert!(
+            after_wide.starts_with(b"\x1b[1;3Hx"),
+            "{:?}",
+            String::from_utf8_lossy(after_wide)
+        );
     }
 
     #[test]
