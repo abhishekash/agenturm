@@ -1362,7 +1362,7 @@ esac
             // No receiver listens on port 1 and no token file is supplied.
             // Success proves the forget command deletes locally before the
             // attach path attempts authentication or opens a socket.
-            crate::remote_history::execute_remote_cockpit(&options).unwrap();
+            let _ = crate::remote_history::execute_remote_cockpit(&options).unwrap();
             assert!(
                 load_saved_route(endpoint, "receiver-identity")
                     .unwrap()

@@ -34,6 +34,7 @@ mod reader_interaction_tests;
 mod review_visibility;
 #[cfg(test)]
 mod roster_filter_tests;
+mod terminal_signal;
 mod view_io;
 
 use command_center::{HomeRow, HomeSections};
@@ -5663,11 +5664,18 @@ fn push_cached<T>(cache: &mut VecDeque<T>, page: T) {
     cache.push_back(page);
 }
 
+/// How the interactive workspace terminal loop ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkspaceExit {
+    Closed,
+    Signal(i32),
+}
+
 /// Run the interactive session workspace. All database and extension work
 /// runs on the loader thread while the terminal handles input and resize.
 pub fn run_workspace(
     load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
-) -> io::Result<()> {
+) -> io::Result<WorkspaceExit> {
     run_workspace_with_stop(load, Arc::new(AtomicBool::new(false)))
 }
 
@@ -5697,7 +5705,7 @@ fn load_workspace_requests(
 pub fn run_workspace_with_stop(
     load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
     stop: Arc<AtomicBool>,
-) -> io::Result<()> {
+) -> io::Result<WorkspaceExit> {
     run_workspace_with_roster_signal(load, stop, None)
 }
 
@@ -5707,7 +5715,7 @@ pub fn run_workspace_with_roster_signal(
     load: impl FnMut(WorkspaceRequest) -> Result<WorkspaceResponse, String> + Send,
     stop: Arc<AtomicBool>,
     roster_changed: Option<Arc<RosterWakeSignal>>,
-) -> io::Result<()> {
+) -> io::Result<WorkspaceExit> {
     run_workspace_internal(
         load,
         None,
@@ -5749,7 +5757,7 @@ pub fn run_workspace_with_readers(
     stop: Arc<AtomicBool>,
     roster_changed: Option<Arc<RosterWakeSignal>>,
     source: WorkspaceSource,
-) -> io::Result<()> {
+) -> io::Result<WorkspaceExit> {
     run_workspace_with_tracing(
         load,
         read,
@@ -5786,7 +5794,7 @@ pub fn run_workspace_with_tracing(
     roster_changed: Option<Arc<RosterWakeSignal>>,
     source: WorkspaceSource,
     controls: WorkspaceControls<'_>,
-) -> io::Result<()> {
+) -> io::Result<WorkspaceExit> {
     run_workspace_internal(
         load,
         Some((Box::new(read), Box::new(progressive_refresh))),
@@ -5804,7 +5812,7 @@ fn run_workspace_internal(
     roster_changed: Option<Arc<RosterWakeSignal>>,
     source: WorkspaceSource,
     controls: WorkspaceControls<'_>,
-) -> io::Result<()> {
+) -> io::Result<WorkspaceExit> {
     // Timing is opt-in and never writes over the terminal's alternate screen.
     let timings = std::env::var_os("AGENTURM_TIMINGS").is_some()
         && !std::io::IsTerminal::is_terminal(&std::io::stderr());
@@ -5812,7 +5820,8 @@ fn run_workspace_internal(
     let include_reviews = review_preferences
         .as_deref()
         .is_some_and(review_visibility::read);
-    std::thread::scope(|scope| {
+    let signals = terminal_signal::TerminalSignals::install()?;
+    let result = std::thread::scope(|scope| -> io::Result<WorkspaceExit> {
         let (request, requests) = mpsc::channel();
         let (send, results) = mpsc::channel();
         let loader_stop = Arc::clone(&stop);
@@ -5861,6 +5870,15 @@ fn run_workspace_internal(
             let idle_poll = Duration::from_millis(80);
             let mut result_poll = idle_poll;
             loop {
+                if let Some(signal) = signals.take() {
+                    stop.store(true, Ordering::Release);
+                    workspace.roster_refresh = None;
+                    workspace.cancel_foreground_read();
+                    workspace.dismiss_prompt();
+                    workspace.redact_prompt_nav(true);
+                    workspace.acknowledge_redaction();
+                    break Ok(WorkspaceExit::Signal(signal));
+                }
                 let mut roster_wake_render_at = None;
                 if let Some(display) = &backfill {
                     if std::mem::take(&mut workspace.cancel_backfill) {
@@ -6076,7 +6094,7 @@ fn run_workspace_internal(
                                     })?;
                                     workspace.acknowledge_redaction();
                                 }
-                                break Ok(());
+                                break Ok(WorkspaceExit::Closed);
                             }
                             dirty = true;
                         }
@@ -6106,7 +6124,11 @@ fn run_workspace_internal(
         drop(stop_on_exit);
         drop(request);
         terminal_result
-    })
+    });
+    match result {
+        Ok(exit) => Ok(signals.take().map_or(exit, WorkspaceExit::Signal)),
+        Err(error) => Err(error),
+    }
 }
 
 fn pending_evidence_titles(selection: &HistorySelection) -> Option<(&'static str, &'static str)> {
