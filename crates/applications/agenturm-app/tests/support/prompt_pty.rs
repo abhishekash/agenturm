@@ -3,10 +3,10 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -361,6 +361,43 @@ impl Parser {
     }
 }
 
+/// The terminal line-discipline settings this test compares across a TUI
+/// session. Input, output, local flags and control characters are enough to
+/// distinguish raw mode from the restored terminal without relying on private
+/// platform padding or speed encodings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermiosState {
+    iflag: libc::tcflag_t,
+    oflag: libc::tcflag_t,
+    cflag: libc::tcflag_t,
+    lflag: libc::tcflag_t,
+    cc: Vec<libc::cc_t>,
+}
+
+impl TermiosState {
+    fn read(fd: RawFd) -> Self {
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `termios` is a valid writable struct for the live PTY fd.
+        assert_eq!(
+            unsafe { libc::tcgetattr(fd, &mut termios) },
+            0,
+            "read PTY terminal settings: {}",
+            io::Error::last_os_error()
+        );
+        Self {
+            iflag: termios.c_iflag,
+            oflag: termios.c_oflag,
+            cflag: termios.c_cflag,
+            lflag: termios.c_lflag,
+            cc: termios.c_cc.to_vec(),
+        }
+    }
+
+    pub fn is_raw(&self) -> bool {
+        self.lflag & (libc::ICANON | libc::ECHO | libc::ISIG) == 0
+    }
+}
+
 pub struct Pty {
     master: fs::File,
     child: Child,
@@ -369,6 +406,8 @@ pub struct Pty {
     transcript: Vec<u8>,
     timeout: Duration,
     eof: bool,
+    baseline_termios: TermiosState,
+    reaped: bool,
     _serial: MutexGuard<'static, ()>,
 }
 
@@ -429,6 +468,7 @@ impl Pty {
         let serial = PTY_SERIAL
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let baseline_termios = TermiosState::read(parent.as_raw_fd());
         let mut command = Command::new(binary);
         command
             .args(args)
@@ -465,6 +505,8 @@ impl Pty {
             transcript: Vec::new(),
             timeout: PTY_WAIT_TIMEOUT,
             eof: false,
+            baseline_termios,
+            reaped: false,
             _serial: serial,
         }
     }
@@ -545,6 +587,74 @@ impl Pty {
         self.transcript
             .windows(needle.len())
             .any(|window| window == needle.as_bytes())
+    }
+
+    /// Current line-discipline settings on this PTY. The master descriptor
+    /// reads the same terminal settings as the child's controlling slave.
+    pub fn termios(&self) -> TermiosState {
+        TermiosState::read(self.master.as_raw_fd())
+    }
+
+    pub fn termios_is_raw(&self) -> bool {
+        self.termios().is_raw()
+    }
+
+    pub fn termios_matches_baseline(&self) -> bool {
+        self.termios() == self.baseline_termios
+    }
+
+    /// Send a signal to the child's session/process group. Used only for the
+    /// explicit interrupt-during-launch recovery test.
+    pub fn signal(&self, signal: libc::c_int) -> bool {
+        // SAFETY: negative pid targets the dedicated session group created in
+        // `pre_exec`; no other process shares it.
+        unsafe { libc::kill(-self.pid, signal) == 0 }
+    }
+
+    /// Wait for the child to exit while draining pending PTY output. Returns
+    /// `None` on timeout. Unlike `Drop`, this preserves the exit status and
+    /// transcript teardown bytes for assertions.
+    pub fn wait_exit(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.read_available();
+            if let Ok(Some(status)) = self.child.try_wait() {
+                self.reaped = true;
+                // Drain the final restore-cursor/leave-alternate-screen bytes.
+                self.drain_after_exit();
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn drain_after_exit(&mut self) {
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline && !self.eof {
+            let mut poll = libc::pollfd {
+                fd: self.master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one initialized pollfd is passed for the live PTY.
+            let ready = unsafe { libc::poll(&mut poll, 1, 10) };
+            if ready <= 0 || !self.read_ready() {
+                break;
+            }
+        }
+    }
+
+    /// Whether any process remains in the child's dedicated process group.
+    /// After the cockpit exits cleanly this must be false (no stray children).
+    pub fn process_group_exists(&self) -> bool {
+        // SAFETY: signal zero only probes the dedicated process group.
+        if unsafe { libc::kill(-self.pid, 0) } == 0 {
+            return true;
+        }
+        io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
     pub fn wait(&mut self, present: &[&str], absent: &[&str]) -> String {
@@ -660,21 +770,39 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            // The child is a session/process-group leader from launch's
-            // pre_exec setsid; kill the group so descendants cannot outlive
-            // the PTY, then reap with a bound instead of waiting forever.
+        if !self.reaped {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    self.reaped = true;
+                }
+                Ok(None) => {
+                    // The child is a session/process-group leader from launch's
+                    // pre_exec setsid; kill the group so descendants cannot
+                    // outlive the PTY, then reap with a bound instead of
+                    // waiting forever.
+                    // SAFETY: negative pid targets only this test child's group.
+                    unsafe {
+                        libc::kill(-self.pid, libc::SIGKILL);
+                    }
+                    let _ = self.child.kill();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < deadline {
+                        match self.child.try_wait() {
+                            Ok(Some(_)) | Err(_) => {
+                                self.reaped = true;
+                                break;
+                            }
+                            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if self.process_group_exists() {
             // SAFETY: negative pid targets only this test child's process group.
             unsafe {
                 libc::kill(-self.pid, libc::SIGKILL);
-            }
-            let _ = self.child.kill();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                match self.child.try_wait() {
-                    Ok(Some(_)) | Err(_) => return,
-                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                }
             }
         }
     }

@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Native terminal workflow matrix (D-028)</title><style>
+:root{color-scheme:light dark;--paper:#fff;--ink:#19262f;--line:#b8c6ce;--link:#075891;--tint:#eff4f6}
+@media(prefers-color-scheme:dark){:root{--paper:#121b23;--ink:#e4eef3;--line:#51616d;--link:#90d3ff;--tint:#1c2934}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+main{margin:auto;max-width:82rem;padding:clamp(1rem,4vw,3rem)}p,li{max-width:88ch}a{color:var(--link)}
+h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-top:1px solid var(--line);padding-top:1em}
+code{background:var(--tint);padding:.08em .22em;overflow-wrap:anywhere}pre,.scroll{overflow-x:auto}
+pre{padding:1em;background:var(--tint)}pre code{padding:0}table{border-collapse:collapse;width:100%;min-width:40rem}
+th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.55em}th{background:var(--tint)}
+li+li{margin-top:.35em}footer{margin-top:2em}blockquote{border-left:.25em solid var(--link);margin-left:0;padding-left:1em}
+@media(max-width:40rem){main{padding:.85em}th,td{padding:.4em}.scroll:focus{outline:2px solid var(--link)}}
+</style></head><body><main><h1>Native terminal workflow matrix (D-028)</h1>
+<p><strong>Status:</strong> Linux PTY/headless/tmux coverage passed in this session. Native macOS GUI cases for Terminal.app and iTerm2 are <strong>not run</strong> here (this worktree is on Linux with no macOS host and no paid credentials); the native commands and expected observations are below. A Linux pass is not evidence of macOS runtime behaviour.</p>
+<p>All fixtures in this matrix are synthetic temporary archives under a disposable <code>HOME</code>, a generated database and a local PTY or isolated tmux socket. No user history, prompt, clipboard, credential or notification center is read. Evidence contains only test names, counts, OS/terminal/tool versions and synthetic marker names.</p>
+<h2 id="completed-automated-matrix">Completed automated matrix</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
+<thead>
+<tr>
+<th>Environment</th>
+<th>OS / version</th>
+<th>Terminal or backend / version</th>
+<th>Mode</th>
+<th>Cases exercised</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Linux headless host</td>
+<td>Ubuntu 24.04.5 LTS, kernel <code>7.0.0-44-generic</code>, x86_64</td>
+<td>no GUI; isolated PTY + isolated tmux</td>
+<td>PTY, tmux, headless CLI</td>
+<td>Named session roster owner, prompt list open/dismiss, Unicode/multiline reader, resize navigation, single copy delivery, live attention event, normal/rapid-size exit cleanup, tmux <code>--new-window</code>, headless <code>--new-window</code>, attention delivery/denied/missing notifier, interrupt during launch</td>
+<td><strong>PASS</strong> (<code>macos_terminal_workflows</code>, see validation log below)</td>
+</tr>
+<tr>
+<td>Linux PTY</td>
+<td>Ubuntu 24.04.5 LTS, kernel <code>7.0.0-44-generic</code>, x86_64</td>
+<td>tmux 3.4</td>
+<td>PTY inside tmux</td>
+<td><code>tmux_new_window_opens_exactly_one_named_cockpit_window</code></td>
+<td><strong>PASS</strong></td>
+</tr>
+<tr>
+<td>Linux existing regression suites</td>
+<td>Ubuntu 24.04.5 LTS, x86_64</td>
+<td>Rust 1.100.0</td>
+<td>headless unit/integration</td>
+<td><code>agenturm-ui --lib</code>, <code>agenturm-app --test new_window</code>, <code>agenturm-app --test attention</code></td>
+<td><strong>PASS</strong></td>
+</tr>
+<tr>
+<td>macOS native PTY/headless</td>
+<td><strong>not run in this worktree</strong> (native Apple Silicon runner required)</td>
+<td>macOS 15 arm64 expected; PTY/headless</td>
+<td>deterministic tests</td>
+<td>Same <code>macos_terminal_workflows</code> cases; macOS launcher handoff and notification-denied assertions are compiled/run there</td>
+<td><strong>SKIPPED — pending native qualification</strong></td>
+</tr>
+<tr>
+<td>macOS Terminal.app</td>
+<td><strong>not run</strong></td>
+<td>real GUI Terminal.app</td>
+<td>real GUI</td>
+<td>Native manual checklist below</td>
+<td><strong>NOT TESTED — hardware/GUI pending</strong></td>
+</tr>
+<tr>
+<td>macOS second terminal (iTerm2)</td>
+<td><strong>not run / not installed here</strong></td>
+<td>real GUI iTerm2 if present</td>
+<td>real GUI</td>
+<td>Native manual checklist below; injected <code>osascript</code> selection/fallback is covered by the <code>new_window</code> suite</td>
+<td><strong>NOT TESTED — hardware/GUI pending</strong></td>
+</tr>
+<tr>
+<td>Existing SwiftTerm/AppKit visual host</td>
+<td>previously qualified in <a href="cockpit-macos-visual.md">macOS visual evidence</a> on macOS 15.8.2 arm64, SwiftTerm 1.20.0</td>
+<td>SwiftTerm AppKit view</td>
+<td>real GUI emulator</td>
+<td>Release frame comparison only, not Terminal.app/iTerm2</td>
+<td>Reference only; not a D-028 Terminal.app pass</td>
+</tr>
+</tbody>
+</table></div>
+<h3>What the automated Linux run proved</h3>
+<ul>
+<li>A synthetic named session (<code>Named session 支払い COPY_MARKER_028</code>) is selected by exact owner, its task title and Unicode width survive narrow (<code>60×18</code>), unsupported (<code>42×10</code> “Terminal too small”), and large (<code>140×40</code>) windows, and navigation still works after resize.</li>
+<li>Opening/dismissing the prompt list returns focus to the command center; the reader displays a synthetic multiline prompt with CJK, combining accent and ZWJ emoji; <code>[</code>/<code>]</code> navigation after resize shows the exact adjacent prompt and never displays assistant/tool sentinels.</li>
+<li>One explicit copy produces one OSC 52 payload containing <code>COPY_MARKER_028</code> and <code>Loaded metadata view</code>; a second wait does not duplicate it. The native macOS pasteboard backend was not exercised by the Linux run; the remote-terminal fallback is exercised deterministically via <code>SSH_CONNECTION</code>, and the injected sink tests in <code>agenturm-ui --lib</code> cover native absence, denial, timeout, closed pipe and no double-delivery.</li>
+<li>A fresh attention request committed while the cockpit is open appears with its exact owner and <code>Approval requested</code>; <code>attention watch --once --desktop</code> delivers one minimal notification for one fresh request, keeps denied/missing-notifier requests pending/seen-unasked, reports <code>unavailable</code>/<code>failed</code> honestly, and includes no private session/task sentinel in argv.</li>
+<li><code>cockpit --new-window</code> in an isolated tmux 3.4 server opens exactly one window named <code>Agenturm</code>, shows the named session from the exact archive, does not open duplicates, and exits cleanly on <code>q</code>. Headless <code>--new-window</code> with no launcher/GUI reports the recoverable “current terminal / --once” guidance without leaking private content.</li>
+<li>Normal exit and rapid resize leave the PTY line discipline equal to its baseline, leave alternate screen, restore the cursor, disable mouse capture, and leave no child process group. Ctrl-C as a key during launch exits and restores/reaps cleanly.</li>
+</ul>
+<h3>Blocking defect found outside this ticket's file ownership</h3>
+<ul>
+<li><strong>External <code>SIGINT</code>/<code>SIGTERM</code> during an active cockpit do not restore the terminal.</strong> Filed as <strong><code>agenturm-364</code></strong> (blocks <code>agenturm-el1</code>). On Linux through a real PTY, sending <code>SIGINT</code> or <code>SIGTERM</code> to the cockpit process group exits by signal while leaving the PTY in raw mode (no <code>ICANON</code>/<code>ECHO</code>/<code>ISIG</code>) with the alternate screen entered (<code>ESC[?1049h</code>) and not left (no <code>ESC[?1049l</code>). Ctrl-C <strong>key</strong> during launch and normal <code>q</code>/rapid-resize exit do restore cleanly. The ignored regression test <code>external_signal_during_cockpit_restores_terminal_and_reaps_child</code> in <code>crates/applications/agenturm-app/tests/macos_terminal_workflows.rs</code> reproduces the failure and asserts the expected restore/reap behavior; it fails when run with <code>--ignored --exact</code> until the core cockpit terminal loop installs bounded signal handling. D-025/D-026/D-027 backends are not involved and were not changed.</li>
+</ul>
+<h3>Degraded paths and ownership boundaries</h3>
+<ul>
+<li>Clipboard unavailable/denied/timeout/closed-pipe: covered by <code>agenturm-ui</code> injected backend tests and fake sinks (D-025 ownership). Real macOS <code>pbcopy</code> denial/absence cannot be forced deterministically on a GUI Mac without modifying the backend; the native runbook includes a disposable-session clipboard check and the remote-terminal fallback is covered above.</li>
+<li>Notification denied (macOS <code>-1743</code>/<code>-10810</code>) and missing notifier: covered by D-026 tests and <code>attention_desktop_delivers_once_and_reports_degraded_permission_without_leaks</code> with a fake <code>osascript</code> in <code>PATH</code>; real Notification Center allow/deny is in the native checklist.</li>
+<li>New-window automation denial, missing GUI and missing terminal: covered by existing <code>new_window</code> tests with injected <code>osascript</code>; real Terminal.app/iTerm2 automation is in the native checklist.</li>
+<li>No D-025/D-026/D-027 backend changes were needed by this validation work.</li>
+</ul>
+<h2 id="native-macos-reproducible-checks">Native macOS reproducible checks</h2>
+<p>Run on an Apple Silicon Mac from the repository root (no Apple Developer account, certificate, notarization or paid credential required):</p>
+<pre><code class="language-sh"># Record actual host and terminal versions for the matrix.
+sw_vers -productVersion
+uname -m
+rustc -Vv
+/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+  /System/Applications/Utilities/Terminal.app/Contents/Info.plist 2&gt;/dev/null || true
+/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+  /Applications/iTerm.app/Contents/Info.plist 2&gt;/dev/null || true
+[[ -x /Applications/iTerm.app/Contents/MacOS/iTerm2 ]] &amp;&amp; /Applications/iTerm.app/Contents/MacOS/iTerm2 --version || true
+tmux -V || true
+launchctl managername || true
+
+# Build the real runner, plugin host and Pi fixture adapter, then run the native
+# deterministic PTY/headless/macOS suites.
+cargo build --locked --bin agenturm --bin agenturm-plugin-host --bin agenturm-pi-harness
+export AGENTURM_RUNTIME_PLUGIN_HOST=&quot;$PWD/target/debug/agenturm-plugin-host&quot;
+export AGENTURM_RUNTIME_PI_ADAPTER=&quot;$PWD/target/debug/agenturm-pi-harness&quot;
+cargo fmt --all -- --check
+cargo test --locked -p agenturm-ui --lib
+cargo test --locked -p agenturm-app --test new_window
+cargo test --locked -p agenturm-app --test attention
+cargo test --locked -p agenturm-app --test macos_terminal_workflows -- --nocapture
+
+# Optional disposable named-session archive for the real GUI checklist below
+# (sets up a silent attention baseline and one fresh synthetic request).
+work=$(mktemp -d)
+AGENTURM_D028_GUI_DIR=&quot;$work/gui&quot; cargo test --locked -p agenturm-app \
+  --test macos_terminal_workflows write_manual_native_gui_fixture -- --ignored --nocapture
+
+# Optional real GUI SwiftTerm/AppKit frame check that already exists in the repo:
+swift build --package-path scripts/usability/macos_emulator --scratch-path &quot;$work/view&quot; -c release
+# Follow docs/usability/cockpit-macos-visual.md for the pinned baseline/candidate invocation.
+</code></pre>
+<p>Record the printed host/terminal versions and executed counts without attaching private shell output. Only report native macOS as passed after those commands (including the GUI checklist) actually run on Darwin.</p>
+<h3>Real Terminal.app and second-terminal (iTerm2) manual checklist</h3>
+<p>Use a disposable shell and a synthetic archive only. A fresh terminal window/tab is the GUI under test; capture only synthetic titles/markers, never a real prompt or clipboard.</p>
+<pre><code class="language-sh"># Build a synthetic archive with the existing fixture helper (all five adapters
+# are required by fixture.py; build them once with cargo build --locked --bins).
+work=$(mktemp -d)
+PYTHONPATH=scripts/usability python3 - &quot;$work&quot; &quot;$PWD/target/debug&quot; &lt;&lt;'PY'
+import sys
+from pathlib import Path
+from fixture import seed
+f = seed(Path(sys.argv[1]) / &quot;home&quot;, Path(sys.argv[2]))
+print(f&quot;HOME={f.home}&quot;)
+print(f&quot;DB={f.db}&quot;)
+PY
+</code></pre>
+<p>In Terminal.app <strong>and</strong>, where installed, iTerm2 (open a new window in each; record <code>TERM_PROGRAM</code>, <code>TERM</code> and <code>tty</code>):</p>
+<ol>
+<li>Before launching, run <code>stty -g &gt; &quot;$work/before-stty&quot;</code> in that terminal shell.</li>
+<li>Run with the isolated environment printed above:
+<code>env -i HOME=&lt;HOME&gt; PATH=/usr/bin:/bin LANG=C.UTF-8 TERM=xterm-256color TMPDIR=&lt;work&gt; &quot;$PWD/target/debug/agenturm&quot; cockpit --db &lt;DB&gt;</code>.
+Expected: <code>Checkout review · 支払い</code> and <code>Clipboard image</code> appear; no private payload canary appears.</li>
+<li>Focus the prompt list with <code>P</code>, <strong>Enter</strong> to open the reader, verify the synthetic prompt <code>Inspect the checkout screenshot</code>, navigate <code>[</code>/<code>]</code>, dismiss with <code>Esc</code>, <code>Esc</code>. Focus returns to the command center with the same selected owner.</li>
+<li>Resize the window narrow (<code>60×18</code>), large (<code>120×36</code>) and back; navigate with <code>/</code>, arrows and <code>Esc</code>; verify no stale text, no garbled CJK/emoji clipping at the seam, and selection survives.</li>
+<li>Select the synthetic task and press <code>c</code>; in a <strong>disposable</strong> GUI session run <code>pbpaste | grep -F 'Checkout review'</code> and <code>pbpaste | grep -F 'fixture-payload-not-for-display'</code> (expected: first matches, second finds nothing). Do not print unrelated clipboard contents.</li>
+<li>For attention allow/deny: use the deterministic <code>attention</code> test/fake notifier for repeatable evidence; for a live GUI probe use a fresh synthetic request and run <code>attention watch --once --desktop --db &lt;DB&gt;</code> with notifications allowed, then deny Agenturm/osascript notification permission and repeat with a fresh synthetic request. Expected: at most one minimal <code>Approval requested.</code> notification per request; denied/unavailable leaves the request pending and reports unavailable; no prompt/task/session identifiers appear in the banner.</li>
+<li>Check new-window handoff: run <code>agenturm cockpit --new-window --db &lt;DB&gt;</code> from the disposable shell. Expected: exactly one new terminal window opens in the same workspace with the exact synthetic session; deny Automation permission for Terminal/iTerm2 and repeat to confirm recoverable guidance naming <code>tmux</code>, current terminal and <code>--once</code>. Test iTerm2 when installed by launching from iTerm2 (<code>TERM_PROGRAM=iTerm.app</code>) and verify Terminal fallback when iTerm automation fails.</li>
+<li>Press <code>q</code>; run <code>stty -g &gt; &quot;$work/after-stty&quot;</code> and <code>diff &quot;$work/before-stty&quot; &quot;$work/after-stty&quot;</code> (expected: no difference). Confirm no prompt/cursor/alternate-screen residue and no child <code>agenturm</code> process remains (<code>pgrep -P $$ agenturm</code> or <code>ps -o pid,ppid,command -p $$</code>).</li>
+<li>Interrupt during launch: start the cockpit and send Ctrl-C before the first frame; verify the shell returns, <code>stty</code> matches, cursor is visible and no child remains. Also send an external <code>SIGINT</code>/<code>SIGTERM</code> to the process group during an active cockpit: this currently reproduces blocker <code>agenturm-364</code> (raw mode and alternate screen left active) and must be reported as a failed case until that defect is fixed.</li>
+<li>Repeat the same checks over <code>tmux -L &lt;disposable-socket&gt; new-session</code> (or run the automated tmux test above on the native host).</li>
+</ol>
+<p>Cleanup the disposable directory and any disposable terminal only after copying the version/result rows into this matrix. Do not copy real user history, clipboard contents, screenshots with private text or credentials into evidence.</p>
+<h2 id="validation-log-from-this-linux-worktree">Validation log from this Linux worktree</h2>
+<p>Platform: Ubuntu 24.04.5 LTS, Linux <code>7.0.0-44-generic</code> x86_64, Rust 1.100.0, Python 3.12.3, tmux 3.4, no GUI terminal session. All commands ran with <code>CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0</code> and <code>--locked</code> where applicable:</p>
+<ul>
+<li><code>cargo fmt --all -- --check</code> — passed.</li>
+<li><code>cargo test --locked -p agenturm-ui --lib</code> — <strong>287 passed, 0 failed, 1 ignored</strong>.</li>
+<li><code>cargo test --locked -p agenturm-app --test new_window</code> — <strong>8 passed, 0 failed</strong>.</li>
+<li><code>cargo test --locked -p agenturm-app --test attention</code> — <strong>7 passed, 0 failed, 4 ignored</strong> (existing opt-in PTY/benchmark ignores).</li>
+<li><code>AGENTURM_RUNTIME_PLUGIN_HOST=... AGENTURM_RUNTIME_PI_ADAPTER=... cargo test --locked -p agenturm-app --test macos_terminal_workflows -- --test-threads=1</code> — <strong>6 passed, 0 failed, 2 ignored</strong> (<code>write_manual_native_gui_fixture</code> manual helper; <code>external_signal_during_cockpit_restores_terminal_and_reaps_child</code> reproduces blocker <code>agenturm-364</code> and passes only after terminal-signal restore is fixed).</li>
+<li><code>cargo check --workspace --all-targets --locked</code> — passed.</li>
+<li><code>cargo clippy --locked -p agenturm-app --all-targets -- -D warnings</code> — passed.</li>
+</ul>
+<p>No macOS runtime result is claimed from this host. The blocking external-signal defect (<code>agenturm-364</code>) and native macOS GUI qualification gaps remain explicit; see the PR description and Beads <code>agenturm-el1</code> comment for the exact commit SHA, PR link and any later native evidence.</p>
+<footer><a href="cockpit-macos-terminal-matrix.md">Markdown source</a></footer></main></body></html>
