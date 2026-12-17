@@ -119,7 +119,7 @@ pub(crate) fn dispatch(
     expected_identity: Option<&str>,
     request: ReaderHistoryRequest,
 ) -> Result<ReaderHistoryReply, ReadFailure> {
-    if role != Role::Reader {
+    if !role.allows(Role::Reader) {
         return Err(ReadFailure::Unauthorized);
     }
     match expected_identity {

@@ -10,13 +10,14 @@ pub(super) const MAX_REPLY: usize = 4 * 1024 * 1024;
 pub(super) const IO_BUDGET: Duration = Duration::from_secs(5);
 const MAX_HEAD: usize = 8 * 1024;
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(crate) struct Head {
     pub start: String,
     pub length: usize,
     pub host: Option<String>,
     pub bearer: Option<String>,
     pub history_binding: Option<String>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub receiver_id: Option<String>,
 }
 

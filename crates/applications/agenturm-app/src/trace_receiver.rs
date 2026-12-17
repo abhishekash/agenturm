@@ -25,7 +25,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "agenturm serve-traces --listen <loopback-IP:port> --db <path> --source-id otlp.<id> [--payload-scope <standalone|harness-id> --token-file <path> [--capture-log-text]]";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const BROKER_USAGE: &str = "agenturm broker serve-traces --broker-config <json> --listen <loopback-IP:port> --source-id otlp.<id> --token-file <path> [--payload-scope <standalone|harness-id> [--capture-log-text]] [--native-attention-source <harness-id>]";
 pub(super) const NATIVE_ATTENTION_PATH: &str = "/v1/native-attention";
 const MAX_NATIVE_ATTENTION_BYTES: usize = 8 * 1024;
@@ -51,7 +51,7 @@ pub(super) struct TraceReceiverSettings {
     native_attention_source: Option<ExtensionId>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct BrokerTraceReceiverOptions {
     pub settings: TraceReceiverSettings,
@@ -176,7 +176,7 @@ pub(super) fn parse(args: &[String]) -> Result<TraceReceiverOptions, String> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn parse_broker(args: &[String]) -> Result<BrokerTraceReceiverOptions, String> {
     let (settings, _, token_file) = parse_settings(args, false, BROKER_USAGE)?;
     Ok(BrokerTraceReceiverOptions {
@@ -298,7 +298,7 @@ pub fn execute_trace_receiver(options: &TraceReceiverOptions) -> Result<(), Stri
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn execute_with_commit(
     settings: &TraceReceiverSettings,
     token: Option<ProducerToken>,

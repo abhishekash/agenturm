@@ -81,7 +81,7 @@ pub fn execute_trace_import(options: &TraceImportOptions) -> Result<String, Stri
     Ok(report(inserted, unscoped, &observations))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn execute_with_store(
     options: &TraceImportOptions,
     store: &mut impl ObservationStore,

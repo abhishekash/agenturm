@@ -187,7 +187,7 @@ pub fn execute(options: &HostOptions, output: impl Write) -> Result<(), String> 
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn execute_broker(
     options: &HostOptions,
     mut store: agenturm_storage_service::NativeStore,

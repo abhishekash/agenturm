@@ -60,6 +60,7 @@ fn match_row(
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn failures(
     request: &InvestigationRead,
     store: &impl crate::HistoryReader,
@@ -209,6 +210,7 @@ fn reveal(
     Ok(WorkResult::Status(String::new()))
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn local(
     command: agenturm_ui::WorkCommand,
     db: &Path,

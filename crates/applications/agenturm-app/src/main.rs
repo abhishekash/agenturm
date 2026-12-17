@@ -33,7 +33,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::Broker(options) => {
             return match agenturm_app::execute_broker(&options) {
                 Ok(code) => code,

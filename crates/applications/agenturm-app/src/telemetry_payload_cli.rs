@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 mod logs;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use logs::parse_broker_log_text;
 pub(super) use logs::parse_log_text;
 
@@ -76,7 +76,7 @@ pub(super) fn parse(args: &[String]) -> Result<PayloadCommand, String> {
     Ok(command)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn parse_broker(args: &[String]) -> Result<PayloadRead, String> {
     let (verb, mut flags) = arguments(args, USAGE)?;
     let read = parse_read(verb, &mut flags);
@@ -170,7 +170,7 @@ pub fn execute_payload_stdout(options: &PayloadCommand) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn execute_broker(
     options: &PayloadRead,
     unbound: agenturm_storage_service::NativeStore,

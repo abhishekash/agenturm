@@ -12,7 +12,7 @@ mod attention_native;
 mod backfill;
 #[cfg(target_os = "linux")]
 pub use attention_native::NativeOptions as NativeAttentionOptions;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod broker_cli;
 mod cockpit_host;
 mod cockpit_startup;
@@ -66,7 +66,7 @@ mod view_export;
 mod workflow_alerts;
 mod workflow_route;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use broker_cli::{BrokerExecutionError, execute as execute_broker};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -280,7 +280,7 @@ pub enum Command {
     #[cfg(target_os = "linux")]
     LegacyReview(Box<LegacyReviewOptions>),
     Query(HistoryQueryOptions),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Broker(broker_cli::BrokerOptions),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     InstallAdapter(adapter_install::Options),
@@ -866,7 +866,7 @@ pub fn parse_os_command(args: &[std::ffi::OsString]) -> Result<Command, String> 
     if args.first().is_some_and(|arg| arg == "run") {
         return trace_run::parse_trace_run(&args[1..]).map(Command::Run);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if args.first().is_some_and(|arg| arg == "broker") {
         return broker_cli::parse_os(&args[1..]).map(Command::Broker);
     }
@@ -905,7 +905,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         Some("--help" | "-h" | "help") if args.len() == 1 => Ok(Command::Help),
         Some("--version" | "-V" | "version") if args.len() == 1 => Ok(Command::Version),
         Some("status") if args.len() == 1 => Ok(Command::Status),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some("broker") => broker_cli::parse(&args[1..]).map(Command::Broker),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some("adapter") => adapter_install::parse(&args[1..]).map(Command::InstallAdapter),
@@ -2842,7 +2842,7 @@ trait HistoryReader: ObservationStore {
         query: &agenturm_store::SelectedEvalQuery,
     ) -> Result<Option<agenturm_store::SelectedEvalPage>, String>;
     fn allows_private_capture(&self) -> bool {
-        cfg!(target_os = "linux")
+        cfg!(any(target_os = "linux", target_os = "macos"))
     }
     fn private_telemetry_history(&self) -> Option<String> {
         None
@@ -2950,7 +2950,7 @@ impl HistoryReader for Store {
     fn session_title_store(&self) -> Option<&Store> {
         Some(self)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn private_telemetry_history(&self) -> Option<String> {
         self.history_identity().ok()
     }
@@ -3052,7 +3052,7 @@ impl HistoryReader for Store {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl HistoryReader for agenturm_storage_service::NativeStore {
     fn query_pending_requests(
         &self,
@@ -3542,7 +3542,7 @@ fn load_workspace_history(
             }
             let history_identity = store.workspace_history_identity();
             let mut findings = findings::project(&page.snapshot, |row, snapshot_id| {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if store.allows_private_capture() {
                     if let Some(reference) = investigate_cli::cockpit::finding_reference(
                         row,
@@ -3560,7 +3560,7 @@ fn load_workspace_history(
                             .or_else(|| findings::log_source(row, snapshot_id, &identity));
                     }
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 let _ = (row, snapshot_id, &history_identity);
                 None
             });
@@ -4185,7 +4185,7 @@ pub struct ConfiguredCollector<S = Store> {
     explicit_sources: Vec<ConfiguredSource>,
     omitted_explicit: usize,
     database: PathBuf,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     validate_local_database: bool,
     next_scan: Instant,
     watch: Option<local_collector_watch::CollectorWatch>,
@@ -4319,7 +4319,7 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             omitted_explicit: 0,
             follow: config.follow,
             database,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             validate_local_database: true,
             next_scan: Instant::now() + FOLLOW_INTERVAL,
             watch,
@@ -4444,7 +4444,7 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
 
     fn rescan_sources(&mut self) -> Result<(), String> {
         let selected = if let Some(follow) = &mut self.follow {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if self.validate_local_database {
                 validate_source_root_isolation(&self.database, follow.selection.roots())?;
             }
@@ -5649,7 +5649,7 @@ pub fn render(command: Command) -> String {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::Window(_) => String::new(),
         Command::Inspect(_) => String::new(),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::Broker(_) => String::new(),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::InstallAdapter(_) => String::new(),

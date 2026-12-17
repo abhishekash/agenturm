@@ -98,7 +98,7 @@ pub fn execute_eval_detail_stdout(options: &EvalDetailOptions) -> Result<(), Str
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn parse_broker(args: &[String]) -> Result<PathBuf, String> {
     match args {
         [verb, flag, path]
@@ -116,7 +116,7 @@ pub(super) fn parse_broker(args: &[String]) -> Result<PathBuf, String> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn execute_broker(
     path: &Path,
     store: agenturm_storage_service::NativeStore,

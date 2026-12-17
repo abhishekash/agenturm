@@ -69,7 +69,7 @@ pub(crate) fn parse_log_text(args: &[String]) -> Result<PayloadCommand, String> 
     Ok(command)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn parse_broker_log_text(args: &[String]) -> Result<PayloadRead, String> {
     let (verb, mut flags) = arguments(args, USAGE)?;
     let read = parse_read(verb, &mut flags)?;
@@ -166,7 +166,7 @@ pub(super) fn execute_local_read(db: &Path, read: &LogRead) -> Result<(), String
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn execute_broker(
     read: &LogRead,
     store: &agenturm_storage_service::NativeStore,
@@ -284,7 +284,7 @@ mod tests {
             }
         ));
         assert!(parse_log_text(&words("grant --db history --source-id otlp.fixture")).is_err());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             assert!(
                 parse_broker_log_text(&words("preview --db history --selection fixture.json"))

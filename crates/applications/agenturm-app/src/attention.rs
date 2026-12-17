@@ -301,7 +301,7 @@ pub fn execute_attention(options: &AttentionOptions, mut output: impl Write) -> 
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn execute_broker(
     options: &AttentionOptions,
     store: &agenturm_storage_service::NativeStore,
@@ -311,6 +311,7 @@ pub(super) fn execute_broker(
     use crate::HistoryReader;
     let ledger = store.workspace_ledger(workspace)?;
     match options {
+        #[cfg(target_os = "linux")]
         AttentionOptions::Native(_) => Err("Native delivery uses explicit receiver bindings. Use attention native without the broker prefix.".into()),
         AttentionOptions::Status { .. } => {
             emit(&mut output, "snapshot", &snapshot_from(store, &ledger)?)
@@ -329,6 +330,7 @@ pub(super) fn execute_broker(
             }
         }),
         AttentionOptions::WorkflowStatus { .. } => Err("Workflow status requires a local --db".into()),
+        #[cfg(target_os = "linux")]
         AttentionOptions::Remote { .. } => {
             Err("Broker attention uses its configured native history".into())
         }

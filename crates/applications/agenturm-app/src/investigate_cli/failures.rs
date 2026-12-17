@@ -137,8 +137,9 @@ pub(super) fn parse(args: &[String], broker: bool) -> Result<InvestigationOption
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl FailureSearch {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn for_cockpit(request: &agenturm_ui::InvestigationRead) -> Result<Self, String> {
         let owner = request.owner.as_ref();
         let source_id = owner
@@ -174,7 +175,7 @@ impl FailureSearch {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) struct FailureCandidate<'a> {
     pub row: &'a agenturm_kernel::Observation,
     kind: Kind,
@@ -183,8 +184,9 @@ pub(super) struct FailureCandidate<'a> {
     pub snapshot_id: ReadSnapshot,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl FailureCandidate<'_> {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn label(&self) -> &'static str {
         match (self.kind, self.result) {
             (Kind::Lifecycle, "interrupted") => "Lifecycle interrupted",
@@ -229,7 +231,7 @@ impl FailureCandidate<'_> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) struct Coverage {
     pub snapshot_id: ReadSnapshot,
     pub inspected: usize,
@@ -237,7 +239,7 @@ pub(super) struct Coverage {
     pub next_cursor: Option<String>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn scan(
     search: &FailureSearch,
     history: &dyn agenturm_kernel::ObservationStore,
@@ -349,7 +351,7 @@ pub(super) fn scan(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn emit_page(
     search: &FailureSearch,
     history: &dyn agenturm_kernel::ObservationStore,
@@ -397,7 +399,7 @@ pub(super) fn emit_page(
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn reported_tool_failure(row: &agenturm_kernel::Observation) -> bool {
     matches!(&row.kind, agenturm_kernel::ObservationKind::Tool { result, .. } if matches!(result.as_str(), "failed" | "denied"))
 }
