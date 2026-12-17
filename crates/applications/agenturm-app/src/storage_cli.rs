@@ -1,5 +1,8 @@
-//! Read-only storage status command handling and human rendering.
+//! Read-only storage status and cleanup-preview command handling and rendering.
 
+use agenturm_store::cleanup_preview::{
+    CleanupPreviewReport, CleanupPreviewStatus, ProtectionState, inspect_cleanup_preview,
+};
 use agenturm_store::storage_status::{
     AgeLimitStatus, ByteLimitStatus, FileSnapshot, ProfileState, StorageStatusKind,
     StorageStatusReport, inspect_storage_status,
@@ -7,13 +10,15 @@ use agenturm_store::storage_status::{
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: agenturm storage status [--db <path>] [--json]";
+const USAGE: &str = "usage: agenturm storage status [--db <path>] [--json]\n       agenturm storage cleanup --dry-run [--db <path>] [--json]";
 
 /// Options for `agenturm storage`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StorageOptions {
     pub db: Option<PathBuf>,
     pub json: bool,
+    pub cleanup: bool,
+    pub dry_run: bool,
 }
 
 /// Rendered output plus the process exit code for a storage command.
@@ -27,11 +32,14 @@ pub(super) fn parse(args: &[String]) -> Result<StorageOptions, String> {
     let [verb, flags @ ..] = args else {
         return Err(USAGE.into());
     };
-    if verb != "status" {
-        return Err(USAGE.into());
-    }
+    let cleanup = match verb.as_str() {
+        "status" => false,
+        "cleanup" => true,
+        _ => return Err(USAGE.into()),
+    };
     let mut db = None;
     let mut json = false;
+    let mut dry_run = false;
     let mut index = 0;
     while index < flags.len() {
         match flags[index].as_str() {
@@ -47,13 +55,28 @@ pub(super) fn parse(args: &[String]) -> Result<StorageOptions, String> {
                 db = Some(PathBuf::from(value));
                 index += 2;
             }
-            "--db" | "--json" => {
-                return Err(format!("duplicate option {}\n{USAGE}", flags[index]));
+            "--dry-run" if cleanup && !dry_run => {
+                dry_run = true;
+                index += 1;
+            }
+            "--db" | "--json" | "--dry-run" => {
+                return Err(format!(
+                    "duplicate or misplaced option {}\n{USAGE}",
+                    flags[index]
+                ));
             }
             _ => return Err(USAGE.into()),
         }
     }
-    Ok(StorageOptions { db, json })
+    if cleanup && !dry_run {
+        return Err(format!("cleanup requires --dry-run\n{USAGE}"));
+    }
+    Ok(StorageOptions {
+        db,
+        json,
+        cleanup,
+        dry_run,
+    })
 }
 
 fn default_db_path() -> Result<PathBuf, String> {
@@ -73,6 +96,27 @@ pub fn execute_storage(options: &StorageOptions) -> Result<StorageCommandOutput,
         Some(db) => db.clone(),
         None => default_db_path()?,
     };
+    if options.cleanup {
+        if !options.dry_run {
+            return Err("cleanup requires --dry-run".to_owned());
+        }
+        let report = inspect_cleanup_preview(&db);
+        let output = if options.json {
+            serde_json::to_string_pretty(&report)
+                .map(|mut text| {
+                    text.push('\n');
+                    text
+                })
+                .map_err(|_| "cannot encode storage cleanup preview".to_owned())?
+        } else {
+            render_cleanup_human(&report)
+        };
+        let exit_code = match report.status {
+            CleanupPreviewStatus::Ok => 0,
+            CleanupPreviewStatus::Missing | CleanupPreviewStatus::Error => 2,
+        };
+        return Ok(StorageCommandOutput { output, exit_code });
+    }
     let report = inspect_storage_status(&db);
     let output = if options.json {
         serde_json::to_string_pretty(&report)
@@ -89,6 +133,256 @@ pub fn execute_storage(options: &StorageOptions) -> Result<StorageCommandOutput,
         StorageStatusKind::Missing | StorageStatusKind::Error => 2,
     };
     Ok(StorageCommandOutput { output, exit_code })
+}
+
+fn render_cleanup_human(report: &CleanupPreviewReport) -> String {
+    let mut output = String::new();
+    let _ = writeln!(
+        output,
+        "Agenturm storage cleanup preview: {}",
+        cleanup_status_label(report.status)
+    );
+    let _ = writeln!(
+        output,
+        "Dry run: {} · read-only: {}",
+        report.dry_run, report.read_only
+    );
+    if let Some(reason) = &report.reason {
+        let _ = writeln!(output, "Reason: {reason}");
+    }
+    let _ = writeln!(
+        output,
+        "Evaluation time: {}",
+        option_value(
+            report
+                .evaluated_at_unix_ns
+                .map(|value| format!("{value} ns"))
+        )
+    );
+    let _ = writeln!(
+        output,
+        "Snapshot: present={} · user_version={} · journal_mode={}",
+        option_value(report.snapshot.present),
+        option_value(report.snapshot.user_version),
+        report.snapshot.journal_mode.as_deref().unwrap_or("unknown")
+    );
+    let _ = writeln!(
+        output,
+        "  history snapshot: {} · receipt watermark: {}",
+        option_value(
+            report
+                .snapshot
+                .history_snapshot_id
+                .map(|value| value.to_string())
+        ),
+        option_value(report.snapshot.receipt_watermark)
+    );
+    let _ = writeln!(
+        output,
+        "  existing retention cutoff: {} · minimum snapshot: {}",
+        option_value(
+            report
+                .snapshot
+                .existing_retention_cutoff_unix_ns
+                .map(|value| format!("{value} ns"))
+        ),
+        option_value(
+            report
+                .snapshot
+                .minimum_snapshot_id
+                .map(|value| value.to_string())
+        )
+    );
+    if let Some(reason) = &report.snapshot.reason {
+        let _ = writeln!(output, "  snapshot reason: {reason}");
+    }
+    let _ = writeln!(
+        output,
+        "Profile: {} · selected: {} · managed: {}",
+        profile_label(report.policy.profile_state),
+        report
+            .policy
+            .profile
+            .map(profile_label_value)
+            .unwrap_or_else(|| "none".into()),
+        option_value(report.policy.managed)
+    );
+    if let Some(reason) = &report.policy.reason {
+        let _ = writeln!(output, "  profile reason: {reason}");
+    }
+    let _ = writeln!(
+        output,
+        "  max bytes: {} · origin: {}",
+        option_value(
+            report
+                .policy
+                .max_bytes
+                .map(|bytes| format!("{bytes} bytes"))
+        ),
+        option_value(report.policy.max_bytes_origin.map(origin_label))
+    );
+    for (name, limit) in &report.policy.limits {
+        let _ = writeln!(
+            output,
+            "  {name}: age_limit={} cutoff={} unlimited={} origin={} policy_applies={}{}",
+            option_value(limit.age_limit_ns.map(|value| format!("{value} ns"))),
+            option_value(limit.cutoff_unix_ns.map(|value| format!("{value} ns"))),
+            option_value(limit.unlimited),
+            option_value(limit.origin.map(origin_label)),
+            limit.policy_applies,
+            limit
+                .reason
+                .as_deref()
+                .map_or_else(String::new, |reason| format!(" · {reason}"))
+        );
+    }
+    let _ = writeln!(output, "Protection:");
+    for (name, dimension) in [
+        ("saved tasks", &report.protection.saved_tasks),
+        ("pinned evidence", &report.protection.pinned_evidence),
+        ("unresolved", &report.protection.unresolved),
+    ] {
+        let _ = writeln!(
+            output,
+            "  {name}: {} · verified={} · eligible={} · matched scanned records={} · observed objects={}{}",
+            protection_state_label(dimension.state),
+            dimension.verified,
+            dimension.eligible,
+            dimension.matched_records,
+            option_value(dimension.observed_objects),
+            dimension
+                .reason
+                .as_deref()
+                .map_or_else(String::new, |reason| format!(" · {reason}"))
+        );
+    }
+    let _ = writeln!(
+        output,
+        "  coverage complete: {} · record protection verified: {}",
+        report.protection.complete, report.protection.record_protection_verified
+    );
+    if let Some(reason) = &report.protection.coverage_reason {
+        let _ = writeln!(output, "  protection reason: {reason}");
+    }
+    let _ = writeln!(
+        output,
+        "Logical estimate (partial: {}):",
+        report.logical_estimate.partial
+    );
+    let _ = writeln!(
+        output,
+        "  scanned records: {} · eligible: {} · protected: {} · unknown protection: {} · retained: {} · unknown category: {}",
+        report.logical_estimate.scanned_records,
+        report.logical_estimate.eligible_records,
+        report.logical_estimate.protected_records,
+        report.logical_estimate.unknown_protection_records,
+        report.logical_estimate.retained_records,
+        report.logical_estimate.unknown_category_records
+    );
+    let _ = writeln!(
+        output,
+        "  eligible row payload bytes estimate: {} (lower bound when partial)",
+        report.logical_estimate.eligible_row_bytes_estimate
+    );
+    let _ = writeln!(output, "  note: {}", report.logical_estimate.note);
+    let _ = writeln!(output, "By category:");
+    for (name, category) in &report.categories {
+        let _ = writeln!(
+            output,
+            "  {name}: scanned={} eligible={} protected={} unknown_protection={} retained={} partial={} policy_applies={} age_limit={} cutoff={} origin={}{}",
+            category.scanned_records,
+            category.eligible_records,
+            category.protected_records,
+            category.unknown_protection_records,
+            category.retained_records,
+            category.partial,
+            category.policy_applies,
+            option_value(category.age_limit_ns.map(|value| format!("{value} ns"))),
+            option_value(category.cutoff_unix_ns.map(|value| format!("{value} ns"))),
+            option_value(category.origin.map(origin_label)),
+            category
+                .reason
+                .as_deref()
+                .map_or_else(String::new, |reason| format!(" · {reason}"))
+        );
+    }
+    let _ = writeln!(
+        output,
+        "Coverage: complete={} · scan_complete={} · counts_partial={} · protection_complete={} · pages={} · records={} · bounded page_size={} max_pages={} max_records={} · truncated={}",
+        report.coverage.complete,
+        report.coverage.scan_complete,
+        report.coverage.counts_partial,
+        report.coverage.protection_complete,
+        report.coverage.pages_scanned,
+        report.coverage.records_scanned,
+        report.coverage.page_size,
+        report.coverage.max_pages,
+        report.coverage.max_records,
+        report.coverage.truncated
+    );
+    if let Some(reason) = &report.coverage.reason {
+        let _ = writeln!(output, "  coverage reason: {reason}");
+    }
+    match report.physical_savings_bytes {
+        Some(bytes) => {
+            let _ = writeln!(
+                output,
+                "Physical savings: {bytes} bytes ({})",
+                report
+                    .physical_savings_reason
+                    .as_deref()
+                    .unwrap_or("unknown")
+            );
+        }
+        None => {
+            let _ = writeln!(
+                output,
+                "Physical savings: unknown ({})",
+                report
+                    .physical_savings_reason
+                    .as_deref()
+                    .unwrap_or("unavailable")
+            );
+        }
+    }
+    let _ = writeln!(
+        output,
+        "Replay overhead: receipts retained={} · retired identities added per eligible record={} · estimated retired identities added={} · partial={}",
+        report.replay_overhead.receipts_retained,
+        report
+            .replay_overhead
+            .retired_identity_rows_per_eligible_record,
+        report.replay_overhead.estimated_retired_identity_rows_added,
+        report.replay_overhead.partial
+    );
+    let _ = writeln!(output, "  {}", report.replay_overhead.request_receipts_note);
+    let _ = writeln!(
+        output,
+        "  {}",
+        report.replay_overhead.telemetry_payload_note
+    );
+    let _ = writeln!(output, "  {}", report.replay_overhead.note);
+    output
+}
+
+fn cleanup_status_label(status: CleanupPreviewStatus) -> &'static str {
+    match status {
+        CleanupPreviewStatus::Ok => "ok",
+        CleanupPreviewStatus::Missing => "missing",
+        CleanupPreviewStatus::Error => "error",
+    }
+}
+
+fn protection_state_label(state: ProtectionState) -> &'static str {
+    match state {
+        ProtectionState::VerifiedClear => "verified_clear",
+        ProtectionState::VerifiedPresent => "verified_present",
+        ProtectionState::Unknown => "unknown",
+    }
+}
+
+fn option_value<T: std::fmt::Display>(value: Option<T>) -> String {
+    value.map_or_else(|| "unknown".into(), |value| value.to_string())
 }
 
 fn render_human(report: &StorageStatusReport) -> String {
