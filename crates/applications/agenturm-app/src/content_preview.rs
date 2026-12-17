@@ -33,7 +33,7 @@ impl ContentSourceConfig for Path {
         &self,
         id: &ExtensionId,
     ) -> Result<agenturm_content::ResolvedSource, String> {
-        crate::load_collection_config_mode(self, false)?.content_source(id)
+        crate::d035_cached_content_source(self, id)
     }
 }
 

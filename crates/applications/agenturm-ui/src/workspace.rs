@@ -6060,11 +6060,17 @@ fn run_workspace_internal(
                 // A completed loader request cannot wake crossterm. Check soon
                 // after dispatch, then back off while a slow read is running.
                 let fast_poll = std::env::var_os("AGENTURM_D035_FAST_POLL").is_some();
+                let prompt_wait = std::env::var_os("AGENTURM_D035_PROMPT_WAIT").is_some();
                 let active_poll = if fast_poll {
                     Duration::from_millis(1)
                 } else {
                     result_poll
                 };
+                let prompt_active = workspace.prompt_nav.is_some()
+                    && (workspace.pending.is_some()
+                        || workspace.prompt_receiver.is_some()
+                        || workspace.view_io.clipboard.is_some()
+                        || workspace.view_io.native_copy.is_some());
                 let wait = if workspace
                     .prompt_nav
                     .as_ref()
@@ -6072,6 +6078,8 @@ fn run_workspace_internal(
                 {
                     if fast_poll {
                         Duration::from_millis(1)
+                    } else if prompt_wait {
+                        Duration::from_millis(4)
                     } else {
                         Duration::from_millis(8)
                     }
@@ -6081,7 +6089,11 @@ fn run_workspace_internal(
                     || workspace.view_io.clipboard.is_some()
                     || workspace.view_io.native_copy.is_some()
                 {
-                    active_poll
+                    if prompt_wait && prompt_active {
+                        Duration::from_millis(4)
+                    } else {
+                        active_poll
+                    }
                 } else {
                     idle_poll
                 };

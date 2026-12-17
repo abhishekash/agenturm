@@ -4876,28 +4876,89 @@ fn load_collection_config(path: &std::path::Path) -> Result<ValidatedCollectionC
     load_collection_config_mode(path, true)
 }
 
+pub(crate) fn d035_app_log(event: &str) {
+    use std::io::Write as _;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/d035-reader-debug.log")
+    {
+        let _ = writeln!(
+            file,
+            "{} pid={} app {event}",
+            now.as_micros(),
+            std::process::id()
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn d035_cached_content_source(
+    path: &std::path::Path,
+    id: &agenturm_kernel::ExtensionId,
+) -> Result<agenturm_content::ResolvedSource, String> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Cached = Arc<ValidatedCollectionConfig>;
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, Cached>>> =
+        OnceLock::new();
+    if std::env::var_os("AGENTURM_D035_CACHE_CONFIG").is_none() {
+        return load_collection_config_mode(path, false)?.content_source(id);
+    }
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let existing = cache.lock().unwrap().get(path).cloned();
+    let config = match existing {
+        Some(config) => config,
+        None => {
+            let config = Arc::new(load_collection_config_mode(path, false)?);
+            cache
+                .lock()
+                .unwrap()
+                .insert(path.to_path_buf(), Arc::clone(&config));
+            config
+        }
+    };
+    config.content_source(id)
+}
+
 fn load_collection_config_mode(
     path: &std::path::Path,
     select_follow_members: bool,
 ) -> Result<ValidatedCollectionConfig, String> {
-    let file =
-        File::open(path).map_err(|error| format!("open collection config failed: {error}"))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_COLLECTION_CONFIG_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("read collection config failed: {error}"))?;
-    if bytes.len() as u64 > MAX_COLLECTION_CONFIG_BYTES {
-        return Err("collection config exceeds the 256 KiB limit".into());
-    }
-    let config: CollectionConfigFile = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("invalid collection config: {error}"))?;
-    let base = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
-    let base = std::path::absolute(base)
-        .map_err(|error| format!("resolve collection config directory failed: {error}"))?;
-    validate_collection_config(config, base, select_follow_members)
+    let d035_started = std::time::Instant::now();
+    let d035_thread = std::thread::current().id();
+    d035_app_log(&format!(
+        "config_load_start path={} thread={d035_thread:?}",
+        path.display()
+    ));
+    let result = (|| -> Result<ValidatedCollectionConfig, String> {
+        let file =
+            File::open(path).map_err(|error| format!("open collection config failed: {error}"))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_COLLECTION_CONFIG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("read collection config failed: {error}"))?;
+        if bytes.len() as u64 > MAX_COLLECTION_CONFIG_BYTES {
+            return Err("collection config exceeds the 256 KiB limit".into());
+        }
+        let config: CollectionConfigFile = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("invalid collection config: {error}"))?;
+        let base = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        let base = std::path::absolute(base)
+            .map_err(|error| format!("resolve collection config directory failed: {error}"))?;
+        validate_collection_config(config, base, select_follow_members)
+    })();
+    d035_app_log(&format!(
+        "config_load_done us={} ok={} thread={d035_thread:?}",
+        d035_started.elapsed().as_micros(),
+        result.is_ok()
+    ));
+    result
 }
 
 fn validate_collection_config(
@@ -5251,8 +5312,15 @@ fn decode_adapter_catalog(
         }
         plugin.adapter = std::fs::canonicalize(&plugin.adapter)
             .map_err(|_| format!("adapter artifact is unavailable for {}", plugin.plugin_id))?;
+        let d035_hash_started = std::time::Instant::now();
         agenturm_runtime::verify_artifact_sha256(&plugin.adapter, &plugin.sha256)
             .map_err(|_| format!("adapter artifact hash mismatch for {}", plugin.plugin_id))?;
+        d035_app_log(&format!(
+            "artifact_hash us={} plugin={} size={:?}",
+            d035_hash_started.elapsed().as_micros(),
+            plugin.plugin_id,
+            std::fs::metadata(&plugin.adapter).map(|m| m.len()).ok()
+        ));
         let adapter = ValidatedAdapter {
             adapter: plugin.adapter,
             display_name: plugin.display_name,
