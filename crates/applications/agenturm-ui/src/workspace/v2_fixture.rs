@@ -81,11 +81,16 @@ pub(crate) const fn evidence(
     EvidenceExpectation { event_id, summary }
 }
 
-/// Exact user-visible contract for one synthetic session. `visible_state` is
-/// the concise state label, `evidence` lists the only facts allowed to be
-/// cited (with `event_id: None` for explicitly absent evidence), `next_action`
-/// is the one relevant action, `identity` is the exact source/session/worker/
-/// turn anchor, and `forbidden_claims` must never appear in the default view.
+/// Exact developer-facing contract for one synthetic session.
+///
+/// `visible_state` and every `evidence[].summary` are strings present in the
+/// current default view (selected roster/detail or Home) and are asserted
+/// positively by tests. `evidence[].event_id` must belong to this exact
+/// source/session/worker/turn identity; `None` marks evidence that is absent
+/// from coverage. `next_action` is the intended V2 action contract and is
+/// future-facing where the current chrome does not yet render an action
+/// string (explicit permission already renders its action in Home).
+/// `forbidden_claims` must never appear in the default view.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ExpectedAgent {
     pub(crate) identity: WorkAnchor,
@@ -226,6 +231,15 @@ pub(crate) fn registered(now_unix_ns: u64) -> Vec<WorkflowFixture> {
 const SECOND_NS: u64 = 1_000_000_000;
 const MINUTE_NS: u64 = 60 * SECOND_NS;
 const HOUR_NS: u64 = 60 * MINUTE_NS;
+const DAY_NS: u64 = 86_400 * SECOND_NS;
+const MAX_FIXTURE_SESSIONS: usize = 8;
+const MAX_FIXTURE_OBSERVATIONS: usize = 64;
+const MAX_FIXTURE_PROMPTS: usize = 64;
+const MAX_ID_BYTES: usize = 160;
+const MAX_TITLE_BYTES: usize = 512;
+const MAX_PATH_BYTES: usize = 256;
+const MAX_SUMMARY_BYTES: usize = 160;
+const MAX_PROMPT_BYTES: usize = 1024;
 const SHARED_TITLE: &str = "Release verification · 修复";
 const LONG_UNICODE_TITLE: &str = "每周发布验证 — Verify checkout retry after transient network failure in payments-service and document the rollback procedure · Cafe\u{301} 👩‍💻 · 修复确认 0123456789abcdefghijklmnopqrstuvwxyz";
 const FILE_CHANGE_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -321,13 +335,22 @@ impl Builder {
                 older: None,
                 request_continuation: None,
                 notice: self.notice,
-                local_day: 0..u64::MAX,
+                local_day: synthetic_day_bounds(now),
             },
             observations: self.observations,
             prompts: self.prompts,
             expected: self.expected,
         }
     }
+}
+
+/// Synthetic host-local day bounds derived only from the explicit clock
+/// sample. The fixture uses UTC-aligned 24-hour windows so the same clock
+/// yields the same page interval on every host; the interval is still a
+/// valid host-local-day shape rather than an unbounded range.
+pub(crate) fn synthetic_day_bounds(now_unix_ns: u64) -> std::ops::Range<u64> {
+    let start = now_unix_ns / DAY_NS * DAY_NS;
+    start..start.saturating_add(DAY_NS)
 }
 
 fn before(now: u64, age: u64) -> u64 {
@@ -476,7 +499,7 @@ fn build_active(now: u64) -> WorkflowFixture {
         "Working",
         &[evidence(
             Some("v2-g01-active-codex-activity"),
-            "Recent activity: Running focused regression suite",
+            "Running focused regression suite",
         )],
         "Wait for the current check run to finish",
         &[
@@ -538,7 +561,7 @@ fn build_active(now: u64) -> WorkflowFixture {
         "Working",
         &[evidence(
             Some("v2-g01-active-pi-activity"),
-            "Recent activity: Reading payment adapter",
+            "Reading payment adapter",
         )],
         "Wait for the current check run to finish",
         &[
@@ -565,7 +588,7 @@ fn build_active(now: u64) -> WorkflowFixture {
         &mut claude,
         Some("Cafe\u{301} 👩‍💻"),
         Some("Réviseur · 修复"),
-        Some("Updating 修复 notes for the long-running migration"),
+        Some("Updating 修复 notes"),
         None,
     );
     claude.home_evidence.working_at_unix_ns = Some(claude_at);
@@ -600,7 +623,7 @@ fn build_active(now: u64) -> WorkflowFixture {
         "Working",
         &[evidence(
             Some("v2-g01-active-claude-activity"),
-            "Recent activity: Updating 修复 notes for the long-running migration",
+            "Updating 修复 notes",
         )],
         "Wait for the current check run to finish",
         &[
@@ -681,9 +704,9 @@ fn build_explicit_permission(now: u64) -> WorkflowFixture {
         "Approval requested",
         &[evidence(
             Some("v2-g01-permission-request"),
-            "Permission request: cargo test -p checkout --locked",
+            "cargo test -p checkout --locked",
         )],
-        "Approve or deny the recorded command",
+        "Approve cargo test -p checkout --locked",
         &[
             "Check failed",
             "Run failed",
@@ -720,6 +743,7 @@ fn build_failed_check(now: u64) -> WorkflowFixture {
         Some("Check failed: cargo test -p checkout --locked"),
         None,
     );
+    row.home_evidence.working_at_unix_ns = Some(at);
     builder.prompts(
         &row,
         [
@@ -762,7 +786,7 @@ fn build_failed_check(now: u64) -> WorkflowFixture {
         "Check failed",
         &[evidence(
             Some("v2-g01-failed-check-result"),
-            "Test check failed: cargo test -p checkout --locked",
+            "Check failed: cargo test -p checkout --locked",
         )],
         "Inspect the failed check and fix the regression",
         &[
@@ -784,7 +808,8 @@ fn build_failed_check(now: u64) -> WorkflowFixture {
 
 fn build_verified_completion(now: u64) -> WorkflowFixture {
     let mut builder = Builder::new(now);
-    let at = before(now, 120 * SECOND_NS);
+    let day_start = synthetic_day_bounds(now).start;
+    let at = before(now, 120 * SECOND_NS).max(day_start);
     let mut row = synthetic_row(
         "harness.codex",
         "v2-g01-verified",
@@ -855,15 +880,15 @@ fn build_verified_completion(now: u64) -> WorkflowFixture {
     );
     builder.expect(
         &row,
-        "Verified complete",
+        "Ready",
         &[
             evidence(
                 Some("v2-g01-verified-check"),
-                "Test check passed after the final recorded file change",
+                "Test check passed after final file change",
             ),
             evidence(
                 Some("v2-g01-verified-lifecycle"),
-                "Completion recorded after the passing check",
+                "Verified by final test check",
             ),
         ],
         "Review and accept the verified result",
@@ -900,7 +925,7 @@ fn build_incomplete_history(now: u64) -> WorkflowFixture {
         &mut row,
         Some("Archivist"),
         Some("Release engineer"),
-        Some("Last observed edit completed; pending status was not reported"),
+        Some("pending status was not reported"),
         None,
     );
     row.pending_status_known = false;
@@ -935,12 +960,12 @@ fn build_incomplete_history(now: u64) -> WorkflowFixture {
     );
     builder.expect(
         &row,
-        "Evidence incomplete",
+        "Last reported: Completed",
         &[
-            evidence(None, "Pending request status was not reported"),
+            evidence(None, "pending status was not reported"),
             evidence(
                 Some("v2-g01-incomplete-lifecycle"),
-                "Completion recorded without pending-status coverage",
+                "Request history incomplete",
             ),
         ],
         "Refresh history or inspect evidence before accepting completion",
@@ -984,6 +1009,7 @@ fn build_worker_failure(now: u64) -> WorkflowFixture {
         Some("Waiting for delegated migration workers"),
         None,
     );
+    parent.home_evidence.working_at_unix_ns = Some(parent_at);
     parent.worker_failures.push(WorkerOutcome {
         worker_id: "worker-amber-01".into(),
         turn_id: Some("v2-g01-turn-worker-failed".into()),
@@ -1005,6 +1031,15 @@ fn build_worker_failure(now: u64) -> WorkflowFixture {
         ObservationKind::Lifecycle {
             state: "running".into(),
             reason_code: None,
+        },
+    );
+    builder.observe(
+        &parent,
+        "v2-g01-worker-parent-outcome",
+        failed_at,
+        None,
+        ObservationKind::Activity {
+            category: "worker_failed:worker-amber-01:v2-g01-turn-worker-failed".into(),
         },
     );
 
@@ -1035,6 +1070,15 @@ fn build_worker_failure(now: u64) -> WorkflowFixture {
         ObservationKind::Relationship {
             relationship_kind: RelationshipKind::Delegated,
             parent_session_id: parent.session_id.clone(),
+        },
+    );
+    builder.observe(
+        &failed,
+        "v2-g01-worker-failed-activity",
+        before(failed_at, 5 * SECOND_NS),
+        None,
+        ObservationKind::Activity {
+            category: "check_failed".into(),
         },
     );
     builder.observe(
@@ -1080,6 +1124,15 @@ fn build_worker_failure(now: u64) -> WorkflowFixture {
     );
     builder.observe(
         &healthy,
+        "v2-g01-worker-ok-activity",
+        before(ok_at, 5 * SECOND_NS),
+        None,
+        ObservationKind::Activity {
+            category: "checks_completed".into(),
+        },
+    );
+    builder.observe(
+        &healthy,
         "v2-g01-worker-ok-lifecycle",
         ok_at,
         None,
@@ -1093,8 +1146,8 @@ fn build_worker_failure(now: u64) -> WorkflowFixture {
         &parent,
         "Worker failed",
         &[evidence(
-            Some("v2-g01-worker-failed-lifecycle"),
-            "Worker worker-amber-01 failed in turn v2-g01-turn-worker-failed",
+            Some("v2-g01-worker-parent-outcome"),
+            "Worker failed · worker-amber-01",
         )],
         "Inspect worker-amber-01’s failed rollback check",
         &[
@@ -1106,10 +1159,10 @@ fn build_worker_failure(now: u64) -> WorkflowFixture {
     );
     builder.expect(
         &failed,
-        "Worker failed",
+        "Failed",
         &[evidence(
-            Some("v2-g01-worker-failed-lifecycle"),
-            "Worker worker-amber-01 failed in turn v2-g01-turn-worker-failed",
+            Some("v2-g01-worker-failed-activity"),
+            "Rollback check exited with status 1",
         )],
         "Open worker-amber-01’s failed check",
         &[
@@ -1121,10 +1174,10 @@ fn build_worker_failure(now: u64) -> WorkflowFixture {
     );
     builder.expect(
         &healthy,
-        "Completed",
+        "Ready",
         &[evidence(
-            Some("v2-g01-worker-ok-lifecycle"),
-            "Worker worker-amber-02 completed without a recorded failure",
+            Some("v2-g01-worker-ok-activity"),
+            "Dry-run checks completed",
         )],
         "Review worker-amber-02’s completed dry run",
         &["worker-amber-02 failed", "Run failed", "Approval requested"],
@@ -1189,10 +1242,13 @@ fn build_stale_monitor(now: u64) -> WorkflowFixture {
     builder.expect(
         &row,
         "Last reported: Running",
-        &[evidence(
-            Some("v2-g01-stale-lifecycle"),
-            "Last recorded lifecycle: running with no failure evidence",
-        )],
+        &[
+            evidence(Some("v2-g01-stale-lifecycle"), "Last reported: Running"),
+            evidence(
+                Some("v2-g01-stale-activity"),
+                "Last monitor update before the delay",
+            ),
+        ],
         "Open the session to verify current activity",
         &[
             "Failed",
@@ -1264,7 +1320,7 @@ fn build_repeated_names(now: u64) -> WorkflowFixture {
         "Working",
         &[evidence(
             Some("v2-g01-repeated-codex-activity"),
-            "Recent activity: Running Codex-side release check",
+            "Running Codex-side release check",
         )],
         "Wait for the source-local check to finish",
         &[
@@ -1324,7 +1380,7 @@ fn build_repeated_names(now: u64) -> WorkflowFixture {
         "Working",
         &[evidence(
             Some("v2-g01-repeated-pi-activity"),
-            "Recent activity: Running Pi-side release check",
+            "Running Pi-side release check",
         )],
         "Wait for the source-local check to finish",
         &[
@@ -1397,7 +1453,7 @@ fn build_private_sentinels(now: u64) -> WorkflowFixture {
         "Working",
         &[evidence(
             Some("v2-g01-private-activity"),
-            "Recent activity: Synthetic default-visible activity",
+            "Synthetic default-visible activity",
         )],
         "Wait for the current turn to finish",
         &[
@@ -1446,6 +1502,13 @@ mod tests {
             .collect()
     }
 
+    fn visible_stream(text: &str) -> String {
+        text.replace('│', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     fn render_agents_list(agents: &mut AgentList, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
@@ -1461,7 +1524,9 @@ mod tests {
     }
 
     fn render_agents_text(fixture: &WorkflowFixture, width: u16, height: u16) -> String {
-        render_agents_text_selected(fixture, None, width, height)
+        let mut agents = AgentList::default();
+        agents.update(fixture.catalog.clone());
+        render_agents_list(&mut agents, width, height)
     }
 
     fn render_agents_text_selected(
@@ -1470,7 +1535,12 @@ mod tests {
         width: u16,
         height: u16,
     ) -> String {
-        let mut agents = AgentList::default();
+        // Fixture expectations cover delegated workers too, so the selection
+        // helper expands the tree to make every promised row selectable.
+        let mut agents = AgentList {
+            flat: true,
+            ..AgentList::default()
+        };
         agents.update(fixture.catalog.clone());
         if let Some(identity) = selected {
             let position = agents
@@ -1529,19 +1599,88 @@ mod tests {
             .collect()
     }
 
-    fn validate_fixture(fixture: &WorkflowFixture) -> Result<(), String> {
-        if fixture.catalog.sessions.is_empty() {
-            return Err("scenario has no sessions".into());
+    fn assert_positive_contract(
+        fixture: &WorkflowFixture,
+        expected: &ExpectedAgent,
+        width: u16,
+        height: u16,
+    ) {
+        let roster = render_agents_text_selected(fixture, Some(&expected.identity), width, height);
+        let home = render_home_text(fixture, width, height, 0);
+        let combined = visible_stream(&format!("{roster}\n{home}"));
+        assert!(
+            combined.contains(expected.visible_state),
+            "{} {:?}: visible state {:?} was not rendered positively\n{roster}\n{home}",
+            fixture.scenario.label(),
+            expected.identity,
+            expected.visible_state
+        );
+        for item in &expected.evidence {
+            assert!(
+                combined.contains(item.summary),
+                "{} {:?}: evidence {:?} was not rendered positively\n{roster}\n{home}",
+                fixture.scenario.label(),
+                expected.identity,
+                item.summary
+            );
         }
-        if fixture.expected.len() != fixture.catalog.sessions.len() {
+        if fixture.scenario == ScenarioId::ExplicitPermission {
+            assert!(
+                combined.contains(expected.next_action),
+                "explicit permission renders its action: {:?}\n{combined}",
+                expected.next_action
+            );
+        }
+    }
+
+    fn assert_private_sentinels_absent(label: &str, text: &str) {
+        for sentinel in PRIVATE_PROMPT_SENTINELS {
+            assert!(
+                !text.contains(sentinel),
+                "private sentinel {sentinel:?} leaked in {label}:\n{text}"
+            );
+        }
+    }
+
+    fn bounded_text(field: &str, value: &str, max_bytes: usize) -> Result<(), String> {
+        if value.trim().is_empty() {
+            return Err(format!("{field} is empty"));
+        }
+        if value.len() > max_bytes {
+            return Err(format!("{field} exceeds {max_bytes} bytes"));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(format!("{field} contains control characters"));
+        }
+        Ok(())
+    }
+
+    fn validate_fixture(fixture: &WorkflowFixture) -> Result<(), String> {
+        let sessions = &fixture.catalog.sessions;
+        if sessions.is_empty() || sessions.len() > MAX_FIXTURE_SESSIONS {
+            return Err("scenario session count is outside fixture bounds".into());
+        }
+        if fixture.expected.len() != sessions.len() {
             return Err(format!(
                 "expected {} agents, registered {}",
-                fixture.catalog.sessions.len(),
+                sessions.len(),
                 fixture.expected.len()
             ));
         }
-        if fixture.observations.len() > 64 || fixture.prompts.len() > 64 {
+        if fixture.observations.len() > MAX_FIXTURE_OBSERVATIONS
+            || fixture.prompts.len() > MAX_FIXTURE_PROMPTS
+        {
             return Err("fixture input is not bounded".into());
+        }
+        let day = &fixture.catalog.local_day;
+        if day.end.saturating_sub(day.start) != DAY_NS
+            || day.start % DAY_NS != 0
+            || !day.contains(&fixture.now_unix_ns)
+        {
+            return Err("catalog local_day is not a bounded day containing now".into());
+        }
+        if let Some(notice) = fixture.catalog.notice.as_deref() {
+            bounded_text("catalog notice", notice, 256)?;
         }
         let observation_ids: BTreeSet<&str> = fixture
             .observations
@@ -1552,6 +1691,7 @@ mod tests {
             return Err("observation event IDs are not unique".into());
         }
         for observation in &fixture.observations {
+            bounded_text("observation event_id", &observation.event_id, MAX_ID_BYTES)?;
             if !observation.event_id.starts_with("v2-g01-") {
                 return Err(format!("non-synthetic event ID {}", observation.event_id));
             }
@@ -1561,11 +1701,149 @@ mod tests {
                     observation.event_id
                 ));
             }
-            if ExtensionId::parse(observation.harness_id.as_str()).is_err() {
+            if ExtensionId::parse(observation.harness_id.as_str()).is_err()
+                || !observation.harness_id.as_str().starts_with("harness.")
+            {
                 return Err(format!(
                     "invalid synthetic source {}",
                     observation.harness_id.as_str()
                 ));
+            }
+            if observation.identity.scope != agenturm_kernel::ObservationScope::Session {
+                return Err(format!(
+                    "observation {} is not session scoped",
+                    observation.event_id
+                ));
+            }
+            let session_id =
+                observation.identity.session_id.as_deref().ok_or_else(|| {
+                    format!("observation {} has no session", observation.event_id)
+                })?;
+            bounded_text("observation session_id", session_id, 128)?;
+            for (field, value) in [
+                (
+                    "observation worker_id",
+                    observation.identity.worker_id.as_deref(),
+                ),
+                (
+                    "observation turn_id",
+                    observation.identity.turn_id.as_deref(),
+                ),
+                (
+                    "observation operation_id",
+                    observation.identity.operation_id.as_deref(),
+                ),
+            ] {
+                if let Some(value) = value {
+                    bounded_text(field, value, 128)?;
+                }
+            }
+            let owns_expected = fixture.expected.iter().any(|expected| {
+                expected.identity.source == observation.harness_id.as_str()
+                    && expected.identity.session == session_id
+                    && expected.identity.worker.as_deref()
+                        == observation.identity.worker_id.as_deref()
+                    && expected.identity.turn.as_deref() == observation.identity.turn_id.as_deref()
+            });
+            if !owns_expected {
+                return Err(format!(
+                    "observation {} does not belong to a fixture identity",
+                    observation.event_id
+                ));
+            }
+        }
+        for row in sessions {
+            bounded_text("session harness_id", &row.harness_id, 96)?;
+            if !row.harness_id.starts_with("harness.")
+                || ExtensionId::parse(row.harness_id.as_str()).is_err()
+            {
+                return Err(format!("invalid synthetic source {}", row.harness_id));
+            }
+            bounded_text("session_id", &row.session_id, 128)?;
+            if !row.session_id.starts_with("v2-g01-") {
+                return Err(format!("non-synthetic session ID {}", row.session_id));
+            }
+            for (field, value) in [
+                ("worker_id", row.worker_id.as_deref()),
+                ("turn_id", row.turn_id.as_deref()),
+                ("history_identity", row.history_identity.as_deref()),
+            ] {
+                if let Some(value) = value {
+                    bounded_text(field, value, 128)?;
+                }
+            }
+            let title = row
+                .task_title
+                .as_deref()
+                .ok_or_else(|| format!("session {} has no synthetic title", row.session_id))?;
+            bounded_text("task_title", title, MAX_TITLE_BYTES)?;
+            let project = row
+                .project_path
+                .as_deref()
+                .ok_or_else(|| format!("session {} has no synthetic project", row.session_id))?;
+            bounded_text("project_path", project, MAX_PATH_BYTES)?;
+            if !project.starts_with("/synthetic/v2-g01/") {
+                return Err(format!("non-synthetic project path {project}"));
+            }
+            if let Some(context) = row.native_context.as_deref() {
+                for (field, value, limit) in [
+                    (
+                        "recent_permission",
+                        context.recent_permission.as_deref(),
+                        256,
+                    ),
+                    ("agent_name", context.agent_name.as_deref(), 128),
+                    ("agent_role", context.agent_role.as_deref(), 128),
+                    ("agent_path", context.agent_path.as_deref(), 256),
+                    ("model_provider", context.model_provider.as_deref(), 128),
+                    ("last_activity", context.last_activity.as_deref(), 256),
+                ] {
+                    if let Some(value) = value {
+                        bounded_text(field, value, limit)?;
+                    }
+                }
+            }
+            if row.pending_requests.len() > 4 || row.worker_failures.len() > 4 {
+                return Err("session request or worker outcome list is not bounded".into());
+            }
+            let owner = anchor_for(row);
+            for request in &row.pending_requests {
+                bounded_text("request event_id", &request.event_id, MAX_ID_BYTES)?;
+                if !request.event_id.starts_with("v2-g01-") {
+                    return Err(format!("non-synthetic request event {}", request.event_id));
+                }
+                bounded_text("request reason", &request.reason, 96)?;
+                if let Some(command) = request.command.as_deref() {
+                    bounded_text("request command", command, 256)?;
+                }
+                if request.owner != owner {
+                    return Err(format!(
+                        "request {} is not owned by its session",
+                        request.event_id
+                    ));
+                }
+            }
+            for outcome in &row.worker_failures {
+                bounded_text("worker failure worker_id", &outcome.worker_id, 128)?;
+                bounded_text("worker failure state", &outcome.state, 64)?;
+                for (field, value) in [
+                    ("worker failure turn_id", outcome.turn_id.as_deref()),
+                    ("worker failure reason", outcome.reason.as_deref()),
+                ] {
+                    if let Some(value) = value {
+                        bounded_text(field, value, 128)?;
+                    }
+                }
+            }
+            if let Some(review) = row.home_evidence.review.as_deref() {
+                if review.changed_at_unix_ns > fixture.now_unix_ns
+                    || !day.contains(&review.changed_at_unix_ns)
+                {
+                    return Err("review evidence timestamp is outside the fixture day".into());
+                }
+                if let Some(summary) = review.summary.as_deref() {
+                    bounded_text("review summary", summary, 256)?;
+                }
             }
         }
         let mut identities: Vec<WorkAnchor> = Vec::new();
@@ -1577,9 +1855,7 @@ mod tests {
                 ));
             }
             identities.push(expected.identity.clone());
-            let Some(row) = fixture
-                .catalog
-                .sessions
+            let Some(row) = sessions
                 .iter()
                 .find(|row| anchor_for(row) == expected.identity)
             else {
@@ -1588,21 +1864,24 @@ mod tests {
                     expected.identity
                 ));
             };
-            if expected.visible_state.trim().is_empty()
-                || expected.next_action.trim().is_empty()
-                || expected.evidence.is_empty()
-                || expected.forbidden_claims.is_empty()
-            {
+            bounded_text("visible_state", expected.visible_state, 64)?;
+            bounded_text("next_action", expected.next_action, 128)?;
+            if expected.evidence.is_empty() || expected.evidence.len() > 4 {
                 return Err(format!(
-                    "incomplete expectation for {:?}",
+                    "evidence count is outside fixture bounds for {:?}",
+                    expected.identity
+                ));
+            }
+            if expected.forbidden_claims.is_empty() || expected.forbidden_claims.len() > 8 {
+                return Err(format!(
+                    "forbidden claim count is outside fixture bounds for {:?}",
                     expected.identity
                 ));
             }
             for item in &expected.evidence {
-                if item.summary.trim().is_empty() {
-                    return Err("empty evidence summary".into());
-                }
+                bounded_text("evidence summary", item.summary, MAX_SUMMARY_BYTES)?;
                 if let Some(event_id) = item.event_id {
+                    bounded_text("evidence event_id", event_id, MAX_ID_BYTES)?;
                     let Some(observation) = fixture
                         .observations
                         .iter()
@@ -1610,14 +1889,22 @@ mod tests {
                     else {
                         return Err(format!("missing evidence event {event_id}"));
                     };
-                    if observation.harness_id.as_str() != expected.identity.source {
+                    if observation.harness_id.as_str() != expected.identity.source
+                        || observation.identity.scope != agenturm_kernel::ObservationScope::Session
+                        || observation.identity.session_id.as_deref()
+                            != Some(expected.identity.session.as_str())
+                        || observation.identity.worker_id != expected.identity.worker
+                        || observation.identity.turn_id != expected.identity.turn
+                    {
                         return Err(format!(
-                            "evidence event {event_id} belongs to another source"
+                            "evidence event {event_id} is not owned by {:?}",
+                            expected.identity
                         ));
                     }
                 }
             }
             for forbidden in expected.forbidden_claims {
+                bounded_text("forbidden claim", forbidden, 128)?;
                 if *forbidden == expected.visible_state
                     || *forbidden == expected.next_action
                     || expected
@@ -1647,8 +1934,9 @@ mod tests {
                     return Err("running agent prompt event IDs are not distinct".into());
                 }
                 for prompt in prompts {
-                    if prompt.text.trim().is_empty()
-                        || prompt.timestamp > row.updated_at_unix_ns
+                    bounded_text("prompt text", &prompt.text, MAX_PROMPT_BYTES)?;
+                    bounded_text("prompt event_id", &prompt.event_id, MAX_ID_BYTES)?;
+                    if prompt.timestamp > row.updated_at_unix_ns
                         || !prompt.event_id.starts_with("v2-g01-prompt:")
                     {
                         return Err(format!("invalid synthetic prompt seed {}", prompt.event_id));
@@ -1656,10 +1944,25 @@ mod tests {
                 }
             }
         }
-        if fixture.catalog.sessions.len() != identities.len() {
+        if sessions.len() != identities.len() {
             return Err("catalog contains a session without an expectation".into());
         }
+        let mut prompt_ids = BTreeSet::new();
         for prompt in &fixture.prompts {
+            bounded_text("prompt event_id", &prompt.event_id, MAX_ID_BYTES)?;
+            bounded_text("prompt text", &prompt.text, MAX_PROMPT_BYTES)?;
+            if !prompt.event_id.starts_with("v2-g01-prompt:") {
+                return Err(format!("non-synthetic prompt event {}", prompt.event_id));
+            }
+            if !prompt_ids.insert(prompt.event_id.as_str()) {
+                return Err(format!("duplicate prompt event {}", prompt.event_id));
+            }
+            if prompt.timestamp > fixture.now_unix_ns {
+                return Err(format!(
+                    "prompt {} is newer than fixture clock",
+                    prompt.event_id
+                ));
+            }
             if !identities.contains(&prompt.anchor) {
                 return Err(format!("prompt {} has no catalog anchor", prompt.event_id));
             }
@@ -1707,6 +2010,7 @@ mod tests {
             assert_eq!(expected.visible_state, "Working");
             assert_eq!(expected.identity, anchor_for(row));
             assert_eq!(prompts_for(&fixture, &expected.identity).len(), 2);
+            assert_positive_contract(&fixture, expected, 160, 40);
             selected.push(session_key(row));
         }
         let selected_set: BTreeSet<_> = selected.iter().cloned().collect();
@@ -1748,6 +2052,10 @@ mod tests {
             command_center::request_label(&permission_row.pending_requests[0]),
             "Approval requested"
         );
+        assert_eq!(
+            permission_expected.next_action,
+            "Approve cargo test -p checkout --locked"
+        );
         assert!(failed_row.pending_requests.is_empty());
         assert!(failed.observations.iter().any(|observation| matches!(
             &observation.kind,
@@ -1767,7 +2075,9 @@ mod tests {
                 .all(|observation| !matches!(observation.kind, ObservationKind::NativeRequest(_)))
         );
 
-        let permission_roster = render_agents_text(&permission, 160, 40);
+        let permission_roster =
+            render_agents_text_selected(&permission, Some(&permission_expected.identity), 160, 40);
+        let permission_roster = visible_stream(&permission_roster);
         assert!(
             permission_roster.contains("Approval requested"),
             "{permission_roster}"
@@ -1777,18 +2087,44 @@ mod tests {
             "{permission_roster}"
         );
         let permission_home = render_home_text(&permission, 160, 36, 0);
+        let permission_home = visible_stream(&permission_home);
         assert!(
             permission_home.contains("Approve cargo test -p checkout --locked"),
             "{permission_home}"
         );
+        assert!(
+            permission_home.contains("cargo test -p checkout --locked"),
+            "{permission_home}"
+        );
+        assert_positive_contract(&permission, permission_expected, 160, 40);
+
         let failed_roster =
             render_agents_text_selected(&failed, Some(&failed_expected.identity), 160, 40);
+        let failed_roster = visible_stream(&failed_roster);
         assert!(failed_roster.contains("Check failed"), "{failed_roster}");
         assert!(
             !failed_roster.contains("Approval requested"),
             "{failed_roster}"
         );
+        assert_positive_contract(&failed, failed_expected, 160, 40);
         let failed_home = render_home_text(&failed, 160, 36, 0);
+        let failed_home = visible_stream(&failed_home);
+        // The running failed-check row is present in Home, so the negative
+        // claims below are not vacuous.
+        assert!(
+            failed_home.contains("Fix checkout regression · 回帰テスト失敗"),
+            "{failed_home}"
+        );
+        assert!(
+            failed_home.contains("Check failed: cargo test -p checkout --locked"),
+            "{failed_home}"
+        );
+        for claim in failed_expected.forbidden_claims {
+            assert!(
+                !failed_home.contains(claim),
+                "{claim:?} leaked:\n{failed_home}"
+            );
+        }
         assert!(!failed_home.contains("Approval requested"), "{failed_home}");
         assert!(!failed_home.contains("Approve cargo test"), "{failed_home}");
     }
@@ -1815,11 +2151,26 @@ mod tests {
             ObservationKind::Lifecycle { state, .. } if state == "failed" || state == "interrupted"
         )));
         let roster = render_agents_text_selected(&fixture, Some(&expected.identity), 160, 40);
+        let roster = visible_stream(&roster);
         assert!(roster.contains("Last reported: Running"), "{roster}");
+        assert!(
+            roster.contains("Last monitor update before the delay"),
+            "{roster}"
+        );
+        assert_positive_contract(&fixture, expected, 160, 40);
         for claim in expected.forbidden_claims {
             assert!(!roster.contains(claim), "{claim:?} leaked:\n{roster}");
         }
         let home = render_home_text(&fixture, 160, 36, 0);
+        let home = visible_stream(&home);
+        assert!(
+            home.contains("Delayed monitor heartbeat · 遅延モニター"),
+            "{home}"
+        );
+        assert!(
+            home.contains("Last monitor update before the delay"),
+            "{home}"
+        );
         for claim in expected.forbidden_claims {
             assert!(!home.contains(claim), "{claim:?} leaked:\n{home}");
         }
@@ -1866,14 +2217,64 @@ mod tests {
         assert!(Filter::Attention.accepts(parent));
         assert!(Filter::Attention.accepts(failed));
         assert!(!Filter::Attention.accepts(healthy));
+        let parent_evidence = fixture
+            .observations
+            .iter()
+            .find(|observation| observation.event_id == "v2-g01-worker-parent-outcome")
+            .expect("parent-owned worker outcome event");
+        assert_eq!(
+            parent_evidence.identity.session_id.as_deref(),
+            Some(parent.session_id.as_str())
+        );
+        assert_eq!(parent_evidence.identity.worker_id, None);
+        assert_eq!(parent_evidence.identity.turn_id, parent.turn_id);
+        assert!(matches!(
+            &parent_evidence.kind,
+            ObservationKind::Activity { category } if category.contains("worker-amber-01")
+        ));
+        assert!(
+            parent
+                .pending_requests
+                .iter()
+                .all(|request| request.event_id != "v2-g01-worker-failed-lifecycle")
+        );
 
+        // Every promised row (parent, failed worker and healthy worker) is
+        // selectable in the fixture and renders its positive contract.
+        for expected in &fixture.expected {
+            assert_positive_contract(&fixture, expected, 160, 40);
+        }
         let expected = fixture.expected_for(parent).unwrap();
         assert_eq!(expected.visible_state, "Worker failed");
         assert_eq!(expected.identity.worker, None);
         let roster = render_agents_text_selected(&fixture, Some(&expected.identity), 160, 40);
-        assert!(roster.contains("Worker failed"), "{roster}");
-        assert!(roster.contains("worker-amber-01"), "{roster}");
+        let roster = visible_stream(&roster);
+        assert!(
+            roster.contains("Worker failed · worker-amber-01"),
+            "{roster}"
+        );
         assert!(!roster.contains("worker-amber-02"), "{roster}");
+
+        let home = render_home_text(&fixture, 160, 36, 0);
+        let home = visible_stream(&home);
+        // The running parent is present in Home before forbidden checks.
+        assert!(
+            home.contains("Migration worker review · 移行確認"),
+            "{home}"
+        );
+        assert!(
+            home.contains("Waiting for delegated migration workers"),
+            "{home}"
+        );
+        for expected in &fixture.expected {
+            for claim in expected.forbidden_claims {
+                assert!(
+                    !home.contains(claim),
+                    "{}: forbidden {claim:?} leaked:\n{home}",
+                    fixture.scenario.label()
+                );
+            }
+        }
     }
 
     #[test]
@@ -1886,7 +2287,7 @@ mod tests {
         assert!(!row.pending_status_known);
         assert!(!row.review_status_known);
         assert!(row.pending_requests.is_empty());
-        assert_eq!(expected.visible_state, "Evidence incomplete");
+        assert_eq!(expected.visible_state, "Last reported: Completed");
         assert!(!Filter::Finished.accepts(row));
         assert!(!Filter::ToReview.accepts(row));
         assert!(!Filter::Attention.accepts(row));
@@ -1897,22 +2298,26 @@ mod tests {
         assert_eq!(sections.request_coverage, RequestCoverage::Incomplete);
         assert_eq!(sections.rows().count(), 0);
         let roster = render_agents_text_selected(&fixture, Some(&expected.identity), 160, 40);
+        let roster = visible_stream(&roster);
         assert!(roster.contains("Last reported: Completed"), "{roster}");
-        for line in roster.lines() {
-            for claim in expected.forbidden_claims {
-                assert!(
-                    !line.contains(claim) || !line.contains("Completed"),
-                    "success claim {claim:?} on incomplete row: {line}"
-                );
-            }
-        }
+        assert!(
+            roster.contains("pending status was not reported"),
+            "{roster}"
+        );
+        assert!(!roster.contains("Ready"), "{roster}");
+        assert!(!roster.contains("Verified complete"), "{roster}");
+        assert!(!roster.contains("Success confirmed"), "{roster}");
+        assert!(!roster.contains("No open requests"), "{roster}");
+        assert_positive_contract(&fixture, expected, 160, 40);
         let home = render_home_text(&fixture, 160, 36, 0);
+        let home = visible_stream(&home);
         assert!(home.contains("Request history incomplete"), "{home}");
+        assert!(
+            home.contains("pending request coverage is incomplete"),
+            "{home}"
+        );
         for claim in expected.forbidden_claims {
             assert!(!home.contains(claim), "{claim:?} leaked:\n{home}");
-        }
-        for claim in ["Verified complete", "Success confirmed", "No open requests"] {
-            assert!(!roster.contains(claim), "{claim:?} leaked:\n{roster}");
         }
 
         // Deliberate negative control: once pending coverage is known, the
@@ -1927,46 +2332,78 @@ mod tests {
         let now = test_now();
         let fixtures = registered(now);
         let private = registered_scenario(ScenarioId::PrivateSentinels, now);
-        let private_prompts = prompts_for(&private, &default_anchor(&private));
+        let private_anchor = default_anchor(&private);
+        let private_prompts = prompts_for(&private, &private_anchor);
+        assert_eq!(private.prompts.len(), 2);
         assert_eq!(private_prompts.len(), 2);
-        let mut hidden = 0;
+        for sentinel in PRIVATE_PROMPT_SENTINELS {
+            let matching: Vec<_> = private
+                .prompts
+                .iter()
+                .filter(|prompt| prompt.text.contains(sentinel))
+                .collect();
+            assert_eq!(
+                matching.len(),
+                1,
+                "sentinel {sentinel:?} must appear in exactly one hidden prompt seed"
+            );
+            assert_eq!(matching[0].anchor, private_anchor);
+        }
         for prompt in &private.prompts {
-            for sentinel in PRIVATE_PROMPT_SENTINELS {
-                if prompt.text.contains(sentinel) {
-                    hidden += 1;
+            let matched = PRIVATE_PROMPT_SENTINELS
+                .iter()
+                .filter(|sentinel| prompt.text.contains(**sentinel))
+                .count();
+            assert_eq!(
+                matched, 1,
+                "each hidden prompt carries exactly one sentinel: {:?}",
+                prompt.text
+            );
+        }
+        for fixture in &fixtures {
+            if fixture.scenario != ScenarioId::PrivateSentinels {
+                for prompt in &fixture.prompts {
+                    for sentinel in PRIVATE_PROMPT_SENTINELS {
+                        assert!(
+                            !prompt.text.contains(sentinel),
+                            "private sentinel {sentinel:?} leaked into scenario {}",
+                            fixture.scenario.label()
+                        );
+                    }
                 }
             }
         }
-        assert_eq!(
-            hidden, 2,
-            "private sentinels are present in hidden prompt seeds"
-        );
-
-        let leaks = |text: &str| {
-            PRIVATE_PROMPT_SENTINELS
-                .iter()
-                .any(|sentinel| text.contains(sentinel))
-        };
+        for fixture in &fixtures {
+            assert!(validate_fixture(fixture).is_ok());
+            assert_private_sentinels_absent(
+                &format!("{} catalog model", fixture.scenario.label()),
+                &format!("{:?}", fixture.catalog.sessions),
+            );
+            assert_private_sentinels_absent(
+                &format!("{} observations", fixture.scenario.label()),
+                &format!("{:?}", fixture.observations),
+            );
+            for (width, height) in [(160, 40), (80, 24), (60, 18)] {
+                let roster = render_agents_text(fixture, width, height);
+                assert_private_sentinels_absent(
+                    &format!("{} roster {width}x{height}", fixture.scenario.label()),
+                    &roster,
+                );
+                let home = render_home_text(fixture, width, height, 0);
+                assert_private_sentinels_absent(
+                    &format!("{} home {width}x{height}", fixture.scenario.label()),
+                    &home,
+                );
+            }
+        }
         let mut combined = SessionCatalog {
             sessions: Vec::new(),
             older: None,
             request_continuation: None,
             notice: None,
-            local_day: 0..u64::MAX,
+            local_day: synthetic_day_bounds(now),
         };
         for fixture in &fixtures {
-            assert!(validate_fixture(fixture).is_ok());
-            let model = format!("{:?}", fixture.catalog.sessions);
-            assert!(!leaks(&model), "private sentinel entered default model");
-            for row in &fixture.catalog.sessions {
-                if row
-                    .task_title
-                    .as_ref()
-                    .is_some_and(|title| title.contains(PRIVATE_PROMPT_SENTINELS[0]))
-                {
-                    panic!("private sentinel in default catalog");
-                }
-            }
             combined.sessions.extend(fixture.catalog.sessions.clone());
         }
         let combined_fixture = WorkflowFixture {
@@ -1980,7 +2417,7 @@ mod tests {
         };
         for (width, height) in [(160, 40), (120, 32), (80, 24), (60, 18)] {
             let home = render_home_text(&combined_fixture, width, height, 0);
-            assert!(!leaks(&home), "private sentinel leaked in Home:\n{home}");
+            assert_private_sentinels_absent(&format!("combined home {width}x{height}"), &home);
         }
         let mut agents = AgentList {
             flat: true,
@@ -1992,30 +2429,27 @@ mod tests {
             agents.selection.select(Some(position));
             for (width, height) in [(160, 40), (80, 24)] {
                 let text = render_agents_list(&mut agents, width, height);
-                assert!(
-                    !leaks(&text),
-                    "private sentinel leaked for selection {position} at {width}x{height}:\n{text}"
+                assert_private_sentinels_absent(
+                    &format!("combined selection {position} at {width}x{height}"),
+                    &text,
                 );
             }
         }
-        // Deliberate negative controls: the detector finds a planted secret,
-        // and a leaky model would render it in the default detail view.
-        let planted = format!("synthetic public line\n{}", PRIVATE_PROMPT_SENTINELS[0]);
-        assert!(leaks(&planted));
-        let mut leaky = private.clone();
-        leaky.catalog.sessions[0].task_title = Some(
-            format!(
-                "{} {}",
-                PRIVATE_PROMPT_SENTINELS[0],
-                leaky.catalog.sessions[0]
-                    .task_title
-                    .as_deref()
-                    .unwrap_or_default()
-            )
-            .into(),
-        );
-        let leaked = render_agents_text(&leaky, 160, 40);
-        assert!(leaks(&leaked), "rendering a leaky model must be detected");
+        // Deliberate negative controls: each detector finds its independently
+        // planted sentinel, and a leaky model renders each sentinel in the
+        // default detail view.
+        for sentinel in PRIVATE_PROMPT_SENTINELS {
+            let planted = format!("synthetic public line\n{sentinel}");
+            assert!(planted.contains(sentinel));
+            let mut leaky = private.clone();
+            leaky.catalog.sessions[0].task_title =
+                Some(format!("{sentinel} synthetic privacy boundary").into());
+            let leaked = render_agents_text(&leaky, 160, 40);
+            assert!(
+                leaked.contains(sentinel),
+                "leaky model must expose {sentinel:?} in the default detail:\n{leaked}"
+            );
+        }
     }
 
     fn default_anchor(fixture: &WorkflowFixture) -> WorkAnchor {
@@ -2043,23 +2477,30 @@ mod tests {
             assert_eq!(fixture.scenario, spec.id);
             assert_eq!(fixture.title, spec.title);
             assert_eq!(fixture.now_unix_ns, now);
+            assert!(fixture.catalog.local_day.contains(&now));
+            assert_eq!(fixture.catalog.local_day, synthetic_day_bounds(now));
             validate_fixture(&fixture)
                 .unwrap_or_else(|error| panic!("{}: {error}", spec.id.label()));
             let roster = render_agents_text(&fixture, 160, 40);
             let home = render_home_text(&fixture, 160, 40, 0);
+            let default_stream = visible_stream(&format!("{roster}\n{home}"));
             for expected in &fixture.expected {
+                assert_positive_contract(&fixture, expected, 160, 40);
                 for forbidden in expected.forbidden_claims {
                     assert!(
-                        !roster.contains(forbidden),
-                        "{} roster leaked forbidden claim {forbidden:?}\n{roster}",
-                        spec.id.label()
-                    );
-                    assert!(
-                        !home.contains(forbidden),
-                        "{} home leaked forbidden claim {forbidden:?}\n{home}",
+                        !default_stream.contains(forbidden),
+                        "{} leaked forbidden claim {forbidden:?}\n{roster}\n{home}",
                         spec.id.label()
                     );
                 }
+            }
+            for (width, height) in [(80, 24), (60, 18)] {
+                let roster = render_agents_text(&fixture, width, height);
+                let home = render_home_text(&fixture, width, height, 0);
+                assert_eq!(roster.lines().count(), usize::from(height));
+                assert_eq!(home.lines().count(), usize::from(height));
+                assert!(roster.contains("? help"), "{roster}");
+                assert!(home.contains("? help"), "{home}");
             }
             for row in &fixture.catalog.sessions {
                 assert!(row.harness_id.starts_with("harness."));
@@ -2118,6 +2559,45 @@ mod tests {
     }
 
     #[test]
+    fn v2_g01_day_bounds_near_midnight() {
+        assert_eq!(synthetic_day_bounds(0), 0..DAY_NS);
+        let anchor = 1_700_000_000 * SECOND_NS;
+        let midnight = anchor / DAY_NS * DAY_NS;
+        assert_eq!(
+            synthetic_day_bounds(midnight.saturating_sub(1)).end,
+            midnight
+        );
+        assert_eq!(synthetic_day_bounds(midnight).start, midnight);
+        assert_eq!(synthetic_day_bounds(midnight + DAY_NS - 1).start, midnight);
+        assert!(synthetic_day_bounds(midnight).contains(&midnight));
+        assert!(!synthetic_day_bounds(midnight).contains(&(midnight + DAY_NS)));
+        for spec in registry() {
+            let before_midnight = spec.build(midnight.saturating_sub(1));
+            let after_midnight = spec.build(midnight);
+            assert_eq!(before_midnight.catalog.local_day.end, midnight);
+            assert_eq!(after_midnight.catalog.local_day.start, midnight);
+            assert!(before_midnight.catalog.local_day.contains(&(midnight - 1)));
+            assert!(after_midnight.catalog.local_day.contains(&midnight));
+            validate_fixture(&before_midnight)
+                .unwrap_or_else(|error| panic!("{} before midnight: {error}", spec.id.label()));
+            validate_fixture(&after_midnight)
+                .unwrap_or_else(|error| panic!("{} after midnight: {error}", spec.id.label()));
+        }
+        let verified = registered_scenario(ScenarioId::VerifiedCompletion, midnight);
+        let expected = &verified.expected[0];
+        assert_positive_contract(&verified, expected, 160, 40);
+        let sections = HomeSections::from_catalog(Some(&verified.catalog));
+        assert!(
+            sections
+                .for_review
+                .iter()
+                .any(|row| matches!(row, HomeRow::Review { .. })),
+            "midnight-built verified completion stays in For review: {:?}",
+            sections.rows().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn v2_g01_negative_controls_reject_drift() {
         let now = test_now();
         let active = registered_scenario(ScenarioId::Active, now);
@@ -2134,6 +2614,34 @@ mod tests {
         }];
         assert!(validate_fixture(&missing_evidence).is_err());
 
+        let evidence_index = active
+            .observations
+            .iter()
+            .position(|observation| observation.event_id == "v2-g01-active-codex-activity")
+            .expect("codex activity event");
+        for mutate in [
+            (|observation: &mut Observation| {
+                observation.identity.session_id = Some("v2-g01-active-pi".into());
+            }) as fn(&mut Observation),
+            |observation: &mut Observation| {
+                observation.identity.worker_id = Some("worker-wrong".into());
+            },
+            |observation: &mut Observation| {
+                observation.identity.turn_id = Some("v2-g01-turn-wrong".into());
+            },
+            |observation: &mut Observation| {
+                observation.harness_id = ExtensionId::parse("harness.pi").unwrap();
+            },
+        ] {
+            let mut wrong_owner = active.clone();
+            mutate(&mut wrong_owner.observations[evidence_index]);
+            let error = validate_fixture(&wrong_owner).expect_err("ownership mismatch must fail");
+            assert!(
+                error.contains("not owned") || error.contains("does not belong"),
+                "{error}"
+            );
+        }
+
         let mut missing_prompt = active.clone();
         missing_prompt.prompts.pop();
         assert!(validate_fixture(&missing_prompt).is_err());
@@ -2146,5 +2654,65 @@ mod tests {
         let mut contradiction = active.clone();
         contradiction.expected[0].forbidden_claims = &["Working"];
         assert!(validate_fixture(&contradiction).is_err());
+
+        let mut oversized_title = active.clone();
+        oversized_title.catalog.sessions[0].task_title =
+            Some("x".repeat(MAX_TITLE_BYTES + 1).into());
+        assert!(
+            validate_fixture(&oversized_title)
+                .unwrap_err()
+                .contains("task_title")
+        );
+
+        let mut oversized_path = active.clone();
+        oversized_path.catalog.sessions[0].project_path =
+            Some(format!("/synthetic/v2-g01/{}", "x".repeat(MAX_PATH_BYTES)).into());
+        assert!(
+            validate_fixture(&oversized_path)
+                .unwrap_err()
+                .contains("project_path")
+        );
+
+        let mut oversized_prompt = active.clone();
+        oversized_prompt.prompts[0].text = "x".repeat(MAX_PROMPT_BYTES + 1);
+        assert!(
+            validate_fixture(&oversized_prompt)
+                .unwrap_err()
+                .contains("prompt text")
+        );
+
+        let mut oversized_notice = active.clone();
+        oversized_notice.catalog.notice = Some("n".repeat(257));
+        assert!(validate_fixture(&oversized_notice).is_err());
+
+        let mut crowded = active.clone();
+        let template = active.observations[0].clone();
+        for index in 0..=MAX_FIXTURE_OBSERVATIONS {
+            let mut extra = template.clone();
+            extra.event_id = format!("v2-g01-extra-{index:03}");
+            crowded.observations.push(extra);
+        }
+        assert!(
+            validate_fixture(&crowded)
+                .unwrap_err()
+                .contains("not bounded")
+        );
+
+        let mut too_many_sessions = active.clone();
+        let mut next = 0;
+        while too_many_sessions.catalog.sessions.len() <= MAX_FIXTURE_SESSIONS {
+            let mut row = active.catalog.sessions[0].clone();
+            row.session_id = format!("v2-g01-extra-session-{next}");
+            let mut expected = active.expected[0].clone();
+            expected.identity.session = row.session_id.clone();
+            too_many_sessions.catalog.sessions.push(row);
+            too_many_sessions.expected.push(expected);
+            next += 1;
+        }
+        assert!(
+            validate_fixture(&too_many_sessions)
+                .unwrap_err()
+                .contains("session count")
+        );
     }
 }
