@@ -1,5 +1,14 @@
 # Changelog
 
+## Rust 0.3.30 — native macOS qualification, release automation and cockpit latency
+
+- Native Apple Silicon macOS qualification now covers collection, cockpit prompt navigation and private-content grants, investigations and saved tasks, Git context, MCP/extension inventory, launchd collection, process and host metrics, clipboard, attention notifications, terminal workflows and signal recovery, trace review, peer-verified broker and remote history, backup/recovery, and curl/Homebrew distribution.
+- Cockpit prompt navigation is faster on macOS through a compact terminal backend and validated prompt configuration reuse; release budgets for roster, selection, prompt reader, reveal, paging and back transitions pass on native Apple Silicon runners.
+- Installers verify checksums, bundle layout, adapters, metadata, architecture and version before installation, support safe upgrade/rollback/uninstall with history and configuration retained, and use portable release packaging checks.
+- GitHub Release tag workflows assemble qualified macOS arm64, Linux x86-64 and Linux arm64 archives and update the Homebrew tap after an authorized published release; no Apple developer account, certificate or notarization is required.
+
+[Rust 0.3.30 release notes](docs/releases/rust-0.3.30.html)
+
 ## Rust 0.3.29 — open agents while history loads
 
 - The cockpit opens a selectable roster from the session catalog before it loads run states, titles, and attention. A source-gap index keeps status reads from scanning unrelated history; while an older collector holds the writer lease, the cockpit bounds legacy reads and marks unverified run states as unavailable.
