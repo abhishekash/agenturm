@@ -138,6 +138,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -1927,14 +1928,14 @@ pub fn execute_inspect(db_path: &std::path::Path) -> Result<Snapshot, String> {
     Ok(app.refresh_history_query(&store, ObservationQuery::latest(INSPECT_PAGE_SIZE)))
 }
 
-pub fn execute_cockpit(db: Option<&std::path::Path>) -> Result<(), String> {
+pub fn execute_cockpit(db: Option<&std::path::Path>) -> Result<ExitCode, String> {
     execute_cockpit_with_extensions(db, ResolvedExtensionCatalog::default())
 }
 
 pub fn execute_cockpit_with_extensions(
     db: Option<&std::path::Path>,
     extensions: ResolvedExtensionCatalog,
-) -> Result<(), String> {
+) -> Result<ExitCode, String> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let extensions = if db.is_none() && extensions.extensions.is_empty() {
         default_cockpit_extensions(
@@ -2044,7 +2045,7 @@ pub fn execute_cockpit_with_extensions(
     let mut roster_database = None;
     let mut roster_revision = None;
     let mut first_roster = true;
-    agenturm_ui::run_workspace_with_tracing(
+    let exit = agenturm_ui::run_workspace_with_tracing(
         |request| commands(request, Arc::clone(&ui_stop)),
         foreground,
         |request, cancel, publish| {
@@ -2171,10 +2172,20 @@ pub fn execute_cockpit_with_extensions(
             }),
         },
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    Ok(workspace_exit_code(exit))
 }
 
-pub fn execute_inspect_ui(options: &InspectOptions) -> Result<(), String> {
+pub(crate) fn workspace_exit_code(exit: agenturm_ui::WorkspaceExit) -> ExitCode {
+    match exit {
+        agenturm_ui::WorkspaceExit::Closed => ExitCode::SUCCESS,
+        agenturm_ui::WorkspaceExit::Signal(signal) => {
+            ExitCode::from(u8::try_from(128 + signal).unwrap_or(1))
+        }
+    }
+}
+
+pub fn execute_inspect_ui(options: &InspectOptions) -> Result<ExitCode, String> {
     execute_cockpit_with_extensions(Some(&options.db), options.extensions.clone())
 }
 
