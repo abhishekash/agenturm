@@ -9,6 +9,7 @@ use agenturm_ui::{
 };
 
 pub(crate) mod permissions;
+pub(crate) mod summary;
 mod table;
 pub(super) mod turn_review;
 pub(crate) mod work_log;

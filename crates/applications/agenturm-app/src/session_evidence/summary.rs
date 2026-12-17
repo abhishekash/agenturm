@@ -1,0 +1,936 @@
+//! Provider-neutral work summary adapter for one recorded session page.
+//!
+//! This adapter only turns admitted observations and recorded session/task
+//! metadata into the shared [`agenturm_kernel::work_summary`] contract. It
+//! never consults provider-specific parsers, raw prompts, commands or private
+//! notes and never derives task facts from model output.
+
+#![allow(dead_code)] // Wired into later V2 UI and persistence work.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use agenturm_kernel::native_review::{NativeRequestKind, NativeRequestState};
+use agenturm_kernel::permission::PermissionDecisionKind;
+use agenturm_kernel::work_summary::{
+    ActionResult, ActionSummary, ChangeEvidence, CheckFact, CheckResult, CoverageReason,
+    CoverageState, EvidenceCoverage, FactRef, MAX_WORK_SUMMARY_CHANGES, MAX_WORK_SUMMARY_CHECKS,
+    MAX_WORK_SUMMARY_FACTS, MAX_WORK_SUMMARY_LABEL_BYTES, MAX_WORK_SUMMARY_TEXT_BYTES,
+    MAX_WORK_TASK_TITLE_BYTES, OutcomeState, OutcomeSummary, PendingRequestReason,
+    PendingRequestSummary, RecordedLifecycle, RelationshipSummary, ReportedChangeFact,
+    ReportedChangesSummary, SourceSessionKey, SourceSessionSummary, SummaryAnchor, SummaryTotal,
+    SummaryValue, TaskOrigin, TurnWorkerKey, TurnWorkerSummary, UsageSummary, VerificationStatus,
+    VerificationSummary, WORK_SUMMARY_CONTRACT_VERSION, WorkActionKind, WorkSummary,
+    WorkSummaryScope, WorkTask, WorkTaskReference, recorded_time,
+};
+use agenturm_kernel::{
+    ExtensionId, Observation, ObservationKind, ObservationScope, is_lifecycle_state,
+};
+use agenturm_ui::RecordedSession;
+
+/// Explicit operator-authored task metadata supplied to the adapter. The
+/// private note and brief text of the stored task are intentionally absent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TaskContext {
+    pub task_id: u64,
+    pub revision: u64,
+    pub title: Option<String>,
+    pub completed: bool,
+    pub archived: bool,
+    pub updated_at_unix_ns: Option<u64>,
+    pub anchor: Option<SummaryAnchor>,
+}
+
+/// Project one exact source/session page into the neutral summary contract.
+pub(crate) fn project_session_summary(
+    session: &RecordedSession,
+    evidence: &[&Observation],
+    task: Option<&TaskContext>,
+    truncated: bool,
+) -> WorkSummary {
+    let source_id =
+        ExtensionId::parse(session.harness_id.clone()).expect("recorded session source is valid");
+    let snapshot_id = Some(session.snapshot_id);
+    let rows = normalized_rows(session, evidence);
+
+    let task = task_summary(session, task);
+    let source_session = source_session_summary(session);
+    let turn_worker = turn_worker_summary(session, &rows, truncated, snapshot_id);
+    let latest_action = rows
+        .iter()
+        .rev()
+        .find_map(|row| action_summary(row, snapshot_id))
+        .map(SummaryValue::Known)
+        .unwrap_or(SummaryValue::Unknown);
+    let pending_request = pending_request_summary(session, &source_id);
+    let (reported_changes, changes_truncated) =
+        reported_changes_summary(&rows, truncated, snapshot_id);
+    let (verification, checks_truncated) = verification_summary(&rows, truncated, snapshot_id);
+    let outcome = rows
+        .iter()
+        .rev()
+        .find_map(|row| match &row.kind {
+            ObservationKind::Lifecycle { state, reason_code } if is_lifecycle_state(state) => {
+                Some(SummaryValue::Known(OutcomeSummary {
+                    state: OutcomeState::from_recorded_state(state),
+                    reason_code: reason_code.as_deref().and_then(safe_reason_code),
+                    fact: FactRef::from_observation(row, snapshot_id),
+                }))
+            }
+            _ => None,
+        })
+        .unwrap_or(SummaryValue::Unknown);
+    let usage = usage_summary(&rows, truncated);
+
+    let mut summary = WorkSummary {
+        contract_version: WORK_SUMMARY_CONTRACT_VERSION,
+        scope: WorkSummaryScope {
+            source_session: SourceSessionKey {
+                source_id,
+                session_id: session.session_id.clone(),
+            },
+            turn_worker: turn_worker_key(session.worker_id.as_deref(), session.turn_id.as_deref()),
+            snapshot_id,
+        },
+        task,
+        source_session,
+        turn_worker,
+        latest_action,
+        pending_request,
+        reported_changes,
+        verification,
+        outcome,
+        usage,
+        evidence_refs: Vec::new(),
+        evidence_coverage: EvidenceCoverage {
+            state: CoverageState::Unknown,
+            page_truncated: truncated,
+            collection_truncated: false,
+            retained_observations: Some(session.review_version.retained_observations),
+            receipt_sequence: Some(session.review_version.receipt_sequence),
+            snapshot_id,
+            reasons: Vec::new(),
+        },
+    };
+    let (evidence_refs, refs_truncated) = gather_evidence_refs(&summary);
+    let collection_truncated = changes_truncated || checks_truncated || refs_truncated;
+    let mut reasons = Vec::new();
+    if truncated {
+        reasons.push(CoverageReason::EarlierObservationsOmitted);
+    }
+    if collection_truncated {
+        reasons.push(CoverageReason::CollectionLimitReached);
+    }
+    if !session.pending_status_known {
+        reasons.push(CoverageReason::PendingStatusUnknown);
+    }
+    let state = if truncated || collection_truncated || !session.pending_status_known {
+        CoverageState::Partial
+    } else {
+        CoverageState::Complete
+    };
+    summary.evidence_refs = evidence_refs;
+    summary.evidence_coverage = EvidenceCoverage {
+        state,
+        page_truncated: truncated,
+        collection_truncated,
+        retained_observations: Some(session.review_version.retained_observations),
+        receipt_sequence: Some(session.review_version.receipt_sequence),
+        snapshot_id,
+        reasons,
+    };
+    summary
+}
+
+fn normalized_rows<'a>(
+    session: &RecordedSession,
+    evidence: &[&'a Observation],
+) -> Vec<&'a Observation> {
+    let mut latest: BTreeMap<(&str, &str), &'a Observation> = BTreeMap::new();
+    for &row in evidence {
+        if row.harness_id.as_str() != session.harness_id
+            || row.identity.scope != ObservationScope::Session
+            || row.identity.session_id.as_deref() != Some(session.session_id.as_str())
+        {
+            continue;
+        }
+        let current = latest
+            .entry((row.harness_id.as_str(), row.event_id.as_str()))
+            .or_insert(row);
+        if row.revision > current.revision {
+            *current = row;
+        }
+    }
+    let mut rows: Vec<&'a Observation> = latest.into_values().collect();
+    rows.sort_unstable_by_key(|row| {
+        (
+            row.observed_at_unix_ns,
+            row.harness_id.as_str(),
+            row.event_id.as_str(),
+            row.revision,
+        )
+    });
+    rows
+}
+
+fn turn_worker_key(worker_id: Option<&str>, turn_id: Option<&str>) -> Option<TurnWorkerKey> {
+    (worker_id.is_some() || turn_id.is_some()).then(|| TurnWorkerKey {
+        worker_id: worker_id.map(str::to_owned),
+        turn_id: turn_id.map(str::to_owned),
+    })
+}
+
+fn task_summary(session: &RecordedSession, task: Option<&TaskContext>) -> SummaryValue<WorkTask> {
+    if let Some(task) = task {
+        return SummaryValue::Known(WorkTask {
+            title: task
+                .title
+                .as_deref()
+                .and_then(|title| bounded_text(title, MAX_WORK_TASK_TITLE_BYTES)),
+            origin: TaskOrigin::OperatorTask,
+            reference: Some(WorkTaskReference {
+                task_id: task.task_id,
+                revision: task.revision,
+                updated_at_unix_ns: task.updated_at_unix_ns.and_then(recorded_time),
+                anchor: task.anchor.clone(),
+            }),
+            completed: Some(task.completed),
+            archived: Some(task.archived),
+        });
+    }
+    match session
+        .task_title
+        .as_deref()
+        .and_then(|title| bounded_text(title, MAX_WORK_TASK_TITLE_BYTES))
+    {
+        Some(title) => SummaryValue::Known(WorkTask {
+            title: Some(title),
+            origin: TaskOrigin::RecordedSessionTitle,
+            reference: None,
+            completed: None,
+            archived: None,
+        }),
+        None => SummaryValue::Unknown,
+    }
+}
+
+fn source_session_summary(session: &RecordedSession) -> SourceSessionSummary {
+    let recorded_state = session
+        .state
+        .as_deref()
+        .filter(|state| is_lifecycle_state(state))
+        .map(|state| {
+            SummaryValue::Known(RecordedLifecycle {
+                state: state.to_owned(),
+                reason_code: session.reason.as_deref().and_then(safe_reason_code),
+            })
+        })
+        .unwrap_or(SummaryValue::Unknown);
+    let relationship = match (&session.parent_session_id, session.relationship_kind) {
+        (Some(parent), Some(kind))
+            if !parent.is_empty()
+                && parent.len() <= MAX_WORK_SUMMARY_TEXT_BYTES
+                && !parent.chars().any(char::is_control) =>
+        {
+            SummaryValue::Known(RelationshipSummary {
+                parent_session_id: parent.clone(),
+                kind,
+            })
+        }
+        (Some(_), Some(_)) => SummaryValue::Unknown,
+        (None, None) => SummaryValue::Absent,
+        _ => SummaryValue::Unknown,
+    };
+    SourceSessionSummary {
+        recorded_state,
+        relationship,
+        updated_at_unix_ns: recorded_time(session.updated_at_unix_ns),
+    }
+}
+
+fn turn_worker_summary(
+    session: &RecordedSession,
+    rows: &[&Observation],
+    truncated: bool,
+    snapshot_id: Option<agenturm_kernel::ReadSnapshot>,
+) -> SummaryValue<TurnWorkerSummary> {
+    let turns: BTreeSet<(Option<&str>, &str)> = rows
+        .iter()
+        .filter_map(|row| {
+            row.identity
+                .turn_id
+                .as_deref()
+                .map(|turn| (row.identity.worker_id.as_deref(), turn))
+        })
+        .collect();
+    let latest_lifecycle_row = rows.iter().rev().find(|row| {
+        matches!(
+            &row.kind,
+            ObservationKind::Lifecycle { state, .. } if is_lifecycle_state(state)
+        )
+    });
+    let latest_turn_row = rows
+        .iter()
+        .rev()
+        .find(|row| row.identity.turn_id.is_some() || row.identity.worker_id.is_some());
+    if session.worker_id.is_none()
+        && session.turn_id.is_none()
+        && turns.is_empty()
+        && latest_turn_row.is_none()
+        && latest_lifecycle_row.is_none()
+    {
+        return SummaryValue::Unknown;
+    }
+    let mut turn_count = turns.len();
+    if let Some(turn_id) = session.turn_id.as_deref()
+        && !turns.iter().any(|(_, turn)| *turn == turn_id)
+    {
+        turn_count += 1;
+    }
+    let recorded_turns = if turn_count == 0 {
+        SummaryValue::Unknown
+    } else if truncated {
+        SummaryValue::Partial(turn_count as u64)
+    } else {
+        SummaryValue::Known(turn_count as u64)
+    };
+    let state = latest_lifecycle_row
+        .and_then(|row| match &row.kind {
+            ObservationKind::Lifecycle { state, reason_code } if is_lifecycle_state(state) => {
+                Some(SummaryValue::Known(RecordedLifecycle {
+                    state: state.clone(),
+                    reason_code: reason_code.as_deref().and_then(safe_reason_code),
+                }))
+            }
+            _ => None,
+        })
+        .unwrap_or(SummaryValue::Unknown);
+    let latest_evidence = latest_turn_row
+        .or(latest_lifecycle_row)
+        .map(|row| SummaryValue::Known(FactRef::from_observation(row, snapshot_id)))
+        .unwrap_or(SummaryValue::Unknown);
+    let worker_id = session
+        .worker_id
+        .clone()
+        .or_else(|| latest_turn_row.and_then(|row| row.identity.worker_id.clone()))
+        .or_else(|| latest_lifecycle_row.and_then(|row| row.identity.worker_id.clone()));
+    let turn_id = session
+        .turn_id
+        .clone()
+        .or_else(|| latest_turn_row.and_then(|row| row.identity.turn_id.clone()))
+        .or_else(|| latest_lifecycle_row.and_then(|row| row.identity.turn_id.clone()));
+    SummaryValue::Known(TurnWorkerSummary {
+        worker_id,
+        turn_id,
+        recorded_turns,
+        state,
+        latest_evidence,
+    })
+}
+
+fn action_summary(
+    row: &Observation,
+    snapshot_id: Option<agenturm_kernel::ReadSnapshot>,
+) -> Option<ActionSummary> {
+    let (kind, result, label) = action_for(row)?;
+    let label = bounded_text(label, MAX_WORK_SUMMARY_LABEL_BYTES)
+        .unwrap_or_else(|| "Recorded action".into());
+    Some(ActionSummary {
+        kind,
+        result,
+        label,
+        fact: FactRef::from_observation(row, snapshot_id),
+    })
+}
+
+fn action_for(row: &Observation) -> Option<(WorkActionKind, ActionResult, &'static str)> {
+    let mapped = match &row.kind {
+        ObservationKind::SessionStarted => (
+            WorkActionKind::Session,
+            ActionResult::Recorded,
+            "Session started",
+        ),
+        ObservationKind::SessionEnded => (
+            WorkActionKind::Session,
+            ActionResult::Recorded,
+            "Session ended",
+        ),
+        ObservationKind::Activity { .. } => (
+            WorkActionKind::Activity,
+            ActionResult::Recorded,
+            "Activity recorded",
+        ),
+        ObservationKind::Tool { category, result } => {
+            let (kind, label) = match category.as_str() {
+                "shell" => (WorkActionKind::Command, "Command"),
+                "file" => (WorkActionKind::FileOperation, "File operation"),
+                "mcp" => (WorkActionKind::Mcp, "MCP call"),
+                _ => (WorkActionKind::Tool, "Tool call"),
+            };
+            (kind, parse_result(result), label)
+        }
+        ObservationKind::FileEdit(_) => (
+            WorkActionKind::FileEdit,
+            ActionResult::Recorded,
+            "File edit reported",
+        ),
+        ObservationKind::FileChange(_) => (
+            WorkActionKind::FileChange,
+            ActionResult::Recorded,
+            "File change reported",
+        ),
+        ObservationKind::McpCall { result, .. } => {
+            (WorkActionKind::Mcp, parse_result(result), "MCP call")
+        }
+        ObservationKind::NativeRequest(request) => {
+            let (label, result) = match (request.request_kind, request.state) {
+                (NativeRequestKind::Approval, NativeRequestState::Requested) => {
+                    ("Approval requested", ActionResult::Started)
+                }
+                (NativeRequestKind::Approval, NativeRequestState::Closed) => {
+                    ("Approval closed", ActionResult::Recorded)
+                }
+                (NativeRequestKind::UserInput, NativeRequestState::Requested) => {
+                    ("User input requested", ActionResult::Started)
+                }
+                (NativeRequestKind::UserInput, NativeRequestState::Closed) => {
+                    ("User input closed", ActionResult::Recorded)
+                }
+            };
+            (WorkActionKind::Permission, result, label)
+        }
+        ObservationKind::PermissionDecision(decision) => {
+            let result = if decision.decision == PermissionDecisionKind::Denied {
+                ActionResult::Denied
+            } else {
+                ActionResult::Recorded
+            };
+            (WorkActionKind::Permission, result, "Permission decision")
+        }
+        ObservationKind::Lifecycle { state, .. } => match state.as_str() {
+            "running" => (
+                WorkActionKind::Lifecycle,
+                ActionResult::Started,
+                "Turn started",
+            ),
+            "completed" => (
+                WorkActionKind::Lifecycle,
+                ActionResult::Completed,
+                "Turn completed",
+            ),
+            "failed" => (
+                WorkActionKind::Lifecycle,
+                ActionResult::Failed,
+                "Turn failed",
+            ),
+            "interrupted" => (
+                WorkActionKind::Lifecycle,
+                ActionResult::Interrupted,
+                "Turn interrupted",
+            ),
+            "paused" => (
+                WorkActionKind::Lifecycle,
+                ActionResult::Recorded,
+                "Turn paused",
+            ),
+            _ => (
+                WorkActionKind::Lifecycle,
+                ActionResult::Unknown,
+                "Lifecycle recorded",
+            ),
+        },
+        ObservationKind::Check { category, result } => (
+            WorkActionKind::Verification,
+            match check_result(result) {
+                CheckResult::Passed => ActionResult::Passed,
+                CheckResult::Failed => ActionResult::Failed,
+                CheckResult::Unknown => ActionResult::Unknown,
+            },
+            check_label(category),
+        ),
+        ObservationKind::PullRequestRaised { .. } => (
+            WorkActionKind::PullRequest,
+            ActionResult::Recorded,
+            "Pull request opened",
+        ),
+        ObservationKind::WorkerSpawn(_) => (
+            WorkActionKind::Delegation,
+            ActionResult::Recorded,
+            "Child worker declared",
+        ),
+        ObservationKind::WorkerLaunch(_) => (
+            WorkActionKind::Delegation,
+            ActionResult::Recorded,
+            "Child worker launched",
+        ),
+        ObservationKind::Message { role } if role == "user" => (
+            WorkActionKind::UserRequest,
+            ActionResult::Recorded,
+            "User request recorded",
+        ),
+        ObservationKind::Message { .. } => return None,
+        ObservationKind::Diagnostic { severity, .. } => (
+            WorkActionKind::Diagnostic,
+            match severity.as_str() {
+                "error" => ActionResult::Failed,
+                "warning" => ActionResult::Recorded,
+                _ => ActionResult::Unknown,
+            },
+            "Diagnostic recorded",
+        ),
+        ObservationKind::Usage { .. }
+        | ObservationKind::CreditUsage { .. }
+        | ObservationKind::ReportedCost(_)
+        | ObservationKind::SpanTokenUsage(_)
+        | ObservationKind::MetricPoint(_)
+        | ObservationKind::MetricDescriptor(_)
+        | ObservationKind::HostSample(_)
+        | ObservationKind::TraceSpan(_)
+        | ObservationKind::TraceProgress(_)
+        | ObservationKind::TraceSpanSummary(_)
+        | ObservationKind::OtlpActivityLog(_)
+        | ObservationKind::OtlpErrorLog(_)
+        | ObservationKind::InternalReview(_)
+        | ObservationKind::Relationship { .. } => return None,
+    };
+    Some(mapped)
+}
+
+fn parse_result(raw: &str) -> ActionResult {
+    match raw.to_ascii_lowercase().as_str() {
+        "started" | "running" => ActionResult::Started,
+        "passed" => ActionResult::Passed,
+        "succeeded" | "success" | "ok" => ActionResult::Succeeded,
+        "completed" => ActionResult::Completed,
+        "failed" | "failure" | "error" => ActionResult::Failed,
+        "interrupted" => ActionResult::Interrupted,
+        "denied" => ActionResult::Denied,
+        "recorded" => ActionResult::Recorded,
+        _ => ActionResult::Unknown,
+    }
+}
+
+fn check_result(raw: &str) -> CheckResult {
+    match raw {
+        "passed" => CheckResult::Passed,
+        "failed" => CheckResult::Failed,
+        _ => CheckResult::Unknown,
+    }
+}
+
+fn check_label(category: &str) -> &'static str {
+    match category {
+        "test" => "Test check",
+        "lint" => "Lint check",
+        "build" => "Build check",
+        _ => "Check",
+    }
+}
+
+fn safe_check_category(category: &str) -> String {
+    match category {
+        "test" | "lint" | "build" => category.to_owned(),
+        _ => "other".to_owned(),
+    }
+}
+
+fn pending_request_summary(
+    session: &RecordedSession,
+    source_id: &ExtensionId,
+) -> SummaryValue<PendingRequestSummary> {
+    let request = session
+        .pending_requests
+        .iter()
+        .filter(|request| {
+            request.owner.source == session.harness_id
+                && request.owner.session == session.session_id
+        })
+        .max_by(|a, b| {
+            (a.timestamp, a.event_id.as_str(), a.revision).cmp(&(
+                b.timestamp,
+                b.event_id.as_str(),
+                b.revision,
+            ))
+        });
+    match request {
+        Some(request) => {
+            let reason = match request.kind {
+                Some(NativeRequestKind::Approval) => PendingRequestReason::Approval,
+                Some(NativeRequestKind::UserInput) => PendingRequestReason::UserInput,
+                None => PendingRequestReason::Recorded,
+            };
+            SummaryValue::Known(PendingRequestSummary {
+                kind: request.kind,
+                reason,
+                seen: Some(request.seen),
+                fact: FactRef {
+                    source_id: source_id.clone(),
+                    session_id: Some(request.owner.session.clone()),
+                    worker_id: request.owner.worker.clone(),
+                    turn_id: request.owner.turn.clone(),
+                    operation_id: None,
+                    event_id: request.event_id.clone(),
+                    revision: request.revision,
+                    observed_at_unix_ns: recorded_time(request.timestamp),
+                    snapshot_id: Some(session.snapshot_id),
+                },
+            })
+        }
+        None if session.pending_status_known => SummaryValue::Absent,
+        None => SummaryValue::Unknown,
+    }
+}
+
+fn count_value(reported: bool, sum: u64, truncated: bool) -> SummaryValue<u64> {
+    if !reported {
+        SummaryValue::Unknown
+    } else if truncated {
+        SummaryValue::Partial(sum)
+    } else {
+        SummaryValue::Known(sum)
+    }
+}
+
+fn reported_changes_summary(
+    rows: &[&Observation],
+    truncated: bool,
+    snapshot_id: Option<agenturm_kernel::ReadSnapshot>,
+) -> (SummaryValue<ReportedChangesSummary>, bool) {
+    let mut facts = Vec::new();
+    let mut edit_records = 0_u64;
+    let (mut added, mut updated, mut deleted, mut moved) = (0_u64, 0_u64, 0_u64, 0_u64);
+    let mut target_records = 0_u64;
+    let mut reported_targets = 0_u64;
+    for row in rows {
+        match &row.kind {
+            ObservationKind::FileEdit(edit) => {
+                edit_records += 1;
+                let (a, u, d, m) = (
+                    u64::from(edit.added),
+                    u64::from(edit.updated),
+                    u64::from(edit.deleted),
+                    u64::from(edit.moved),
+                );
+                added += a;
+                updated += u;
+                deleted += d;
+                moved += m;
+                facts.push(ReportedChangeFact {
+                    evidence: ChangeEvidence::ReportedEdit,
+                    added: SummaryValue::Known(a),
+                    updated: SummaryValue::Known(u),
+                    deleted: SummaryValue::Known(d),
+                    moved: SummaryValue::Known(m),
+                    files: SummaryValue::NotApplicable,
+                    fact: FactRef::from_observation(row, snapshot_id),
+                });
+            }
+            ObservationKind::FileChange(change) => {
+                let files = u64::from(change.files);
+                target_records += 1;
+                reported_targets += files;
+                facts.push(ReportedChangeFact {
+                    evidence: ChangeEvidence::ReportedTarget,
+                    added: SummaryValue::NotApplicable,
+                    updated: SummaryValue::NotApplicable,
+                    deleted: SummaryValue::NotApplicable,
+                    moved: SummaryValue::NotApplicable,
+                    files: SummaryValue::Known(files),
+                    fact: FactRef::from_observation(row, snapshot_id),
+                });
+            }
+            _ => {}
+        }
+    }
+    if facts.is_empty() {
+        return (
+            if truncated {
+                SummaryValue::Unknown
+            } else {
+                SummaryValue::Absent
+            },
+            false,
+        );
+    }
+    let total_records = facts.len() as u64;
+    let records_truncated = facts.len() > MAX_WORK_SUMMARY_CHANGES;
+    let records = if records_truncated {
+        facts.split_off(facts.len() - MAX_WORK_SUMMARY_CHANGES)
+    } else {
+        facts
+    };
+    let has_edits = edit_records != 0;
+    let has_targets = target_records != 0;
+    let summary = ReportedChangesSummary {
+        records_total: if truncated {
+            SummaryValue::Unknown
+        } else {
+            SummaryValue::Known(total_records)
+        },
+        added: count_value(has_edits, added, truncated),
+        updated: count_value(has_edits, updated, truncated),
+        deleted: count_value(has_edits, deleted, truncated),
+        moved: count_value(has_edits, moved, truncated),
+        reported_targets: if has_targets {
+            count_value(true, reported_targets, truncated)
+        } else {
+            SummaryValue::NotApplicable
+        },
+        records,
+        records_truncated,
+    };
+    let value = if truncated {
+        SummaryValue::Partial(summary)
+    } else {
+        SummaryValue::Known(summary)
+    };
+    (value, records_truncated)
+}
+
+fn verification_summary(
+    rows: &[&Observation],
+    truncated: bool,
+    snapshot_id: Option<agenturm_kernel::ReadSnapshot>,
+) -> (SummaryValue<VerificationSummary>, bool) {
+    let mut checks = Vec::new();
+    let mut total_checks = 0_u64;
+    let mut failed_checks = 0_u64;
+    for row in rows {
+        let ObservationKind::Check { category, result } = &row.kind else {
+            continue;
+        };
+        total_checks += 1;
+        let result = check_result(result);
+        if result == CheckResult::Failed {
+            failed_checks += 1;
+        }
+        checks.push(CheckFact {
+            category: safe_check_category(category),
+            result,
+            fact: FactRef::from_observation(row, snapshot_id),
+        });
+    }
+    if total_checks == 0 {
+        return (SummaryValue::Unknown, false);
+    }
+    let status = match checks.last().expect("check list is non-empty").result {
+        CheckResult::Passed => VerificationStatus::Passed,
+        CheckResult::Failed => VerificationStatus::Failed,
+        CheckResult::Unknown => VerificationStatus::Unknown,
+    };
+    let checks_truncated = checks.len() > MAX_WORK_SUMMARY_CHECKS;
+    let checks = if checks_truncated {
+        checks.split_off(checks.len() - MAX_WORK_SUMMARY_CHECKS)
+    } else {
+        checks
+    };
+    let summary = VerificationSummary {
+        status,
+        checks_total: if truncated {
+            SummaryValue::Unknown
+        } else {
+            SummaryValue::Known(total_checks)
+        },
+        failed_checks: if truncated {
+            SummaryValue::Unknown
+        } else {
+            SummaryValue::Known(failed_checks)
+        },
+        checks,
+        checks_truncated,
+    };
+    let value = if truncated {
+        SummaryValue::Partial(summary)
+    } else {
+        SummaryValue::Known(summary)
+    };
+    (value, checks_truncated)
+}
+
+fn usage_summary(rows: &[&Observation], truncated: bool) -> SummaryValue<UsageSummary> {
+    let mut token_records = 0_u64;
+    let mut sums = [0_u128; 5];
+    let mut reported = [0_u64; 5];
+    let mut add = |values: [Option<u64>; 5]| {
+        for (index, value) in values.into_iter().enumerate() {
+            if let Some(value) = value {
+                sums[index] += u128::from(value);
+                reported[index] += 1;
+            }
+        }
+    };
+    let mut credits = 0_u128;
+    let mut credit_records = 0_u64;
+    let mut cost_records = 0_u64;
+    for row in rows {
+        match &row.kind {
+            ObservationKind::Usage {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                total_tokens,
+            } => {
+                token_records += 1;
+                add([
+                    *input_tokens,
+                    *output_tokens,
+                    *cache_read_tokens,
+                    *cache_write_tokens,
+                    *total_tokens,
+                ]);
+            }
+            ObservationKind::SpanTokenUsage(usage) => {
+                token_records += 1;
+                add([
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_input_tokens,
+                    usage.cache_write_input_tokens,
+                    usage.total_tokens,
+                ]);
+            }
+            ObservationKind::CreditUsage { nanocredits } => {
+                credit_records += 1;
+                credits = credits.saturating_add(u128::from(*nanocredits));
+            }
+            ObservationKind::ReportedCost(_) => cost_records += 1,
+            _ => {}
+        }
+    }
+    if token_records == 0 && credit_records == 0 && cost_records == 0 {
+        return SummaryValue::Unknown;
+    }
+    let total_of = |index: usize| SummaryTotal {
+        value: if reported[index] == 0 {
+            SummaryValue::Unknown
+        } else if truncated || reported[index] < token_records {
+            SummaryValue::Partial(sum_u64(sums[index]))
+        } else {
+            SummaryValue::Known(sum_u64(sums[index]))
+        },
+        reported: reported[index],
+        total: token_records,
+    };
+    let summary = UsageSummary {
+        token_records,
+        input_tokens: total_of(0),
+        output_tokens: total_of(1),
+        cache_read_tokens: total_of(2),
+        cache_write_tokens: total_of(3),
+        total_tokens: total_of(4),
+        credits_nanocredits: if credit_records == 0 {
+            SummaryValue::Unknown
+        } else if truncated {
+            SummaryValue::Partial(sum_u64(credits))
+        } else {
+            SummaryValue::Known(sum_u64(credits))
+        },
+        cost_records: if cost_records == 0 {
+            SummaryValue::Unknown
+        } else if truncated {
+            SummaryValue::Partial(cost_records)
+        } else {
+            SummaryValue::Known(cost_records)
+        },
+    };
+    if truncated {
+        SummaryValue::Partial(summary)
+    } else {
+        SummaryValue::Known(summary)
+    }
+}
+
+fn sum_u64(value: u128) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+fn gather_evidence_refs(summary: &WorkSummary) -> (Vec<FactRef>, bool) {
+    let mut refs = Vec::new();
+    let mut truncated = false;
+    let mut push = |fact: &FactRef| {
+        if refs.iter().any(|existing| existing == fact) {
+            return;
+        }
+        if refs.len() == MAX_WORK_SUMMARY_FACTS {
+            truncated = true;
+            return;
+        }
+        refs.push(fact.clone());
+    };
+    if let Some(action) = summary.latest_action.known() {
+        push(&action.fact);
+    }
+    if let Some(request) = summary.pending_request.known() {
+        push(&request.fact);
+    }
+    if let Some(turn_worker) = summary.turn_worker.known()
+        && let Some(fact) = turn_worker.latest_evidence.known()
+    {
+        push(fact);
+    }
+    if let Some(changes) = summary.reported_changes.known() {
+        for change in &changes.records {
+            push(&change.fact);
+        }
+    }
+    if let Some(verification) = summary.verification.known() {
+        for check in &verification.checks {
+            push(&check.fact);
+        }
+    }
+    if let Some(outcome) = summary.outcome.known() {
+        push(&outcome.fact);
+    }
+    (refs, truncated)
+}
+
+fn bounded_text(value: &str, max_bytes: usize) -> Option<String> {
+    let filtered: String = value
+        .chars()
+        .filter(|ch| !ch.is_control() && !is_bidi(*ch))
+        .collect();
+    let text = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    if text.len() <= max_bytes {
+        return Some(text);
+    }
+    if max_bytes == 0 {
+        return None;
+    }
+    let ellipsis = "...";
+    let limit = max_bytes.saturating_sub(ellipsis.len());
+    let mut end = 0;
+    for (index, ch) in text.char_indices() {
+        let next = index + ch.len_utf8();
+        if next > limit {
+            break;
+        }
+        end = next;
+    }
+    (end != 0).then(|| format!("{}{}", &text[..end], ellipsis))
+}
+
+fn is_bidi(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn safe_reason_code(value: &str) -> Option<String> {
+    (!value.is_empty()
+        && value.len() <= 128
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
+        }))
+    .then(|| value.to_owned())
+}
+
+#[cfg(test)]
+mod tests;
