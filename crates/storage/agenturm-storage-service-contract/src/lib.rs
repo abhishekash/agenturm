@@ -302,14 +302,21 @@ mod local {
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct PeerCredentials {
-        pid: u32,
+        pid: Option<u32>,
         uid: u32,
         gid: u32,
     }
 
     impl PeerCredentials {
+        /// Kernel peer PID when the platform provides it. Darwin's
+        /// `getpeereid` proves UID and GID only, so this returns 0 when the
+        /// kernel did not supply a PID.
         pub fn pid(self) -> u32 {
-            self.pid
+            self.pid.unwrap_or(0)
+        }
+        /// Whether the kernel supplied a peer PID for this connection.
+        pub fn has_pid(self) -> bool {
+            self.pid.is_some()
         }
         pub fn uid(self) -> u32 {
             self.uid
@@ -343,9 +350,17 @@ mod local {
             client_gid: u32,
             verify_service_uid: bool,
         ) -> Result<Self> {
-            if service_uid == 0 || client_uid == 0 || client_gid == 0 || service_uid == client_uid {
+            // macOS local brokers run as the signed-in user: the kernel
+            // proves that peer UID/GID match the configured client identity.
+            // Linux retains the distinct service-account boundary.
+            let distinct_required = !cfg!(target_os = "macos");
+            if service_uid == 0
+                || client_uid == 0
+                || client_gid == 0
+                || (distinct_required && service_uid == client_uid)
+            {
                 return Err(ContractError::Denied(
-                    "distinct non-root service and client credentials required",
+                    "non-root service and client credentials required",
                 ));
             }
             Ok(Self {
@@ -377,10 +392,10 @@ mod local {
                     "service identity changed after policy construction",
                 ));
             }
-            if peer.pid == 0
-                || peer.uid != self.client_uid
+            let distinct_required = !cfg!(target_os = "macos");
+            if peer.uid != self.client_uid
                 || peer.gid != self.client_gid
-                || peer.uid == self.service_uid
+                || (distinct_required && peer.uid == self.service_uid)
             {
                 return Err(ContractError::Denied(
                     "peer credentials do not match client grant",
@@ -414,10 +429,14 @@ mod local {
             client_uid: u32,
             verify_client_uid: bool,
         ) -> Result<Self> {
-            if service_uid == 0 || service_gid == 0 || client_uid == 0 || service_uid == client_uid
+            let distinct_required = !cfg!(target_os = "macos");
+            if service_uid == 0
+                || service_gid == 0
+                || client_uid == 0
+                || (distinct_required && service_uid == client_uid)
             {
                 return Err(ContractError::Denied(
-                    "distinct non-root service and client credentials required",
+                    "non-root service and client credentials required",
                 ));
             }
             Ok(Self {
@@ -448,10 +467,10 @@ mod local {
                     "client identity changed after policy construction",
                 ));
             }
-            if peer.pid == 0
-                || peer.uid != self.service_uid
+            let distinct_required = !cfg!(target_os = "macos");
+            if peer.uid != self.service_uid
                 || peer.gid != self.service_gid
-                || peer.uid == self.client_uid
+                || (distinct_required && peer.uid == self.client_uid)
             {
                 return Err(ContractError::Denied(
                     "peer credentials do not match service grant",
@@ -491,13 +510,36 @@ mod local {
             return Err(ContractError::Denied("invalid kernel peer PID"));
         }
         Ok(PeerCredentials {
-            pid: raw.pid as u32,
+            pid: Some(raw.pid as u32),
             uid: raw.uid,
             gid: raw.gid,
         })
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    pub(super) fn kernel_peer(stream: &UnixStream) -> Result<PeerCredentials> {
+        use std::os::fd::AsRawFd;
+
+        let mut uid = 0;
+        let mut gid = 0;
+        // SAFETY: the stream owns a live socket FD and both out-pointers are
+        // valid writable storage. getpeereid inspects kernel credentials on
+        // the connected UNIX-domain socket; it never trusts peer-supplied data.
+        let status = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+        if status != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if uid == 0 && gid == 0 {
+            return Err(ContractError::Denied("invalid kernel peer credentials"));
+        }
+        Ok(PeerCredentials {
+            pid: None,
+            uid,
+            gid,
+        })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub(super) fn kernel_peer(_stream: &UnixStream) -> Result<PeerCredentials> {
         Err(ContractError::Denied(
             "kernel peer credentials unavailable on this platform",
@@ -712,14 +754,14 @@ mod local {
             }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         fn send_raw(client: &mut UnixStream, raw: &str) {
             client.write_all(&(raw.len() as u32).to_be_bytes()).unwrap();
             client.write_all(raw.as_bytes()).unwrap();
             client.shutdown(std::net::Shutdown::Write).unwrap();
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         fn policy() -> PeerPolicy {
             // Tests run as a regular user; the service identity remains
             // distinct and is never actually installed or started here.
@@ -728,7 +770,7 @@ mod local {
             PeerPolicy::synthetic_for_test(uid + 1, uid, gid).unwrap()
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         fn server_policy() -> ServerPolicy {
             let uid = unsafe { libc::geteuid() };
             let gid = unsafe { libc::getegid() };
@@ -767,7 +809,36 @@ mod local {
             assert_total_deadline_for_drip::<Reply>();
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn darwin_same_user_policy_verifies_kernel_getpeereid_credentials() {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            let request = sample();
+            let uid = unsafe { libc::geteuid() };
+            let gid = unsafe { libc::getegid() };
+            send_request(&mut client, &request).unwrap();
+            let policy = PeerPolicy::for_current_service(uid, gid).unwrap();
+            let admitted = read_authorized_request(&mut server, policy, "receiver:one").unwrap();
+            assert_eq!(admitted.peer().uid(), uid);
+            assert_eq!(admitted.peer().gid(), gid);
+            assert_eq!(admitted.peer().pid(), 0);
+            assert!(!admitted.peer().has_pid());
+            // The kernel peer UID/GID cannot be spoofed by a policy that
+            // expects another identity.
+            for (wrong_uid, wrong_gid) in [(uid.wrapping_add(1), gid), (uid, gid.wrapping_add(1))] {
+                let (mut client, mut server) = UnixStream::pair().unwrap();
+                send_request(&mut client, &request).unwrap();
+                let denied =
+                    PeerPolicy::synthetic_for_test(uid.wrapping_add(2), wrong_uid, wrong_gid)
+                        .unwrap();
+                assert!(matches!(
+                    read_authorized_request(&mut server, denied, "receiver:one"),
+                    Err(ContractError::Denied(_))
+                ));
+            }
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn kernel_peer_and_exact_round_trip() {
             let (mut client, mut server) = UnixStream::pair().unwrap();
@@ -777,7 +848,13 @@ mod local {
             assert_eq!(admitted.request(), &request);
             assert_eq!(admitted.peer().uid(), unsafe { libc::geteuid() });
             assert_eq!(admitted.peer().gid(), unsafe { libc::getegid() });
+            #[cfg(target_os = "linux")]
             assert!(admitted.peer().pid() > 0);
+            #[cfg(target_os = "macos")]
+            {
+                assert_eq!(admitted.peer().pid(), 0);
+                assert!(!admitted.peer().has_pid());
+            }
             send_probe_reply(&mut server, &admitted).unwrap();
             assert_eq!(
                 read_probe_reply(&mut client, &request, server_policy())
@@ -787,7 +864,7 @@ mod local {
             );
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn denied_peer_is_checked_before_untrusted_bytes() {
             let (mut client, mut server) = UnixStream::pair().unwrap();
@@ -801,7 +878,7 @@ mod local {
             ));
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn wrong_receiver_is_denied() {
             let (mut client, mut server) = UnixStream::pair().unwrap();
@@ -812,7 +889,7 @@ mod local {
             ));
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn malformed_oversized_and_trailing_frames_fail() {
             for bytes in [
@@ -830,7 +907,7 @@ mod local {
             }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn incomplete_frames_fail_without_reusing_partial_data() {
             for bytes in [vec![0, 0], vec![0, 0, 0, 4, b'{']] {
@@ -844,7 +921,7 @@ mod local {
             }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn unknown_mutation_and_duplicate_keys_fail_closed() {
             let request = sample();
@@ -922,13 +999,20 @@ mod local {
             assert!(ServerPolicy::synthetic_for_test(1001, 0, 1000).is_err());
             let uid = unsafe { libc::geteuid() };
             let gid = unsafe { libc::getegid() };
-            assert!(PeerPolicy::for_current_service(uid, gid).is_err());
-            assert!(ServerPolicy::for_current_client(uid, gid).is_err());
+            if cfg!(target_os = "macos") {
+                // The per-user macOS broker authenticates same-user peers via
+                // kernel getpeereid credentials.
+                assert!(PeerPolicy::for_current_service(uid, gid).is_ok());
+                assert!(ServerPolicy::for_current_client(uid, gid).is_ok());
+            } else {
+                assert!(PeerPolicy::for_current_service(uid, gid).is_err());
+                assert!(ServerPolicy::for_current_client(uid, gid).is_err());
+            }
             let mut policy = PeerPolicy::for_current_service(uid + 1, gid).unwrap();
             policy.service_pid = 0;
             assert!(matches!(
                 policy.authorize(PeerCredentials {
-                    pid: 1,
+                    pid: Some(1),
                     uid: uid + 1,
                     gid
                 }),
@@ -936,7 +1020,7 @@ mod local {
             ));
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn wrong_reply_id_fails() {
             let request = sample();
@@ -955,7 +1039,7 @@ mod local {
             ));
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn wrong_server_peer_is_denied_before_reply_parse() {
             let request = sample();
@@ -970,7 +1054,7 @@ mod local {
             ));
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn exact_v2_request_and_reply_round_trip() {
             let request = sample_v2();
@@ -988,7 +1072,7 @@ mod local {
             );
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn v2_reply_rejects_wrong_service_before_reading_frame() {
             let request = sample_v2();
@@ -1003,7 +1087,7 @@ mod local {
             ));
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn v2_request_rejects_wrong_service_without_disclosing_bytes() {
             let request = sample_v2();
@@ -1025,7 +1109,7 @@ mod local {
             ));
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn v2_reply_rejects_malformed_truncated_oversized_duplicate_and_trailing_frames() {
             let request = sample_v2();
@@ -1061,7 +1145,7 @@ mod local {
             }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn v2_reply_rejects_wrong_digest_ids_cursor_batch_and_version() {
             let request = sample_v2();
@@ -1097,7 +1181,7 @@ mod local {
             }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn v2_reply_has_one_total_frame_deadline() {
             let request = sample_v2();
@@ -1132,3 +1216,5 @@ pub use local::{
     read_authorized_request, read_authorized_v2_request, read_probe_reply, read_v2_reply,
     send_probe_reply, send_request, send_v2_reply, send_v2_request,
 };
+#[cfg(unix)]
+pub use native::read_authorized_native_message_roles;

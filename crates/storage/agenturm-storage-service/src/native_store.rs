@@ -468,7 +468,7 @@ impl NativeOperation {
     }
 
     pub(crate) fn requests_backup(&self, role: Role) -> bool {
-        role == Role::Maintenance
+        role.allows(Role::Maintenance)
             && matches!(
                 self,
                 Self::Admin {
@@ -504,24 +504,26 @@ pub(crate) fn dispatch_with_telemetry(
     telemetry: &[TelemetryBinding],
 ) -> NativeReply {
     match operation {
-        NativeOperation::CheckTelemetryAdmission { binding } => {
-            NativeReply::Admission(if role == Role::Collector && telemetry.contains(&binding) {
+        NativeOperation::CheckTelemetryAdmission { binding } => NativeReply::Admission(
+            if role.allows(Role::Collector) && telemetry.contains(&binding) {
                 Ok(AdmissionReply::PayloadPolicyEnabled)
             } else {
                 Err(AdmissionFailure::Unauthorized)
-            })
-        }
+            },
+        ),
         NativeOperation::AdmitTelemetry {
             binding,
             batch,
             records,
-        } => NativeReply::Admission(if role == Role::Collector && telemetry.contains(&binding) {
-            native_admission::admit_telemetry(store, &binding, batch, &records)
-        } else {
-            Err(AdmissionFailure::Unauthorized)
-        }),
+        } => NativeReply::Admission(
+            if role.allows(Role::Collector) && telemetry.contains(&binding) {
+                native_admission::admit_telemetry(store, &binding, batch, &records)
+            } else {
+                Err(AdmissionFailure::Unauthorized)
+            },
+        ),
         NativeOperation::CheckTelemetryLogAdmission { binding } => NativeReply::Admission(
-            if role == Role::Collector && allows_telemetry_log(telemetry, allowed, &binding) {
+            if role.allows(Role::Collector) && allows_telemetry_log(telemetry, allowed, &binding) {
                 Ok(AdmissionReply::PayloadPolicyEnabled)
             } else {
                 Err(AdmissionFailure::Unauthorized)
@@ -532,7 +534,7 @@ pub(crate) fn dispatch_with_telemetry(
             batch,
             records,
         } => NativeReply::Admission(
-            if role == Role::Collector && allows_telemetry_log(telemetry, allowed, &binding) {
+            if role.allows(Role::Collector) && allows_telemetry_log(telemetry, allowed, &binding) {
                 native_admission::admit_telemetry_logs(store, &binding, batch, &records)
             } else {
                 Err(AdmissionFailure::Unauthorized)
@@ -604,7 +606,7 @@ pub(crate) fn dispatch(
             snapshot_id,
             expected_history_identity,
         } => {
-            return NativeReply::History(if role != Role::Reader {
+            return NativeReply::History(if !role.allows(Role::Reader) {
                 Err(ReadFailure::Unauthorized)
             } else {
                 authorize_read(store, role, Some(&expected_history_identity))
@@ -694,7 +696,7 @@ pub(crate) fn dispatch(
             outcomes,
         } => {
             return NativeReply::EvalImported(
-                if role == Role::Collector && allowed.contains(&source_id) {
+                if role.allows(Role::Collector) && allowed.contains(&source_id) {
                     store
                         .import_eval_outcomes(&source_id, &outcomes)
                         .map_err(native_read::failure)
@@ -709,7 +711,7 @@ pub(crate) fn dispatch(
             details,
         } => {
             return NativeReply::EvalImported(
-                if role == Role::Collector && allowed.contains(&source_id) {
+                if role.allows(Role::Collector) && allowed.contains(&source_id) {
                     store
                         .import_eval_outcomes_with_details(&source_id, &outcomes, &details)
                         .map_err(native_read::failure)
@@ -865,7 +867,7 @@ pub(crate) fn dispatch(
             ));
         }
     };
-    if role != Role::Collector {
+    if !role.allows(Role::Collector) {
         return NativeReply::Admission(Err(AdmissionFailure::Unauthorized));
     }
     NativeReply::Admission(native_admission::dispatch(store, allowed, admission))
@@ -878,7 +880,7 @@ fn authorize_private(
     history_identity: &str,
     source: &ExtensionId,
 ) -> Result<(), PrivateEvidenceFailure> {
-    if role != Role::Reader || !allowed.contains(source) {
+    if !role.allows(Role::Reader) || !allowed.contains(source) {
         return Err(PrivateEvidenceFailure::Unauthorized);
     }
     authorize_read(store, role, Some(history_identity)).map_err(|error| match error {
@@ -896,7 +898,7 @@ fn admit_native_attention(
     collector: &ExtensionId,
     capture: &NativeAttentionCapture,
 ) -> Result<NativeAttentionReceipt, AdmissionFailure> {
-    if role != Role::Collector || !allowed.contains(collector) {
+    if !role.allows(Role::Collector) || !allowed.contains(collector) {
         return Err(AdmissionFailure::Unauthorized);
     }
     let target = ExtensionId::parse(&capture.scope.source_id)

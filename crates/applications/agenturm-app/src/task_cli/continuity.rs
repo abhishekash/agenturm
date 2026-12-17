@@ -26,7 +26,7 @@ pub(crate) trait TaskPromptVerifier {
     ) -> Result<(), String>;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl TaskPromptVerifier for agenturm_storage_service::NativeStore {
     fn with_prompt(
         &self,

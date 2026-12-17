@@ -114,7 +114,7 @@ pub fn execute_retention(options: &RetentionOptions) -> Result<String, String> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn execute_broker(
     options: &RetentionOptions,
     store: &agenturm_storage_service::NativeStore,

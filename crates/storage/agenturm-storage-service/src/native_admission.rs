@@ -5,7 +5,7 @@
 
 use agenturm_kernel::ExtensionId;
 use agenturm_store::{CommitOutcome, ObservationBatch, Store, StoreError};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use agenturm_store::{TelemetryBinding, TelemetryLogTextBinding, TelemetryPayloadRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -63,7 +63,7 @@ pub fn dispatch(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn admit_telemetry(
     store: &mut Store,
     binding: &TelemetryBinding,
@@ -74,7 +74,7 @@ pub(crate) fn admit_telemetry(
     committed(store.commit_telemetry_batch(&prepared, binding, records))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn admit_telemetry_logs(
     store: &mut Store,
     binding: &TelemetryLogTextBinding,

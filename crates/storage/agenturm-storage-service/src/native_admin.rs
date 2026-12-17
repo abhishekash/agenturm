@@ -12,16 +12,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Role {
-    Collector,
-    Reader,
-    GrantAdministrator,
-    Maintenance,
-}
+pub(crate) struct Role(u8);
 
+#[allow(non_upper_case_globals)]
 impl Role {
+    pub(crate) const Collector: Self = Self(1 << 0);
+    pub(crate) const Reader: Self = Self(1 << 1);
+    pub(crate) const GrantAdministrator: Self = Self(1 << 2);
+    pub(crate) const Maintenance: Self = Self(1 << 3);
+
+    pub(crate) const fn none() -> Self {
+        Self(0)
+    }
+
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub(crate) fn allows(self, role: Self) -> bool {
+        self.0 & role.0 != 0
+    }
+
     pub(crate) fn reads_history(self) -> bool {
-        matches!(self, Self::Collector | Self::Reader)
+        self.allows(Self::Collector) || self.allows(Self::Reader)
     }
 }
 
@@ -101,18 +114,20 @@ pub(crate) fn dispatch(
 ) -> Result<AdminReply, AdminFailure> {
     let permitted = match &request {
         AdminRequest::CheckGrant { binding } => {
-            (role.reads_history() || role == Role::GrantAdministrator)
+            (role.reads_history() || role.allows(Role::GrantAdministrator))
                 && allowed.contains(&binding.source_id)
         }
         AdminRequest::ApproveGrant { binding } | AdminRequest::RevokeGrant { binding } => {
-            role == Role::GrantAdministrator && allowed.contains(&binding.source_id)
+            role.allows(Role::GrantAdministrator) && allowed.contains(&binding.source_id)
         }
-        AdminRequest::GetRetentionPolicy {} => role.reads_history() || role == Role::Maintenance,
+        AdminRequest::GetRetentionPolicy {} => {
+            role.reads_history() || role.allows(Role::Maintenance)
+        }
         AdminRequest::PruneBefore { .. }
         | AdminRequest::SetRetentionPolicy { .. }
         | AdminRequest::ApplyRetentionPolicy {}
         | AdminRequest::Backup {}
-        | AdminRequest::CheckIntegrity {} => role == Role::Maintenance,
+        | AdminRequest::CheckIntegrity {} => role.allows(Role::Maintenance),
     };
     if !permitted {
         return Err(AdminFailure::Unauthorized);

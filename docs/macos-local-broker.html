@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Peer-verified local broker and remote interoperability (D-030B)</title>
+<style>
+:root { color-scheme: light dark; --bg:#fff; --fg:#1d232a; --muted:#59636e; --card:#f6f8fa; --border:#d0d7de; --accent:#0b5cad; --code:#eff3f6; }
+@media (prefers-color-scheme: dark) { :root { --bg:#0d1117; --fg:#e6edf3; --muted:#9da7b3; --card:#161b22; --border:#30363d; --accent:#6cb6ff; --code:#1f2630; } }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+main { max-width: 980px; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+h1,h2,h3 { line-height:1.25; }
+h1 { font-size:1.9rem; margin-top:0; }
+h2 { margin-top:2.2rem; border-bottom:1px solid var(--border); padding-bottom:.3rem; }
+h3 { margin-top:1.6rem; }
+a { color:var(--accent); }
+code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+code { background:var(--code); padding:.08em .3em; border-radius:4px; font-size:.92em; }
+pre { background:var(--code); padding:1rem; border:1px solid var(--border); border-radius:8px; overflow:auto; }
+pre code { background:transparent; padding:0; font-size:.88em; }
+table { width:100%; border-collapse:collapse; margin:1rem 0; display:block; overflow-x:auto; }
+th,td { border:1px solid var(--border); padding:.55rem .7rem; text-align:left; vertical-align:top; }
+th { background:var(--card); }
+blockquote { margin:1rem 0; padding:.2rem 1rem; border-left:4px solid var(--border); color:var(--muted); }
+.lede { color:var(--muted); font-size:1.05rem; }
+</style>
+</head>
+<body>
+<main>
+<h1>Peer-verified local broker and remote interoperability (D-030B)</h1>
+<p class="lede">D-030B makes the native storage service and local broker usable on macOS while preserving Linux deployment, the portable D-030A protocol v1 client, D-015 writer arbitration, D-016 scoped private content and D-029 telemetry capture. Authentication is local OS peer identity only; no Apple developer signing, certificate, notarization or cloud credential is used or required.</p>
+
+<h2>Peer authentication and role model</h2>
+<table>
+<thead><tr><th>Boundary</th><th>Linux</th><th>macOS</th></tr></thead>
+<tbody>
+<tr><td>Kernel peer credentials</td><td><code>getsockopt(SO_PEERCRED)</code> returns PID, UID and GID</td><td><code>getpeereid</code> returns effective UID and GID</td></tr>
+<tr><td>Service/client accounts</td><td>Distinct non-root service and client identities; one role per peer UID</td><td>Same-user local broker is allowed (both non-root); distinct unprivileged accounts still work</td></tr>
+<tr><td>Remote service identity check</td><td>Client checks kernel peer UID/GID before sending request bytes</td><td>Same; a configured service UID/GID that does not match the kernel peer is denied before any bytes are sent</td></tr>
+<tr><td>Unavailable credential data</td><td>Incomplete/invalid credentials are denied</td><td>A failed <code>getpeereid</code> call is denied. Darwin does not provide a peer PID through <code>getpeereid</code>; <code>PeerCredentials::pid()</code> is <code>0</code> and <code>has_pid()</code> is <code>false</code>. Peer PID is not an authentication requirement, and no self-reported ID is trusted.</td></tr>
+<tr><td>Unknown or foreign peer</td><td>Denied before request parsing or storage access</td><td>Denied before request parsing or storage access</td></tr>
+<tr><td>Role selection</td><td>Exactly one configured role must match</td><td>Matching roles are restricted to those configured for the kernel-verified UID/GID. If an operator explicitly assigns several roles to the same macOS user, the service uses the union of only those configured roles; unconfigured roles remain unauthorized.</td></tr>
+</tbody>
+</table>
+<p>The native transport verifies the peer before allocating or reading the frame body. Role-specific operation checks remain in the storage service: a collector cannot call reader-only metadata/private operations unless the reader role is configured for that identity, and grant administration, retention, backup, pruning and integrity require the grant-administrator or maintenance role. On macOS a per-user broker is typically started with the current UID/GID as <code>--client-uid/--client-gid</code>; <code>--native-reader</code>, <code>--native-grant-admin</code> and <code>--native-maintenance</code> may grant additional roles to that same verified user. Linux continues to reject same-UID clients and duplicate role UIDs.</p>
+<p>The client pins its expected loopback endpoint, receiver ID, service UID and service GID in broker configuration. It authenticates the server by kernel peer credentials before sending any request or private content. Request payloads never select a database path, role, socket path or private source path.</p>
+
+<h2>Socket, path and lifetime protections</h2>
+<ul>
+<li>Native endpoint: <code>agenturm-native-storage-v1.sock</code>; v1 probe endpoint: <code>agenturm-storage-v1.sock</code>.</li>
+<li>Data, transport and backup roots must be canonical absolute directories with no symlink or group/world-writable ancestors (root-owned sticky ancestors are allowed). Data and backup roots are private <code>0700</code>; transport is service-owned <code>2710</code> with the client group; socket is <code>0660</code>; database, lock, backup and private sidecars are <code>0600</code>. On macOS use canonical paths (for example <code>/private/tmp/...</code>, not <code>/tmp/...</code>).</li>
+<li>The service holds an exclusive instance lock for its lifetime and opens native history through the D-015 cooperative writer lease. A competing service instance or competing writer is rejected; independent read-only opens still work.</li>
+<li>Only the service's own socket inode is removed on exit. A stale native socket is reclaimed only if it is still the verified service-owned socket inode and a probe connection fails with <code>ECONNREFUSED</code>. A regular file, symlink, foreign listener, wrong mode/owner or replacement pathname is left untouched and startup/shutdown refuses to unlink it.</li>
+<li>One request per connection. Protocol v1 frames are capped at 64 KiB; native frames at 32 MiB, private delivery frames at 128 KiB and acknowledgement frames at 1 KiB. Each frame has a total 2-second I/O deadline (32 seconds for the explicit private-display ACK). Malformed, trailing, incomplete or oversized frames are rejected before dispatch. The service polls for SIGINT/SIGTERM every 500 ms, exits promptly and removes its own socket.</li>
+</ul>
+
+<h2>Supported local broker operations</h2>
+<p><code>agenturm-storage-service</code> serves the native history endpoint on Linux and macOS (and existing v1 probe/experimental endpoints remain available). <code>agenturm broker</code> is enabled on both platforms:</p>
+<ul>
+<li>Collection and admission: <code>collect</code>, <code>import-traces</code>, <code>import-jsonl</code>, <code>import-evals</code>, <code>host record</code>, <code>attention</code>.</li>
+<li>Reads and review: <code>query</code>, <code>review</code>, <code>inspect</code>, <code>cockpit</code>, <code>evals</code>, <code>eval-detail</code>, <code>trace-payload</code>, <code>log-text</code>, <code>host history</code>, <code>investigate</code>, <code>task</code>.</li>
+<li>Grants and maintenance: <code>grant check|approve|revoke</code>, <code>content list|preview</code>, <code>backup</code>, <code>integrity</code>, <code>prune</code>, <code>retention</code>.</li>
+<li>Telemetry: <code>serve-traces</code> and <code>run</code> use the D-029 loopback listener, owner-only 64-hex token file, optional scoped payload capture and idempotent replay through the broker writer lease.</li>
+<li>Remote reads: <code>serve-history</code> serves the authenticated loopback HTTP/JSON protocol v1 reader described below.</li>
+</ul>
+<p>Python legacy receiver protocols (<code>--receiver-protocol python-v0.2.8</code> attach, review, investigation, task and native-attention routes) remain Linux-only and are rejected on macOS. The non-private Findings cockpit investigation route also remains Linux-only; broker CLI investigation and separately authorized private investigation routes are available. <code>attention native</code> process binding is Linux-only. D-030A client options, wire frames, error codes and bounds are unchanged.</p>
+
+<h3>Scoped content and telemetry</h3>
+<p>D-016 private operations are only available over the peer-verified IPC connection, never through the remote HTTP read server. <code>list_private_prompts</code> returns metadata only; prompt, operation detail, eval detail and telemetry payload/log disclosure require an independent current content grant bound to the exact source, kind, source fingerprint, history identity/snapshot and occurrence, are rechecked under the writer fence before delivery, and use the bounded challenge/ACK delivery path. Revocation or source replacement denies without private bytes. Telemetry payload/log capture remains opt-in and source scoped, with exact producer admission bindings enforced by the broker.</p>
+
+<h2>Documented read-only status interface for D-034</h2>
+<p>Start the authenticated loopback read server with a disposable token file owned by the client (<code>0600</code>, 64 lowercase hex digits, optional single trailing newline):</p>
+<pre><code>agenturm broker serve-history \
+  --broker-config /private/tmp/d30b/broker.json \
+  --listen 127.0.0.1:4318 \
+  --token-file /private/tmp/d30b/read-token</code></pre>
+<p>The listener only binds a literal loopback IP, refuses non-loopback <code>Host</code> headers, requires <code>Authorization: Bearer &lt;token&gt;</code> on every request, permits one bounded HTTP/1.1 request per connection, caps request bodies at 16 KiB and replies at 4 MiB with a 5-second I/O budget. On macOS the broker must have the reader role configured for the user running <code>serve-history</code> (same-user configuration: <code>--native-reader "$(id -u):$(id -g)"</code>).</p>
+<h3>The smallest status sequence</h3>
+<ol>
+<li><p><strong>Authenticated health and history binding</strong></p>
+<pre><code>GET /api/health HTTP/1.1
+Host: 127.0.0.1:4318
+Authorization: Bearer &lt;token&gt;</code></pre>
+<p>A <code>200 OK</code> JSON object reports <code>"status":"ok"</code>, <code>"read_only":true</code>, <code>"version":"&lt;crate version&gt;"</code>, <code>"format":"agenturm.http-history/1"</code> and the exact current <code>"history_identity"</code> read binding. Missing/wrong tokens return <code>401 Unauthorized</code> (<code>WWW-Authenticate: Bearer</code>); unavailable history returns <code>503</code>.</p></li>
+<li><p><strong>Freshness and roster metadata</strong></p>
+<p>Send <code>X-Agenturm-History-Binding: &lt;history_identity&gt;</code> with <code>GET /api/sessions?limit=1</code>. A missing binding returns <code>428 Precondition Required</code>; a stale logical identity or read incarnation returns <code>409 Conflict</code> and requires a fresh attach. The response contains the pinned <code>snapshot_id</code>, session rows and <code>next_cursor</code> with exact integer fields encoded as decimal strings, so a companion can distinguish empty, stale and unavailable states without opening SQLite.</p></li>
+<li><p><strong>Attention counts and freshness clock</strong></p>
+<p>Use the typed protocol v1 frame over <code>POST /v1/history/read</code> with the same header and bearer token:</p>
+<pre><code>{
+  "version": 1,
+  "history_identity": "&lt;history_identity&gt;",
+  "request": {
+    "op": "native_attention",
+    "query": {
+      "source_id": null,
+      "session_id": null,
+      "snapshot_id": null,
+      "limit": 64,
+      "include_receiver_clock": true
+    }
+  }
+}</code></pre>
+<p><code>native_attention</code> returns only bounded attention metadata (pending request rows, snapshot ID and optional receiver clock). <code>sessions</code>, <code>history</code>, <code>pending_requests</code>, <code>metric_history</code>, <code>usage_history</code>, <code>execution_clocks</code>, <code>selected_evals</code>, <code>eval_inventory</code>, <code>trace_review</code>, <code>standalone_trace</code>, <code>mcp_traces</code>, <code>host_history</code>, <code>host_inventory</code>, <code>check_anchor</code> and <code>check_event</code> are the other supported read-only operations. <code>identity</code> is the only operation accepted with <code>"history_identity": null</code>; every other request must carry the exact current binding. Remote host reads are denied with <code>403 Forbidden</code> unless the server was started with <code>--include-host</code>. No write, private content, database path or local fallback exists on this interface.</p></li>
+</ol>
+<p>Other metadata GET routes (<code>/api/outcomes?source_ids=...</code>, <code>/api/activity</code>, <code>/api/mcp</code>, <code>/api/metrics</code>, <code>/api/hierarchy</code>, <code>/api/traces/&lt;32hex&gt;/spans</code>, <code>/api/traces/&lt;32hex&gt;/progress</code> and opt-in <code>/api/host</code>) require the same bearer token and current history-binding header. Oversized or malformed requests are rejected before the reader callback.</p>
+<p>D-034 should treat <code>401</code> as denied configuration, <code>409</code>/<code>428</code> as stale or missing binding requiring re-attach, <code>503</code> as disconnected/unavailable and a successful empty <code>native_attention</code>/<code>sessions</code> page as an empty state. It must not send prompts or read the SQLite file directly.</p>
+
+<h2>Interoperability and validation commands</h2>
+<p>The portable D-030A client is unchanged. A Mac client can read a Linux broker's <code>serve-history</code> endpoint and a Linux client can read a Mac broker's endpoint through any loopback endpoint (use an SSH local forward when the receiver is on another host because the endpoint must be a literal loopback address).</p>
+<h3>Native macOS IPC lifecycle tests</h3>
+<p>Run on a macOS host (Linux cross-compilation only verifies compilation, not runtime behavior):</p>
+<pre><code>export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
+cargo test --locked -p agenturm-storage-service --test native_listener
+cargo test --locked -p agenturm-storage-service
+cargo test --locked -p agenturm-storage-service-contract
+cargo test --locked -p agenturm-app --lib broker_cli
+cargo test --locked -p agenturm-app --lib remote_history
+cargo check --locked -p agenturm-app --all-targets --target aarch64-apple-darwin
+cargo clippy --locked -p agenturm-storage-service --all-targets \
+  --target aarch64-apple-darwin -- -D warnings</code></pre>
+<p>Native macOS test names exercised on the Darwin target:</p>
+<ul>
+<li><code>native_listener::native_mode_creates_private_fresh_store_and_denies_its_own_uid</code> (foreign UID rejected before bytes; private socket/database modes; clean exit; SIGKILL stale endpoint; restart recovery; regular file/symlink/foreign listener/startup replacement refusal).</li>
+<li><code>native_listener::native_service_holds_exclusive_locks_bounds_shutdown_and_preserves_replacements</code> (competing service instance, D-015 writer arbitration with a read-only opener, endpoint replacement preserved on shutdown, bounded SIGTERM shutdown and clean restart).</li>
+<li><code>native_listener::darwin_same_user_peer_is_verified_for_configured_roles_and_bounds_requests</code> (macOS-only: legitimate same-user peer over <code>getpeereid</code>, client rejection of wrong service UID, configured collector+reader role union, unauthorized grant administration, wrong receiver ID, oversized native frame bounds and clean shutdown).</li>
+<li><code>local::tests::darwin_same_user_policy_verifies_kernel_getpeereid_credentials</code>, <code>native::tests::darwin_configured_same_user_roles_are_all_returned_by_kernel_identity</code> and the existing kernel-peer/oversized-frame/v2/reply-correlation tests in <code>agenturm-storage-service-contract</code> (Linux and macOS).</li>
+<li><code>remote_history::broker_compatibility_tests::portable_client_frames_are_accepted_by_the_broker_reader</code>, <code>authenticated_loopback_server_round_trips_portable_client_and_rejects_wrong_token</code>, <code>http_api_tests::metadata_get_requires_bearer_and_current_binding_without_bodies_or_writes</code> and <code>http_api_tests::oversized_post_request_is_rejected_before_reader_access</code>.</li>
+</ul>
+
+<h3>Synthetic Mac/Linux client-server compatibility pair</h3>
+<p>Do not use real user history. Create a fresh private root, a synthetic token and a synthetic source allowlist on the server host.</p>
+<h4>Mac server (same-user broker) and Linux client</h4>
+<pre><code># On macOS (server):
+ROOT=/private/tmp/d30b-pair
+umask 077 &amp;&amp; rm -rf "$ROOT" &amp;&amp; mkdir -m 700 "$ROOT" \
+  &amp;&amp; mkdir -m 700 "$ROOT/data" \
+  &amp;&amp; mkdir -m 2710 "$ROOT/transport"
+UID_N=$(id -u); GID_N=$(id -g)
+agenturm-storage-service \
+  --data-root "$ROOT/data" --transport-dir "$ROOT/transport" \
+  --receiver-id receiver:interop --client-uid "$UID_N" --client-gid "$GID_N" \
+  --native-sources harness.test --native-reader "$UID_N:$GID_N" &amp;
+
+printf '{"version":1,"socket":"%s/transport/agenturm-native-storage-v1.sock","receiver_id":"receiver:interop","service_uid":%s,"service_gid":%s}\n' \
+  "$ROOT" "$UID_N" "$GID_N" > "$ROOT/broker.json"
+python3 -c 'import secrets; print(secrets.token_hex(32))' > "$ROOT/read-token"
+chmod 600 "$ROOT/read-token"
+agenturm broker serve-history --broker-config "$ROOT/broker.json" \
+  --listen 127.0.0.1:4318 --token-file "$ROOT/read-token"
+
+# On Linux (client). Forward the Mac's loopback port through SSH first:
+#   ssh -N -L 4318:127.0.0.1:4318 &lt;mac-user&gt;@&lt;mac-host&gt;
+# Copy the synthetic token to a client-owned 0600 file, then:
+agenturm cockpit --endpoint http://127.0.0.1:4318 --token-file /private/tmp/read-token</code></pre>
+<h4>Linux server (dedicated non-root service/client accounts) and Mac client</h4>
+<pre><code># On Linux (server), with unprivileged svc/collect/read test accounts:
+ROOT=/tmp/d30b-pair
+umask 077 &amp;&amp; rm -rf "$ROOT" &amp;&amp; mkdir -m 700 "$ROOT" \
+  &amp;&amp; mkdir -m 700 -o svc "$ROOT/data" \
+  &amp;&amp; mkdir -m 2710 -o svc "$ROOT/transport"
+SVG_UID=$(id -u svc); SVG_GID=$(id -g svc)
+COL_UID=$(id -u collect); COL_GID=$(id -g collect)
+READ_UID=$(id -u read); READ_GID=$(id -g read)
+# The transport group and reader peer GID must be a shared client group;
+# grant the same client GID to collect/read roles or run the reader with it.
+agenturm-storage-service --data-root "$ROOT/data" --transport-dir "$ROOT/transport" \
+  --receiver-id receiver:interop --client-uid "$COL_UID" --client-gid "$COL_GID" \
+  --native-sources harness.test --native-reader "$READ_UID:$READ_GID" &amp;
+printf '{"version":1,"socket":"%s/transport/agenturm-native-storage-v1.sock","receiver_id":"receiver:interop","service_uid":%s,"service_gid":%s}\n' \
+  "$ROOT" "$SVG_UID" "$SVG_GID" > "$ROOT/broker.json"
+python3 -c 'import secrets; print(secrets.token_hex(32))' > "$ROOT/read-token"
+chmod 600 "$ROOT/read-token"
+# Run serve-history as the dedicated reader account with the broker config:
+agenturm broker serve-history --broker-config "$ROOT/broker.json" \
+  --listen 127.0.0.1:4318 --token-file "$ROOT/read-token"
+
+# On macOS (client). Forward the Linux loopback port through SSH first:
+#   ssh -N -L 4318:127.0.0.1:4318 &lt;linux-user&gt;@&lt;linux-host&gt;
+# Copy the synthetic token to a client-owned 0600 file, then:
+agenturm cockpit --endpoint http://127.0.0.1:4318 --token-file /private/tmp/read-token</code></pre>
+<p>Run the portable client validation on both platforms against synthetic fixtures (<code>cargo test --locked -p agenturm-app --lib remote_history</code>) and verify invalid token, stale history binding and oversized requests produce <code>401</code>, <code>409</code> and <code>400</code>/error responses without blocking or leaking private data.</p>
+
+<h2>Validation limits and native evidence</h2>
+<p>This implementation was compiled and tested on Linux (<code>x86_64-unknown-linux-gnu</code>) and cross-checked for Darwin configuration with <code>cargo check --all-targets --target aarch64-apple-darwin</code> using a local C compiler wrapper that removes Apple-specific flags. Native macOS runtime execution of <code>getpeereid</code>, same-user IPC, signal shutdown and the Mac/Linux loopback pair was not performed in this session; those require the native <code>aarch64-apple-darwin</code> commands above on an Apple Silicon host. Linux cross-checks do not prove macOS runtime behavior.</p>
+</main>
+</body>
+</html>

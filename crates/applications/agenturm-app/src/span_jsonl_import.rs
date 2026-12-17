@@ -6,7 +6,7 @@ use crate::trace_import::{
 };
 use crate::trace_receiver::parse_payload_scope;
 use agenturm_kernel::{ExtensionId, Observation, ObservationKind};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use agenturm_storage_service::NativeStore;
 use agenturm_store::{
     MAX_TELEMETRY_PAYLOAD_BATCH_BYTES, TelemetryBinding, TelemetryPayload, TelemetryPayloadRecord,
@@ -110,7 +110,7 @@ pub fn execute_span_jsonl_import(options: &SpanJsonlImportOptions) -> Result<Str
     Ok(report(inserted, &observations))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn execute_with_store(
     options: &SpanJsonlImportOptions,
     store: &mut NativeStore,

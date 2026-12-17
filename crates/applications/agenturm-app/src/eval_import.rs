@@ -221,7 +221,7 @@ pub fn execute_evals(options: &EvalOptions) -> Result<String, String> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn execute_with_store(
     options: &EvalOptions,
     store: &agenturm_storage_service::NativeStore,

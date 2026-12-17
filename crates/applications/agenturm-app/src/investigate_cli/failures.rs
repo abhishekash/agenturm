@@ -139,6 +139,7 @@ pub(super) fn parse(args: &[String], broker: bool) -> Result<InvestigationOption
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl FailureSearch {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn for_cockpit(request: &agenturm_ui::InvestigationRead) -> Result<Self, String> {
         let owner = request.owner.as_ref();
         let source_id = owner
@@ -185,6 +186,7 @@ pub(super) struct FailureCandidate<'a> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl FailureCandidate<'_> {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn label(&self) -> &'static str {
         match (self.kind, self.result) {
             (Kind::Lifecycle, "interrupted") => "Lifecycle interrupted",

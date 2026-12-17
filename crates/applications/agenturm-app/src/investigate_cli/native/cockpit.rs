@@ -60,6 +60,7 @@ fn match_row(
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn failures(
     request: &InvestigationRead,
     store: &impl crate::HistoryReader,
@@ -209,6 +210,7 @@ fn reveal(
     Ok(WorkResult::Status(String::new()))
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn local(
     command: agenturm_ui::WorkCommand,
     db: &Path,
@@ -228,7 +230,7 @@ pub(crate) fn local(
     private_command(command, &Authority::Local(store, &resolver), db, &identity)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn broker(
     command: agenturm_ui::WorkCommand,
     store: &NativeStore,
