@@ -127,6 +127,76 @@ class GateTests(unittest.TestCase):
         self.assertFalse(gate["recommendation"]["measured_combined_layout"])
         json.dumps(gate, allow_nan=False)
 
+        # Final approval requires fixture_set == full. A qualified seven-family
+        # smoke run cannot satisfy the final gate.
+        smoke_fixtures = baseline.qualify_fixtures(
+            baseline.frozen_fixture_reports("smoke"), fixture_set="smoke"
+        )
+        self.assertTrue(smoke_fixtures["qualified"])
+        self.assertEqual(smoke_fixtures["fixture_set"], "smoke")
+        smoke_gate = baseline.evaluate_qualification_gate(
+            provenance_result=qualified_provenance,
+            fixtures_result=smoke_fixtures,
+            comparison_evidence=comparison,
+            parity_evidence=passing_evidence(),
+            fault_evidence=passing_evidence(),
+        )
+        self.assertFalse(smoke_gate["eligible_for_approval"])
+        self.assertEqual(smoke_gate["status"], "pending")
+        self.assertFalse(smoke_gate["approved"])
+        self.assertTrue(any(
+            "fixture_set 'smoke' is not full" in item
+            for item in smoke_gate["missing"]
+        ))
+        self.assertFalse(smoke_gate["requirements"]["fixtures"]["passed"])
+        self.assertTrue(smoke_gate["requirements"]["fixtures"]["full_set_required"])
+
+        # Comparison gate requires measured compact/archived targets and their
+        # parity evidence, not merely structurally present target dictionaries.
+        for target_key, field_name in (
+            ("compact", "measured"),
+            ("compact", "parity_checks_all_true"),
+            ("archived_zstd_blocks", "measured"),
+            ("archived_zstd_blocks", "parity_checks_all_true"),
+        ):
+            with self.subTest(target=target_key, field=field_name):
+                bad_target = copy.deepcopy(comparison)
+                bad_target["targets"][target_key][field_name] = False
+                result = baseline.evaluate_qualification_gate(
+                    provenance_result=qualified_provenance,
+                    fixtures_result=fixtures,
+                    comparison_evidence=bad_target,
+                    parity_evidence=passing_evidence(),
+                    fault_evidence=passing_evidence(),
+                )
+                self.assertFalse(result["eligible_for_approval"])
+                self.assertEqual(result["status"], "pending")
+                self.assertFalse(result["approved"])
+                self.assertTrue(any(
+                    "target" in item and (
+                        "measurement is missing" in item
+                        or "parity evidence is missing" in item
+                    )
+                    for item in result["missing"]
+                ))
+
+        # CLI expected tree defaults to the frozen base tree; overriding it
+        # explicitly requires a bounded justification.
+        parser = baseline.build_arg_parser()
+        default_args = parser.parse_args([])
+        self.assertEqual(default_args.expected_tree_sha, SOURCE_TREE)
+        self.assertEqual(default_args.expected_source_sha, SOURCE_SHA)
+        self.assertIsNone(default_args.tree_sha)
+        self.assertTrue(baseline.validate_tree_override(default_args))
+        bad_override = parser.parse_args(["--expected-tree-sha", "0" * 40])
+        with self.assertRaisesRegex(ValueError, "tree-override-reason"):
+            baseline.validate_tree_override(bad_override)
+        justified_override = parser.parse_args([
+            "--expected-tree-sha", "0" * 40,
+            "--tree-override-reason", "synthetic qualification control",
+        ])
+        self.assertTrue(baseline.validate_tree_override(justified_override))
+
         # Missing parity, fault, or comparison evidence must each prevent
         # approval eligibility and leave the gate pending.
         for name in ("parity", "fault", "comparison"):
@@ -292,6 +362,54 @@ class GateTests(unittest.TestCase):
         self.assertTrue(report["recommendation"]["supported_by_comparison_evidence"])
         self.assertIn("combined", report["recommendation"]["evidence"]["combined_layout"]["reason"])
         json.dumps(report, allow_nan=False)
+
+        # Actual frozen artifact-backed provenance now qualifies, while the gate
+        # still remains pending/unapproved because candidate A03 parity and A04
+        # fault results are not attached.
+        local_linux = complete_provenance()["platforms"][0]
+        artifact_provenance = baseline.artifact_provenance_from_evidence(
+            copy.deepcopy(baseline.FROZEN_RELEASE_ARTIFACT_EVIDENCE),
+            local_platform=local_linux,
+            generated_at="2026-12-17T20:10:00Z",
+        )
+        artifact_report = baseline.build_baseline_report(
+            artifact_provenance,
+            source_sha=SOURCE_SHA,
+            tree_sha=SOURCE_TREE,
+            fixture_set="full",
+            fixture_reports=baseline.frozen_fixture_reports("full"),
+            expected_source_sha=SOURCE_SHA,
+            expected_tree_sha=SOURCE_TREE,
+            generated_at="2026-12-17T20:10:00Z",
+        )
+        self.assertTrue(artifact_report["provenance"]["qualification"]["qualified"])
+        self.assertTrue(artifact_report["fixtures"]["qualified"])
+        self.assertEqual(artifact_report["qualification_gate"]["status"], "pending")
+        self.assertFalse(artifact_report["qualification_gate"]["eligible_for_approval"])
+        self.assertFalse(artifact_report["qualification_gate"]["approved"])
+        self.assertEqual(artifact_report["design_approval"]["status"], "pending")
+        self.assertFalse(artifact_report["design_approval"]["approved"])
+        self.assertTrue(any(
+            "parity" in item
+            for item in artifact_report["qualification_gate"]["missing"]
+        ))
+        self.assertTrue(any(
+            "fault" in item
+            for item in artifact_report["qualification_gate"]["missing"]
+        ))
+        self.assertFalse(any(
+            "native Apple Silicon" in item
+            for item in artifact_report["qualification_gate"]["missing"]
+        ))
+        self.assertEqual(
+            artifact_report["release_artifacts"]["schema"],
+            baseline.RELEASE_ARTIFACT_SCHEMA,
+        )
+        self.assertEqual(
+            artifact_report["provenance"]["record"]["platforms"][1]["binaries"][0]["sha256"],
+            "8c5d7a6b46e9a3107b13710cc773232167d988b7a8533b8bd8701f090176a20c",
+        )
+        json.dumps(artifact_report, allow_nan=False)
 
 
 if __name__ == "__main__":
