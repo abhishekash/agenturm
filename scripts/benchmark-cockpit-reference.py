@@ -152,4 +152,11 @@ def main(binary, home, runs="12"):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary")
+    parser.add_argument("home")
+    parser.add_argument("runs", nargs="?", default="12")
+    arguments = parser.parse_args()
+    main(arguments.binary, arguments.home, arguments.runs)
