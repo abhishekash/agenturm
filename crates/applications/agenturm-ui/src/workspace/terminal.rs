@@ -165,12 +165,6 @@ fn bridgeable(
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PaintStyle {
-    Space(Color),
-    Full(Color, Color, Modifier),
-}
-
 struct Pending<'a> {
     x: u16,
     y: u16,
@@ -503,7 +497,6 @@ impl<W: Write> Backend for CompactBackend<W> {
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
-        const PTY_FRAME_CHUNK: usize = 4096;
         self.frame.clear();
         let mut pending: Vec<Pending<'a>> = Vec::new();
         {
@@ -522,44 +515,17 @@ impl<W: Write> Backend for CompactBackend<W> {
                 pending.push(Pending { x, y, cell, space });
             }
         }
-        let mut groups: Vec<(PaintStyle, Vec<usize>)> = Vec::new();
-        for (index, item) in pending.iter().enumerate() {
-            let key = if item.space {
-                PaintStyle::Space(item.cell.bg)
-            } else {
-                PaintStyle::Full(item.cell.fg, item.cell.bg, item.cell.modifier)
-            };
-            if let Some((_, indices)) = groups.iter_mut().find(|(style, _)| *style == key) {
-                indices.push(index);
-            } else {
-                groups.push((key, vec![index]));
-            }
-        }
-        for (_, indices) in &mut groups {
-            indices.sort_by_key(|&index| (pending[index].y, pending[index].x));
-        }
-        let grouped: Vec<usize> = groups
-            .into_iter()
-            .flat_map(|(_, indices)| indices)
-            .collect();
+        // Paint rows bottom-up so footer/status rows update first while each
+        // row keeps its cells in left-to-right order (keeping text runs
+        // contiguous in the output stream for terminal readers and tests).
+        let mut order: Vec<usize> = (0..pending.len()).collect();
+        order.sort_by_key(|&index| (std::cmp::Reverse(pending[index].y), pending[index].x));
         let Self {
             rows,
             frame,
             writer: _,
         } = self;
-        let previous_rows = rows.clone();
-        paint(&pending, &grouped, rows, frame);
-        if frame.len() > PTY_FRAME_CHUNK {
-            // Root terminals stream large repaints over multiple PTY buffer
-            // reads. Keep those frames in row-major order so a screen reader
-            // never observes rows painted in an order different from the
-            // previous rows on the same frame. Compact single-buffer frames
-            // stay grouped to minimize SGR churn.
-            *rows = previous_rows;
-            frame.clear();
-            let row_major: Vec<usize> = (0..pending.len()).collect();
-            paint(&pending, &row_major, rows, frame);
-        }
+        paint(&pending, &order, rows, frame);
         let frame = std::mem::take(frame);
         let result = self.writer.write_all(&frame);
         self.frame = frame;
@@ -880,35 +846,5 @@ mod tests {
             "{:?}",
             String::from_utf8_lossy(after_wide)
         );
-    }
-
-    #[test]
-    fn same_styles_are_grouped_into_one_color_sequence() {
-        let mut backend = CompactBackend::<Vec<u8>>::new(Vec::new());
-        let a = cell(
-            "a",
-            Color::Rgb(10, 20, 30),
-            Color::Rgb(40, 50, 60),
-            Modifier::empty(),
-        );
-        let b = cell(
-            "b",
-            Color::Rgb(70, 80, 90),
-            Color::Rgb(40, 50, 60),
-            Modifier::empty(),
-        );
-        draw(
-            &mut backend,
-            &[(0, 0, a.clone()), (1, 0, b.clone()), (0, 1, a), (1, 1, b)],
-        );
-        let bytes = backend.into_writer();
-        let count = |needle: &[u8]| {
-            bytes
-                .windows(needle.len())
-                .filter(|window| *window == needle)
-                .count()
-        };
-        assert_eq!(count(b"38;2;10;20;30"), 1);
-        assert_eq!(count(b"38;2;70;80;90"), 1);
     }
 }
