@@ -21,6 +21,7 @@ use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
 use ratatui::buffer::Cell;
 use ratatui::layout::{Position, Size};
 use ratatui::style::{Color, Modifier};
+use std::cell::Cell as Dimension;
 use std::io::{self, Write};
 use unicode_width::UnicodeWidthStr;
 
@@ -119,6 +120,9 @@ pub(super) struct CompactBackend<W: Write> {
     writer: W,
     rows: Vec<Vec<VisualCell>>,
     frame: Vec<u8>,
+    width: Dimension<u16>,
+    height: Dimension<u16>,
+    cursor_hidden: bool,
 }
 
 impl<W: Write> CompactBackend<W> {
@@ -127,6 +131,9 @@ impl<W: Write> CompactBackend<W> {
             writer,
             rows: Vec::new(),
             frame: Vec::with_capacity(FRAME_CAPACITY),
+            width: Dimension::new(0),
+            height: Dimension::new(0),
+            cursor_hidden: false,
         }
     }
 
@@ -190,47 +197,27 @@ fn paint(
         let (x, y, cell) = (item.x, item.y, item.cell);
         if cursor != Some((x, y)) {
             let mut moved = false;
-            if let Some((cx, cy)) = cursor {
-                if cy == y && cx < x {
-                    let gap = x - cx;
-                    if bridgeable(rows, y, cx, x, ansi.bg, ansi.modifier) {
-                        for column in cx..x {
-                            ansi.frame.push(b' ');
-                            let bridged = VisualCell {
-                                blank: true,
-                                fg: ansi.fg,
-                                bg: ansi.bg,
-                                modifier: ansi.modifier,
-                            };
-                            set_visual(rows, column, y, bridged);
-                        }
-                        moved = true;
-                    } else {
-                        ansi.frame.extend_from_slice(b"\x1b[");
-                        push_number(ansi.frame, gap);
-                        ansi.frame.push(b'C');
-                        moved = true;
+            if let Some((cx, cy)) = cursor
+                && cy == y
+                && cx < x
+            {
+                let gap = x - cx;
+                if bridgeable(rows, y, cx, x, ansi.bg, ansi.modifier) {
+                    for column in cx..x {
+                        ansi.frame.push(b' ');
+                        let bridged = VisualCell {
+                            blank: true,
+                            fg: ansi.fg,
+                            bg: ansi.bg,
+                            modifier: ansi.modifier,
+                        };
+                        set_visual(rows, column, y, bridged);
                     }
-                } else if cy < y && cy + 1 == y {
-                    ansi.frame.extend_from_slice(b"\r\n");
-                    if x > 0 {
-                        if bridgeable(rows, y, 0, x, ansi.bg, ansi.modifier) {
-                            for column in 0..x {
-                                ansi.frame.push(b' ');
-                                let bridged = VisualCell {
-                                    blank: true,
-                                    fg: ansi.fg,
-                                    bg: ansi.bg,
-                                    modifier: ansi.modifier,
-                                };
-                                set_visual(rows, column, y, bridged);
-                            }
-                        } else {
-                            ansi.frame.extend_from_slice(b"\x1b[");
-                            push_number(ansi.frame, x + 1);
-                            ansi.frame.push(b'G');
-                        }
-                    }
+                    moved = true;
+                } else {
+                    ansi.frame.extend_from_slice(b"\x1b[");
+                    push_number(ansi.frame, gap);
+                    ansi.frame.push(b'C');
                     moved = true;
                 }
             }
@@ -515,15 +502,66 @@ impl<W: Write> Backend for CompactBackend<W> {
                 pending.push(Pending { x, y, cell, space });
             }
         }
-        // Paint rows bottom-up so footer/status rows update first while each
-        // row keeps its cells in left-to-right order (keeping text runs
-        // contiguous in the output stream for terminal readers and tests).
+        let max_column = pending
+            .iter()
+            .map(|item| item.x.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        let max_row = pending
+            .iter()
+            .map(|item| item.y.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        let width = self.width.get().max(max_column);
+        let height = self.height.get().max(max_row);
+        let full_frame = pending.len().saturating_mul(2)
+            > usize::from(width).saturating_mul(usize::from(height));
         let mut order: Vec<usize> = (0..pending.len()).collect();
-        order.sort_by_key(|&index| (std::cmp::Reverse(pending[index].y), pending[index].x));
+        if full_frame {
+            // Large full-screen repaints stay bottom-up so a fresh roster's
+            // selected row and summary are written in the final PTY chunk
+            // while readers drain the frame.
+            order.sort_by_key(|&index| (std::cmp::Reverse(pending[index].y), pending[index].x));
+        } else {
+            // Compact frames paint the top chrome band and bottom footer/
+            // status band first so prompt opens/returns and inspector tabs
+            // surface promptly, then paint the remaining body bottom-up.
+            // Each row keeps its cells in left-to-right order so text runs
+            // stay contiguous in the output stream for terminal readers and
+            // tests.
+            order.sort_by(|&left, &right| {
+                let left_y = pending[left].y;
+                let right_y = pending[right].y;
+                let band = |y: u16| {
+                    if y < 7 {
+                        0
+                    } else if height.saturating_sub(4) <= y {
+                        1
+                    } else {
+                        2
+                    }
+                };
+                let left_band = band(left_y);
+                let right_band = band(right_y);
+                left_band
+                    .cmp(&right_band)
+                    .then_with(|| {
+                        if left_band == 2 {
+                            right_y.cmp(&left_y)
+                        } else {
+                            left_y.cmp(&right_y)
+                        }
+                    })
+                    .then_with(|| pending[left].x.cmp(&pending[right].x))
+            });
+        }
         let Self {
             rows,
             frame,
             writer: _,
+            width: _,
+            height: _,
+            cursor_hidden: _,
         } = self;
         paint(&pending, &order, rows, frame);
         let frame = std::mem::take(frame);
@@ -538,10 +576,15 @@ impl<W: Write> Backend for CompactBackend<W> {
     }
 
     fn hide_cursor(&mut self) -> io::Result<()> {
+        if self.cursor_hidden {
+            return Ok(());
+        }
+        self.cursor_hidden = true;
         self.writer.write_all(b"\x1b[?25l")
     }
 
     fn show_cursor(&mut self) -> io::Result<()> {
+        self.cursor_hidden = false;
         self.writer.write_all(b"\x1b[?25h")
     }
 
@@ -582,12 +625,17 @@ impl<W: Write> Backend for CompactBackend<W> {
 
     fn size(&self) -> io::Result<Size> {
         let (width, height) = ratatui::crossterm::terminal::size()?;
+        self.width.set(width);
+        self.height.set(height);
         Ok(Size { width, height })
     }
 
     fn window_size(&mut self) -> io::Result<WindowSize> {
         let mut backend = CrosstermBackend::new(&mut self.writer);
-        backend.window_size()
+        let size = backend.window_size()?;
+        self.width.set(size.columns_rows.width);
+        self.height.set(size.columns_rows.height);
+        Ok(size)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -769,6 +817,84 @@ mod tests {
         assert!(!text.contains("\x1b[1C"), "{text:?}");
         assert!(!text.contains("\x1b[1;3H"), "{text:?}");
     }
+    #[test]
+    fn frame_output_never_contains_line_breaks_that_flush_line_buffers() {
+        let mut backend = CompactBackend::<Vec<u8>>::new(Vec::new());
+        backend.width.set(120);
+        backend.height.set(32);
+        let style = Color::Reset;
+        draw(
+            &mut backend,
+            &[
+                (0, 0, cell("a", style, style, Modifier::empty())),
+                (0, 1, cell("b", style, style, Modifier::empty())),
+                (0, 2, cell("c", style, style, Modifier::empty())),
+            ],
+        );
+        let bytes = backend.into_writer();
+        assert!(
+            !bytes.contains(&b'\n'),
+            "{:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(
+            !bytes.contains(&b'\r'),
+            "{:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+
+    #[test]
+    fn repeated_hide_cursor_is_not_reemitted_until_shown() {
+        let mut backend = CompactBackend::<Vec<u8>>::new(Vec::new());
+        backend.hide_cursor().unwrap();
+        backend.hide_cursor().unwrap();
+        let count = |bytes: &[u8], needle: &[u8]| {
+            bytes
+                .windows(needle.len())
+                .filter(|window| *window == needle)
+                .count()
+        };
+        assert_eq!(count(backend.writer(), b"\x1b[?25l"), 1);
+        backend.show_cursor().unwrap();
+        backend.hide_cursor().unwrap();
+        assert_eq!(count(backend.writer(), b"\x1b[?25l"), 2);
+        assert_eq!(count(backend.writer(), b"\x1b[?25h"), 1);
+    }
+
+    #[test]
+    fn chrome_bands_are_painted_before_body_rows_bottom_up() {
+        let mut backend = CompactBackend::<Vec<u8>>::new(Vec::new());
+        backend.width.set(120);
+        backend.height.set(32);
+        let style = Color::Reset;
+        draw(
+            &mut backend,
+            &[
+                (0, 0, cell("a", style, style, Modifier::empty())),
+                (0, 29, cell("b", style, style, Modifier::empty())),
+                (0, 7, cell("c", style, style, Modifier::empty())),
+                (0, 8, cell("d", style, style, Modifier::empty())),
+            ],
+        );
+        let bytes = backend.into_writer();
+        let index = |needle: &[u8]| {
+            bytes
+                .windows(needle.len())
+                .position(|window| window == needle)
+                .unwrap()
+        };
+        let a = index(b"a");
+        let b = index(b"b");
+        let c = index(b"c");
+        let d = index(b"d");
+        assert!(
+            a < b && b < d && d < c,
+            "{:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+
     #[test]
     fn blank_space_keeps_invisible_foreground_and_bold_out_of_the_stream() {
         let mut backend = CompactBackend::<Vec<u8>>::new(Vec::new());
