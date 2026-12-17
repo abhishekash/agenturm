@@ -101,15 +101,18 @@ def poll(config, request):
     return reply
 
 
+def seeded(config):
+    digest = hashlib.sha256(str(config["seed"]).encode("ascii")).digest()
+    return {**config, "salt": int.from_bytes(digest[:8], "big")}
+
+
 def main():
     root = Path(os.environ["AGENTURM_PLUGIN_SOURCE_ROOT"])
     with (root / "source.json").open("rb") as stream:
         data = stream.read(4097)
     if len(data) > 4096:
         raise ValueError("oversized fixture source spec")
-    config = json.loads(data)
-    config["salt"] = int.from_bytes(hashlib.sha256(str(config["seed"]).encode("ascii")).digest()[:8],
-                                    "big")
+    config = seeded(json.loads(data))
     while request := receive(sys.stdin.buffer):
         kind = request["type"]
         if kind == "hello":

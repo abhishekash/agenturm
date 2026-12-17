@@ -7,7 +7,7 @@ contents, excluding storage IDs, admission timestamps, and filesystem paths.
 
 import argparse
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 import http.client
@@ -15,26 +15,22 @@ from itertools import zip_longest
 import json
 import os
 from pathlib import Path
-import pwd
 import re
-import select
 import shlex
-import signal
 import sqlite3
-import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
-from storage_v2 import source
+from storage_v2 import expected, source, workspace
 
 SOURCE_IDS = ("fixture.storage-a", "fixture.storage-b")
 OTLP_IDS = ("otlp.storage-a", "otlp.storage-b")
 SEED = 35035
-PAYLOAD_FIELD_BYTES = 2048  # Store limit for each input/output field.
 
 
 @dataclass(frozen=True)
@@ -71,80 +67,17 @@ def source_config(profile, seed):
             "records": profile.per_source}
 
 
-def write_json(path, value):
-    with path.open("xb") as stream:
+def write_json(area, name, value):
+    with area.create_file(name) as stream:
         stream.write(source.canonical(value) + b"\n")
-
-
-def disposable_root(path):
-    path = path.absolute()
-    if ".." in path.parts or path != path.resolve():
-        raise ValueError("--work-dir must use a canonical path without symlinks or '..'")
-    # A dangling symlink has a different resolved path in the normal case;
-    # explicitly check every component as well.
-    if any(part.is_symlink() for part in (path, *path.parents)):
-        raise ValueError("--work-dir must not contain a symlink")
-    homes = {Path.home().resolve(), Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()}
-    if any(path == home or path in home.parents or home in path.parents for home in homes):
-        raise ValueError("--work-dir must be outside the operator HOME")
-    exists = path.exists()
-    if exists:
-        info = path.stat()
-        if not stat.S_ISDIR(info.st_mode):
-            raise ValueError("--work-dir must be an empty directory")
-        with os.scandir(path) as entries:
-            if next(entries, None) is not None:
-                raise ValueError("--work-dir must be empty")
-        if info.st_uid != os.getuid() or info.st_mode & 0o022:
-            raise ValueError("--work-dir must be owned by this user and not writable by others")
-    elif not path.parent.is_dir():
-        raise ValueError("--work-dir's parent directory must exist")
-    return path, exists
-
-
-def isolated_environment(root):
-    # Claim the empty root with an exclusive mkdir before any other writes.
-    home = root / "home"
-    home.mkdir(mode=0o700)
-    for subdir in ("tmp", "config", "cache", "data", "state", "runtime", "empty-path"):
-        (root / subdir).mkdir(mode=0o700)
-    return {
-        "HOME": str(home), "PATH": str(root / "empty-path"), "TMPDIR": str(root / "tmp"),
-        "XDG_CONFIG_HOME": str(root / "config"), "XDG_STATE_HOME": str(root / "state"),
-        "XDG_CACHE_HOME": str(root / "cache"), "XDG_DATA_HOME": str(root / "data"),
-        "XDG_RUNTIME_DIR": str(root / "runtime"), "LANG": "C", "TZ": "UTC",
-    }
-
-
-@contextmanager
-def managed(command, *, root, env, log, pipe=False):
-    with log.open("xb") as stderr:
-        process = subprocess.Popen(
-            command, cwd=root / "home", env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE if pipe else stderr, stderr=stderr, start_new_session=True,
-        )
-        try:
-            yield process
-        finally:
-            try:
-                if process.poll() is None:
-                    process.terminate()
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=5)
-            finally:
-                if process.stdout is not None:
-                    process.stdout.close()
-    if process.returncode:
-        raise ValueError(f"{command[1]} exited {process.returncode}; see {log.name}")
 
 
 def read_db(db):
     return sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=1)
 
 
-def collect(root, binary_dir, db, env, profile, seed):
+def collect(area, binary_dir, env, profile, seed):
+    root = area.path
     adapter = root / "fixture-source"
     # The host runs with an empty PATH. Pass its Python interpreter by absolute
     # path via a POSIX wrapper (also handles an interpreter path with spaces).
@@ -153,12 +86,14 @@ def collect(root, binary_dir, db, env, profile, seed):
         code = stream.read(64 * 1024 + 1)
     if len(code) > 64 * 1024:
         raise ValueError("fixture adapter exceeds size limit")
-    adapter_code.write_bytes(code)
+    with area.create_file(adapter_code.name) as script:
+        script.write(code)
     wrapper = f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -IB {shlex.quote(str(adapter_code))}\n"
-    adapter.write_text(wrapper, encoding="utf-8")
-    adapter.chmod(0o700)
+    with area.create_file(adapter.name) as executable:
+        executable.write(wrapper.encode("utf-8"))
+        os.fchmod(executable.fileno(), 0o700)
     catalog = root / "plugins.json"
-    write_json(catalog, {"version": 1, "plugins": [{
+    write_json(area, catalog.name, {"version": 1, "plugins": [{
         "plugin_id": source.PLUGIN_ID, "adapter": str(adapter),
         "sha256": hashlib.sha256(wrapper.encode("utf-8")).hexdigest(), "protocol": 1,
         "features": source.FEATURES, "observation_format": "agenturm-observations/1",
@@ -166,54 +101,55 @@ def collect(root, binary_dir, db, env, profile, seed):
     sources = []
     for owner in SOURCE_IDS:
         fixture_root = root / owner
-        fixture_root.mkdir()
-        write_json(fixture_root / "source.json", source_config(profile, seed))
+        os.mkdir(owner, mode=0o700, dir_fd=area.fd)
+        write_json(area, f"{owner}/source.json", source_config(profile, seed))
         sources.append({"source_id": owner, "plugin_id": source.PLUGIN_ID,
                         "source_root": str(fixture_root)})
     config = root / "sources.json"
-    write_json(config, {"version": 2, "plugin_host": str(binary_dir / "agenturm-plugin-host"),
-                        "plugin_catalog": str(catalog), "sources": sources})
-    command = [binary_dir / "agenturm", "collect", "--config", config, "--db", db,
+    write_json(area, config.name, {"version": 2,
+                                  "plugin_host": str(binary_dir / "agenturm-plugin-host"),
+                                  "plugin_catalog": str(catalog), "sources": sources})
+    command = [binary_dir / "agenturm", "collect", "--config", config, "--db", area.db,
                "--watch", "--interval-ms", "100"]
-    # This deadline detects stalled test processes; record times never use it.
-    deadline = time.monotonic() + 90 + profile.per_source / 500
-    with managed(command, root=root, env=env, log=root / "collector.log") as process:
-        wanted = {owner: str(profile.per_source) for owner in SOURCE_IDS}
-        while process.poll() is None and time.monotonic() < deadline:
-            if db.is_file():
-                with closing(read_db(db)) as conn:
-                    try:
-                        cursors = dict(conn.execute(
-                            "SELECT source_id, cursor FROM agenturm_source_state LIMIT 3"
-                        ))
-                    except sqlite3.OperationalError as error:
-                        if "no such table" not in str(error) and "locked" not in str(error):
-                            raise
-                    else:
-                        if cursors == wanted:
-                            return
-            time.sleep(0.1)
-        raise ValueError("configured sources did not drain; see collector.log")
+    with area.create_file("collector.log") as stream, workspace.managed(
+        command, area=area, env=env, log=workspace.BoundedLog(stream),
+    ) as (process, _):
+        wait_for_sources(area, process, profile.per_source)
 
 
-def trace_id(seed):
-    return f"5702a01f0000000000000000{seed:08x}"
-
-
-def span_fields(profile, seed, index):
-    end = source.BASE_TIME_NS + index // 4
-    session_index = index // 2 if profile.mode == "payload-heavy" else index
-    session = source.session_id(session_index % (profile.sessions // 2))
-    return trace_id(seed), f"{index + 1:016x}", end, session
+def wait_for_sources(area, process, target):
+    # Admission gets slower as the archive grows. Require durable progress,
+    # rather than making a throughput assumption or using time in the fixture.
+    deadline = time.monotonic() + 90
+    progress = dict.fromkeys(SOURCE_IDS, 0)
+    while process.poll() is None and time.monotonic() < deadline:
+        area.check()
+        with closing(read_db(area.db)) as conn:
+            try:
+                cursors = dict(conn.execute(
+                    "SELECT source_id, cursor FROM agenturm_source_state LIMIT 3"
+                ))
+            except sqlite3.OperationalError as error:
+                if "no such table" not in str(error) and "locked" not in str(error):
+                    raise
+            else:
+                current = {owner: int(cursors.get(owner, 0)) for owner in SOURCE_IDS}
+                if any(owner not in progress for owner in cursors) or any(
+                    not progress[owner] <= count <= target for owner, count in current.items()
+                ):
+                    raise ValueError("unexpected durable fixture cursor")
+                if all(count == target for count in current.values()):
+                    return
+                if current != progress:
+                    progress = current
+                    deadline = time.monotonic() + 90
+        time.sleep(0.1)
+    raise ValueError(f"configured sources did not drain (last cursors: {progress}); see collector.log")
 
 
 def chunks(count, size):
     for start in range(0, count, size):
         yield range(start, min(start + size, count))
-
-
-def metric_time(index):
-    return source.BASE_TIME_NS + index
 
 
 def post(port, endpoint, value):
@@ -226,14 +162,13 @@ def post(port, endpoint, value):
             raise ValueError("oversized OTLP response")
 
 
-def telemetry(root, binary_dir, db, env, profile, seed):
+def telemetry(area, binary_dir, env, profile, seed):
     for owner in OTLP_IDS:
         command = [binary_dir / "agenturm", "serve-traces", "--listen", "127.0.0.1:0",
-                   "--db", db, "--source-id", owner]
-        with managed(command, root=root, env=env, log=root / f"{owner}.log", pipe=True) as process:
-            if not select.select([process.stdout], [], [], 15)[0]:
-                raise ValueError("local OTLP fixture receiver did not start")
-            ready = process.stdout.readline(256)
+                   "--db", area.db, "--source-id", owner]
+        with area.create_file(f"{owner}.log") as stream, workspace.managed(
+            command, area=area, env=env, log=workspace.BoundedLog(stream), ready_timeout=15,
+        ) as (_, ready):
             match = re.fullmatch(rb"Listening for OTLP traces at http://127\.0\.0\.1:(\d+)/v1/traces\n",
                                  ready)
             if match is None:
@@ -243,12 +178,12 @@ def telemetry(root, binary_dir, db, env, profile, seed):
             for batch in chunks(profile.per_source // 2, 256):
                 spans, points = [], []
                 for index in batch:
-                    trace, span, end, session = span_fields(profile, seed, index)
+                    trace, span, end, session = expected.span_fields(profile, seed, index)
                     spans.append({"traceId": trace, "spanId": span,
                                   "startTimeUnixNano": str(end - 10), "endTimeUnixNano": str(end),
                                   "attributes": [{"key": "session.id",
                                                   "value": {"stringValue": session}}]})
-                    points.append({"timeUnixNano": str(metric_time(index)),
+                    points.append({"timeUnixNano": str(expected.metric_time(index)),
                                    "asInt": str((seed + index) % 4093)})
                 post(port, "/v1/traces", {"resourceSpans": [{"scopeSpans": [{"spans": spans}]}]})
                 post(port, "/v1/metrics", {"resourceMetrics": [{"scopeMetrics": [{"metrics": [
@@ -256,61 +191,58 @@ def telemetry(root, binary_dir, db, env, profile, seed):
                 ]}]}]})
 
 
-def payload_text(seed, index, field):
-    # Deterministic printable text with varied bytes and no compressible padding.
-    return hashlib.shake_256(f"storage-v2:{seed}:{index}:{field}".encode("ascii")).hexdigest(
-        PAYLOAD_FIELD_BYTES // 2
-    )
-
-
-def import_payloads(root, binary_dir, db, env, profile, seed):
+def import_payloads(area, binary_dir, env, profile, seed):
     for owner in OTLP_IDS:
-        command = [binary_dir / "agenturm", "import-jsonl", "--file", "-", "--db", db,
+        command = [binary_dir / "agenturm", "import-jsonl", "--file", "-", "--db", area.db,
                    "--source-id", owner, "--payload-scope", "standalone"]
-        with (root / f"{owner}.log").open("xb") as log:
+        with area.create_file(f"{owner}.log") as stream:
+            log = workspace.BoundedLog(stream)
             # At most 64 KiB of text per import. Two spans, each with a
             # 2 KiB input and a 2 KiB output, form one 8 KiB logical item.
             for batch in chunks(profile.per_source, 16):
                 lines = []
                 for index in batch:
-                    trace, span, end, session = span_fields(profile, seed, index)
+                    trace, span, end, session = expected.span_fields(profile, seed, index)
                     parent = f"{index:016x}" if index % 2 else None
                     lines.append(source.canonical({
                         "trace_id": trace, "span_id": span, "parent_span_id": parent,
                         "start_unix_nano": str(end - 10),
                         "end_unix_nano": str(end), "attributes": {
                             "session.id": session,
-                            "agenturm.payload.input": payload_text(seed, index, "input"),
-                            "agenturm.payload.output": payload_text(seed, index, "output"),
+                            "agenturm.payload.input": expected.payload_text(seed, index, "input"),
+                            "agenturm.payload.output": expected.payload_text(seed, index, "output"),
                         },
                     }) + b"\n")
-                subprocess.run(command, input=b"".join(lines), stdout=log, stderr=log,
-                               cwd=root / "home", env=env, timeout=30, check=True)
+                area.check()
+                with tempfile.TemporaryFile(dir=area.path / "tmp") as batch_input:
+                    batch_input.writelines(lines)
+                    batch_input.seek(0)
+                    with workspace.managed(command, area=area, env=env, log=log,
+                                           stdin=batch_input) as (process, _):
+                        process.wait(timeout=30)
 
 
-def adapter_keys(profile):
-    return (source.event_key(profile.mode, number) for number in range(profile.per_source))
+def retained_facts(conn, owner):
+    rows = conn.execute(
+        """SELECT o.event_id, o.revision, o.observed_at_unix_ns, o.scope,
+                  o.session_id, o.worker_id, o.turn_id, o.operation_id, o.kind_json,
+                  p.payload_json
+             FROM agenturm_observations o LEFT JOIN agenturm_telemetry_payloads p
+               ON (o.source_id, o.event_id, o.revision) =
+                  (p.source_id, p.event_id, p.revision)
+            WHERE o.source_id = ? ORDER BY o.event_id, o.revision""", (owner,),
+    )
+    for row in rows:
+        yield (*row[:8], json.loads(row[8]), json.loads(row[9]) if row[9] is not None else None)
 
 
-def verify_keys(actual, expected):
-    for index, (seen, wanted) in enumerate(zip_longest(actual, expected)):
-        if seen != wanted:
+def verify_facts(actual, wanted):
+    for index, (seen, fact) in enumerate(zip_longest(actual, wanted)):
+        if seen is None or fact is None or seen[:2] != fact[:2]:
             raise ValueError(f"event key mismatch at sorted position {index}")
-
-
-def otlp_keys(profile, seed):
-    count = profile.per_source
-    if profile.mode == "telemetry-heavy":
-        count //= 2
-        for index in range(count):
-            # The store derives the series ID; verify the unique expected
-            # timestamp sequence separately from that implementation detail.
-            yield f"otlp-metric:{metric_time(index)}", 0
-    trace = trace_id(seed)
-    for index in range(1, count + 1):
-        event = f"otlp:{trace}:{index:016x}"
-        yield event, 0
-        yield f"{event}:summary", 0
+        if seen != fact:
+            raise ValueError(f"retained fact mismatch at sorted position {index}")
+        yield seen
 
 
 def verify(db, profile, seed):
@@ -320,78 +252,70 @@ def verify(db, profile, seed):
     sessions = set()
     workers = set()
     digest = hashlib.sha256()
-    revisions = ties = payload_rows = payload_bytes = 0
-
-    def keys(conn, owner):
-        nonlocal revisions, ties, payload_rows, payload_bytes
-        previous_time = None
-        rows = conn.execute(
-            """SELECT o.event_id, o.revision, o.observed_at_unix_ns, o.scope,
-                      o.session_id, o.worker_id, o.turn_id, o.operation_id, o.kind_json,
-                      p.payload_json
-                 FROM agenturm_observations o LEFT JOIN agenturm_telemetry_payloads p
-                   ON (o.source_id, o.event_id, o.revision) =
-                      (p.source_id, p.event_id, p.revision)
-                WHERE o.source_id = ? ORDER BY o.event_id, o.revision""", (owner,),
-        )
-        for event, revision, at, scope, session, worker, turn, operation, kind, payload in rows:
-            kind = json.loads(kind)
-            kinds[kind["kind"]] += 1
-            revisions += bool(revision)
-            ties += at == previous_time
-            previous_time = at
-            if session is not None:
-                sessions.add((owner, session))
-            if worker is not None:
-                workers.add((owner, session, worker))
-            if payload is not None:
-                payload = json.loads(payload)
-                lengths = [len(payload.get(field, "").encode("utf-8"))
-                           for field in ("input", "output")]
-                if lengths != [PAYLOAD_FIELD_BYTES] * 2:
-                    raise ValueError("retained payload field size mismatch")
-                payload_rows += 1
-                payload_bytes += sum(lengths)
-            logical = [owner, event, revision, at, scope, session, worker, turn, operation,
-                       kind, payload]
-            digest.update(source.canonical(logical) + b"\n")
-            if kind["kind"] == "metric_point":
-                if not event.startswith("otlp-metric:") or not event.endswith(f":{at}"):
-                    raise ValueError("unexpected retained metric identity")
-                event = f"otlp-metric:{at}"
-            yield event, revision
+    corrections = distinct = ties = payload_rows = payload_bytes = payload_items = tool_turns = 0
 
     with closing(read_db(db)) as conn:
         for owner in owners:
-            expected = otlp_keys(profile, seed) if otlp else adapter_keys(profile)
-            verify_keys(keys(conn, owner), expected)
+            wanted = (expected.otlp_facts(profile, seed) if otlp
+                      else expected.adapter_facts(source_config(profile, seed)))
+            previous = None
+            previous_time = None
+            active_tool = None
+            for row in verify_facts(retained_facts(conn, owner), wanted):
+                event, revision, at, _, session, worker, _, _, kind, payload = row
+                if revision and (previous is None or previous[0] != event or
+                                 previous[3:8] != row[3:8] or previous[8] == kind):
+                    raise ValueError("correction does not change the scoped base fact")
+                previous = row
+                kinds[kind["kind"]] += 1
+                corrections += revision > 0
+                distinct += revision == 0
+                ties += at == previous_time
+                previous_time = at
+                if session is not None:
+                    sessions.add((owner, session))
+                if worker is not None:
+                    workers.add((owner, session, worker))
+                if kind["kind"] == "tool":
+                    identity = row[3:8]
+                    if kind["result"] == "started":
+                        if active_tool is not None or any(part is None for part in identity[-2:]):
+                            raise ValueError("tool start is missing its unique turn and operation")
+                        active_tool = identity
+                    else:
+                        if active_tool != identity:
+                            raise ValueError("tool result has no matching scoped start")
+                        active_tool = None
+                        tool_turns += 1
+                if payload is not None:
+                    payload_rows += 1
+                    payload_bytes += sum(len(text.encode("utf-8")) for text in payload.values())
+                    payload_items += "parent_span_id" in kind
+                digest.update(source.canonical((owner, *row)) + b"\n")
+            if active_tool is not None:
+                raise ValueError("tool start has no retained result")
         rows = sum(kinds.values())
         if conn.execute("SELECT COUNT(*) FROM agenturm_observations").fetchone()[0] != rows:
             raise ValueError("unexpected retained source")
-    expected_sessions = {(owner, source.session_id(index, profile.mode == "long-id"))
-                         for owner in owners for index in range(profile.sessions // 2)}
-    if sessions != expected_sessions:
+        if conn.execute("SELECT COUNT(*) FROM agenturm_telemetry_payloads").fetchone()[0] != payload_rows:
+            raise ValueError("unexpected retained payload row")
+    if len(sessions) != profile.sessions:
         raise ValueError("retained session ownership mismatch")
-    expected_payload_rows = profile.observations if profile.mode == "payload-heavy" else 0
-    if payload_rows != expected_payload_rows:
-        raise ValueError("retained payload count mismatch")
-    if profile.mode == "telemetry-heavy":
-        expected_kinds = dict.fromkeys(("metric_point", "trace_span", "trace_span_summary"),
-                                       profile.observations // 2)
-    elif profile.mode == "payload-heavy":
-        expected_kinds = dict.fromkeys(("trace_span", "trace_span_summary"), profile.observations)
-    else:
-        expected_kinds = {"tool" if profile.mode == "tool-heavy" else "usage": profile.observations}
-    if kinds != expected_kinds:
-        raise ValueError("retained observation kinds or counts mismatch")
+    if profile.mode == "tool-heavy" and tool_turns != profile.observations // 2:
+        raise ValueError("retained tool turn count mismatch")
+    if profile.mode == "payload-heavy" and payload_bytes != (
+        profile.observations * 2 * expected.PAYLOAD_FIELD_BYTES
+    ):
+        raise ValueError("retained payload byte count mismatch")
     return {
         "logical_sha256": digest.hexdigest(),
         "counts": {"producer_records": profile.observations, "observations": rows,
+                   "distinct_scoped_events": distinct, "corrections": corrections,
                    "sessions": len(sessions), "sources": len(owners), "by_kind": dict(kinds),
-                   "tool_turns": profile.observations // 2 if profile.mode == "tool-heavy" else 0,
-                   "payload_items": payload_rows // 2, "payload_rows": payload_rows,
+                   "tool_turns": tool_turns, "payload_items": payload_items,
+                   "payload_rows": payload_rows,
                    "payload_bytes": payload_bytes},
-        "coverage": {"shared_session_ids": len(sessions) // 2, "revised_records": revisions,
+        "coverage": {"shared_session_ids": len(sessions) // 2, "revised_records": corrections,
                      "scoped_workers": len(workers), "adjacent_timestamp_ties": ties,
                      "long_event_id_bytes": 255 if profile.mode == "long-id" else None,
                      "long_session_id_bytes": 511 if profile.mode == "long-id" else None},
@@ -411,30 +335,33 @@ def main(argv=None):
         parser.error("--seed must be an unsigned 32-bit integer")
     profile = FIXTURES[args.fixture]
     try:
-        root, exists = disposable_root(args.work_dir)
-        binary_dir = args.binary_dir.resolve(strict=True)
-        for name in ("agenturm", "agenturm-plugin-host"):
-            binary = binary_dir / name
-            if not binary.is_file() or not os.access(binary, os.X_OK):
-                raise ValueError(f"--binary-dir must contain executable {name}")
-        os.umask(0o077)
-        if not exists:
-            root.mkdir(mode=0o700)
-        env = isolated_environment(root)
-        db = root / "history.sqlite"
-        if profile.mode == "telemetry-heavy":
-            telemetry(root, binary_dir, db, env, profile, args.seed)
-        elif profile.mode == "payload-heavy":
-            import_payloads(root, binary_dir, db, env, profile, args.seed)
-        else:
-            collect(root, binary_dir, db, env, profile, args.seed)
-        report = verify(db, profile, args.seed)
-        report.update(schema="agenturm-storage-v2-fixture/1", seed=args.seed, fixture=args.fixture,
-                      history_db_bytes=db.stat().st_size)
+        root, previous = workspace.directory_candidate(args.work_dir)
+        # Refuse occupied or replaced output paths before invoking binaries.
+        with workspace.reserve_root(root, previous) as area:
+            report = generate(area, args.binary_dir, profile, args.seed)
+            report.update(schema="agenturm-storage-v2-fixture/1", seed=args.seed, fixture=args.fixture,
+                          history_db_bytes=area.db.stat().st_size)
         print(json.dumps(report, sort_keys=True))
     except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError,
             http.client.HTTPException) as error:
         parser.exit(1, f"fixture failed: {error}\n")
+
+
+def generate(area, binary_dir, profile, seed):
+    binary_dir = binary_dir.resolve(strict=True)
+    for name in ("agenturm", "agenturm-plugin-host"):
+        binary = binary_dir / name
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise ValueError(f"--binary-dir must contain executable {name}")
+    env = area.environment()
+    if profile.mode == "telemetry-heavy":
+        telemetry(area, binary_dir, env, profile, seed)
+    elif profile.mode == "payload-heavy":
+        import_payloads(area, binary_dir, env, profile, seed)
+    else:
+        collect(area, binary_dir, env, profile, seed)
+    area.check()
+    return verify(area.db, profile, seed)
 
 
 if __name__ == "__main__":

@@ -7,14 +7,14 @@ import tempfile
 import unittest
 
 import storage_v2_fixtures as fixtures
-from storage_v2 import source
+from storage_v2 import expected, source
 
 
 def adapter_records(name, seed, source_id):
     profile = fixtures.FIXTURES[name]
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        fixtures.write_json(root / "source.json", fixtures.source_config(profile, seed))
+        (root / "source.json").write_bytes(source.canonical(fixtures.source_config(profile, seed)))
         with subprocess.Popen(
             [sys.executable, "-B", source.__file__],
             env={"AGENTURM_PLUGIN_SOURCE_ROOT": str(root)},
@@ -109,7 +109,8 @@ class FixtureTests(unittest.TestCase):
                 keys = [(record["event_id"], record["revision"]) for record in records]
                 self.assertEqual(len(keys), count)
                 self.assertEqual(len(set(keys)), count)
-                fixtures.verify_keys(keys, fixtures.adapter_keys(profile))
+                facts = expected.adapter_facts(fixtures.source_config(profile, 35035))
+                self.assertEqual(keys, [row[:2] for row in facts])
                 if name == "tiny":
                     self.assertEqual(keys[256], (keys[255][0], 1))
                     self.assertEqual(records[0]["time_ns"], records[1]["time_ns"])
@@ -125,7 +126,7 @@ class FixtureTests(unittest.TestCase):
 
     def test_v2_a01_counts_negative_control(self):
         profile = fixtures.FIXTURES["tiny"]
-        keys = list(fixtures.adapter_keys(profile))
-        for corrupted in (keys[:256] + keys[257:], keys[:256] + [keys[255]] + keys[257:]):
+        rows = list(expected.adapter_facts(fixtures.source_config(profile, 35035)))
+        for corrupted in (rows[:256] + rows[257:], rows[:256] + [rows[255]] + rows[257:]):
             with self.assertRaisesRegex(ValueError, "event key mismatch"):
-                fixtures.verify_keys(corrupted, iter(keys))
+                list(fixtures.verify_facts(corrupted, rows))
