@@ -9,6 +9,15 @@
 //! cutover; SQLite's transactional backup applies it to the original file so
 //! failures leave the prior logical history recoverable at every point.
 //!
+//! Staging directories are scoped to a canonical database identity (path,
+//! device and inode) and carry an owner-only identity marker. Crash recovery
+//! only removes validated stale staging for the same database; unrelated or
+//! unmarked directories and other databases' staging are preserved. Dry-run
+//! staging is created under the temporary directory, so its free-space
+//! preflight measures that filesystem, and its projected after-bytes are a
+//! conservative bound that keeps pre-existing WAL, SHM and rollback journal
+//! sidecars instead of assuming they will be removed.
+//!
 //! Compaction is not secure erasure. Reorganized pages may leave old bytes in
 //! filesystem snapshots, copies, storage media or existing backups, and this
 //! operation never deletes or overwrites backups.
@@ -25,6 +34,9 @@ pub const COMPACTION_SCHEMA: &str = "agenturm-storage-v2-compaction/1";
 
 /// Fixed disclosure included in every report.
 pub const COMPACTION_NOTE: &str = "Compaction reorganizes SQLite pages to reclaim free space. It is not secure erasure: old bytes may remain in storage media, snapshots, copies or backups. Existing backups are never overwritten or removed.";
+
+/// Fixed disclosure for dry-run projection semantics.
+pub const DRY_RUN_PROJECTION_NOTE: &str = "Dry-run after bytes are a conservative projection: pre-existing WAL, SHM, rollback journal and other sidecars are retained in the projected footprint rather than assumed to be removed, so actual reclamation may be larger. Dry-run free-space preflight measures the temporary staging filesystem, not the database directory.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +95,8 @@ pub struct CompactionReport {
     pub free_space: CompactionSpaceStatus,
     pub before: Option<CompactionFootprint>,
     pub after: Option<CompactionFootprint>,
+    pub after_projected: bool,
+    pub projection_note: Option<&'static str>,
     pub reclaimed_bytes: Option<u64>,
     pub pages_before: Option<CompactionPageStatus>,
     pub pages_after: Option<CompactionPageStatus>,
@@ -104,6 +118,8 @@ impl CompactionReport {
             free_space: CompactionSpaceStatus::unavailable("free space was not checked"),
             before: None,
             after: None,
+            after_projected: false,
+            projection_note: None,
             reclaimed_bytes: None,
             pages_before: None,
             pages_after: None,
@@ -146,16 +162,19 @@ pub fn compact_database(path: &Path, dry_run: bool) -> CompactionReport {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod platform {
     use super::{
-        CompactionFootprint, CompactionPageStatus, CompactionReport, CompactionStatus, FaultPoint,
-        LogicalDigest, logical_digest, test_faults, verify_database_integrity,
+        CompactionFootprint, CompactionPageStatus, CompactionReport, CompactionStatus,
+        DRY_RUN_PROJECTION_NOTE, FaultPoint, LogicalDigest, logical_digest, test_faults,
+        verify_database_integrity,
     };
     use crate::{Store, StoreError};
     use agenturm_storage_lease::WriterLease;
     use rusqlite::backup::{Backup, StepResult};
     use rusqlite::{Connection, ErrorCode, OpenFlags};
+    use sha2::{Digest, Sha256};
     use std::ffi::OsString;
     use std::fs::{self, Metadata, OpenOptions};
     use std::io::{self, ErrorKind, Read, Write};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -187,7 +206,8 @@ mod platform {
     const SNAPSHOT_ATTEMPTS: usize = 3;
     const SNAPSHOT_CHUNK_BYTES: usize = 1024 * 1024;
     const PAGES_PER_STEP: i32 = 128;
-    const STAGING_PREFIX: &str = ".agenturm-compact-";
+    const STAGING_NAME_PREFIX: &str = ".agenturm-compact-";
+    const STAGING_MARKER: &str = "owner";
     const DRY_RUN_PREFIX: &str = "agenturm-storage-compact-";
 
     static PRIVATE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -251,29 +271,30 @@ mod platform {
         let canonical = fs::canonicalize(&absolute)
             .map_err(|_| Failure::error("database path identity is unavailable"))?;
         probe_existing_writer_lock(&canonical)?;
-
-        let required = required_space(&before)?;
-        report.free_space.required_bytes = Some(required);
-        let parent = absolute
+        let target_parent = canonical
             .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let available = available_space(parent)?;
-        report.free_space.available_bytes = Some(available);
-        if available < required {
-            report.free_space.sufficient = Some(false);
-            report.free_space.reason = Some(
-                "insufficient free space for a staging snapshot and compacted candidate".into(),
-            );
-            return Err(Failure::error(
-                "insufficient free space for a staging snapshot and compacted candidate",
-            ));
-        }
-        report.free_space.sufficient = Some(true);
-        report.free_space.reason = None;
+            .ok_or_else(|| Failure::error("database path has no parent directory"))?;
 
         if dry_run {
-            let work = PrivateDir::create_in(&std::env::temp_dir(), DRY_RUN_PREFIX)?;
+            let temp_root = std::env::temp_dir();
+            let required = required_dry_run_space(&before)?;
+            report.free_space.required_bytes = Some(required);
+            let available = available_space(&temp_root)?;
+            report.free_space.available_bytes = Some(available);
+            if available < required {
+                report.free_space.sufficient = Some(false);
+                report.free_space.reason = Some(
+                    "insufficient free space in the temporary staging filesystem for a dry-run snapshot and candidate"
+                        .into(),
+                );
+                return Err(Failure::error(
+                    "insufficient free space in the temporary staging filesystem for a dry-run snapshot and candidate",
+                ));
+            }
+            report.free_space.sufficient = Some(true);
+            report.free_space.reason = None;
+
+            let work = PrivateDir::create_in(&temp_root, DRY_RUN_PREFIX)?;
             let snapshot_db = work.path().join("snapshot.sqlite");
             let _ = take_consistent_snapshot(&absolute, &snapshot_db)?;
             maybe_fault(FaultPoint::AfterSnapshotCopy, None)?;
@@ -293,6 +314,8 @@ mod platform {
                 .len();
             let projected = project_after(&before, candidate_bytes)?;
             report.after = Some(projected.clone());
+            report.after_projected = true;
+            report.projection_note = Some(DRY_RUN_PROJECTION_NOTE);
             report.reclaimed_bytes = Some(before.total_bytes.saturating_sub(projected.total_bytes));
             report.pages_after = Some(candidate_pages);
             report.integrity_verified = Some(true);
@@ -301,35 +324,49 @@ mod platform {
             return Ok(());
         }
 
+        let identity = DatabaseIdentity::capture(&canonical)?;
+        let required = required_candidate_space(&before)?;
+        report.free_space.required_bytes = Some(required);
+        let available = available_space(target_parent)?;
+        report.free_space.available_bytes = Some(available);
+        let reclaimable = reclaimable_stale_staging_bytes(target_parent, &identity);
+        if available.saturating_add(reclaimable) < required {
+            report.free_space.sufficient = Some(false);
+            report.free_space.reason = Some(
+                "insufficient free space for compacted candidate staging after accounting for this database's stale staging"
+                    .into(),
+            );
+            return Err(Failure::error(
+                "insufficient free space for compacted candidate staging after accounting for this database's stale staging",
+            ));
+        }
+
         let lease = WriterLease::acquire(&absolute).map_err(map_lease_error)?;
         lease
             .verify_admission()
             .map_err(|_| Failure::error("writer lease became invalid before compaction"))?;
         let destination = open_exclusive_destination(&lease, report)?;
+        let identity_under_lock = DatabaseIdentity::capture(&canonical)?;
+        cleanup_stale_staging(target_parent, &identity_under_lock);
 
         let under_lock = collect_footprint(&absolute, report)?;
         report.before = Some(under_lock.clone());
-        let required = required_space(&under_lock)?;
+        let required = required_candidate_space(&under_lock)?;
         report.free_space.required_bytes = Some(required);
-        let target_parent = canonical
-            .parent()
-            .ok_or_else(|| Failure::error("database path has no parent directory"))?;
         let available = available_space(target_parent)?;
         report.free_space.available_bytes = Some(available);
         if available < required {
             report.free_space.sufficient = Some(false);
-            report.free_space.reason = Some(
-                "insufficient free space for a staging snapshot and compacted candidate".into(),
-            );
+            report.free_space.reason =
+                Some("insufficient free space for compacted candidate staging".into());
             return Err(Failure::error(
-                "insufficient free space for a staging snapshot and compacted candidate",
+                "insufficient free space for compacted candidate staging",
             ));
         }
         report.free_space.sufficient = Some(true);
         report.free_space.reason = None;
 
-        cleanup_stale_staging(target_parent);
-        let staging = PrivateDir::create_in(target_parent, STAGING_PREFIX)?;
+        let staging = StagingDir::create_for_database(target_parent, &identity_under_lock)?;
         let source_digest = inspect_live_destination(&destination, report)?;
         maybe_fault(FaultPoint::AfterSnapshotCopy, None)?;
 
@@ -380,16 +417,20 @@ mod platform {
             .ok_or_else(|| Failure::error("available free space exceeds the supported range"))
     }
 
-    fn required_space(footprint: &CompactionFootprint) -> Result<u64, Failure> {
+    fn required_candidate_space(footprint: &CompactionFootprint) -> Result<u64, Failure> {
+        footprint
+            .main_bytes
+            .checked_add(footprint.wal_bytes)
+            .ok_or_else(|| Failure::error("required free space exceeds the supported range"))
+    }
+
+    fn required_dry_run_space(footprint: &CompactionFootprint) -> Result<u64, Failure> {
         let snapshot = footprint
             .main_bytes
             .checked_add(footprint.wal_bytes)
             .and_then(|value| value.checked_add(footprint.journal_bytes))
             .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
-        let candidate_upper = footprint
-            .main_bytes
-            .checked_add(footprint.wal_bytes)
-            .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
+        let candidate_upper = required_candidate_space(footprint)?;
         snapshot
             .checked_add(candidate_upper)
             .ok_or_else(|| Failure::error("required free space exceeds the supported range"))
@@ -399,14 +440,23 @@ mod platform {
         before: &CompactionFootprint,
         candidate_bytes: u64,
     ) -> Result<CompactionFootprint, Failure> {
+        // Dry-run cannot know which pre-existing sidecars SQLite will retain
+        // or delete during cutover. Keep them in the projected footprint so
+        // the projection never overstates reclamation.
+        let retained_sidecars = before
+            .wal_bytes
+            .checked_add(before.shm_bytes)
+            .and_then(|value| value.checked_add(before.journal_bytes))
+            .and_then(|value| value.checked_add(before.other_sidecar_bytes))
+            .ok_or_else(|| Failure::error("projected footprint exceeds the supported range"))?;
         let total = candidate_bytes
-            .checked_add(before.other_sidecar_bytes)
+            .checked_add(retained_sidecars)
             .ok_or_else(|| Failure::error("projected footprint exceeds the supported range"))?;
         Ok(CompactionFootprint {
             main_bytes: candidate_bytes,
-            wal_bytes: 0,
-            shm_bytes: 0,
-            journal_bytes: 0,
+            wal_bytes: before.wal_bytes,
+            shm_bytes: before.shm_bytes,
+            journal_bytes: before.journal_bytes,
             other_sidecar_bytes: before.other_sidecar_bytes,
             total_bytes: total,
         })
@@ -707,6 +757,172 @@ mod platform {
         Ok(connection)
     }
 
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct DatabaseIdentity {
+        hash: String,
+    }
+
+    impl DatabaseIdentity {
+        fn capture(target: &Path) -> Result<Self, Failure> {
+            let metadata = match fs::symlink_metadata(target) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Err(Failure::missing()),
+                Err(_) => return Err(Failure::error("database identity could not be inspected")),
+            };
+            if !metadata.is_file() {
+                return Err(Failure::error(
+                    "database identity target is not a regular file",
+                ));
+            }
+            let mut hash = Sha256::new();
+            hash.update(b"agenturm-storage-v2-compaction-staging/1\0");
+            hash.update(target.as_os_str().as_bytes());
+            hash.update([0u8]);
+            hash.update(metadata.dev().to_be_bytes());
+            hash.update(metadata.ino().to_be_bytes());
+            Ok(Self {
+                hash: format!("{:x}", hash.finalize()),
+            })
+        }
+
+        fn staging_prefix(&self) -> String {
+            format!("{STAGING_NAME_PREFIX}{}-", self.hash)
+        }
+
+        fn marker_contents(&self) -> String {
+            format!("agenturm-compact-staging/1\n{}\n", self.hash)
+        }
+    }
+
+    struct StagingDir {
+        path: PathBuf,
+    }
+
+    impl StagingDir {
+        fn create_for_database(
+            parent: &Path,
+            identity: &DatabaseIdentity,
+        ) -> Result<Self, Failure> {
+            let prefix = identity.staging_prefix();
+            let marker_contents = identity.marker_contents();
+            let euid = current_euid_or_failure()?;
+            for _ in 0..64 {
+                let sequence = PRIVATE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                let stamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_nanos());
+                let path =
+                    parent.join(format!("{prefix}{}-{stamp}-{sequence}", std::process::id()));
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&path) {
+                    Ok(()) => {
+                        let prepared = (|| -> Result<(), Failure> {
+                            let metadata = fs::symlink_metadata(&path).map_err(|_| {
+                                Failure::error(
+                                    "private compaction staging directory is unavailable",
+                                )
+                            })?;
+                            if !metadata.is_dir()
+                                || !metadata.file_type().is_dir()
+                                || metadata.uid() != euid
+                                || metadata.permissions().mode() & 0o777 != 0o700
+                            {
+                                return Err(Failure::error(
+                                    "private compaction staging directory permissions are unsafe",
+                                ));
+                            }
+                            let marker_path = path.join(STAGING_MARKER);
+                            let mut options = OpenOptions::new();
+                            options
+                                .write(true)
+                                .create_new(true)
+                                .mode(0o600)
+                                .custom_flags(
+                                    rustix::fs::OFlags::NOFOLLOW.bits() as i32
+                                        | rustix::fs::OFlags::CLOEXEC.bits() as i32,
+                                );
+                            let mut marker = options.open(&marker_path).map_err(|_| {
+                                Failure::error(
+                                    "private compaction staging marker could not be created",
+                                )
+                            })?;
+                            marker.write_all(marker_contents.as_bytes()).map_err(|_| {
+                                Failure::error(
+                                    "private compaction staging marker could not be written",
+                                )
+                            })?;
+                            marker.sync_all().map_err(|_| {
+                                Failure::error(
+                                    "private compaction staging marker could not be synced",
+                                )
+                            })?;
+                            drop(marker);
+                            let marker_metadata =
+                                fs::symlink_metadata(&marker_path).map_err(|_| {
+                                    Failure::error(
+                                        "private compaction staging marker could not be verified",
+                                    )
+                                })?;
+                            if !marker_metadata.is_file()
+                                || marker_metadata.uid() != euid
+                                || marker_metadata.permissions().mode() & 0o7777 != 0o600
+                                || marker_metadata.nlink() != 1
+                            {
+                                return Err(Failure::error(
+                                    "private compaction staging marker permissions are unsafe",
+                                ));
+                            }
+                            Ok(())
+                        })();
+                        match prepared {
+                            Ok(()) => return Ok(Self { path }),
+                            Err(error) => {
+                                let _ = fs::remove_dir_all(&path);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(_) => {
+                        return Err(Failure::error(
+                            "private compaction staging directory is unavailable",
+                        ));
+                    }
+                }
+            }
+            Err(Failure::error(
+                "private compaction staging directory is unavailable",
+            ))
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for StagingDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_create_stale_staging(
+        database_path: &Path,
+        parent: &Path,
+        payload: &[u8],
+    ) -> PathBuf {
+        let canonical = fs::canonicalize(database_path).expect("canonical database path");
+        let identity = DatabaseIdentity::capture(&canonical).expect("database identity");
+        let staging =
+            StagingDir::create_for_database(parent, &identity).expect("create test staging");
+        let path = staging.path().to_path_buf();
+        fs::write(path.join("leftover"), payload).expect("write staging payload");
+        std::mem::forget(staging);
+        path
+    }
+
     struct PrivateDir {
         path: PathBuf,
     }
@@ -763,27 +979,129 @@ mod platform {
         }
     }
 
-    fn cleanup_stale_staging(parent: &Path) {
+    fn valid_stale_staging_marker(path: &Path, identity: &DatabaseIdentity, euid: u32) -> bool {
+        let marker_path = path.join(STAGING_MARKER);
+        let metadata = match fs::symlink_metadata(&marker_path) {
+            Ok(metadata) => metadata,
+            Err(_) => return false,
+        };
+        if !metadata.is_file()
+            || metadata.uid() != euid
+            || metadata.permissions().mode() & 0o7777 != 0o600
+            || metadata.nlink() != 1
+        {
+            return false;
+        }
+        let mut file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                rustix::fs::OFlags::NOFOLLOW.bits() as i32
+                    | rustix::fs::OFlags::CLOEXEC.bits() as i32,
+            )
+            .open(&marker_path)
+        {
+            Ok(file) => file,
+            Err(_) => return false,
+        };
+        let opened = match file.metadata() {
+            Ok(metadata) => metadata,
+            Err(_) => return false,
+        };
+        if !opened.is_file()
+            || opened.uid() != euid
+            || opened.permissions().mode() & 0o7777 != 0o600
+            || opened.nlink() != 1
+        {
+            return false;
+        }
+        let mut buffer = [0u8; 256];
+        let mut filled = 0usize;
+        loop {
+            if filled == buffer.len() {
+                return false;
+            }
+            match file.read(&mut buffer[filled..]) {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(_) => return false,
+            }
+        }
+        let expected = identity.marker_contents();
+        buffer[..filled] == expected.as_bytes()[..]
+    }
+
+    fn validate_stale_staging_dir(path: &Path, identity: &DatabaseIdentity, euid: u32) -> bool {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(_) => return false,
+        };
+        metadata.is_dir()
+            && metadata.file_type().is_dir()
+            && !metadata.file_type().is_symlink()
+            && metadata.uid() == euid
+            && metadata.permissions().mode() & 0o777 == 0o700
+            && valid_stale_staging_marker(path, identity, euid)
+    }
+
+    fn staging_directory_bytes(path: &Path, depth: usize) -> u64 {
+        if depth > 4 {
+            return 0;
+        }
+        let Ok(entries) = fs::read_dir(path) else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if metadata.is_file() {
+                total = total.saturating_add(metadata.len());
+            } else if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                total = total.saturating_add(staging_directory_bytes(&entry_path, depth + 1));
+            }
+        }
+        total
+    }
+
+    fn reclaimable_stale_staging_bytes(parent: &Path, identity: &DatabaseIdentity) -> u64 {
+        let Ok(euid) = current_euid_or_failure() else {
+            return 0;
+        };
+        let prefix = identity.staging_prefix();
+        let Ok(entries) = fs::read_dir(parent) else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(&prefix) {
+                continue;
+            }
+            let path = entry.path();
+            if validate_stale_staging_dir(&path, identity, euid) {
+                total = total.saturating_add(staging_directory_bytes(&path, 0));
+            }
+        }
+        total
+    }
+
+    fn cleanup_stale_staging(parent: &Path, identity: &DatabaseIdentity) {
         let Ok(euid) = current_euid_or_failure() else {
             return;
         };
+        let prefix = identity.staging_prefix();
         let Ok(entries) = fs::read_dir(parent) else {
             return;
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with(STAGING_PREFIX) {
+            if !name.starts_with(&prefix) {
                 continue;
             }
             let path = entry.path();
-            let Ok(metadata) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if metadata.is_dir()
-                && !metadata.file_type().is_symlink()
-                && metadata.uid() == euid
-                && metadata.permissions().mode() & 0o777 == 0o700
-            {
+            if validate_stale_staging_dir(&path, identity, euid) {
                 let _ = fs::remove_dir_all(path);
             }
         }
@@ -1332,6 +1650,20 @@ fn logical_digest(connection: &Connection) -> rusqlite::Result<LogicalDigest> {
         let mapped = statement.query_map([], |row| row.get::<_, String>(0))?;
         mapped.collect::<rusqlite::Result<Vec<_>>>()?
     };
+    let rowid_tables = {
+        let mut statement = connection.prepare(
+            "SELECT name, wr FROM pragma_table_list WHERE schema = 'main' AND type = 'table'",
+        )?;
+        let mapped = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut rowid_tables = BTreeMap::new();
+        for row in mapped {
+            let (name, without_rowid) = row?;
+            rowid_tables.insert(name, without_rowid == 0);
+        }
+        rowid_tables
+    };
     for name in names {
         let column_count = {
             let mut statement =
@@ -1339,15 +1671,33 @@ fn logical_digest(connection: &Connection) -> rusqlite::Result<LogicalDigest> {
             let mapped = statement.query_map([&name], |row| row.get::<_, String>(0))?;
             mapped.collect::<rusqlite::Result<Vec<_>>>()?.len()
         };
-        let order = (1..=column_count)
-            .map(|index| index.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = if column_count == 0 {
-            format!("SELECT * FROM {}", quote_identifier(&name))
+        let has_rowid = rowid_tables.get(&name).copied().unwrap_or(false);
+        let sql = if has_rowid {
+            let order = if column_count == 0 {
+                "1".to_owned()
+            } else {
+                (2..=column_count + 1)
+                    .map(|index| index.to_string())
+                    .chain(std::iter::once("1".to_owned()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!(
+                "SELECT rowid, * FROM {} ORDER BY {order}",
+                quote_identifier(&name)
+            )
         } else {
-            format!("SELECT * FROM {} ORDER BY {order}", quote_identifier(&name))
+            let order = (1..=column_count)
+                .map(|index| index.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if column_count == 0 {
+                format!("SELECT * FROM {}", quote_identifier(&name))
+            } else {
+                format!("SELECT * FROM {} ORDER BY {order}", quote_identifier(&name))
+            }
         };
+        let digest_columns = column_count + usize::from(has_rowid);
         let mut hash = Sha256::new();
         let mut rows_count = 0u64;
         let mut statement = connection.prepare(&sql)?;
@@ -1355,7 +1705,7 @@ fn logical_digest(connection: &Connection) -> rusqlite::Result<LogicalDigest> {
         while let Some(row) = rows.next()? {
             rows_count = rows_count.saturating_add(1);
             hash.update(rows_count.to_be_bytes());
-            for index in 0..column_count {
+            for index in 0..digest_columns {
                 hash_value(&mut hash, row.get_ref(index)?);
             }
         }
@@ -1417,6 +1767,7 @@ pub(crate) mod test_faults {
         Fail,
         CorruptCandidate,
         DivergeCandidate,
+        DivergeRowidCandidate,
         InsecureCandidate,
     }
 
@@ -1485,6 +1836,19 @@ pub(crate) mod test_faults {
                     let _ = connection.execute(
                         "DELETE FROM agenturm_observations
                          WHERE rowid = (SELECT MIN(rowid) FROM agenturm_observations)",
+                        [],
+                    );
+                }
+                Ok(())
+            }
+            FaultAction::DivergeRowidCandidate if point == FaultPoint::AfterCandidateBuilt => {
+                if let Some(path) = candidate
+                    && let Ok(connection) = rusqlite::Connection::open(path)
+                {
+                    let _ = connection.execute(
+                        "UPDATE agenturm_store_meta
+                         SET rowid = rowid + 100000
+                         WHERE key = 'format'",
                         [],
                     );
                 }
@@ -1603,46 +1967,105 @@ mod tests {
         drop(connection);
     }
 
+    fn commit_fixture_rows(store: &mut Store, rows: usize) {
+        if rows == 0 {
+            return;
+        }
+        let observations = (0..rows)
+            .map(|index| StoredObservation {
+                event_id: format!("event-{index:03}"),
+                revision: 0,
+                identity: ObservationIdentity {
+                    scope: StoredScope::Session,
+                    session_id: Some("session".into()),
+                    worker_id: None,
+                    turn_id: None,
+                    operation_id: None,
+                },
+                observed_at_unix_ns: index as u64 + 1,
+                kind: ObservationKind::Activity {
+                    category: format!("fixture-row-{index:03}"),
+                },
+            })
+            .collect::<Vec<_>>();
+        let batch =
+            ObservationBatch::new_deterministic("harness.fixture", None, "cursor-1", observations)
+                .unwrap();
+        store.commit_batch(&batch).unwrap();
+    }
+
+    fn create_named_database(
+        scratch: &Scratch,
+        name: &str,
+        keep_bytes: usize,
+        free_bytes: usize,
+        rows: usize,
+    ) -> PathBuf {
+        let db = scratch.root.join(name);
+        {
+            let mut store = Store::open_collector(&db).unwrap();
+            commit_fixture_rows(&mut store, rows);
+        }
+        if keep_bytes > 0 || free_bytes > 0 {
+            add_padding(&db, keep_bytes, free_bytes);
+        }
+        db
+    }
+
     fn create_database(
         scratch: &Scratch,
         keep_bytes: usize,
         free_bytes: usize,
         rows: usize,
     ) -> PathBuf {
+        create_named_database(scratch, "history.sqlite", keep_bytes, free_bytes, rows)
+    }
+
+    fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {
+        let mut raw = db.as_os_str().to_os_string();
+        raw.push(suffix);
+        PathBuf::from(raw)
+    }
+
+    fn write_private(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn set_private_mode(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn create_wal_shm_fixture(scratch: &Scratch) -> PathBuf {
+        let source_dir = scratch.root.join("wal-shm-source");
+        fs::create_dir(&source_dir).unwrap();
+        let source_db = source_dir.join("history.sqlite");
+        let mut writer = Store::open_collector(&source_db).unwrap();
+        commit_fixture_rows(&mut writer, 4);
+        let source_wal = sidecar_path(&source_db, "-wal");
+        let source_shm = sidecar_path(&source_db, "-shm");
+        assert!(
+            fs::metadata(&source_wal).unwrap().len() > 0,
+            "source fixture must have uncheckpointed WAL frames"
+        );
+        assert!(
+            fs::metadata(&source_shm).unwrap().len() > 0,
+            "source fixture must have WAL shared memory"
+        );
         let db = scratch.root.join("history.sqlite");
-        {
-            let mut store = Store::open_collector(&db).unwrap();
-            if rows > 0 {
-                let observations = (0..rows)
-                    .map(|index| StoredObservation {
-                        event_id: format!("event-{index:03}"),
-                        revision: 0,
-                        identity: ObservationIdentity {
-                            scope: StoredScope::Session,
-                            session_id: Some("session".into()),
-                            worker_id: None,
-                            turn_id: None,
-                            operation_id: None,
-                        },
-                        observed_at_unix_ns: index as u64 + 1,
-                        kind: ObservationKind::Activity {
-                            category: format!("fixture-row-{index:03}"),
-                        },
-                    })
-                    .collect::<Vec<_>>();
-                let batch = ObservationBatch::new_deterministic(
-                    "harness.fixture",
-                    None,
-                    "cursor-1",
-                    observations,
-                )
-                .unwrap();
-                store.commit_batch(&batch).unwrap();
-            }
+        let wal = sidecar_path(&db, "-wal");
+        let shm = sidecar_path(&db, "-shm");
+        fs::copy(&source_db, &db).unwrap();
+        fs::copy(&source_wal, &wal).unwrap();
+        fs::copy(&source_shm, &shm).unwrap();
+        drop(writer);
+        for path in [&db, &wal, &shm] {
+            set_private_mode(path);
         }
-        if keep_bytes > 0 || free_bytes > 0 {
-            add_padding(&db, keep_bytes, free_bytes);
-        }
+        assert!(fs::metadata(&wal).unwrap().len() > 0);
+        assert!(fs::metadata(&shm).unwrap().len() > 0);
         db
     }
 
@@ -1752,6 +2175,8 @@ mod tests {
         assert_eq!(report.logical_equivalence_verified, Some(true));
         assert!(report.before.as_ref().unwrap().main_bytes > 0);
         assert!(report.after.is_some());
+        assert!(report.after_projected);
+        assert_eq!(report.projection_note, Some(DRY_RUN_PROJECTION_NOTE));
         assert_eq!(
             directory_snapshot(&scratch.root),
             before,
@@ -1782,6 +2207,8 @@ mod tests {
             actual.reason.as_deref().unwrap_or("missing reason")
         );
         assert!(!actual.dry_run);
+        assert!(!actual.after_projected);
+        assert!(actual.projection_note.is_none());
         let after = actual.after.as_ref().unwrap();
         assert!(after.total_bytes < actual.before.as_ref().unwrap().total_bytes);
         assert_eq!(entry_mode(&fs::metadata(&db).unwrap()), 0o600);
@@ -1862,6 +2289,14 @@ mod tests {
         assert_eq!(directory_snapshot(&scratch.root), before);
         assert_no_staging(&scratch.root);
         open_consistent(&db, &digest);
+
+        // Dry-run checks free space on its temporary staging filesystem and
+        // also fails before creating caller state when that space is low.
+        let dry = compact_database(&db, true);
+        assert_eq!(dry.status, CompactionStatus::Error);
+        assert!(dry.reason.as_deref().unwrap_or("").contains("free space"));
+        assert_eq!(directory_snapshot(&scratch.root), before);
+        assert_no_staging(&scratch.root);
         drop(guard);
 
         // Positive control: available space allows a full compaction.
@@ -1905,6 +2340,24 @@ mod tests {
             assert!(
                 reason.contains("logical equivalence"),
                 "unexpected divergence reason: {reason}"
+            );
+            assert_eq!(fs::read(&db).unwrap(), main_before);
+            assert_no_staging(&scratch.root);
+            open_consistent(&db, &digest);
+        }
+
+        // Implicit rowid divergence in a rowid table must also be refused.
+        {
+            let _fault = install_fault(
+                FaultPoint::AfterCandidateBuilt,
+                FaultAction::DivergeRowidCandidate,
+            );
+            let report = compact_database(&db, false);
+            assert_eq!(report.status, CompactionStatus::Error);
+            let reason = report.reason.as_deref().unwrap_or("");
+            assert!(
+                reason.contains("logical equivalence"),
+                "unexpected rowid divergence reason: {reason}"
             );
             assert_eq!(fs::read(&db).unwrap(), main_before);
             assert_no_staging(&scratch.root);
@@ -2013,11 +2466,9 @@ mod tests {
             let scratch = Scratch::new(&format!("interrupt-{point:?}"));
             let db = create_database(&scratch, 2 * 1024 * 1024, 512 * 1024, 4);
             let digest = database_digest(&db);
-            let stale = scratch.root.join(".agenturm-compact-stale");
-            fs::create_dir(&stale).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&stale, fs::Permissions::from_mode(0o700)).unwrap();
-            fs::write(stale.join("leftover"), b"stale staging").unwrap();
+            let stale =
+                super::platform::test_create_stale_staging(&db, &scratch.root, b"stale staging");
+            assert!(stale.is_dir());
             {
                 let _fault = install_fault(point, FaultAction::Fail);
                 let report = compact_database(&db, false);
@@ -2059,5 +2510,233 @@ mod tests {
             assert_no_staging(&scratch.root);
             open_consistent(&db, &digest);
         }
+    }
+
+    #[test]
+    fn v2_b06_staging() {
+        let scratch = Scratch::new("staging");
+        let db = create_named_database(&scratch, "history-a.sqlite", 0, 512 * 1024, 4);
+        let other_db = create_named_database(&scratch, "history-b.sqlite", 0, 256 * 1024, 2);
+        let digest = database_digest(&db);
+
+        let unrelated = scratch.root.join(".agenturm-compact-user-notes");
+        fs::create_dir(&unrelated).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(unrelated.join("note.txt"), b"user note").unwrap();
+
+        let other_staging = super::platform::test_create_stale_staging(
+            &other_db,
+            &scratch.root,
+            b"other-database-staging",
+        );
+        let other_before = directory_snapshot(&other_staging);
+
+        let own_stale = super::platform::test_create_stale_staging(
+            &db,
+            &scratch.root,
+            &vec![b'x'; 4 * 1024 * 1024],
+        );
+        let own_name = own_stale
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let own_prefix = own_name.rsplitn(4, '-').nth(3).unwrap();
+        let unmarked = scratch.root.join(format!("{own_prefix}-unmarked"));
+        fs::create_dir(&unmarked).unwrap();
+        fs::set_permissions(&unmarked, fs::Permissions::from_mode(0o700)).unwrap();
+        write_private(&unmarked.join("note.txt"), b"unmarked tracking bytes");
+        let caller_before = directory_snapshot(&scratch.root);
+        let dry = compact_database(&db, true);
+        assert_eq!(
+            dry.status,
+            CompactionStatus::Ok,
+            "{}",
+            dry.reason.as_deref().unwrap_or("missing reason")
+        );
+        assert!(dry.after_projected);
+        assert!(own_stale.is_dir());
+        assert!(unmarked.is_dir());
+        assert_eq!(directory_snapshot(&scratch.root), caller_before);
+
+        // The own stale staging bytes are accounted as reclaimable during
+        // preflight, removed before the final under-lock space check, and
+        // never cause unrelated or other-database staging to be removed.
+        let guard = set_space_override(Some(1));
+        let report = compact_database(&db, false);
+        assert_eq!(report.status, CompactionStatus::Error);
+        let reason = report.reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains("free space"),
+            "unexpected staging space reason: {reason}"
+        );
+        assert!(
+            !own_stale.exists(),
+            "own marked stale staging was not cleaned"
+        );
+        assert!(
+            unmarked.join("note.txt").is_file(),
+            "unmarked same-prefix directory was removed"
+        );
+        assert_eq!(
+            fs::read(unmarked.join("note.txt")).unwrap(),
+            b"unmarked tracking bytes"
+        );
+        assert!(unrelated.join("note.txt").is_file());
+        assert_eq!(fs::read(unrelated.join("note.txt")).unwrap(), b"user note");
+        assert_eq!(entry_mode(&fs::metadata(&unrelated).unwrap()), 0o700);
+        assert_eq!(directory_snapshot(&other_staging), other_before);
+        open_consistent(&db, &digest);
+        drop(guard);
+
+        // Positive recovery: a new own stale marker is removed during a
+        // successful retry while unrelated and other-DB staging survive.
+        let own_stale_retry =
+            super::platform::test_create_stale_staging(&db, &scratch.root, b"second stale");
+        let ok = compact_database(&db, false);
+        assert_eq!(
+            ok.status,
+            CompactionStatus::Ok,
+            "{}",
+            ok.reason.as_deref().unwrap_or("missing reason")
+        );
+        assert!(!own_stale_retry.exists());
+        assert!(unmarked.join("note.txt").is_file());
+        assert!(unrelated.join("note.txt").is_file());
+        assert_eq!(fs::read(unrelated.join("note.txt")).unwrap(), b"user note");
+        assert_eq!(directory_snapshot(&other_staging), other_before);
+        let mut prefixed = fs::read_dir(&scratch.root)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".agenturm-compact-"))
+            .collect::<Vec<_>>();
+        prefixed.sort();
+        let mut expected = vec![
+            ".agenturm-compact-user-notes".to_owned(),
+            unmarked.file_name().unwrap().to_string_lossy().into_owned(),
+            other_staging
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        expected.sort();
+        assert_eq!(
+            prefixed, expected,
+            "only unrelated and other-database staging may remain"
+        );
+        open_consistent(&db, &digest);
+    }
+
+    #[test]
+    fn v2_b06_projection() {
+        let scratch = Scratch::new("projection");
+        let db = create_wal_shm_fixture(&scratch);
+        let digest = database_digest(&db);
+        assert!(fs::metadata(sidecar_path(&db, "-wal")).unwrap().len() > 0);
+        assert!(fs::metadata(sidecar_path(&db, "-shm")).unwrap().len() > 0);
+
+        let dry = compact_database(&db, true);
+        assert_eq!(
+            dry.status,
+            CompactionStatus::Ok,
+            "{}",
+            dry.reason.as_deref().unwrap_or("missing reason")
+        );
+        assert!(dry.dry_run);
+        assert!(dry.after_projected);
+        assert_eq!(dry.projection_note, Some(DRY_RUN_PROJECTION_NOTE));
+        let before = dry.before.as_ref().unwrap();
+        let projected = dry.after.as_ref().unwrap();
+        assert!(before.wal_bytes > 0);
+        assert!(before.shm_bytes > 0);
+        assert_eq!(projected.wal_bytes, before.wal_bytes);
+        assert_eq!(projected.shm_bytes, before.shm_bytes);
+        assert_eq!(projected.journal_bytes, before.journal_bytes);
+        assert_eq!(projected.other_sidecar_bytes, before.other_sidecar_bytes);
+        assert!(projected.main_bytes > 0);
+
+        let actual = compact_database(&db, false);
+        assert_eq!(
+            actual.status,
+            CompactionStatus::Ok,
+            "{}",
+            actual.reason.as_deref().unwrap_or("missing reason")
+        );
+        assert!(!actual.dry_run);
+        assert!(!actual.after_projected);
+        assert!(actual.projection_note.is_none());
+        let actual_after = actual.after.as_ref().unwrap();
+        assert_eq!(actual_after.main_bytes, projected.main_bytes);
+        assert!(
+            actual_after.total_bytes <= projected.total_bytes,
+            "dry-run projection overstated reclamation: projected={} actual={}",
+            projected.total_bytes,
+            actual_after.total_bytes
+        );
+        assert!(
+            dry.reclaimed_bytes.unwrap() <= actual.reclaimed_bytes.unwrap(),
+            "dry-run reclaimed bytes exceed actual: {:?} vs {:?}",
+            dry.reclaimed_bytes,
+            actual.reclaimed_bytes
+        );
+        open_consistent(&db, &digest);
+    }
+
+    #[test]
+    fn v2_b06_sidecars() {
+        let scratch = Scratch::new("sidecars");
+        let db = create_database(&scratch, 0, 512 * 1024, 4);
+        let sidecars: [(&str, &[u8]); 5] = [
+            (
+                "history.sqlite.workspace.sqlite",
+                b"workspace-ledger-payload",
+            ),
+            ("history.sqlite.workspace.sqlite-wal", b"workspace-wal"),
+            (
+                "history.sqlite.workspace.sqlite-journal",
+                b"workspace-journal",
+            ),
+            ("history.sqlite.reviews.sqlite", b"review-ledger-payload"),
+            (
+                "history.sqlite.desktop-attention.sqlite",
+                b"desktop-attention-payload",
+            ),
+        ];
+        let mut expected_sidecar_bytes = 0u64;
+        let mut sidecar_states = BTreeMap::new();
+        for (name, bytes) in sidecars {
+            let path = scratch.root.join(name);
+            write_private(&path, bytes);
+            expected_sidecar_bytes += bytes.len() as u64;
+            let metadata = fs::metadata(&path).unwrap();
+            let digest = sha256_file(&path);
+            sidecar_states.insert(path, (entry_mode(&metadata), digest));
+        }
+        let digest = database_digest(&db);
+        let report = compact_database(&db, false);
+        assert_eq!(
+            report.status,
+            CompactionStatus::Ok,
+            "{}",
+            report.reason.as_deref().unwrap_or("missing reason")
+        );
+        let before = report.before.as_ref().unwrap();
+        let after = report.after.as_ref().unwrap();
+        assert_eq!(before.other_sidecar_bytes, expected_sidecar_bytes);
+        assert_eq!(after.other_sidecar_bytes, expected_sidecar_bytes);
+        assert!(after.main_bytes < before.main_bytes);
+        assert!(after.total_bytes < before.total_bytes);
+        for (path, (mode, digest)) in sidecar_states {
+            assert!(path.is_file(), "sidecar disappeared: {}", path.display());
+            let metadata = fs::metadata(&path).unwrap();
+            assert_eq!(entry_mode(&metadata), mode);
+            assert_eq!(entry_mode(&metadata), 0o600);
+            assert_eq!(sha256_file(&path), digest);
+        }
+        assert_no_staging(&scratch.root);
+        open_consistent(&db, &digest);
     }
 }

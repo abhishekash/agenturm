@@ -1,4 +1,4 @@
-//! Read-only storage status and cleanup-preview command handling and rendering.
+//! Storage status, cleanup-preview and offline compaction command handling and rendering.
 
 use agenturm_store::cleanup_preview::{
     CleanupPreviewReport, CleanupPreviewStatus, ProtectionState, inspect_cleanup_preview,
@@ -447,9 +447,14 @@ fn render_compaction_human(report: &CompactionReport) -> String {
         );
     }
     if let Some(after) = &report.after {
+        let label = if report.after_projected {
+            "After (projected)"
+        } else {
+            "After"
+        };
         let _ = writeln!(
             output,
-            "After: main={} bytes · wal={} · shm={} · journal={} · other sidecars={} · total={} bytes",
+            "{label}: main={} bytes · wal={} · shm={} · journal={} · other sidecars={} · total={} bytes",
             after.main_bytes,
             after.wal_bytes,
             after.shm_bytes,
@@ -457,6 +462,9 @@ fn render_compaction_human(report: &CompactionReport) -> String {
             after.other_sidecar_bytes,
             after.total_bytes
         );
+    }
+    if let Some(note) = report.projection_note {
+        let _ = writeln!(output, "Projection: {note}");
     }
     if let Some(reclaimed) = report.reclaimed_bytes {
         let _ = writeln!(output, "Reclaimed: {reclaimed} bytes");

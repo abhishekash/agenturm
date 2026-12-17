@@ -108,6 +108,8 @@ fn compact_cli_contract() {
     assert_eq!(report["owner_only_permissions"], true);
     assert_eq!(report["integrity_verified"], true);
     assert_eq!(report["logical_equivalence_verified"], true);
+    assert_eq!(report["after_projected"], true);
+    assert!(report["projection_note"].is_string());
     assert!(report["before"]["main_bytes"].as_u64().unwrap() > 0);
     assert!(report["after"]["main_bytes"].as_u64().unwrap() > 0);
     assert!(
@@ -123,6 +125,8 @@ fn compact_cli_contract() {
     let dry_text = String::from_utf8(dry_human.stdout).unwrap();
     assert!(dry_text.contains("Agenturm storage compact: ok"));
     assert!(dry_text.contains("Dry run: true"));
+    assert!(dry_text.contains("After (projected):"));
+    assert!(dry_text.contains("Projection:"));
     assert!(dry_text.contains("not secure erasure"));
     assert_eq!(directory_snapshot(&scratch.root), caller_before);
     assert_temp_clean(&scratch);
@@ -162,6 +166,8 @@ fn compact_cli_reclaim() {
     assert_eq!(report["owner_only_permissions"], true);
     assert_eq!(report["integrity_verified"], true);
     assert_eq!(report["logical_equivalence_verified"], true);
+    assert_eq!(report["after_projected"], false);
+    assert!(report["projection_note"].is_null());
     assert_eq!(report["before"]["main_bytes"], before_main);
 
     let after_main = fs::metadata(&db).unwrap().len();
