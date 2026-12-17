@@ -1,3 +1,8 @@
+use agenturm_kernel::work_summary::{
+    ActionResult, ActionSummary, CheckResult, CoverageReason, CoverageState, OutcomeState,
+    OutcomeSummary, ReportedChangesSummary, SummaryValue, VerificationStatus, VerificationSummary,
+    WorkSummary,
+};
 use agenturm_kernel::{
     ExtensionId, MetricRow, Observation, ObservationKind, ObservationScope, PaneModel,
     RelationshipKind, Snapshot, SpanTokenUsage, TraceProgress, TraceSpan, format_credits,
@@ -172,9 +177,12 @@ pub(super) fn add_session_panes_for_view(
         .collect();
     evidence.sort_unstable_by_key(|&row| observation_order(row));
 
-    let details = session_details_rows(session, &evidence, snapshot.observations_truncated);
-    let mut overview = session_overview_rows(session, &evidence, snapshot.observations_truncated);
-    overview.extend(declared_worker_rows(&evidence));
+    let work =
+        summary::project_session_summary(session, &evidence, None, snapshot.observations_truncated);
+    let mut details =
+        session_details_rows(session, &evidence, &work, snapshot.observations_truncated);
+    details.extend(declared_worker_rows(&evidence));
+    let overview = session_overview_rows(session, &evidence, &work);
 
     let session_work_log = work_log::project_session(
         &evidence,
@@ -385,61 +393,59 @@ pub(super) fn turn_review_rows(
     (rows, table, targets)
 }
 
-/// Overview leads with recorded work and coverage. Exact identifiers belong to
-/// the Details section; a missing value is labelled as unknown, never invented.
+/// Overview leads with what needs action, recent work, reported edits,
+/// relevant checks and outcome drawn from the shared E01-E04 work summary.
+/// Identity, provenance, clocks and raw diagnostics stay in Details; a missing
+/// value is labelled as unknown, never invented and never an all-clear.
 fn session_overview_rows(
     session: &RecordedSession,
     evidence: &[&Observation],
-    truncated: bool,
+    work: &WorkSummary,
 ) -> Vec<MetricRow> {
     let mut rows = Vec::new();
-    rows.push(metric(
-        "Last recorded update",
-        timestamp_at(session.updated_at_unix_ns),
-    ));
-    let turns = evidence
-        .iter()
-        .filter_map(|row| turn_identity(row))
-        .collect::<BTreeSet<_>>();
-    rows.push(metric("Recorded turns on page", turns.len().to_string()));
-    if let Some(row) = evidence
-        .iter()
-        .rev()
-        .find(|row| turn_identity(row).is_some())
-    {
-        rows.push(metric("Latest turn evidence", timestamp(row)));
+    if let SummaryValue::Known(pending) | SummaryValue::Partial(pending) = &work.pending_request {
+        let mut value = match pending.kind {
+            Some(agenturm_kernel::native_review::NativeRequestKind::Approval) => {
+                "Approval requested".to_owned()
+            }
+            Some(agenturm_kernel::native_review::NativeRequestKind::UserInput) => {
+                "Input requested".to_owned()
+            }
+            None => "Request recorded".to_owned(),
+        };
+        if pending.seen == Some(false) {
+            value.push_str(" · unseen");
+        }
+        rows.push(metric("Needs action", value));
     }
-    if let Some((row, label, value)) = latest_progress(evidence) {
+    if let Some(failure) = overview_failure(work, session, evidence) {
+        rows.push(metric("Failure", failure));
+    }
+    if let Some(action) = work.latest_action.known() {
+        rows.push(metric("Recent work", action_overview(action)));
+    }
+    if let Some(changes) = work.reported_changes.known() {
+        rows.push(metric("Reported edits", reported_changes_overview(changes)));
+    }
+    if let Some(verification) = work.verification.known() {
+        rows.push(metric("Checks", verification_overview(verification)));
+    }
+    if let Some(outcome) = work.outcome.known() {
+        let mut value = outcome_overview(outcome);
+        if work.verification.known().is_none() {
+            value.push_str(" · no recorded check establishes verification");
+        }
+        rows.push(metric("Outcome", value));
+    }
+    if rows.is_empty() {
         rows.push(metric(
-            "Latest attributable progress",
-            format!("{label} · {value} · {}", timestamp(row)),
-        ));
-    } else {
-        rows.push(metric(
-            "Latest attributable progress",
-            "No work record on this page; missing evidence does not establish what the agent did",
+            "Work",
+            "No recorded work on this page · missing evidence does not establish what the agent did",
         ));
     }
-    rows.push(metric("Checks", checks_summary(evidence)));
-    rows.push(metric("File edits", edits_summary(evidence)));
-    rows.push(metric("Failures", failures_summary(evidence)));
-    rows.push(metric("Usage", usage_summary(evidence)));
-    if let Some((_, state, reason)) = evidence.iter().rev().find_map(|row| turn_end(row)) {
-        rows.push(metric("Latest recorded turn end", lifecycle(state, reason)));
-    } else {
-        rows.push(metric(
-            "Latest recorded turn end",
-            "No turn end recorded on this page",
-        ));
+    if let Some(warning) = coverage_warning(work) {
+        rows.push(metric("Coverage", warning));
     }
-    rows.push(metric(
-        "Evidence coverage",
-        if truncated {
-            "Loaded page · earlier observations are available"
-        } else {
-            "Latest loaded page · no earlier observations on this read"
-        },
-    ));
     rows.push(metric(
         "Open",
         "s Work log · Ctrl+R Review · t Traces · u Usage · P Prompts",
@@ -447,24 +453,260 @@ fn session_overview_rows(
     rows
 }
 
-fn latest_progress<'a>(
-    evidence: &[&'a Observation],
-) -> Option<(&'a Observation, &'static str, String)> {
-    evidence.iter().rev().find_map(|row| match &row.kind {
-        ObservationKind::Usage { .. }
-        | ObservationKind::CreditUsage { .. }
-        | ObservationKind::ReportedCost(_)
-        | ObservationKind::SpanTokenUsage(_)
-        | ObservationKind::MetricPoint(_)
-        | ObservationKind::MetricDescriptor(_)
-        | ObservationKind::HostSample(_)
-        | ObservationKind::InternalReview(_)
-        | ObservationKind::PermissionDecision(_) => None,
-        kind => {
-            let (label, value) = describe_observation(kind);
-            Some((*row, label, value))
+fn overview_failure(
+    work: &WorkSummary,
+    session: &RecordedSession,
+    evidence: &[&Observation],
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(outcome) = work.outcome.known()
+        && matches!(
+            outcome.state,
+            OutcomeState::Failed | OutcomeState::Interrupted
+        )
+    {
+        let state = match outcome.state {
+            OutcomeState::Failed => "failed",
+            OutcomeState::Interrupted => "interrupted",
+            _ => unreachable!(),
+        };
+        let mut value = format!("Agent turn {state}");
+        if let Some(reason) = outcome.reason_code.as_deref() {
+            let detail = failure_reason_detail(state, reason);
+            if !detail.is_empty() {
+                value.push_str(" · ");
+                value.push_str(&detail);
+            }
         }
-    })
+        parts.push(value);
+    }
+    if let Some(verification) = work.verification.known()
+        && verification.status == VerificationStatus::Failed
+    {
+        let failed = latest_check_categories(verification, |result| result == CheckResult::Failed);
+        if failed.is_empty() {
+            parts.push("Verification failed".into());
+        } else {
+            parts.push(format!("Check failed · {}", failed.join(", ")));
+        }
+    }
+    if parts.is_empty()
+        && let Some(diagnostic) = evidence.iter().rev().find(|row| {
+            matches!(
+                &row.kind,
+                ObservationKind::Diagnostic { severity, .. } if severity == "error"
+            )
+        })
+        && let ObservationKind::Diagnostic { code, .. } = &diagnostic.kind
+    {
+        parts.push(format!("Diagnostic error · {code}"));
+    }
+    if parts.is_empty()
+        && let Some(state) = session.state.as_deref()
+        && matches!(state, "failed" | "interrupted")
+    {
+        let mut value = format!("Recorded session {state}");
+        if let Some(reason) = session.reason.as_deref() {
+            let detail = failure_reason_detail(state, reason);
+            if !detail.is_empty() {
+                value.push_str(" · ");
+                value.push_str(&detail);
+            }
+        }
+        parts.push(value);
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn failure_reason_detail(state: &str, reason: &str) -> String {
+    let rendered = lifecycle(state, Some(reason));
+    let prefix = format!("{state} · ");
+    rendered
+        .strip_prefix(&prefix)
+        .unwrap_or(&rendered)
+        .to_owned()
+}
+
+fn latest_check_categories(
+    verification: &VerificationSummary,
+    matches_result: impl Fn(CheckResult) -> bool,
+) -> Vec<String> {
+    let mut latest: BTreeMap<&str, CheckResult> = BTreeMap::new();
+    for check in &verification.checks {
+        latest.insert(check.category.as_str(), check.result);
+    }
+    latest
+        .into_iter()
+        .filter(|(_, result)| matches_result(*result))
+        .map(|(category, _)| category.to_owned())
+        .collect()
+}
+
+fn action_overview(action: &ActionSummary) -> String {
+    let result = match action.result {
+        ActionResult::Started => Some("started"),
+        ActionResult::Succeeded => Some("succeeded"),
+        ActionResult::Passed => Some("passed"),
+        ActionResult::Failed => Some("failed"),
+        ActionResult::Interrupted => Some("interrupted"),
+        ActionResult::Completed => Some("completed"),
+        ActionResult::Denied => Some("denied"),
+        ActionResult::Recorded => None,
+        ActionResult::Unknown => Some("result unknown"),
+    };
+    match result {
+        Some(result) if !action.label.to_ascii_lowercase().contains(result) => {
+            format!("{} · {result}", action.label)
+        }
+        _ => action.label.clone(),
+    }
+}
+
+fn summary_count(value: &SummaryValue<u64>) -> String {
+    match value {
+        SummaryValue::Known(value) => value.to_string(),
+        SummaryValue::Partial(value) => format!("at least {value}"),
+        SummaryValue::Unknown
+        | SummaryValue::Absent
+        | SummaryValue::Withheld
+        | SummaryValue::NotApplicable => "unknown".to_owned(),
+    }
+}
+
+fn summary_count_present(value: &SummaryValue<u64>) -> bool {
+    matches!(value, SummaryValue::Known(_) | SummaryValue::Partial(_))
+}
+
+fn reported_changes_overview(changes: &ReportedChangesSummary) -> String {
+    let mut parts = Vec::new();
+    let has_edit_fields = [
+        &changes.added,
+        &changes.updated,
+        &changes.deleted,
+        &changes.moved,
+    ]
+    .into_iter()
+    .any(summary_count_present);
+    if has_edit_fields {
+        parts.push(format!(
+            "reported edit · added {} · updated {} · deleted {} · moved {}",
+            summary_count(&changes.added),
+            summary_count(&changes.updated),
+            summary_count(&changes.deleted),
+            summary_count(&changes.moved),
+        ));
+    }
+    if summary_count_present(&changes.reported_targets) {
+        let targets = summary_count(&changes.reported_targets);
+        let singular = matches!(
+            &changes.reported_targets,
+            SummaryValue::Known(1) | SummaryValue::Partial(1)
+        );
+        let suffix = if singular { "" } else { "s" };
+        parts.push(format!("{targets} reported target{suffix}"));
+    }
+    if parts.is_empty() && !changes.records.is_empty() {
+        parts.push("file operation reported · target and edit details unknown".into());
+    }
+    if parts.is_empty() {
+        return "file changes reported · details unknown".into();
+    }
+    parts.push("not verified writes".into());
+    parts.join(" · ")
+}
+
+fn verification_overview(verification: &VerificationSummary) -> String {
+    match verification.status {
+        VerificationStatus::Failed => {
+            let failed =
+                latest_check_categories(verification, |result| result == CheckResult::Failed);
+            if failed.is_empty() {
+                "Failed · verification failed".into()
+            } else {
+                format!("Failed · {}", failed.join(", "))
+            }
+        }
+        VerificationStatus::Stale => {
+            let passed =
+                latest_check_categories(verification, |result| result == CheckResult::Passed);
+            if passed.is_empty() {
+                "Stale · a later reported change follows the check; not current verification".into()
+            } else {
+                format!(
+                    "Stale · {} check precedes a later reported change; not current verification",
+                    passed.join(", ")
+                )
+            }
+        }
+        VerificationStatus::Unknown => "Unknown · check result or ordering not established".into(),
+        VerificationStatus::Passed => {
+            let passed =
+                latest_check_categories(verification, |result| result == CheckResult::Passed);
+            let mut value = if passed.is_empty() {
+                "Passed".into()
+            } else {
+                format!("Passed · {}", passed.join(", "))
+            };
+            if let SummaryValue::Known(failed) | SummaryValue::Partial(failed) =
+                &verification.failed_checks
+                && *failed > 0
+            {
+                value.push_str(" · earlier failure recorded");
+            }
+            value
+        }
+    }
+}
+
+fn outcome_overview(outcome: &OutcomeSummary) -> String {
+    let mut value = match outcome.state {
+        OutcomeState::Running => "Agent running",
+        OutcomeState::Completed => "Agent completed",
+        OutcomeState::Failed => "Agent failed",
+        OutcomeState::Interrupted => "Agent interrupted",
+        OutcomeState::Paused => "Agent paused",
+        OutcomeState::Unknown => "Agent outcome unknown",
+    }
+    .to_owned();
+    if let Some(reason) = outcome.reason_code.as_deref() {
+        value.push_str(" · ");
+        value.push_str(reason);
+    }
+    value
+}
+
+fn coverage_warning(work: &WorkSummary) -> Option<String> {
+    let coverage = &work.evidence_coverage;
+    match coverage.state {
+        CoverageState::Complete | CoverageState::NotApplicable => None,
+        CoverageState::Unknown => {
+            Some("Unknown · evidence coverage could not be established".into())
+        }
+        CoverageState::Withheld => Some("Withheld · evidence is not disclosed here".into()),
+        CoverageState::Partial => {
+            let mut reasons = Vec::new();
+            for reason in &coverage.reasons {
+                match reason {
+                    CoverageReason::EarlierObservationsOmitted => {
+                        reasons.push("earlier observations omitted");
+                    }
+                    CoverageReason::CollectionLimitReached => {
+                        reasons.push("retained records are incomplete");
+                    }
+                    CoverageReason::PendingStatusUnknown => {
+                        reasons.push("pending request status unknown");
+                    }
+                }
+            }
+            if reasons.is_empty() {
+                reasons.push("retained evidence is incomplete");
+            }
+            Some(format!(
+                "Partial · {} · unrecorded work is unknown",
+                reasons.join("; ")
+            ))
+        }
+    }
 }
 
 fn checks_summary(evidence: &[&Observation]) -> String {
@@ -646,11 +888,13 @@ fn usage_summary(evidence: &[&Observation]) -> String {
     value
 }
 
-/// Details keeps exact identity, provenance, collection status and coverage
-/// separate from the Overview summary. Unknown values are named explicitly.
+/// Details keeps exact identity, provenance, collection status, lifecycle
+/// clocks and technical counts separate from the Overview summary. Unknown
+/// values are named explicitly.
 fn session_details_rows(
     session: &RecordedSession,
     evidence: &[&Observation],
+    work: &WorkSummary,
     truncated: bool,
 ) -> Vec<MetricRow> {
     let mut rows = vec![
@@ -746,6 +990,15 @@ fn session_details_rows(
         rows.push(metric("Latest observation", "No observation on this page"));
     }
     rows.push(metric(
+        "Latest turn evidence",
+        latest_turn_clock(work, evidence),
+    ));
+    rows.push(metric("Latest action evidence", latest_action_clock(work)));
+    rows.push(metric(
+        "Recorded turns on page",
+        recorded_turns_text(work, evidence),
+    ));
+    rows.push(metric(
         "Review evidence",
         format!(
             "sequence {} · {} retained observations",
@@ -798,16 +1051,60 @@ fn session_details_rows(
         "Capture policy",
         "Not reported in this roster projection · content actions still require a current grant",
     ));
+    rows.push(metric("Checks", checks_summary(evidence)));
+    rows.push(metric("File edits", edits_summary(evidence)));
     rows.push(metric("Usage coverage", usage_summary(evidence)));
-    let failures = failure_count(evidence);
-    rows.push(metric(
-        "Diagnostics",
-        format!(
-            "{failures} recorded failure signal{} on this page · open Findings or Work log for exact evidence",
-            if failures == 1 { "" } else { "s" }
-        ),
-    ));
+    rows.push(metric("Diagnostics", failures_summary(evidence)));
     rows
+}
+
+fn latest_turn_clock(work: &WorkSummary, evidence: &[&Observation]) -> String {
+    if let Some(fact) = work
+        .turn_worker
+        .known()
+        .and_then(|turn| turn.latest_evidence.known())
+    {
+        return fact
+            .observed_at_unix_ns
+            .map(timestamp_at)
+            .unwrap_or_else(|| "Time unavailable".into());
+    }
+    if let Some(row) = evidence
+        .iter()
+        .rev()
+        .find(|row| turn_identity(row).is_some())
+    {
+        return timestamp(row);
+    }
+    "No turn evidence on this page".into()
+}
+
+fn latest_action_clock(work: &WorkSummary) -> String {
+    let Some(action) = work.latest_action.known() else {
+        return "No recorded work on this page".into();
+    };
+    let time = action
+        .fact
+        .observed_at_unix_ns
+        .map(timestamp_at)
+        .unwrap_or_else(|| "Time unavailable".into());
+    format!("{} · {time}", action_overview(action))
+}
+
+fn recorded_turns_text(work: &WorkSummary, evidence: &[&Observation]) -> String {
+    if let Some(turn) = work.turn_worker.known() {
+        match &turn.recorded_turns {
+            SummaryValue::Known(count) => return count.to_string(),
+            SummaryValue::Partial(count) => return format!("at least {count} (partial)"),
+            _ => {}
+        }
+    }
+    evidence
+        .iter()
+        .filter_map(|row| turn_identity(row))
+        .collect::<BTreeSet<_>>()
+        .len()
+        .to_string()
 }
 
 fn declared_worker_rows(evidence: &[&Observation]) -> Vec<MetricRow> {
@@ -1959,12 +2256,13 @@ mod tests {
             &recorded_session(source.as_str(), "session-a"),
         );
         let overview = &snapshot.panes[&panes.overview].rows;
-        assert!(overview.contains(&metric("Declared child workers on page", "2")));
         assert!(overview.contains(&metric(
-            "Evidence coverage",
-            "Loaded page · earlier observations are available"
+            "Coverage",
+            "Partial · earlier observations omitted · unrecorded work is unknown"
         )));
-        let links = overview
+        let details = &snapshot.panes[&panes.details].rows;
+        assert!(details.contains(&metric("Declared child workers on page", "2")));
+        let links = details
             .iter()
             .filter(|row| row.label == "Declared child worker")
             .map(|row| row.value.as_str())
@@ -2101,7 +2399,7 @@ mod tests {
             snapshot.panes[&panes.overview]
                 .rows
                 .iter()
-                .any(|r| r.label == "File edits" && r.value.contains("2 reported target"))
+                .any(|r| r.label == "Reported edits" && r.value.contains("2 reported targets"))
         );
         let steps = &panes.tables[&panes.tools][0].activity;
         assert_eq!(steps.len(), 1);
@@ -2230,13 +2528,9 @@ mod tests {
                 assert!(!row.value.contains(key));
             }
         }
-        assert!(
-            pane(&snapshot, "overview")
-                .rows
-                .iter()
-                .any(|row| row.label == "Evidence coverage"
-                    && row.value.contains("earlier observations are available"))
-        );
+        assert!(pane(&snapshot, "overview").rows.iter().any(
+            |row| row.label == "Coverage" && row.value.contains("earlier observations omitted")
+        ));
     }
 
     #[test]
@@ -2296,9 +2590,19 @@ mod tests {
         assert!(
             overview
                 .iter()
-                .any(|row| row.label == "Latest attributable progress")
+                .any(|row| row.label == "Work"
+                    && row.value.contains("No recorded work on this page"))
         );
-        assert!(overview.iter().any(|row| row.label == "Usage"));
+        assert!(
+            overview
+                .iter()
+                .any(|row| row.label == "Open" && row.value.contains("Prompts"))
+        );
+        assert!(
+            !overview
+                .iter()
+                .any(|row| row.label == "Latest attributable progress" || row.label == "Usage")
+        );
         assert_eq!(pane(&empty, "details").rows[1].value, "session-a");
         assert!(
             pane(&empty, "activity").rows[0]
@@ -2554,6 +2858,9 @@ mod tests {
             observations_truncated: true,
             ..Snapshot::default()
         };
+        for row in &mut snapshot.observations {
+            row.identity.worker_id = Some("worker-1".into());
+        }
         let panes = add_session_panes(&mut snapshot, &session);
 
         let overview = &snapshot.panes[&panes.overview].rows;
@@ -2564,15 +2871,32 @@ mod tests {
                 .map(|row| row.value.as_str())
                 .unwrap_or("")
         };
-        assert!(value("Recorded turns on page").starts_with('1'));
-        assert!(value("Latest attributable progress").contains("Lifecycle"));
-        assert!(value("Checks").contains("2 checks · 1 failed"));
-        assert!(value("File edits").contains("+2 ~1 -0 moved 0"));
-        assert!(value("Failures").starts_with("3 recorded failure signals"));
-        assert!(value("Usage").contains("total 30"));
-        assert!(value("Usage").contains("cache read unreported"));
-        assert!(value("Usage").contains("unreported fields stay unknown"));
-        assert!(value("Evidence coverage").contains("earlier observations are available"));
+        assert!(value("Failure").contains("Agent turn failed"));
+        assert!(value("Failure").contains("tool_error"));
+        assert!(value("Failure").contains("Check failed"));
+        assert_eq!(value("Recent work"), "Turn failed");
+        assert!(value("Reported edits").contains("reported edit"));
+        assert!(value("Reported edits").contains("at least 2"));
+        assert!(value("Reported edits").contains("not verified writes"));
+        assert_eq!(value("Checks"), "Failed · other");
+        assert_eq!(value("Outcome"), "Agent failed · tool_error");
+        assert_eq!(
+            value("Coverage"),
+            "Partial · earlier observations omitted · unrecorded work is unknown"
+        );
+        for technical in [
+            "Recorded turns on page",
+            "Latest attributable progress",
+            "File edits",
+            "Failures",
+            "Usage",
+            "Evidence coverage",
+        ] {
+            assert!(
+                value(technical).is_empty(),
+                "{technical} belongs to Details"
+            );
+        }
         assert!(value("Open").contains("Prompts"));
 
         let details = &snapshot.panes[&panes.details].rows;
@@ -2600,5 +2924,18 @@ mod tests {
         assert!(details_value("Capture policy").contains("require a current grant"));
         assert!(details_value("Diagnostics").starts_with("3 recorded failure signals"));
         assert!(!details_value("Last recorded update").is_empty());
+        assert!(!details_value("Latest observation").is_empty());
+        assert!(!details_value("Latest turn evidence").is_empty());
+        assert!(!details_value("Latest action evidence").is_empty());
+        assert!(details_value("Recorded turns on page").contains('1'));
+        assert!(details_value("Checks").contains("2 checks · 1 failed"));
+        assert!(details_value("Checks").contains("cargo clippy failed"));
+        assert!(details_value("File edits").contains("+2 ~1 -0 moved 0"));
+        assert!(details_value("Usage coverage").contains("total 30"));
+        assert!(details_value("Usage coverage").contains("cache read unreported"));
+        assert!(details_value("Usage coverage").contains("unreported fields stay unknown"));
     }
 }
+
+#[cfg(test)]
+mod v2_g04_tests;
