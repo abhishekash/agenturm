@@ -31,11 +31,12 @@ jobs:
           set -uo pipefail
           mkdir -p "$RUNNER_TEMP/d035"
           run_one() {
-            local name="$1"
-            shift
+            local name="$1"; shift
+            rm -f /tmp/d035-force-cache /tmp/d035-force-store /tmp/d035-force-promptwait
+            for flag in "$@"; do touch "$flag"; done
             rm -f /tmp/d035-reader-debug.log
             rm -rf "$RUNNER_TEMP/d035/work-$name"
-            env "$@" "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py \
+            "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py \
               --binary-dir "$RUNNER_TEMP/d035-target/release" \
               --work-dir "$RUNNER_TEMP/d035/work-$name" \
               --report "$RUNNER_TEMP/d035/report-$name.json" \
@@ -48,8 +49,9 @@ jobs:
             cat "$RUNNER_TEMP/d035/run-$name.log"
           }
           run_one default
-          run_one cache AGENTURM_D035_CACHE_CONFIG=1
-          run_one cachewait AGENTURM_D035_CACHE_CONFIG=1 AGENTURM_D035_PROMPT_WAIT=1
+          run_one cache /tmp/d035-force-cache
+          run_one cachestore /tmp/d035-force-cache /tmp/d035-force-store
+          run_one cachestorewait /tmp/d035-force-cache /tmp/d035-force-store /tmp/d035-force-promptwait
       - name: Upload diagnostic
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -58,12 +60,15 @@ jobs:
           path: |
             ${{ runner.temp }}/d035/report-default.json
             ${{ runner.temp }}/d035/report-cache.json
-            ${{ runner.temp }}/d035/report-cachewait.json
+            ${{ runner.temp }}/d035/report-cachestore.json
+            ${{ runner.temp }}/d035/report-cachestorewait.json
             ${{ runner.temp }}/d035/run-default.log
             ${{ runner.temp }}/d035/run-cache.log
-            ${{ runner.temp }}/d035/run-cachewait.log
+            ${{ runner.temp }}/d035/run-cachestore.log
+            ${{ runner.temp }}/d035/run-cachestorewait.log
             ${{ runner.temp }}/d035/debug-default.log
             ${{ runner.temp }}/d035/debug-cache.log
-            ${{ runner.temp }}/d035/debug-cachewait.log
+            ${{ runner.temp }}/d035/debug-cachestore.log
+            ${{ runner.temp }}/d035/debug-cachestorewait.log
           if-no-files-found: warn
           compression-level: 0

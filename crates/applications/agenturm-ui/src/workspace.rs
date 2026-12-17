@@ -6060,7 +6060,7 @@ fn run_workspace_internal(
                 // A completed loader request cannot wake crossterm. Check soon
                 // after dispatch, then back off while a slow read is running.
                 let fast_poll = std::env::var_os("AGENTURM_D035_FAST_POLL").is_some();
-                let prompt_wait = std::env::var_os("AGENTURM_D035_PROMPT_WAIT").is_some();
+                let prompt_wait = std::path::Path::new("/tmp/d035-force-promptwait").exists();
                 let active_poll = if fast_poll {
                     Duration::from_millis(1)
                 } else {

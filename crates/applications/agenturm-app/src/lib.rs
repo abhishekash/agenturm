@@ -4904,7 +4904,7 @@ pub(crate) fn d035_cached_content_source(
     type Cached = Arc<ValidatedCollectionConfig>;
     static CACHE: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, Cached>>> =
         OnceLock::new();
-    if std::env::var_os("AGENTURM_D035_CACHE_CONFIG").is_none() {
+    if !std::path::Path::new("/tmp/d035-force-cache").exists() {
         return load_collection_config_mode(path, false)?.content_source(id);
     }
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));

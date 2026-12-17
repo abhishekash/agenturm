@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(super) struct CockpitStartup {
     pub(super) db: PathBuf,
     live: Option<Arc<LiveStartup>>,
+    d035_prompt_store: Mutex<Option<Store>>,
 }
 
 struct LiveStartup {
@@ -127,9 +128,25 @@ impl CockpitStartup {
                 .map_err(|_| "Embedded collector is busy or stopped")?;
             return result.recv().map_err(|_| "Embedded collector stopped")?;
         }
+        let reuse_store = std::path::Path::new("/tmp/d035-force-store").exists()
+            && matches!(
+                command,
+                WorkCommand::Prompts(_)
+                    | WorkCommand::PromptPage { .. }
+                    | WorkCommand::RevealPrompt(..)
+            );
+        let mut d035_guard = reuse_store
+            .then(|| self.d035_prompt_store.lock().ok())
+            .flatten();
+        if let Some(slot) = d035_guard.as_deref_mut()
+            && slot.is_none()
+        {
+            *slot = Store::open_read_only(&self.db).ok();
+        }
+        let reused = d035_guard.as_deref().and_then(Option::as_ref);
         super::cockpit_workflows::execute_prompt_with_config(
             &self.db,
-            None,
+            reused,
             command,
             self.live
                 .as_deref()
@@ -168,6 +185,7 @@ pub(super) fn prepare_cockpit_store(db: Option<&Path>) -> Result<CockpitStartup,
         return Ok(CockpitStartup {
             db: db.to_owned(),
             live: None,
+            d035_prompt_store: Mutex::new(None),
         });
     }
     let state_home = env::var_os("XDG_STATE_HOME");
@@ -197,6 +215,7 @@ fn prepare_live_store(
     let startup = CockpitStartup {
         db: db.clone(),
         live: Some(Arc::clone(&live)),
+        d035_prompt_store: Mutex::new(None),
     };
     let worker_live = Arc::clone(&live);
     thread::Builder::new()
