@@ -1694,10 +1694,15 @@ fn command_center_navigation_is_one_row_and_preserves_task_screen_budget() {
         assert!(
             navigation.contains("1 Agents")
                 && navigation.contains("2 Work log")
-                && navigation.contains("3 MCP"),
+                && navigation.contains("I Inspect"),
             "primary navigation remains discoverable at {width}×{height}: {navigation}"
         );
-        assert!(navigation.contains("7 Find"), "{navigation}");
+        for secondary in ["3 MCP", "4 Traces", "5 Host", "6 Metrics", "7 Find"] {
+            assert!(
+                !navigation.contains(secondary),
+                "secondary destination {secondary} stays behind Inspect at {width}×{height}: {navigation}"
+            );
+        }
         assert!(
             !navigation.contains("╭") && !navigation.contains("╰"),
             "navigation is a single flat row, not a nested panel"

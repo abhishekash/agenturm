@@ -38,6 +38,8 @@ mod terminal;
 mod terminal_signal;
 #[cfg(test)]
 mod v2_fixture;
+#[cfg(test)]
+mod v2_g02_tests;
 mod view_io;
 
 use command_center::{HomeRow, HomeSections};
@@ -1326,6 +1328,7 @@ struct Workspace {
     initial_sessions_refresh: InitialSessionsRefresh,
     palette: palette::Palette,
     help: help::Help,
+    inspect_picker: navigation::InspectPicker,
     pointer: navigation::Pointer,
     theme_request: bool,
     backfill: Option<BackfillProgress>,
@@ -1372,6 +1375,7 @@ impl Workspace {
             initial_sessions_refresh: InitialSessionsRefresh::default(),
             palette: palette::Palette::default(),
             help: help::Help::default(),
+            inspect_picker: navigation::InspectPicker::default(),
             pointer: navigation::Pointer::default(),
             theme_request: false,
             backfill: None,
@@ -3267,6 +3271,34 @@ impl Workspace {
         quit
     }
 
+    fn open_inspect_picker(&mut self) {
+        if self.prompt.is_none()
+            && !self.help.is_open()
+            && !self.palette.is_open()
+            && !self.inspect_picker.is_open()
+        {
+            self.inspect_picker.open();
+        }
+    }
+
+    fn inspect_picker_key(
+        &mut self,
+        sender: &mpsc::Sender<WorkspaceRequest>,
+        key: event::KeyEvent,
+    ) -> bool {
+        match self.inspect_picker.key(key) {
+            navigation::PickerOutcome::None | navigation::PickerOutcome::Close => false,
+            navigation::PickerOutcome::Help => {
+                self.open_help();
+                false
+            }
+            navigation::PickerOutcome::Open(destination) => {
+                self.switch_view(sender, destination);
+                false
+            }
+        }
+    }
+
     fn dispatch_key(
         &mut self,
         sender: &mpsc::Sender<WorkspaceRequest>,
@@ -3367,6 +3399,9 @@ impl Workspace {
                 palette::Outcome::Run(id) => self.run_action(sender, &id),
             };
         }
+        if self.inspect_picker.is_open() {
+            return self.inspect_picker_key(sender, key);
+        }
         let focus = self.focus();
         let colon_shortcut = key.code == KeyCode::Char(':')
             && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT);
@@ -3383,6 +3418,20 @@ impl Workspace {
         let code = keymap::plain(key).unwrap_or(KeyCode::Null);
         if let Some(quit) = self.permission_key(sender, code) {
             return quit;
+        }
+        if code == KeyCode::Char(keymap::INSPECT_PICKER_KEY)
+            && self.prompt.is_none()
+            && !self.help.is_open()
+            && !self.palette.is_open()
+            && !self.inspect_picker.is_open()
+            && self.investigation.is_none()
+            && self.request_detail.is_none()
+            && !self.work.as_ref().is_some_and(Workbench::editing)
+            && !focus.text_entry()
+            && !focus.chooser()
+        {
+            self.open_inspect_picker();
+            return false;
         }
         if let Some(detail) = self
             .request_detail
@@ -4439,6 +4488,9 @@ impl Workspace {
                 keymap::Focus::Palette
             };
         }
+        if self.inspect_picker.is_open() {
+            return keymap::Focus::InspectPicker;
+        }
         if self.prompt.is_some() {
             return keymap::Focus::PrivatePrompt;
         }
@@ -4661,6 +4713,8 @@ impl Workspace {
                 Some(palette::Kind::Sessions) => "Choose agent session",
                 _ => "Command palette",
             }
+        } else if self.inspect_picker.is_open() {
+            "Inspect destinations"
         } else {
             match context {
                 keymap::Context::CommandCenter => "Command center",
@@ -4807,6 +4861,19 @@ impl Workspace {
             current.extend(work.context_help());
             current.push(
                 "Workflow and saved-task editors keep unsaved drafts while help is open".into(),
+            );
+        }
+        if matches!(
+            context,
+            keymap::Context::CommandCenter | keymap::Context::History | keymap::Context::Workbench
+        ) {
+            current.push(
+                "Primary navigation · 1 Agents · 2 Work log · I Inspect. Inspect opens MCP, Traces, Host, Metrics and Findings in one picker; numeric 1–7 mappings stay available.".into(),
+            );
+        }
+        if self.inspect_picker.is_open() {
+            current.push(
+                "Inspect picker · MCP, Traces, Host, Metrics and Findings · type to filter, Tab / Shift+Tab cycles Search, visible destinations and Back, ↑↓ moves, Enter opens the focused control, Esc or Back returns to the exact origin".into(),
             );
         }
         let priority = match context {
@@ -5295,6 +5362,7 @@ impl Workspace {
             keymap::id::GO_HOME => self.switch_view(sender, Destination::Home),
             keymap::id::GO_AGENTS => self.switch_view(sender, Destination::Agents),
             keymap::id::GO_ACTIVITY => self.switch_view(sender, Destination::Activity),
+            keymap::id::GO_INSPECT => self.open_inspect_picker(),
             keymap::id::GO_MCP => self.switch_view(sender, Destination::Mcp),
             keymap::id::GO_TRACES => self.switch_view(sender, Destination::Traces),
             keymap::id::GO_HOST => self.switch_view(sender, Destination::Host),
@@ -6361,6 +6429,10 @@ fn draw_workspace(frame: &mut Frame, workspace: &mut Workspace) {
         nav.clear_pointer();
     }
     draw_workspace_base(frame, workspace);
+    if workspace.inspect_picker.is_open() {
+        workspace.pointer.clear_frame();
+        workspace.inspect_picker.draw(frame, &mut workspace.pointer);
+    }
     if workspace.help.is_open() || workspace.palette.is_open() {
         workspace.pointer.clear_frame();
     }
@@ -10726,13 +10798,9 @@ mod tests {
         )]));
         let roster = workspace_text(&mut workspace, 120, 32);
         assert!(roster.contains("command center"), "{roster}");
-        assert!(mouse_at(
-            &mut workspace,
-            &sender,
-            &roster,
-            "4 Traces",
-            click
-        ));
+        assert!(mouse_at(&mut workspace, &sender, &roster, "Inspect", click));
+        let picker = workspace_text(&mut workspace, 120, 32);
+        assert!(mouse_at(&mut workspace, &sender, &picker, "Traces", click));
         assert!(matches!(
             receiver.try_recv(),
             Ok(WorkspaceRequest::History {
