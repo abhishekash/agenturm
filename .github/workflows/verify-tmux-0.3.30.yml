@@ -1,0 +1,64 @@
+name: Verify native macOS tmux workflow (short TMPDIR)
+
+on:
+  push:
+    branches: [ci/verify-tmux-0.3.30]
+
+permissions:
+  contents: read
+
+jobs:
+  tmux:
+    name: Native macOS tmux new-window workflow
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_FROM_API: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          [[ $(git diff --name-only 27f4947d5b5657f6ac2f56a458af3896b12b8371 HEAD) == '.github/workflows/verify-tmux-0.3.30.yml' ]]
+          git merge-base --is-ancestor 27f4947d5b5657f6ac2f56a458af3896b12b8371 HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+      - name: Install tmux and build native binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install tmux
+          tmux -V
+          CARGO_BUILD_JOBS=4 cargo build --locked --bin agenturm --bin agenturm-plugin-host --bin agenturm-pi-harness
+      - name: Run native macOS tmux new-window test with short TMPDIR
+        shell: bash
+        env:
+          TMPDIR: /tmp
+        run: |
+          set -euo pipefail
+          export AGENTURM_RUNTIME_PLUGIN_HOST="$PWD/target/debug/agenturm-plugin-host"
+          export AGENTURM_RUNTIME_PI_ADAPTER="$PWD/target/debug/agenturm-pi-harness"
+          log="$RUNNER_TEMP/tmux-native.log"
+          CARGO_BUILD_JOBS=4 cargo test --locked -p agenturm-app --test macos_terminal_workflows \
+            tmux_new_window_opens_exactly_one_named_cockpit_window -- --exact --nocapture > "$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -Eq 'test result: ok\. 1 passed; 0 failed' "$log"
+          ! grep -Fq 'skipping tmux window workflow' "$log"
+      - name: Upload tmux evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-0.3.30-tmux-short-tmpdir
+          path: ${{ runner.temp }}/tmux-native.log
+          if-no-files-found: warn
+          compression-level: 0
