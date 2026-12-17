@@ -25,7 +25,7 @@ const MAX_QUERY_BYTES: usize = 4_096;
 const MAX_TOKEN_BYTES: usize = 4_096;
 const MAX_ID_BYTES: usize = 256;
 const MAX_PAGE: usize = 100;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const COCKPIT_PAGE_LIMIT: usize = 30;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -132,7 +132,6 @@ fn validate_query(kind: EvidenceKind, query: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn pinned_snapshot(
     selected: Option<ReadSnapshot>,
     before: Option<&ObservationPosition>,
@@ -309,24 +308,27 @@ pub fn execute_investigation(
     output: impl Write,
 ) -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    {
-        if let Action::Legacy(options) = &options.action {
-            return crate::remote_history::legacy_investigation::execute(options, output);
-        }
-        linux::execute_local(options, output)
+    if let Action::Legacy(options) = &options.action {
+        return crate::remote_history::legacy_investigation::execute(options, output);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        native::execute_local(options, output)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (options, output);
-        Err("Native source investigations require Linux".into())
+        Err("Native source investigations require Linux or macOS".into())
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) use native::cockpit;
 #[cfg(target_os = "linux")]
-pub(super) use linux::{cockpit, execute_broker};
+pub(super) use native::execute_broker;
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod native {
     pub(crate) mod cockpit;
 
     use super::*;
@@ -335,6 +337,7 @@ mod linux {
         Observation, ObservationKind, ObservationPage, ObservationQuery, ObservationScope,
         ObservationStore,
     };
+    #[cfg(target_os = "linux")]
     use agenturm_storage_service::{
         NativeClientError, NativeStore, PrivateEvidenceFailure, PrivateEvidenceKind,
         PrivateEvidenceSelection,
@@ -351,6 +354,7 @@ mod linux {
 
     enum Authority<'a> {
         Local(&'a Store, &'a SourceResolver<'a>),
+        #[cfg(target_os = "linux")]
         Broker(&'a NativeStore),
     }
 
@@ -365,6 +369,7 @@ mod linux {
         Failed(String),
     }
 
+    #[cfg(target_os = "linux")]
     impl From<NativeClientError> for ProofError {
         fn from(error: NativeClientError) -> Self {
             match error {
@@ -428,6 +433,7 @@ mod linux {
         fn history(&self) -> &dyn ObservationStore {
             match self {
                 Self::Local(store, _) => *store,
+                #[cfg(target_os = "linux")]
                 Self::Broker(store) => *store,
             }
         }
@@ -461,6 +467,7 @@ mod linux {
                         },
                     )
                     .map_err(|_| ProofError::Unavailable)?,
+                    #[cfg(target_os = "linux")]
                     Self::Broker(store) => store
                         .with_verified_prompt_at_snapshot(
                             source,
@@ -485,6 +492,7 @@ mod linux {
                         turn_id: Some(turn),
                         operation_id,
                     };
+                    #[cfg(target_os = "linux")]
                     let private = |kind| PrivateEvidenceSelection {
                         source_id: source.clone(),
                         session_id: session.clone(),
@@ -493,6 +501,7 @@ mod linux {
                         revision,
                         kind,
                     };
+                    #[cfg(target_os = "linux")]
                     let snapshot = position.snapshot_id;
                     match (self, selected.kind) {
                         (Self::Local(store, resolver), EvidenceKind::Path) => {
@@ -528,6 +537,7 @@ mod linux {
                             )
                             .map_err(|_| ProofError::Unavailable)?
                         }
+                        #[cfg(target_os = "linux")]
                         (Self::Broker(store), EvidenceKind::Path) => {
                             let selection = private(PrivateEvidenceKind::CodexEditDetail {
                                 turn_id: turn.into(),
@@ -539,6 +549,7 @@ mod linux {
                                 })
                                 .map_err(Into::into)
                         }
+                        #[cfg(target_os = "linux")]
                         (Self::Broker(store), EvidenceKind::Command) => {
                             let selection = private(if failed {
                                 PrivateEvidenceKind::CodexFailedCommandDetail {
@@ -613,6 +624,7 @@ mod linux {
         hash(("agenturm-investigation-local/1", binding))
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn execute_broker(
         options: &InvestigationOptions,
         store: NativeStore,
@@ -641,6 +653,7 @@ mod linux {
             }
             Action::Search(search) => search_page(search, &authority, history, &mut output),
             Action::Source(reference) => source(reference, &authority, history, &mut output),
+            #[cfg(target_os = "linux")]
             Action::Legacy(_) => Err("Python investigation needs an explicit receiver".into()),
         }
     }
