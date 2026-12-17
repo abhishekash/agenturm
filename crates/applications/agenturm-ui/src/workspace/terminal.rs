@@ -605,7 +605,24 @@ impl<W: Write> Backend for CompactBackend<W> {
     }
 
     fn hide_cursor(&mut self) -> io::Result<()> {
-        self.writer.write_all(b"\x1b[?25l")
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/d035-frame-debug.log")
+        {
+            use std::io::Write as _;
+            let _ = writeln!(f, "DEBUG hide_start");
+        }
+        let result = self.writer.write_all(b"\x1b[?25l");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/d035-frame-debug.log")
+        {
+            use std::io::Write as _;
+            let _ = writeln!(f, "DEBUG hide_done ok={}", result.is_ok());
+        }
+        result
     }
 
     fn show_cursor(&mut self) -> io::Result<()> {
@@ -663,7 +680,24 @@ impl<W: Write> Backend for CompactBackend<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/d035-frame-debug.log")
+        {
+            use std::io::Write as _;
+            let _ = writeln!(f, "DEBUG flush_start");
+        }
+        let result = self.writer.flush();
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/d035-frame-debug.log")
+        {
+            use std::io::Write as _;
+            let _ = writeln!(f, "DEBUG flush_done ok={}", result.is_ok());
+        }
+        result
     }
 }
 
