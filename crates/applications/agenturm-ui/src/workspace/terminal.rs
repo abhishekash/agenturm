@@ -21,6 +21,7 @@ use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
 use ratatui::buffer::Cell;
 use ratatui::layout::{Position, Size};
 use ratatui::style::{Color, Modifier};
+use std::cell::Cell as Dimension;
 use std::io::{self, Write};
 use unicode_width::UnicodeWidthStr;
 
@@ -119,6 +120,8 @@ pub(super) struct CompactBackend<W: Write> {
     writer: W,
     rows: Vec<Vec<VisualCell>>,
     frame: Vec<u8>,
+    width: Dimension<u16>,
+    height: Dimension<u16>,
 }
 
 impl<W: Write> CompactBackend<W> {
@@ -127,6 +130,8 @@ impl<W: Write> CompactBackend<W> {
             writer,
             rows: Vec::new(),
             frame: Vec::with_capacity(FRAME_CAPACITY),
+            width: Dimension::new(0),
+            height: Dimension::new(0),
         }
     }
 
@@ -515,25 +520,42 @@ impl<W: Write> Backend for CompactBackend<W> {
                 pending.push(Pending { x, y, cell, space });
             }
         }
-        // Paint rows closest to the top or bottom edge first so header,
-        // footer and status rows update promptly on both prompt opens and
-        // returns, while each row keeps its cells in left-to-right order
-        // (keeping text runs contiguous in the output stream for terminal
-        // readers and tests).
-        let max_row = pending.iter().map(|item| item.y).max().unwrap_or(0);
-        let height = u16::try_from(self.rows.len())
-            .unwrap_or(u16::MAX)
-            .max(max_row.saturating_add(1));
+        let max_column = pending
+            .iter()
+            .map(|item| item.x.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        let max_row = pending
+            .iter()
+            .map(|item| item.y.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        let width = self.width.get().max(max_column);
+        let height = self.height.get().max(max_row);
+        let full_frame = pending.len().saturating_mul(2)
+            > usize::from(width).saturating_mul(usize::from(height));
         let mut order: Vec<usize> = (0..pending.len()).collect();
-        order.sort_by_key(|&index| {
-            let y = pending[index].y;
-            let edge_distance = y.min(height.saturating_sub(1).saturating_sub(y));
-            (edge_distance, y, pending[index].x)
-        });
+        if full_frame {
+            // Large full-screen repaints stay in natural top-down row order.
+            order.sort_by_key(|&index| (pending[index].y, pending[index].x));
+        } else {
+            // Compact frames paint rows closest to the top or bottom edge
+            // first so header, footer and status rows update promptly on both
+            // prompt opens and returns, while each row keeps its cells in
+            // left-to-right order (keeping text runs contiguous in the output
+            // stream for terminal readers and tests).
+            order.sort_by_key(|&index| {
+                let y = pending[index].y;
+                let edge_distance = y.min(height.saturating_sub(1).saturating_sub(y));
+                (edge_distance, y, pending[index].x)
+            });
+        }
         let Self {
             rows,
             frame,
             writer: _,
+            width: _,
+            height: _,
         } = self;
         paint(&pending, &order, rows, frame);
         let frame = std::mem::take(frame);
@@ -592,12 +614,17 @@ impl<W: Write> Backend for CompactBackend<W> {
 
     fn size(&self) -> io::Result<Size> {
         let (width, height) = ratatui::crossterm::terminal::size()?;
+        self.width.set(width);
+        self.height.set(height);
         Ok(Size { width, height })
     }
 
     fn window_size(&mut self) -> io::Result<WindowSize> {
         let mut backend = CrosstermBackend::new(&mut self.writer);
-        backend.window_size()
+        let size = backend.window_size()?;
+        self.width.set(size.columns_rows.width);
+        self.height.set(size.columns_rows.height);
+        Ok(size)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -782,14 +809,16 @@ mod tests {
     #[test]
     fn edge_rows_are_painted_before_middle_rows() {
         let mut backend = CompactBackend::<Vec<u8>>::new(Vec::new());
+        backend.width.set(120);
+        backend.height.set(6);
         let style = Color::Reset;
         draw(
             &mut backend,
             &[
                 (0, 0, cell("a", style, style, Modifier::empty())),
                 (0, 1, cell("b", style, style, Modifier::empty())),
-                (0, 2, cell("c", style, style, Modifier::empty())),
-                (0, 3, cell("d", style, style, Modifier::empty())),
+                (0, 4, cell("c", style, style, Modifier::empty())),
+                (0, 5, cell("d", style, style, Modifier::empty())),
             ],
         );
         let bytes = backend.into_writer();
