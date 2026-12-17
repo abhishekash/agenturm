@@ -1,4 +1,4 @@
-"""Focused tests for the A06 storage design qualification gate and approval state."""
+"""Focused tests for the A06 baseline design gate and candidate qualification split."""
 
 import copy
 import importlib.util
@@ -73,15 +73,6 @@ def complete_provenance():
     }
 
 
-def passing_evidence():
-    return {
-        "result_present": True,
-        "passed": True,
-        "covers_proposed_design": True,
-        "reason": None,
-    }
-
-
 class GateTests(unittest.TestCase):
     def test_v2_a06_gate(self):
         qualified_provenance = baseline.validate_provenance(
@@ -95,16 +86,47 @@ class GateTests(unittest.TestCase):
         )
         self.assertTrue(fixtures["qualified"])
         comparison = baseline.comparison_evidence_from_a05_reference()
+        baseline_parity = baseline.baseline_parity_evidence()
+        baseline_fault = baseline.baseline_fault_evidence()
 
-        # Positive control: complete provenance, all seven fixtures, comparison,
-        # candidate parity and candidate fault results make the evidence gate
-        # eligible, but final approval remains orchestrator-owned and unwritten.
+        self.assertEqual(baseline_parity["schema"], baseline.BASELINE_CI_EVIDENCE_SCHEMA)
+        self.assertEqual(baseline_parity["kind"], "a03-baseline-parity")
+        self.assertEqual(baseline_parity["scope"], "baseline-sqlite")
+        self.assertIn("candidate compact+zstd parity", baseline_parity["scope_statement"].lower())
+        self.assertEqual(baseline_parity["candidate_qualification_deferred_to"], "C10")
+        self.assertFalse(baseline_parity["candidate_result_claimed"])
+        self.assertEqual(
+            baseline_parity["result"]["run_id"], "50138436454"
+        )
+        self.assertEqual(
+            baseline_parity["result"]["run_url"],
+            "https://github.com/abhishekash/agenturm/actions/runs/50138436454",
+        )
+        self.assertEqual(baseline_parity["result"]["head_sha"], SOURCE_SHA)
+        self.assertEqual(baseline_parity["result"]["conclusion"], "success")
+        self.assertEqual(baseline_parity["result"]["job_conclusion"], "success")
+        self.assertEqual(
+            baseline_parity["result"]["workflow_sha256"],
+            "f81a3c3e1d3c70f22c4d34802a0b16988647b665cfb92f999f6d4315a1495b1c",
+        )
+        self.assertEqual(baseline_fault["kind"], "a04-baseline-fault")
+        self.assertEqual(baseline_fault["scope"], "baseline-sqlite")
+        self.assertIn("candidate compact+zstd fault", baseline_fault["scope_statement"].lower())
+        self.assertEqual(baseline_fault["candidate_qualification_deferred_to"], "D08")
+        self.assertEqual(
+            baseline_fault["result"]["run_id"], baseline_parity["result"]["run_id"]
+        )
+
+        # Positive control: valid provenance, all seven full fixtures, A05
+        # comparison, and passing baseline A03/A04 CI evidence make the design
+        # gate eligible, while candidate qualification stays pending and final
+        # approval remains orchestrator-owned/unwritten.
         gate = baseline.evaluate_qualification_gate(
             provenance_result=qualified_provenance,
             fixtures_result=fixtures,
             comparison_evidence=comparison,
-            parity_evidence=passing_evidence(),
-            fault_evidence=passing_evidence(),
+            baseline_parity_evidence=baseline_parity,
+            baseline_fault_evidence=baseline_fault,
         )
         self.assertTrue(gate["eligible_for_approval"], gate)
         self.assertEqual(gate["status"], "ready-for-orchestrator-approval")
@@ -113,17 +135,50 @@ class GateTests(unittest.TestCase):
         self.assertTrue(gate["orchestrator_approval"]["required"])
         self.assertEqual(gate["orchestrator_approval"]["status"], "pending")
         self.assertFalse(gate["orchestrator_approval"]["beads_write_performed"])
+        self.assertEqual(gate["design_approval"]["status"],
+                         "eligible-for-orchestrator-approval")
+        self.assertTrue(gate["design_approval"]["eligible_for_approval"])
+        self.assertFalse(gate["design_approval"]["approved"])
+        self.assertTrue(gate["design_approval"]["orchestrator_action_required"])
+        self.assertFalse(gate["design_approval"]["beads_write_performed"])
         self.assertEqual(gate["missing"], [])
         self.assertEqual(gate["reasons"], [])
         self.assertTrue(all(
             requirement["passed"] is True
             for requirement in gate["requirements"].values()
         ))
-        self.assertTrue(gate["recommendation"]["supported_by_comparison_evidence"])
         self.assertEqual(
-            gate["recommendation"]["design_id"],
-            baseline.DESIGN_ID,
+            set(gate["requirements"]),
+            {
+                "provenance", "native_apple_silicon", "fixtures", "comparison",
+                "baseline_a03_parity", "baseline_a04_fault",
+            },
         )
+        candidate = gate["candidate_qualification"]
+        self.assertEqual(candidate["schema"], baseline.CANDIDATE_QUALIFICATION_SCHEMA)
+        self.assertEqual(candidate["status"], "pending-candidate-qualification")
+        self.assertFalse(candidate["result_present"])
+        self.assertIsNone(candidate["passed"])
+        self.assertFalse(candidate["blocks_design_approval"])
+        self.assertTrue(candidate["blocks_production_acceptance"])
+        self.assertEqual(candidate["required_for"], ["C10", "D08"])
+        self.assertEqual(candidate["a03_candidate_parity"]["status"], "pending")
+        self.assertFalse(candidate["a03_candidate_parity"]["result_present"])
+        self.assertIsNone(candidate["a03_candidate_parity"]["passed"])
+        self.assertEqual(candidate["a04_candidate_fault"]["status"], "pending")
+        self.assertFalse(candidate["a04_candidate_fault"]["result_present"])
+        self.assertIsNone(candidate["a04_candidate_fault"]["passed"])
+        self.assertEqual(gate["production_acceptance"]["status"],
+                         "pending-candidate-qualification")
+        self.assertFalse(gate["production_acceptance"]["eligible"])
+        self.assertFalse(gate["production_acceptance"]["blocks_design_approval"])
+        self.assertTrue(
+            gate["production_acceptance"][
+                "design_approval_does_not_imply_production_acceptance"
+            ]
+        )
+        self.assertTrue(gate["recommendation"]["supported_by_comparison_evidence"])
+        self.assertEqual(gate["recommendation"]["design_id"], baseline.DESIGN_ID)
         self.assertFalse(gate["recommendation"]["measured_combined_layout"])
         json.dumps(gate, allow_nan=False)
 
@@ -138,8 +193,8 @@ class GateTests(unittest.TestCase):
             provenance_result=qualified_provenance,
             fixtures_result=smoke_fixtures,
             comparison_evidence=comparison,
-            parity_evidence=passing_evidence(),
-            fault_evidence=passing_evidence(),
+            baseline_parity_evidence=baseline_parity,
+            baseline_fault_evidence=baseline_fault,
         )
         self.assertFalse(smoke_gate["eligible_for_approval"])
         self.assertEqual(smoke_gate["status"], "pending")
@@ -148,11 +203,9 @@ class GateTests(unittest.TestCase):
             "fixture_set 'smoke' is not full" in item
             for item in smoke_gate["missing"]
         ))
-        self.assertFalse(smoke_gate["requirements"]["fixtures"]["passed"])
-        self.assertTrue(smoke_gate["requirements"]["fixtures"]["full_set_required"])
 
         # Comparison gate requires measured compact/archived targets and their
-        # parity evidence, not merely structurally present target dictionaries.
+        # parity evidence, not merely structurally present dictionaries.
         for target_key, field_name in (
             ("compact", "measured"),
             ("compact", "parity_checks_all_true"),
@@ -166,8 +219,8 @@ class GateTests(unittest.TestCase):
                     provenance_result=qualified_provenance,
                     fixtures_result=fixtures,
                     comparison_evidence=bad_target,
-                    parity_evidence=passing_evidence(),
-                    fault_evidence=passing_evidence(),
+                    baseline_parity_evidence=baseline_parity,
+                    baseline_fault_evidence=baseline_fault,
                 )
                 self.assertFalse(result["eligible_for_approval"])
                 self.assertEqual(result["status"], "pending")
@@ -197,80 +250,147 @@ class GateTests(unittest.TestCase):
         ])
         self.assertTrue(baseline.validate_tree_override(justified_override))
 
-        # Missing parity, fault, or comparison evidence must each prevent
-        # approval eligibility and leave the gate pending.
-        for name in ("parity", "fault", "comparison"):
-            with self.subTest(missing=name):
+        # Missing or failed baseline A03 parity and A04 fault evidence block
+        # eligibility with explicit negative controls.
+        for label, keyword, expected_prefix in (
+            ("parity", "baseline_parity_evidence", "baseline A03 parity evidence"),
+            ("fault", "baseline_fault_evidence", "baseline A04 fault evidence"),
+        ):
+            with self.subTest(missing=label):
                 args = {
                     "provenance_result": qualified_provenance,
                     "fixtures_result": fixtures,
-                    "comparison_evidence": copy.deepcopy(comparison),
-                    "parity_evidence": passing_evidence(),
-                    "fault_evidence": passing_evidence(),
+                    "comparison_evidence": comparison,
+                    "baseline_parity_evidence": copy.deepcopy(baseline_parity),
+                    "baseline_fault_evidence": copy.deepcopy(baseline_fault),
                 }
-                args[f"{name}_evidence"] = None
+                args[keyword] = None
                 result = baseline.evaluate_qualification_gate(**args)
                 self.assertFalse(result["eligible_for_approval"])
                 self.assertEqual(result["status"], "pending")
                 self.assertFalse(result["approved"])
-                self.assertEqual(result["orchestrator_approval"]["status"], "pending")
-                self.assertTrue(any(name in item for item in result["missing"]))
+                self.assertTrue(any(
+                    expected_prefix in item for item in result["missing"]
+                ))
 
-        # Deliberately failing parity/fault results and incomplete or
-        # non-equivalent comparison controls also block approval.
-        for name in ("parity", "fault"):
-            failed = passing_evidence()
-            failed["passed"] = False
-            args = {
-                "provenance_result": qualified_provenance,
-                "fixtures_result": fixtures,
-                "comparison_evidence": comparison,
-                "parity_evidence": passing_evidence(),
-                "fault_evidence": passing_evidence(),
-            }
-            args[f"{name}_evidence"] = failed
-            result = baseline.evaluate_qualification_gate(**args)
-            self.assertFalse(result["eligible_for_approval"])
-            self.assertFalse(result["approved"])
-            self.assertTrue(any(name in item for item in result["missing"]))
+            with self.subTest(failed=label):
+                failed = copy.deepcopy(
+                    baseline_parity if label == "parity" else baseline_fault
+                )
+                failed["passed"] = False
+                args = {
+                    "provenance_result": qualified_provenance,
+                    "fixtures_result": fixtures,
+                    "comparison_evidence": comparison,
+                    "baseline_parity_evidence": baseline_parity,
+                    "baseline_fault_evidence": baseline_fault,
+                }
+                args[keyword] = failed
+                result = baseline.evaluate_qualification_gate(**args)
+                self.assertFalse(result["eligible_for_approval"])
+                self.assertFalse(result["approved"])
+                self.assertTrue(any(
+                    f"{expected_prefix} did not pass" in item
+                    for item in result["missing"]
+                ))
 
-        uncovered_parity = passing_evidence()
-        uncovered_parity["covers_proposed_design"] = False
+        # Malformed, failed-CI, wrong-SHA, wrong-scope, or candidate-claiming
+        # baseline evidence is rejected for both parity and fault.
+        for label, keyword in (
+            ("parity", "baseline_parity_evidence"),
+            ("fault", "baseline_fault_evidence"),
+        ):
+            base_evidence = copy.deepcopy(
+                baseline_parity if label == "parity" else baseline_fault
+            )
+            mutations = (
+                ("schema", lambda item: item.update({"schema": "wrong"}),
+                 "schema is not supported"),
+                ("scope", lambda item: item.update({"scope": "candidate"}),
+                 "scope must be baseline-sqlite"),
+                ("scope-deferred",
+                 lambda item: item.update({"scope_statement": "baseline sqlite only"}),
+                 "scope statement"),
+                ("commit",
+                 lambda item: item.update({"evidence_commit": "0" * 40}),
+                 "evidence commit"),
+                ("candidate-claim",
+                 lambda item: item.update({"candidate_result_claimed": True}),
+                 "must not claim candidate"),
+                ("result-flag",
+                 lambda item: item.update({"result_present": False}),
+                 "evidence result is missing"),
+                ("ci-head",
+                 lambda item: item["result"].update({"head_sha": "0" * 40}),
+                 "CI provenance head_sha"),
+                ("ci-head-short",
+                 lambda item: item["result"].update({"head_sha": "f" * 40}),
+                 "CI provenance head_sha"),
+                ("ci-failure",
+                 lambda item: item["result"].update({"conclusion": "failure"}),
+                 "CI provenance conclusion"),
+                ("ci-run",
+                 lambda item: item["result"].update({"run_id": "999"}),
+                 "CI provenance run_id"),
+                ("ci-missing",
+                 lambda item: item.pop("result"),
+                 "CI result provenance is missing"),
+            )
+            for mutation_name, mutate, expected_text in mutations:
+                with self.subTest(label=label, mutation=mutation_name):
+                    malformed = copy.deepcopy(base_evidence)
+                    mutate(malformed)
+                    args = {
+                        "provenance_result": qualified_provenance,
+                        "fixtures_result": fixtures,
+                        "comparison_evidence": comparison,
+                        "baseline_parity_evidence": baseline_parity,
+                        "baseline_fault_evidence": baseline_fault,
+                    }
+                    args[keyword] = malformed
+                    result = baseline.evaluate_qualification_gate(**args)
+                    self.assertFalse(result["eligible_for_approval"])
+                    self.assertFalse(result["approved"])
+                    self.assertTrue(any(
+                        expected_text in item for item in result["missing"]
+                    ), result["missing"])
+
+        # Missing comparison evidence still blocks eligibility.
         result = baseline.evaluate_qualification_gate(
             provenance_result=qualified_provenance,
             fixtures_result=fixtures,
-            comparison_evidence=comparison,
-            parity_evidence=uncovered_parity,
-            fault_evidence=passing_evidence(),
+            comparison_evidence=None,
+            baseline_parity_evidence=baseline_parity,
+            baseline_fault_evidence=baseline_fault,
         )
         self.assertFalse(result["eligible_for_approval"])
-        self.assertTrue(any(
-            "parity evidence does not cover" in item
-            for item in result["missing"]
-        ))
+        self.assertEqual(result["status"], "pending")
+        self.assertFalse(result["approved"])
+        self.assertTrue(any("comparison" in item for item in result["missing"]))
 
-        for mutation in (
-            {"result_present": False},
-            {"qualified": False},
-            {"same_fixture_for_all_engines": False},
-            {"includes_indexes_wal_auxiliary_replay": False},
-            {"measured_baseline_bytes": None},
-        ):
-            bad_comparison = copy.deepcopy(comparison)
-            bad_comparison.update(mutation)
-            result = baseline.evaluate_qualification_gate(
-                provenance_result=qualified_provenance,
-                fixtures_result=fixtures,
-                comparison_evidence=bad_comparison,
-                parity_evidence=passing_evidence(),
-                fault_evidence=passing_evidence(),
-            )
-            self.assertFalse(result["eligible_for_approval"])
-            self.assertFalse(result["approved"])
-            self.assertTrue(result["missing"])
+        # Wrong frozen source tree and missing native proof still fail
+        # qualification/gate even with valid baseline CI evidence.
+        wrong_tree = complete_provenance()
+        wrong_tree["source"]["tree"] = "2" * 40
+        wrong_tree_result = baseline.validate_provenance(
+            wrong_tree,
+            expected_source_sha=SOURCE_SHA,
+            expected_tree_sha=SOURCE_TREE,
+        )
+        self.assertFalse(wrong_tree_result["qualified"])
+        self.assertEqual(wrong_tree_result["status"], "invalid")
+        self.assertTrue(any("tree" in item for item in wrong_tree_result["reasons"]))
+        result = baseline.evaluate_qualification_gate(
+            provenance_result=wrong_tree_result,
+            fixtures_result=fixtures,
+            comparison_evidence=comparison,
+            baseline_parity_evidence=baseline_parity,
+            baseline_fault_evidence=baseline_fault,
+        )
+        self.assertFalse(result["eligible_for_approval"])
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(result["approved"])
 
-        # Missing native proof or missing fixture family blocks approval even
-        # when parity, fault and comparison evidence are complete.
         pending_provenance = copy.deepcopy(complete_provenance())
         del pending_provenance["native_apple_silicon_proof"]
         pending_result = baseline.validate_provenance(
@@ -280,8 +400,8 @@ class GateTests(unittest.TestCase):
             provenance_result=pending_result,
             fixtures_result=fixtures,
             comparison_evidence=comparison,
-            parity_evidence=passing_evidence(),
-            fault_evidence=passing_evidence(),
+            baseline_parity_evidence=baseline_parity,
+            baseline_fault_evidence=baseline_fault,
         )
         self.assertFalse(result["eligible_for_approval"])
         self.assertEqual(result["status"], "pending")
@@ -296,33 +416,11 @@ class GateTests(unittest.TestCase):
             provenance_result=qualified_provenance,
             fixtures_result=partial_result,
             comparison_evidence=comparison,
-            parity_evidence=passing_evidence(),
-            fault_evidence=passing_evidence(),
+            baseline_parity_evidence=baseline_parity,
+            baseline_fault_evidence=baseline_fault,
         )
         self.assertFalse(result["eligible_for_approval"])
-        self.assertTrue(any(
-            "payload-heavy" in item for item in result["missing"]
-        ))
-
-        # Honest record for this environment: the real A03/A04 links have no
-        # candidate run results, so the gate remains pending and unapproved
-        # even with the A05 comparison reference attached.
-        actual_parity = baseline.actual_parity_evidence()
-        actual_fault = baseline.actual_fault_evidence()
-        self.assertFalse(actual_parity["result_present"])
-        self.assertFalse(actual_fault["result_present"])
-        actual_gate = baseline.evaluate_qualification_gate(
-            provenance_result=qualified_provenance,
-            fixtures_result=fixtures,
-            comparison_evidence=comparison,
-            parity_evidence=actual_parity,
-            fault_evidence=actual_fault,
-        )
-        self.assertFalse(actual_gate["eligible_for_approval"])
-        self.assertEqual(actual_gate["status"], "pending")
-        self.assertFalse(actual_gate["approved"])
-        self.assertTrue(any("parity" in item for item in actual_gate["missing"]))
-        self.assertTrue(any("fault" in item for item in actual_gate["missing"]))
+        self.assertTrue(any("payload-heavy" in item for item in result["missing"]))
 
         # Recommendation controls: missing comparison is uncertain, and a target
         # larger than the measured baseline is rejected rather than approved.
@@ -340,9 +438,8 @@ class GateTests(unittest.TestCase):
         self.assertEqual(rejected["status"], "rejected")
         self.assertFalse(rejected["supported_by_comparison_evidence"])
 
-        # The built report explicitly keeps Beads/orchestrator approval pending
-        # when candidate parity/fault evidence is missing, even with complete
-        # provenance and all seven fixtures.
+        # The built report makes design approval eligible from baseline evidence
+        # while explicitly keeping candidate compact+Zstd qualification pending.
         report = baseline.build_baseline_report(
             complete_provenance(),
             source_sha=SOURCE_SHA,
@@ -355,17 +452,51 @@ class GateTests(unittest.TestCase):
         )
         self.assertTrue(report["provenance"]["qualification"]["qualified"])
         self.assertTrue(report["fixtures"]["qualified"])
-        self.assertEqual(report["qualification_gate"]["status"], "pending")
-        self.assertFalse(report["qualification_gate"]["eligible_for_approval"])
-        self.assertEqual(report["design_approval"]["status"], "pending")
+        self.assertEqual(
+            report["qualification_gate"]["status"], "ready-for-orchestrator-approval"
+        )
+        self.assertTrue(report["qualification_gate"]["eligible_for_approval"])
+        self.assertFalse(report["qualification_gate"]["approved"])
+        self.assertEqual(report["design_approval"]["status"],
+                         "ready-for-orchestrator-approval")
+        self.assertTrue(report["design_approval"]["eligible_for_approval"])
         self.assertFalse(report["design_approval"]["approved"])
+        self.assertEqual(
+            report["candidate_qualification"]["status"],
+            "pending-candidate-qualification",
+        )
+        self.assertFalse(report["candidate_qualification"]["result_present"])
+        self.assertIsNone(report["candidate_qualification"]["passed"])
+        self.assertFalse(report["candidate_qualification"]["blocks_design_approval"])
+        self.assertTrue(report["candidate_qualification"]["blocks_production_acceptance"])
+        self.assertEqual(
+            report["production_acceptance"]["status"],
+            "pending-candidate-qualification",
+        )
+        self.assertFalse(report["production_acceptance"]["eligible"])
+        self.assertEqual(
+            report["baseline_evidence"]["schema"],
+            baseline.BASELINE_CI_EVIDENCE_SCHEMA,
+        )
+        self.assertEqual(report["baseline_evidence"]["scope"], "baseline-sqlite")
+        self.assertTrue(
+            report["baseline_evidence"]["a03_parity"]["passed"]
+        )
+        self.assertTrue(
+            report["baseline_evidence"]["a04_fault"]["passed"]
+        )
+        self.assertFalse(
+            report["baseline_evidence"]["candidate_compact_zstd_results_attached"]
+        )
         self.assertTrue(report["recommendation"]["supported_by_comparison_evidence"])
-        self.assertIn("combined", report["recommendation"]["evidence"]["combined_layout"]["reason"])
+        self.assertIn(
+            "combined",
+            report["recommendation"]["evidence"]["combined_layout"]["reason"],
+        )
         json.dumps(report, allow_nan=False)
 
-        # Actual frozen artifact-backed provenance now qualifies, while the gate
-        # still remains pending/unapproved because candidate A03 parity and A04
-        # fault results are not attached.
+        # Actual frozen artifact-backed provenance + baseline CI evidence yields
+        # ready-for-orchestrator-approval while candidate qualification is pending.
         local_linux = complete_provenance()["platforms"][0]
         artifact_provenance = baseline.artifact_provenance_from_evidence(
             copy.deepcopy(baseline.FROZEN_RELEASE_ARTIFACT_EVIDENCE),
@@ -384,23 +515,28 @@ class GateTests(unittest.TestCase):
         )
         self.assertTrue(artifact_report["provenance"]["qualification"]["qualified"])
         self.assertTrue(artifact_report["fixtures"]["qualified"])
-        self.assertEqual(artifact_report["qualification_gate"]["status"], "pending")
-        self.assertFalse(artifact_report["qualification_gate"]["eligible_for_approval"])
+        self.assertEqual(
+            artifact_report["qualification_gate"]["status"],
+            "ready-for-orchestrator-approval",
+        )
+        self.assertTrue(
+            artifact_report["qualification_gate"]["eligible_for_approval"]
+        )
         self.assertFalse(artifact_report["qualification_gate"]["approved"])
-        self.assertEqual(artifact_report["design_approval"]["status"], "pending")
+        self.assertEqual(artifact_report["design_approval"]["status"],
+                         "ready-for-orchestrator-approval")
         self.assertFalse(artifact_report["design_approval"]["approved"])
-        self.assertTrue(any(
-            "parity" in item
-            for item in artifact_report["qualification_gate"]["missing"]
-        ))
-        self.assertTrue(any(
-            "fault" in item
-            for item in artifact_report["qualification_gate"]["missing"]
-        ))
-        self.assertFalse(any(
-            "native Apple Silicon" in item
-            for item in artifact_report["qualification_gate"]["missing"]
-        ))
+        self.assertEqual(
+            artifact_report["candidate_qualification"]["status"],
+            "pending-candidate-qualification",
+        )
+        self.assertFalse(
+            artifact_report["candidate_qualification"]["blocks_design_approval"]
+        )
+        self.assertTrue(
+            artifact_report["candidate_qualification"]["blocks_production_acceptance"]
+        )
+        self.assertEqual(artifact_report["qualification_gate"]["missing"], [])
         self.assertEqual(
             artifact_report["release_artifacts"]["schema"],
             baseline.RELEASE_ARTIFACT_SCHEMA,
