@@ -17,7 +17,7 @@ use std::fs;
 use std::io::Read;
 #[cfg(target_os = "macos")]
 use std::io::Write;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -28,25 +28,32 @@ fn scratch_root(tag: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     // macOS sockaddr_un paths are limited to 104 bytes. Keep scratch roots
     // short on Darwin while still passing the service's direct canonical root
-    // check.
+    // check. Atomic sequence + PID + nanos plus create_new retries avoids
+    // coarse-clock collisions between parallel tests.
     #[cfg(target_os = "macos")]
     let base = PathBuf::from("/private/tmp");
     #[cfg(not(target_os = "macos"))]
     let base = std::env::temp_dir();
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    base.join(format!(
-        "d30b-{tag}-{}-{:09}-{}",
-        std::process::id(),
-        nonce % 1_000_000_000,
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
+    loop {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = base.join(format!(
+            "d30b-{tag}-{}-{:09}-{}",
+            std::process::id(),
+            nonce % 1_000_000_000,
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::DirBuilder::new().mode(0o700).create(&root) {
+            Ok(()) => return fs::canonicalize(&root).unwrap(),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("create native listener root {}: {error}", root.display()),
+        }
+    }
 }
 
 fn create_roots(root: &Path) -> (PathBuf, PathBuf) {
-    fs::create_dir(root).unwrap();
     let root = fs::canonicalize(root).unwrap();
     let data = root.join("data");
     let transport = root.join("transport");

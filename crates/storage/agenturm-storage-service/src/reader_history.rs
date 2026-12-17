@@ -361,9 +361,7 @@ mod tests {
     #[test]
     fn typed_history_reads_require_reader_role_current_binding_and_allowed_sources() {
         use crate::native_store::{NativeOperation, NativeReply};
-        let directory =
-            std::env::temp_dir().join(format!("agenturm-typed-reader-{}", std::process::id()));
-        std::fs::create_dir(&directory).unwrap();
+        let directory = crate::unix::test_support::temp_root("typed-reader");
         let mut store = Store::open_collector(directory.join("history.sqlite")).unwrap();
         let identity = store.ensure_history_identity().unwrap();
         let source = ExtensionId::parse("otlp.fixture").unwrap();

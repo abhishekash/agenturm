@@ -253,19 +253,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let directory = std::env::temp_dir().join(format!(
-                "agenturm-broker-admin-{}-{nonce}",
-                std::process::id()
-            ));
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&directory)
-                .unwrap();
-            Self(directory)
+            Self(crate::unix::test_support::temp_root("broker-admin"))
         }
     }
 

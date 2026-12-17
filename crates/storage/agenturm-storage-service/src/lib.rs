@@ -874,25 +874,50 @@ mod unix {
     }
 
     #[cfg(test)]
+    pub(crate) mod test_support {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::DirBuilderExt;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        /// Create a unique, owner-only canonical test root. The atomic sequence
+        /// plus PID plus nanosecond suffix avoids collisions from macOS's coarse
+        /// wall clock and create_new fails rather than reusing an existing dir.
+        pub(crate) fn temp_root(tag: &str) -> PathBuf {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let base = std::env::temp_dir();
+            loop {
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+                let root = base.join(format!(
+                    "agenturm-d30b-{tag}-{}-{:09}-{sequence}",
+                    std::process::id(),
+                    nonce % 1_000_000_000
+                ));
+                match std::fs::DirBuilder::new().mode(0o700).create(&root) {
+                    Ok(()) => {
+                        return std::fs::canonicalize(&root).unwrap();
+                    }
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("create test temp root {}: {error}", root.display()),
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     mod tests {
         use super::*;
         use std::os::unix::fs::symlink;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
         #[test]
         fn offline_restore_accepts_only_private_detached_backup_into_fresh_root() {
             const BACKUP: &str =
                 "history-0123456789abcdef0123456789abcdef-00000001-0000000000000001.sqlite";
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let root = std::env::temp_dir().join(format!(
-                "agenturm-offline-restore-{}-{nonce}",
-                std::process::id()
-            ));
-            fs::create_dir(&root).unwrap();
-            let root = fs::canonicalize(&root).unwrap();
+            let root = crate::unix::test_support::temp_root("offline-restore");
             let data_path = root.join("data");
             let transport_path = root.join("transport");
             let backup_path = root.join("backup");
@@ -938,16 +963,7 @@ mod unix {
 
         #[test]
         fn direct_root_rejects_symlink_and_parent_swap_risk() {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let base = std::env::temp_dir().join(format!(
-                "agenturm-service-root-{}-{nonce}",
-                std::process::id()
-            ));
-            fs::create_dir(&base).unwrap();
-            let base = fs::canonicalize(&base).unwrap();
+            let base = crate::unix::test_support::temp_root("service-root");
             fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
             let real = base.join("real");
             fs::create_dir(&real).unwrap();
@@ -963,16 +979,7 @@ mod unix {
 
         #[test]
         fn scratch_root_accepts_only_pinned_private_files() {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let base = std::env::temp_dir().join(format!(
-                "agenturm-service-scratch-{}-{nonce}",
-                std::process::id()
-            ));
-            fs::create_dir(&base).unwrap();
-            let base = fs::canonicalize(&base).unwrap();
+            let base = crate::unix::test_support::temp_root("service-scratch");
             fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
             let scratch = base.join(SCRATCH_NAME);
             fs::write(&scratch, b"disposable fixture").unwrap();
@@ -994,16 +1001,7 @@ mod unix {
 
         #[test]
         fn real_clone_root_rejects_same_bytes_at_replaced_inode() {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let root = std::env::temp_dir().join(format!(
-                "agenturm-real-clone-root-{}-{nonce}",
-                std::process::id()
-            ));
-            fs::create_dir(&root).unwrap();
-            let root = fs::canonicalize(&root).unwrap();
+            let root = crate::unix::test_support::temp_root("real-clone-root");
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
             let clone = root.join(CLONE_NAME);
             fs::write(&clone, b"detached candidate").unwrap();

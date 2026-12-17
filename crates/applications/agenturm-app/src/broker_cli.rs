@@ -976,16 +976,34 @@ mod tests {
         )
     }
 
+    fn unique_temp_root(tag: &str) -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        loop {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = base.join(format!(
+                "agenturm-d30b-{tag}-{}-{:09}-{}",
+                std::process::id(),
+                nonce % 1_000_000_000,
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::DirBuilder::new().mode(0o700).create(&root) {
+                Ok(()) => return std::fs::canonicalize(&root).unwrap(),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create broker test root {}: {error}", root.display()),
+            }
+        }
+    }
+
     #[test]
     fn broker_workspace_stays_with_the_history_incarnation_and_endpoint() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let state = std::env::temp_dir().join(format!(
-            "agenturm-broker-workspace-{}-{nonce}",
-            std::process::id()
-        ));
+        let state = unique_temp_root("broker-workspace");
         let mut config = BrokerConfig {
             version: 1,
             socket: "/tmp/broker-example.sock".into(),

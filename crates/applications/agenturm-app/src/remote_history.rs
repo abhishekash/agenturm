@@ -335,6 +335,35 @@ fn bound_read(
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn unique_temp_root(tag: &str) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    loop {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = base.join(format!(
+            "agenturm-d30b-{tag}-{}-{:09}-{}",
+            std::process::id(),
+            nonce % 1_000_000_000,
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::DirBuilder::new().mode(0o700).create(&root) {
+            Ok(()) => return std::fs::canonicalize(&root).unwrap(),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!(
+                "create remote history test root {}: {error}",
+                root.display()
+            ),
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod broker_compatibility_tests {
     use super::*;
     use crate::HistoryReader;
@@ -346,15 +375,7 @@ mod broker_compatibility_tests {
     // macOS.
     #[test]
     fn portable_client_frames_are_accepted_by_the_broker_reader() {
-        let root = std::env::temp_dir().join(format!(
-            "agenturm-broker-wire-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let root = super::unique_temp_root("broker-wire");
         let token_path = root.join("token");
         std::fs::write(&token_path, "1".repeat(64)).unwrap();
         std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -399,15 +420,7 @@ mod broker_compatibility_tests {
 
     #[test]
     fn authenticated_loopback_server_round_trips_portable_client_and_rejects_wrong_token() {
-        let root = std::env::temp_dir().join(format!(
-            "agenturm-broker-live-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let root = super::unique_temp_root("broker-live");
         let token_path = root.join("token");
         std::fs::write(&token_path, "1".repeat(64)).unwrap();
         std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -552,8 +565,7 @@ mod http_api_tests {
 
     #[test]
     fn metadata_get_requires_bearer_and_current_binding_without_bodies_or_writes() {
-        let root = std::env::temp_dir().join(format!("agenturm-get-api-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        let root = super::unique_temp_root("get-api");
         let token_path = root.join("token");
         std::fs::write(&token_path, "1".repeat(64)).unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -638,9 +650,7 @@ mod http_api_tests {
 
     #[test]
     fn oversized_post_request_is_rejected_before_reader_access() {
-        let root =
-            std::env::temp_dir().join(format!("agenturm-oversized-post-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = super::unique_temp_root("oversized-post");
         let token_path = root.join("token");
         std::fs::write(&token_path, "1".repeat(64)).unwrap();
         use std::os::unix::fs::PermissionsExt;
