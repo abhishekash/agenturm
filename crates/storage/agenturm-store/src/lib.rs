@@ -36,6 +36,7 @@ pub mod request_projection;
 mod retention;
 mod review_ledger;
 mod session_catalog;
+pub mod storage_profile;
 mod telemetry_log_text;
 mod telemetry_payload;
 pub mod usage_history;
