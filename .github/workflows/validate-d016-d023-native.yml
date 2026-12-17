@@ -1,0 +1,89 @@
+name: D-016 D-023 macOS native private content and process qualification
+
+on:
+  push:
+    branches: [ci/d016-d023-native-852c0124]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 55
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          [[ $(git diff --name-only 852c01241754a06ee6a883e22b90036d2c0f4bbb HEAD) == '.github/workflows/validate-d016-d023-native.yml' ]]
+          git merge-base --is-ancestor 852c01241754a06ee6a883e22b90036d2c0f4bbb HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: Build runtime fixtures for native content tests
+        run: |
+          CARGO_BUILD_JOBS=1 cargo build --locked \
+            --bin agenturm --bin agenturm-plugin-host \
+            --bin agenturm-pi-harness --bin agenturm-codex-harness \
+            --bin agenturm-claude-harness --bin agenturm-kiro-harness \
+            --bin agenturm-opencode-harness
+      - name: D-016 remaining native private content suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          export AGENTURM_RUNTIME_PLUGIN_HOST="$GITHUB_WORKSPACE/target/debug/agenturm-plugin-host"
+          export AGENTURM_RUNTIME_PI_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-pi-harness"
+          export AGENTURM_RUNTIME_CODEX_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-codex-harness"
+          export AGENTURM_RUNTIME_CLAUDE_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-claude-harness"
+          export AGENTURM_RUNTIME_KIRO_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-kiro-harness"
+          export AGENTURM_RUNTIME_OPENCODE_ADAPTER="$GITHUB_WORKSPACE/target/debug/agenturm-opencode-harness"
+          run_suite() {
+            local label=$1
+            shift
+            local log="$RUNNER_TEMP/$label.log"
+            if ! CARGO_BUILD_JOBS=1 cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            tail -n 8 "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          run_suite d016-private-output -p agenturm-app --lib private_output
+          run_suite d016-prompt-content -p agenturm-app --test prompt_content
+          run_suite d016-eval-import -p agenturm-app --test eval_import
+          run_suite d016-span-import -p agenturm-app --test span_jsonl_import
+      - name: D-023 native process sampler suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/d023-process.log"
+          if ! CARGO_BUILD_JOBS=1 cargo test --locked -p agenturm-app --lib cockpit_host::process -- --nocapture > "$log" 2>&1; then
+            cat "$log"
+            exit 1
+          fi
+          cat "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          grep -Eq 'native Darwin process sample: [1-9][0-9]* rows, partial=(true|false), elapsed=' "$log"
+          run_suite() {
+            local label=$1
+            shift
+            local log="$RUNNER_TEMP/$label.log"
+            if ! CARGO_BUILD_JOBS=1 cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            tail -n 8 "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          run_suite d023-cockpit-host -p agenturm-app --lib cockpit_host
+          run_suite d023-workflow-status -p agenturm-app --test attention_workflow_status
+          run_suite d023-ui-workbench-host -p agenturm-ui --lib workbench::host
