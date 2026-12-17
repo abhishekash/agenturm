@@ -34,6 +34,7 @@ mod reader_interaction_tests;
 mod review_visibility;
 #[cfg(test)]
 mod roster_filter_tests;
+mod terminal;
 mod terminal_signal;
 mod view_io;
 
@@ -5854,7 +5855,7 @@ fn run_workspace_internal(
             display
         });
         let stop_on_exit = StopWorkspaceLoader(&stop);
-        let terminal_result = ratatui::run(|terminal| {
+        let terminal_result = terminal::run_cockpit_terminal(|terminal| {
             let _mouse = navigation::MouseCapture::start()?;
             let mut workspace = Workspace::new();
             workspace.source = source;

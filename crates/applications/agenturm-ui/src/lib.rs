@@ -1600,6 +1600,9 @@ fn selection_style() -> Style {
 }
 
 fn visible_text(text: &str) -> String {
+    if !text.chars().any(char::is_control) {
+        return text.to_owned();
+    }
     let mut output = String::with_capacity(text.len());
     for character in text.chars() {
         if character.is_control() {
