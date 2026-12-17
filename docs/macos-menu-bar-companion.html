@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Optional macOS menu bar companion (D-034)</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff;
+    --fg: #171717;
+    --muted: #555555;
+    --border: #d4d4d4;
+    --code-bg: #f4f4f4;
+    --accent: #0b57d0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111111;
+      --fg: #f2f2f2;
+      --muted: #b4b4b4;
+      --border: #3a3a3a;
+      --code-bg: #1d1d1d;
+      --accent: #8ab4f8;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  main { max-width: 52rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+  h1, h2, h3 { line-height: 1.25; }
+  h1 { font-size: 1.9rem; margin-top: 0; }
+  h2 { font-size: 1.3rem; margin-top: 2rem; border-bottom: 1px solid var(--border); padding-bottom: .3rem; }
+  a { color: var(--accent); }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  code { background: var(--code-bg); padding: .1em .3em; border-radius: 4px; font-size: .92em; }
+  pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; padding: 1rem; overflow-x: auto; }
+  pre code { background: transparent; padding: 0; }
+  table { width: 100%; border-collapse: collapse; margin: 1rem 0; font-size: .95rem; }
+  th, td { text-align: left; border: 1px solid var(--border); padding: .45rem .6rem; vertical-align: top; }
+  th { background: var(--code-bg); }
+  .muted { color: var(--muted); }
+  li { margin: .25rem 0; }
+</style>
+</head>
+<body>
+<main>
+<h1>Optional macOS menu bar companion (D-034)</h1>
+<p><code>extras/AgenturmStatus</code> is an optional, user-launched SwiftUI <code>MenuBarExtra</code> (<code>AgenturmStatus.app</code>) that reports only verified minimal collector freshness and attention metadata from the D-030B authenticated read-only status interface. It is outside the Cargo workspace: the ordinary Rust CLI builds and ships independently, with no Swift toolchain, Apple developer team, certificate, Apple ID, notarization or App Store dependency.</p>
+<p>Full build, configuration, state and checklist details live in <a href="../extras/AgenturmStatus/README.md"><code>extras/AgenturmStatus/README.md</code></a>.</p>
+
+<h2>Read-only, minimal status boundary</h2>
+<p>The companion uses only:</p>
+<ul>
+  <li><code>GET /api/health</code> with <code>Authorization: Bearer &lt;token&gt;</code></li>
+  <li><code>GET /api/sessions?limit=1</code> with the returned <code>X-Agenturm-History-Binding</code></li>
+  <li><code>POST /v1/history/read</code> with the documented <code>native_attention</code> query (<code>limit: 64</code>, <code>include_receiver_clock: true</code>)</li>
+</ul>
+<p>The endpoint must be a literal loopback <code>http://127.0.0.1:&lt;port&gt;</code> or <code>http://[::1]:&lt;port&gt;</code> URL; the token file must be an owner-only <code>0600</code> regular non-symlink file containing 64 lowercase hex digits with at most one trailing newline. It never opens SQLite, reparses logs, starts or duplicates the D-020 collector, sends prompts, acknowledges requests, or writes history. It never displays or logs session/event/source/turn/worker IDs, prompts, commands, token bytes or private fields; only counts, session presence and a receiver-clock latest-activity age are shown.</p>
+<table>
+  <thead><tr><th>State</th><th>Trigger</th></tr></thead>
+  <tbody>
+    <tr><td>Disconnected</td><td>connection failure, timeout or dropped connection</td></tr>
+    <tr><td>Access denied</td><td><code>401</code>/<code>403</code> or envelope <code>unauthorized</code></td></tr>
+    <tr><td>History binding stale</td><td><code>409</code>/<code>428</code>, replaced binding/snapshot or mismatched reply binding</td></tr>
+    <tr><td>Service unavailable</td><td><code>503</code> or envelope <code>unavailable</code></td></tr>
+    <tr><td>Invalid response</td><td>unexpected metadata/HTTP status</td></tr>
+    <tr><td>Not configured</td><td>invalid local endpoint/arguments or token file</td></tr>
+    <tr><td>Connected · empty</td><td>successful empty sessions and attention</td></tr>
+    <tr><td>Connected</td><td>successful non-empty sessions/attention metadata</td></tr>
+  </tbody>
+</table>
+<p>Refresh re-attaches from <code>/api/health</code> after a stale binding.</p>
+
+<h2>Notifications, polling and lifecycle</h2>
+<p>Share notification policy with D-026 by <strong>delegation</strong>: the companion is display-only. It never requests notification permission, sends banners or writes delivery claims, so D-026's deduplicated owner remains the only alert path and duplicate alerts cannot be produced.</p>
+<p>Polling is bounded and single-flight: 5 s while the menu is open, 30 s idle, exponential reconnect backoff 2 s → 60 s on failures, suspension on sleep with an immediate refresh on wake/manual refresh, 5 s per-request I/O budget and a 1 MiB reply cap. Quit cancels the active loopback socket, joins the poller and closes only the companion's own resources (plus any cockpit launch helper it spawned); it never signals or changes the collector/service.</p>
+<p>The menu offers <strong>Open Cockpit</strong>, <strong>Refresh</strong> and <strong>Quit</strong> (Cmd+O/R/Q). Open Cockpit starts <code>agenturm cockpit --endpoint … --token-file …</code> in Terminal via a fixed AppleScript with POSIX-quoted argv values; token contents are never part of the command. Defaults can be overridden with <code>--endpoint</code>, <code>--token-file</code>, <code>--agenturm</code> or the corresponding <code>AGENTURM_STATUS_*</code>/<code>AGENTURM_COCKPIT_BIN</code> environment variables.</p>
+
+<h2>Build, test and sign (local, credential-free)</h2>
+<pre><code># Headless model/status client tests with a fake loopback HTTP endpoint
+extras/AgenturmStatus/scripts/test.sh
+
+# Package and ad-hoc sign build/AgenturmStatus.app (no developer team)
+extras/AgenturmStatus/scripts/build-app.sh
+
+# Run the bundle against a D-030B authenticated reader
+open extras/AgenturmStatus/build/AgenturmStatus.app --args \
+  --endpoint http://127.0.0.1:4318 \
+  --token-file /private/tmp/d30b/read-token</code></pre>
+<p>Manual verification: after <code>codesign --force --sign - --timestamp=none extras/AgenturmStatus/build/AgenturmStatus.app</code>, <code>codesign --verify --deep --strict --verbose=2 …</code> and <code>codesign -dv --verbose=4 …</code> must report <code>Signature=adhoc</code> and <code>TeamIdentifier=not set</code>; <code>plutil -lint</code> checks <code>Info.plist</code>. No <code>DEVELOPMENT_TEAM</code> is configured.</p>
+
+<h2>Native macOS checklist (manual; currently skipped)</h2>
+<p>Headless CI verifies compilation, model/status client tests, transport bounds, polling/backoff/cancellation and ad-hoc bundling; it cannot automate menu bar or visual GUI behavior. Run on a disposable Apple Silicon GUI user with a synthetic private root, synthetic token, D-030B reader and D-020 collector:</p>
+<ol>
+  <li>Start the authenticated reader and managed collector; confirm collector status is running.</li>
+  <li>Launch the ad-hoc app with explicit args; confirm the menu bar extra appears with no Dock window and only verified state/counts/freshness.</li>
+  <li>Exercise empty/valid states, then stop reader (Disconnected), obtain <code>503</code> (Unavailable), use a wrong token (Access denied 401), change/restore binding (Stale binding 409/428 then recovery), and restart reader/collector (automatic reconnect).</li>
+  <li>Stop and restart the collector while the companion is open; freshness recovers. Quit companion (button and Cmd+Q); confirm its process/connections are gone while collector PID/state/history writes are unchanged. Confirm the companion never starts, stops or duplicates the collector.</li>
+  <li>Enable D-026 notifications; trigger one synthetic attention request and confirm one banner at most with no companion notification/claim duplicate.</li>
+  <li>Check keyboard/VoiceOver focus, accessibility labels, Tab navigation, Cmd+O/R/Q behavior (Open Cockpit disabled with explanation when no executable). Check light and dark appearance legibility.</li>
+  <li>Confirm <code>codesign -dv</code> shows ad-hoc/no team and no Apple credentials are requested.</li>
+</ol>
+
+<h2>Recorded validation</h2>
+<ul>
+  <li>Native macOS CI (temporary workflow branch <code>macos/D-034-ci</code>, <code>macos-15</code>): run <a href="https://github.com/abhishekash/agenturm/actions/runs/49972040718">49972040718</a> on code commit <code>f06a144d</code> — Swift 6.1.2 (<code>swiftlang-6.1.2.1.2 clang-1700.0.13.5</code>), target <code>arm64-apple-macosx15.0</code>, macOS 15.8.3 (<code>24H241</code>), Xcode 16.4.
+    <ul>
+      <li><code>swift test</code>: <strong>14 tests, 0 failures</strong> (fake HTTP endpoint auth/denial/stale/unavailable/empty/valid, no raw content, token policy, polling bounds/backoff, poller suspend/refresh/stop, in-flight socket cancellation, cockpit command quoting/no token bytes).</li>
+      <li><code>build-app.sh</code>: release build; <code>Info.plist: OK</code>; <code>AgenturmStatus.app</code> assembled with Mach-O arm64 executable; <code>codesign --verify --deep --strict</code> valid; <code>Signature=adhoc</code>; <code>TeamIdentifier=not set</code>; no <code>DEVELOPMENT_TEAM</code>.</li>
+      <li>Branch diff vs <code>5988cc7665108049cb204dd4c7b978c916a51ce9</code> touched only <code>extras/AgenturmStatus/**</code> (plus these docs); no Rust/Cargo/workflow changes.</li>
+    </ul>
+  </li>
+  <li>Linux: <code>cargo check --workspace --locked</code> passed unchanged (<code>x86_64-unknown-linux-gnu</code>); no Rust files changed.</li>
+  <li><strong>Skipped/GUI gaps:</strong> the native checklist above, real menu bar/keyboard/VoiceOver interaction, light/dark visual inspection, real Notification Center/Terminal permission prompts, and the real collector running/stopped/restarted GUI pass were not executed headlessly and are not claimed as passes.</li>
+</ul>
+</main>
+</body>
+</html>
