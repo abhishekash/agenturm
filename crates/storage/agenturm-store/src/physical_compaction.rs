@@ -12,9 +12,12 @@
 //! Staging directories are scoped to a canonical database identity (path,
 //! device and inode) and carry an owner-only identity marker. Crash recovery
 //! only removes validated stale staging for the same database; unrelated or
-//! unmarked directories and other databases' staging are preserved. Dry-run
-//! staging is created under the temporary directory, so its free-space
-//! preflight measures that filesystem, and its projected after-bytes are a
+//! unmarked directories and other databases' staging are preserved. Free-space
+//! preflight is a peak bound rather than a single-copy estimate: actual
+//! compaction covers a full candidate copy, SQLite VACUUM temporary storage,
+//! cutover WAL frames, sidecars and a safety margin; dry-run additionally
+//! covers the source snapshot copy under the temporary directory whose
+//! filesystem capacity is measured. Dry-run projected after-bytes are a
 //! conservative bound that keeps pre-existing WAL, SHM and rollback journal
 //! sidecars instead of assuming they will be removed.
 //!
@@ -56,6 +59,10 @@ pub struct CompactionFootprint {
     pub total_bytes: u64,
 }
 
+/// Free-space preflight status. `required_bytes` is a conservative peak bound
+/// covering source/candidate/snapshot copies, SQLite VACUUM temporary storage,
+/// cutover WAL frames, sidecars and a safety margin. Dry-run measures the
+/// temporary staging filesystem where its snapshot and candidate are written.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CompactionSpaceStatus {
     pub required_bytes: Option<u64>,
@@ -305,6 +312,8 @@ mod platform {
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )
             .map_err(|_| Failure::error("staged snapshot could not be opened"))?;
+            #[cfg(test)]
+            test_faults::observe_snapshot(staging_directory_bytes(work.path(), 0));
             build_candidate_from(&snapshot_connection, &candidate)?;
             drop(snapshot_connection);
             let candidate_pages = verify_candidate(&candidate, &snapshot_digest, report)?;
@@ -379,7 +388,7 @@ mod platform {
             .map_err(|_| Failure::error("writer lease became invalid before cutover"))?;
         maybe_fault(FaultPoint::BeforeCutover, None)?;
 
-        let after_pages = cutover_candidate(&candidate, destination, &source_digest)?;
+        let after_pages = cutover_candidate(&candidate, destination, &source_digest, &canonical)?;
         maybe_fault(FaultPoint::AfterCutover, None)?;
         lease
             .verify_admission()
@@ -417,23 +426,65 @@ mod platform {
             .ok_or_else(|| Failure::error("available free space exceeds the supported range"))
     }
 
+    const SPACE_SAFETY_MIN_BYTES: u64 = 1024 * 1024;
+
+    fn space_safety_margin(source_bytes: u64) -> u64 {
+        source_bytes
+            .checked_div(8)
+            .unwrap_or(0)
+            .max(SPACE_SAFETY_MIN_BYTES)
+    }
+
     fn required_candidate_space(footprint: &CompactionFootprint) -> Result<u64, Failure> {
-        footprint
+        let source = footprint
             .main_bytes
             .checked_add(footprint.wal_bytes)
+            .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
+        let doubled = source
+            .checked_mul(2)
+            .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
+        let sidecar_margin = footprint
+            .journal_bytes
+            .checked_add(footprint.shm_bytes)
+            .and_then(|value| value.checked_add(footprint.other_sidecar_bytes))
+            .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
+        doubled
+            .checked_add(sidecar_margin)
+            .and_then(|value| value.checked_add(space_safety_margin(source)))
             .ok_or_else(|| Failure::error("required free space exceeds the supported range"))
     }
 
     fn required_dry_run_space(footprint: &CompactionFootprint) -> Result<u64, Failure> {
-        let snapshot = footprint
+        let source = footprint
             .main_bytes
             .checked_add(footprint.wal_bytes)
-            .and_then(|value| value.checked_add(footprint.journal_bytes))
             .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
-        let candidate_upper = required_candidate_space(footprint)?;
+        let snapshot = source
+            .checked_add(footprint.journal_bytes)
+            .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
+        let candidate_and_vacuum_peak = source
+            .checked_mul(2)
+            .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
+        let sidecar_margin = footprint
+            .journal_bytes
+            .checked_add(footprint.shm_bytes)
+            .and_then(|value| value.checked_add(footprint.other_sidecar_bytes))
+            .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
         snapshot
-            .checked_add(candidate_upper)
+            .checked_add(candidate_and_vacuum_peak)
+            .and_then(|value| value.checked_add(sidecar_margin))
+            .and_then(|value| value.checked_add(space_safety_margin(source)))
             .ok_or_else(|| Failure::error("required free space exceeds the supported range"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_required_candidate_space(footprint: &CompactionFootprint) -> u64 {
+        required_candidate_space(footprint).expect("required candidate space")
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_required_dry_run_space(footprint: &CompactionFootprint) -> u64 {
+        required_dry_run_space(footprint).expect("required dry-run space")
     }
 
     fn project_after(
@@ -1431,6 +1482,12 @@ mod platform {
                 }
             }
         }
+        #[cfg(test)]
+        test_faults::observe_candidate_full(
+            fs::symlink_metadata(candidate_path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0),
+        );
         let journal_mode: String = candidate
             .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
             .map_err(|_| Failure::error("compacted candidate journal mode could not be reset"))?;
@@ -1456,6 +1513,12 @@ mod platform {
             }
         }
         sync_file(candidate_path)?;
+        #[cfg(test)]
+        test_faults::observe_candidate_final(
+            fs::symlink_metadata(candidate_path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0),
+        );
         maybe_fault(FaultPoint::AfterCandidateBuilt, Some(candidate_path))?;
         Ok(())
     }
@@ -1515,7 +1578,10 @@ mod platform {
         candidate_path: &Path,
         mut destination: Connection,
         expected: &LogicalDigest,
+        database_path: &Path,
     ) -> Result<CompactionPageStatus, Failure> {
+        #[cfg(not(test))]
+        let _ = database_path;
         let candidate = Connection::open_with_flags(
             candidate_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -1542,6 +1608,16 @@ mod platform {
             }
         }
         drop(candidate);
+        #[cfg(test)]
+        {
+            let candidate_bytes = fs::symlink_metadata(candidate_path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            let wal_bytes = fs::symlink_metadata(suffixed(database_path, "-wal"))
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            test_faults::observe_cutover(candidate_bytes.saturating_add(wal_bytes));
+        }
         maybe_fault(FaultPoint::AfterCutoverCommit, None)?;
         let journal_mode: String = destination
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
@@ -1771,9 +1847,23 @@ pub(crate) mod test_faults {
         InsecureCandidate,
     }
 
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub(crate) struct PeakObservation {
+        pub(crate) snapshot_bytes: u64,
+        pub(crate) candidate_full_bytes: u64,
+        pub(crate) candidate_final_bytes: u64,
+        pub(crate) cutover_bytes: u64,
+    }
+
     thread_local! {
         static PLAN: RefCell<Option<(FaultPoint, FaultAction)>> = const { RefCell::new(None) };
         static SPACE: Cell<Option<u64>> = const { Cell::new(None) };
+        static PEAK: RefCell<PeakObservation> = const { RefCell::new(PeakObservation {
+            snapshot_bytes: 0,
+            candidate_full_bytes: 0,
+            candidate_final_bytes: 0,
+            cutover_bytes: 0,
+        }) };
     }
 
     pub(crate) struct FaultGuard;
@@ -1804,6 +1894,30 @@ pub(crate) mod test_faults {
 
     pub(crate) fn space_override() -> Option<u64> {
         SPACE.with(Cell::get)
+    }
+
+    pub(crate) fn reset_peak() {
+        PEAK.with(|peak| *peak.borrow_mut() = PeakObservation::default());
+    }
+
+    pub(crate) fn observe_snapshot(bytes: u64) {
+        PEAK.with(|peak| peak.borrow_mut().snapshot_bytes = bytes);
+    }
+
+    pub(crate) fn observe_candidate_full(bytes: u64) {
+        PEAK.with(|peak| peak.borrow_mut().candidate_full_bytes = bytes);
+    }
+
+    pub(crate) fn observe_candidate_final(bytes: u64) {
+        PEAK.with(|peak| peak.borrow_mut().candidate_final_bytes = bytes);
+    }
+
+    pub(crate) fn observe_cutover(bytes: u64) {
+        PEAK.with(|peak| peak.borrow_mut().cutover_bytes = bytes);
+    }
+
+    pub(crate) fn peak_observation() -> PeakObservation {
+        PEAK.with(|peak| *peak.borrow())
     }
 
     pub(crate) fn maybe_fault(
@@ -1885,7 +1999,9 @@ mod test_faults {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
-    use super::test_faults::{FaultAction, install as install_fault, set_space_override};
+    use super::test_faults::{
+        FaultAction, install as install_fault, peak_observation, reset_peak, set_space_override,
+    };
     use super::*;
     use crate::{
         ObservationBatch, ObservationIdentity, ObservationKind, Store, StoredObservation,
@@ -2308,6 +2424,97 @@ mod tests {
             ok.reason.as_deref().unwrap_or("missing reason")
         );
         open_consistent(&db, &digest);
+    }
+
+    #[test]
+    fn v2_b06_space_bound() {
+        for (label, keep_bytes, free_bytes) in
+            [("free-page", 0, 512 * 1024), ("dense", 1024 * 1024, 0)]
+        {
+            let scratch = Scratch::new(&format!("space-bound-{label}"));
+            let db = create_database(&scratch, keep_bytes, free_bytes, 4);
+            let digest = database_digest(&db);
+            if label == "free-page" {
+                let free_pages: i64 =
+                    Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .unwrap()
+                        .pragma_query_value(None, "freelist_count", |row| row.get(0))
+                        .unwrap();
+                assert!(free_pages > 0, "free-page fixture must have free pages");
+            }
+
+            reset_peak();
+            let dry = compact_database(&db, true);
+            assert_eq!(
+                dry.status,
+                CompactionStatus::Ok,
+                "{label} dry-run: {}",
+                dry.reason.as_deref().unwrap_or("missing reason")
+            );
+            let dry_bound = dry.free_space.required_bytes.unwrap();
+            let before = dry.before.clone().unwrap();
+            let dry_observation = peak_observation();
+            let dry_observed_peak = dry_observation
+                .snapshot_bytes
+                .saturating_add(dry_observation.candidate_full_bytes)
+                .saturating_add(dry_observation.candidate_final_bytes);
+            assert!(dry_observation.snapshot_bytes > 0);
+            assert!(dry_observation.candidate_full_bytes > 0);
+            assert!(dry_observation.candidate_final_bytes > 0);
+            assert!(
+                dry_bound >= dry_observed_peak,
+                "{label} dry-run bound {dry_bound} < observed peak {dry_observed_peak}"
+            );
+            assert_eq!(
+                dry_bound,
+                super::platform::test_required_dry_run_space(&before)
+            );
+
+            // Exactly the reported dry-run bound must be accepted.
+            {
+                let _space = set_space_override(Some(dry_bound));
+                let dry_exact = compact_database(&db, true);
+                assert_eq!(
+                    dry_exact.status,
+                    CompactionStatus::Ok,
+                    "{label} dry-run exact bound: {}",
+                    dry_exact.reason.as_deref().unwrap_or("missing reason")
+                );
+                assert_eq!(dry_exact.free_space.required_bytes, Some(dry_bound));
+                assert_eq!(dry_exact.free_space.sufficient, Some(true));
+            }
+
+            let actual_bound = super::platform::test_required_candidate_space(&before);
+            reset_peak();
+            {
+                let _space = set_space_override(Some(actual_bound));
+                let actual = compact_database(&db, false);
+                assert_eq!(
+                    actual.status,
+                    CompactionStatus::Ok,
+                    "{label} actual exact bound: {}",
+                    actual.reason.as_deref().unwrap_or("missing reason")
+                );
+                assert_eq!(actual.free_space.required_bytes, Some(actual_bound));
+                assert_eq!(actual.free_space.sufficient, Some(true));
+                let observation = peak_observation();
+                let vacuum_peak = observation
+                    .candidate_full_bytes
+                    .saturating_add(observation.candidate_final_bytes);
+                let observed_peak = vacuum_peak.max(observation.cutover_bytes);
+                assert!(observation.candidate_full_bytes > 0);
+                assert!(observation.candidate_final_bytes > 0);
+                assert!(observation.cutover_bytes > 0);
+                assert!(
+                    actual_bound >= observed_peak,
+                    "{label} actual bound {actual_bound} < observed peak {observed_peak} (full={}, final={}, cutover={})",
+                    observation.candidate_full_bytes,
+                    observation.candidate_final_bytes,
+                    observation.cutover_bytes
+                );
+            }
+            open_consistent(&db, &digest);
+        }
     }
 
     #[test]
