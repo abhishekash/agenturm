@@ -552,6 +552,22 @@ impl<W: Write> Backend for CompactBackend<W> {
                 (edge_distance, y, pending[index].x)
             });
         }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/d035-frame-debug.log")
+        {
+            use std::io::Write as _;
+            let _ = writeln!(
+                f,
+                "DEBUG draw pending={} width={} height={} full={} order0={:?}",
+                pending.len(),
+                width,
+                height,
+                full_frame,
+                order.first().map(|&i| (pending[i].x, pending[i].y))
+            );
+        }
         let Self {
             rows,
             frame,
@@ -561,7 +577,24 @@ impl<W: Write> Backend for CompactBackend<W> {
         } = self;
         paint(&pending, &order, rows, frame);
         let frame = std::mem::take(frame);
+        let len = frame.len();
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/d035-frame-debug.log")
+        {
+            use std::io::Write as _;
+            let _ = writeln!(f, "DEBUG write_start len={len}");
+        }
         let result = self.writer.write_all(&frame);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/d035-frame-debug.log")
+        {
+            use std::io::Write as _;
+            let _ = writeln!(f, "DEBUG write_done len={len} ok={}", result.is_ok());
+        }
         self.frame = frame;
         result
     }
