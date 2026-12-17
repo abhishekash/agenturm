@@ -1,0 +1,81 @@
+name: D-030B macOS native broker and interoperability qualification
+
+on:
+  push:
+    branches: [ci/d030b-native-30a740d0]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 55
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          [[ $(git diff --name-only 30a740d0fd4b3aec67c8a851039e8807ce998a35 HEAD) == '.github/workflows/validate-d030b-native.yml' ]]
+          git merge-base --is-ancestor 30a740d0fd4b3aec67c8a851039e8807ce998a35 HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: Darwin workspace all-targets check
+        run: CARGO_BUILD_JOBS=1 cargo check --locked --workspace --all-targets --target aarch64-apple-darwin
+      - name: D-030B native storage service IPC suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_suite() {
+            local label=$1
+            shift
+            local log="$RUNNER_TEMP/$label.log"
+            if ! CARGO_BUILD_JOBS=1 cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            tail -n 12 "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          run_suite d030b-storage-lib -p agenturm-storage-service --lib
+          log="$RUNNER_TEMP/d030b-native-listener.log"
+          if ! CARGO_BUILD_JOBS=1 cargo test --locked -p agenturm-storage-service --test native_listener > "$log" 2>&1; then
+            cat "$log"
+            exit 1
+          fi
+          cat "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          grep -q 'darwin_same_user_peer_is_verified_for_configured_roles_and_bounds_requests ... ok' "$log"
+          run_suite d030b-contract -p agenturm-storage-service-contract
+          log="$RUNNER_TEMP/d030b-contract-darwin.log"
+          grep -q 'darwin_same_user_policy_verifies_kernel_getpeereid_credentials ... ok' "$log" || {
+            echo 'Expected Darwin getpeereid policy test did not run'
+            cat "$log"
+            exit 1
+          }
+      - name: D-030B portable remote history and broker CLI suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_suite() {
+            local label=$1
+            shift
+            local log="$RUNNER_TEMP/$label.log"
+            if ! CARGO_BUILD_JOBS=1 cargo test --locked "$@" > "$log" 2>&1; then
+              cat "$log"
+              return 1
+            fi
+            tail -n 12 "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          }
+          run_suite d030b-remote-history -p agenturm-app --lib remote_history
+          run_suite d030b-broker-cli -p agenturm-app --lib broker_cli
