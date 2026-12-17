@@ -5672,6 +5672,42 @@ pub enum WorkspaceExit {
     Signal(i32),
 }
 
+const PROMPT_RESULT_POLL: Duration = Duration::from_millis(1);
+/// Avoid a redundant full-screen loading frame when the first prompt page
+/// returns quickly; slow loads still show the placeholder after this delay.
+const PROMPT_LOADING_RENDER_DELAY: Duration = Duration::from_millis(50);
+/// Keep the reader shell and its prompt body as distinct rendered updates:
+/// a fast cached reveal must not land in the same PTY burst as the shell that
+/// announces the reader. Slow reveals are unaffected once this gap elapsed.
+const PROMPT_BODY_RENDER_GAP: Duration = Duration::from_millis(16);
+
+fn next_poll_wait(
+    prompt_waiting: bool,
+    waiting: bool,
+    result_poll: Duration,
+    idle_poll: Duration,
+) -> Duration {
+    if prompt_waiting {
+        PROMPT_RESULT_POLL
+    } else if waiting {
+        result_poll
+    } else {
+        idle_poll
+    }
+}
+
+fn prompt_body_wait(
+    shell_frame: Option<Instant>,
+    now: Instant,
+    awaiting_body: bool,
+) -> Option<Duration> {
+    if !awaiting_body {
+        return None;
+    }
+    let ready_at = shell_frame? + PROMPT_BODY_RENDER_GAP;
+    (now < ready_at).then(|| ready_at.duration_since(now))
+}
+
 /// Run the interactive session workspace. All database and extension work
 /// runs on the loader thread while the terminal handles input and resize.
 pub fn run_workspace(
@@ -5870,6 +5906,8 @@ fn run_workspace_internal(
             let mut dirty = true;
             let idle_poll = Duration::from_millis(80);
             let mut result_poll = idle_poll;
+            let mut prompt_shell_frame: Option<Instant> = None;
+            let mut prompt_loading_since: Option<Instant> = None;
             loop {
                 if let Some(signal) = signals.take() {
                     stop.store(true, Ordering::Release);
@@ -5919,7 +5957,16 @@ fn run_workspace_internal(
                     dirty = true;
                 }
                 dirty |= workspace.poll_readers(&mut roster_wake_render_at);
-                if let Ok(result) = results.try_recv() {
+                let prompt_body_held = prompt_body_wait(
+                    prompt_shell_frame,
+                    Instant::now(),
+                    workspace
+                        .prompt_nav
+                        .as_ref()
+                        .is_some_and(|nav| nav.read_pending() && !nav.reader_open()),
+                )
+                .is_some();
+                if !prompt_body_held && let Ok(result) = results.try_recv() {
                     if matches!(workspace.pending, Some(Change::RefreshSessions)) {
                         let wake = workspace.roster_wake_at.take();
                         if matches!(&result, Ok(WorkspaceResponse::Sessions(_))) {
@@ -5965,7 +6012,19 @@ fn run_workspace_internal(
                         .as_ref()
                         .is_some_and(|nav| nav.reader_open() || nav.read_pending())
                     && !appearance.active();
-                if dirty {
+                let loading_initial = workspace
+                    .prompt_nav
+                    .as_ref()
+                    .is_some_and(prompt::PromptNavigator::loading_initial_page);
+                if loading_initial {
+                    prompt_loading_since.get_or_insert_with(Instant::now);
+                } else {
+                    prompt_loading_since = None;
+                }
+                let defer_loading_render = loading_initial
+                    && prompt_loading_since
+                        .is_some_and(|started| started.elapsed() < PROMPT_LOADING_RENDER_DELAY);
+                if dirty && !defer_loading_render {
                     result_poll = Duration::from_millis(8);
                     let active = workspace.private_display_gate();
                     let gate = active.as_ref().and_then(|active| active.lock().ok());
@@ -5996,6 +6055,19 @@ fn run_workspace_internal(
                     }
                     workspace.acknowledge_redaction();
                     drop(gate);
+                    if workspace
+                        .prompt_nav
+                        .as_ref()
+                        .is_some_and(|nav| nav.read_pending() && !nav.reader_open())
+                    {
+                        prompt_shell_frame = Some(Instant::now());
+                    } else if !workspace
+                        .prompt_nav
+                        .as_ref()
+                        .is_some_and(|nav| nav.read_pending())
+                    {
+                        prompt_shell_frame = None;
+                    }
                     dirty = false;
                 }
                 // Async work can queue a public resume command without a
@@ -6028,24 +6100,30 @@ fn run_workspace_internal(
                             workspace.view_io.queued_clipboard.pop_front();
                     }
                 }
-                // A completed loader request cannot wake crossterm. Check soon
-                // after dispatch, then back off while a slow read is running.
-                let wait = if workspace
-                    .prompt_nav
-                    .as_ref()
-                    .is_some_and(|nav| nav.read_pending())
-                {
-                    Duration::from_millis(8)
-                } else if workspace.pending.is_some()
+                // A completed loader request cannot wake crossterm. Keep the
+                // prompt open/reveal lane on a short bounded poll instead of
+                // the idle backoff so page and reveal results surface promptly
+                // even when the host timer is coarse.
+                let prompt_waiting = workspace.prompt_nav.is_some()
+                    && (workspace.pending.is_some()
+                        || workspace.prompt_receiver.is_some()
+                        || workspace
+                            .prompt_nav
+                            .as_ref()
+                            .is_some_and(|nav| nav.read_pending()));
+                let waiting = workspace.pending.is_some()
                     || workspace.prompt_receiver.is_some()
                     || workspace.roster_refresh.is_some()
                     || workspace.view_io.clipboard.is_some()
-                    || workspace.view_io.native_copy.is_some()
-                {
-                    result_poll
-                } else {
-                    idle_poll
-                };
+                    || workspace.view_io.native_copy.is_some();
+                let awaiting_body = workspace
+                    .prompt_nav
+                    .as_ref()
+                    .is_some_and(|nav| nav.read_pending() && !nav.reader_open());
+                let wait = prompt_body_wait(prompt_shell_frame, Instant::now(), awaiting_body)
+                    .unwrap_or_else(|| {
+                        next_poll_wait(prompt_waiting, waiting, result_poll, idle_poll)
+                    });
                 result_poll = (result_poll * 2).min(idle_poll);
                 if event::poll(wait)? {
                     match event::read()? {
@@ -12853,5 +12931,38 @@ mod tests {
         assert!(
             matches!(requests.try_recv(), Ok(WorkspaceRequest::Work(WorkCommand::PromptPage { anchor: selected, before: Some(_) })) if selected == anchor)
         );
+    }
+    #[test]
+    fn prompt_result_polling_stays_bounded_while_prompt_ui_is_active() {
+        let result_poll = Duration::from_millis(32);
+        let idle_poll = Duration::from_millis(80);
+        assert_eq!(
+            next_poll_wait(true, true, result_poll, idle_poll),
+            PROMPT_RESULT_POLL
+        );
+        assert_eq!(PROMPT_RESULT_POLL, Duration::from_millis(1));
+        assert_eq!(
+            next_poll_wait(false, true, result_poll, idle_poll),
+            result_poll
+        );
+        assert_eq!(
+            next_poll_wait(false, false, result_poll, idle_poll),
+            idle_poll
+        );
+    }
+
+    #[test]
+    fn prompt_body_render_gap_separates_shell_and_cached_reveal_frames() {
+        let drawn = Instant::now();
+        assert_eq!(
+            prompt_body_wait(Some(drawn), drawn, true),
+            Some(PROMPT_BODY_RENDER_GAP)
+        );
+        assert_eq!(
+            prompt_body_wait(Some(drawn), drawn + PROMPT_BODY_RENDER_GAP, true),
+            None
+        );
+        assert_eq!(prompt_body_wait(Some(drawn), drawn, false), None);
+        assert_eq!(prompt_body_wait(None, drawn, true), None);
     }
 }
