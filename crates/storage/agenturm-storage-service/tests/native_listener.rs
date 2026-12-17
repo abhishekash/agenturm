@@ -59,6 +59,16 @@ fn create_roots(root: &Path) -> (PathBuf, PathBuf) {
     let transport = root.join("transport");
     fs::create_dir(&data).unwrap();
     fs::create_dir(&transport).unwrap();
+    // Hosted macOS runners place /private/tmp in the wheel group, so newly
+    // created fixture directories can inherit wheel instead of this process's
+    // effective group. The test user owns these directories and may chgrp them
+    // to its own effective GID; make that explicit instead of requiring root
+    // setup on the runner. Product group/mode ownership checks stay unchanged.
+    // SAFETY: getegid accepts no pointers.
+    let gid = unsafe { libc::getegid() };
+    for path in [&root, &data, &transport] {
+        std::os::unix::fs::chown(path, None, Some(gid)).unwrap();
+    }
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(&transport, fs::Permissions::from_mode(0o2710)).unwrap();
