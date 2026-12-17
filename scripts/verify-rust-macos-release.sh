@@ -335,7 +335,9 @@ expect_stage_failure "formula downgrade" 9.9.8 "$mirror/rust-v9.9.8" "$mirror/as
 
 drift_tap="$work/drift-tap"
 cp -R "$tap" "$drift_tap"
-sed -i 's/^  sha256 "[0-9a-f]\{64\}"/  sha256 "0000000000000000000000000000000000000000000000000000000000000000"/' "$drift_tap/Formula/agenturm.rb"
+sed 's/^  sha256 "[0-9a-f]\{64\}"/  sha256 "0000000000000000000000000000000000000000000000000000000000000000"/' \
+    "$drift_tap/Formula/agenturm.rb" > "$work/drift-formula.rb"
+mv "$work/drift-formula.rb" "$drift_tap/Formula/agenturm.rb"
 git -C "$drift_tap" add Formula/agenturm.rb
 git -C "$drift_tap" commit -q -m "Introduce same-version formula drift"
 drift_hash=$(file_sha "$drift_tap/Formula/agenturm.rb")
