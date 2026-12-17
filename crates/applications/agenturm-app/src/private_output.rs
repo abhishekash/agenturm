@@ -168,6 +168,20 @@ mod unix {
         use std::io::Read;
         use std::os::fd::AsFd;
 
+        fn comparable_status_flags(flags: libc::c_int) -> libc::c_int {
+            // Darwin records a kernel-managed FWASWRITTEN flag after a pipe
+            // write that F_SETFL cannot clear. Compare only the user-mutable
+            // status and access bits the product saves and restores.
+            flags & (libc::O_NONBLOCK | libc::O_APPEND | libc::O_ACCMODE)
+        }
+
+        fn assert_restored_status(fd: BorrowedFd<'_>, original: libc::c_int) {
+            assert_eq!(
+                comparable_status_flags(status_flags(fd).unwrap()),
+                comparable_status_flags(original)
+            );
+        }
+
         #[test]
         fn an_unread_full_pipe_expires_without_late_bytes_and_restores_flags() {
             let (mut read_end, write_end) = io::pipe().unwrap();
@@ -201,7 +215,7 @@ mod unix {
             );
             drop(output);
             drop(fill);
-            assert_eq!(status_flags(fd).unwrap(), original);
+            assert_restored_status(fd, original);
             drop(write_end);
             assert_eq!(read_end.read_to_end(&mut contents).unwrap(), 0);
         }
@@ -216,7 +230,7 @@ mod unix {
                 output.write_all(b"fixture\n").unwrap();
                 output.flush().unwrap();
                 output.restore().unwrap();
-                assert_eq!(status_flags(fd).unwrap(), original);
+                assert_restored_status(fd, original);
             }
             let mut published = [0; 8];
             read_end.read_exact(&mut published).unwrap();
@@ -228,7 +242,7 @@ mod unix {
                 panic!("test unwind");
             });
             assert!(unwind.is_err());
-            assert_eq!(status_flags(fd).unwrap(), original);
+            assert_restored_status(fd, original);
         }
     }
 }
