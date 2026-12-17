@@ -292,7 +292,6 @@ fn apply_batch(
         cursor,
         retention::MAX_RETENTION_BATCH_RECORDS,
     )?;
-    crate::native_attention::prune_before(transaction, cutoff)?;
     let removed = batch.removed_observations;
     let applied_state = retention::read_state(transaction)?;
     job.cursor = batch.cursor.map(|cursor| RetentionMaintenanceCursor {
@@ -304,6 +303,11 @@ fn apply_batch(
         if job.cutoff_unix_ns < applied_state.cutoff_unix_ns.max(0) as u64 {
             return Err(StoreError::Invalid("retention cutoff cannot decrease"));
         }
+        // Native-attention metadata is keyed to the full receipt cutoff, not
+        // to a single observation batch. Scrub it only in the final path where
+        // the full cutoff and final visibility barrier commit atomically, so
+        // an active or cancelled first batch cannot clear later-batch metadata.
+        crate::native_attention::prune_before(transaction, cutoff)?;
         let barrier = retention::advance_retention_state(transaction, Some(job.cutoff_unix_ns))?;
         job.batches_committed = job
             .batches_committed
@@ -617,6 +621,9 @@ mod test_faults {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_attention::{
+        NativeAttentionCapture, NativeAttentionKind, NativeAttentionScope,
+    };
     use crate::{
         AutomaticRetentionPolicy, CommitOutcome, ObservationBatch, ObservationIdentity,
         ObservationKind, ObservationQuery, StoredObservation, StoredScope,
@@ -680,13 +687,17 @@ mod tests {
         )
     }
 
-    fn seed_eligible_rows(store: &mut Store, count: usize) -> String {
+    fn seed_observations(
+        store: &mut Store,
+        count: usize,
+        mut make: impl FnMut(usize) -> StoredObservation,
+    ) -> String {
         let mut cursor: Option<String> = None;
         let mut start = 0;
         let mut step = 0;
         while start < count {
             let end = (start + 400).min(count);
-            let observations = (start..end).map(eligible_observation).collect();
+            let observations = (start..end).map(&mut make).collect();
             step += 1;
             let next_cursor = format!("ingest-{step}");
             let batch = ObservationBatch::new_deterministic(
@@ -706,6 +717,101 @@ mod tests {
             start = end;
         }
         cursor.unwrap_or_default()
+    }
+
+    fn seed_eligible_rows(store: &mut Store, count: usize) -> String {
+        seed_observations(store, count, eligible_observation)
+    }
+
+    fn seed_native_attention_fixture(store: &mut Store) -> [String; 3] {
+        let identity = store.history_identity().unwrap();
+        let binding = match store.read_incarnation().unwrap() {
+            Some(incarnation) => format!("{identity}:{incarnation}"),
+            None => identity,
+        };
+        seed_observations(store, 1201, |index| {
+            let mut row = eligible_observation(index);
+            row.identity.turn_id = Some(format!("turn-{index:04}"));
+            row
+        });
+        let collector = agenturm_kernel::ExtensionId::parse("otlp.attention").unwrap();
+        let anchors = [0usize, 600, 1100];
+        let mut ids = Vec::with_capacity(anchors.len());
+        for (slot, index) in anchors.into_iter().enumerate() {
+            let capture = NativeAttentionCapture {
+                history_binding: binding.clone(),
+                scope: NativeAttentionScope {
+                    source_id: SOURCE.into(),
+                    session_id: format!("session-{}", index % 5),
+                    turn_id: format!("turn-{index:04}"),
+                    worker_id: None,
+                },
+                sender_id: format!("{:032x}", slot + 1),
+                event_id: format!("attention-{slot}"),
+                sequence: 1,
+                kind: NativeAttentionKind::TurnStarted,
+                request_id: None,
+                source_time_unix_ns: Some(10 + slot as u64),
+            };
+            let receipt = store
+                .admit_native_attention(&collector, &capture, None)
+                .unwrap();
+            assert!(!receipt.replayed);
+            store
+                .connection
+                .execute(
+                    "UPDATE agenturm_native_attention_events
+                     SET receipt_time_unix_ns=?1, source_time_unix_ns=?2
+                     WHERE event_id=?3",
+                    params![60 + slot as i64, 10 + slot as i64, receipt.event_id],
+                )
+                .unwrap();
+            ids.push(receipt.event_id);
+        }
+        ids.try_into().ok().unwrap()
+    }
+
+    type AttentionMetadata = (
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+
+    fn native_attention_metadata(store: &Store, event_id: &str) -> AttentionMetadata {
+        store
+            .connection
+            .query_row(
+                "SELECT receipt_time_unix_ns, source_time_unix_ns, source_id,
+                        session_id, turn_id, worker_id
+                 FROM agenturm_native_attention_events WHERE event_id=?1",
+                [event_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap()
+    }
+
+    fn retention_state(store: &Store) -> (i64, i64, i64) {
+        store
+            .connection
+            .query_row(
+                "SELECT cutoff_unix_ns, snapshot_offset, minimum_snapshot_id
+                 FROM agenturm_retention_state WHERE singleton=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
     }
 
     fn enable_age_policy(store: &mut Store) {
@@ -1286,5 +1392,110 @@ mod tests {
             RetentionMaintenanceState::Cancelled
         );
         assert_eq!(observation_count(&writer), 701);
+    }
+
+    #[test]
+    fn v2_b05_native_attention() {
+        let scratch = Scratch::new("native-attention-cancel");
+        let db = scratch.db();
+        let mut writer = Store::open_collector(&db).unwrap();
+        let ids = seed_native_attention_fixture(&mut writer);
+        let before_metadata = ids
+            .iter()
+            .map(|event_id| native_attention_metadata(&writer, event_id))
+            .collect::<Vec<_>>();
+        assert!(
+            before_metadata
+                .iter()
+                .all(|metadata| metadata.0.is_some() && metadata.2.is_some())
+        );
+        enable_age_policy(&mut writer);
+
+        let first = writer.advance_retention_maintenance(POLICY_NOW).unwrap();
+        assert!(first.processed_batch && !first.completed);
+        assert_eq!(first.removed_observations, 500);
+        let active = writer.retention_maintenance_status().unwrap().unwrap();
+        let cursor = active.cursor.clone();
+        assert!(cursor.is_some());
+        let barrier = active.snapshot_barrier;
+        assert!(!event_exists(&writer, "agenturm_observations", "old-0000"));
+        assert!(event_exists(&writer, "agenturm_observations", "old-0600"));
+        assert!(event_exists(&writer, "agenturm_observations", "old-1100"));
+        assert_eq!(
+            native_attention_metadata(&writer, &ids[1]),
+            before_metadata[1],
+            "old native-attention metadata for a later batch must remain untouched"
+        );
+        assert_eq!(
+            native_attention_metadata(&writer, &ids[2]),
+            before_metadata[2],
+            "old native-attention metadata for the final batch must remain untouched"
+        );
+
+        let reader = Store::open_read_only(&db).unwrap();
+        let page_before_cancel = reader.observation_page(1).unwrap();
+        assert_eq!(page_before_cancel.snapshot_id, barrier);
+        let state_before_cancel = retention_state(&writer);
+        let mut canceller = Store::open_collector(&db).unwrap();
+        assert!(canceller.cancel_retention_maintenance().unwrap());
+        let cancelled = writer.retention_maintenance_status().unwrap().unwrap();
+        assert_eq!(cancelled.state, RetentionMaintenanceState::Cancelled);
+        assert_eq!(cancelled.cursor, cursor);
+        assert_eq!(cancelled.snapshot_barrier, barrier);
+
+        let stepped = writer.advance_retention_maintenance(POLICY_NOW).unwrap();
+        assert!(stepped.cancelled && !stepped.processed_batch && !stepped.committed);
+        assert_eq!(stepped.removed_observations, 0);
+        assert_eq!(stepped.status.as_ref().unwrap().cursor, cursor);
+        assert_eq!(stepped.status.as_ref().unwrap().snapshot_barrier, barrier);
+        assert_eq!(stepped.minimum_snapshot_id, barrier);
+        assert_eq!(retention_state(&writer), state_before_cancel);
+        assert_eq!(reader.observation_page(1).unwrap(), page_before_cancel);
+        assert_eq!(observation_count(&writer), 701);
+        assert_eq!(retired_count(&writer), 500);
+        assert_eq!(
+            native_attention_metadata(&writer, &ids[1]),
+            before_metadata[1],
+            "cancel at the first boundary must preserve later native-attention metadata"
+        );
+        assert_eq!(
+            native_attention_metadata(&writer, &ids[2]),
+            before_metadata[2],
+            "cancel at the first boundary must preserve final-batch metadata"
+        );
+
+        // Positive completion control: all old native-attention metadata is
+        // cleaned atomically with the final cutoff/visibility barrier.
+        let control_scratch = Scratch::new("native-attention-complete");
+        let mut control = Store::open_collector(control_scratch.db()).unwrap();
+        let control_ids = seed_native_attention_fixture(&mut control);
+        enable_age_policy(&mut control);
+        let mut steps = 0usize;
+        let mut removed = 0usize;
+        loop {
+            let step = control.advance_retention_maintenance(POLICY_NOW).unwrap();
+            assert!(step.processed_batch);
+            steps += 1;
+            removed += step.removed_observations;
+            assert!(steps <= 10);
+            if step.completed {
+                break;
+            }
+        }
+        assert!(steps >= 3);
+        assert_eq!(removed, 1201);
+        assert_eq!(observation_count(&control), 0);
+        assert_eq!(retired_count(&control), 1201);
+        assert_eq!(
+            control.automatic_retention_status().unwrap().cutoff_unix_ns,
+            TARGET_CUTOFF
+        );
+        for event_id in &control_ids {
+            assert_eq!(
+                native_attention_metadata(&control, event_id),
+                (None, None, None, None, None, None),
+                "completed retention must clear all old native-attention metadata"
+            );
+        }
     }
 }
