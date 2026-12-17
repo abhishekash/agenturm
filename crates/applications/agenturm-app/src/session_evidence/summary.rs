@@ -7,12 +7,13 @@
 
 #![allow(dead_code)] // Wired into later V2 UI and persistence work.
 
-pub(crate) mod lifecycle;
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenturm_kernel::native_review::{NativeRequestKind, NativeRequestState};
 use agenturm_kernel::permission::PermissionDecisionKind;
+use agenturm_kernel::turn_lifecycle::{
+    TurnKey, TurnLifecycle, TurnTransitionKind, reduce_turn_lifecycles,
+};
 use agenturm_kernel::work_summary::{
     ActionResult, ActionSummary, ChangeEvidence, CheckFact, CheckResult, CoverageReason,
     CoverageState, EvidenceCoverage, FactRef, MAX_WORK_SUMMARY_CHANGES, MAX_WORK_SUMMARY_CHECKS,
@@ -53,12 +54,12 @@ pub(crate) fn project_session_summary(
         ExtensionId::parse(session.harness_id.clone()).expect("recorded session source is valid");
     let snapshot_id = Some(session.snapshot_id);
     let rows = normalized_rows(session, evidence);
-    let lifecycles = lifecycle::reduce_turn_lifecycles(&rows, snapshot_id, truncated);
+    let lifecycles = reduce_turn_lifecycles(&rows, snapshot_id, truncated);
 
     let task = task_summary(session, task);
     let source_session = source_session_summary(session);
     let turn_worker = turn_worker_summary(session, &rows, &lifecycles, truncated, snapshot_id);
-    let latest_action = latest_action_summary(&rows, &lifecycles, snapshot_id);
+    let latest_action = latest_action_summary(session, &rows, &lifecycles, snapshot_id);
     let pending_request = pending_request_summary(session, &source_id);
     let (reported_changes, changes_truncated) =
         reported_changes_summary(&rows, truncated, snapshot_id);
@@ -132,9 +133,9 @@ pub(crate) fn project_session_turn_lifecycles(
     session: &RecordedSession,
     evidence: &[&Observation],
     truncated: bool,
-) -> Vec<lifecycle::TurnLifecycle> {
+) -> Vec<TurnLifecycle> {
     let rows = normalized_rows(session, evidence);
-    lifecycle::reduce_turn_lifecycles(&rows, Some(session.snapshot_id), truncated)
+    reduce_turn_lifecycles(&rows, Some(session.snapshot_id), truncated)
 }
 
 fn normalized_rows<'a>(
@@ -246,7 +247,7 @@ fn source_session_summary(session: &RecordedSession) -> SourceSessionSummary {
 fn turn_worker_summary(
     session: &RecordedSession,
     rows: &[&Observation],
-    lifecycles: &[lifecycle::TurnLifecycle],
+    lifecycles: &[TurnLifecycle],
     truncated: bool,
     snapshot_id: Option<agenturm_kernel::ReadSnapshot>,
 ) -> SummaryValue<TurnWorkerSummary> {
@@ -290,7 +291,8 @@ fn turn_worker_summary(
     } else {
         SummaryValue::Known(turn_count as u64)
     };
-    let state = if let Some(turn) = selected_confirmed_turn(lifecycles, session) {
+    let selected_turn = selected_confirmed_turn(lifecycles, session);
+    let state = if let Some(turn) = selected_turn {
         SummaryValue::Known(RecordedLifecycle {
             state: turn.outcome.recorded_state.clone(),
             reason_code: turn
@@ -316,20 +318,47 @@ fn turn_worker_summary(
             })
             .unwrap_or(SummaryValue::Unknown)
     };
-    let latest_evidence = latest_turn_row
-        .or(latest_lifecycle_row)
-        .map(|row| SummaryValue::Known(FactRef::from_observation(row, snapshot_id)))
-        .unwrap_or(SummaryValue::Unknown);
-    let worker_id = session
-        .worker_id
-        .clone()
-        .or_else(|| latest_turn_row.and_then(|row| row.identity.worker_id.clone()))
-        .or_else(|| latest_lifecycle_row.and_then(|row| row.identity.worker_id.clone()));
-    let turn_id = session
-        .turn_id
-        .clone()
-        .or_else(|| latest_turn_row.and_then(|row| row.identity.turn_id.clone()))
-        .or_else(|| latest_lifecycle_row.and_then(|row| row.identity.turn_id.clone()));
+    let latest_evidence = if let Some(turn) = selected_turn {
+        rows.iter()
+            .rev()
+            .find(|row| TurnKey::from_observation(row).as_ref() == Some(&turn.key))
+            .map(|row| SummaryValue::Known(FactRef::from_observation(row, snapshot_id)))
+            .unwrap_or(SummaryValue::Unknown)
+    } else if !lifecycles.is_empty() {
+        SummaryValue::Unknown
+    } else {
+        latest_turn_row
+            .or(latest_lifecycle_row)
+            .map(|row| SummaryValue::Known(FactRef::from_observation(row, snapshot_id)))
+            .unwrap_or(SummaryValue::Unknown)
+    };
+    let (worker_id, turn_id) = if let Some(turn) = selected_turn {
+        (
+            session
+                .worker_id
+                .clone()
+                .or_else(|| turn.key.worker_id.clone()),
+            session
+                .turn_id
+                .clone()
+                .or_else(|| Some(turn.key.turn_id.clone())),
+        )
+    } else if !lifecycles.is_empty() {
+        (session.worker_id.clone(), session.turn_id.clone())
+    } else {
+        (
+            session
+                .worker_id
+                .clone()
+                .or_else(|| latest_turn_row.and_then(|row| row.identity.worker_id.clone()))
+                .or_else(|| latest_lifecycle_row.and_then(|row| row.identity.worker_id.clone())),
+            session
+                .turn_id
+                .clone()
+                .or_else(|| latest_turn_row.and_then(|row| row.identity.turn_id.clone()))
+                .or_else(|| latest_lifecycle_row.and_then(|row| row.identity.turn_id.clone())),
+        )
+    };
     SummaryValue::Known(TurnWorkerSummary {
         worker_id,
         turn_id,
@@ -340,12 +369,18 @@ fn turn_worker_summary(
 }
 
 fn latest_action_summary(
+    session: &RecordedSession,
     rows: &[&Observation],
-    lifecycles: &[lifecycle::TurnLifecycle],
+    lifecycles: &[TurnLifecycle],
     snapshot_id: Option<agenturm_kernel::ReadSnapshot>,
 ) -> SummaryValue<ActionSummary> {
-    let mut transition_by_event: BTreeMap<(&str, &str, u32), lifecycle::TurnTransitionKind> =
-        BTreeMap::new();
+    let selected_turn = selected_confirmed_turn(lifecycles, session);
+    if selected_turn.is_none() && !lifecycles.is_empty() {
+        // The selected turn scope is absent from this page; never borrow
+        // another confirmed turn's action.
+        return SummaryValue::Unknown;
+    }
+    let mut transition_by_event: BTreeMap<(&str, &str, u32), TurnTransitionKind> = BTreeMap::new();
     for turn in lifecycles {
         for transition in &turn.transitions {
             transition_by_event.insert(
@@ -360,6 +395,10 @@ fn latest_action_summary(
     }
     rows.iter()
         .rev()
+        .filter(|row| match selected_turn {
+            Some(turn) => TurnKey::from_observation(row).as_ref() == Some(&turn.key),
+            None => true,
+        })
         .find_map(|row| {
             if let ObservationKind::Lifecycle { state, .. } = &row.kind
                 && is_lifecycle_state(state)
@@ -371,8 +410,8 @@ fn latest_action_summary(
                     row.revision,
                 ))?;
                 return match kind {
-                    lifecycle::TurnTransitionKind::Started => action_summary(row, snapshot_id),
-                    lifecycle::TurnTransitionKind::Resumed => Some(ActionSummary {
+                    TurnTransitionKind::Started => action_summary(row, snapshot_id),
+                    TurnTransitionKind::Resumed => Some(ActionSummary {
                         kind: WorkActionKind::Lifecycle,
                         result: ActionResult::Started,
                         label: "Turn resumed".into(),
@@ -387,10 +426,14 @@ fn latest_action_summary(
         .unwrap_or(SummaryValue::Unknown)
 }
 
+/// Choose the selected confirmed turn. When `session.worker_id` is `None`, the
+/// worker filter remains a wildcard for compatibility; if parallel workers
+/// share the requested turn ID, selection is deterministic by latest recorded
+/// signal and exact [`TurnKey`] tie-break. Callers scope evidence to this key.
 fn selected_confirmed_turn<'a>(
-    lifecycles: &'a [lifecycle::TurnLifecycle],
+    lifecycles: &'a [TurnLifecycle],
     session: &RecordedSession,
-) -> Option<&'a lifecycle::TurnLifecycle> {
+) -> Option<&'a TurnLifecycle> {
     lifecycles
         .iter()
         .filter(|turn| {
@@ -412,7 +455,7 @@ fn selected_confirmed_turn<'a>(
 fn outcome_summary(
     session: &RecordedSession,
     rows: &[&Observation],
-    lifecycles: &[lifecycle::TurnLifecycle],
+    lifecycles: &[TurnLifecycle],
     snapshot_id: Option<agenturm_kernel::ReadSnapshot>,
 ) -> SummaryValue<OutcomeSummary> {
     if let Some(turn) = selected_confirmed_turn(lifecycles, session) {
@@ -1053,3 +1096,6 @@ fn safe_reason_code(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod v2_e02_tests;

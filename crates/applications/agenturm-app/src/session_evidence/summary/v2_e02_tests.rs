@@ -1,6 +1,8 @@
-use super::*;
 use crate::session_evidence::summary::{project_session_summary, project_session_turn_lifecycles};
-use agenturm_kernel::work_summary::{ActionResult, OutcomeState, SummaryValue, WorkActionKind};
+use agenturm_kernel::turn_lifecycle::{TurnKey, TurnTransitionKind, reduce_turn_lifecycles};
+use agenturm_kernel::work_summary::{
+    ActionResult, FactRef, OutcomeState, SummaryValue, WorkActionKind,
+};
 use agenturm_kernel::{
     ExtensionId, Observation, ObservationIdentity, ObservationKind, ReadSnapshot,
 };
@@ -105,6 +107,23 @@ fn tool(
 
 fn refs(rows: &[Observation]) -> Vec<&Observation> {
     rows.iter().collect()
+}
+
+fn assert_fact(
+    fact: &FactRef,
+    event_id: &str,
+    worker_id: Option<&str>,
+    turn_id: Option<&str>,
+    at: u64,
+) {
+    assert_eq!(fact.source_id.as_str(), SOURCE);
+    assert_eq!(fact.session_id.as_deref(), Some(SESSION));
+    assert_eq!(fact.worker_id.as_deref(), worker_id);
+    assert_eq!(fact.turn_id.as_deref(), turn_id);
+    assert_eq!(fact.event_id, event_id);
+    assert_eq!(fact.revision, 0);
+    assert_eq!(fact.observed_at_unix_ns, Some(at));
+    assert_eq!(fact.snapshot_id, Some(ReadSnapshot::from(1)));
 }
 
 #[test]
@@ -660,4 +679,299 @@ fn v2_e02_transitions() {
             && transition.reason_code.as_deref() == Some("late_failure")
     }));
     assert_eq!(turns[0].outcome.state, OutcomeState::Completed);
+}
+
+#[test]
+fn v2_e02_pinned_turn() {
+    // The page contains an older turn-1 and a later turn-2. The session is
+    // pinned to turn-1, so outcome, state, latest action and latest evidence
+    // must all refer to turn-1 without borrowing turn-2.
+    let rows = vec![
+        lifecycle(
+            "turn-1-start",
+            0,
+            10,
+            "running",
+            None,
+            "turn-1",
+            Some(WORKER),
+        ),
+        tool(
+            "turn-1-tool-start",
+            11,
+            "started",
+            "turn-1",
+            WORKER,
+            "call-1",
+        ),
+        tool(
+            "turn-1-tool-finish",
+            12,
+            "succeeded",
+            "turn-1",
+            WORKER,
+            "call-1",
+        ),
+        lifecycle(
+            "turn-1-end",
+            0,
+            13,
+            "completed",
+            None,
+            "turn-1",
+            Some(WORKER),
+        ),
+        lifecycle(
+            "turn-2-start",
+            0,
+            30,
+            "running",
+            None,
+            "turn-2",
+            Some(WORKER),
+        ),
+        tool("turn-2-tool", 31, "succeeded", "turn-2", WORKER, "call-2"),
+        lifecycle(
+            "turn-2-end",
+            0,
+            40,
+            "failed",
+            Some("late_failure"),
+            "turn-2",
+            Some(WORKER),
+        ),
+    ];
+    let evidence = refs(&rows);
+    let mut session = session_record();
+    session.turn_id = Some("turn-1".into());
+    // Positive control: both turns are visibly present on the page.
+    let turns = project_session_turn_lifecycles(&session, &evidence, false);
+    assert_eq!(turns.len(), 2);
+
+    let summary = project_session_summary(&session, &evidence, None, false);
+    let SummaryValue::Known(outcome) = &summary.outcome else {
+        panic!("pinned turn outcome is known");
+    };
+    assert_eq!(outcome.state, OutcomeState::Completed);
+    assert_fact(
+        &outcome.fact,
+        "turn-1-end",
+        Some(WORKER),
+        Some("turn-1"),
+        13,
+    );
+    let SummaryValue::Known(turn_worker) = &summary.turn_worker else {
+        panic!("pinned turn summary is known");
+    };
+    assert_eq!(turn_worker.worker_id.as_deref(), Some(WORKER));
+    assert_eq!(turn_worker.turn_id.as_deref(), Some("turn-1"));
+    let SummaryValue::Known(state) = &turn_worker.state else {
+        panic!("pinned turn state is known");
+    };
+    assert_eq!(state.state, "completed");
+    let SummaryValue::Known(latest_evidence) = &turn_worker.latest_evidence else {
+        panic!("pinned turn latest evidence is known");
+    };
+    assert_fact(
+        latest_evidence,
+        "turn-1-end",
+        Some(WORKER),
+        Some("turn-1"),
+        13,
+    );
+    let SummaryValue::Known(action) = &summary.latest_action else {
+        panic!("pinned turn latest action is known");
+    };
+    assert_eq!(action.label, "Turn completed");
+    assert_fact(&action.fact, "turn-1-end", Some(WORKER), Some("turn-1"), 13);
+    assert!(!summary.evidence_refs.is_empty());
+    for fact in &summary.evidence_refs {
+        assert_eq!(fact.source_id.as_str(), SOURCE);
+        assert_eq!(fact.session_id.as_deref(), Some(SESSION));
+        assert_eq!(fact.worker_id.as_deref(), Some(WORKER));
+        assert_eq!(fact.turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(fact.revision, 0);
+        assert_eq!(fact.snapshot_id, Some(ReadSnapshot::from(1)));
+        let expected_at = match fact.event_id.as_str() {
+            "turn-1-start" => 10,
+            "turn-1-tool-start" => 11,
+            "turn-1-tool-finish" => 12,
+            "turn-1-end" => 13,
+            other => panic!("unexpected cross-turn evidence ref: {other}"),
+        };
+        assert_eq!(fact.observed_at_unix_ns, Some(expected_at));
+    }
+
+    // Negative control: pinning the same session to turn-2 returns turn-2's
+    // evidence instead, proving the assertions are not vacuous.
+    session.turn_id = Some("turn-2".into());
+    let turn_two = project_session_summary(&session, &evidence, None, false);
+    let SummaryValue::Known(outcome) = &turn_two.outcome else {
+        panic!("turn-2 outcome is known");
+    };
+    assert_eq!(outcome.state, OutcomeState::Failed);
+    assert_fact(
+        &outcome.fact,
+        "turn-2-end",
+        Some(WORKER),
+        Some("turn-2"),
+        40,
+    );
+    let SummaryValue::Known(turn_worker) = &turn_two.turn_worker else {
+        panic!("turn-2 summary is known");
+    };
+    let SummaryValue::Known(latest_evidence) = &turn_worker.latest_evidence else {
+        panic!("turn-2 latest evidence is known");
+    };
+    assert_fact(
+        latest_evidence,
+        "turn-2-end",
+        Some(WORKER),
+        Some("turn-2"),
+        40,
+    );
+    for fact in &turn_two.evidence_refs {
+        assert_eq!(fact.turn_id.as_deref(), Some("turn-2"));
+        assert_ne!(fact.event_id, "turn-1-end");
+    }
+}
+
+#[test]
+fn v2_e02_parallel_worker_scope() {
+    // Parallel workers share one turn ID and even the same last timestamp.
+    // Without session.worker_id selection is deterministic (exact TurnKey
+    // tie-break chooses worker-b), and outcome/state/latest action/evidence
+    // must not mix worker-a facts into the selected worker-b scope.
+    let rows = vec![
+        lifecycle(
+            "worker-a-start",
+            0,
+            10,
+            "running",
+            None,
+            TURN,
+            Some("worker-a"),
+        ),
+        lifecycle(
+            "zz-worker-a-end",
+            0,
+            20,
+            "completed",
+            None,
+            TURN,
+            Some("worker-a"),
+        ),
+        lifecycle(
+            "worker-b-start",
+            0,
+            11,
+            "running",
+            None,
+            TURN,
+            Some("worker-b"),
+        ),
+        lifecycle(
+            "aa-worker-b-end",
+            0,
+            20,
+            "failed",
+            Some("lab_failure"),
+            TURN,
+            Some("worker-b"),
+        ),
+    ];
+    let evidence = refs(&rows);
+    let mut session = session_record();
+    session.worker_id = None;
+    session.turn_id = Some(TURN.into());
+    let turns = project_session_turn_lifecycles(&session, &evidence, false);
+    assert_eq!(turns.len(), 2);
+
+    let summary = project_session_summary(&session, &evidence, None, false);
+    // Deterministic repeated projection.
+    assert_eq!(
+        summary,
+        project_session_summary(&session, &evidence, None, false)
+    );
+    let SummaryValue::Known(outcome) = &summary.outcome else {
+        panic!("selected worker outcome is known");
+    };
+    assert_eq!(outcome.state, OutcomeState::Failed);
+    assert_fact(
+        &outcome.fact,
+        "aa-worker-b-end",
+        Some("worker-b"),
+        Some(TURN),
+        20,
+    );
+    let SummaryValue::Known(turn_worker) = &summary.turn_worker else {
+        panic!("selected worker summary is known");
+    };
+    assert_eq!(turn_worker.worker_id.as_deref(), Some("worker-b"));
+    assert_eq!(turn_worker.turn_id.as_deref(), Some(TURN));
+    let SummaryValue::Known(state) = &turn_worker.state else {
+        panic!("selected worker state is known");
+    };
+    assert_eq!(state.state, "failed");
+    assert_eq!(state.reason_code.as_deref(), Some("lab_failure"));
+    let SummaryValue::Known(latest_evidence) = &turn_worker.latest_evidence else {
+        panic!("selected worker latest evidence is known");
+    };
+    assert_fact(
+        latest_evidence,
+        "aa-worker-b-end",
+        Some("worker-b"),
+        Some(TURN),
+        20,
+    );
+    let SummaryValue::Known(action) = &summary.latest_action else {
+        panic!("selected worker latest action is known");
+    };
+    assert_eq!(action.label, "Turn failed");
+    assert_fact(
+        &action.fact,
+        "aa-worker-b-end",
+        Some("worker-b"),
+        Some(TURN),
+        20,
+    );
+    assert!(!summary.evidence_refs.is_empty());
+    for fact in &summary.evidence_refs {
+        assert_eq!(fact.worker_id.as_deref(), Some("worker-b"));
+        assert_eq!(fact.turn_id.as_deref(), Some(TURN));
+        assert_ne!(fact.event_id, "zz-worker-a-end");
+    }
+
+    // Positive control: explicitly pinning worker-a selects worker-a cleanly.
+    session.worker_id = Some("worker-a".into());
+    let worker_a = project_session_summary(&session, &evidence, None, false);
+    let SummaryValue::Known(outcome) = &worker_a.outcome else {
+        panic!("worker-a outcome is known");
+    };
+    assert_eq!(outcome.state, OutcomeState::Completed);
+    assert_fact(
+        &outcome.fact,
+        "zz-worker-a-end",
+        Some("worker-a"),
+        Some(TURN),
+        20,
+    );
+    let SummaryValue::Known(turn_worker) = &worker_a.turn_worker else {
+        panic!("worker-a summary is known");
+    };
+    assert_eq!(turn_worker.worker_id.as_deref(), Some("worker-a"));
+    let SummaryValue::Known(latest_evidence) = &turn_worker.latest_evidence else {
+        panic!("worker-a latest evidence is known");
+    };
+    assert_fact(
+        latest_evidence,
+        "zz-worker-a-end",
+        Some("worker-a"),
+        Some(TURN),
+        20,
+    );
+    for fact in &worker_a.evidence_refs {
+        assert_eq!(fact.worker_id.as_deref(), Some("worker-a"));
+        assert_ne!(fact.event_id, "aa-worker-b-end");
+    }
 }

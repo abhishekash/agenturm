@@ -1,37 +1,36 @@
 //! Shared pure provider-neutral turn lifecycle reducer.
 //!
-//! This module is intentionally independent from provider parsers and UI
-//! projection. It reduces admitted observations into confirmed turn
-//! lifecycles keyed by exact source, session, worker and turn identity.
-//! Repeated `running` signals collapse into one initial start (only when the
-//! complete page proves it is the initial signal) and repeated running updates;
-//! explicit pause/resume, failure, interruption, completion and new-turn
-//! transitions remain distinct. Newest visible revision per source event
-//! identity wins before any grouping or ordering.
-
-#![allow(dead_code)] // Wired into later V2 UI/persistence adapters.
+//! This module is intentionally independent from provider parsers, storage,
+//! application adapters and UI projection. It reduces admitted observations
+//! into confirmed turn lifecycles keyed by exact source, session, worker and
+//! turn identity. Repeated `running` signals collapse into one initial start
+//! (only when the complete page proves it is the initial signal) and repeated
+//! running updates; explicit pause/resume, failure, interruption, completion
+//! and new-turn transitions remain distinct. Newest visible revision per
+//! source event identity wins before any grouping or ordering.
+//!
+//! Application and storage code can reuse the same reducer without importing
+//! one another: the kernel remains the lowest shared contract crate.
 
 use std::collections::BTreeMap;
 
-use agenturm_kernel::work_summary::{FactRef, OutcomeState};
-use agenturm_kernel::{
-    ExtensionId, Observation, ObservationKind, ReadSnapshot, is_lifecycle_state,
-};
+use crate::work_summary::{FactRef, OutcomeState};
+use crate::{ExtensionId, Observation, ObservationKind, ReadSnapshot, is_lifecycle_state};
 
 /// Exact confirmed turn scope. A workerless turn has `worker_id = None`, which
 /// stays distinct from any named worker.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct TurnKey {
-    pub(crate) source_id: ExtensionId,
-    pub(crate) session_id: String,
-    pub(crate) worker_id: Option<String>,
-    pub(crate) turn_id: String,
+pub struct TurnKey {
+    pub source_id: ExtensionId,
+    pub session_id: String,
+    pub worker_id: Option<String>,
+    pub turn_id: String,
 }
 
 impl TurnKey {
     /// Return the exact confirmed turn key for a row, or `None` when the row
     /// lacks an exact session or a non-empty turn identity.
-    pub(crate) fn from_observation(row: &Observation) -> Option<Self> {
+    pub fn from_observation(row: &Observation) -> Option<Self> {
         let session_id = row
             .identity
             .session_id
@@ -54,7 +53,7 @@ impl TurnKey {
 /// One explicit lifecycle transition preserved by the reducer. Repeated
 /// running updates are collapsed and never emitted as extra starts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TurnTransitionKind {
+pub enum TurnTransitionKind {
     Started,
     Resumed,
     Paused,
@@ -64,42 +63,42 @@ pub(crate) enum TurnTransitionKind {
 }
 
 impl TurnTransitionKind {
-    pub(crate) fn is_terminal(self) -> bool {
+    pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Interrupted)
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TurnTransition {
-    pub(crate) kind: TurnTransitionKind,
-    pub(crate) fact: FactRef,
-    pub(crate) reason_code: Option<String>,
+pub struct TurnTransition {
+    pub kind: TurnTransitionKind,
+    pub fact: FactRef,
+    pub reason_code: Option<String>,
 }
 
 /// Latest recorded lifecycle state for the confirmed turn. This includes a
 /// progress-only `running` signal even on an incomplete page; the absence of a
 /// `Started` transition is what says the initial start was not confirmed.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TurnOutcome {
-    pub(crate) state: OutcomeState,
-    pub(crate) recorded_state: String,
-    pub(crate) reason_code: Option<String>,
-    pub(crate) fact: FactRef,
+pub struct TurnOutcome {
+    pub state: OutcomeState,
+    pub recorded_state: String,
+    pub reason_code: Option<String>,
+    pub fact: FactRef,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TurnLifecycle {
-    pub(crate) key: TurnKey,
-    pub(crate) transitions: Vec<TurnTransition>,
-    pub(crate) outcome: TurnOutcome,
-    pub(crate) signal_count: u64,
-    pub(crate) collapsed_running_updates: u64,
-    pub(crate) first_observed_at_unix_ns: u64,
-    pub(crate) last_observed_at_unix_ns: u64,
+pub struct TurnLifecycle {
+    pub key: TurnKey,
+    pub transitions: Vec<TurnTransition>,
+    pub outcome: TurnOutcome,
+    pub signal_count: u64,
+    pub collapsed_running_updates: u64,
+    pub first_observed_at_unix_ns: u64,
+    pub last_observed_at_unix_ns: u64,
 }
 
 impl TurnLifecycle {
-    pub(crate) fn started(&self) -> Option<&TurnTransition> {
+    pub fn started(&self) -> Option<&TurnTransition> {
         self.transitions
             .iter()
             .find(|transition| transition.kind == TurnTransitionKind::Started)
@@ -111,7 +110,7 @@ impl TurnLifecycle {
 /// `page_truncated` means earlier observations were omitted from the visible
 /// page. On such a page the first visible `running` signal only proves
 /// progress and never invents a start.
-pub(crate) fn reduce_turn_lifecycles(
+pub fn reduce_turn_lifecycles(
     evidence: &[&Observation],
     snapshot_id: Option<ReadSnapshot>,
     page_truncated: bool,
@@ -249,4 +248,4 @@ fn reduce_confirmed_turn(
 }
 
 #[cfg(test)]
-mod v2_e02_tests;
+mod tests;
