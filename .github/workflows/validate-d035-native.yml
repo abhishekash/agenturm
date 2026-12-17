@@ -1,0 +1,89 @@
+name: D-035 macOS native release benchmark qualification
+
+on:
+  push:
+    branches: [ci/d035-native-d375f5d4]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "4"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native host and product tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          sw_vers -productVersion
+          system_profiler SPHardwareDataType | grep -E 'Model|Chip|Memory' || true
+          pmset -g batt || true
+          [[ $(git diff --name-only d375f5d42be775934f1e488235abeb045de29d12 HEAD) == '.github/workflows/validate-d035-native.yml' ]]
+          git merge-base --is-ancestor d375f5d42be775934f1e488235abeb045de29d12 HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -Vv
+      - name: Build release binaries for D-035
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked \
+            --target-dir "$RUNNER_TEMP/d035-target" \
+            --bin agenturm --bin agenturm-plugin-host --bin agenturm-pi-harness
+          python3 scripts/benchmark-cockpit.py --help >/dev/null
+          python3 scripts/benchmark-cockpit-reference.py --help >/dev/null
+          python3 scripts/benchmark-macos-cockpit.py --help >/dev/null
+          python3 -m venv "$RUNNER_TEMP/d035-venv"
+          "$RUNNER_TEMP/d035-venv/bin/python" -m pip install --disable-pip-version-check pyte==0.8.2
+      - name: Run baseline and candidate D-035 release benchmarks
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/d035"
+          args=(
+            --binary-dir "$RUNNER_TEMP/d035-target/release"
+            --seed 35035 --observations 20000 --runs 12 --duration 5
+            --burst-rate 200 --burst-seconds 2
+            --collector-interval-ms 250 --mode-interval-ms 2000 --mode-repeats 1
+            --sample-interval 0.25
+          )
+          "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py \
+            "${args[@]}" \
+            --work-dir "$RUNNER_TEMP/d035/work-baseline" \
+            --report "$RUNNER_TEMP/d035/baseline.json" \
+            > "$RUNNER_TEMP/d035/baseline.log" 2>&1 || { cat "$RUNNER_TEMP/d035/baseline.log"; exit 1; }
+          cat "$RUNNER_TEMP/d035/baseline.log"
+          "$RUNNER_TEMP/d035-venv/bin/python" scripts/benchmark-macos-cockpit.py \
+            "${args[@]}" \
+            --work-dir "$RUNNER_TEMP/d035/work-candidate" \
+            --report "$RUNNER_TEMP/d035/candidate.json" \
+            --baseline "$RUNNER_TEMP/d035/baseline.json" \
+            > "$RUNNER_TEMP/d035/candidate.log" 2>&1 || { cat "$RUNNER_TEMP/d035/candidate.log"; exit 1; }
+          cat "$RUNNER_TEMP/d035/candidate.log"
+          python3 - "$RUNNER_TEMP/d035/baseline.json" "$RUNNER_TEMP/d035/candidate.json" <<'PY'
+          import json, sys
+          for label, path in (('baseline', sys.argv[1]), ('candidate', sys.argv[2])):
+              report = json.load(open(path, encoding='utf-8'))
+              print(f"{label}: metadata={json.dumps(report.get('metadata', {}), sort_keys=True)}")
+              print(f"{label}: regression_count={len(report.get('regressions', []))} blocker={report.get('blocker_target')} decisions={len(report.get('budget_decisions', []))} measurements={len(report.get('measurements', []))} resources={len(report.get('resources', []))} drains={len(report.get('drains', []))}")
+          PY
+      - name: Upload D-035 benchmark reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: d035-benchmark-reports
+          path: |
+            ${{ runner.temp }}/d035/baseline.json
+            ${{ runner.temp }}/d035/candidate.json
+            ${{ runner.temp }}/d035/baseline.log
+            ${{ runner.temp }}/d035/candidate.log
+          if-no-files-found: error
+          compression-level: 0
