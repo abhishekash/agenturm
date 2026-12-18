@@ -405,7 +405,7 @@ fn saved_agents_open_while_an_older_writer_holds_the_history() {
             "Shell command succeeded",
             "Some run states are unavailable",
         ],
-        &["Loading session evidence"],
+        &["Loading session evidence", "Refreshing…"],
     );
     screen.key("\r");
     screen.wait(
