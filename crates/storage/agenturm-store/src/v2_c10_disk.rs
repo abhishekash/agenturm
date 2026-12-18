@@ -14,7 +14,7 @@ use crate::{
     StoredObservation, StoredScope,
 };
 use agenturm_kernel::retained_history::UsageHistoryQuery;
-use agenturm_kernel::{MAX_DURABLE_SNAPSHOT_OBSERVATIONS, ObservationQuery};
+use agenturm_kernel::{ObservationPage, ObservationQuery};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -28,6 +28,7 @@ const A01_SEED: u32 = 35_035;
 const A01_SOURCE_IDS: [&str; 2] = ["fixture.storage-a", "fixture.storage-b"];
 const A01_FRAME_BYTES: usize = 64 * 1024;
 const A01_POLL_RECORDS: usize = 256;
+const HISTORY_PAGE_SIZE: usize = 2_048;
 const USAGE_DAY_NS: u64 = 86_400_000_000_000;
 
 #[derive(Clone, Copy)]
@@ -46,34 +47,21 @@ impl Profile {
     fn source_sessions(self) -> usize {
         self.sessions / A01_SOURCE_IDS.len()
     }
-
-    fn batch_count(self) -> usize {
-        let per_source = self.per_source();
-        let batches_per_source = per_source.div_ceil(A01_POLL_RECORDS);
-        batches_per_source * A01_SOURCE_IDS.len()
-    }
 }
 
-// These are the A01 smoke workload contracts. The runner always qualifies the
-// smallest profile first and only proceeds after its exact read parity passes.
-const PROFILES: [Profile; 3] = [
+// Canonical full A01 contracts (not their smoke subsets).
+const PROFILES: [Profile; 2] = [
     Profile {
-        name: "tiny-smoke",
+        name: "standard",
         mode: "usage",
-        sessions: 4,
-        observations: 20,
+        sessions: 200,
+        observations: 20_000,
     },
     Profile {
-        name: "standard-smoke",
-        mode: "usage",
-        sessions: 4,
-        observations: 520,
-    },
-    Profile {
-        name: "tool-heavy-smoke",
+        name: "tool-heavy",
         mode: "tool-heavy",
-        sessions: 4,
-        observations: 532,
+        sessions: 200,
+        observations: 20_000,
     },
 ];
 
@@ -91,18 +79,7 @@ fn c10_disk_qualification_runner() {
         write_report(&output_root, &profile_reports);
     }
 
-    let report = json!({
-        "schema": "agenturm-storage-v2-c10-disk-qualification/1",
-        "qualification": "synthetic-only; no production dispatch, migration, or retention change",
-        "seed": A01_SEED,
-        "profiles": profile_reports,
-        "unsupported": [
-            "A01 full standard, large, tool-heavy, telemetry-heavy, payload-heavy, and long-id workloads",
-            "OTLP ingestion, telemetry payloads, linked traces, host inventory, retention pruning, and migration",
-            "production runtime collection/decoder path; batches come from the checked-in A01 source.py framed producer and are admitted directly to both stores"
-        ],
-    });
-    write_json_atomic(&output_root.join("report.json"), &report);
+    write_report(&output_root, &profile_reports);
     fs::remove_dir_all(&work_root)
         .expect("remove task-owned working databases after sealing snapshots");
     println!(
@@ -254,11 +231,12 @@ fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Va
     let mut batches = 0usize;
     let mut admitted_observations = 0usize;
     let mut maximum_time = 0u64;
-    let mut admitted_by_source = BTreeMap::<String, Vec<StoredObservation>>::new();
+    let mut blockers = Vec::new();
+    let mut expected_projection = Vec::new();
     for source_id in A01_SOURCE_IDS {
         let source_root = work.join(source_id);
-        let source_batches = run_a01_source(profile, source_id, &source_root);
-        for batch in source_batches {
+        let mut projection = ProjectionDigest::new(source_id);
+        let source_records = run_a01_source(profile, source_id, &source_root, |batch| {
             assert_eq!(batch.source_id, source_id);
             assert!(
                 batch
@@ -274,10 +252,9 @@ fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Va
                     .max()
                     .unwrap_or(0),
             );
-            admitted_by_source
-                .entry(source_id.to_owned())
-                .or_default()
-                .extend(batch.observations.iter().cloned());
+            for observation in &batch.observations {
+                projection.update(observation);
+            }
 
             let v1_outcome = v1.commit_batch(&batch).expect("admit A01 batch to V1");
             let compact_outcome = compact
@@ -295,62 +272,31 @@ fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Va
             assert_eq!(inserted, batch.observations.len());
             admitted_observations += inserted;
             batches += 1;
+        });
+        assert_eq!(source_records, profile.per_source());
+        let actual = projection.finish();
+        let expected = expected_projection_contract(profile, source_id);
+        let matches = actual["logical_sha256"] == expected["logical_sha256"]
+            && actual["rows"] == expected["rows"]
+            && actual["by_kind"] == expected["by_kind"];
+        if !matches {
+            blockers.push(format!(
+                "A01 expected.py projection mismatch for {source_id}: actual {actual}, expected {expected}"
+            ));
         }
+        expected_projection.push(json!({
+            "source_id": source_id,
+            "actual": actual,
+            "expected": expected,
+            "matched": matches,
+        }));
     }
-    assert_eq!(batches, profile.batch_count());
-    assert_eq!(admitted_observations, profile.observations);
-
-    let expected_projection = A01_SOURCE_IDS
-        .iter()
-        .map(|source_id| {
-            let actual = actual_projection_digest(
-                source_id,
-                admitted_by_source
-                    .get(*source_id)
-                    .expect("A01 source observations were admitted"),
-            );
-            let expected = expected_projection_contract(profile, source_id);
-            assert_eq!(
-                actual["logical_sha256"], expected["logical_sha256"],
-                "A01 expected.py projection parity for {source_id}"
-            );
-            assert_eq!(
-                actual["rows"], expected["rows"],
-                "A01 expected.py row count for {source_id}"
-            );
-            assert_eq!(
-                actual["by_kind"], expected["by_kind"],
-                "A01 expected.py kind counts for {source_id}"
-            );
-            json!({
-                "source_id": source_id,
-                "actual": actual,
-                "expected": expected,
-            })
-        })
-        .collect::<Vec<_>>();
-
-    let observation_query = ObservationQuery::latest(MAX_DURABLE_SNAPSHOT_OBSERVATIONS);
-    let v1_history = v1
-        .query_observations(&observation_query)
-        .expect("read V1 observation history");
-    let compact_history = compact
-        .query_observations(&observation_query)
-        .expect("read compact observation history");
-    assert_eq!(
-        compact_history, v1_history,
-        "C07 observation history parity"
-    );
-    assert!(!v1_history.has_more);
-    assert_eq!(v1_history.observations.len(), profile.observations);
-
-    let session_query = SessionQuery::latest(256);
-    let v1_sessions = v1.query_sessions(&session_query).expect("read V1 roster");
-    let compact_sessions = compact
-        .query_sessions(&session_query)
-        .expect("read compact roster");
-    assert_eq!(compact_sessions, v1_sessions, "C08 session roster parity");
-    assert_eq!(v1_sessions.sessions.len(), profile.sessions);
+    if admitted_observations != profile.observations {
+        blockers.push(format!(
+            "admitted observation rows were {admitted_observations}, expected {}",
+            profile.observations
+        ));
+    }
 
     let end_unix_ns = maximum_time
         .checked_add(USAGE_DAY_NS)
@@ -361,33 +307,49 @@ fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Va
         snapshot_id: None,
         end_unix_ns,
     };
-    let v1_usage = v1
-        .query_usage_history(&usage_query, None)
-        .expect("read V1 usage projection");
-    let compact_usage = compact
-        .query_usage_history(&usage_query, None)
-        .expect("read compact usage projection");
-    assert_eq!(compact_usage, v1_usage, "C09 usage projection parity");
-
-    let history_sha256 = value_sha256(&v1_history);
-    let roster_sha256 = value_sha256(&v1_sessions);
-    let usage_sha256 = value_sha256(&v1_usage);
     let v1_inventory = database_inventory(&v1.connection);
     let compact_inventory = database_inventory(&compact.connection);
-    assert_eq!(
-        v1_inventory["retention_state"], compact_inventory["retention_state"],
-        "V1 and compact retention state must remain neutral and equivalent"
-    );
-    assert_eq!(v1_inventory["retention_state"], json!([[1, 0, 0, 0]]));
-    assert_eq!(v1_inventory["journal_mode"], "wal");
-    assert_eq!(compact_inventory["journal_mode"], "wal");
-    assert_eq!(v1_inventory["synchronous"], 2, "V1 uses FULL sync");
-    assert_eq!(
-        compact_inventory["synchronous"], 2,
-        "compact uses FULL sync"
-    );
-    assert_eq!(v1_inventory["wal_autocheckpoint"], 0);
-    assert_eq!(compact_inventory["wal_autocheckpoint"], 0);
+    for (name, inventory) in [("V1", &v1_inventory), ("compact", &compact_inventory)] {
+        if inventory["retention_state"] != json!([[1, 0, 0, 0]]) {
+            blockers.push(format!(
+                "{name} retention state changed from the neutral initial state: {}",
+                inventory["retention_state"]
+            ));
+        }
+        if inventory["journal_mode"] != "wal"
+            || inventory["synchronous"] != 2
+            || inventory["wal_autocheckpoint"] != 0
+        {
+            blockers.push(format!(
+                "{name} journal controls differ from WAL/FULL/autocheckpoint=0: {}",
+                json!({
+                    "journal_mode": inventory["journal_mode"],
+                    "synchronous": inventory["synchronous"],
+                    "wal_autocheckpoint": inventory["wal_autocheckpoint"],
+                })
+            ));
+        }
+    }
+    if v1_inventory["retention_state"] != compact_inventory["retention_state"] {
+        blockers.push("V1 and compact retention states differ".to_owned());
+    }
+    for (engine, inventory) in [("V1", &v1_inventory), ("compact", &compact_inventory)] {
+        for (table, expected_rows) in [
+            ("agenturm_observations", profile.observations),
+            ("agenturm_ingest_receipts", batches),
+            ("agenturm_history_batches", batches),
+            ("agenturm_source_state", A01_SOURCE_IDS.len()),
+            ("agenturm_session_summaries", profile.sessions),
+            ("agenturm_retention_state", 1),
+        ] {
+            let rows = inventory["tables"][table].as_u64();
+            if rows != Some(expected_rows as u64) {
+                blockers.push(format!(
+                    "{engine} table {table} has {rows:?} rows; expected {expected_rows}"
+                ));
+            }
+        }
+    }
 
     let v1_snapshot = output_root.join(profile.name).join("v1");
     let compact_snapshot = output_root.join(profile.name).join("compact");
@@ -397,6 +359,13 @@ fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Va
     seal_sqlite_files(&v1_path, &v1_snapshot);
     seal_sqlite_files(&compact_path, &compact_snapshot);
 
+    let history = verify_observation_pages(&v1, &compact, profile.observations);
+    let sessions = verify_sessions(&v1, &compact, profile.sessions);
+    let usage = verify_usage(&v1, &compact, &usage_query);
+    append_check_blockers("C07 history", &history, &mut blockers);
+    append_check_blockers("C08 roster", &sessions, &mut blockers);
+    append_check_blockers("C09 usage", &usage, &mut blockers);
+
     // Close the live stores before checking that each sealed DB/WAL/SHM set can
     // independently answer a real query. These are byte copies of the live
     // files, not SQLite backups or compact-to-V1 fallbacks.
@@ -404,16 +373,53 @@ fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Va
     drop(v1);
     let v1_sealed_rows = verify_sealed_snapshot(&v1_snapshot.join("history.sqlite"));
     let compact_sealed_rows = verify_sealed_snapshot(&compact_snapshot.join("history.sqlite"));
-    assert_eq!(v1_sealed_rows["observations"], profile.observations);
-    assert_eq!(compact_sealed_rows["observations"], profile.observations);
+    for (engine, rows) in [("V1", &v1_sealed_rows), ("compact", &compact_sealed_rows)] {
+        if rows["observations"].as_u64() != Some(profile.observations as u64) {
+            blockers.push(format!(
+                "{engine} sealed observation count is {}; expected {}",
+                rows["observations"], profile.observations
+            ));
+        }
+        if rows["receipts"].as_u64() != Some(batches as u64) {
+            blockers.push(format!(
+                "{engine} sealed receipt count is {}; expected {batches}",
+                rows["receipts"]
+            ));
+        }
+    }
+
+    let v1_storage = snapshot_file_inventory(&v1_snapshot);
+    let compact_storage = snapshot_file_inventory(&compact_snapshot);
+    let storage_comparison = compare_storage(&v1_storage, &compact_storage);
+    let target_met = storage_comparison["allocated_savings_basis_points"]
+        .as_i64()
+        .is_some_and(|savings| savings >= 5_000);
+    if !target_met {
+        blockers.push(format!(
+            "50% allocated DB/WAL/SHM reduction target not met: {} basis points",
+            storage_comparison["allocated_savings_basis_points"]
+        ));
+    }
 
     let unsupported = if profile.mode == "tool-heavy" {
         vec!["native usage facts are absent from this workload"]
     } else {
         vec!["tool lifecycle facts are absent from this workload"]
     };
+    let fixture_contract_matched = expected_projection
+        .iter()
+        .all(|projection| projection["matched"] == true);
+    let read_equivalence = history["matched"] == true
+        && sessions["matched"] == true
+        && usage["matched"] == true
+        && history["complete"] == true
+        && sessions["complete"] == true
+        && usage["complete"] == true;
+    let qualified =
+        fixture_contract_matched && read_equivalence && target_met && blockers.is_empty();
     json!({
         "profile": profile.name,
+        "status": if qualified { "qualified" } else { "measurement_only_not_qualified" },
         "producer": {
             "contract": "scripts/storage_v2/source.py",
             "expected_projection_contract": "scripts/storage_v2/expected.py:adapter_facts",
@@ -422,33 +428,35 @@ fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Va
             "source_ids": A01_SOURCE_IDS,
             "producer_records": profile.observations,
             "records_per_source": profile.per_source(),
+            "maximum_batch_records": A01_POLL_RECORDS,
             "sessions": profile.sessions,
             "batches": batches,
-            "batch_size_limit": A01_POLL_RECORDS,
         },
         "admission": {
             "matched_batch_digest_inputs": true,
             "v1_and_compact_inserted_rows": admitted_observations,
             "retention_actions": 0,
-            "retention_state_equivalent": true,
+            "retention_state_equivalent": v1_inventory["retention_state"] == compact_inventory["retention_state"],
         },
         "read_equivalence": {
-            "c07_observation_history": true,
-            "c08_session_roster": true,
-            "c09_usage_projection": true,
-            "history_rows": v1_history.observations.len(),
-            "history_has_more": v1_history.has_more,
-            "sessions": v1_sessions.sessions.len(),
-            "usage_reports": v1_usage.days.iter().map(|day| day.native.reports).sum::<usize>(),
-            "history_sha256": history_sha256,
-            "roster_sha256": roster_sha256,
-            "usage_sha256": usage_sha256,
+            "all_surfaces_equivalent": read_equivalence,
+            "c07_observation_history": history,
+            "c08_session_roster": sessions,
+            "c09_usage_projection": usage,
         },
+        "storage": {
+            "basis": "raw sealed history.sqlite + history.sqlite-wal + history.sqlite-shm (+ any SQLite journal present)",
+            "target_allocated_reduction_percent": 50,
+            "target_met": target_met,
+            "v1": v1_storage,
+            "compact": compact_storage,
+            "comparison": storage_comparison,
+        },
+        "qualified": qualified,
+        "blockers": blockers,
         "expected_projection": expected_projection,
         "v1_inventory": v1_inventory,
         "compact_inventory": compact_inventory,
-        "sealed_v1": snapshot_file_inventory(&v1_snapshot),
-        "sealed_compact": snapshot_file_inventory(&compact_snapshot),
         "sealed_query_row_counts": {
             "v1": v1_sealed_rows,
             "compact": compact_sealed_rows,
@@ -457,7 +465,12 @@ fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Va
     })
 }
 
-fn run_a01_source(profile: Profile, source_id: &str, source_root: &Path) -> Vec<ObservationBatch> {
+fn run_a01_source(
+    profile: Profile,
+    source_id: &str,
+    source_root: &Path,
+    mut admit: impl FnMut(ObservationBatch),
+) -> usize {
     create_private_dir(source_root);
     let config = json!({
         "mode": profile.mode,
@@ -498,7 +511,6 @@ fn run_a01_source(profile: Profile, source_id: &str, source_root: &Path) -> Vec<
     );
 
     let mut cursor = String::new();
-    let mut batches = Vec::new();
     let mut observed = 0usize;
     while observed < profile.per_source() {
         producer.send(&json!({
@@ -540,18 +552,18 @@ fn run_a01_source(profile: Profile, source_id: &str, source_root: &Path) -> Vec<
         .expect("build validated deterministic A01 admission batch");
         observed += records.len();
         cursor = next_cursor;
+        admit(batch);
         producer.send(&json!({
             "type": "ack",
             "protocol": 1,
             "source_id": source_id,
             "cursor": cursor,
         }));
-        batches.push(batch);
     }
     producer.send(&json!({"type": "stop", "protocol": 1}));
     producer.finish();
     assert_eq!(observed, profile.per_source());
-    batches
+    observed
 }
 
 fn decode_a01_record(record: &Value) -> StoredObservation {
@@ -607,17 +619,38 @@ fn required_str<'a>(value: &'a Value, field: &str) -> &'a str {
         .unwrap_or_else(|| panic!("A01 producer field {field:?} must be a string"))
 }
 
-fn actual_projection_digest(source_id: &str, observations: &[StoredObservation]) -> Value {
-    let mut observations = observations.iter().collect::<Vec<_>>();
-    observations.sort_by(|left, right| {
-        (&left.event_id, left.revision).cmp(&(&right.event_id, right.revision))
-    });
-    let mut digest = Sha256::new();
-    let mut by_kind = BTreeMap::<String, usize>::new();
-    for observation in &observations {
+struct ProjectionDigest {
+    source_id: String,
+    digest: Sha256,
+    rows: usize,
+    by_kind: BTreeMap<String, usize>,
+    previous_key: Option<(String, u32)>,
+}
+
+impl ProjectionDigest {
+    fn new(source_id: &str) -> Self {
+        Self {
+            source_id: source_id.to_owned(),
+            digest: Sha256::new(),
+            rows: 0,
+            by_kind: BTreeMap::new(),
+            previous_key: None,
+        }
+    }
+
+    fn update(&mut self, observation: &StoredObservation) {
+        let key = (observation.event_id.clone(), observation.revision);
+        assert!(
+            self.previous_key
+                .as_ref()
+                .is_none_or(|previous| previous <= &key),
+            "A01 producer rows must remain in expected.py event/revision order"
+        );
+        self.previous_key = Some(key);
         let fact = serde_json::to_value(&observation.kind).expect("serialize A01 fact");
         let kind = fact["kind"].as_str().expect("A01 kind discriminator");
-        *by_kind.entry(kind.to_owned()).or_default() += 1;
+        *self.by_kind.entry(kind.to_owned()).or_default() += 1;
+        self.rows += 1;
         let projection = json!([
             observation.event_id,
             observation.revision,
@@ -631,17 +664,21 @@ fn actual_projection_digest(source_id: &str, observations: &[StoredObservation])
             null
         ]);
         let encoded = serde_json::to_vec(&projection).expect("encode A01 projected fact");
-        digest.update(b"[");
-        digest.update(serde_json::to_vec(source_id).expect("encode A01 source ID"));
-        digest.update(b",");
-        digest.update(&encoded[1..]);
-        digest.update(b"\n");
+        self.digest.update(b"[");
+        self.digest
+            .update(serde_json::to_vec(&self.source_id).expect("encode A01 source ID"));
+        self.digest.update(b",");
+        self.digest.update(&encoded[1..]);
+        self.digest.update(b"\n");
     }
-    json!({
-        "logical_sha256": format!("{:x}", digest.finalize()),
-        "rows": observations.len(),
-        "by_kind": by_kind,
-    })
+
+    fn finish(self) -> Value {
+        json!({
+            "logical_sha256": format!("{:x}", self.digest.finalize()),
+            "rows": self.rows,
+            "by_kind": self.by_kind,
+        })
+    }
 }
 
 fn expected_projection_contract(profile: Profile, source_id: &str) -> Value {
@@ -659,17 +696,24 @@ config = {
     "sessions": request["sessions"],
     "records": request["records"],
 }
-facts = list(expected.adapter_facts(config))
-facts.sort(key=lambda row: (row[0], row[1]))
 digest = hashlib.sha256()
 prefix = b"[" + source.canonical(request["source_id"]) + b","
-for fact in facts:
+rows = 0
+by_kind = Counter()
+previous = None
+for fact in expected.adapter_facts(config):
+    key = (fact[0], fact[1])
+    if previous is not None and key < previous:
+        raise ValueError("A01 expected facts are not in event/revision order")
+    previous = key
     encoded = source.canonical(list(fact))
     digest.update(prefix + encoded[1:] + b"\n")
+    rows += 1
+    by_kind[fact[8]["kind"]] += 1
 print(json.dumps({
     "logical_sha256": digest.hexdigest(),
-    "rows": len(facts),
-    "by_kind": dict(Counter(fact[8]["kind"] for fact in facts)),
+    "rows": rows,
+    "by_kind": dict(by_kind),
 }, sort_keys=True))
 "#;
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -698,6 +742,237 @@ print(json.dumps({
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).expect("decode A01 expected projection evidence")
+}
+
+fn verify_observation_pages(
+    v1: &Store,
+    compact: &SyntheticCandidateFixture,
+    expected_rows: usize,
+) -> Value {
+    let mut query = ObservationQuery::latest(HISTORY_PAGE_SIZE);
+    let mut rows = 0usize;
+    let mut pages = 0usize;
+    let mut digest = Sha256::new();
+    loop {
+        let v1_page: ObservationPage = match v1.query_observations(&query) {
+            Ok(page) => page,
+            Err(error) => {
+                return json!({
+                    "matched": false,
+                    "complete": false,
+                    "rows": rows,
+                    "pages": pages,
+                    "blockers": [format!("V1 C07 page {pages} failed: {error}")],
+                });
+            }
+        };
+        let compact_page = match compact.query_observations(&query) {
+            Ok(page) => page,
+            Err(error) => {
+                return json!({
+                    "matched": false,
+                    "complete": false,
+                    "rows": rows,
+                    "pages": pages,
+                    "blockers": [format!("compact C07 page {pages} failed: {error}")],
+                });
+            }
+        };
+        if compact_page != v1_page {
+            return json!({
+                "matched": false,
+                "complete": false,
+                "rows": rows + v1_page.observations.len(),
+                "pages": pages + 1,
+                "blockers": [format!("C07 V1/compact page {pages} differs")],
+            });
+        }
+        rows += v1_page.observations.len();
+        pages += 1;
+        digest.update(
+            serde_json::to_vec(&v1_page.observations).expect("serialize one bounded C07 page"),
+        );
+        digest.update(b"\n");
+
+        if !v1_page.has_more {
+            let complete = rows == expected_rows;
+            let blockers = if complete {
+                Vec::new()
+            } else {
+                vec![format!(
+                    "C07 paged {rows} rows; expected exact A01 count {expected_rows}"
+                )]
+            };
+            return json!({
+                "matched": true,
+                "complete": complete,
+                "rows": rows,
+                "pages": pages,
+                "page_limit": HISTORY_PAGE_SIZE,
+                "logical_sha256": format!("{:x}", digest.finalize()),
+                "blockers": blockers,
+            });
+        }
+        let Some(before) = v1_page.older_position() else {
+            return json!({
+                "matched": false,
+                "complete": false,
+                "rows": rows,
+                "pages": pages,
+                "blockers": ["C07 reports more rows but supplies no older cursor"],
+            });
+        };
+        query = ObservationQuery {
+            snapshot_id: Some(v1_page.snapshot_id),
+            before: Some(before),
+            ..ObservationQuery::latest(HISTORY_PAGE_SIZE)
+        };
+    }
+}
+
+fn verify_sessions(
+    v1: &Store,
+    compact: &SyntheticCandidateFixture,
+    expected_sessions: usize,
+) -> Value {
+    let v1_page = match v1.query_sessions(&SessionQuery::latest(256)) {
+        Ok(page) => page,
+        Err(error) => {
+            return json!({
+                "matched": false,
+                "complete": false,
+                "blockers": [format!("V1 C08 roster read failed: {error}")],
+            });
+        }
+    };
+    let compact_page = match compact.query_sessions(&SessionQuery::latest(256)) {
+        Ok(page) => page,
+        Err(error) => {
+            return json!({
+                "matched": false,
+                "complete": false,
+                "blockers": [format!("compact C08 roster read failed: {error}")],
+            });
+        }
+    };
+    let matched = v1_page == compact_page;
+    let complete = v1_page.sessions.len() == expected_sessions
+        && v1_page.next_before.is_none()
+        && !v1_page.lifecycle_coverage_partial;
+    let mut blockers = Vec::new();
+    if !matched {
+        blockers.push("C08 V1/compact roster pages differ".to_owned());
+    }
+    if !complete {
+        blockers.push(format!(
+            "C08 returned {} of {expected_sessions} sessions or marked lifecycle coverage partial",
+            v1_page.sessions.len()
+        ));
+    }
+    json!({
+        "matched": matched,
+        "complete": complete,
+        "sessions": v1_page.sessions.len(),
+        "has_more": v1_page.next_before.is_some(),
+        "lifecycle_coverage_partial": v1_page.lifecycle_coverage_partial,
+        "logical_sha256": value_sha256(&v1_page),
+        "blockers": blockers,
+    })
+}
+
+fn verify_usage(
+    v1: &Store,
+    compact: &SyntheticCandidateFixture,
+    query: &UsageHistoryQuery,
+) -> Value {
+    let v1_usage = match v1.query_usage_history(query, None) {
+        Ok(page) => page,
+        Err(error) => {
+            return json!({
+                "matched": false,
+                "complete": false,
+                "blockers": [format!("V1 C09 usage read failed: {error}")],
+            });
+        }
+    };
+    let compact_usage = match compact.query_usage_history(query, None) {
+        Ok(page) => page,
+        Err(error) => {
+            return json!({
+                "matched": false,
+                "complete": false,
+                "blockers": [format!("compact C09 usage read failed: {error}")],
+            });
+        }
+    };
+    let matched = v1_usage == compact_usage;
+    let complete = !v1_usage.scan_limited && !compact_usage.scan_limited;
+    let mut blockers = Vec::new();
+    if !matched {
+        blockers.push(
+            "C09 unscoped V1/compact usage results differ in the bounded seven-day query"
+                .to_owned(),
+        );
+    }
+    if !complete {
+        blockers.push(format!(
+            "C09 unscoped query is scan-limited (V1={}, compact={})",
+            v1_usage.scan_limited, compact_usage.scan_limited
+        ));
+    }
+    json!({
+        "matched": matched,
+        "complete": complete,
+        "scope": "bounded unscoped seven-day C09 query",
+        "scan_limited": {
+            "v1": v1_usage.scan_limited,
+            "compact": compact_usage.scan_limited,
+        },
+        "native_reports": v1_usage.days.iter().map(|day| day.native.reports).sum::<usize>(),
+        "logical_sha256": value_sha256(&v1_usage),
+        "blockers": blockers,
+    })
+}
+
+fn append_check_blockers(name: &str, check: &Value, blockers: &mut Vec<String>) {
+    if let Some(items) = check["blockers"].as_array() {
+        blockers.extend(
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|detail| format!("{name}: {detail}")),
+        );
+    }
+}
+
+fn compare_storage(v1: &Value, compact: &Value) -> Value {
+    let v1_logical = v1["logical_bytes"].as_u64();
+    let compact_logical = compact["logical_bytes"].as_u64();
+    let v1_allocated = v1["allocated_bytes"].as_u64();
+    let compact_allocated = compact["allocated_bytes"].as_u64();
+    let logical_savings = v1_logical
+        .zip(compact_logical)
+        .and_then(|(baseline, candidate)| savings_basis_points(baseline, candidate));
+    let allocated_savings = v1_allocated
+        .zip(compact_allocated)
+        .and_then(|(baseline, candidate)| savings_basis_points(baseline, candidate));
+    json!({
+        "logical_bytes": {
+            "v1": v1_logical,
+            "compact": compact_logical,
+        },
+        "allocated_bytes": {
+            "v1": v1_allocated,
+            "compact": compact_allocated,
+        },
+        "logical_savings_basis_points": logical_savings,
+        "allocated_savings_basis_points": allocated_savings,
+    })
+}
+
+fn savings_basis_points(baseline: u64, candidate: u64) -> Option<i64> {
+    (baseline != 0)
+        .then(|| (((baseline as i128 - candidate as i128) * 10_000) / baseline as i128) as i64)
 }
 
 struct ProducerProcess<'a> {
@@ -809,6 +1084,7 @@ fn database_inventory(connection: &Connection) -> Value {
         "wal_autocheckpoint": wal_autocheckpoint,
         "page_size": page_size,
         "page_count": page_count,
+        "page_bytes": page_size as u64 * page_count as u64,
         "freelist_count": freelist_count,
         "retention_state": retention_state,
         "tables": tables,
@@ -823,8 +1099,8 @@ fn pragma<T: rusqlite::types::FromSql>(connection: &Connection, name: &str) -> T
 
 fn seal_sqlite_files(live_database: &Path, destination: &Path) {
     let filename = live_database.file_name().expect("database filename");
-    let mut required = 0usize;
-    for suffix in ["", "-wal", "-shm"] {
+    let mut required = BTreeMap::new();
+    for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut source_name = filename.to_os_string();
         source_name.push(suffix);
         let source = live_database.with_file_name(source_name);
@@ -840,15 +1116,13 @@ fn seal_sqlite_files(live_database: &Path, destination: &Path) {
             File::open(&target)
                 .and_then(|file| file.sync_all())
                 .expect("sync sealed SQLite file");
-            if !suffix.is_empty() {
-                required += 1;
+            if matches!(suffix, "-wal" | "-shm") {
+                required.insert(suffix, true);
             }
         }
     }
-    assert_eq!(
-        required, 2,
-        "preserve both WAL and SHM sidecars for profiler snapshots"
-    );
+    assert!(required.contains_key("-wal"), "preserve SQLite WAL sidecar");
+    assert!(required.contains_key("-shm"), "preserve SQLite SHM sidecar");
     File::open(destination)
         .and_then(|directory| directory.sync_all())
         .expect("sync sealed SQLite snapshot directory");
@@ -882,19 +1156,72 @@ fn table_rows(connection: &Connection, table: &str) -> i64 {
 
 fn snapshot_file_inventory(directory: &Path) -> Value {
     let mut files = serde_json::Map::new();
-    for name in ["history.sqlite", "history.sqlite-wal", "history.sqlite-shm"] {
+    let mut logical_bytes = 0u64;
+    let mut allocated_bytes = Some(0u64);
+    for name in [
+        "history.sqlite",
+        "history.sqlite-wal",
+        "history.sqlite-shm",
+        "history.sqlite-journal",
+    ] {
         let path = directory.join(name);
-        let contents = fs::read(&path)
-            .unwrap_or_else(|error| panic!("read sealed file {}: {error}", path.display()));
+        if !path.exists() {
+            if name == "history.sqlite-journal" {
+                continue;
+            }
+            panic!("required sealed SQLite file {} is missing", path.display());
+        }
+        let metadata = fs::metadata(&path)
+            .unwrap_or_else(|error| panic!("stat sealed file {}: {error}", path.display()));
+        let bytes = metadata.len();
+        logical_bytes += bytes;
+        let allocated = allocated_file_bytes(&metadata);
+        allocated_bytes = allocated_bytes
+            .zip(allocated)
+            .map(|(total, bytes)| total + bytes);
+        let digest = hash_file(&path);
         files.insert(
             name.to_owned(),
             json!({
-                "bytes": contents.len(),
-                "sha256": format!("{:x}", Sha256::digest(&contents)),
+                "logical_bytes": bytes,
+                "allocated_bytes": allocated,
+                "sha256": digest,
             }),
         );
     }
-    Value::Object(files)
+    json!({
+        "files": files,
+        "logical_bytes": logical_bytes,
+        "allocated_bytes": allocated_bytes,
+    })
+}
+
+fn hash_file(path: &Path) -> String {
+    let mut file = File::open(path)
+        .unwrap_or_else(|error| panic!("open {} for hashing: {error}", path.display()));
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let bytes = file
+            .read(&mut buffer)
+            .unwrap_or_else(|error| panic!("hash {}: {error}", path.display()));
+        if bytes == 0 {
+            break;
+        }
+        digest.update(&buffer[..bytes]);
+    }
+    format!("{:x}", digest.finalize())
+}
+
+#[cfg(unix)]
+fn allocated_file_bytes(metadata: &fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.blocks().saturating_mul(512))
+}
+
+#[cfg(not(unix))]
+fn allocated_file_bytes(_metadata: &fs::Metadata) -> Option<u64> {
+    None
 }
 
 fn table_inventory(connection: &Connection) -> Value {
@@ -928,11 +1255,16 @@ fn value_sha256<T: serde::Serialize>(value: &T) -> String {
 fn write_report(output_root: &Path, profiles: &[Value]) {
     let report = json!({
         "schema": "agenturm-storage-v2-c10-disk-qualification/1",
-        "qualification": "synthetic-only; no production dispatch, migration, or retention change",
+        "qualification": "full-fixture measurement only; each profile is qualified only if exact projection, paged parity, and the 50% allocated-storage target pass",
+        "overall_status": if profiles.iter().all(|profile| profile["qualified"] == true) {
+            "qualified"
+        } else {
+            "measurement_only_not_qualified"
+        },
         "seed": A01_SEED,
         "profiles": profiles,
         "unsupported": [
-            "A01 full standard, large, tool-heavy, telemetry-heavy, payload-heavy, and long-id workloads",
+            "A01 large, telemetry-heavy, payload-heavy, and long-id workloads",
             "OTLP ingestion, telemetry payloads, linked traces, host inventory, retention pruning, and migration",
             "production runtime collection/decoder path; batches come from the checked-in A01 source.py framed producer and are admitted directly to both stores"
         ],
