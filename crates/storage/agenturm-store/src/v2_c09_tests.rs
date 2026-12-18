@@ -3168,21 +3168,352 @@ fn v2_c09_trace_scope_candidate_work_is_bounded() {
         &query,
         None,
         &mut work,
-    );
-    assert!(matches!(
-        compact,
-        Err(StoreError::TraceScopeTooLarge { max_rows: 1_024 })
-    ));
-    // At this scope, compact storage fails closed when it cannot prove the
-    // absence of a later span within the lookup budget. V1 reports partial
-    // coverage for this over-budget case.
+    )
+    .unwrap();
     let v1 = fixture.v1.query_usage_history(&query, None).unwrap();
+    assert_eq!(compact, v1, "oversized trace keeps V1 partial totals");
     assert!(v1.scan_limited);
-    assert_eq!(work.trace_member_candidates, 1_025);
+    assert!(work.trace_member_candidates >= total);
+    assert!(work.trace_member_candidates <= 2 * total);
     assert!(
         work.trace_member_vm_steps < 250_000,
         "trace membership projection used {} SQLite VM steps",
         work.trace_member_vm_steps
+    );
+}
+
+#[test]
+fn v2_c09_trace_usage_revision_watermark_parity() {
+    let mut fixture = PairFixture::open("trace-usage-revision-watermark");
+    let trace_id = "d".repeat(32);
+    let span_id = "e".repeat(16);
+    let at = 10 * DAY_NS + 77;
+    let end = 10 * DAY_NS + 100_000;
+    fixture.commit_source(
+        OTLP,
+        trace_fixture(
+            OTLP,
+            &trace_id,
+            &span_id,
+            "trace-revision-session",
+            None,
+            None,
+            None,
+            at,
+            TraceStatus::Ok,
+            [Some(19), Some(4), None, None, None, Some(23)],
+            None,
+            Some((false, false)),
+        ),
+    );
+    let query = UsageHistoryQuery {
+        source_id: None,
+        session_id: None,
+        snapshot_id: None,
+        end_unix_ns: end,
+    };
+    let before_v1 = fixture.v1.query_usage_history(&query, None).unwrap();
+    let before_v2 = query_usage_history(&fixture.compact, &query, None).unwrap();
+    assert_eq!(before_v2, before_v1);
+
+    fixture.commit_source(
+        OTLP,
+        vec![stored_row(
+            &format!("otlp:{trace_id}:{span_id}"),
+            1,
+            Some("trace-revision-session"),
+            None,
+            None,
+            None,
+            at,
+            StoredKind::TraceSpan(TraceSpan {
+                trace_id: trace_id.clone(),
+                span_id: span_id.clone(),
+                parent_span_id: None,
+                target_source_id: None,
+                target_operation_id: None,
+                started_at_unix_ns: at - 1,
+                status: TraceStatus::Error,
+            }),
+        )],
+    );
+    fixture.commit_source(
+        OTLP,
+        trace_fixture(
+            OTLP,
+            &trace_id,
+            &"a".repeat(16),
+            "trace-revision-session",
+            None,
+            None,
+            None,
+            at + 1,
+            TraceStatus::Ok,
+            [Some(3), None, None, None, None, None],
+            None,
+            Some((false, false)),
+        ),
+    );
+
+    let current_v1 = fixture.v1.query_usage_history(&query, None).unwrap();
+    let current_v2 = query_usage_history(&fixture.compact, &query, None).unwrap();
+    assert_eq!(current_v2, current_v1, "revision 1 is not trace membership");
+    assert_eq!(
+        current_v2.days[6].traces.tokens.input_tokens.as_deref(),
+        Some("22"),
+        "current reads include the new revision-0 span but not the correction"
+    );
+
+    let pinned = UsageHistoryQuery {
+        snapshot_id: Some(before_v2.snapshot_id),
+        ..query
+    };
+    assert_eq!(
+        query_usage_history(&fixture.compact, &pinned, None).unwrap(),
+        fixture.v1.query_usage_history(&pinned, None).unwrap(),
+        "pinned membership excludes the corrected span row",
+    );
+}
+
+#[test]
+fn v2_c09_trace_membership_filters_scope_before_result_limit() {
+    let mut fixture = PairFixture::open("trace-membership-scope-limit");
+    let trace_id = "9".repeat(32);
+    let day = 10 * DAY_NS;
+    let decoys = (0..1_025usize)
+        .map(|index| {
+            let span_id = format!("{:016x}", index + 1);
+            stored_row(
+                &format!("otlp:{trace_id}:{span_id}"),
+                0,
+                Some("other-session"),
+                None,
+                None,
+                None,
+                day + index as u64 + 1,
+                StoredKind::TraceSpan(TraceSpan {
+                    trace_id: trace_id.clone(),
+                    span_id,
+                    parent_span_id: None,
+                    target_source_id: None,
+                    target_operation_id: None,
+                    started_at_unix_ns: day + index as u64,
+                    status: TraceStatus::Ok,
+                }),
+            )
+        })
+        .collect();
+    fixture.commit_source(OTLP, decoys);
+    let matching_span = "f".repeat(16);
+    fixture.commit_source(
+        OTLP,
+        trace_fixture(
+            OTLP,
+            &trace_id,
+            &matching_span,
+            "wanted-session",
+            None,
+            None,
+            None,
+            day + 2_000,
+            TraceStatus::Ok,
+            [Some(7), None, None, None, None, None],
+            None,
+            Some((false, false)),
+        ),
+    );
+    let query = UsageHistoryQuery {
+        source_id: Some(ExtensionId::parse(OTLP).unwrap()),
+        session_id: Some("wanted-session".into()),
+        snapshot_id: None,
+        end_unix_ns: day + 100_000,
+    };
+    let v1 = fixture.v1.query_usage_history(&query, None).unwrap();
+    let mut work = super::v2_projection_usage::UsageProjectionWork::default();
+    let v2 = super::v2_projection_usage::query_usage_history_with_work(
+        &fixture.compact,
+        &query,
+        None,
+        &mut work,
+    )
+    .unwrap();
+    assert_eq!(
+        v2, v1,
+        "scope-filtered membership must retain the matching span"
+    );
+    assert_eq!(v2.days[6].traces.traces, 1);
+    assert_eq!(v2.days[6].traces.tokens.reports, 1);
+    assert_eq!(
+        work.trace_member_candidates,
+        2 * (1_025 + 1),
+        "later-span and membership scans should account for their bounded index reads"
+    );
+}
+
+#[test]
+fn v2_c09_cross_source_trace_anchor_work_is_bounded_and_indexed() {
+    let mut fixture = PairFixture::open("trace-anchor-work");
+    let day = 10 * DAY_NS;
+    let mut remaining = 16_385usize;
+    let mut index = 0usize;
+    while remaining > 0 {
+        let count = remaining.min(1_024);
+        let rows = (index..index + count)
+            .map(|ordinal| {
+                let turn = format!("decoy-turn-{ordinal:05}");
+                let worker = format!("decoy-worker-{ordinal:05}");
+                stored_row(
+                    &format!("anchor-decoy-{ordinal:05}"),
+                    0,
+                    Some("anchor-budget-session"),
+                    Some(&worker),
+                    Some(&turn),
+                    None,
+                    day + ordinal as u64 + 1,
+                    StoredKind::Activity {
+                        category: "work".into(),
+                    },
+                )
+            })
+            .collect();
+        fixture.commit_source(HARNESS_A, rows);
+        index += count;
+        remaining -= count;
+    }
+    fixture.commit_source(
+        HARNESS_A,
+        vec![stored_row(
+            "anchor-match-after-budget",
+            0,
+            Some("anchor-budget-session"),
+            Some("target-worker"),
+            Some("target-turn"),
+            None,
+            day + 20_000,
+            StoredKind::Activity {
+                category: "work".into(),
+            },
+        )],
+    );
+    let trace_id = "f".repeat(32);
+    let span_id = "1".repeat(16);
+    fixture.commit_source(
+        OTLP,
+        trace_fixture(
+            OTLP,
+            &trace_id,
+            &span_id,
+            "anchor-budget-session",
+            Some("target-worker"),
+            Some("target-turn"),
+            Some(HARNESS_A),
+            day + 30_000,
+            TraceStatus::Ok,
+            [None; 6],
+            None,
+            None,
+        ),
+    );
+
+    let query = UsageHistoryQuery {
+        source_id: Some(ExtensionId::parse(HARNESS_A).unwrap()),
+        session_id: Some("anchor-budget-session".into()),
+        snapshot_id: None,
+        end_unix_ns: day + 100_000,
+    };
+    let v1 = fixture.v1.query_usage_history(&query, None).unwrap();
+    assert_eq!(v1.days[6].traces.traces, 1);
+    let mut work = super::v2_projection_usage::UsageProjectionWork::default();
+    let v2 = super::v2_projection_usage::query_usage_history_with_work(
+        &fixture.compact,
+        &query,
+        None,
+        &mut work,
+    )
+    .unwrap();
+    assert!(v2.scan_limited);
+    assert!(v2.days.iter().all(|day| day.traces.traces == 0));
+    assert_eq!(work.scope_anchor_candidates, 16_385);
+    assert_eq!(work.structural_candidates, 0);
+    assert!(
+        work.scope_anchor_candidates + work.structural_candidates
+            <= super::v2_projection_usage::MAX_STRUCTURAL_SCAN_ROWS + 1
+    );
+    assert!(work.scope_anchor_vm_steps < 500_000);
+
+    let (source_key, session_key): (i64, i64) = fixture
+        .compact
+        .query_row(
+            "SELECT source_key,
+                    (SELECT session_key FROM agenturm_v2_session_keys
+                     WHERE source_key=agenturm_v2_source_keys.source_key
+                       AND session_id=?2)
+             FROM agenturm_v2_source_keys WHERE source_id=?1",
+            params![HARNESS_A.as_bytes(), "anchor-budget-session".as_bytes()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let anchor_plan = fixture
+        .compact
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT scope, history_sequence, kind_code, turn_id, worker_id
+             FROM agenturm_observations INDEXED BY agenturm_observations_by_session
+             WHERE session_key=?1 AND source_key=?2 LIMIT ?3",
+        )
+        .unwrap()
+        .query_map(params![session_key, source_key, 16_385], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        anchor_plan
+            .iter()
+            .any(|detail| detail.contains("agenturm_observations_by_session")),
+        "anchor scan must use the session index: {anchor_plan:?}"
+    );
+    assert!(
+        anchor_plan
+            .iter()
+            .all(|detail| !detail.contains("TEMP B-TREE")),
+        "bounded anchor scan must not sort: {anchor_plan:?}"
+    );
+    let trace_source_key: i64 = fixture
+        .compact
+        .query_row(
+            "SELECT source_key FROM agenturm_v2_source_keys WHERE source_id=?1",
+            params![OTLP.as_bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let trace_plan = fixture
+        .compact
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT event_id FROM agenturm_observations INDEXED BY agenturm_observations_by_trace
+             WHERE source_key=?1 AND scope='session' AND kind_code=26
+               AND json_extract(kind_json, '$.trace_id')=?2 LIMIT ?3",
+        )
+        .unwrap()
+        .query_map(params![trace_source_key, trace_id, 16_385], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        trace_plan
+            .iter()
+            .any(|detail| detail.contains("agenturm_observations_by_trace")),
+        "trace scan must use the trace index: {trace_plan:?}"
+    );
+    assert!(
+        trace_plan
+            .iter()
+            .all(|detail| !detail.contains("TEMP B-TREE")),
+        "bounded trace scan must not sort: {trace_plan:?}"
     );
 }
 

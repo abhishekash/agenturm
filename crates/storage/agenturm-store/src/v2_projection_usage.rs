@@ -29,10 +29,10 @@ const MAX_USAGE_SOURCES: usize = 256;
 const MAX_TRACES: usize = 2_048;
 const MAX_MEMBERS: usize = 16_384;
 const MAX_PER_TRACE: usize = 1_024;
-const MAX_TRACE_LOOKUP_SCAN_ROWS: usize = 1_024;
+const MAX_TRACE_LOOKUP_SCAN_ROWS: usize = MAX_MEMBERS;
 const MAX_LOGS: usize = 8_192;
 const MAX_LOG_SCAN_ROWS: usize = 16_384;
-const MAX_STRUCTURAL_SCAN_ROWS: usize = 16_384;
+pub(super) const MAX_STRUCTURAL_SCAN_ROWS: usize = 16_384;
 const USAGE_CANDIDATE_PAGE_ROWS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -40,11 +40,13 @@ pub(super) struct UsageProjectionWork {
     pub(super) source_rows_read: usize,
     pub(super) raw_usage_candidates: usize,
     pub(super) structural_candidates: usize,
+    pub(super) scope_anchor_candidates: usize,
     pub(super) trace_member_candidates: usize,
     pub(super) activity_log_candidates: usize,
     pub(super) sqlite_vm_steps: usize,
     pub(super) raw_usage_vm_steps: usize,
     pub(super) structural_vm_steps: usize,
+    pub(super) scope_anchor_vm_steps: usize,
     pub(super) trace_member_vm_steps: usize,
     pub(super) activity_log_vm_steps: usize,
 }
@@ -346,6 +348,23 @@ struct ScopeFilter {
     native_session_key: Option<i64>,
 }
 
+#[derive(Default)]
+struct ScopeAnchors {
+    has_any: bool,
+    turn_workers: BTreeSet<(String, Option<String>)>,
+}
+
+impl ScopeAnchors {
+    fn matches(&self, turn_id: Option<&str>, worker_id: Option<&str>) -> bool {
+        match turn_id {
+            None => self.has_any,
+            Some(turn_id) => self
+                .turn_workers
+                .contains(&(turn_id.to_owned(), worker_id.map(str::to_owned))),
+        }
+    }
+}
+
 impl ScopeFilter {
     fn new(connection: &Connection, query: &UsageHistoryQuery) -> Result<Self> {
         let Some(source) = query.source_id.as_ref() else {
@@ -368,6 +387,58 @@ impl ScopeFilter {
             native_session_key,
         })
     }
+}
+
+/// Read the native anchor scope once through the compact session index. The
+/// raw candidate limit bounds work even when most rows are trace spans or are
+/// newer than the caller's pinned watermark; only admitted anchor evidence is
+/// retained in memory.
+fn query_scope_anchors(
+    connection: &Connection,
+    scope: &ScopeFilter,
+    watermark: i64,
+    work: &mut UsageProjectionWork,
+) -> Result<(ScopeAnchors, bool)> {
+    let (Some(source_key), Some(session_key)) = (scope.native_source_key, scope.native_session_key)
+    else {
+        return Ok((ScopeAnchors::default(), false));
+    };
+    let limit = i64::try_from(MAX_STRUCTURAL_SCAN_ROWS.saturating_add(1))
+        .map_err(|_| StoreError::Invalid("trace anchor scan limit is invalid"))?;
+    let mut statement = connection.prepare(
+        "SELECT scope, history_sequence, kind_code, turn_id, worker_id
+         FROM agenturm_observations INDEXED BY agenturm_observations_by_session
+         WHERE session_key = ?1 AND source_key = ?2
+         LIMIT ?3",
+    )?;
+    let mut rows = statement.query(params![session_key, source_key, limit])?;
+    let mut anchors = ScopeAnchors::default();
+    let mut candidates = 0usize;
+    while let Some(row) = rows.next()? {
+        candidates = candidates.saturating_add(1);
+        if candidates > MAX_STRUCTURAL_SCAN_ROWS {
+            break;
+        }
+        let anchor_scope: String = row.get(0)?;
+        let sequence: i64 = row.get(1)?;
+        let kind_code: i64 = row.get(2)?;
+        if anchor_scope != "session" || sequence > watermark || kind_code == 26 {
+            continue;
+        }
+        anchors.has_any = true;
+        let turn_id: Option<String> = row.get(3)?;
+        if let Some(turn_id) = turn_id {
+            anchors
+                .turn_workers
+                .insert((turn_id, row.get::<_, Option<String>>(4)?));
+        }
+    }
+    drop(rows);
+    work.scope_anchor_vm_steps = work
+        .scope_anchor_vm_steps
+        .saturating_add(record_vm_steps(&statement, work));
+    work.scope_anchor_candidates = work.scope_anchor_candidates.saturating_add(candidates);
+    Ok((anchors, candidates > MAX_STRUCTURAL_SCAN_ROWS))
 }
 
 struct UsageMergeItem {
@@ -987,53 +1058,36 @@ fn summarize_trace(
     day.traces_missing_exact_cost += usize::from(!saw_core_usage || !matched_cost);
 }
 
-fn structural_scope_clause(
+fn structural_identity_matches(
     stream: &UsageStream,
     query: &UsageHistoryQuery,
     scope: &ScopeFilter,
-    bindings: &mut Vec<Value>,
-    watermark_ph: &str,
-) -> String {
-    let mut clauses = Vec::new();
-    if query.session_id.is_some() {
-        match stream.session_key {
-            Some(session_key) => {
-                bindings.push(Value::Integer(session_key));
-                clauses.push(format!("o.session_key = ?{}", bindings.len()));
-            }
-            None => clauses.push("0".into()),
+    anchors: &ScopeAnchors,
+    session_key: Option<i64>,
+    turn_id: Option<&str>,
+    worker_id: Option<&str>,
+    target_source_id: Option<&str>,
+) -> bool {
+    let session_matches = query
+        .session_id
+        .as_deref()
+        .is_none_or(|_| stream.session_key.is_some() && stream.session_key == session_key);
+    if !session_matches {
+        return false;
+    }
+    match scope.source_filter.as_deref() {
+        None => true,
+        Some(source_id) if source_id == stream.source_id => true,
+        Some(source_id)
+            if target_source_id == Some(source_id)
+                && query.session_id.is_some()
+                && scope.native_source_key.is_some()
+                && scope.native_session_key.is_some() =>
+        {
+            anchors.matches(turn_id, worker_id)
         }
+        Some(_) => false,
     }
-    if let Some(filter_source) = scope.source_filter.as_deref()
-        && stream.source_id != filter_source
-    {
-        let (Some(_), Some(native_source_key), Some(native_session_key)) = (
-            stream.session_key,
-            scope.native_source_key,
-            scope.native_session_key,
-        ) else {
-            clauses.push("0".into());
-            return clauses.join(" AND ");
-        };
-        bindings.push(Value::Text(filter_source.to_owned()));
-        let target_ph = bindings.len();
-        bindings.push(Value::Integer(native_source_key));
-        let anchor_source_ph = bindings.len();
-        bindings.push(Value::Integer(native_session_key));
-        let anchor_session_ph = bindings.len();
-        clauses.push(format!(
-            "json_extract(o.kind_json, '$.target_source_id') = ?{target_ph}
-             AND EXISTS (SELECT 1 FROM agenturm_observations AS anchor
-                WHERE anchor.source_key = ?{anchor_source_ph}
-                  AND anchor.session_key = ?{anchor_session_ph}
-                  AND anchor.scope = 'session'
-                  AND anchor.history_sequence <= {watermark_ph}
-                  AND anchor.kind_code <> 26
-                  AND (o.turn_id IS NULL OR (anchor.turn_id = o.turn_id
-                       AND anchor.worker_id IS o.worker_id)))"
-        ));
-    }
-    clauses.join(" AND ")
 }
 
 fn structural_stream_query(
@@ -1102,6 +1156,36 @@ type RawStructuralRow = (
     Option<String>,
 );
 
+fn decode_structural_row(
+    (
+        event_id,
+        revision,
+        observed_at,
+        history_sequence,
+        kind_json,
+        kind_code,
+        state_code,
+        session_key,
+        turn_id,
+        worker_id,
+    ): RawStructuralRow,
+) -> Result<StructuralRow> {
+    Ok(StructuralRow {
+        event_id,
+        revision: u32::try_from(revision)
+            .map_err(|_| StoreError::Invalid("stored revision is invalid"))?,
+        observed_at_unix_ns: u64::try_from(observed_at)
+            .map_err(|_| StoreError::Invalid("stored timestamp is invalid"))?,
+        history_sequence,
+        kind_json,
+        kind_code,
+        state_code,
+        session_key,
+        turn_id,
+        worker_id,
+    })
+}
+
 fn next_structural_row(
     connection: &Connection,
     stream: &UsageStream,
@@ -1132,36 +1216,11 @@ fn next_structural_row(
     work.structural_vm_steps = work
         .structural_vm_steps
         .saturating_add(record_vm_steps(&statement, work));
-    let Some((
-        event_id,
-        revision,
-        observed_at,
-        history_sequence,
-        kind_json,
-        kind_code,
-        state_code,
-        session_key,
-        turn_id,
-        worker_id,
-    )) = row
-    else {
+    let Some(row) = row else {
         return Ok(None);
     };
     work.structural_candidates = work.structural_candidates.saturating_add(1);
-    Ok(Some(StructuralRow {
-        event_id,
-        revision: u32::try_from(revision)
-            .map_err(|_| StoreError::Invalid("stored revision is invalid"))?,
-        observed_at_unix_ns: u64::try_from(observed_at)
-            .map_err(|_| StoreError::Invalid("stored timestamp is invalid"))?,
-        history_sequence,
-        kind_json,
-        kind_code,
-        state_code,
-        session_key,
-        turn_id,
-        worker_id,
-    }))
+    Ok(Some(decode_structural_row(row)?))
 }
 
 struct TraceCandidate {
@@ -1200,67 +1259,36 @@ impl PartialEq for TraceCandidate {
 impl Eq for TraceCandidate {}
 
 fn structural_row_matches(
-    connection: &Connection,
     stream: &UsageStream,
     row: &StructuralRow,
     query: &UsageHistoryQuery,
     scope: &ScopeFilter,
+    anchors: &ScopeAnchors,
     watermark: i64,
-    work: &mut UsageProjectionWork,
 ) -> Result<Option<String>> {
-    if row.history_sequence > watermark {
-        return Ok(None);
-    }
-    let session_matches = query
-        .session_id
-        .as_deref()
-        .is_none_or(|_| stream.session_key.is_some() && stream.session_key == row.session_key);
-    if !session_matches {
+    if row.revision != 0 || row.history_sequence > watermark {
         return Ok(None);
     }
     let kind = decode_observation_kind(row.kind_code, row.state_code, &row.kind_json)?;
     let KernelObservationKind::TraceSpan(span) = kind else {
         return Err(StoreError::Invalid("unexpected retained trace span kind"));
     };
-    match scope.source_filter.as_deref() {
-        None => Ok(Some(span.trace_id)),
-        Some(source_id) if source_id == stream.source_id => Ok(Some(span.trace_id)),
-        Some(source_id)
-            if span.target_source_id.as_deref() == Some(source_id)
-                && query.session_id.is_some()
-                && scope.native_source_key.is_some()
-                && scope.native_session_key.is_some() =>
-        {
-            let mut statement = connection.prepare(
-                "SELECT EXISTS (
-                     SELECT 1 FROM agenturm_observations
-                     WHERE source_key = ?1 AND session_key = ?2
-                       AND scope = 'session' AND history_sequence <= ?3
-                       AND kind_code <> 26
-                       AND (?4 IS NULL OR (turn_id = ?4 AND worker_id IS ?5))
-                 )",
-            )?;
-            let matches = statement.query_row(
-                params![
-                    scope.native_source_key,
-                    scope.native_session_key,
-                    watermark,
-                    row.turn_id,
-                    row.worker_id
-                ],
-                |row| row.get::<_, bool>(0),
-            )?;
-            work.structural_vm_steps = work
-                .structural_vm_steps
-                .saturating_add(record_vm_steps(&statement, work));
-            if matches {
-                Ok(Some(span.trace_id))
-            } else {
-                Ok(None)
-            }
-        }
-        Some(_) => Ok(None),
+    let canonical_event = format!("otlp:{}:{}", span.trace_id, span.span_id);
+    if row.event_id != canonical_event
+        || !structural_identity_matches(
+            stream,
+            query,
+            scope,
+            anchors,
+            row.session_key,
+            row.turn_id.as_deref(),
+            row.worker_id.as_deref(),
+            span.target_source_id.as_deref(),
+        )
+    {
+        return Ok(None);
     }
+    Ok(Some(span.trace_id))
 }
 
 fn next_matching_structural(
@@ -1272,12 +1300,14 @@ fn next_matching_structural(
     watermark: i64,
     query: &UsageHistoryQuery,
     scope: &ScopeFilter,
+    anchors: &ScopeAnchors,
+    structural_budget: usize,
     cursor: &mut Option<(i64, String, i64)>,
     work: &mut UsageProjectionWork,
     scan_limited: &mut bool,
 ) -> Result<Option<(String, u32, u64, String)>> {
     loop {
-        if work.structural_candidates >= MAX_STRUCTURAL_SCAN_ROWS {
+        if work.structural_candidates >= structural_budget {
             *scan_limited = true;
             return Ok(None);
         }
@@ -1303,7 +1333,7 @@ fn next_matching_structural(
             i64::from(row.revision),
         ));
         let Some(trace_id) =
-            structural_row_matches(connection, stream, &row, query, scope, watermark, work)?
+            structural_row_matches(stream, &row, query, scope, anchors, watermark)?
         else {
             continue;
         };
@@ -1325,7 +1355,7 @@ fn query_structural_candidates(
     watermark: i64,
     allowed_sources: Option<&BTreeSet<ExtensionId>>,
     work: &mut UsageProjectionWork,
-) -> Result<(Vec<TraceCandidate>, Option<u64>, bool)> {
+) -> Result<(Vec<TraceCandidate>, Option<u64>, bool, ScopeAnchors)> {
     let scope = ScopeFilter::new(connection, query)?;
     let (streams, source_scan_limited) =
         enumerate_streams(connection, query, allowed_sources, work)?;
@@ -1333,10 +1363,26 @@ fn query_structural_candidates(
         .into_iter()
         .filter(|stream| stream.source_id.starts_with("otlp."))
         .collect();
+    let needs_anchors = streams.iter().any(|stream| {
+        scope
+            .source_filter
+            .as_deref()
+            .is_some_and(|source_id| source_id != stream.source_id)
+    });
+    let (anchors, anchors_limited) = if needs_anchors {
+        query_scope_anchors(connection, &scope, watermark, work)?
+    } else {
+        (ScopeAnchors::default(), false)
+    };
+    // Anchor rows and structural rows share one bounded scope-scan budget.
+    // The +1 probe distinguishes a complete scan from explicit partial
+    // coverage without allowing correlated work per span.
+    let structural_budget = MAX_STRUCTURAL_SCAN_ROWS
+        .saturating_sub(work.scope_anchor_candidates.min(MAX_STRUCTURAL_SCAN_ROWS));
     let mut heap = BinaryHeap::<TraceCandidate>::new();
     let mut active: Vec<UsageStream> = Vec::new();
     let mut cursors = Vec::new();
-    let mut scan_limited = false;
+    let mut scan_limited = anchors_limited || structural_budget == 0;
     for stream in streams {
         let stream_index = active.len();
         active.push(stream.clone());
@@ -1350,6 +1396,8 @@ fn query_structural_candidates(
             watermark,
             query,
             &scope,
+            &anchors,
+            structural_budget,
             &mut cursors[stream_index],
             work,
             &mut scan_limited,
@@ -1381,6 +1429,8 @@ fn query_structural_candidates(
             watermark,
             query,
             &scope,
+            &anchors,
+            structural_budget,
             &mut cursors[stream_index],
             work,
             &mut scan_limited,
@@ -1405,7 +1455,12 @@ fn query_structural_candidates(
     let cutoff_time = candidates_limited
         .then(|| rows.iter().map(|row| row.observed_at_unix_ns).min())
         .flatten();
-    Ok((rows, cutoff_time, source_scan_limited || scan_limited))
+    Ok((
+        rows,
+        cutoff_time,
+        source_scan_limited || scan_limited,
+        anchors,
+    ))
 }
 
 #[derive(Clone)]
@@ -1420,80 +1475,59 @@ fn trace_exists_later(
     connection: &Connection,
     query: &UsageHistoryQuery,
     scope: &ScopeFilter,
+    anchors: &ScopeAnchors,
     stream: &UsageStream,
     trace_id: &str,
     end: u64,
     watermark: i64,
     work: &mut UsageProjectionWork,
-) -> Result<bool> {
-    let mut clauses = Vec::new();
-    let mut bindings = Vec::<Value>::new();
-    let bind = |bindings: &mut Vec<Value>, value: Value| -> String {
-        bindings.push(value);
-        format!("?{}", bindings.len())
-    };
-    clauses.push(format!(
-        "o.source_key = {}",
-        bind(&mut bindings, Value::Integer(stream.source_key))
-    ));
-    let watermark_ph = bind(&mut bindings, Value::Integer(watermark));
-    clauses.push(format!("o.history_sequence <= {watermark_ph}"));
-    let trace_filter_ph = bind(&mut bindings, Value::Text(trace_id.to_owned()));
-    clauses.push(format!(
-        "o.scope = 'session' AND o.kind_code = 26 AND o.revision = 0
-         AND json_extract(o.kind_json, '$.kind') = 'trace_span'
-         AND json_extract(o.kind_json, '$.trace_id') = {trace_filter_ph}
-         AND o.event_id = 'otlp:' || json_extract(o.kind_json, '$.trace_id')
-             || ':' || json_extract(o.kind_json, '$.span_id')"
-    ));
-    clauses.push(format!(
-        "o.observed_at_unix_ns >= {}",
-        bind(&mut bindings, Value::Integer(end as i64))
-    ));
-    let scope_clause = structural_scope_clause(stream, query, scope, &mut bindings, &watermark_ph);
-    if !scope_clause.is_empty() {
-        clauses.push(format!("({scope_clause})"));
+) -> Result<(bool, bool)> {
+    let scan_budget = MAX_TRACE_LOOKUP_SCAN_ROWS.saturating_sub(work.trace_member_candidates);
+    if scan_budget == 0 {
+        return Ok((false, true));
     }
-    let source_ph = bind(&mut bindings, Value::Integer(stream.source_key));
-    let trace_ph = bind(&mut bindings, Value::Text(trace_id.to_owned()));
-    let limit_ph = bind(
-        &mut bindings,
-        Value::Integer((MAX_TRACE_LOOKUP_SCAN_ROWS + 1) as i64),
-    );
-    let sql = format!(
-        "WITH candidates AS MATERIALIZED (
-             SELECT o.source_key, o.event_id, o.revision, o.history_sequence,
-                    o.observed_at_unix_ns, o.scope, o.session_key, o.turn_id,
-                    o.worker_id, o.kind_json, o.kind_code
-             FROM agenturm_observations AS o INDEXED BY agenturm_observations_by_trace
-             WHERE o.source_key = {source_ph} AND o.scope = 'session'
-               AND o.kind_code = 26
-                AND json_extract(o.kind_json, '$.trace_id') = {trace_ph}
-             LIMIT {limit_ph}
-         ),
-         scan AS (SELECT count(*) AS rows_read FROM candidates)
-         SELECT EXISTS (SELECT 1 FROM candidates AS o WHERE {}),
-                scan.rows_read
-         FROM scan",
-        clauses.join(" AND ")
-    );
-    let mut statement = connection.prepare(&sql)?;
-    let (exists, rows_read): (bool, i64) = statement
-        .query_row(params_from_iter(bindings.iter().cloned()), |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
+    let scan_limit = i64::try_from(scan_budget.saturating_add(1))
+        .map_err(|_| StoreError::Invalid("trace lookup scan limit is invalid"))?;
+    let mut statement = connection.prepare(
+        "SELECT o.event_id, o.revision, o.observed_at_unix_ns,
+                o.history_sequence, o.kind_json, o.kind_code, o.state_code,
+                o.session_key, o.turn_id, o.worker_id
+         FROM agenturm_observations AS o INDEXED BY agenturm_observations_by_trace
+         WHERE o.source_key = ?1 AND o.scope = 'session' AND o.kind_code = 26
+           AND json_extract(o.kind_json, '$.trace_id') = ?2
+         LIMIT ?3",
+    )?;
+    let mut rows = statement.query(params![stream.source_key, trace_id, scan_limit])?;
+    let mut candidates = 0usize;
+    let mut exists = false;
+    while let Some(row) = rows.next()? {
+        candidates = candidates.saturating_add(1);
+        let structural = decode_structural_row((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+            row.get(7)?,
+            row.get(8)?,
+            row.get(9)?,
+        ))?;
+        if structural.observed_at_unix_ns >= end
+            && structural_row_matches(stream, &structural, query, scope, anchors, watermark)?
+                .is_some()
+        {
+            exists = true;
+            break;
+        }
+    }
+    drop(rows);
     work.trace_member_vm_steps = work
         .trace_member_vm_steps
         .saturating_add(record_vm_steps(&statement, work));
-    work.trace_member_candidates = work
-        .trace_member_candidates
-        .saturating_add(rows_read.max(0) as usize);
-    if !exists && rows_read > MAX_TRACE_LOOKUP_SCAN_ROWS as i64 {
-        return Err(StoreError::TraceScopeTooLarge {
-            max_rows: MAX_TRACE_LOOKUP_SCAN_ROWS,
-        });
-    }
-    Ok(exists)
+    work.trace_member_candidates = work.trace_member_candidates.saturating_add(candidates);
+    Ok((exists, !exists && candidates > scan_budget))
 }
 
 fn decode_optional_kind(
@@ -1600,81 +1634,45 @@ fn query_trace_members(
     connection: &Connection,
     query: &UsageHistoryQuery,
     scope: &ScopeFilter,
+    anchors: &ScopeAnchors,
     stream: &UsageStream,
     trace_id: &str,
     watermark: i64,
     capacity: usize,
     work: &mut UsageProjectionWork,
 ) -> Result<(Vec<TraceMember>, bool)> {
-    let candidate_limit = i64::try_from(capacity.saturating_add(1))
-        .map_err(|_| StoreError::Invalid("trace membership limit is invalid"))?;
-    let mut count = connection.prepare(
-        "SELECT count(*) FROM (
-             SELECT 1
+    let scan_budget = MAX_TRACE_LOOKUP_SCAN_ROWS.saturating_sub(work.trace_member_candidates);
+    if scan_budget == 0 {
+        return Ok((Vec::new(), true));
+    }
+    let scan_limit = i64::try_from(scan_budget.saturating_add(1))
+        .map_err(|_| StoreError::Invalid("trace membership scan limit is invalid"))?;
+    let sql = "WITH candidates AS MATERIALIZED (
+             SELECT o.source_key, o.event_id, o.revision, o.observed_at_unix_ns,
+                     o.history_sequence, o.kind_json, o.kind_code, o.state_code,
+                     o.session_key, o.turn_id, o.worker_id
              FROM agenturm_observations AS o INDEXED BY agenturm_observations_by_trace
-             WHERE o.source_key = ?1 AND o.scope = 'session' AND o.kind_code = 26
+             WHERE o.source_key = ?1 AND o.scope = 'session'
+               AND o.kind_code = 26
                AND json_extract(o.kind_json, '$.trace_id') = ?2
              LIMIT ?3
-         )",
-    )?;
-    let candidate_count: i64 = count.query_row(
-        params![stream.source_key, trace_id, candidate_limit],
-        |row| row.get(0),
-    )?;
-    work.trace_member_vm_steps = work
-        .trace_member_vm_steps
-        .saturating_add(record_vm_steps(&count, work));
-    work.trace_member_candidates = work
-        .trace_member_candidates
-        .saturating_add(candidate_count.max(0) as usize);
-    let candidate_limited = candidate_count > capacity as i64;
-    let mut clauses = Vec::new();
-    let mut bindings = Vec::<Value>::new();
-    let bind = |bindings: &mut Vec<Value>, value: Value| -> String {
-        bindings.push(value);
-        format!("?{}", bindings.len())
-    };
-    let watermark_ph = bind(&mut bindings, Value::Integer(watermark));
-    clauses.push(format!("o.history_sequence <= {watermark_ph}"));
-    let scope_clause = structural_scope_clause(stream, query, scope, &mut bindings, &watermark_ph);
-    if !scope_clause.is_empty() {
-        clauses.push(format!("({scope_clause})"));
-    }
-    let source_ph = bind(&mut bindings, Value::Integer(stream.source_key));
-    let trace_ph = bind(&mut bindings, Value::Text(trace_id.to_owned()));
-    let candidate_limit_ph = bind(&mut bindings, Value::Integer(candidate_limit));
-    let result_limit_ph = bind(
-        &mut bindings,
-        Value::Integer(
-            i64::try_from(capacity.saturating_add(1))
-                .map_err(|_| StoreError::Invalid("trace membership limit is invalid"))?,
-        ),
-    );
-    let sql = format!(
-        "WITH candidates AS MATERIALIZED (
-             SELECT o.source_key, o.event_id, o.revision, o.observed_at_unix_ns,
-                    o.history_sequence, o.kind_json, o.kind_code, o.state_code,
-                    o.session_key, o.turn_id, o.worker_id
-             FROM agenturm_observations AS o INDEXED BY agenturm_observations_by_trace
-             WHERE o.source_key = {source_ph} AND o.scope = 'session'
-               AND o.kind_code = 26
-               AND json_extract(o.kind_json, '$.trace_id') = {trace_ph}
-             LIMIT {candidate_limit_ph}
-         )
-         SELECT o.kind_json, o.kind_code, o.state_code,
-                CASE WHEN summary.history_sequence <= {watermark_ph} THEN summary.kind_json END,
-                CASE WHEN summary.history_sequence <= {watermark_ph} THEN summary.kind_code END,
-                CASE WHEN summary.history_sequence <= {watermark_ph} THEN summary.state_code END,
-                CASE WHEN usage.history_sequence <= {watermark_ph} THEN usage.kind_json END,
-                CASE WHEN usage.history_sequence <= {watermark_ph} THEN usage.kind_code END,
-                CASE WHEN usage.history_sequence <= {watermark_ph} THEN usage.state_code END,
-                CASE WHEN cost.history_sequence <= {watermark_ph} THEN cost.kind_json END,
-                CASE WHEN cost.history_sequence <= {watermark_ph} THEN cost.kind_code END,
-                CASE WHEN cost.history_sequence <= {watermark_ph} THEN cost.state_code END,
-                ss.session_id
-         FROM candidates AS o
-         LEFT JOIN agenturm_v2_session_keys AS ss
-           ON ss.session_key = o.session_key AND ss.source_key = o.source_key
+          )
+          SELECT o.event_id, o.revision, o.observed_at_unix_ns,
+                 o.history_sequence, o.session_key, o.turn_id, o.worker_id,
+                 o.kind_json, o.kind_code, o.state_code,
+                 CASE WHEN summary.history_sequence <= ?4 THEN summary.kind_json END,
+                 CASE WHEN summary.history_sequence <= ?4 THEN summary.kind_code END,
+                 CASE WHEN summary.history_sequence <= ?4 THEN summary.state_code END,
+                 CASE WHEN usage.history_sequence <= ?4 THEN usage.kind_json END,
+                 CASE WHEN usage.history_sequence <= ?4 THEN usage.kind_code END,
+                 CASE WHEN usage.history_sequence <= ?4 THEN usage.state_code END,
+                 CASE WHEN cost.history_sequence <= ?4 THEN cost.kind_json END,
+                 CASE WHEN cost.history_sequence <= ?4 THEN cost.kind_code END,
+                 CASE WHEN cost.history_sequence <= ?4 THEN cost.state_code END,
+                 ss.session_id
+          FROM candidates AS o
+          LEFT JOIN agenturm_v2_session_keys AS ss
+            ON ss.session_key = o.session_key AND ss.source_key = o.source_key
          LEFT JOIN agenturm_observations AS summary
            ON summary.source_key = o.source_key AND summary.revision = 0
           AND summary.event_id = o.event_id || ':summary'
@@ -1690,40 +1688,122 @@ fn query_trace_members(
          LEFT JOIN agenturm_observations AS cost
            ON cost.source_key = o.source_key AND cost.revision = 0
           AND cost.event_id = 'otlp-cost:' || substr(o.event_id, 6)
-          AND cost.observed_at_unix_ns = o.observed_at_unix_ns
-          AND cost.session_key = o.session_key
-          AND cost.turn_id IS o.turn_id AND cost.worker_id IS o.worker_id
-         WHERE {}
-         LIMIT {result_limit_ph}",
-        clauses.join(" AND ")
-    );
-    let mut statement = connection.prepare(&sql)?;
-    let rows = statement.query_map(params_from_iter(bindings.iter().cloned()), |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, Option<i64>>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, Option<i64>>(4)?,
-            row.get::<_, Option<i64>>(5)?,
-            row.get::<_, Option<String>>(6)?,
-            row.get::<_, Option<i64>>(7)?,
-            row.get::<_, Option<i64>>(8)?,
-            row.get::<_, Option<String>>(9)?,
-            row.get::<_, Option<i64>>(10)?,
-            row.get::<_, Option<i64>>(11)?,
-            row.get::<_, Option<Vec<u8>>>(12)?,
-        ))
-    })?;
-    let mut members = Vec::with_capacity(capacity);
+           AND cost.observed_at_unix_ns = o.observed_at_unix_ns
+           AND cost.session_key = o.session_key
+           AND cost.turn_id IS o.turn_id AND cost.worker_id IS o.worker_id";
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement.query_map(
+        params![stream.source_key, trace_id, scan_limit, watermark],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<i64>>(11)?,
+                row.get::<_, Option<i64>>(12)?,
+                row.get::<_, Option<String>>(13)?,
+                row.get::<_, Option<i64>>(14)?,
+                row.get::<_, Option<i64>>(15)?,
+                row.get::<_, Option<String>>(16)?,
+                row.get::<_, Option<i64>>(17)?,
+                row.get::<_, Option<i64>>(18)?,
+                row.get::<_, Option<Vec<u8>>>(19)?,
+            ))
+        },
+    )?;
+    let mut candidates = 0usize;
+    let mut ordered_members = Vec::with_capacity(capacity.saturating_add(1));
     for row in rows {
-        let member = member_row(row?)?;
-        members.push(member);
+        let (
+            event_id,
+            revision,
+            observed_at,
+            history_sequence,
+            session_key,
+            turn_id,
+            worker_id,
+            span_json,
+            span_code,
+            span_state,
+            summary_json,
+            summary_code,
+            summary_state,
+            usage_json,
+            usage_code,
+            usage_state,
+            cost_json,
+            cost_code,
+            cost_state,
+            session_bytes,
+        ) = row?;
+        candidates = candidates.saturating_add(1);
+        // The raw scan limit is only a work bound. Membership eligibility and
+        // the deterministic V1 ordering are applied before the per-trace
+        // result limit below.
+        if revision != 0 || history_sequence > watermark {
+            continue;
+        }
+        let observed_at = u64::try_from(observed_at)
+            .map_err(|_| StoreError::Invalid("stored timestamp is invalid"))?;
+        let member = member_row((
+            span_json,
+            span_code,
+            span_state,
+            summary_json,
+            summary_code,
+            summary_state,
+            usage_json,
+            usage_code,
+            usage_state,
+            cost_json,
+            cost_code,
+            cost_state,
+            session_bytes,
+        ))?;
+        let canonical_event = format!("otlp:{}:{}", member.span.trace_id, member.span.span_id);
+        if member.span.trace_id != trace_id
+            || event_id != canonical_event
+            || !structural_identity_matches(
+                stream,
+                query,
+                scope,
+                anchors,
+                session_key,
+                turn_id.as_deref(),
+                worker_id.as_deref(),
+                member.span.target_source_id.as_deref(),
+            )
+        {
+            continue;
+        }
+        ordered_members.push((observed_at, event_id, member));
     }
+    let scan_limited = candidates > scan_budget;
+    work.trace_member_candidates = work.trace_member_candidates.saturating_add(candidates);
     work.trace_member_vm_steps = work
         .trace_member_vm_steps
         .saturating_add(record_vm_steps(&statement, work));
-    Ok((members, candidate_limited))
+    ordered_members.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.as_bytes().cmp(right.1.as_bytes()))
+    });
+    let membership_limited = ordered_members.len() > capacity;
+    ordered_members.truncate(capacity.saturating_add(1));
+    let members = ordered_members
+        .into_iter()
+        .map(|(_, _, member)| member)
+        .collect();
+    Ok((members, scan_limited || membership_limited))
 }
 
 fn day_index(timestamp: u64, first: u64) -> Result<usize> {
@@ -1748,7 +1828,7 @@ fn query_trace_window(
     work: &mut UsageProjectionWork,
 ) -> Result<()> {
     let scope = ScopeFilter::new(connection, query)?;
-    let (candidates, cutoff_time, scan_limited) = query_structural_candidates(
+    let (candidates, cutoff_time, scan_limited, anchors) = query_structural_candidates(
         connection,
         query,
         first,
@@ -1806,16 +1886,26 @@ fn query_trace_window(
             source_id: group.source_id.clone(),
             session_key,
         };
-        if trace_exists_later(
+        let (has_later_span, lookup_limited) = trace_exists_later(
             connection,
             query,
             &scope,
+            &anchors,
             &stream,
             &group.trace_id,
             query.end_unix_ns,
             watermark,
             work,
-        )? {
+        )?;
+        if lookup_limited {
+            totals.partial_before_day = Some(
+                totals
+                    .partial_before_day
+                    .map_or(USAGE_DAYS - 1, |day| day.max(USAGE_DAYS - 1)),
+            );
+            continue;
+        }
+        if has_later_span {
             continue;
         }
         let capacity = remaining.min(MAX_PER_TRACE);
@@ -1826,6 +1916,7 @@ fn query_trace_window(
                 connection,
                 query,
                 &scope,
+                &anchors,
                 &stream,
                 &group.trace_id,
                 watermark,
