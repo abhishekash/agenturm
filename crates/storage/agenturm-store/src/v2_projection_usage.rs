@@ -2020,7 +2020,7 @@ fn query_log_window(
     if source_scan_limited {
         totals.partial_before_day = Some(USAGE_DAYS - 1);
     }
-    if !has_activity_log_sources {
+    if !has_activity_log_sources && !source_scan_limited {
         return Ok(());
     }
     let needs_anchor_scope = query.session_id.is_some()

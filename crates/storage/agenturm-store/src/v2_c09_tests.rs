@@ -5838,3 +5838,67 @@ fn v2_c09_unrelated_tool_rows_do_not_consume_activity_log_scan_budget() {
         work.sqlite_vm_steps
     );
 }
+
+#[test]
+fn v2_c09_incomplete_source_discovery_still_scans_for_activity_logs() {
+    let mut fixture = PairFixture::open("log-source-discovery");
+    let day = 10 * DAY_NS;
+    for index in 0..257 {
+        fixture.commit_source(
+            &format!("zzz.decoy-{index:03}"),
+            vec![stored_row(
+                "decoy",
+                0,
+                Some("decoy-session"),
+                None,
+                None,
+                None,
+                day + index + 1,
+                StoredKind::Activity {
+                    category: "work".into(),
+                },
+            )],
+        );
+    }
+    fixture.commit_source(
+        OTLP,
+        vec![stored_row(
+            &format!("otlp-log:{:064x}", 1),
+            0,
+            Some("log-session"),
+            None,
+            None,
+            None,
+            day + 500,
+            StoredKind::OtlpActivityLog(OtlpActivityLog {
+                reported_error: true,
+                target_source_id: None,
+                usage: None,
+                cost: None,
+            }),
+        )],
+    );
+    let query = UsageHistoryQuery {
+        source_id: None,
+        session_id: None,
+        snapshot_id: None,
+        end_unix_ns: day + 1_000,
+    };
+    let mut work = super::v2_projection_usage::UsageProjectionWork::default();
+    let compact = super::v2_projection_usage::query_usage_history_with_work(
+        &fixture.compact,
+        &query,
+        None,
+        &mut work,
+    )
+    .unwrap();
+    assert!(compact.scan_limited);
+    assert_eq!(compact.days[6].logs.as_ref().expect("visible log").logs, 1);
+    assert!(work.activity_log_candidates > 0);
+    assert!(work.activity_log_candidates <= 258);
+    assert_eq!(work.activity_log_rows_examined, 1);
+
+    let allowed_sources = BTreeSet::from([ExtensionId::parse("zzz.decoy-000").unwrap()]);
+    let restricted = query_usage_history(&fixture.compact, &query, Some(&allowed_sources)).unwrap();
+    assert!(restricted.days.iter().all(|day| day.logs.is_none()));
+}
