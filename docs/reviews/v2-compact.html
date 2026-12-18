@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>C10 compact-store qualification gate</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f7fb;
+      --surface: #fff;
+      --text: #172033;
+      --muted: #526078;
+      --border: #d7deea;
+      --accent: #2056a8;
+      --warn-bg: #fff1d6;
+      --warn-text: #673d00;
+      --code-bg: #edf1f7;
+      font: 16px/1.65 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+        sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #10141d;
+        --surface: #191f2b;
+        --text: #e8edf6;
+        --muted: #b0bbcd;
+        --border: #354052;
+        --accent: #8db9ff;
+        --warn-bg: #3a2a12;
+        --warn-text: #ffe0a6;
+        --code-bg: #242d3b;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: clamp(1rem, 4vw, 3rem);
+      background: var(--bg);
+      color: var(--text);
+    }
+    main {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: clamp(1.25rem, 4vw, 3rem);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 1rem;
+      box-shadow: 0 1rem 3rem rgb(20 35 60 / 8%);
+    }
+    h1, h2 { line-height: 1.2; }
+    h1 { font-size: clamp(1.8rem, 5vw, 2.6rem); }
+    h2 {
+      margin-top: 2rem;
+      padding-bottom: .45rem;
+      border-bottom: 1px solid var(--border);
+      font-size: 1.35rem;
+    }
+    p, li { max-width: 76ch; }
+    li + li { margin-top: .45rem; }
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+    code {
+      padding: .08rem .28rem;
+      overflow-wrap: anywhere;
+      background: var(--code-bg);
+      border-radius: .25rem;
+    }
+    pre {
+      padding: 1rem;
+      overflow-x: auto;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: .6rem;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .status {
+      padding: 1rem 1.1rem;
+      color: var(--warn-text);
+      background: var(--warn-bg);
+      border-left: .3rem solid #d88a16;
+      border-radius: .4rem;
+      font-weight: 650;
+    }
+    .muted { color: var(--muted); }
+    @media (max-width: 520px) {
+      body { padding: .5rem; }
+      main { padding: 1rem; border-radius: .6rem; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <h1>C10 compact-store qualification gate</h1>
+  <p class="status"><strong>Status: blocked; compact storage is not
+    qualified.</strong> No candidate size, parity, fault, or million-row
+    performance measurements are attached here. The gate is evidence tooling,
+    not a compact-store implementation or a benchmark runner.</p>
+
+  <h2>What the gate accepts</h2>
+  <p><code>scripts/storage_v2_compact_gate.py</code> consumes one explicit JSON
+    evidence bundle (<code>agenturm-storage-v2-compact-evidence/2</code>) and a
+    separate artifact root. It emits a JSON report and exits with status 2
+    unless every qualification requirement passes. It does not open Agenturm
+    homes, create fixture databases, infer absent results, or write Beads. Use
+    disposable synthetic stores.</p>
+  <p>For file-allocation and A03/A04 evidence, the gate does not trust
+    <code>inventory_complete</code>, <code>included_once</code>,
+    <code>passed</code>, or <code>result_present</code> flags. It rescans each
+    layout with the A05 inventory implementation, hashes every file, rejects
+    aliases and links, and compares the independent results with the manifest.
+    It profiles the actual main SQLite database and its WAL, SHM, journals, and
+    known sidecars from a read-only snapshot using the A02 profiler. Logical
+    page size/count/free-page attribution is compared with that profile; it is
+    not added to raw or filesystem-allocated bytes. Sparse-file allocation
+    remains the OS-reported allocated size.</p>
+  <p>A03/A04 evidence must identify a GitHub Actions run attempt, artifact ID,
+    and local ZIP path. The gate queries GitHub for the exact repository,
+    candidate SHA, workflow, successful CI job, artifact identity, and
+    server-side SHA-256 digest, then verifies the downloaded ZIP digest. It
+    parses archived raw logs for the exact command marker, candidate/run
+    marker, expected test names, passing Cargo summary, and trace-overflow
+    outcome. Caller-supplied commands and test booleans are not evidence. Keep
+    original ZIP bytes under the artifact root; extracted/repacked artifacts
+    do not match GitHub's server-side digest.</p>
+  <ul>
+    <li>All seven <strong>full A01</strong> fixtures, with matching A01 seed,
+      logical digest, counts, and coverage on reference and compact stores.</li>
+    <li>Identical hardware, journal mode, SQLite version, source SHA, and seed;
+      retained counts equal A01 and both stores are explicitly unpruned.</li>
+    <li>A complete one-time file inventory for each store. Raw and allocated
+      bytes reconcile to independently hashed files and role totals, including
+      main DB, WAL, SHM, journals, indexes, auxiliary files, replay data,
+      blocks, and other files. SQLite page attribution separately covers
+      tables, indexes, receipts, retired identities, auxiliary metadata, and
+      other pages. It is logical page accounting, not physical bytes added a
+      second time. Missing sidecars, forged page counts, sparse-allocation
+      mismatches, duplicate files, and unaccounted allocation fail.</li>
+    <li>At least <strong>50% reduction in both raw and filesystem-allocated
+      bytes</strong> for <code>standard</code> and <code>tool-heavy</code>
+      independently.</li>
+    <li>Candidate-scoped A03 parity and A04 fault results, including every
+      named test in the baseline evidence contract, plus trace-overflow parity.</li>
+    <li>Four matched repeats of the million-observation workload, operation
+      samples whose p50/p95 summaries reconcile, no p95 regression against the
+      reference, and passing existing interaction-budget evidence.</li>
+    <li>Explicit integration evidence for schema 36, migration, Store dispatch,
+      admission, C08/C09 readers, maintenance, and receipt helpers.</li>
+  </ul>
+  <p>The gate compares integer byte totals at the exact 0.50 boundary; it will
+    not accept missing metadata, unequal retention, or an omitted
+    WAL/index/auxiliary/replay allocation as a storage win. Ratios are computed
+    from the independently scanned artifact files.</p>
+
+  <h2>Current blockers</h2>
+  <p>Schema 36 is reserved by
+    <code>crates/storage/agenturm-store/src/v2_migration.rs</code>, but the C01
+    schema-36 candidate still has the baseline-wide shape. The orchestrator
+    must make schema creation and validation use the compact dictionary and
+    index composition, then wire the schema-35 migration into that shape.</p>
+  <p>The compact admission code is not dispatched by <code>Store::open</code>,
+    <code>Store::open_collector</code>, or <code>Store::open_read_only</code>.
+    Integration must route standard and push-export admission; C08/C09 reads;
+    retention, grants, and payload handling; and receipt reference/digest
+    helpers through compatible compact paths. C03 receipt helpers currently
+    expect wide observation columns; use the compact observation
+    reference/digest path instead. Preserve writer leases and private-storage
+    checks, bounded/resumable migration, atomic admission, and recovery
+    behavior. Do not dual-write.</p>
+  <p>There is a known A03 semantic mismatch to resolve, not waive:
+    <code>v2_c09_trace_scope_candidate_work_is_bounded</code> documents that V1
+    returns <strong>partial</strong> coverage when the trace-member lookup
+    exceeds its work budget, while compact returns
+    <code>TraceScopeTooLarge</code>. The gate requires equal outcomes and a
+    passing <code>v2_c10_trace_overflow_parity</code> result.</p>
+  <p>The existing ignored <code>benchmark_million_observation_roster</code>
+    currently compares legacy aggregate and indexed paths, not the wired
+    schema-36 compact candidate. Extend the benchmark/integration path so its
+    four alternating runs actually exercise reference and compact stores.
+    Until then its output is not C10 compact performance evidence. The
+    interaction cap is the existing 2,000 ms roster-page assertion in
+    <code>session_catalog/tests.rs</code>, not a new product latency claim.</p>
+  <p>There is not yet a C10 CI producer that publishes the versioned A03/A04
+    run-result ZIPs required by the gate. Current CI does not upload those test
+    logs as digest-bound artifacts. Until that producer exists, real A03/A04
+    qualification evidence is unsupported and the gate remains blocked;
+    synthetic ZIPs and injected test verifiers only exercise the gate.</p>
+
+  <h2>Validation</h2>
+  <p>Named controls use disposable synthetic SQLite/WAL layouts and synthetic
+    digest-bound CI artifacts only:</p>
+  <pre>python3 -m unittest discover -s scripts -p "test_v2_c10_*.py" -v
+python3 -m unittest discover -s scripts -p "test_benchmark_macos_cockpit.py" -v
+python3 -m py_compile scripts/storage_v2_compact_gate.py scripts/test_v2_c10_gate.py scripts/test_v2_c10_docs.py
+git diff --check</pre>
+  <p>Run the gate with an explicit bundle and the directory containing its
+    fixture layouts and downloaded GitHub artifact ZIPs. GitHub run and artifact
+    metadata are checked using <code>gh</code> authentication:</p>
+  <pre>python3 scripts/storage_v2_compact_gate.py \
+  --evidence /path/to/c10-evidence.json \
+  --artifact-root /path/to/c10-artifacts \
+  --pretty</pre>
+  <p class="muted">No candidate evidence bundle or C10 CI artifact producer is
+    included in this change. Passing synthetic unit controls verify the scan,
+    provenance, digest, command, and test-result checks only; they are not
+    candidate measurements and do not qualify the store.</p>
+</main>
+</body>
+</html>
