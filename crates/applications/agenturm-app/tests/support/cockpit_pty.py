@@ -110,10 +110,14 @@ def main(binary, home, width, height, archive=None):
                 set_size(fd, width, height)
                 reply(ok=None)
             elif op == "wait":
-                deadline = time.monotonic() + TIMEOUT
+                deadline = time.monotonic() + command.get("timeout", TIMEOUT)
+                soft = bool(command.get("soft", False))
                 while True:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
+                        if soft:
+                            reply(ok={"matched": False})
+                            break
                         raise TimeoutError("expected screen did not appear")
                     # Drain the diff *before* asking pyte to decode the cells. Mid-redraw,
                     # a double-width continuation without its lead cell can break display.
@@ -128,7 +132,7 @@ def main(binary, home, width, height, archive=None):
                     ))
                     if (active and all(s in text for s in command["present"])
                             and not any(s in text for s in command["absent"])):
-                        reply(ok=text)
+                        reply(ok={"matched": True, "text": text} if soft else text)
                         break
             else:
                 raise ValueError(f"unknown operation: {op}")
