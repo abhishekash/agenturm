@@ -57,6 +57,7 @@ impl Cockpit {
     /// Send a key and retry if a background refresh swallowed it before the
     /// expected screen appeared. Useful for navigation keys pressed while the
     /// cockpit is briefly pending.
+    #[allow(dead_code)]
     pub fn key_until(
         &mut self,
         key: &str,
