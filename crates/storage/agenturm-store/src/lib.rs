@@ -48,6 +48,7 @@ pub mod usage_history;
 #[cfg(test)]
 mod v2_fault_tests;
 pub mod v2_migration;
+pub mod v2_receipts;
 mod workspace_ledger;
 
 pub use automatic_retention::{
