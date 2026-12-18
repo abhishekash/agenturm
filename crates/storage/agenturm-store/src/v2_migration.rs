@@ -1184,6 +1184,7 @@ fn validate_transition_progress(
                 }
             } else {
                 if next.progress.tables_copied > previous.progress.tables_copied + 1
+                    || next.progress.current_table == previous.progress.current_table
                     || next.progress.current_table_rows != 0
                     || next.progress.copy_cursor.is_some()
                 {
@@ -1593,6 +1594,7 @@ struct TableDigest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct LogicalSnapshot {
     schema_sha256: String,
+    schema_shape_sha256: String,
     tables: BTreeMap<String, TableDigest>,
     snapshot_sha256: String,
 }
@@ -1624,12 +1626,18 @@ fn capture_source_snapshot(source: &Path) -> Result<SourceSnapshot, MigrationErr
         .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
         .map_err(|_| MigrationError::SourceInvalid("source snapshot journal unavailable"))?;
     validate_source_database(&connection)?;
+    let schema_version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|_| MigrationError::SourceInvalid("source schema version unavailable"))?;
+    if schema_version != V2_SOURCE_SCHEMA_VERSION {
+        return Err(MigrationError::UnsupportedSourceSchema(schema_version));
+    }
     let schema = capture_schema_catalog(&connection)?;
     let logical = logical_snapshot(&connection)
         .map_err(|_| MigrationError::SourceInvalid("source snapshot contents failed"))?;
     let auto_increment = read_auto_increment_rows(&connection)?;
     let identity = SourceIdentity {
-        schema_version: V2_SOURCE_SCHEMA_VERSION,
+        schema_version,
         schema_sha256: logical.schema_sha256.clone(),
         snapshot_sha256: logical.snapshot_sha256.clone(),
     };
@@ -1822,16 +1830,10 @@ fn capture_source_once(source: &Path, snapshot_db: &Path) -> Result<bool, Migrat
             if !wal_exists && !shm_exists && !journal_exists {
                 quiescent_wal_private_copy(source, snapshot_db)
             } else if shm_exists {
-                match backup_read_only_source(source, snapshot_db, true) {
-                    Ok(()) => Ok(true),
-                    Err(error) if matches!(error, MigrationError::SourceBusy(_)) => Err(error),
-                    Err(live_error) => match private_wal_copy(source, snapshot_db) {
-                        Ok(true) => Ok(true),
-                        Ok(false) => Ok(false),
-                        Err(error) if matches!(error, MigrationError::SourceBusy(_)) => Err(error),
-                        Err(_) => Err(live_error),
-                    },
-                }
+                // A live SHM can change concurrently. Never fall back to a
+                // byte copy; fail closed on SQLite snapshot errors.
+                backup_read_only_source(source, snapshot_db, true)?;
+                Ok(true)
             } else {
                 private_wal_copy(source, snapshot_db)
             }
@@ -1897,15 +1899,19 @@ fn private_wal_copy(source: &Path, snapshot_db: &Path) -> Result<bool, Migration
     if before.wal.is_none() {
         return Ok(false);
     }
+    // Byte-copy is restricted to a verified quiescent WAL database with a WAL
+    // file and no SHM/journal/active writer sidecar. Live-SHM errors fail closed.
+    if before.shm.is_some() || before.journal.is_some() {
+        return Err(MigrationError::SourceInvalid(
+            "live WAL sidecars prevent a safe private snapshot",
+        ));
+    }
     copy_file_private(source, snapshot_db)?;
     copy_file_private(&suffixed(source, "-wal"), &suffixed(snapshot_db, "-wal"))?;
-    if before.journal.is_some() {
-        copy_file_private(
-            &suffixed(source, "-journal"),
-            &suffixed(snapshot_db, "-journal"),
-        )?;
-    }
     let after = capture_source_stamps(source)?;
+    if after.shm.is_some() || after.journal.is_some() {
+        return Ok(false);
+    }
     Ok(after == before && source_journal_mode(source)? == SourceJournalMode::Wal)
 }
 
@@ -2038,7 +2044,13 @@ fn backup_read_only_source(
 }
 
 fn validate_source_database(connection: &Connection) -> Result<(), MigrationError> {
-    crate::validate_marked_shape_base(connection, V2_SOURCE_SCHEMA_VERSION)
+    let version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|_| MigrationError::SourceInvalid("source schema version unavailable"))?;
+    if version != V2_SOURCE_SCHEMA_VERSION {
+        return Err(MigrationError::UnsupportedSourceSchema(version));
+    }
+    crate::validate_marked_shape_base(connection, version)
         .map_err(|_| MigrationError::SourceInvalid("source schema shape is not recognized"))?;
     let quick: String = connection
         .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
@@ -2226,7 +2238,7 @@ fn quote_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn schema_sha256(connection: &Connection) -> rusqlite::Result<String> {
+fn schema_shape_sha256(connection: &Connection) -> rusqlite::Result<String> {
     let mut hash = Sha256::new();
     let mut statement = connection.prepare(
         "SELECT type, name, tbl_name, COALESCE(sql, '')
@@ -2242,8 +2254,21 @@ fn schema_sha256(connection: &Connection) -> rusqlite::Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+fn schema_sha256_with_shape(
+    connection: &Connection,
+    schema_shape_sha256: &str,
+) -> rusqlite::Result<String> {
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let mut hash = Sha256::new();
+    hash.update(b"agenturm-v2-migration-schema/1\0");
+    hash.update(version.to_be_bytes());
+    hash.update(schema_shape_sha256.as_bytes());
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 fn logical_snapshot(connection: &Connection) -> rusqlite::Result<LogicalSnapshot> {
-    let schema_hash = schema_sha256(connection)?;
+    let schema_shape_hash = schema_shape_sha256(connection)?;
+    let schema_hash = schema_sha256_with_shape(connection, &schema_shape_hash)?;
     let names = {
         let mut statement = connection
             .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")?;
@@ -2266,6 +2291,7 @@ fn logical_snapshot(connection: &Connection) -> rusqlite::Result<LogicalSnapshot
     }
     Ok(LogicalSnapshot {
         schema_sha256: schema_hash,
+        schema_shape_sha256: schema_shape_hash,
         tables,
         snapshot_sha256: format!("{:x}", hash.finalize()),
     })
@@ -2695,9 +2721,9 @@ fn validate_candidate_structure(
             "candidate encoding does not match the source",
         ));
     }
-    let candidate_schema_hash = schema_sha256(connection)
+    let candidate_schema_hash = schema_shape_sha256(connection)
         .map_err(|_| MigrationError::CandidateInvalid("candidate schema hash unavailable"))?;
-    if candidate_schema_hash != snapshot.logical.schema_sha256 {
+    if candidate_schema_hash != snapshot.logical.schema_shape_sha256 {
         return Err(MigrationError::CandidateInvalid(
             "candidate schema hash does not match the source",
         ));
@@ -3719,6 +3745,52 @@ mod tests {
             9
         );
 
+        // A version-only change after partial progress is rejected as an
+        // unsupported source schema, records failed state, and remains
+        // recoverable when the source version is restored.
+        let scratch_version = Scratch::new("failure-version");
+        let version_source = seed_source(&scratch_version, 7);
+        let version_candidate = scratch_version.candidate_dir().join("version.sqlite");
+        {
+            let _guard = install_fault(FaultPoint::DuringCopyingRows, FaultAction::Interrupt);
+            assert!(matches!(
+                migrate_to_v2_candidate_with_batch_rows(&version_source, &version_candidate, 2),
+                Err(MigrationError::InjectedFailure)
+            ));
+        }
+        let version_partial = read_migration_state(&version_candidate).unwrap();
+        assert_eq!(version_partial.phase, MigrationPhase::Copying);
+        {
+            let connection = Connection::open(&version_source).unwrap();
+            connection.pragma_update(None, "user_version", 34).unwrap();
+        }
+        assert!(matches!(
+            migrate_to_v2_candidate_with_batch_rows(&version_source, &version_candidate, 2),
+            Err(MigrationError::UnsupportedSourceSchema(34))
+        ));
+        let version_refused = read_migration_state(&version_candidate).unwrap();
+        assert_eq!(version_refused.phase, MigrationPhase::Failed);
+        assert_eq!(version_refused.failed_from, Some(MigrationPhase::Copying));
+        assert_eq!(
+            version_refused.failure_code.as_deref(),
+            Some("unsupported_source_schema")
+        );
+        assert_eq!(version_refused.source, version_partial.source);
+        {
+            let connection = Connection::open(&version_source).unwrap();
+            connection
+                .pragma_update(None, "user_version", V2_SOURCE_SCHEMA_VERSION)
+                .unwrap();
+        }
+        let version_resumed =
+            migrate_to_v2_candidate_with_batch_rows(&version_source, &version_candidate, 2)
+                .expect("restored source version resumes");
+        assert_eq!(version_resumed.state.phase, MigrationPhase::Ready);
+        assert_eq!(
+            table_counts(&version_source),
+            candidate_counts(&version_candidate)
+        );
+
         let scratch_corrupt = Scratch::new("failure-corrupt");
         let corrupt_source = seed_source(&scratch_corrupt, 6);
         let corrupt_before = tree_hashes(corrupt_source.parent().unwrap());
@@ -3835,5 +3907,39 @@ mod tests {
             assert_source_recoverable(&source, &source_before, 6);
             assert_transitions_match(&candidate, &resumed.state);
         }
+    }
+
+    #[test]
+    fn v2_c01_identity_hash() {
+        let scratch = Scratch::new("identity-hash");
+        let source = seed_source(&scratch, 3);
+        let version_changed = scratch.root.join("version-changed.sqlite");
+        fs::copy(&source, &version_changed).expect("copy source for version hash control");
+        {
+            let connection = Connection::open(&version_changed).unwrap();
+            connection
+                .pragma_update(None, "user_version", V2_SCHEMA_VERSION)
+                .unwrap();
+        }
+        let source_connection =
+            Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let changed_connection =
+            Connection::open_with_flags(&version_changed, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let source_snapshot = logical_snapshot(&source_connection).unwrap();
+        let changed_snapshot = logical_snapshot(&changed_connection).unwrap();
+        assert_eq!(source_snapshot.tables, changed_snapshot.tables);
+        assert_eq!(
+            source_snapshot.schema_shape_sha256,
+            changed_snapshot.schema_shape_sha256
+        );
+        assert_ne!(
+            source_snapshot.schema_sha256,
+            changed_snapshot.schema_sha256
+        );
+        assert_ne!(
+            source_snapshot.snapshot_sha256,
+            changed_snapshot.snapshot_sha256
+        );
     }
 }

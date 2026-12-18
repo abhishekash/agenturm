@@ -21,6 +21,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 const SOURCE: &str = "harness.c01-fixture";
 const WAIT: Duration = Duration::from_secs(15);
 static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
@@ -620,6 +623,110 @@ fn v2_c01_transitions() {
         read_migration_state(&candidate),
         Err(MigrationError::StateInvalid(_))
     ));
+
+    // Copying table-completion transition must advance current_table.
+    let scratch = Scratch::new("transition-table-completion");
+    let source = seed_source(&scratch, 6);
+    let candidate = scratch.candidate_dir().join("table-completion.sqlite");
+    migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2).expect("seed migration");
+    let state_path = migration_state_path(&candidate);
+    {
+        let connection = Connection::open(&state_path).unwrap();
+        let rows = connection
+            .prepare(
+                "SELECT sequence, progress_json FROM agenturm_v2_migration_transitions
+                 WHERE phase='copying' ORDER BY sequence",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let parsed = rows
+            .into_iter()
+            .map(|(sequence, text)| {
+                (
+                    sequence,
+                    serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut target = None;
+        for window in parsed.windows(2) {
+            let (prev_seq, prev) = &window[0];
+            let (next_seq, next) = &window[1];
+            let prev_copied = prev["tables_copied"].as_u64().unwrap();
+            let next_copied = next["tables_copied"].as_u64().unwrap();
+            let next_total = next["tables_total"].as_u64().unwrap();
+            if next_copied == prev_copied + 1
+                && next_copied < next_total
+                && prev["current_table"].is_string()
+                && next["current_table"].is_string()
+            {
+                target = Some((*prev_seq, *next_seq, prev["current_table"].clone()));
+                break;
+            }
+        }
+        let (_, next_sequence, stale_table) = target.expect("table-completion transition");
+        let mut progress = parsed
+            .iter()
+            .find(|(sequence, _)| *sequence == next_sequence)
+            .map(|(_, value)| value.clone())
+            .unwrap();
+        progress["current_table"] = stale_table;
+        let tampered = serde_json::to_string(&progress).unwrap();
+        connection
+            .execute(
+                "UPDATE agenturm_v2_migration_transitions SET progress_json=?1 WHERE sequence=?2",
+                rusqlite::params![tampered, next_sequence],
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        read_migration_state(&candidate),
+        Err(MigrationError::StateInvalid(_))
+    ));
+}
+
+#[test]
+fn v2_c01_version() {
+    // A completed schema-36 candidate has the same baseline outline as the
+    // schema-35 source, but must still be rejected as a source by user_version.
+    let scratch = Scratch::new("version-candidate-source");
+    let source = seed_source(&scratch, 3);
+    let candidate = scratch.candidate_dir().join("candidate.sqlite");
+    migrate_to_v2_candidate(&source, &candidate).expect("seed migration");
+    let candidate_before = sha256_file(&candidate);
+    let second_candidate = scratch.candidate_dir().join("from-candidate.sqlite");
+    assert!(matches!(
+        migrate_to_v2_candidate(&candidate, &second_candidate),
+        Err(MigrationError::UnsupportedSourceSchema(36))
+    ));
+    assert!(!second_candidate.exists());
+    assert!(!migration_state_path(&second_candidate).exists());
+    assert_eq!(sha256_file(&candidate), candidate_before);
+
+    // Changed source user_version is rejected for completed and partial state;
+    // identity hashes include user_version so version-only changes alter them.
+    let scratch = Scratch::new("version-source-change");
+    let source = seed_source(&scratch, 4);
+    let candidate = scratch.candidate_dir().join("candidate.sqlite");
+    migrate_to_v2_candidate(&source, &candidate).expect("seed migration");
+    let ready = read_migration_state(&candidate).unwrap();
+    {
+        let connection = Connection::open(&source).unwrap();
+        connection.pragma_update(None, "user_version", 34).unwrap();
+    }
+    let source_before = tree_hashes(source.parent().unwrap());
+    assert!(matches!(
+        migrate_to_v2_candidate(&source, &candidate),
+        Err(MigrationError::UnsupportedSourceSchema(34))
+    ));
+    assert_eq!(tree_hashes(source.parent().unwrap()), source_before);
+    assert_eq!(read_migration_state(&candidate).unwrap(), ready);
+    assert_eq!(ready.source.schema_version, V2_SOURCE_SCHEMA_VERSION);
 }
 
 #[test]
@@ -730,6 +837,11 @@ impl ChildGuard {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn kill_and_wait(&mut self) -> ExitStatus {
+        let _ = self.child.kill();
+        self.wait()
     }
 }
 
@@ -900,6 +1012,52 @@ fn v2_c01_wal_snapshot() {
         table_counts(&source),
         "candidate table counts match the live source snapshot"
     );
+}
+
+#[test]
+fn v2_c01_wal_stale_shm() {
+    // A leftover SHM with no active writer cannot be snapshotted safely through
+    // the live WAL path; it must fail closed rather than fall back to byte copy.
+    let scratch = Scratch::new("wal-stale-shm");
+    let source = seed_source(&scratch, 2);
+    let control = scratch.control_dir();
+    let mut child = ChildGuard::spawn("idle", &source, &control);
+    wait_for_file(&control.join("ready"), &mut child);
+    let _ = child.kill_and_wait();
+    let source_before = tree_hashes(source.parent().unwrap());
+    assert!(
+        source_before.keys().any(|name| name.ends_with("-wal")),
+        "killed writer must leave a WAL sidecar"
+    );
+    assert!(
+        source_before.keys().any(|name| name.ends_with("-shm")),
+        "killed writer must leave a SHM sidecar"
+    );
+    // Make SHM unreadable so the SQLite readonly_shm snapshot fails closed;
+    // a stale byte-copy fallback must not be used to synthesize a snapshot.
+    let shm_path = PathBuf::from(format!("{}-shm", source.display()));
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&shm_path, fs::Permissions::from_mode(0o000))
+            .expect("make stale SHM unreadable");
+    }
+    let candidate = scratch.candidate_dir().join("candidate.sqlite");
+    let result = migrate_to_v2_candidate(&source, &candidate);
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&shm_path, fs::Permissions::from_mode(0o600))
+            .expect("restore stale SHM permissions");
+    }
+    assert!(
+        matches!(
+            result,
+            Err(MigrationError::SourceInvalid(_) | MigrationError::SourceBusy(_))
+        ),
+        "unexpected stale-SHM result: {result:?}"
+    );
+    assert!(!candidate.exists());
+    assert!(!migration_state_path(&candidate).exists());
+    assert_eq!(tree_hashes(source.parent().unwrap()), source_before);
 }
 
 #[test]
