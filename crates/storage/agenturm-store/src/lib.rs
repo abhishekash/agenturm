@@ -600,7 +600,16 @@ impl From<serde_json::Error> for StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
+pub(crate) fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
+    validate_marked_shape_base(connection, version)?;
+    if version >= 36 {
+        v2_migration::validate_candidate_shape(connection)
+            .map_err(|_| StoreError::UnrecognizedDatabase)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_marked_shape_base(connection: &Connection, version: i64) -> Result<()> {
     let mut statement = connection.prepare(
         "SELECT type, name FROM sqlite_schema
          WHERE name NOT LIKE 'sqlite_%' AND type IN ('table', 'index', 'view', 'trigger')
@@ -726,10 +735,6 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
         expected.push(("index".into(), history_read::SOURCE_GAP_INDEX_NAME.into()));
         history_read::validate_source_gap_index(connection)?;
     }
-    if version >= 36 {
-        v2_migration::validate_candidate_shape(connection)
-            .map_err(|_| StoreError::UnrecognizedDatabase)?;
-    }
     expected.sort();
     if objects != expected {
         return Err(StoreError::UnrecognizedDatabase);
@@ -773,7 +778,7 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
         30 => STORE_MARKER_V30,
         31 => STORE_MARKER_V31,
         32 => STORE_MARKER_V32,
-        33..=SCHEMA_VERSION => STORE_MARKER,
+        33..=36 => STORE_MARKER,
         _ => return Err(StoreError::UnrecognizedDatabase),
     };
     if marker.as_deref() != Some(expected_marker) {
