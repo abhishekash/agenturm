@@ -5754,7 +5754,10 @@ fn v2_c09_usage_scan_coverage() {
     assert!(v2.days.iter().all(|day| day.scan_partial));
     assert_eq!(v2.retention_cutoff_unix_ns, v1.retention_cutoff_unix_ns);
     assert_eq!(work.raw_usage_candidates, 16_385);
-    assert_eq!(work.activity_log_candidates, 16_385);
+    assert_eq!(
+        work.activity_log_candidates, 0,
+        "non-OTLP source facts do not enter the activity-log scan"
+    );
     assert!(work.sqlite_vm_steps > 0);
     assert!(
         work.sqlite_vm_steps < 5_000_000,
@@ -5764,5 +5767,74 @@ fn v2_c09_usage_scan_coverage() {
         work.structural_vm_steps,
         work.trace_member_vm_steps,
         work.activity_log_vm_steps
+    );
+}
+
+#[test]
+fn v2_c09_unrelated_tool_rows_do_not_consume_activity_log_scan_budget() {
+    let mut fixture = PairFixture::open("tool-heavy-log-scan");
+    let total = 32_768usize;
+    let mut next = 0usize;
+    while next < total {
+        let count = (total - next).min(2_048);
+        let rows = (next..next + count)
+            .map(|index| {
+                stored_row(
+                    &format!("tool-heavy-{index:05}"),
+                    0,
+                    Some("tool-heavy-session"),
+                    None,
+                    None,
+                    None,
+                    10 * DAY_NS + index as u64 + 1,
+                    StoredKind::Tool {
+                        category: "shell".into(),
+                        result: "succeeded".into(),
+                    },
+                )
+            })
+            .collect();
+        fixture.commit_source(HARNESS_A, rows);
+        next += count;
+    }
+
+    let query = UsageHistoryQuery {
+        source_id: None,
+        session_id: None,
+        snapshot_id: None,
+        end_unix_ns: 11 * DAY_NS,
+    };
+    let v1 = fixture.v1.query_usage_history(&query, None).unwrap();
+    let mut work = super::v2_projection_usage::UsageProjectionWork::default();
+    let compact = super::v2_projection_usage::query_usage_history_with_work(
+        &fixture.compact,
+        &query,
+        None,
+        &mut work,
+    )
+    .unwrap();
+
+    assert_eq!(compact, v1, "unrelated tool rows preserve C09 parity");
+    assert!(!compact.scan_limited);
+    assert!(
+        compact
+            .days
+            .iter()
+            .all(|day| day.native.reports == 0 && !day.scan_partial)
+    );
+    assert_eq!(work.raw_usage_candidates, 0);
+    assert_eq!(work.structural_candidates, 0);
+    assert_eq!(work.activity_log_candidates, 0);
+    assert_eq!(work.activity_log_rows_examined, 0);
+    assert_eq!(work.activity_log_vm_steps, 0);
+    assert!(
+        work.source_rows_read <= 3,
+        "bounded source discovery read {} source rows",
+        work.source_rows_read
+    );
+    assert!(
+        work.sqlite_vm_steps < 500_000,
+        "irrelevant tool rows caused {} SQLite VM steps",
+        work.sqlite_vm_steps
     );
 }
