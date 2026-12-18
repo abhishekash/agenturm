@@ -35,16 +35,24 @@
 //!
 //! All ordered keyset pages reuse the existing [`ObservationPosition`] cursor
 //! contract: `(observed_at_unix_ns, harness_id, event_id, revision)` exclusive
-//! descending key plus the caller's snapshot token. Tie handling is bounded:
-//! each source stream is read with `LIMIT limit + 1`, never by expanding an
-//! unbounded equal-timestamp group, and no query relies on implicit rowid
-//! ordering.
+//! descending key plus the caller's snapshot token. The caller resolves the
+//! snapshot, validates the cursor token against it, and passes the receipt
+//! watermark; rows are returned oldest-to-newest within a page like
+//! `ObservationPage`. Tie handling is bounded by a lazy k-way merge: one
+//! indexed head seek per authorized candidate source, then a single indexed
+//! successor seek only when that stream's head is popped, so a page of `L`
+//! rows over `S` sources fetches at most `S + L` observation rows rather than
+//! `S * (L + 1)`, never expands an unbounded equal-timestamp group, and never
+//! relies on implicit rowid ordering. Source metadata traversal is paged in
+//! `SOURCE_METADATA_PAGE_ROWS` steps; explicit authorization scopes use point
+//! lookups only for allowed source IDs and never read unauthorized metadata.
 
 #![allow(dead_code)]
 
 use super::v2_identity::{self, IdentityError};
 use agenturm_kernel::{ExtensionId, ObservationPosition, ReadSnapshot};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fmt::{self, Display, Formatter};
@@ -475,9 +483,25 @@ pub(crate) fn measure_index_storage(
     Ok(measurement)
 }
 
-/// SQL for ordered source dictionary traversal (external source byte order).
-pub(crate) const SOURCES_ORDERED_SQL: &str =
-    "SELECT source_key, source_id FROM agenturm_v2_source_keys ORDER BY source_id DESC";
+/// Maximum source dictionary rows read by one paged traversal query.
+pub(crate) const SOURCE_METADATA_PAGE_ROWS: usize = 64;
+
+/// Point lookup for one already-authorized external source identity. Uses the
+/// covering unique index and never scans or returns unauthorized metadata.
+const SOURCE_LOOKUP_SQL: &str =
+    "SELECT source_key, source_id FROM agenturm_v2_source_keys WHERE source_id = ?1";
+
+/// First keyset page of the external source dictionary (descending byte
+/// order). Parameter: limit.
+pub(crate) const SOURCE_DICTIONARY_FIRST_PAGE_SQL: &str =
+    "SELECT source_key, source_id FROM agenturm_v2_source_keys
+     ORDER BY source_id DESC LIMIT ?1";
+
+/// Subsequent keyset page of the external source dictionary. Parameters:
+/// previous page's last external source bytes, limit.
+pub(crate) const SOURCE_DICTIONARY_PAGE_SQL: &str =
+    "SELECT source_key, source_id FROM agenturm_v2_source_keys
+     WHERE source_id < ?1 ORDER BY source_id DESC LIMIT ?2";
 
 /// Source-scoped page without a cursor. Parameters: source_key, watermark,
 /// limit. Uses `agenturm_observations_by_source_time`.
@@ -500,7 +524,7 @@ WHERE o.source_key = ?1 AND o.history_sequence <= ?2
 ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
 LIMIT ?6";
 
-const SOURCE_PAGE_BEFORE_TIME_SQL: &str = "SELECT o.event_id, o.revision, o.observed_at_unix_ns, o.kind_code, o.state_code, o.history_sequence, o.scope, ss.session_id
+pub(crate) const SOURCE_PAGE_BEFORE_TIME_SQL: &str = "SELECT o.event_id, o.revision, o.observed_at_unix_ns, o.kind_code, o.state_code, o.history_sequence, o.scope, ss.session_id
 FROM agenturm_observations AS o
 LEFT JOIN agenturm_v2_session_keys AS ss
   ON ss.session_key = o.session_key AND ss.source_key = o.source_key
@@ -509,7 +533,7 @@ WHERE o.source_key = ?1 AND o.history_sequence <= ?2
 ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
 LIMIT ?4";
 
-const SOURCE_PAGE_THROUGH_TIME_SQL: &str = "SELECT o.event_id, o.revision, o.observed_at_unix_ns, o.kind_code, o.state_code, o.history_sequence, o.scope, ss.session_id
+pub(crate) const SOURCE_PAGE_THROUGH_TIME_SQL: &str = "SELECT o.event_id, o.revision, o.observed_at_unix_ns, o.kind_code, o.state_code, o.history_sequence, o.scope, ss.session_id
 FROM agenturm_observations AS o
 LEFT JOIN agenturm_v2_session_keys AS ss
   ON ss.session_key = o.session_key AND ss.source_key = o.source_key
@@ -536,14 +560,14 @@ WHERE o.session_key = ?1 AND o.history_sequence <= ?2
 ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
 LIMIT ?6";
 
-const SESSION_PAGE_BEFORE_TIME_SQL: &str = "SELECT o.event_id, o.revision, o.observed_at_unix_ns, o.kind_code, o.state_code, o.history_sequence
+pub(crate) const SESSION_PAGE_BEFORE_TIME_SQL: &str = "SELECT o.event_id, o.revision, o.observed_at_unix_ns, o.kind_code, o.state_code, o.history_sequence
 FROM agenturm_observations AS o
 WHERE o.session_key = ?1 AND o.history_sequence <= ?2
   AND o.observed_at_unix_ns < ?3
 ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
 LIMIT ?4";
 
-const SESSION_PAGE_THROUGH_TIME_SQL: &str = "SELECT o.event_id, o.revision, o.observed_at_unix_ns, o.kind_code, o.state_code, o.history_sequence
+pub(crate) const SESSION_PAGE_THROUGH_TIME_SQL: &str = "SELECT o.event_id, o.revision, o.observed_at_unix_ns, o.kind_code, o.state_code, o.history_sequence
 FROM agenturm_observations AS o
 WHERE o.session_key = ?1 AND o.history_sequence <= ?2
   AND o.observed_at_unix_ns <= ?3
@@ -679,14 +703,38 @@ impl CompactPage {
     }
 }
 
-struct SourceStream {
+/// Work counters returned by [`query_time_page_with_work`]. For one lazy
+/// merge page of `limit` rows over `S` authorized candidate sources:
+/// `head_seeks <= S`, `next_seeks <= limit`,
+/// `observation_rows_fetched <= S + limit`, and `peak_open_streams <= S`.
+/// Source dictionary traversal is paged by [`SOURCE_METADATA_PAGE_ROWS`] with
+/// bounded page memory, while an explicit authorization scope uses at most one
+/// point lookup per allowed source and reads no unauthorized metadata. A
+/// single-source `harness_id` scope runs one direct indexed page query and
+/// reports `head_seeks == 1` with bounded `observation_rows_fetched <= limit + 1`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct QueryWork {
+    pub(crate) source_pages: usize,
+    pub(crate) source_lookups: usize,
+    pub(crate) source_metadata_rows: usize,
+    pub(crate) session_lookups: usize,
+    pub(crate) head_seeks: usize,
+    pub(crate) next_seeks: usize,
+    pub(crate) observation_rows_fetched: usize,
+    pub(crate) peak_open_streams: usize,
+    pub(crate) returned_rows: usize,
+}
+
+#[derive(Clone, Copy)]
+struct StreamState {
     source_key: i64,
-    source_id: String,
+    session_key: Option<i64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct MergeItem {
     row: CompactPageRow,
+    stream_index: usize,
 }
 
 impl Ord for MergeItem {
@@ -710,6 +758,7 @@ impl Ord for MergeItem {
                     .cmp(other.row.event_id.as_bytes())
             })
             .then_with(|| self.row.revision.cmp(&other.row.revision))
+            .then_with(|| self.stream_index.cmp(&other.stream_index))
     }
 }
 
@@ -717,6 +766,181 @@ impl PartialOrd for MergeItem {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+enum PageCursor<'a> {
+    None,
+    Before(&'a ObservationPosition),
+    Tuple {
+        timestamp: i64,
+        event_id: &'a str,
+        revision: i64,
+    },
+}
+
+struct MergeContext<'a> {
+    connection: &'a Connection,
+    session_id: Option<&'a str>,
+    watermark: i64,
+    before: Option<&'a ObservationPosition>,
+    work: QueryWork,
+    streams: Vec<StreamState>,
+    heap: BinaryHeap<MergeItem>,
+}
+
+impl<'a> MergeContext<'a> {
+    fn new(
+        connection: &'a Connection,
+        session_id: Option<&'a str>,
+        watermark: i64,
+        before: Option<&'a ObservationPosition>,
+    ) -> Self {
+        Self {
+            connection,
+            session_id,
+            watermark,
+            before,
+            work: QueryWork::default(),
+            streams: Vec::new(),
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    fn initialize_source(&mut self, source_key: i64, source_id: String) -> Result<(), IndexError> {
+        let session_key = if let Some(session_id) = self.session_id {
+            self.work.session_lookups += 1;
+            let Some(session_key) = lookup_session_key(self.connection, source_key, session_id)?
+            else {
+                return Ok(());
+            };
+            Some(session_key)
+        } else {
+            None
+        };
+        let cursor = match self.before {
+            Some(before) => PageCursor::Before(before),
+            None => PageCursor::None,
+        };
+        let rows = if let Some(session_id) = self.session_id {
+            self.work.head_seeks += 1;
+            query_session_rows(
+                self.connection,
+                session_key.expect("session stream has a session key"),
+                &source_id,
+                session_id,
+                self.watermark,
+                cursor,
+                1,
+            )?
+        } else {
+            self.work.head_seeks += 1;
+            query_source_rows(
+                self.connection,
+                source_key,
+                &source_id,
+                self.watermark,
+                cursor,
+                1,
+            )?
+        };
+        self.work.observation_rows_fetched += rows.len();
+        if let Some(row) = rows.into_iter().next() {
+            let stream_index = self.streams.len();
+            self.streams.push(StreamState {
+                source_key,
+                session_key,
+            });
+            self.heap.push(MergeItem { row, stream_index });
+            self.work.peak_open_streams = self.work.peak_open_streams.max(self.heap.len());
+        }
+        Ok(())
+    }
+
+    fn advance_stream(&mut self, item: &MergeItem) -> Result<(), IndexError> {
+        let stream = self.streams[item.stream_index];
+        let timestamp = i64::try_from(item.row.observed_at_unix_ns)
+            .map_err(|_| IndexError::Corrupt("stored timestamp is invalid"))?;
+        let cursor = PageCursor::Tuple {
+            timestamp,
+            event_id: item.row.event_id.as_str(),
+            revision: i64::from(item.row.revision),
+        };
+        let rows = if let Some(session_id) = self.session_id {
+            self.work.next_seeks += 1;
+            let session_key = stream
+                .session_key
+                .ok_or(IndexError::Corrupt("stream is missing its session key"))?;
+            query_session_rows(
+                self.connection,
+                session_key,
+                &item.row.source_id,
+                session_id,
+                self.watermark,
+                cursor,
+                1,
+            )?
+        } else {
+            self.work.next_seeks += 1;
+            query_source_rows(
+                self.connection,
+                stream.source_key,
+                &item.row.source_id,
+                self.watermark,
+                cursor,
+                1,
+            )?
+        };
+        self.work.observation_rows_fetched += rows.len();
+        if let Some(row) = rows.into_iter().next() {
+            self.heap.push(MergeItem {
+                row,
+                stream_index: item.stream_index,
+            });
+            self.work.peak_open_streams = self.work.peak_open_streams.max(self.heap.len());
+        }
+        Ok(())
+    }
+
+    fn merge_page(mut self, limit: usize) -> Result<(CompactPage, QueryWork), IndexError> {
+        let read_limit = limit
+            .checked_add(1)
+            .ok_or(IndexError::Invalid("page limit overflow"))?;
+        let mut newest_first = Vec::with_capacity(read_limit.min(self.heap.len()));
+        while newest_first.len() < read_limit {
+            let Some(item) = self.heap.pop() else {
+                break;
+            };
+            let needs_successor = newest_first.len() + 1 < read_limit;
+            if needs_successor {
+                self.advance_stream(&item)?;
+            }
+            newest_first.push(item.row);
+        }
+        let has_more = newest_first.len() > limit;
+        newest_first.truncate(limit);
+        newest_first.reverse();
+        self.work.returned_rows = newest_first.len();
+        Ok((
+            CompactPage {
+                rows: newest_first,
+                has_more,
+            },
+            self.work,
+        ))
+    }
+}
+
+fn validate_event_id(event_id: &str) -> Result<(), IndexError> {
+    if event_id.is_empty()
+        || event_id.len() > 256
+        || !event_id.as_bytes()[0].is_ascii_alphanumeric()
+        || !event_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte))
+    {
+        return Err(IndexError::Invalid("cursor event ID"));
+    }
+    Ok(())
 }
 
 fn validate_request(
@@ -740,9 +964,7 @@ fn validate_request(
     }
     if let Some(before) = before {
         v2_identity::validate_source_id(&before.harness_id).map_err(map_identity)?;
-        if before.event_id.is_empty() {
-            return Err(IndexError::Invalid("cursor event ID is empty"));
-        }
+        validate_event_id(&before.event_id)?;
         if before.observed_at_unix_ns > i64::MAX as u64 {
             return Err(IndexError::Invalid(
                 "cursor timestamp exceeds SQLite INTEGER",
@@ -752,13 +974,22 @@ fn validate_request(
     Ok(())
 }
 
-fn lookup_source_key(connection: &Connection, source_id: &str) -> Result<Option<i64>, IndexError> {
+fn decode_stored_source(bytes: Vec<u8>) -> Result<String, IndexError> {
+    let source_id = String::from_utf8(bytes)
+        .map_err(|_| IndexError::Corrupt("source identity is not UTF-8"))?;
+    v2_identity::validate_source_id(&source_id)
+        .map_err(|_| IndexError::Corrupt("stored source identity is invalid"))?;
+    Ok(source_id)
+}
+
+fn lookup_source_record(
+    connection: &Connection,
+    source_id: &str,
+) -> Result<Option<(i64, Vec<u8>)>, IndexError> {
     Ok(connection
-        .query_row(
-            "SELECT source_key FROM agenturm_v2_source_keys WHERE source_id = ?1",
-            params![source_id.as_bytes()],
-            |row| row.get(0),
-        )
+        .query_row(SOURCE_LOOKUP_SQL, params![source_id.as_bytes()], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
         .optional()?)
 }
 
@@ -777,24 +1008,52 @@ fn lookup_session_key(
         .optional()?)
 }
 
-fn ordered_sources(connection: &Connection) -> Result<Vec<SourceStream>, IndexError> {
-    let mut statement = connection.prepare(SOURCES_ORDERED_SQL)?;
-    let rows = statement.query_map([], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-    })?;
-    let mut sources = Vec::new();
-    for row in rows {
-        let (source_key, bytes) = row?;
-        let source_id = String::from_utf8(bytes)
-            .map_err(|_| IndexError::Corrupt("source identity is not UTF-8"))?;
-        v2_identity::validate_source_id(&source_id)
-            .map_err(|_| IndexError::Corrupt("stored source identity is invalid"))?;
-        sources.push(SourceStream {
-            source_key,
-            source_id,
-        });
+fn lookup_allowed_sources(
+    connection: &Connection,
+    allowed: &BTreeSet<ExtensionId>,
+    work: &mut QueryWork,
+) -> Result<Vec<(i64, String)>, IndexError> {
+    let mut records = Vec::with_capacity(allowed.len());
+    for source in allowed {
+        work.source_lookups += 1;
+        let Some((source_key, bytes)) = lookup_source_record(connection, source.as_str())? else {
+            continue;
+        };
+        if bytes != source.as_str().as_bytes() {
+            return Err(IndexError::Corrupt(
+                "stored source identity differs from its lookup key",
+            ));
+        }
+        work.source_metadata_rows += 1;
+        records.push((source_key, decode_stored_source(bytes)?));
     }
-    Ok(sources)
+    records.sort_by(|left, right| right.1.as_bytes().cmp(left.1.as_bytes()));
+    Ok(records)
+}
+
+fn read_source_dictionary_page(
+    connection: &Connection,
+    boundary: Option<&[u8]>,
+    work: &mut QueryWork,
+) -> Result<Vec<(i64, Vec<u8>)>, IndexError> {
+    work.source_pages += 1;
+    let limit = i64::try_from(SOURCE_METADATA_PAGE_ROWS)
+        .map_err(|_| IndexError::Corrupt("source page bound overflow"))?;
+    let rows: Vec<(i64, Vec<u8>)> = if let Some(boundary) = boundary {
+        let mut statement = connection.prepare(SOURCE_DICTIONARY_PAGE_SQL)?;
+        let rows = statement.query_map(params![boundary, limit], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        let mut statement = connection.prepare(SOURCE_DICTIONARY_FIRST_PAGE_SQL)?;
+        let rows = statement.query_map(params![limit], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    work.source_metadata_rows += rows.len();
+    Ok(rows)
 }
 
 fn decode_session(bytes: Option<Vec<u8>>) -> Result<Option<String>, IndexError> {
@@ -866,84 +1125,104 @@ fn decode_source_rows(
     Ok(rows)
 }
 
-fn fetch_source_rows(
+fn query_source_raw(
     connection: &Connection,
-    stream: &SourceStream,
+    sql: &str,
+    bindings: &[Value],
+) -> Result<Vec<RawSourceRow>, IndexError> {
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement.query_map(params_from_iter(bindings.iter().cloned()), |row| {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+            row.get(7)?,
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn query_source_rows(
+    connection: &Connection,
+    source_key: i64,
+    source_id: &str,
     watermark: i64,
-    before: Option<&ObservationPosition>,
+    cursor: PageCursor<'_>,
     limit: usize,
 ) -> Result<Vec<CompactPageRow>, IndexError> {
     let limit = i64::try_from(limit).map_err(|_| IndexError::Invalid("page limit is invalid"))?;
-    let raw: Vec<RawSourceRow> = if let Some(before) = before {
-        let cursor_time = before.observed_at_unix_ns as i64;
-        let cursor_event = before.event_id.as_str();
-        let cursor_revision = i64::from(before.revision);
-        let compare = stream
-            .source_id
-            .as_bytes()
-            .cmp(before.harness_id.as_bytes());
-        let (sql, bindings) = match compare {
-            Ordering::Equal => (
-                SOURCE_PAGE_CURSOR_SQL,
-                vec![
-                    rusqlite::types::Value::Integer(stream.source_key),
-                    rusqlite::types::Value::Integer(watermark),
-                    rusqlite::types::Value::Integer(cursor_time),
-                    rusqlite::types::Value::Text(cursor_event.to_owned()),
-                    rusqlite::types::Value::Integer(cursor_revision),
-                    rusqlite::types::Value::Integer(limit),
-                ],
-            ),
-            Ordering::Greater => (
-                SOURCE_PAGE_BEFORE_TIME_SQL,
-                vec![
-                    rusqlite::types::Value::Integer(stream.source_key),
-                    rusqlite::types::Value::Integer(watermark),
-                    rusqlite::types::Value::Integer(cursor_time),
-                    rusqlite::types::Value::Integer(limit),
-                ],
-            ),
-            Ordering::Less => (
-                SOURCE_PAGE_THROUGH_TIME_SQL,
-                vec![
-                    rusqlite::types::Value::Integer(stream.source_key),
-                    rusqlite::types::Value::Integer(watermark),
-                    rusqlite::types::Value::Integer(cursor_time),
-                    rusqlite::types::Value::Integer(limit),
-                ],
-            ),
-        };
-        let mut statement = connection.prepare(sql)?;
-        let rows = statement.query_map(rusqlite::params_from_iter(bindings), |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-            ))
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    } else {
-        let mut statement = connection.prepare(SOURCE_PAGE_SQL)?;
-        let rows = statement.query_map(params![stream.source_key, watermark, limit], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-            ))
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    let raw = match cursor {
+        PageCursor::None => query_source_raw(
+            connection,
+            SOURCE_PAGE_SQL,
+            &[
+                Value::Integer(source_key),
+                Value::Integer(watermark),
+                Value::Integer(limit),
+            ],
+        )?,
+        PageCursor::Tuple {
+            timestamp,
+            event_id,
+            revision,
+        } => query_source_raw(
+            connection,
+            SOURCE_PAGE_CURSOR_SQL,
+            &[
+                Value::Integer(source_key),
+                Value::Integer(watermark),
+                Value::Integer(timestamp),
+                Value::Text(event_id.to_owned()),
+                Value::Integer(revision),
+                Value::Integer(limit),
+            ],
+        )?,
+        PageCursor::Before(before) => {
+            let cursor_time = i64::try_from(before.observed_at_unix_ns)
+                .map_err(|_| IndexError::Invalid("cursor timestamp exceeds SQLite INTEGER"))?;
+            let cursor_event = before.event_id.as_str();
+            let cursor_revision = i64::from(before.revision);
+            match source_id.as_bytes().cmp(before.harness_id.as_bytes()) {
+                Ordering::Equal => query_source_raw(
+                    connection,
+                    SOURCE_PAGE_CURSOR_SQL,
+                    &[
+                        Value::Integer(source_key),
+                        Value::Integer(watermark),
+                        Value::Integer(cursor_time),
+                        Value::Text(cursor_event.to_owned()),
+                        Value::Integer(cursor_revision),
+                        Value::Integer(limit),
+                    ],
+                )?,
+                Ordering::Greater => query_source_raw(
+                    connection,
+                    SOURCE_PAGE_BEFORE_TIME_SQL,
+                    &[
+                        Value::Integer(source_key),
+                        Value::Integer(watermark),
+                        Value::Integer(cursor_time),
+                        Value::Integer(limit),
+                    ],
+                )?,
+                Ordering::Less => query_source_raw(
+                    connection,
+                    SOURCE_PAGE_THROUGH_TIME_SQL,
+                    &[
+                        Value::Integer(source_key),
+                        Value::Integer(watermark),
+                        Value::Integer(cursor_time),
+                        Value::Integer(limit),
+                    ],
+                )?,
+            }
+        }
     };
-    decode_source_rows(&stream.source_id, raw)
+    decode_source_rows(source_id, raw)
 }
 
 fn decode_session_rows(
@@ -971,95 +1250,182 @@ fn decode_session_rows(
     Ok(rows)
 }
 
-fn fetch_session_rows(
+fn query_session_raw(
     connection: &Connection,
-    stream: &SourceStream,
+    sql: &str,
+    bindings: &[Value],
+) -> Result<Vec<RawSessionRow>, IndexError> {
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement.query_map(params_from_iter(bindings.iter().cloned()), |row| {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn query_session_rows(
+    connection: &Connection,
     session_key: i64,
+    source_id: &str,
     session_id: &str,
     watermark: i64,
-    before: Option<&ObservationPosition>,
+    cursor: PageCursor<'_>,
     limit: usize,
 ) -> Result<Vec<CompactPageRow>, IndexError> {
     let limit = i64::try_from(limit).map_err(|_| IndexError::Invalid("page limit is invalid"))?;
-    let raw: Vec<RawSessionRow> = if let Some(before) = before {
-        let cursor_time = before.observed_at_unix_ns as i64;
-        let cursor_event = before.event_id.as_str();
-        let cursor_revision = i64::from(before.revision);
-        let compare = stream
-            .source_id
-            .as_bytes()
-            .cmp(before.harness_id.as_bytes());
-        let (sql, bindings) = match compare {
-            Ordering::Equal => (
-                SESSION_PAGE_CURSOR_SQL,
-                vec![
-                    rusqlite::types::Value::Integer(session_key),
-                    rusqlite::types::Value::Integer(watermark),
-                    rusqlite::types::Value::Integer(cursor_time),
-                    rusqlite::types::Value::Text(cursor_event.to_owned()),
-                    rusqlite::types::Value::Integer(cursor_revision),
-                    rusqlite::types::Value::Integer(limit),
-                ],
-            ),
-            Ordering::Greater => (
-                SESSION_PAGE_BEFORE_TIME_SQL,
-                vec![
-                    rusqlite::types::Value::Integer(session_key),
-                    rusqlite::types::Value::Integer(watermark),
-                    rusqlite::types::Value::Integer(cursor_time),
-                    rusqlite::types::Value::Integer(limit),
-                ],
-            ),
-            Ordering::Less => (
-                SESSION_PAGE_THROUGH_TIME_SQL,
-                vec![
-                    rusqlite::types::Value::Integer(session_key),
-                    rusqlite::types::Value::Integer(watermark),
-                    rusqlite::types::Value::Integer(cursor_time),
-                    rusqlite::types::Value::Integer(limit),
-                ],
-            ),
-        };
-        let mut statement = connection.prepare(sql)?;
-        let rows = statement.query_map(rusqlite::params_from_iter(bindings), |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-            ))
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    } else {
-        let mut statement = connection.prepare(SESSION_PAGE_SQL)?;
-        let rows = statement.query_map(params![session_key, watermark, limit], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-            ))
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    let raw = match cursor {
+        PageCursor::None => query_session_raw(
+            connection,
+            SESSION_PAGE_SQL,
+            &[
+                Value::Integer(session_key),
+                Value::Integer(watermark),
+                Value::Integer(limit),
+            ],
+        )?,
+        PageCursor::Tuple {
+            timestamp,
+            event_id,
+            revision,
+        } => query_session_raw(
+            connection,
+            SESSION_PAGE_CURSOR_SQL,
+            &[
+                Value::Integer(session_key),
+                Value::Integer(watermark),
+                Value::Integer(timestamp),
+                Value::Text(event_id.to_owned()),
+                Value::Integer(revision),
+                Value::Integer(limit),
+            ],
+        )?,
+        PageCursor::Before(before) => {
+            let cursor_time = i64::try_from(before.observed_at_unix_ns)
+                .map_err(|_| IndexError::Invalid("cursor timestamp exceeds SQLite INTEGER"))?;
+            let cursor_event = before.event_id.as_str();
+            let cursor_revision = i64::from(before.revision);
+            match source_id.as_bytes().cmp(before.harness_id.as_bytes()) {
+                Ordering::Equal => query_session_raw(
+                    connection,
+                    SESSION_PAGE_CURSOR_SQL,
+                    &[
+                        Value::Integer(session_key),
+                        Value::Integer(watermark),
+                        Value::Integer(cursor_time),
+                        Value::Text(cursor_event.to_owned()),
+                        Value::Integer(cursor_revision),
+                        Value::Integer(limit),
+                    ],
+                )?,
+                Ordering::Greater => query_session_raw(
+                    connection,
+                    SESSION_PAGE_BEFORE_TIME_SQL,
+                    &[
+                        Value::Integer(session_key),
+                        Value::Integer(watermark),
+                        Value::Integer(cursor_time),
+                        Value::Integer(limit),
+                    ],
+                )?,
+                Ordering::Less => query_session_raw(
+                    connection,
+                    SESSION_PAGE_THROUGH_TIME_SQL,
+                    &[
+                        Value::Integer(session_key),
+                        Value::Integer(watermark),
+                        Value::Integer(cursor_time),
+                        Value::Integer(limit),
+                    ],
+                )?,
+            }
+        }
     };
-    decode_session_rows(&stream.source_id, session_id, raw)
+    decode_session_rows(source_id, session_id, raw)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_harness_page(
+    connection: &Connection,
+    source_key: i64,
+    source_id: &str,
+    session_id: Option<&str>,
+    watermark: i64,
+    before: Option<&ObservationPosition>,
+    limit: usize,
+    work: &mut QueryWork,
+) -> Result<CompactPage, IndexError> {
+    let read_limit = limit
+        .checked_add(1)
+        .ok_or(IndexError::Invalid("page limit overflow"))?;
+    let cursor = match before {
+        Some(before) => PageCursor::Before(before),
+        None => PageCursor::None,
+    };
+    let mut rows = if let Some(session_id) = session_id {
+        work.session_lookups += 1;
+        let Some(session_key) = lookup_session_key(connection, source_key, session_id)? else {
+            work.returned_rows = 0;
+            return Ok(CompactPage {
+                rows: Vec::new(),
+                has_more: false,
+            });
+        };
+        work.head_seeks += 1;
+        query_session_rows(
+            connection,
+            session_key,
+            source_id,
+            session_id,
+            watermark,
+            cursor,
+            read_limit,
+        )?
+    } else {
+        work.head_seeks += 1;
+        query_source_rows(
+            connection, source_key, source_id, watermark, cursor, read_limit,
+        )?
+    };
+    work.observation_rows_fetched += rows.len();
+    work.peak_open_streams = work.peak_open_streams.max(usize::from(!rows.is_empty()));
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
+    rows.reverse();
+    work.returned_rows = rows.len();
+    Ok(CompactPage { rows, has_more })
 }
 
 /// Returns one exact, newest-first keyset window for the requested scope.
 ///
 /// `harness_id` selects one external source; `session_id` selects one
 /// source-scoped session (alone it merges matching sessions across authorized
-/// sources). `allowed_sources` applies broker authorization before rows are
-/// emitted. `watermark` is the already-resolved snapshot receipt watermark.
+/// sources). `allowed_sources` applies broker authorization before metadata or
+/// rows are read: a restricted scope performs point dictionary lookups for
+/// allowed source IDs only, while an unscoped read streams dictionary pages in
+/// external source-byte order. `watermark` is the already-resolved snapshot
+/// receipt watermark.
 ///
 /// Equal timestamps are ordered by external `source_id` bytes, then event ID
-/// bytes, then revision. Per-source streams are fetched with `limit + 1`
-/// bounds and merged in a bounded heap; no query sorts the whole store or
-/// expands an equal-timestamp group beyond the page bound.
+/// bytes, then revision. Multi-source pages use a lazy k-way merge: one
+/// indexed head seek per authorized candidate source, then a single indexed
+/// successor seek only when that stream's row is popped. A page of `L` rows
+/// over `S` candidate sources therefore fetches at most `S + L` observation
+/// rows and never sorts the whole store or expands an equal-timestamp group
+/// beyond the page bound.
+///
+/// C07 compatibility contract: the caller resolves the read snapshot and must
+/// validate `before.snapshot_id` against it and reject future/expired tokens
+/// before calling; `before` is the exclusive full
+/// `(observed_at, harness_id, event_id, revision)` key; output rows are
+/// oldest-to-newest within the page like `ObservationPage`; `older_position`
+/// requires the caller's resolved snapshot token; limits are bounded by
+/// `MAX_DURABLE_SNAPSHOT_OBSERVATIONS`.
 pub(crate) fn query_time_page(
     connection: &Connection,
     watermark: i64,
@@ -1069,76 +1435,100 @@ pub(crate) fn query_time_page(
     before: Option<&ObservationPosition>,
     limit: usize,
 ) -> Result<CompactPage, IndexError> {
+    Ok(query_time_page_with_work(
+        connection,
+        watermark,
+        harness_id,
+        session_id,
+        allowed_sources,
+        before,
+        limit,
+    )?
+    .0)
+}
+
+/// Measured form of [`query_time_page`] used to assert lazy merge work bounds.
+pub(crate) fn query_time_page_with_work(
+    connection: &Connection,
+    watermark: i64,
+    harness_id: Option<&str>,
+    session_id: Option<&str>,
+    allowed_sources: Option<&BTreeSet<ExtensionId>>,
+    before: Option<&ObservationPosition>,
+    limit: usize,
+) -> Result<(CompactPage, QueryWork), IndexError> {
     validate_request(watermark, harness_id, session_id, before, limit)?;
-    let read_limit = limit
-        .checked_add(1)
-        .ok_or(IndexError::Invalid("page limit overflow"))?;
-    let streams = if let Some(source_id) = harness_id {
+    let mut work = QueryWork::default();
+    if let Some(source_id) = harness_id {
         if allowed_sources
             .is_some_and(|allowed| !allowed.iter().any(|item| item.as_str() == source_id))
         {
-            Vec::new()
-        } else if let Some(source_key) = lookup_source_key(connection, source_id)? {
-            vec![SourceStream {
-                source_key,
-                source_id: source_id.to_owned(),
-            }]
-        } else {
-            Vec::new()
+            return Ok((
+                CompactPage {
+                    rows: Vec::new(),
+                    has_more: false,
+                },
+                work,
+            ));
+        }
+        work.source_lookups += 1;
+        let Some((source_key, bytes)) = lookup_source_record(connection, source_id)? else {
+            return Ok((
+                CompactPage {
+                    rows: Vec::new(),
+                    has_more: false,
+                },
+                work,
+            ));
+        };
+        if bytes != source_id.as_bytes() {
+            return Err(IndexError::Corrupt(
+                "stored source identity differs from its lookup key",
+            ));
+        }
+        work.source_metadata_rows += 1;
+        let stored_source_id = decode_stored_source(bytes)?;
+        let page = query_harness_page(
+            connection,
+            source_key,
+            &stored_source_id,
+            session_id,
+            watermark,
+            before,
+            limit,
+            &mut work,
+        )?;
+        return Ok((page, work));
+    }
+    let mut context = MergeContext::new(connection, session_id, watermark, before);
+    if let Some(allowed) = allowed_sources {
+        let records = lookup_allowed_sources(connection, allowed, &mut context.work)?;
+        for (source_key, source_id) in records {
+            context.initialize_source(source_key, source_id)?;
         }
     } else {
-        let mut streams = Vec::new();
-        for stream in ordered_sources(connection)? {
-            if allowed_sources.is_some_and(|allowed| {
-                !allowed.iter().any(|item| item.as_str() == stream.source_id)
-            }) {
-                continue;
+        let mut boundary: Option<Vec<u8>> = None;
+        loop {
+            let page =
+                read_source_dictionary_page(connection, boundary.as_deref(), &mut context.work)?;
+            if page.is_empty() {
+                break;
             }
-            streams.push(stream);
+            let count = page.len();
+            let last_boundary = page.last().map(|(_, bytes)| bytes.clone());
+            for (source_key, bytes) in page {
+                let source_id = decode_stored_source(bytes)?;
+                context.initialize_source(source_key, source_id)?;
+            }
+            if count < SOURCE_METADATA_PAGE_ROWS {
+                break;
+            }
+            boundary = last_boundary;
         }
-        streams
-    };
-    if streams.is_empty() {
-        return Ok(CompactPage {
-            rows: Vec::new(),
-            has_more: false,
-        });
     }
-    let mut fetched = Vec::new();
-    for stream in &streams {
-        let rows = if let Some(session_id) = session_id {
-            let Some(session_key) = lookup_session_key(connection, stream.source_key, session_id)?
-            else {
-                continue;
-            };
-            fetch_session_rows(
-                connection,
-                stream,
-                session_key,
-                session_id,
-                watermark,
-                before,
-                read_limit,
-            )?
-        } else {
-            fetch_source_rows(connection, stream, watermark, before, read_limit)?
-        };
-        fetched.extend(rows);
-    }
-    let mut heap: BinaryHeap<MergeItem> =
-        fetched.into_iter().map(|row| MergeItem { row }).collect();
-    let mut newest_first = Vec::with_capacity(read_limit.min(heap.len()));
-    while newest_first.len() < read_limit {
-        let Some(item) = heap.pop() else {
-            break;
-        };
-        newest_first.push(item.row);
-    }
-    let has_more = newest_first.len() > limit;
-    newest_first.truncate(limit);
-    newest_first.reverse();
-    Ok(CompactPage {
-        rows: newest_first,
-        has_more,
-    })
+    context.merge_page(limit)
 }
+
+#[cfg(test)]
+#[path = "v2_c06_tests.rs"]
+mod c06_tests;

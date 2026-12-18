@@ -1,17 +1,11 @@
 //! Contract, query-plan, ordering, resume and measurement tests for C06
 //! compact secondary indexes. Synthetic temporary fixtures only.
 
-#[path = "../src/v2_identity.rs"]
-mod v2_identity;
-#[path = "../src/v2_indexes.rs"]
-mod v2_indexes;
-#[allow(dead_code)]
-#[path = "../src/v2_kind.rs"]
-mod v2_kind;
-#[allow(dead_code)]
-#[path = "../src/v2_receipts.rs"]
-mod v2_receipts;
-
+use super::{
+    CompactPage, CompactPageRow, IndexError, SOURCE_METADATA_PAGE_ROWS, query_time_page,
+    query_time_page_with_work,
+};
+use crate::v2_admission;
 use agenturm_kernel::{ExtensionId, ObservationPosition, ReadSnapshot};
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, params, params_from_iter};
@@ -20,7 +14,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use v2_indexes::{CompactPage, CompactPageRow, IndexError, query_time_page};
 
 static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
 static NEXT_BATCH: AtomicU64 = AtomicU64::new(0);
@@ -53,37 +46,6 @@ impl Drop for Scratch {
     }
 }
 
-// Exact compact observation table contract from the C05 candidate schema.
-// C06 only adds secondary indexes and does not own table shape or schema
-// version wiring.
-const COMPACT_OBSERVATIONS_SQL: &str = r#"CREATE TABLE agenturm_observations (
-    source_key INTEGER NOT NULL
-        REFERENCES agenturm_v2_source_keys(source_key),
-    event_id TEXT NOT NULL,
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    history_sequence INTEGER NOT NULL
-        CHECK (typeof(history_sequence) = 'integer' AND history_sequence > 0),
-    event_digest BLOB NOT NULL
-        CHECK (typeof(event_digest) = 'blob' AND length(event_digest) = 32),
-    scope TEXT NOT NULL CHECK (scope IN ('source', 'session')),
-    session_key INTEGER REFERENCES agenturm_v2_session_keys(session_key),
-    worker_id TEXT,
-    turn_id TEXT,
-    operation_id TEXT,
-    observed_at_unix_ns INTEGER NOT NULL CHECK (observed_at_unix_ns >= 0),
-    kind_json TEXT NOT NULL,
-    kind_code INTEGER NOT NULL CHECK (kind_code > 0),
-    state_code INTEGER CHECK (state_code IS NULL OR state_code > 0),
-    CHECK ((scope = 'source' AND session_key IS NULL AND worker_id IS NULL
-            AND turn_id IS NULL AND operation_id IS NULL)
-        OR (scope = 'session' AND session_key IS NOT NULL)),
-    CHECK ((kind_code = 9 AND state_code IS NOT NULL)
-        OR (kind_code <> 9 AND state_code IS NULL)),
-    PRIMARY KEY (source_key, event_id, revision),
-    FOREIGN KEY (history_sequence) REFERENCES agenturm_history_batches(sequence)
-        DEFERRABLE INITIALLY DEFERRED
-)"#;
-
 fn open_compact_database(db: &Path) -> Connection {
     let connection = Connection::open(db).expect("open synthetic compact database");
     connection
@@ -95,14 +57,8 @@ fn open_compact_database(db: &Path) -> Connection {
     connection
         .pragma_update(None, "foreign_keys", "ON")
         .expect("enable fixture foreign keys");
-    v2_identity::create_schema(&connection).expect("install identity schema");
-    v2_receipts::install_schema(&connection).expect("install receipt schema");
-    connection
-        .execute_batch("DROP TABLE agenturm_observations;")
-        .expect("remove wide placeholder observation table");
-    connection
-        .execute_batch(COMPACT_OBSERVATIONS_SQL)
-        .expect("install compact observation table");
+    v2_admission::create_schema(&connection).expect("create real C05 compact schema");
+    v2_admission::validate_schema(&connection).expect("validate real C05 compact schema");
     connection
 }
 
@@ -133,7 +89,7 @@ impl SeedRow {
             turn: None,
             operation: None,
             kind_json: r#"{"kind":"activity","category":"work"}"#.to_owned(),
-            kind_code: v2_kind::KIND_CODE_ACTIVITY,
+            kind_code: crate::v2_kind::KIND_CODE_ACTIVITY,
             state_code: None,
         }
     }
@@ -160,8 +116,8 @@ impl SeedRow {
     ) -> Self {
         let mut row = Self::activity(source, event, Some(session), at).kind(
             r#"{"kind":"lifecycle","state":"running","reason_code":null}"#,
-            v2_kind::KIND_CODE_LIFECYCLE,
-            Some(v2_kind::STATE_CODE_RUNNING),
+            crate::v2_kind::KIND_CODE_LIFECYCLE,
+            Some(crate::v2_kind::STATE_CODE_RUNNING),
         );
         row.worker = worker.map(str::to_owned);
         row.turn = turn.map(str::to_owned);
@@ -171,7 +127,7 @@ impl SeedRow {
     fn relationship(source: &str, event: &str, session: &str, at: u64) -> Self {
         Self::activity(source, event, Some(session), at).kind(
             r#"{"kind":"relationship","relationship_kind":"spawned","parent_session_id":"parent"}"#,
-            v2_kind::KIND_CODE_RELATIONSHIP,
+            crate::v2_kind::KIND_CODE_RELATIONSHIP,
             None,
         )
     }
@@ -179,7 +135,7 @@ impl SeedRow {
     fn diagnostic_gap(source: &str, event: &str, at: u64) -> Self {
         Self::activity(source, event, None, at).kind(
             r#"{"kind":"diagnostic","code":"possible_source_gap","severity":"warning"}"#,
-            v2_kind::KIND_CODE_DIAGNOSTIC,
+            crate::v2_kind::KIND_CODE_DIAGNOSTIC,
             None,
         )
     }
@@ -187,7 +143,7 @@ impl SeedRow {
     fn usage(source: &str, event: &str, session: Option<&str>, at: u64) -> Self {
         Self::activity(source, event, session, at).kind(
             r#"{"kind":"usage","input_tokens":1}"#,
-            v2_kind::KIND_CODE_USAGE,
+            crate::v2_kind::KIND_CODE_USAGE,
             None,
         )
     }
@@ -195,7 +151,7 @@ impl SeedRow {
     fn span_usage(source: &str, event: &str, session: Option<&str>, at: u64) -> Self {
         Self::activity(source, event, session, at).kind(
             r#"{"kind":"span_token_usage","input_tokens":1}"#,
-            v2_kind::KIND_CODE_SPAN_TOKEN_USAGE,
+            crate::v2_kind::KIND_CODE_SPAN_TOKEN_USAGE,
             None,
         )
     }
@@ -203,7 +159,7 @@ impl SeedRow {
     fn trace_span(source: &str, event: &str, session: Option<&str>, at: u64) -> Self {
         Self::activity(source, event, session, at).kind(
             r#"{"kind":"trace_span","trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
-            v2_kind::KIND_CODE_TRACE_SPAN,
+            crate::v2_kind::KIND_CODE_TRACE_SPAN,
             None,
         )
     }
@@ -211,7 +167,7 @@ impl SeedRow {
     fn trace_progress(source: &str, event: &str, session: Option<&str>, at: u64) -> Self {
         Self::activity(source, event, session, at).kind(
             r#"{"kind":"trace_progress","trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
-            v2_kind::KIND_CODE_TRACE_PROGRESS,
+            crate::v2_kind::KIND_CODE_TRACE_PROGRESS,
             None,
         )
     }
@@ -219,7 +175,7 @@ impl SeedRow {
     fn mcp_call(source: &str, event: &str, session: Option<&str>, at: u64) -> Self {
         Self::activity(source, event, session, at).kind(
             r#"{"kind":"mcp_call"}"#,
-            v2_kind::KIND_CODE_MCP_CALL,
+            crate::v2_kind::KIND_CODE_MCP_CALL,
             None,
         )
     }
@@ -227,7 +183,7 @@ impl SeedRow {
     fn metric_point(source: &str, event: &str, session: Option<&str>, at: u64) -> Self {
         Self::activity(source, event, session, at).kind(
             r#"{"kind":"metric_point","series":{"id":"series-1"}}"#,
-            v2_kind::KIND_CODE_METRIC_POINT,
+            crate::v2_kind::KIND_CODE_METRIC_POINT,
             None,
         )
     }
@@ -235,7 +191,7 @@ impl SeedRow {
     fn metric_descriptor(source: &str, event: &str, session: Option<&str>, at: u64) -> Self {
         Self::activity(source, event, session, at).kind(
             r#"{"kind":"metric_descriptor","series_id":"series-1","description":"fixture"}"#,
-            v2_kind::KIND_CODE_METRIC_DESCRIPTOR,
+            crate::v2_kind::KIND_CODE_METRIC_DESCRIPTOR,
             None,
         )
     }
@@ -245,14 +201,16 @@ fn seed_rows(connection: &Connection, source_order: &[&str], rows: &[SeedRow]) -
     let transaction = connection
         .unchecked_transaction()
         .expect("begin synthetic seed transaction");
-    let mut sources = BTreeMap::<String, v2_identity::SourceKey>::new();
+    let mut sources = BTreeMap::<String, crate::v2_identity::SourceKey>::new();
     for source in source_order {
-        let key = v2_identity::intern_source(&transaction, source).expect("intern ordered source");
+        let key =
+            crate::v2_identity::intern_source(&transaction, source).expect("intern ordered source");
         sources.insert((*source).to_owned(), key);
     }
     for row in rows {
         if !sources.contains_key(&row.source) {
-            let key = v2_identity::intern_source(&transaction, &row.source).expect("intern source");
+            let key = crate::v2_identity::intern_source(&transaction, &row.source)
+                .expect("intern source");
             sources.insert(row.source.clone(), key);
         }
     }
@@ -264,7 +222,7 @@ fn seed_rows(connection: &Connection, source_order: &[&str], rows: &[SeedRow]) -
         let key = (row.source.clone(), session.to_owned());
         sessions.entry(key).or_insert_with(|| {
             let source_key = *sources.get(&row.source).expect("source was interned");
-            v2_identity::intern_session(&transaction, source_key, session)
+            crate::v2_identity::intern_session(&transaction, source_key, session)
                 .expect("intern session")
                 .sql_value()
         });
@@ -434,7 +392,7 @@ fn v2_c06_ties() {
     }
     assert_eq!(rows.len(), 4096);
     let watermark = seed_rows(&connection, &order, &rows);
-    v2_indexes::install_indexes(&connection).expect("install compact indexes");
+    super::install_indexes(&connection).expect("install compact indexes");
 
     let keys: Vec<(String, i64)> = connection
         .prepare("SELECT source_id, source_key FROM agenturm_v2_source_keys")
@@ -566,9 +524,9 @@ fn v2_c06_ties() {
         Value::Integer(watermark),
         Value::Integer(65),
     ];
-    let tie_plan = explain_plan(&connection, v2_indexes::SOURCE_PAGE_SQL, &tie_params);
-    assert_indexed_plan(&tie_plan, v2_indexes::BY_SOURCE_TIME_INDEX_NAME);
-    let (tie_rows, tie_work) = run_work(&connection, v2_indexes::SOURCE_PAGE_SQL, &tie_params);
+    let tie_plan = explain_plan(&connection, super::SOURCE_PAGE_SQL, &tie_params);
+    assert_indexed_plan(&tie_plan, super::BY_SOURCE_TIME_INDEX_NAME);
+    let (tie_rows, tie_work) = run_work(&connection, super::SOURCE_PAGE_SQL, &tie_params);
     assert_eq!(tie_rows.len(), 65);
     assert_bounded_work(tie_work, 64, 20_000);
     println!("v2_c06_ties bounded-tie plan={tie_plan} work={tie_work:?}");
@@ -606,14 +564,14 @@ fn v2_c06_scope() {
                 row = row.revision(1);
             }
             if index % 11 == 0 {
-                row.kind_code = v2_kind::KIND_CODE_USAGE;
+                row.kind_code = crate::v2_kind::KIND_CODE_USAGE;
                 row.kind_json = r#"{"kind":"usage","input_tokens":1}"#.to_owned();
             }
             rows.push(row);
         }
     }
     let watermark = seed_rows(&connection, &sources, &rows);
-    v2_indexes::install_indexes(&connection).expect("install compact indexes");
+    super::install_indexes(&connection).expect("install compact indexes");
 
     let allowed: BTreeSet<ExtensionId> = ["fixture.scope-b", "fixture.scope-d", "fixture.scope-f"]
         .into_iter()
@@ -739,6 +697,226 @@ fn v2_c06_scope() {
     assert!(unknown.iter().all(|page| page.rows.is_empty()));
 }
 
+#[test]
+fn v2_c06_many_sources() {
+    let scratch = Scratch::new("many-sources");
+    let db = scratch.db("many");
+    let connection = open_compact_database(&db);
+    let source_count = 300usize;
+    let source_names: Vec<String> = (0..source_count)
+        .map(|index| format!("fixture.many-{index:04}"))
+        .collect();
+    let mut rows = Vec::new();
+    for source in &source_names {
+        for (event_index, timestamp) in [(0usize, 10_000u64), (1, 5_000), (2, 1_000)] {
+            rows.push(SeedRow::activity(
+                source,
+                &format!("many-event-{event_index}"),
+                Some("many-session"),
+                timestamp,
+            ));
+        }
+    }
+    // Allocate internal source keys in reverse external order as well.
+    let reverse_order: Vec<&str> = source_names.iter().rev().map(String::as_str).collect();
+    let watermark = seed_rows(&connection, &reverse_order, &rows);
+    super::install_indexes(&connection).expect("install compact indexes");
+    let snapshot_id = snapshot(watermark);
+
+    // Global page of 8 rows over 300 candidate sources: one head seek per
+    // candidate source and at most `limit` lazy successor seeks, never
+    // `sources * (limit + 1)` eager fetches.
+    let limit = 8usize;
+    let (first, first_work) =
+        query_time_page_with_work(&connection, watermark, None, None, None, None, limit)
+            .expect("query many-source first page");
+    assert_eq!(first.rows.len(), limit);
+    assert!(first.has_more);
+    let first_sources: Vec<&str> = first
+        .rows
+        .iter()
+        .map(|row| row.source_id.as_str())
+        .collect();
+    assert_eq!(
+        first_sources,
+        vec![
+            "fixture.many-0292",
+            "fixture.many-0293",
+            "fixture.many-0294",
+            "fixture.many-0295",
+            "fixture.many-0296",
+            "fixture.many-0297",
+            "fixture.many-0298",
+            "fixture.many-0299",
+        ]
+    );
+    assert_eq!(first_work.source_metadata_rows, source_count);
+    assert_eq!(first_work.source_lookups, 0);
+    assert!(first_work.source_pages <= source_count.div_ceil(SOURCE_METADATA_PAGE_ROWS) + 1);
+    assert_eq!(
+        first_work.source_pages,
+        source_count.div_ceil(SOURCE_METADATA_PAGE_ROWS)
+    );
+    assert_eq!(first_work.head_seeks, source_count);
+    assert!(first_work.next_seeks <= limit);
+    assert_eq!(first_work.next_seeks, limit);
+    assert!(
+        first_work.observation_rows_fetched <= source_count + limit,
+        "lazy merge fetched {} rows for S={source_count} L={limit}",
+        first_work.observation_rows_fetched
+    );
+    assert_eq!(
+        first_work.observation_rows_fetched,
+        first_work.head_seeks + first_work.next_seeks
+    );
+    assert!(first_work.observation_rows_fetched < source_count * (limit + 1));
+    assert!(first_work.peak_open_streams <= source_count);
+    assert_eq!(first_work.returned_rows, limit);
+    let dictionary_params = [Value::Integer(SOURCE_METADATA_PAGE_ROWS as i64)];
+    let (dictionary_rows, dictionary_work) = run_work(
+        &connection,
+        super::SOURCE_DICTIONARY_FIRST_PAGE_SQL,
+        &dictionary_params,
+    );
+    assert_eq!(dictionary_rows.len(), SOURCE_METADATA_PAGE_ROWS);
+    assert_eq!(dictionary_work.sort, 0);
+    assert!(
+        dictionary_work.fullscan_steps <= SOURCE_METADATA_PAGE_ROWS as i32 + 1,
+        "source dictionary page scan must be bounded by page size: {dictionary_work:?}"
+    );
+    println!(
+        "v2_c06_many_sources first-page sources={source_count} limit={limit} work={first_work:?} rows_fetched_bound={} eager_bound={} dictionary_work={dictionary_work:?}",
+        source_count + limit,
+        source_count * (limit + 1)
+    );
+
+    let cursor = first
+        .older_position(snapshot_id)
+        .expect("first page exposes cursor");
+    let (second, second_work) = query_time_page_with_work(
+        &connection,
+        watermark,
+        None,
+        None,
+        None,
+        Some(&cursor),
+        limit,
+    )
+    .expect("query many-source second page");
+    assert_eq!(second.rows.len(), limit);
+    assert!(second.has_more);
+    let second_sources: Vec<&str> = second
+        .rows
+        .iter()
+        .map(|row| row.source_id.as_str())
+        .collect();
+    assert_eq!(
+        second_sources,
+        vec![
+            "fixture.many-0284",
+            "fixture.many-0285",
+            "fixture.many-0286",
+            "fixture.many-0287",
+            "fixture.many-0288",
+            "fixture.many-0289",
+            "fixture.many-0290",
+            "fixture.many-0291",
+        ]
+    );
+    assert_eq!(second_work.source_metadata_rows, source_count);
+    assert_eq!(second_work.head_seeks, source_count);
+    assert!(second_work.next_seeks <= limit);
+    assert!(second_work.observation_rows_fetched <= source_count + limit);
+
+    // Authorized scope must use point lookups only for allowed sources and
+    // never inspect the other 295 source metadata rows.
+    let allowed_ids = [
+        "fixture.many-0001",
+        "fixture.many-0002",
+        "fixture.many-0100",
+        "fixture.many-0200",
+        "fixture.many-0299",
+    ];
+    let allowed: BTreeSet<ExtensionId> = allowed_ids
+        .into_iter()
+        .map(|source| ExtensionId::parse(source).unwrap())
+        .collect();
+    let allowed_limit = 4usize;
+    let (allowed_page, allowed_work) = query_time_page_with_work(
+        &connection,
+        watermark,
+        None,
+        None,
+        Some(&allowed),
+        None,
+        allowed_limit,
+    )
+    .expect("query many-source authorized subset");
+    assert_eq!(allowed_page.rows.len(), allowed_limit);
+    assert!(allowed_page.has_more);
+    let allowed_sources: Vec<&str> = allowed_page
+        .rows
+        .iter()
+        .map(|row| row.source_id.as_str())
+        .collect();
+    assert_eq!(
+        allowed_sources,
+        vec![
+            "fixture.many-0002",
+            "fixture.many-0100",
+            "fixture.many-0200",
+            "fixture.many-0299",
+        ]
+    );
+    assert!(allowed_page.rows.iter().all(|row| {
+        allowed
+            .iter()
+            .any(|source| source.as_str() == row.source_id)
+    }));
+    assert_eq!(allowed_work.source_pages, 0);
+    assert_eq!(allowed_work.source_lookups, allowed_ids.len());
+    assert_eq!(allowed_work.source_metadata_rows, allowed_ids.len());
+    assert_eq!(allowed_work.head_seeks, allowed_ids.len());
+    assert!(allowed_work.next_seeks <= allowed_limit);
+    assert!(
+        allowed_work.observation_rows_fetched <= allowed_ids.len() + allowed_limit,
+        "authorized lazy merge work={allowed_work:?}"
+    );
+    assert!(allowed_work.peak_open_streams <= allowed_ids.len());
+    println!("v2_c06_many_sources allowed-subset work={allowed_work:?}");
+
+    let empty_allowed = BTreeSet::new();
+    let (empty_page, empty_work) = query_time_page_with_work(
+        &connection,
+        watermark,
+        None,
+        None,
+        Some(&empty_allowed),
+        None,
+        limit,
+    )
+    .expect("query empty authorization scope");
+    assert!(empty_page.rows.is_empty());
+    assert_eq!(empty_work.source_lookups, 0);
+    assert_eq!(empty_work.source_metadata_rows, 0);
+    assert_eq!(empty_work.source_pages, 0);
+    assert_eq!(empty_work.head_seeks, 0);
+    assert_eq!(empty_work.observation_rows_fetched, 0);
+    let (denied_page, denied_work) = query_time_page_with_work(
+        &connection,
+        watermark,
+        Some("fixture.many-0003"),
+        None,
+        Some(&allowed),
+        None,
+        limit,
+    )
+    .expect("query unauthorized harness scope");
+    assert!(denied_page.rows.is_empty());
+    assert_eq!(denied_work.source_lookups, 0);
+    assert_eq!(denied_work.source_metadata_rows, 0);
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Work {
     fullscan_steps: i32,
@@ -825,6 +1003,201 @@ fn assert_bounded_work(work: Work, limit: usize, max_vm_steps: i32) {
         work.vm_steps < max_vm_steps,
         "query VM steps exceed bound: {work:?} bound={max_vm_steps}"
     );
+}
+
+fn assert_true_empty_table_plans(connection: &Connection, watermark: i64) {
+    let watermark_i = Value::Integer(watermark);
+    let limit_i = Value::Integer(64);
+    let source_i = Value::Integer(1);
+    let session_i = Value::Integer(1);
+    let trace_id = Value::Text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned());
+    let series_i = Value::Text("series-1".to_owned());
+    let cases: Vec<(&str, &str, Vec<Value>, usize)> = vec![
+        (
+            super::BY_TIME_INDEX_NAME,
+            super::LATEST_TIME_SQL,
+            vec![watermark_i.clone()],
+            0,
+        ),
+        (
+            "agenturm_v2_source_keys_by_value",
+            super::SOURCE_DICTIONARY_FIRST_PAGE_SQL,
+            vec![Value::Integer(super::SOURCE_METADATA_PAGE_ROWS as i64)],
+            0,
+        ),
+        (
+            "agenturm_v2_source_keys_by_value",
+            super::SOURCE_DICTIONARY_PAGE_SQL,
+            vec![Value::Blob(b"fixture.plan-z".to_vec()), limit_i.clone()],
+            0,
+        ),
+        (
+            super::BY_SOURCE_TIME_INDEX_NAME,
+            super::SOURCE_PAGE_SQL,
+            vec![source_i.clone(), watermark_i.clone(), limit_i.clone()],
+            0,
+        ),
+        (
+            super::BY_SOURCE_TIME_INDEX_NAME,
+            super::SOURCE_PAGE_CURSOR_SQL,
+            vec![
+                source_i.clone(),
+                watermark_i.clone(),
+                Value::Integer(2_000_000),
+                Value::Text("empty-event".to_owned()),
+                Value::Integer(0),
+                limit_i.clone(),
+            ],
+            0,
+        ),
+        (
+            super::BY_SOURCE_TIME_INDEX_NAME,
+            super::SOURCE_PAGE_BEFORE_TIME_SQL,
+            vec![
+                source_i.clone(),
+                watermark_i.clone(),
+                Value::Integer(2_000_000),
+                limit_i.clone(),
+            ],
+            0,
+        ),
+        (
+            super::BY_SOURCE_TIME_INDEX_NAME,
+            super::SOURCE_PAGE_THROUGH_TIME_SQL,
+            vec![
+                source_i.clone(),
+                watermark_i.clone(),
+                Value::Integer(2_000_000),
+                limit_i.clone(),
+            ],
+            0,
+        ),
+        (
+            super::BY_SESSION_INDEX_NAME,
+            super::SESSION_PAGE_SQL,
+            vec![session_i.clone(), watermark_i.clone(), limit_i.clone()],
+            0,
+        ),
+        (
+            super::BY_SESSION_INDEX_NAME,
+            super::SESSION_PAGE_CURSOR_SQL,
+            vec![
+                session_i.clone(),
+                watermark_i.clone(),
+                Value::Integer(2_000_000),
+                Value::Text("empty-event".to_owned()),
+                Value::Integer(0),
+                limit_i.clone(),
+            ],
+            0,
+        ),
+        (
+            super::BY_SESSION_INDEX_NAME,
+            super::SESSION_PAGE_BEFORE_TIME_SQL,
+            vec![
+                session_i.clone(),
+                watermark_i.clone(),
+                Value::Integer(2_000_000),
+                limit_i.clone(),
+            ],
+            0,
+        ),
+        (
+            super::BY_SESSION_INDEX_NAME,
+            super::SESSION_PAGE_THROUGH_TIME_SQL,
+            vec![
+                session_i.clone(),
+                watermark_i.clone(),
+                Value::Integer(2_000_000),
+                limit_i.clone(),
+            ],
+            0,
+        ),
+        (
+            super::SESSION_FACTS_INDEX_NAME,
+            super::SESSION_FACT_SQL,
+            vec![
+                session_i.clone(),
+                watermark_i.clone(),
+                Value::Integer(crate::v2_kind::KIND_CODE_LIFECYCLE),
+            ],
+            0,
+        ),
+        (
+            super::WORKER_LIFECYCLE_INDEX_NAME,
+            super::WORKER_LIFECYCLE_SQL,
+            vec![session_i.clone(), watermark_i.clone()],
+            0,
+        ),
+        (
+            super::SOURCE_GAP_INDEX_NAME,
+            super::SOURCE_GAP_SQL,
+            vec![source_i.clone(), watermark_i.clone()],
+            1,
+        ),
+        (
+            super::TRACE_INDEX_NAME,
+            super::TRACE_PAGE_SQL,
+            vec![source_i.clone(), watermark_i.clone(), limit_i.clone()],
+            0,
+        ),
+        (
+            super::MCP_INDEX_NAME,
+            super::MCP_PAGE_SQL,
+            vec![source_i.clone(), watermark_i.clone(), limit_i.clone()],
+            0,
+        ),
+        (
+            super::USAGE_INDEX_NAME,
+            super::USAGE_PAGE_SQL,
+            vec![
+                source_i.clone(),
+                watermark_i.clone(),
+                Value::Integer(0),
+                Value::Integer(3_000_000),
+                limit_i.clone(),
+            ],
+            0,
+        ),
+        (
+            super::METRIC_POINTS_INDEX_NAME,
+            super::METRIC_POINTS_SQL,
+            vec![
+                source_i.clone(),
+                series_i.clone(),
+                watermark_i.clone(),
+                limit_i.clone(),
+            ],
+            0,
+        ),
+        (
+            super::METRIC_DESCRIPTOR_INDEX_NAME,
+            super::METRIC_DESCRIPTOR_SQL,
+            vec![source_i.clone(), series_i.clone(), watermark_i.clone()],
+            0,
+        ),
+        (
+            super::TRACE_LOOKUP_INDEX_NAME,
+            super::TRACE_LOOKUP_SQL,
+            vec![source_i.clone(), trace_id],
+            0,
+        ),
+    ];
+    for (index_name, sql, params, expected_rows) in cases {
+        let plan = explain_plan(connection, sql, &params);
+        assert_indexed_plan(&plan, index_name);
+        let (rows, work) = run_work(connection, sql, &params);
+        assert_eq!(
+            rows.len(),
+            expected_rows,
+            "empty-table rows for {index_name}"
+        );
+        assert_bounded_work(work, 64, 1_000);
+        println!(
+            "v2_c06_plans empty-table {index_name} plan={plan} work={work:?} rows={}",
+            rows.len()
+        );
+    }
 }
 
 fn populated_plan_fixture(connection: &Connection) -> i64 {
@@ -943,7 +1316,7 @@ fn v2_c06_plans() {
     let db = scratch.db("plans");
     let connection = open_compact_database(&db);
     let watermark = populated_plan_fixture(&connection);
-    v2_indexes::install_indexes(&connection).expect("install compact indexes");
+    super::install_indexes(&connection).expect("install compact indexes");
     let keys: BTreeMap<String, i64> = connection
         .prepare("SELECT source_id, source_key FROM agenturm_v2_source_keys")
         .unwrap()
@@ -971,23 +1344,52 @@ fn v2_c06_plans() {
     let watermark_i = Value::Integer(watermark);
     let limit_i = Value::Integer(64);
 
-    // External source ordering uses the dictionary unique index rather than a
-    // temporary sort over source metadata.
-    let sources_plan = explain_plan(&connection, v2_indexes::SOURCES_ORDERED_SQL, &[]);
-    assert_indexed_plan(&sources_plan, "agenturm_v2_source_keys_by_value");
-    let (source_rows, source_work) = run_work(&connection, v2_indexes::SOURCES_ORDERED_SQL, &[]);
-    assert_eq!(source_rows.len(), 4);
-    assert_eq!(source_work.sort, 0);
-    assert!(source_work.fullscan_steps <= 5);
-    assert!(source_work.vm_steps < 1_000);
-    println!("v2_c06_plans sources plan={sources_plan} work={source_work:?}");
+    // External source ordering uses paged keyset reads over the dictionary
+    // unique index rather than a temporary sort or eager full dictionary load.
+    let dictionary_limit = Value::Integer(super::SOURCE_METADATA_PAGE_ROWS as i64);
+    let first_page_plan = explain_plan(
+        &connection,
+        super::SOURCE_DICTIONARY_FIRST_PAGE_SQL,
+        std::slice::from_ref(&dictionary_limit),
+    );
+    assert_indexed_plan(&first_page_plan, "agenturm_v2_source_keys_by_value");
+    let (first_page_rows, first_page_work) = run_work(
+        &connection,
+        super::SOURCE_DICTIONARY_FIRST_PAGE_SQL,
+        std::slice::from_ref(&dictionary_limit),
+    );
+    assert_eq!(first_page_rows.len(), 4);
+    assert_eq!(first_page_work.sort, 0);
+    assert!(first_page_work.fullscan_steps <= 5);
+    assert!(first_page_work.vm_steps < 1_000);
+    let dictionary_page_params = [
+        Value::Blob(b"fixture.plan-c".to_vec()),
+        dictionary_limit.clone(),
+    ];
+    let page_plan = explain_plan(
+        &connection,
+        super::SOURCE_DICTIONARY_PAGE_SQL,
+        &dictionary_page_params,
+    );
+    assert_indexed_plan(&page_plan, "agenturm_v2_source_keys_by_value");
+    let (page_rows, page_work) = run_work(
+        &connection,
+        super::SOURCE_DICTIONARY_PAGE_SQL,
+        &dictionary_page_params,
+    );
+    assert_eq!(page_rows.len(), 2);
+    assert_eq!(page_work.sort, 0);
+    assert!(page_work.fullscan_steps <= 3);
+    assert!(page_work.vm_steps < 1_000);
+    println!(
+        "v2_c06_plans source-dictionary first={first_page_plan} work={first_page_work:?} page={page_plan} work={page_work:?}"
+    );
 
     // Time boundary access path.
     let latest_params = std::slice::from_ref(&watermark_i);
-    let latest_plan = explain_plan(&connection, v2_indexes::LATEST_TIME_SQL, latest_params);
-    assert_indexed_plan(&latest_plan, v2_indexes::BY_TIME_INDEX_NAME);
-    let (latest_rows, latest_work) =
-        run_work(&connection, v2_indexes::LATEST_TIME_SQL, latest_params);
+    let latest_plan = explain_plan(&connection, super::LATEST_TIME_SQL, latest_params);
+    assert_indexed_plan(&latest_plan, super::BY_TIME_INDEX_NAME);
+    let (latest_rows, latest_work) = run_work(&connection, super::LATEST_TIME_SQL, latest_params);
     assert_eq!(latest_rows.len(), 1);
     assert_eq!(latest_rows[0][0], Value::Integer(2_100_014));
     assert_bounded_work(latest_work, 1, 500);
@@ -995,34 +1397,20 @@ fn v2_c06_plans() {
     let empty_time_scratch = Scratch::new("plans-empty-time");
     let empty_time_db = empty_time_scratch.db("empty-time");
     let empty_time_connection = open_compact_database(&empty_time_db);
-    v2_indexes::install_indexes(&empty_time_connection).expect("install empty time indexes");
-    let empty_time_params = [Value::Integer(watermark)];
-    let empty_time_plan = explain_plan(
-        &empty_time_connection,
-        v2_indexes::LATEST_TIME_SQL,
-        &empty_time_params,
-    );
-    assert_indexed_plan(&empty_time_plan, v2_indexes::BY_TIME_INDEX_NAME);
-    let (empty_time_rows, empty_time_work) = run_work(
-        &empty_time_connection,
-        v2_indexes::LATEST_TIME_SQL,
-        &empty_time_params,
-    );
-    assert!(empty_time_rows.is_empty());
-    assert_bounded_work(empty_time_work, 1, 500);
-    println!("v2_c06_plans empty-time plan={empty_time_plan} work={empty_time_work:?}");
+    super::install_indexes(&empty_time_connection).expect("install empty time indexes");
+    assert_true_empty_table_plans(&empty_time_connection, watermark);
 
     // Populated and empty source-time pages.
     for (index_name, sql, params, expected_rows) in [
         (
-            v2_indexes::BY_SOURCE_TIME_INDEX_NAME,
-            v2_indexes::SOURCE_PAGE_SQL,
+            super::BY_SOURCE_TIME_INDEX_NAME,
+            super::SOURCE_PAGE_SQL,
             vec![source_a_i.clone(), watermark_i.clone(), limit_i.clone()],
             64usize,
         ),
         (
-            v2_indexes::BY_SOURCE_TIME_INDEX_NAME,
-            v2_indexes::SOURCE_PAGE_CURSOR_SQL,
+            super::BY_SOURCE_TIME_INDEX_NAME,
+            super::SOURCE_PAGE_CURSOR_SQL,
             vec![
                 source_a_i.clone(),
                 watermark_i.clone(),
@@ -1034,11 +1422,55 @@ fn v2_c06_plans() {
             64usize,
         ),
         (
-            v2_indexes::BY_SOURCE_TIME_INDEX_NAME,
-            v2_indexes::SOURCE_PAGE_SQL,
+            super::BY_SOURCE_TIME_INDEX_NAME,
+            super::SOURCE_PAGE_SQL,
             vec![
                 Value::Integer(source_absent),
                 watermark_i.clone(),
+                limit_i.clone(),
+            ],
+            0usize,
+        ),
+        (
+            super::BY_SOURCE_TIME_INDEX_NAME,
+            super::SOURCE_PAGE_BEFORE_TIME_SQL,
+            vec![
+                source_a_i.clone(),
+                watermark_i.clone(),
+                Value::Integer(2_050_000),
+                limit_i.clone(),
+            ],
+            64usize,
+        ),
+        (
+            super::BY_SOURCE_TIME_INDEX_NAME,
+            super::SOURCE_PAGE_BEFORE_TIME_SQL,
+            vec![
+                Value::Integer(source_absent),
+                watermark_i.clone(),
+                Value::Integer(2_050_000),
+                limit_i.clone(),
+            ],
+            0usize,
+        ),
+        (
+            super::BY_SOURCE_TIME_INDEX_NAME,
+            super::SOURCE_PAGE_THROUGH_TIME_SQL,
+            vec![
+                source_a_i.clone(),
+                watermark_i.clone(),
+                Value::Integer(2_100_014),
+                limit_i.clone(),
+            ],
+            64usize,
+        ),
+        (
+            super::BY_SOURCE_TIME_INDEX_NAME,
+            super::SOURCE_PAGE_THROUGH_TIME_SQL,
+            vec![
+                Value::Integer(source_absent),
+                watermark_i.clone(),
+                Value::Integer(2_100_014),
                 limit_i.clone(),
             ],
             0usize,
@@ -1058,7 +1490,7 @@ fn v2_c06_plans() {
     // Populated and empty session-time pages.
     for (sql, params, expected) in [
         (
-            v2_indexes::SESSION_PAGE_SQL,
+            super::SESSION_PAGE_SQL,
             vec![
                 Value::Integer(session_key),
                 watermark_i.clone(),
@@ -1067,7 +1499,7 @@ fn v2_c06_plans() {
             64usize,
         ),
         (
-            v2_indexes::SESSION_PAGE_CURSOR_SQL,
+            super::SESSION_PAGE_CURSOR_SQL,
             vec![
                 Value::Integer(session_key),
                 watermark_i.clone(),
@@ -1079,7 +1511,7 @@ fn v2_c06_plans() {
             64usize,
         ),
         (
-            v2_indexes::SESSION_PAGE_SQL,
+            super::SESSION_PAGE_SQL,
             vec![
                 Value::Integer(session_key + 10_000),
                 watermark_i.clone(),
@@ -1087,9 +1519,49 @@ fn v2_c06_plans() {
             ],
             0usize,
         ),
+        (
+            super::SESSION_PAGE_BEFORE_TIME_SQL,
+            vec![
+                Value::Integer(session_key),
+                watermark_i.clone(),
+                Value::Integer(2_050_000),
+                limit_i.clone(),
+            ],
+            64usize,
+        ),
+        (
+            super::SESSION_PAGE_BEFORE_TIME_SQL,
+            vec![
+                Value::Integer(session_key + 10_000),
+                watermark_i.clone(),
+                Value::Integer(2_050_000),
+                limit_i.clone(),
+            ],
+            0usize,
+        ),
+        (
+            super::SESSION_PAGE_THROUGH_TIME_SQL,
+            vec![
+                Value::Integer(session_key),
+                watermark_i.clone(),
+                Value::Integer(2_100_014),
+                limit_i.clone(),
+            ],
+            64usize,
+        ),
+        (
+            super::SESSION_PAGE_THROUGH_TIME_SQL,
+            vec![
+                Value::Integer(session_key + 10_000),
+                watermark_i.clone(),
+                Value::Integer(2_100_014),
+                limit_i.clone(),
+            ],
+            0usize,
+        ),
     ] {
         let plan = explain_plan(&connection, sql, &params);
-        assert_indexed_plan(&plan, v2_indexes::BY_SESSION_INDEX_NAME);
+        assert_indexed_plan(&plan, super::BY_SESSION_INDEX_NAME);
         let (rows, work) = run_work(&connection, sql, &params);
         assert_eq!(rows.len(), expected);
         assert_bounded_work(work, 64, 20_000);
@@ -1101,17 +1573,17 @@ fn v2_c06_plans() {
 
     // Sparse session facts populated and empty.
     for (kind_code, expected_rows) in [
-        (v2_kind::KIND_CODE_LIFECYCLE, 2usize),
-        (v2_kind::KIND_CODE_RELATIONSHIP, 1),
+        (crate::v2_kind::KIND_CODE_LIFECYCLE, 2usize),
+        (crate::v2_kind::KIND_CODE_RELATIONSHIP, 1),
     ] {
         let params = vec![
             Value::Integer(session_key),
             watermark_i.clone(),
             Value::Integer(kind_code),
         ];
-        let plan = explain_plan(&connection, v2_indexes::SESSION_FACT_SQL, &params);
-        assert_indexed_plan(&plan, v2_indexes::SESSION_FACTS_INDEX_NAME);
-        let (rows, work) = run_work(&connection, v2_indexes::SESSION_FACT_SQL, &params);
+        let plan = explain_plan(&connection, super::SESSION_FACT_SQL, &params);
+        assert_indexed_plan(&plan, super::SESSION_FACTS_INDEX_NAME);
+        let (rows, work) = run_work(&connection, super::SESSION_FACT_SQL, &params);
         assert_eq!(rows.len(), expected_rows);
         assert_bounded_work(work, 2, 2_000);
         println!("v2_c06_plans facts plan={plan} work={work:?}");
@@ -1119,20 +1591,20 @@ fn v2_c06_plans() {
     let empty_facts = vec![
         Value::Integer(session_key + 10_000),
         watermark_i.clone(),
-        Value::Integer(v2_kind::KIND_CODE_LIFECYCLE),
+        Value::Integer(crate::v2_kind::KIND_CODE_LIFECYCLE),
     ];
-    let plan = explain_plan(&connection, v2_indexes::SESSION_FACT_SQL, &empty_facts);
-    assert_indexed_plan(&plan, v2_indexes::SESSION_FACTS_INDEX_NAME);
-    let (rows, work) = run_work(&connection, v2_indexes::SESSION_FACT_SQL, &empty_facts);
+    let plan = explain_plan(&connection, super::SESSION_FACT_SQL, &empty_facts);
+    assert_indexed_plan(&plan, super::SESSION_FACTS_INDEX_NAME);
+    let (rows, work) = run_work(&connection, super::SESSION_FACT_SQL, &empty_facts);
     assert!(rows.is_empty());
     assert_bounded_work(work, 2, 2_000);
 
     // Worker lifecycle populated and empty.
     for (session, expected_rows) in [(session_key, 1usize), (session_key + 10_000, 0)] {
         let params = vec![Value::Integer(session), watermark_i.clone()];
-        let plan = explain_plan(&connection, v2_indexes::WORKER_LIFECYCLE_SQL, &params);
-        assert_indexed_plan(&plan, v2_indexes::WORKER_LIFECYCLE_INDEX_NAME);
-        let (rows, work) = run_work(&connection, v2_indexes::WORKER_LIFECYCLE_SQL, &params);
+        let plan = explain_plan(&connection, super::WORKER_LIFECYCLE_SQL, &params);
+        assert_indexed_plan(&plan, super::WORKER_LIFECYCLE_INDEX_NAME);
+        let (rows, work) = run_work(&connection, super::WORKER_LIFECYCLE_SQL, &params);
         assert_eq!(rows.len(), expected_rows);
         assert_bounded_work(work, 1, 2_000);
         println!(
@@ -1145,9 +1617,9 @@ fn v2_c06_plans() {
     // always returns one row, zero when no gap record is visible.
     for (source, expected_value) in [(source_a, source_a), (source_b, source_b)] {
         let params = vec![Value::Integer(source), watermark_i.clone()];
-        let plan = explain_plan(&connection, v2_indexes::SOURCE_GAP_SQL, &params);
-        assert_indexed_plan(&plan, v2_indexes::SOURCE_GAP_INDEX_NAME);
-        let (rows, work) = run_work(&connection, v2_indexes::SOURCE_GAP_SQL, &params);
+        let plan = explain_plan(&connection, super::SOURCE_GAP_SQL, &params);
+        assert_indexed_plan(&plan, super::SOURCE_GAP_INDEX_NAME);
+        let (rows, work) = run_work(&connection, super::SOURCE_GAP_SQL, &params);
         assert_eq!(rows.len(), 1);
         let expected: i64 = if expected_value == source_a {
             watermark
@@ -1166,55 +1638,50 @@ fn v2_c06_plans() {
     // only, so every partial kind projection is empty there).
     for (index_name, sql, source, expected_rows) in [
         (
-            v2_indexes::TRACE_INDEX_NAME,
-            v2_indexes::TRACE_PAGE_SQL,
+            super::TRACE_INDEX_NAME,
+            super::TRACE_PAGE_SQL,
             source_a,
             3usize,
         ),
         (
-            v2_indexes::TRACE_INDEX_NAME,
-            v2_indexes::TRACE_PAGE_SQL,
+            super::TRACE_INDEX_NAME,
+            super::TRACE_PAGE_SQL,
             source_b,
             1usize,
         ),
         (
-            v2_indexes::TRACE_INDEX_NAME,
-            v2_indexes::TRACE_PAGE_SQL,
+            super::TRACE_INDEX_NAME,
+            super::TRACE_PAGE_SQL,
+            source_empty,
+            0usize,
+        ),
+        (super::MCP_INDEX_NAME, super::MCP_PAGE_SQL, source_a, 1usize),
+        (
+            super::MCP_INDEX_NAME,
+            super::MCP_PAGE_SQL,
             source_empty,
             0usize,
         ),
         (
-            v2_indexes::MCP_INDEX_NAME,
-            v2_indexes::MCP_PAGE_SQL,
-            source_a,
-            1usize,
-        ),
-        (
-            v2_indexes::MCP_INDEX_NAME,
-            v2_indexes::MCP_PAGE_SQL,
-            source_empty,
-            0usize,
-        ),
-        (
-            v2_indexes::USAGE_INDEX_NAME,
-            v2_indexes::USAGE_PAGE_SQL,
+            super::USAGE_INDEX_NAME,
+            super::USAGE_PAGE_SQL,
             source_a,
             2usize,
         ),
         (
-            v2_indexes::USAGE_INDEX_NAME,
-            v2_indexes::USAGE_PAGE_SQL,
+            super::USAGE_INDEX_NAME,
+            super::USAGE_PAGE_SQL,
             source_b,
             1usize,
         ),
         (
-            v2_indexes::USAGE_INDEX_NAME,
-            v2_indexes::USAGE_PAGE_SQL,
+            super::USAGE_INDEX_NAME,
+            super::USAGE_PAGE_SQL,
             source_empty,
             0usize,
         ),
     ] {
-        let params = if sql == v2_indexes::USAGE_PAGE_SQL {
+        let params = if sql == super::USAGE_PAGE_SQL {
             vec![
                 Value::Integer(source),
                 watermark_i.clone(),
@@ -1248,8 +1715,8 @@ fn v2_c06_plans() {
     let series_i = Value::Text("series-1".to_owned());
     for (index_name, sql, params, expected_rows) in [
         (
-            v2_indexes::METRIC_POINTS_INDEX_NAME,
-            v2_indexes::METRIC_POINTS_SQL,
+            super::METRIC_POINTS_INDEX_NAME,
+            super::METRIC_POINTS_SQL,
             vec![
                 Value::Integer(source_a),
                 series_i.clone(),
@@ -1259,8 +1726,8 @@ fn v2_c06_plans() {
             1usize,
         ),
         (
-            v2_indexes::METRIC_POINTS_INDEX_NAME,
-            v2_indexes::METRIC_POINTS_SQL,
+            super::METRIC_POINTS_INDEX_NAME,
+            super::METRIC_POINTS_SQL,
             vec![
                 Value::Integer(source_empty),
                 series_i.clone(),
@@ -1270,8 +1737,8 @@ fn v2_c06_plans() {
             0usize,
         ),
         (
-            v2_indexes::METRIC_DESCRIPTOR_INDEX_NAME,
-            v2_indexes::METRIC_DESCRIPTOR_SQL,
+            super::METRIC_DESCRIPTOR_INDEX_NAME,
+            super::METRIC_DESCRIPTOR_SQL,
             vec![
                 Value::Integer(source_a),
                 series_i.clone(),
@@ -1280,8 +1747,8 @@ fn v2_c06_plans() {
             1usize,
         ),
         (
-            v2_indexes::METRIC_DESCRIPTOR_INDEX_NAME,
-            v2_indexes::METRIC_DESCRIPTOR_SQL,
+            super::METRIC_DESCRIPTOR_INDEX_NAME,
+            super::METRIC_DESCRIPTOR_SQL,
             vec![
                 Value::Integer(source_empty),
                 series_i.clone(),
@@ -1290,8 +1757,8 @@ fn v2_c06_plans() {
             0usize,
         ),
         (
-            v2_indexes::TRACE_LOOKUP_INDEX_NAME,
-            v2_indexes::TRACE_LOOKUP_SQL,
+            super::TRACE_LOOKUP_INDEX_NAME,
+            super::TRACE_LOOKUP_SQL,
             vec![
                 Value::Integer(source_a),
                 Value::Text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
@@ -1299,8 +1766,8 @@ fn v2_c06_plans() {
             1usize,
         ),
         (
-            v2_indexes::TRACE_LOOKUP_INDEX_NAME,
-            v2_indexes::TRACE_LOOKUP_SQL,
+            super::TRACE_LOOKUP_INDEX_NAME,
+            super::TRACE_LOOKUP_SQL,
             vec![
                 Value::Integer(source_empty),
                 Value::Text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
@@ -1329,7 +1796,7 @@ fn v2_c06_plans() {
     let control_db = missing_control.db("plans");
     let control = open_compact_database(&control_db);
     let control_watermark = populated_plan_fixture(&control);
-    v2_indexes::install_indexes(&control).expect("install compact indexes");
+    super::install_indexes(&control).expect("install compact indexes");
     control
         .execute_batch("DROP INDEX agenturm_observations_by_source_time;")
         .expect("drop index for negative control");
@@ -1338,19 +1805,121 @@ fn v2_c06_plans() {
         Value::Integer(control_watermark),
         Value::Integer(64),
     ];
-    let degraded = explain_plan(&control, v2_indexes::SOURCE_PAGE_SQL, &params);
+    let degraded = explain_plan(&control, super::SOURCE_PAGE_SQL, &params);
     println!("v2_c06_plans negative-control degraded plan={degraded}");
     assert!(
-        !degraded.contains(v2_indexes::BY_SOURCE_TIME_INDEX_NAME)
-            || degraded.contains("TEMP B-TREE"),
+        !degraded.contains(super::BY_SOURCE_TIME_INDEX_NAME) || degraded.contains("TEMP B-TREE"),
         "dropping the required index must change or degrade the plan:\n{degraded}"
     );
-    let degraded_positive = degraded.contains(v2_indexes::BY_SOURCE_TIME_INDEX_NAME)
+    let degraded_positive = degraded.contains(super::BY_SOURCE_TIME_INDEX_NAME)
         && !degraded.contains("TEMP B-TREE")
         && !degraded.contains("SCAN o");
     assert!(
         !degraded_positive,
         "control must not satisfy positive plan assertion:\n{degraded}"
+    );
+}
+
+#[test]
+fn v2_c06_composition() {
+    let scratch = Scratch::new("composition");
+    let db = scratch.db("composition");
+    let connection = Connection::open(&db).expect("open composition database");
+    connection
+        .pragma_update(None, "journal_mode", "WAL")
+        .expect("enable WAL for composition fixture");
+    connection
+        .pragma_update(None, "foreign_keys", "ON")
+        .expect("enable foreign keys for composition fixture");
+    v2_admission::create_schema(&connection).expect("create real C05 compact schema");
+    v2_admission::validate_schema(&connection).expect("C05 schema validates before C06 install");
+    assert!(matches!(
+        super::validate_indexes(&connection),
+        Err(IndexError::MissingIndex(_))
+    ));
+
+    let sources = ["fixture.compose-b", "fixture.compose-a"];
+    let mut rows = Vec::new();
+    for (source_index, source) in sources.iter().enumerate() {
+        for index in 0..12usize {
+            rows.push(SeedRow::activity(
+                source,
+                &format!("compose-activity-{source_index}-{index:02}"),
+                Some(&format!("compose-session-{source_index}")),
+                5_000_000 + index as u64,
+            ));
+        }
+        rows.push(SeedRow::lifecycle(
+            source,
+            &format!("compose-life-{source_index}"),
+            &format!("compose-session-{source_index}"),
+            5_100_000 + source_index as u64,
+            None,
+            None,
+        ));
+        rows.push(SeedRow::diagnostic_gap(
+            source,
+            &format!("compose-gap-{source_index}"),
+            5_100_100 + source_index as u64,
+        ));
+    }
+    let watermark = seed_rows(&connection, &sources, &rows);
+    super::install_indexes(&connection).expect("install C06 indexes on real C05 schema");
+    super::validate_indexes(&connection).expect("C06 indexes validate on real schema");
+    v2_admission::validate_schema(&connection).expect("C05 schema validates with C06 indexes");
+    let before_pages = walk_pages(&connection, watermark, None, None, None, 7);
+    let before_rows = before_pages
+        .iter()
+        .rev()
+        .flat_map(|page| page.rows.iter().cloned())
+        .collect::<Vec<_>>();
+    assert_eq!(before_rows.len(), 28);
+
+    // Drift, interrupted partial install, resume and rebuild all remain valid
+    // against the real C05 schema composition.
+    connection
+        .execute_batch(
+            "DROP INDEX agenturm_session_facts_by_kind;
+             CREATE INDEX agenturm_session_facts_by_kind
+                 ON agenturm_observations (session_key);
+             DROP INDEX agenturm_observations_by_time;
+             DROP INDEX agenturm_usage_history_by_source_time;
+             DROP INDEX agenturm_source_gaps;
+             CREATE INDEX agenturm_source_gaps
+                 ON agenturm_observations (history_sequence);",
+        )
+        .expect("simulate interrupted and drifted composition");
+    assert!(matches!(
+        super::validate_indexes(&connection),
+        Err(IndexError::MissingIndex(_)) | Err(IndexError::DriftedIndex(_))
+    ));
+    let during_rows = walk_pages(&connection, watermark, None, None, None, 7)
+        .iter()
+        .rev()
+        .flat_map(|page| page.rows.iter().cloned())
+        .collect::<Vec<_>>();
+    assert_eq!(during_rows, before_rows);
+    super::install_indexes(&connection).expect("resume on real composition");
+    super::validate_indexes(&connection).expect("resumed indexes validate");
+    v2_admission::validate_schema(&connection).expect("C05 schema validates after resume");
+    let resumed_rows = walk_pages(&connection, watermark, None, None, None, 7)
+        .iter()
+        .rev()
+        .flat_map(|page| page.rows.iter().cloned())
+        .collect::<Vec<_>>();
+    assert_eq!(resumed_rows, before_rows);
+    super::rebuild_indexes(&connection).expect("rebuild on real composition");
+    super::validate_indexes(&connection).expect("rebuilt indexes validate");
+    v2_admission::validate_schema(&connection).expect("C05 schema validates after rebuild");
+    let rebuilt_rows = walk_pages(&connection, watermark, None, None, None, 7)
+        .iter()
+        .rev()
+        .flat_map(|page| page.rows.iter().cloned())
+        .collect::<Vec<_>>();
+    assert_eq!(rebuilt_rows, before_rows);
+    println!(
+        "v2_c06_composition C05->C06 schema validated, resumed and rebuilt with {} rows",
+        rebuilt_rows.len()
     );
 }
 
@@ -1373,8 +1942,9 @@ fn v2_c06_resume() {
     }
     rows.push(SeedRow::diagnostic_gap(sources[1], "resume-gap", 3_000_100));
     let watermark = seed_rows(&connection, &sources, &rows);
-    v2_indexes::install_indexes(&connection).expect("initial index installation");
-    v2_indexes::validate_indexes(&connection).expect("initial validation");
+    super::install_indexes(&connection).expect("initial index installation");
+    super::validate_indexes(&connection).expect("initial validation");
+    v2_admission::validate_schema(&connection).expect("C05 schema validates after C06 install");
     let before_pages = walk_pages(&connection, watermark, None, None, None, 17);
     let before_rows = before_pages
         .iter()
@@ -1405,7 +1975,7 @@ fn v2_c06_resume() {
         )
         .unwrap();
     assert!(matches!(
-        v2_indexes::validate_indexes(&connection),
+        super::validate_indexes(&connection),
         Err(IndexError::MissingIndex(_)) | Err(IndexError::DriftedIndex(_))
     ));
     // Reads remain correct and do not fail while the index set is incomplete.
@@ -1419,8 +1989,9 @@ fn v2_c06_resume() {
 
     // One atomic resume repairs missing and drifted definitions from existing
     // rows without touching row data.
-    v2_indexes::install_indexes(&connection).expect("resume index installation");
-    v2_indexes::validate_indexes(&connection).expect("validated after resume");
+    super::install_indexes(&connection).expect("resume index installation");
+    super::validate_indexes(&connection).expect("validated after resume");
+    v2_admission::validate_schema(&connection).expect("C05 schema validates after resume");
     let after_pages = walk_pages(&connection, watermark, None, None, None, 17);
     let after_rows = after_pages
         .iter()
@@ -1461,7 +2032,7 @@ fn v2_c06_resume() {
     let schema_version_after_resume: i64 = connection
         .pragma_query_value(None, "schema_version", |row| row.get(0))
         .unwrap();
-    v2_indexes::install_indexes(&connection).expect("idempotent second install");
+    super::install_indexes(&connection).expect("idempotent second install");
     let schema_version_after_idempotent: i64 = connection
         .pragma_query_value(None, "schema_version", |row| row.get(0))
         .unwrap();
@@ -1486,7 +2057,7 @@ fn v2_c06_resume() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert!(v2_indexes::install_indexes(&connection).is_err());
+    assert!(super::install_indexes(&connection).is_err());
     let after_failed_resume: Vec<(String, String)> = connection
         .prepare("SELECT type, name FROM sqlite_schema WHERE type='index' AND name IN ('agenturm_observations_by_time', 'agenturm_observations_by_source_time', 'agenturm_session_facts_by_kind', 'agenturm_usage_history_by_source_time') ORDER BY name")
         .unwrap()
@@ -1506,12 +2077,13 @@ fn v2_c06_resume() {
     connection
         .execute_batch("DROP TABLE agenturm_usage_history_by_source_time;")
         .unwrap();
-    v2_indexes::install_indexes(&connection).expect("resume after conflict cleanup");
-    v2_indexes::validate_indexes(&connection).expect("validated after conflict resume");
+    super::install_indexes(&connection).expect("resume after conflict cleanup");
+    super::validate_indexes(&connection).expect("validated after conflict resume");
 
     // Rebuild is atomic/idempotent too and preserves exact rows.
-    v2_indexes::rebuild_indexes(&connection).expect("atomic rebuild");
-    v2_indexes::validate_indexes(&connection).expect("validated after rebuild");
+    super::rebuild_indexes(&connection).expect("atomic rebuild");
+    super::validate_indexes(&connection).expect("validated after rebuild");
+    v2_admission::validate_schema(&connection).expect("C05 schema validates after rebuild");
     let rebuilt_rows = walk_pages(&connection, watermark, None, None, None, 17)
         .iter()
         .rev()
@@ -1527,7 +2099,7 @@ fn v2_c06_resume() {
     writer
         .execute_batch("BEGIN IMMEDIATE; DROP INDEX agenturm_mcp_observations_by_source_time;")
         .expect("begin uncommitted index transaction");
-    v2_indexes::install_indexes(&writer).expect("install inside caller transaction");
+    super::install_indexes(&writer).expect("install inside caller transaction");
     let reader_count: i64 = reader
         .query_row("SELECT COUNT(*) FROM agenturm_observations", [], |row| {
             row.get(0)
@@ -1539,7 +2111,8 @@ fn v2_c06_resume() {
     writer
         .execute_batch("ROLLBACK;")
         .expect("rollback uncommitted index transaction");
-    v2_indexes::validate_indexes(&connection).expect("indexes intact after rollback");
+    super::validate_indexes(&connection).expect("indexes intact after rollback");
+    v2_admission::validate_schema(&connection).expect("C05 schema validates after rollback");
 }
 
 fn seed_measurement_rows(connection: &Connection) -> i64 {
@@ -1570,51 +2143,55 @@ fn seed_measurement_rows(connection: &Connection) -> i64 {
             if index % 17 == 0 {
                 row = row.kind(
                     r#"{"kind":"lifecycle","state":"running","reason_code":null}"#,
-                    v2_kind::KIND_CODE_LIFECYCLE,
-                    Some(v2_kind::STATE_CODE_RUNNING),
+                    crate::v2_kind::KIND_CODE_LIFECYCLE,
+                    Some(crate::v2_kind::STATE_CODE_RUNNING),
                 );
             } else if index % 23 == 0 {
                 row = row.kind(
                     r#"{"kind":"relationship","relationship_kind":"spawned","parent_session_id":"parent"}"#,
-                    v2_kind::KIND_CODE_RELATIONSHIP,
+                    crate::v2_kind::KIND_CODE_RELATIONSHIP,
                     None,
                 );
             } else if index % 29 == 0 {
                 row = row.kind(
                     r#"{"kind":"usage","input_tokens":1}"#,
-                    v2_kind::KIND_CODE_USAGE,
+                    crate::v2_kind::KIND_CODE_USAGE,
                     None,
                 );
             } else if index % 31 == 0 {
                 row = row.kind(
                     r#"{"kind":"span_token_usage","input_tokens":1}"#,
-                    v2_kind::KIND_CODE_SPAN_TOKEN_USAGE,
+                    crate::v2_kind::KIND_CODE_SPAN_TOKEN_USAGE,
                     None,
                 );
             } else if index % 37 == 0 {
                 row = row.kind(
                     r#"{"kind":"trace_span"}"#,
-                    v2_kind::KIND_CODE_TRACE_SPAN,
+                    crate::v2_kind::KIND_CODE_TRACE_SPAN,
                     None,
                 );
             } else if index % 41 == 0 {
                 row = row.kind(
                     r#"{"kind":"trace_progress"}"#,
-                    v2_kind::KIND_CODE_TRACE_PROGRESS,
+                    crate::v2_kind::KIND_CODE_TRACE_PROGRESS,
                     None,
                 );
             } else if index % 43 == 0 {
-                row = row.kind(r#"{"kind":"mcp_call"}"#, v2_kind::KIND_CODE_MCP_CALL, None);
+                row = row.kind(
+                    r#"{"kind":"mcp_call"}"#,
+                    crate::v2_kind::KIND_CODE_MCP_CALL,
+                    None,
+                );
             } else if index % 47 == 0 {
                 row = row.kind(
                     r#"{"kind":"metric_descriptor","series_id":"series-1","description":"fixture"}"#,
-                    v2_kind::KIND_CODE_METRIC_DESCRIPTOR,
+                    crate::v2_kind::KIND_CODE_METRIC_DESCRIPTOR,
                     None,
                 );
             } else if index % 53 == 0 {
                 row = row.kind(
                     r#"{"kind":"metric_point","series":{"id":"series-1"}}"#,
-                    v2_kind::KIND_CODE_METRIC_POINT,
+                    crate::v2_kind::KIND_CODE_METRIC_POINT,
                     None,
                 );
             }
@@ -1641,7 +2218,7 @@ fn write_wide_baseline(db: &Path, rows: &[SeedRow], source_order: &[&str]) {
     // Use the public Store schema creation (wide V1 tables/indexes), then
     // insert equivalent synthetic rows directly into the wide observation
     // table so index sizes compare the same logical dataset.
-    let store = agenturm_store::Store::open(db).expect("create baseline wide store");
+    let store = crate::Store::open(db).expect("create baseline wide store");
     drop(store);
     let connection = Connection::open(db).expect("open baseline wide database");
     connection
@@ -1723,8 +2300,8 @@ fn v2_c06_sizes() {
     ];
     let watermark = seed_measurement_rows(&compact);
     assert_eq!(watermark, 1);
-    v2_indexes::install_indexes(&compact).expect("install compact indexes for measurement");
-    v2_indexes::validate_indexes(&compact).expect("validate compact indexes");
+    super::install_indexes(&compact).expect("install compact indexes for measurement");
+    super::validate_indexes(&compact).expect("validate compact indexes");
 
     // Recover the same logical rows from the compact fixture for the wide
     // baseline without using any provider fixture or operator data.
@@ -1765,9 +2342,9 @@ fn v2_c06_sizes() {
     let wide = Connection::open(&wide_path).expect("open wide baseline measurement reader");
 
     let compact_measurement =
-        v2_indexes::measure_index_storage(&compact).expect("measure compact indexes");
+        super::measure_index_storage(&compact).expect("measure compact indexes");
     let wide_measurement =
-        v2_indexes::measure_observation_storage(&wide).expect("measure wide baseline indexes");
+        super::measure_observation_storage(&wide).expect("measure wide baseline indexes");
     println!(
         "v2_c06_sizes compact page_size={} page_count={} free_pages={} table={} B secondary_indexes={} B all_indexes={} B dbstat_total={} B",
         compact_measurement.page_size,
@@ -1811,7 +2388,7 @@ fn v2_c06_sizes() {
             <= compact_measurement.dbstat_total_bytes
     );
     let mut direct_total = 0i64;
-    for name in v2_indexes::INDEX_NAMES {
+    for name in super::INDEX_NAMES {
         let bytes = compact_measurement
             .index_bytes
             .get(*name)
@@ -1851,7 +2428,7 @@ fn v2_c06_sizes() {
             "CREATE INDEX c06_wide_control ON agenturm_observations(observed_at_unix_ns, kind_json, event_id);",
         )
         .unwrap();
-    let widened = v2_indexes::measure_observation_storage(&compact).unwrap();
+    let widened = super::measure_observation_storage(&compact).unwrap();
     let control_bytes = *widened
         .index_bytes
         .get("c06_wide_control")
@@ -1870,18 +2447,18 @@ fn v2_c06_sizes() {
         )
         .unwrap();
     assert!(matches!(
-        v2_indexes::validate_indexes(&compact),
+        super::validate_indexes(&compact),
         Err(IndexError::DriftedIndex("agenturm_source_gaps"))
     ));
     assert!(matches!(
-        v2_indexes::measure_index_storage(&compact),
+        super::measure_index_storage(&compact),
         Err(IndexError::DriftedIndex("agenturm_source_gaps"))
     ));
     compact
         .execute_batch("DROP INDEX agenturm_source_gaps;")
         .unwrap();
     assert!(matches!(
-        v2_indexes::validate_indexes(&compact),
+        super::validate_indexes(&compact),
         Err(IndexError::MissingIndex("agenturm_source_gaps"))
     ));
 
@@ -1889,8 +2466,8 @@ fn v2_c06_sizes() {
     // populated fixture, and no row content is required for accounting.
     let empty_path = scratch.db("empty");
     let empty = open_compact_database(&empty_path);
-    v2_indexes::install_indexes(&empty).expect("install empty indexes");
-    let empty_measurement = v2_indexes::measure_index_storage(&empty).unwrap();
+    super::install_indexes(&empty).expect("install empty indexes");
+    let empty_measurement = super::measure_index_storage(&empty).unwrap();
     println!(
         "v2_c06_sizes empty page_count={} table={} B secondary_indexes={} B all_indexes={} B dbstat_total={} B",
         empty_measurement.page_count,
@@ -1901,7 +2478,7 @@ fn v2_c06_sizes() {
     );
     assert!(empty_measurement.secondary_index_bytes < compact_measurement.secondary_index_bytes);
     assert!(empty_measurement.observation_table_bytes <= empty_measurement.page_size);
-    for name in v2_indexes::INDEX_NAMES {
+    for name in super::INDEX_NAMES {
         assert!(
             empty_measurement.index_bytes.contains_key(*name),
             "empty fixture still identifies {name}"
