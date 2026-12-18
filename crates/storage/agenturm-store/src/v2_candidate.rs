@@ -5,9 +5,11 @@
 //! auxiliary projections, and C02 history identity with the C07 history, C08
 //! roster, and C09 usage readers. It is not a `Store`, cannot be opened from a
 //! caller-provided path, and has no route to production `Store` dispatch.
-//! Construction uses a fresh in-memory SQLite database and returns the handle
-//! only after every schema/version contract validates. A failed initialization
-//! drops the private connection; no partial candidate is published.
+//! The normal composition fixture uses a fresh in-memory SQLite database. The
+//! ignored disk qualifier can instead reserve a new synthetic file and returns
+//! the handle only after every schema/version contract validates. A failed
+//! initialization drops the private connection; no partial candidate is
+//! published.
 //!
 //! The candidate deliberately leaves SQLite `user_version` at zero and stores
 //! its own format/version marker in the synthetic database. It does not label
@@ -30,6 +32,8 @@ use agenturm_kernel::retained_history::{UsageHistoryPage, UsageHistoryQuery};
 use agenturm_kernel::{ExtensionId, ObservationPage, ObservationQuery};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::fmt::{self, Display, Formatter};
+use std::fs::{self, OpenOptions};
+use std::path::Path;
 
 /// This version is separate from the production SQLite `user_version`.
 pub(crate) const SYNTHETIC_CANDIDATE_SCHEMA_VERSION: i64 = 1;
@@ -110,6 +114,38 @@ impl SyntheticCandidateFixture {
         let connection = Connection::open_in_memory()
             .map_err(|error| initialization_error("open synthetic database", error))?;
 
+        Self::initialize_connection(connection, fail_after, false)
+    }
+
+    /// Opens only a newly reserved file. The disk qualification runner passes a
+    /// path inside its newly-created synthetic output directory; an existing
+    /// file, symlink, database, or operator archive is refused by `create_new`.
+    pub(crate) fn create_new_disk(path: &Path) -> std::result::Result<Self, CandidateError> {
+        reject_existing_database_sidecars(path)?;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|error| initialization_error("reserve new compact database", error))?;
+
+        let initialized = match Connection::open(path) {
+            Ok(connection) => Self::initialize_connection(connection, None, true),
+            Err(error) => Err(initialization_error("open new compact database", error)),
+        };
+        if initialized.is_err() {
+            remove_owned_database_files(path);
+        }
+        initialized
+    }
+
+    fn initialize_connection(
+        connection: Connection,
+        fail_after: Option<InitializationStage>,
+        disk_backed: bool,
+    ) -> std::result::Result<Self, CandidateError> {
+        if disk_backed {
+            configure_retention_neutral_journal(&connection)?;
+        }
         connection
             .pragma_update(None, "foreign_keys", "ON")
             .map_err(|error| initialization_error("configure synthetic database", error))?;
@@ -220,6 +256,73 @@ fn initialization_error(stage: &'static str, error: impl Display) -> CandidateEr
         stage,
         detail: error.to_string(),
     }
+}
+
+/// Matches the writable V1 Store's WAL durability settings and disables
+/// automatic checkpoints on both connections so the actual WAL remains
+/// available for the sealed profiler snapshot.
+pub(crate) fn configure_retention_neutral_journal(
+    connection: &Connection,
+) -> std::result::Result<(), CandidateError> {
+    connection
+        .pragma_update(None, "journal_mode", "WAL")
+        .map_err(|error| initialization_error("configure WAL journal", error))?;
+    let journal_mode: String = connection
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(|error| initialization_error("read WAL journal mode", error))?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(CandidateError::Initialization {
+            stage: "configure WAL journal",
+            detail: format!("SQLite selected journal mode {journal_mode:?}, expected WAL"),
+        });
+    }
+    for (name, value, stage) in [
+        ("synchronous", "FULL", "configure full synchronization"),
+        ("foreign_keys", "ON", "configure foreign keys"),
+        ("secure_delete", "ON", "configure secure deletion"),
+        ("wal_autocheckpoint", "0", "preserve WAL frames"),
+    ] {
+        connection
+            .pragma_update(None, name, value)
+            .map_err(|error| initialization_error(stage, error))?;
+    }
+    Ok(())
+}
+
+fn remove_owned_database_files(path: &Path) {
+    let mut owned = vec![path.to_owned()];
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        owned.push(sidecar.into());
+    }
+    for file in owned {
+        let _ = fs::remove_file(file);
+    }
+}
+
+fn reject_existing_database_sidecars(path: &Path) -> std::result::Result<(), CandidateError> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let sidecar: std::path::PathBuf = sidecar.into();
+        match fs::symlink_metadata(&sidecar) {
+            Ok(_) => {
+                return Err(CandidateError::Initialization {
+                    stage: "reserve new compact database",
+                    detail: format!("refusing existing SQLite sidecar {}", sidecar.display()),
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(initialization_error(
+                    "inspect compact database sidecar",
+                    error,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn fail_after_if_requested(
@@ -341,3 +444,7 @@ fn validate_candidate_shape(connection: &Connection) -> std::result::Result<(), 
 #[cfg(test)]
 #[path = "v2_c10_tests.rs"]
 mod c10_tests;
+
+#[cfg(test)]
+#[path = "v2_c10_disk.rs"]
+mod c10_disk;
