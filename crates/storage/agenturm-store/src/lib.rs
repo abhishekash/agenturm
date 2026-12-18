@@ -54,6 +54,7 @@ mod v2_identity;
 pub(crate) mod v2_indexes;
 pub mod v2_kind;
 pub mod v2_migration;
+pub(crate) mod v2_projections;
 pub mod v2_receipts;
 pub(crate) mod v2_roster;
 mod workspace_ledger;
