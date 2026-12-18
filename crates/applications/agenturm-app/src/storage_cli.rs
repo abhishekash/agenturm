@@ -1,8 +1,9 @@
-//! Read-only storage status and cleanup-preview command handling and rendering.
+//! Storage status, cleanup-preview and offline compaction command handling and rendering.
 
 use agenturm_store::cleanup_preview::{
     CleanupPreviewReport, CleanupPreviewStatus, ProtectionState, inspect_cleanup_preview,
 };
+use agenturm_store::physical_compaction::{CompactionReport, CompactionStatus, compact_database};
 use agenturm_store::storage_status::{
     AgeLimitStatus, ByteLimitStatus, FileSnapshot, ProfileState, StorageStatusKind,
     StorageStatusReport, inspect_storage_status,
@@ -10,7 +11,7 @@ use agenturm_store::storage_status::{
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: agenturm storage status [--db <path>] [--json]\n       agenturm storage cleanup --dry-run [--db <path>] [--json]";
+const USAGE: &str = "usage: agenturm storage status [--db <path>] [--json]\n       agenturm storage cleanup --dry-run [--db <path>] [--json]\n       agenturm storage compact [--dry-run] [--db <path>] [--json]";
 
 /// Options for `agenturm storage`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,6 +19,7 @@ pub struct StorageOptions {
     pub db: Option<PathBuf>,
     pub json: bool,
     pub cleanup: bool,
+    pub compact: bool,
     pub dry_run: bool,
 }
 
@@ -32,9 +34,10 @@ pub(super) fn parse(args: &[String]) -> Result<StorageOptions, String> {
     let [verb, flags @ ..] = args else {
         return Err(USAGE.into());
     };
-    let cleanup = match verb.as_str() {
-        "status" => false,
-        "cleanup" => true,
+    let (cleanup, compact) = match verb.as_str() {
+        "status" => (false, false),
+        "cleanup" => (true, false),
+        "compact" => (false, true),
         _ => return Err(USAGE.into()),
     };
     let mut db = None;
@@ -55,7 +58,7 @@ pub(super) fn parse(args: &[String]) -> Result<StorageOptions, String> {
                 db = Some(PathBuf::from(value));
                 index += 2;
             }
-            "--dry-run" if cleanup && !dry_run => {
+            "--dry-run" if (cleanup || compact) && !dry_run => {
                 dry_run = true;
                 index += 1;
             }
@@ -75,6 +78,7 @@ pub(super) fn parse(args: &[String]) -> Result<StorageOptions, String> {
         db,
         json,
         cleanup,
+        compact,
         dry_run,
     })
 }
@@ -96,6 +100,24 @@ pub fn execute_storage(options: &StorageOptions) -> Result<StorageCommandOutput,
         Some(db) => db.clone(),
         None => default_db_path()?,
     };
+    if options.compact {
+        let report = compact_database(&db, options.dry_run);
+        let output = if options.json {
+            serde_json::to_string_pretty(&report)
+                .map(|mut text| {
+                    text.push('\n');
+                    text
+                })
+                .map_err(|_| "cannot encode storage compaction report".to_owned())?
+        } else {
+            render_compaction_human(&report)
+        };
+        let exit_code = match report.status {
+            CompactionStatus::Ok => 0,
+            CompactionStatus::Missing | CompactionStatus::Error => 2,
+        };
+        return Ok(StorageCommandOutput { output, exit_code });
+    }
     if options.cleanup {
         if !options.dry_run {
             return Err("cleanup requires --dry-run".to_owned());
@@ -363,6 +385,120 @@ fn render_cleanup_human(report: &CleanupPreviewReport) -> String {
     );
     let _ = writeln!(output, "  {}", report.replay_overhead.note);
     output
+}
+
+fn render_compaction_human(report: &CompactionReport) -> String {
+    let mut output = String::new();
+    let _ = writeln!(
+        output,
+        "Agenturm storage compact: {}",
+        compaction_status_label(report.status)
+    );
+    if let Some(reason) = &report.reason {
+        let _ = writeln!(output, "Reason: {reason}");
+    }
+    let _ = writeln!(
+        output,
+        "Dry run: {} · supported local mode: {}",
+        report.dry_run, report.supported_local_mode
+    );
+    let _ = writeln!(
+        output,
+        "Active exclusion verified: {}",
+        option_value(report.active_exclusion_verified)
+    );
+    let _ = writeln!(
+        output,
+        "Owner-only permissions: {}",
+        option_value(report.owner_only_permissions)
+    );
+    let _ = writeln!(
+        output,
+        "Free space: required={} · available={} · sufficient={}{}",
+        option_value(
+            report
+                .free_space
+                .required_bytes
+                .map(|bytes| format!("{bytes} bytes"))
+        ),
+        option_value(
+            report
+                .free_space
+                .available_bytes
+                .map(|bytes| format!("{bytes} bytes"))
+        ),
+        option_value(report.free_space.sufficient),
+        report
+            .free_space
+            .reason
+            .as_deref()
+            .map_or_else(String::new, |reason| format!(" · {reason}"))
+    );
+    if let Some(before) = &report.before {
+        let _ = writeln!(
+            output,
+            "Before: main={} bytes · wal={} · shm={} · journal={} · other sidecars={} · total={} bytes",
+            before.main_bytes,
+            before.wal_bytes,
+            before.shm_bytes,
+            before.journal_bytes,
+            before.other_sidecar_bytes,
+            before.total_bytes
+        );
+    }
+    if let Some(after) = &report.after {
+        let label = if report.after_projected {
+            "After (projected)"
+        } else {
+            "After"
+        };
+        let _ = writeln!(
+            output,
+            "{label}: main={} bytes · wal={} · shm={} · journal={} · other sidecars={} · total={} bytes",
+            after.main_bytes,
+            after.wal_bytes,
+            after.shm_bytes,
+            after.journal_bytes,
+            after.other_sidecar_bytes,
+            after.total_bytes
+        );
+    }
+    if let Some(note) = report.projection_note {
+        let _ = writeln!(output, "Projection: {note}");
+    }
+    if let Some(reclaimed) = report.reclaimed_bytes {
+        let _ = writeln!(output, "Reclaimed: {reclaimed} bytes");
+    }
+    if let Some(pages) = &report.pages_before {
+        let _ = writeln!(
+            output,
+            "Pages before: page_size={} · page_count={} · free_pages={} · used_pages={}",
+            pages.page_size, pages.page_count, pages.free_pages, pages.used_pages
+        );
+    }
+    if let Some(pages) = &report.pages_after {
+        let _ = writeln!(
+            output,
+            "Pages after: page_size={} · page_count={} · free_pages={} · used_pages={}",
+            pages.page_size, pages.page_count, pages.free_pages, pages.used_pages
+        );
+    }
+    let _ = writeln!(
+        output,
+        "Integrity verified: {} · logical equivalence verified: {}",
+        option_value(report.integrity_verified),
+        option_value(report.logical_equivalence_verified)
+    );
+    let _ = writeln!(output, "Note: {}", report.note);
+    output
+}
+
+fn compaction_status_label(status: CompactionStatus) -> &'static str {
+    match status {
+        CompactionStatus::Ok => "ok",
+        CompactionStatus::Missing => "missing",
+        CompactionStatus::Error => "error",
+    }
 }
 
 fn cleanup_status_label(status: CleanupPreviewStatus) -> &'static str {
