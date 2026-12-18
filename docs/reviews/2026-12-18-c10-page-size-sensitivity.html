@@ -70,7 +70,7 @@
   <div class="callout"><strong>Diagnostic only—not qualification.</strong> The 50% allocated-storage gate remains unmet at every tested size. Standard also retains its C09 scan-limit blocker. No latency or throughput data was collected.</div>
 
   <h2>Matched full-fixture results</h2>
-  <p>Each pair used the canonical A01 producer (seed 35035; 20,000 observations per profile), WAL/FULL, autocheckpoint disabled, neutral initial retention, and no retention actions. V1 and compact were both set to the selected page size before schema initialization; the actual values were checked equal before admission. Allocated bytes cover sealed DB + WAL + SHM. WAL frames use <code>(WAL logical bytes - 32) / (page size + 24)</code>.</p>
+  <p>Each pair used the canonical A01 producer (seed 35035; 20,000 observations per profile), unchanged producer batch/commit order, and compact <code>producer-batch</code> admission order (the default; session-index locality was not used), WAL/FULL, autocheckpoint disabled, and neutral initial retention. V1 and compact were both set to the selected page size before schema initialization; actual values were checked equal before admission. The page-size runs predate #620’s selectable order field, so their profile JSON is annotated with <code>candidate_admission_order: producer-batch</code> from the runner path; no measured values were changed. Allocated bytes cover sealed DB + WAL + SHM. WAL frames use <code>(WAL logical bytes - 32) / (page size + 24)</code>.</p>
   <div class="table-wrap">
     <table>
       <thead><tr><th>Profile</th><th>Page size</th><th>V1 allocated</th><th>Compact allocated</th><th>V1 WAL frames</th><th>Compact WAL frames</th><th>Compact savings vs V1</th></tr></thead>
@@ -93,19 +93,22 @@
     <li><strong>C09:</strong> outcomes were identical across sizes. Standard matched but was incomplete because both engines were scan-limited. Tool-heavy matched and completed at all three sizes.</li>
     <li>Every run is marked diagnostic-only. The 50% allocated storage gate remains unmet; Standard also has the C09 scan-limit blocker.</li>
   </ul>
-  <p>The same ignored C10 test endpoint, producer, batch/commit order, C07/C08/C09 read paths, retention behavior, and checkpoint measurement point were used. Only a test-only page-size setting was added before schema/WAL initialization to fresh V1 and compact databases. No user database was opened.</p>
+  <p>The same ignored C10 test endpoint, producer, producer-batch admission order, C07/C08/C09 read paths, retention behavior, and checkpoint measurement point were used. Only a test-only page-size setting was added before schema/WAL initialization to fresh V1 and compact databases. No user database was opened.</p>
 
   <h2>Reproduction</h2>
   <p>Use a distinct new output directory outside HOME for every size:</p>
   <pre><code>AGENTURM_C10_PAGE_SIZE_BYTES=2048 \
+AGENTURM_C10_ADMISSION_ORDER=producer-batch \
 AGENTURM_C10_OUTPUT_DIR=/absolute/new/page-size-2048 \
   cargo test -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture
 
 AGENTURM_C10_PAGE_SIZE_BYTES=1024 \
+AGENTURM_C10_ADMISSION_ORDER=producer-batch \
 AGENTURM_C10_OUTPUT_DIR=/absolute/new/page-size-1024 \
   cargo test -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture
 
 AGENTURM_C10_PAGE_SIZE_BYTES=4096 \
+AGENTURM_C10_ADMISSION_ORDER=producer-batch \
 AGENTURM_C10_OUTPUT_DIR=/absolute/new/page-size-4096 \
   cargo test -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture</code></pre>
   <p class="muted">Machine-readable evidence: <a href="evidence/2026-12-18-c10-page-size-1024.json">1 KiB</a> · <a href="evidence/2026-12-18-c10-page-size-2048.json">2 KiB</a> · <a href="evidence/2026-12-18-c10-page-size-4096.json">4 KiB</a>.</p>

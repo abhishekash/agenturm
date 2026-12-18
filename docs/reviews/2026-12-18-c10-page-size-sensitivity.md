@@ -19,9 +19,14 @@ For every profile/size pair, V1 and compact were both configured to the same
 page size before schema initialization, and their actual `PRAGMA page_size`
 values were asserted equal before fixture admission. Runs used the unchanged
 A01 producer, seed `35035`, two sources, 20,000 observations per profile, the
-same batch/commit order, WAL/FULL, autocheckpoint disabled, and neutral initial
-retention with no retention actions. Allocated bytes cover sealed DB + WAL +
-SHM. WAL frames are computed as `(WAL logical bytes - 32) / (page size + 24)`.
+same producer batch/commit order, and compact `producer-batch` admission order
+(the default; session-index locality was not used), WAL/FULL, autocheckpoint
+disabled, and neutral initial retention with no retention actions. The original
+page-size reports predate the #620 order selector; their machine-readable
+profiles now explicitly carry `candidate_admission_order: producer-batch`,
+annotated from the exact runner path without changing any measured values.
+Allocated bytes cover sealed DB + WAL + SHM. WAL frames are computed as
+`(WAL logical bytes - 32) / (page size + 24)`.
 
 | Profile | Page size | V1 allocated bytes | Compact allocated bytes | V1 WAL frames | Compact WAL frames | Compact savings vs V1 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -53,7 +58,7 @@ compact-vs-V1 savings percentage; the storage gate remains unmet in every pair.
   storage gate; Standard also retains its C09 scan-limit blocker.
 - No latency or throughput measurements were collected.
 
-The same ignored C10 test endpoint, producer, batch/commit order,
+The same ignored C10 test endpoint, producer, producer-batch admission order,
 C07/C08/C09 read paths, and checkpoint measurement point were used. The only
 database-layout control is a test-only page-size setting applied before
 schema/WAL initialization to the fresh V1 and compact databases, with a
@@ -65,20 +70,24 @@ Use a distinct new output directory outside HOME for each invocation:
 
 ```sh
 AGENTURM_C10_PAGE_SIZE_BYTES=2048 \
+AGENTURM_C10_ADMISSION_ORDER=producer-batch \
 AGENTURM_C10_OUTPUT_DIR=/absolute/new/page-size-2048 \
   cargo test -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture
 
 AGENTURM_C10_PAGE_SIZE_BYTES=1024 \
+AGENTURM_C10_ADMISSION_ORDER=producer-batch \
 AGENTURM_C10_OUTPUT_DIR=/absolute/new/page-size-1024 \
   cargo test -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture
 
 AGENTURM_C10_PAGE_SIZE_BYTES=4096 \
+AGENTURM_C10_ADMISSION_ORDER=producer-batch \
 AGENTURM_C10_OUTPUT_DIR=/absolute/new/page-size-4096 \
   cargo test -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture
 ```
 
 The complete machine-readable reports, including actual page sizes, WAL frame
-counts, file hashes, inventories, read checks, and blockers, are retained as
+counts, explicit candidate admission order, file hashes, inventories, read
+checks, and blockers, are retained as
 [1 KiB JSON](evidence/2026-12-18-c10-page-size-1024.json),
 [2 KiB JSON](evidence/2026-12-18-c10-page-size-2048.json), and
 [4 KiB JSON](evidence/2026-12-18-c10-page-size-4096.json).

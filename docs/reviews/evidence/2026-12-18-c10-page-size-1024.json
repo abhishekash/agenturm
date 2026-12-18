@@ -12,6 +12,7 @@
         "C09 usage: C09 unscoped query is scan-limited (V1=true, compact=true)",
         "50% allocated DB/WAL/SHM reduction target not met: 3024 basis points"
       ],
+      "candidate_admission_order": "producer-batch",
       "compact_inventory": {
         "freelist_count": 0,
         "journal_mode": "wal",
@@ -307,6 +308,7 @@
       "blockers": [
         "50% allocated DB/WAL/SHM reduction target not met: 2653 basis points"
       ],
+      "candidate_admission_order": "producer-batch",
       "compact_inventory": {
         "freelist_count": 0,
         "journal_mode": "wal",

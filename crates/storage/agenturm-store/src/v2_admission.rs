@@ -1179,12 +1179,39 @@ struct PreparedObservation<'a> {
     duplicate: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ObservationWriteOrder {
+    Batch,
+    #[cfg(test)]
+    SessionIndexLocality,
+}
+
 /// Atomically admits one validated observation batch inside a caller-owned
 /// Immediate write transaction. On any error the caller must roll back (or
 /// drop) the transaction; the top-level `admit_compact_batch` does so.
 pub(crate) fn admit_compact_batch_in(
     transaction: &Transaction<'_>,
     batch: &ObservationBatch,
+) -> Result<AdmissionOutcome, AdmissionError> {
+    admit_compact_batch_in_with_order(transaction, batch, ObservationWriteOrder::Batch)
+}
+
+#[cfg(test)]
+pub(crate) fn admit_compact_batch_in_session_locality(
+    transaction: &Transaction<'_>,
+    batch: &ObservationBatch,
+) -> Result<AdmissionOutcome, AdmissionError> {
+    admit_compact_batch_in_with_order(
+        transaction,
+        batch,
+        ObservationWriteOrder::SessionIndexLocality,
+    )
+}
+
+fn admit_compact_batch_in_with_order(
+    transaction: &Transaction<'_>,
+    batch: &ObservationBatch,
+    write_order: ObservationWriteOrder,
 ) -> Result<AdmissionOutcome, AdmissionError> {
     let validated = ObservationBatch::new_deterministic(
         batch.source_id.clone(),
@@ -1301,10 +1328,69 @@ pub(crate) fn admit_compact_batch_in(
     )?;
 
     let mut source_key = existing_source_key;
+    #[cfg(test)]
+    let mut prepared_order = (0..prepared.len()).collect::<Vec<_>>();
+    #[cfg(not(test))]
+    let prepared_order = 0..prepared.len();
+    #[cfg(test)]
+    let mut preinterned_session_keys = vec![None; prepared.len()];
+    #[cfg(not(test))]
+    let _ = write_order;
+    #[cfg(test)]
+    if write_order == ObservationWriteOrder::SessionIndexLocality {
+        if prepared.iter().any(|item| {
+            item.duplicate
+                || !item.retained
+                || item.observation.identity.scope != StoredScope::Session
+        }) {
+            return Err(AdmissionError::Invalid(
+                "session-index locality experiment requires retained unique session rows",
+            ));
+        }
+
+        // Allocate dictionary keys in producer order, then reorder only the
+        // observation writes by the existing C07/C08 session-index key.
+        if source_key.is_none() {
+            source_key = Some(
+                v2_identity::intern_source(transaction, &batch.source_id).map_err(map_identity)?,
+            );
+        }
+        let source_key = source_key.expect("source key was interned");
+        for (index, item) in prepared.iter().enumerate() {
+            let session_id = item.observation.identity.session_id.as_deref().ok_or(
+                AdmissionError::CorruptState("session scope requires a session ID"),
+            )?;
+            preinterned_session_keys[index] = Some(
+                v2_identity::intern_session(transaction, source_key, session_id)
+                    .map_err(map_identity)?,
+            );
+        }
+        prepared_order.sort_unstable_by(|left, right| {
+            let left_item = &prepared[*left];
+            let right_item = &prepared[*right];
+            (
+                preinterned_session_keys[*left]
+                    .expect("locality mode pre-interns every session")
+                    .sql_value(),
+                left_item.timestamp,
+                left_item.observation.event_id.as_str(),
+                left_item.observation.revision,
+            )
+                .cmp(&(
+                    preinterned_session_keys[*right]
+                        .expect("locality mode pre-interns every session")
+                        .sql_value(),
+                    right_item.timestamp,
+                    right_item.observation.event_id.as_str(),
+                    right_item.observation.revision,
+                ))
+        });
+    }
     let mut inserted = 0usize;
     let mut deltas = BTreeMap::<String, SessionDelta>::new();
     let mut request_events = Vec::new();
-    for prepared_observation in &prepared {
+    for prepared_index in prepared_order {
+        let prepared_observation = &prepared[prepared_index];
         if prepared_observation.duplicate {
             continue;
         }
@@ -1333,6 +1419,13 @@ pub(crate) fn admit_compact_batch_in(
                 let session_id = observation.identity.session_id.as_deref().ok_or(
                     AdmissionError::CorruptState("session scope requires a session ID"),
                 )?;
+                #[cfg(test)]
+                let session_key = match preinterned_session_keys[prepared_index] {
+                    Some(session_key) => session_key,
+                    None => v2_identity::intern_session(transaction, source_key, session_id)
+                        .map_err(map_identity)?,
+                };
+                #[cfg(not(test))]
                 let session_key = v2_identity::intern_session(transaction, source_key, session_id)
                     .map_err(map_identity)?;
                 (Some(session_key.sql_value()), Some(session_id))
@@ -1529,8 +1622,28 @@ pub(crate) fn admit_compact_batch(
     connection: &mut Connection,
     batch: &ObservationBatch,
 ) -> Result<AdmissionOutcome, AdmissionError> {
+    admit_compact_batch_with_order(connection, batch, ObservationWriteOrder::Batch)
+}
+
+#[cfg(test)]
+pub(crate) fn admit_compact_batch_session_locality(
+    connection: &mut Connection,
+    batch: &ObservationBatch,
+) -> Result<AdmissionOutcome, AdmissionError> {
+    admit_compact_batch_with_order(
+        connection,
+        batch,
+        ObservationWriteOrder::SessionIndexLocality,
+    )
+}
+
+fn admit_compact_batch_with_order(
+    connection: &mut Connection,
+    batch: &ObservationBatch,
+    write_order: ObservationWriteOrder,
+) -> Result<AdmissionOutcome, AdmissionError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let outcome = admit_compact_batch_in(&transaction, batch)?;
+    let outcome = admit_compact_batch_in_with_order(&transaction, batch, write_order)?;
     #[cfg(test)]
     {
         test_faults::before_commit()?;

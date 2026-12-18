@@ -1,0 +1,595 @@
+{
+  "overall_status": "measurement_only_not_qualified",
+  "profiles": [
+    {
+      "admission": {
+        "matched_batch_digest_inputs": true,
+        "retention_actions": 0,
+        "retention_state_equivalent": true,
+        "v1_and_compact_inserted_rows": 20000
+      },
+      "blockers": [
+        "C09 usage: C09 unscoped query is scan-limited (V1=true, compact=true)",
+        "50% allocated DB/WAL/SHM reduction target not met: 3833 basis points"
+      ],
+      "candidate_admission_order": "session-index-locality",
+      "compact_inventory": {
+        "freelist_count": 0,
+        "journal_mode": "wal",
+        "page_bytes": 10448896,
+        "page_count": 2551,
+        "page_size": 4096,
+        "retention_state": [
+          [
+            1,
+            0,
+            0,
+            0
+          ]
+        ],
+        "synchronous": 2,
+        "tables": {
+          "agenturm_content_cursor_proofs": 0,
+          "agenturm_content_grants": 0,
+          "agenturm_eval_detail_admissions": 0,
+          "agenturm_eval_details": 0,
+          "agenturm_eval_outcomes": 0,
+          "agenturm_history_batches": 80,
+          "agenturm_ingest_receipts": 80,
+          "agenturm_observations": 20000,
+          "agenturm_request_index": 0,
+          "agenturm_request_index_state": 1,
+          "agenturm_retention_state": 1,
+          "agenturm_retired_observations": 0,
+          "agenturm_session_summaries": 200,
+          "agenturm_source_state": 2,
+          "agenturm_store_meta": 3,
+          "agenturm_v2_session_keys": 200,
+          "agenturm_v2_source_keys": 2
+        },
+        "wal_autocheckpoint": 0
+      },
+      "expected_projection": [
+        {
+          "actual": {
+            "by_kind": {
+              "usage": 10000
+            },
+            "logical_sha256": "a5e1a7a356e2f17c56d4e635bbf8d6ee268a6679d9306d39a23dfceb9422d628",
+            "rows": 10000
+          },
+          "expected": {
+            "by_kind": {
+              "usage": 10000
+            },
+            "logical_sha256": "a5e1a7a356e2f17c56d4e635bbf8d6ee268a6679d9306d39a23dfceb9422d628",
+            "rows": 10000
+          },
+          "matched": true,
+          "source_id": "fixture.storage-a"
+        },
+        {
+          "actual": {
+            "by_kind": {
+              "usage": 10000
+            },
+            "logical_sha256": "e9e3957a25b2e610642f77f95c168af1ee02e254543f05e171582873b7d66197",
+            "rows": 10000
+          },
+          "expected": {
+            "by_kind": {
+              "usage": 10000
+            },
+            "logical_sha256": "e9e3957a25b2e610642f77f95c168af1ee02e254543f05e171582873b7d66197",
+            "rows": 10000
+          },
+          "matched": true,
+          "source_id": "fixture.storage-b"
+        }
+      ],
+      "producer": {
+        "batches": 80,
+        "contract": "scripts/storage_v2/source.py",
+        "expected_projection_contract": "scripts/storage_v2/expected.py:adapter_facts",
+        "maximum_batch_records": 256,
+        "mode": "usage",
+        "producer_records": 20000,
+        "records_per_source": 10000,
+        "seed": 35035,
+        "sessions": 200,
+        "source_ids": [
+          "fixture.storage-a",
+          "fixture.storage-b"
+        ]
+      },
+      "profile": "standard",
+      "qualified": false,
+      "read_equivalence": {
+        "all_surfaces_equivalent": false,
+        "c07_observation_history": {
+          "blockers": [],
+          "complete": true,
+          "logical_sha256": "e07c65c9ea01aa50d3f104172fc0623dd1123757ef62231b0fdc1601f5bdb0ad",
+          "matched": true,
+          "page_limit": 2048,
+          "pages": 10,
+          "rows": 20000
+        },
+        "c08_session_roster": {
+          "blockers": [],
+          "complete": true,
+          "has_more": false,
+          "lifecycle_coverage_partial": false,
+          "logical_sha256": "1ed87cbd7b9264c8aea6f1ad1e1e13b24745a664bd32ead8702e5f83e73c98a4",
+          "matched": true,
+          "sessions": 200
+        },
+        "c09_usage_projection": {
+          "blockers": [
+            "C09 unscoped query is scan-limited (V1=true, compact=true)"
+          ],
+          "complete": false,
+          "logical_sha256": "199340b3ccf5a14bc81d35ff4ccbd6269aa238f12f2f193203bd91c36aa5a842",
+          "matched": true,
+          "native_reports": 16384,
+          "scan_limited": {
+            "compact": true,
+            "v1": true
+          },
+          "scope": "bounded unscoped seven-day C09 query"
+        }
+      },
+      "sealed_query_row_counts": {
+        "compact": {
+          "observations": 20000,
+          "receipts": 80,
+          "tables": {
+            "agenturm_content_cursor_proofs": 0,
+            "agenturm_content_grants": 0,
+            "agenturm_eval_detail_admissions": 0,
+            "agenturm_eval_details": 0,
+            "agenturm_eval_outcomes": 0,
+            "agenturm_history_batches": 80,
+            "agenturm_ingest_receipts": 80,
+            "agenturm_observations": 20000,
+            "agenturm_request_index": 0,
+            "agenturm_request_index_state": 1,
+            "agenturm_retention_state": 1,
+            "agenturm_retired_observations": 0,
+            "agenturm_session_summaries": 200,
+            "agenturm_source_state": 2,
+            "agenturm_store_meta": 3,
+            "agenturm_v2_session_keys": 200,
+            "agenturm_v2_source_keys": 2
+          }
+        },
+        "v1": {
+          "observations": 20000,
+          "receipts": 80,
+          "tables": {
+            "agenturm_content_cursor_proofs": 0,
+            "agenturm_content_grants": 0,
+            "agenturm_eval_detail_admissions": 0,
+            "agenturm_eval_details": 0,
+            "agenturm_eval_outcomes": 0,
+            "agenturm_history_batches": 80,
+            "agenturm_ingest_receipts": 80,
+            "agenturm_native_attention_events": 0,
+            "agenturm_native_attention_senders": 0,
+            "agenturm_observations": 20000,
+            "agenturm_request_index": 0,
+            "agenturm_request_index_state": 1,
+            "agenturm_retention_state": 1,
+            "agenturm_retired_observations": 0,
+            "agenturm_session_catalog_state": 1,
+            "agenturm_session_summaries": 200,
+            "agenturm_source_state": 2,
+            "agenturm_store_meta": 2,
+            "agenturm_telemetry_payloads": 0
+          }
+        }
+      },
+      "status": "measurement_only_not_qualified",
+      "storage": {
+        "basis": "raw sealed history.sqlite + history.sqlite-wal + history.sqlite-shm (+ any SQLite journal present)",
+        "compact": {
+          "allocated_bytes": 40427520,
+          "files": {
+            "history.sqlite": {
+              "allocated_bytes": 4096,
+              "logical_bytes": 4096,
+              "sha256": "edbee11a2e909b4413b8e2265b665c0f156aaba120e5c715a11d8fc30ba789d7"
+            },
+            "history.sqlite-shm": {
+              "allocated_bytes": 98304,
+              "logical_bytes": 98304,
+              "sha256": "5d905d94c7d75839acbd4346a7de0e2a87e4fc28fcb50c64008577708f3cf159"
+            },
+            "history.sqlite-wal": {
+              "allocated_bytes": 40325120,
+              "logical_bytes": 40318352,
+              "sha256": "bb9b4a16e6599e69156d091c1e65cf41d58c3db29b36d5a924342e78b5b69918"
+            }
+          },
+          "logical_bytes": 40420752
+        },
+        "comparison": {
+          "allocated_bytes": {
+            "compact": 40427520,
+            "v1": 65560576
+          },
+          "allocated_savings_basis_points": 3833,
+          "logical_bytes": {
+            "compact": 40420752,
+            "v1": 65555312
+          },
+          "logical_savings_basis_points": 3834
+        },
+        "target_allocated_reduction_percent": 50,
+        "target_met": false,
+        "v1": {
+          "allocated_bytes": 65560576,
+          "files": {
+            "history.sqlite": {
+              "allocated_bytes": 237568,
+              "logical_bytes": 237568,
+              "sha256": "a80f8058a1340d94efca63fdc2750d774af69d85346a74d5351c4e63aa88b057"
+            },
+            "history.sqlite-shm": {
+              "allocated_bytes": 131072,
+              "logical_bytes": 131072,
+              "sha256": "89a12f1be0d57770c0ac47d08b285c6db0ba64be6ededd976a3595870f1a2177"
+            },
+            "history.sqlite-wal": {
+              "allocated_bytes": 65191936,
+              "logical_bytes": 65186672,
+              "sha256": "9e896adcfc9b7403ea21fe72f7378531561dc5e4b5fa34ebb97d1275ba853191"
+            }
+          },
+          "logical_bytes": 65555312
+        }
+      },
+      "v1_inventory": {
+        "freelist_count": 0,
+        "journal_mode": "wal",
+        "page_bytes": 15314944,
+        "page_count": 3739,
+        "page_size": 4096,
+        "retention_state": [
+          [
+            1,
+            0,
+            0,
+            0
+          ]
+        ],
+        "synchronous": 2,
+        "tables": {
+          "agenturm_content_cursor_proofs": 0,
+          "agenturm_content_grants": 0,
+          "agenturm_eval_detail_admissions": 0,
+          "agenturm_eval_details": 0,
+          "agenturm_eval_outcomes": 0,
+          "agenturm_history_batches": 80,
+          "agenturm_ingest_receipts": 80,
+          "agenturm_native_attention_events": 0,
+          "agenturm_native_attention_senders": 0,
+          "agenturm_observations": 20000,
+          "agenturm_request_index": 0,
+          "agenturm_request_index_state": 1,
+          "agenturm_retention_state": 1,
+          "agenturm_retired_observations": 0,
+          "agenturm_session_catalog_state": 1,
+          "agenturm_session_summaries": 200,
+          "agenturm_source_state": 2,
+          "agenturm_store_meta": 2,
+          "agenturm_telemetry_payloads": 0
+        },
+        "wal_autocheckpoint": 0
+      },
+      "workload_not_exercised": [
+        "tool lifecycle facts are absent from this workload"
+      ]
+    },
+    {
+      "admission": {
+        "matched_batch_digest_inputs": true,
+        "retention_actions": 0,
+        "retention_state_equivalent": true,
+        "v1_and_compact_inserted_rows": 20000
+      },
+      "blockers": [
+        "C09 usage: C09 unscoped V1/compact usage results differ in the bounded seven-day query",
+        "C09 usage: C09 unscoped query is scan-limited (V1=false, compact=true)",
+        "50% allocated DB/WAL/SHM reduction target not met: 3885 basis points"
+      ],
+      "candidate_admission_order": "session-index-locality",
+      "compact_inventory": {
+        "freelist_count": 0,
+        "journal_mode": "wal",
+        "page_bytes": 8372224,
+        "page_count": 2044,
+        "page_size": 4096,
+        "retention_state": [
+          [
+            1,
+            0,
+            0,
+            0
+          ]
+        ],
+        "synchronous": 2,
+        "tables": {
+          "agenturm_content_cursor_proofs": 0,
+          "agenturm_content_grants": 0,
+          "agenturm_eval_detail_admissions": 0,
+          "agenturm_eval_details": 0,
+          "agenturm_eval_outcomes": 0,
+          "agenturm_history_batches": 82,
+          "agenturm_ingest_receipts": 82,
+          "agenturm_observations": 20000,
+          "agenturm_request_index": 0,
+          "agenturm_request_index_state": 1,
+          "agenturm_retention_state": 1,
+          "agenturm_retired_observations": 0,
+          "agenturm_session_summaries": 200,
+          "agenturm_source_state": 2,
+          "agenturm_store_meta": 3,
+          "agenturm_v2_session_keys": 200,
+          "agenturm_v2_source_keys": 2
+        },
+        "wal_autocheckpoint": 0
+      },
+      "expected_projection": [
+        {
+          "actual": {
+            "by_kind": {
+              "tool": 10000
+            },
+            "logical_sha256": "16ea21873907588290eabac32fcc2371eed67a06efe34d750fa3fb2adcc455de",
+            "rows": 10000
+          },
+          "expected": {
+            "by_kind": {
+              "tool": 10000
+            },
+            "logical_sha256": "16ea21873907588290eabac32fcc2371eed67a06efe34d750fa3fb2adcc455de",
+            "rows": 10000
+          },
+          "matched": true,
+          "source_id": "fixture.storage-a"
+        },
+        {
+          "actual": {
+            "by_kind": {
+              "tool": 10000
+            },
+            "logical_sha256": "60d988680d559e802c50a402cf118633d0fbb59c26d1b359385b7272297437a1",
+            "rows": 10000
+          },
+          "expected": {
+            "by_kind": {
+              "tool": 10000
+            },
+            "logical_sha256": "60d988680d559e802c50a402cf118633d0fbb59c26d1b359385b7272297437a1",
+            "rows": 10000
+          },
+          "matched": true,
+          "source_id": "fixture.storage-b"
+        }
+      ],
+      "producer": {
+        "batches": 82,
+        "contract": "scripts/storage_v2/source.py",
+        "expected_projection_contract": "scripts/storage_v2/expected.py:adapter_facts",
+        "maximum_batch_records": 256,
+        "mode": "tool-heavy",
+        "producer_records": 20000,
+        "records_per_source": 10000,
+        "seed": 35035,
+        "sessions": 200,
+        "source_ids": [
+          "fixture.storage-a",
+          "fixture.storage-b"
+        ]
+      },
+      "profile": "tool-heavy",
+      "qualified": false,
+      "read_equivalence": {
+        "all_surfaces_equivalent": false,
+        "c07_observation_history": {
+          "blockers": [],
+          "complete": true,
+          "logical_sha256": "416e2b2e85128e24cccdd8ce0648a48a85b5725c87fc28cdc77b9327f3c85a07",
+          "matched": true,
+          "page_limit": 2048,
+          "pages": 10,
+          "rows": 20000
+        },
+        "c08_session_roster": {
+          "blockers": [],
+          "complete": true,
+          "has_more": false,
+          "lifecycle_coverage_partial": false,
+          "logical_sha256": "bc4145b5dda491ef0f5c88ac84305e324047bf27b6ac081d3774a343f0d12480",
+          "matched": true,
+          "sessions": 200
+        },
+        "c09_usage_projection": {
+          "blockers": [
+            "C09 unscoped V1/compact usage results differ in the bounded seven-day query",
+            "C09 unscoped query is scan-limited (V1=false, compact=true)"
+          ],
+          "complete": false,
+          "logical_sha256": "30305196798da07e799858bb96e9497ed4c22162198bb04e6dc1afecc18602a7",
+          "matched": false,
+          "native_reports": 0,
+          "scan_limited": {
+            "compact": true,
+            "v1": false
+          },
+          "scope": "bounded unscoped seven-day C09 query"
+        }
+      },
+      "sealed_query_row_counts": {
+        "compact": {
+          "observations": 20000,
+          "receipts": 82,
+          "tables": {
+            "agenturm_content_cursor_proofs": 0,
+            "agenturm_content_grants": 0,
+            "agenturm_eval_detail_admissions": 0,
+            "agenturm_eval_details": 0,
+            "agenturm_eval_outcomes": 0,
+            "agenturm_history_batches": 82,
+            "agenturm_ingest_receipts": 82,
+            "agenturm_observations": 20000,
+            "agenturm_request_index": 0,
+            "agenturm_request_index_state": 1,
+            "agenturm_retention_state": 1,
+            "agenturm_retired_observations": 0,
+            "agenturm_session_summaries": 200,
+            "agenturm_source_state": 2,
+            "agenturm_store_meta": 3,
+            "agenturm_v2_session_keys": 200,
+            "agenturm_v2_source_keys": 2
+          }
+        },
+        "v1": {
+          "observations": 20000,
+          "receipts": 82,
+          "tables": {
+            "agenturm_content_cursor_proofs": 0,
+            "agenturm_content_grants": 0,
+            "agenturm_eval_detail_admissions": 0,
+            "agenturm_eval_details": 0,
+            "agenturm_eval_outcomes": 0,
+            "agenturm_history_batches": 82,
+            "agenturm_ingest_receipts": 82,
+            "agenturm_native_attention_events": 0,
+            "agenturm_native_attention_senders": 0,
+            "agenturm_observations": 20000,
+            "agenturm_request_index": 0,
+            "agenturm_request_index_state": 1,
+            "agenturm_retention_state": 1,
+            "agenturm_retired_observations": 0,
+            "agenturm_session_catalog_state": 1,
+            "agenturm_session_summaries": 200,
+            "agenturm_source_state": 2,
+            "agenturm_store_meta": 2,
+            "agenturm_telemetry_payloads": 0
+          }
+        }
+      },
+      "status": "measurement_only_not_qualified",
+      "storage": {
+        "basis": "raw sealed history.sqlite + history.sqlite-wal + history.sqlite-shm (+ any SQLite journal present)",
+        "compact": {
+          "allocated_bytes": 37384192,
+          "files": {
+            "history.sqlite": {
+              "allocated_bytes": 4096,
+              "logical_bytes": 4096,
+              "sha256": "edbee11a2e909b4413b8e2265b665c0f156aaba120e5c715a11d8fc30ba789d7"
+            },
+            "history.sqlite-shm": {
+              "allocated_bytes": 98304,
+              "logical_bytes": 98304,
+              "sha256": "2e1c39a941a9b1c01cf1fee516cd3227fdc1740e91d5c60765a3d257b7044e97"
+            },
+            "history.sqlite-wal": {
+              "allocated_bytes": 37281792,
+              "logical_bytes": 37273672,
+              "sha256": "d427e607d0c5530a463d14f2654bb4e576f0f92245b7fc5b0e969e926c40a22a"
+            }
+          },
+          "logical_bytes": 37376072
+        },
+        "comparison": {
+          "allocated_bytes": {
+            "compact": 37384192,
+            "v1": 61136896
+          },
+          "allocated_savings_basis_points": 3885,
+          "logical_bytes": {
+            "compact": 37376072,
+            "v1": 61130432
+          },
+          "logical_savings_basis_points": 3885
+        },
+        "target_allocated_reduction_percent": 50,
+        "target_met": false,
+        "v1": {
+          "allocated_bytes": 61136896,
+          "files": {
+            "history.sqlite": {
+              "allocated_bytes": 237568,
+              "logical_bytes": 237568,
+              "sha256": "19fa7597f9b5c51d215ccfef43cdb4d6b56b83d2fe626909f21c8f2a8b58a35b"
+            },
+            "history.sqlite-shm": {
+              "allocated_bytes": 131072,
+              "logical_bytes": 131072,
+              "sha256": "64b79dc1f5fd9aa07fa0826c468ec5f5baecae127547913fdd4bb1f8a9638b33"
+            },
+            "history.sqlite-wal": {
+              "allocated_bytes": 60768256,
+              "logical_bytes": 60761792,
+              "sha256": "5e04185807ac9baf44ea0237fde585a3aec4b55ce33127c1bfca43e404d5f1c3"
+            }
+          },
+          "logical_bytes": 61130432
+        }
+      },
+      "v1_inventory": {
+        "freelist_count": 0,
+        "journal_mode": "wal",
+        "page_bytes": 12857344,
+        "page_count": 3139,
+        "page_size": 4096,
+        "retention_state": [
+          [
+            1,
+            0,
+            0,
+            0
+          ]
+        ],
+        "synchronous": 2,
+        "tables": {
+          "agenturm_content_cursor_proofs": 0,
+          "agenturm_content_grants": 0,
+          "agenturm_eval_detail_admissions": 0,
+          "agenturm_eval_details": 0,
+          "agenturm_eval_outcomes": 0,
+          "agenturm_history_batches": 82,
+          "agenturm_ingest_receipts": 82,
+          "agenturm_native_attention_events": 0,
+          "agenturm_native_attention_senders": 0,
+          "agenturm_observations": 20000,
+          "agenturm_request_index": 0,
+          "agenturm_request_index_state": 1,
+          "agenturm_retention_state": 1,
+          "agenturm_retired_observations": 0,
+          "agenturm_session_catalog_state": 1,
+          "agenturm_session_summaries": 200,
+          "agenturm_source_state": 2,
+          "agenturm_store_meta": 2,
+          "agenturm_telemetry_payloads": 0
+        },
+        "wal_autocheckpoint": 0
+      },
+      "workload_not_exercised": [
+        "native usage facts are absent from this workload"
+      ]
+    }
+  ],
+  "qualification": "full-fixture measurement only; each profile is qualified only if exact projection, paged parity, and the 50% allocated-storage target pass",
+  "schema": "agenturm-storage-v2-c10-disk-qualification/1",
+  "seed": 35035,
+  "unsupported": [
+    "A01 large, telemetry-heavy, payload-heavy, and long-id workloads",
+    "OTLP ingestion, telemetry payloads, linked traces, host inventory, retention pruning, and migration",
+    "production runtime collection/decoder path; batches come from the checked-in A01 source.py framed producer and are admitted directly to both stores"
+  ]
+}
