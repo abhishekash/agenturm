@@ -153,6 +153,27 @@ impl PairFixture {
             (left, right) => panic!("commit outcome mismatch: {left:?} vs {right:?}"),
         }
     }
+
+    fn commit_compact_only(&mut self, source: &str, observations: Vec<StoredObservation>) -> i64 {
+        self.next_request += 1;
+        let sequence = self.next_request;
+        let expected_cursor = self.cursors.get(source).cloned();
+        let next_cursor = format!("c08-cursor-{sequence}");
+        let batch = ObservationBatch {
+            request_id: format!("c08-compact-only-{sequence}"),
+            source_id: source.to_owned(),
+            expected_cursor,
+            next_cursor: next_cursor.clone(),
+            observations,
+        };
+        let outcome = v2_admission::admit_compact_batch(&mut self.compact, &batch)
+            .expect("compact-only synthetic admission succeeds");
+        self.cursors.insert(source.to_owned(), next_cursor);
+        match outcome {
+            AdmissionOutcome::Committed { sequence, .. } => sequence.get(),
+            AdmissionOutcome::Replay { sequence } => sequence.get(),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -336,6 +357,24 @@ fn error_kind<T>(result: Result<T>) -> &'static str {
         Err(StoreError::Sqlite(_)) => "sqlite",
         Err(StoreError::Serialization(_)) => "serialization",
         Err(_) => "other",
+    }
+}
+
+fn rebuild_request_projection_in_writer(
+    connection: &Connection,
+    keys: &[(String, String)],
+    sequence: i64,
+) -> Result<()> {
+    connection.execute_batch("BEGIN IMMEDIATE")?;
+    match rebuild_request_projection(connection, keys, sequence) {
+        Ok(()) => {
+            connection.execute_batch("COMMIT")?;
+            Ok(())
+        }
+        Err(error) => {
+            connection.execute_batch("ROLLBACK")?;
+            Err(error)
+        }
     }
 }
 
@@ -708,7 +747,7 @@ fn v2_c08_late() {
         request_index_rows(&fixture.compact, SOURCE_A, "gamma"),
     );
     let head = compact_head(&fixture.compact);
-    rebuild_request_projection(
+    rebuild_request_projection_in_writer(
         &fixture.compact,
         &[
             (SOURCE_A.to_owned(), "alpha".to_owned()),
@@ -1098,6 +1137,307 @@ fn v2_c08_worker() {
 }
 
 #[test]
+fn v2_c08_relationship_survives_source_gap() {
+    let mut fixture = PairFixture::open("relationship-gap");
+    fixture.commit_source(
+        SOURCE_A,
+        vec![
+            activity("relationship-gap-activity", "relationship-gap-session", 10),
+            lifecycle(
+                "relationship-gap-life",
+                0,
+                "relationship-gap-session",
+                None,
+                Some("turn-before-gap"),
+                20,
+                "running",
+                None,
+            ),
+            relationship(
+                "relationship-before-gap",
+                "relationship-gap-session",
+                30,
+                "parent-before-gap",
+                RelationshipKind::Delegated,
+            ),
+        ],
+    );
+    fixture.commit_source(SOURCE_A, vec![source_gap("relationship-gap-marker", 40)]);
+
+    let query = SessionQuery::latest(10);
+    let compact = query_sessions(&fixture.compact, &query).unwrap();
+    assert_eq!(compact, fixture.v1.query_sessions(&query).unwrap());
+    let session = compact
+        .sessions
+        .iter()
+        .find(|session| session.session_id == "relationship-gap-session")
+        .unwrap();
+    assert!(
+        session.lifecycle.is_none(),
+        "gap invalidates prior lifecycle"
+    );
+    assert_eq!(
+        session.parent_session_id.as_deref(),
+        Some("parent-before-gap"),
+        "a source gap must not erase a retained relationship"
+    );
+    assert_eq!(session.relationship_kind, Some(RelationshipKind::Delegated));
+}
+
+#[test]
+fn v2_c08_worker_requires_both_anchors() {
+    let mut fixture = PairFixture::open("worker-anchors");
+    fixture.commit_source(
+        SOURCE_A,
+        vec![
+            activity("worker-anchor-activity", "worker-anchor-session", 10),
+            lifecycle(
+                "worker-with-both-anchors",
+                0,
+                "worker-anchor-session",
+                Some("worker-anchored"),
+                Some("turn-anchored"),
+                20,
+                "running",
+                None,
+            ),
+        ],
+    );
+    let query = SessionQuery::latest(10);
+    let baseline = query_sessions(&fixture.compact, &query).unwrap();
+    assert_eq!(baseline, fixture.v1.query_sessions(&query).unwrap());
+    assert_eq!(
+        baseline.sessions[0].worker_lifecycles.len(),
+        1,
+        "complete worker/turn anchors retain V1 parity"
+    );
+
+    // The writer accepts sparse optional identity columns; an unanchored
+    // worker lifecycle must not become a worker fact or share a NULL partition.
+    fixture.commit_compact_only(
+        SOURCE_A,
+        vec![lifecycle(
+            "worker-without-turn",
+            0,
+            "worker-anchor-session",
+            Some("worker-unanchored"),
+            None,
+            30,
+            "failed",
+            Some("unanchored"),
+        )],
+    );
+    let after = query_sessions(&fixture.compact, &SessionQuery::latest(10)).unwrap();
+    assert_eq!(after.sessions[0].worker_lifecycles.len(), 1);
+    assert_eq!(
+        after.sessions[0].worker_lifecycles[0].worker_id.as_deref(),
+        Some("worker-anchored")
+    );
+    assert_eq!(
+        after.sessions[0].worker_lifecycles[0].turn_id.as_deref(),
+        Some("turn-anchored")
+    );
+}
+
+#[test]
+fn v2_c08_historical_scan_budget() {
+    let mut within = PairFixture::open("historical-budget-within");
+    within.commit_source(
+        SOURCE_A,
+        vec![
+            activity("within-a", "historical-a", 10),
+            activity("within-b", "historical-b", 20),
+        ],
+    );
+    let first_page = query_sessions(&within.compact, &SessionQuery::latest(1)).unwrap();
+    assert!(first_page.next_before.is_some());
+    assert_eq!(
+        first_page,
+        within.v1.query_sessions(&SessionQuery::latest(1)).unwrap()
+    );
+    within.commit_source(SOURCE_A, vec![activity("within-later", "later", 30)]);
+
+    let historical = SessionQuery {
+        snapshot_id: Some(first_page.snapshot_id),
+        ..SessionQuery::latest(10)
+    };
+    assert_eq!(
+        query_sessions(&within.compact, &historical).unwrap(),
+        within.v1.query_sessions(&historical).unwrap(),
+        "within-budget pinned historical pages retain V1 parity"
+    );
+    let historical_cursor = SessionQuery {
+        snapshot_id: Some(first_page.snapshot_id),
+        before: first_page.next_before.clone(),
+        ..SessionQuery::latest(1)
+    };
+    assert_eq!(
+        query_sessions(&within.compact, &historical_cursor).unwrap(),
+        within.v1.query_sessions(&historical_cursor).unwrap(),
+        "historical cursor pages use the same snapshot watermark"
+    );
+    let pinned = SessionQuery {
+        session_keys: Some(vec![SessionKey {
+            harness_id: SOURCE_A.to_owned(),
+            session_id: "historical-a".to_owned(),
+        }]),
+        snapshot_id: Some(first_page.snapshot_id),
+        limit: 1,
+        ..SessionQuery::latest(1)
+    };
+    assert_eq!(
+        query_sessions(&within.compact, &pinned).unwrap(),
+        within.v1.query_sessions(&pinned).unwrap(),
+        "within-budget pinned key reads retain V1 parity"
+    );
+    assert_eq!(
+        super::historical_scan_probe_count(
+            &within.compact,
+            None,
+            super::HISTORICAL_SCAN_BUDGET + 1
+        )
+        .unwrap(),
+        3,
+        "unpinned preflight reports the exact compact index rows examined"
+    );
+    let (source_key, session_key): (i64, i64) = within
+        .compact
+        .query_row(
+            "SELECT source.source_key, session.session_key
+             FROM agenturm_v2_source_keys AS source
+             JOIN agenturm_v2_session_keys AS session USING (source_key)
+             WHERE source.source_id = ?1 AND session.session_id = ?2",
+            params![SOURCE_A.as_bytes(), b"historical-a".as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        super::historical_scan_probe_count(
+            &within.compact,
+            Some((source_key, session_key)),
+            super::HISTORICAL_SCAN_BUDGET + 1
+        )
+        .unwrap(),
+        1,
+        "pinned preflight reports the indexed session range work"
+    );
+
+    let mut over = PairFixture::open("historical-budget-over");
+    for start in (0..=super::HISTORICAL_SCAN_BUDGET).step_by(2_048) {
+        let end = (start + 2_048).min(super::HISTORICAL_SCAN_BUDGET + 1);
+        let rows = (start..end)
+            .map(|index| {
+                activity(
+                    &format!("over-budget-{index:05}"),
+                    "over-budget-session",
+                    index as u64 + 1,
+                )
+            })
+            .collect();
+        over.commit_source(SOURCE_A, rows);
+    }
+    over.commit_source(
+        SOURCE_A,
+        vec![activity(
+            "over-budget-cursor-session",
+            "over-budget-cursor",
+            (super::HISTORICAL_SCAN_BUDGET + 2) as u64,
+        )],
+    );
+    let first_page = query_sessions(&over.compact, &SessionQuery::latest(1)).unwrap();
+    assert!(first_page.next_before.is_some());
+    assert_eq!(
+        first_page,
+        over.v1.query_sessions(&SessionQuery::latest(1)).unwrap()
+    );
+
+    // Advance the head so the same cursor/snapshot takes the historical path.
+    over.commit_source(
+        SOURCE_A,
+        vec![activity(
+            "over-budget-new-head",
+            "over-budget-new-head",
+            (super::HISTORICAL_SCAN_BUDGET + 3) as u64,
+        )],
+    );
+    let historical_cursor = SessionQuery {
+        snapshot_id: Some(first_page.snapshot_id),
+        before: first_page.next_before.clone(),
+        ..SessionQuery::latest(1)
+    };
+    assert!(
+        over.v1
+            .query_sessions(&historical_cursor)
+            .unwrap()
+            .next_before
+            .is_none(),
+        "the V1 oracle still serves the synthetic historical cursor"
+    );
+    assert!(matches!(
+        query_sessions(&over.compact, &historical_cursor),
+        Err(StoreError::Invalid(
+            "historical session scan budget exceeded"
+        ))
+    ));
+
+    // Cursor binding is validated before the bounded scan probe.
+    let cursor_without_snapshot = SessionQuery {
+        snapshot_id: None,
+        before: first_page.next_before.clone(),
+        ..SessionQuery::latest(1)
+    };
+    assert!(matches!(
+        query_sessions(&over.compact, &cursor_without_snapshot),
+        Err(StoreError::Invalid(
+            "session cursor snapshot does not match"
+        ))
+    ));
+
+    let pinned_over_budget = SessionQuery {
+        session_keys: Some(vec![SessionKey {
+            harness_id: SOURCE_A.to_owned(),
+            session_id: "over-budget-session".to_owned(),
+        }]),
+        snapshot_id: Some(first_page.snapshot_id),
+        limit: 1,
+        ..SessionQuery::latest(1)
+    };
+    assert!(matches!(
+        query_sessions(&over.compact, &pinned_over_budget),
+        Err(StoreError::Invalid(
+            "historical session scan budget exceeded"
+        ))
+    ));
+    let (source_key, session_key): (i64, i64) = over
+        .compact
+        .query_row(
+            "SELECT source.source_key, session.session_key
+             FROM agenturm_v2_source_keys AS source
+             JOIN agenturm_v2_session_keys AS session USING (source_key)
+             WHERE source.source_id = ?1 AND session.session_id = ?2",
+            params![SOURCE_A.as_bytes(), b"over-budget-session".as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        super::historical_scan_probe_count(&over.compact, None, super::HISTORICAL_SCAN_BUDGET + 1)
+            .unwrap(),
+        super::HISTORICAL_SCAN_BUDGET + 1,
+        "un-pinned over-budget preflight reads no more than budget plus one"
+    );
+    assert_eq!(
+        super::historical_scan_probe_count(
+            &over.compact,
+            Some((source_key, session_key)),
+            super::HISTORICAL_SCAN_BUDGET + 1
+        )
+        .unwrap(),
+        super::HISTORICAL_SCAN_BUDGET + 1,
+        "pinned over-budget preflight reads no more than budget plus one"
+    );
+}
+
+#[test]
 fn v2_c08_request() {
     let mut fixture = PairFixture::open("request");
     let approval_id = "a".repeat(64);
@@ -1195,7 +1535,7 @@ fn v2_c08_request() {
     // Rebuild helper uses the shared reducer on compact rows and leaves rows equal.
     let head = compact_head(&fixture.compact);
     let index_before = request_index_rows(&fixture.compact, SOURCE_A, "session-r");
-    rebuild_request_projection(
+    rebuild_request_projection_in_writer(
         &fixture.compact,
         &[(SOURCE_A.to_owned(), "session-r".to_owned())],
         head,
@@ -2709,7 +3049,17 @@ fn v2_c08_rebuild() {
         request_index_rows(&fixture.compact, SOURCE_A, "other-session"),
         other_before
     );
-    rebuild_request_projection(&fixture.compact, &keys, head).unwrap();
+    assert!(matches!(
+        rebuild_request_projection(&fixture.compact, &keys, head),
+        Err(StoreError::Invalid(
+            "request projection rebuild requires writer transaction"
+        ))
+    ));
+    assert!(
+        request_index_rows(&fixture.compact, SOURCE_A, "rebuild-session").is_empty(),
+        "autocommit rebuild must not mutate projection rows"
+    );
+    rebuild_request_projection_in_writer(&fixture.compact, &keys, head).unwrap();
     assert_eq!(
         request_index_rows(&fixture.compact, SOURCE_A, "other-session"),
         other_before
@@ -2739,6 +3089,89 @@ fn v2_c08_rebuild() {
             .iter()
             .any(|row| row.event_id == "other-request")
     );
+}
+
+#[test]
+fn v2_c08_rebuild_is_atomic_and_monotonic() {
+    let mut fixture = PairFixture::open("rebuild-atomic");
+    let request_a = "a".repeat(64);
+    let request_b = "b".repeat(64);
+    let (first_sequence, _) = fixture.commit_source(
+        SOURCE_A,
+        vec![native_request(
+            "rebuild-atomic-a",
+            0,
+            "alpha",
+            None,
+            Some("turn-a"),
+            10,
+            &request_a,
+            NativeRequestKind::Approval,
+            NativeRequestState::Requested,
+        )],
+    );
+    fixture.commit_source(
+        SOURCE_A,
+        vec![native_request(
+            "rebuild-atomic-b",
+            0,
+            "beta",
+            None,
+            Some("turn-b"),
+            20,
+            &request_b,
+            NativeRequestKind::UserInput,
+            NativeRequestState::Requested,
+        )],
+    );
+
+    // Simulate retention/backfill having removed alpha's stale projection row.
+    // Rebuilding alpha at sequence 1 would insert it, then beta must reject
+    // that older watermark because beta's interval starts at sequence 2.
+    fixture
+        .compact
+        .execute(
+            "DELETE FROM agenturm_request_index WHERE source_id = ?1 AND session_id = 'alpha'",
+            [SOURCE_A],
+        )
+        .unwrap();
+    let alpha_before = request_index_rows(&fixture.compact, SOURCE_A, "alpha");
+    let beta_before = request_index_rows(&fixture.compact, SOURCE_A, "beta");
+    assert!(alpha_before.is_empty());
+    assert_eq!(beta_before.len(), 1);
+    assert!(beta_before[0].3 > first_sequence);
+
+    fixture
+        .compact
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("begin writer transaction");
+    let error = rebuild_request_projection(
+        &fixture.compact,
+        &[
+            (SOURCE_A.to_owned(), "alpha".to_owned()),
+            (SOURCE_A.to_owned(), "beta".to_owned()),
+        ],
+        first_sequence,
+    )
+    .expect_err("later key's future interval rejects stale rebuild watermark");
+    assert!(matches!(
+        error,
+        StoreError::Invalid("request projection watermark precedes retained intervals")
+    ));
+    assert_eq!(
+        request_index_rows(&fixture.compact, SOURCE_A, "alpha"),
+        alpha_before,
+        "the savepoint must roll back alpha's earlier insert"
+    );
+    assert_eq!(
+        request_index_rows(&fixture.compact, SOURCE_A, "beta"),
+        beta_before,
+        "the rejected later key remains unchanged"
+    );
+    fixture
+        .compact
+        .execute_batch("ROLLBACK")
+        .expect("roll back writer transaction");
 }
 
 #[test]
@@ -3103,7 +3536,6 @@ fn v2_c08_plans() {
             rusqlite::types::Value::Integer(session_key),
             rusqlite::types::Value::Integer(source_key),
             rusqlite::types::Value::Integer(watermark),
-            rusqlite::types::Value::Integer(0),
             rusqlite::types::Value::Text(SOURCE_A.into()),
             rusqlite::types::Value::Text("turn-one".into()),
             rusqlite::types::Value::Null,
@@ -3158,10 +3590,41 @@ fn v2_c08_plans() {
     );
     assert!(!request_plan.contains("TEMP B-TREE"), "{request_plan}");
 
+    let historical_probe_plan = explain(
+        super::HISTORICAL_SCAN_PROBE_SQL,
+        vec![rusqlite::types::Value::Integer(
+            (super::HISTORICAL_SCAN_BUDGET + 1) as i64,
+        )],
+    );
+    assert!(
+        historical_probe_plan.contains("agenturm_observations_by_session"),
+        "{historical_probe_plan}"
+    );
+    assert!(
+        !historical_probe_plan.contains("TEMP B-TREE"),
+        "{historical_probe_plan}"
+    );
+    let pinned_probe_plan = explain(
+        super::HISTORICAL_PINNED_SCAN_PROBE_SQL,
+        vec![
+            rusqlite::types::Value::Integer(source_key),
+            rusqlite::types::Value::Integer(session_key),
+            rusqlite::types::Value::Integer(2),
+        ],
+    );
+    assert!(
+        pinned_probe_plan.contains("agenturm_observations_by_session"),
+        "{pinned_probe_plan}"
+    );
+    assert!(
+        !pinned_probe_plan.contains("TEMP B-TREE"),
+        "{pinned_probe_plan}"
+    );
+
     // The public reads execute in bounded index work on a populated page.
     let page = query_sessions(&fixture.compact, &SessionQuery::latest(7)).unwrap();
     assert_eq!(page.sessions.len(), 1);
     println!(
-        "v2_c08_plans summary={summary_plan}\ntop={top_plan}\nworker={worker_plan}\ngap={gap_plan}\nrequest={request_plan}"
+        "v2_c08_plans summary={summary_plan}\ntop={top_plan}\nworker={worker_plan}\ngap={gap_plan}\nrequest={request_plan}\nhistorical_probe={historical_probe_plan}\npinned_probe={pinned_probe_plan}"
     );
 }

@@ -20,6 +20,8 @@
 //! shared `request_projection::pending_requests` reducer. The projection
 //! helpers below expose the same reducer-backed affected-key rebuild over
 //! compact rows for retention/backfill wiring without touching unrelated keys.
+//! Rebuilds require an existing writer transaction and use a savepoint so a
+//! later affected-key failure cannot leave earlier projections changed.
 //!
 //! Native attention reads use the existing source-bound bridge tables when
 //! they are present alongside compact storage, translate the support-observation
@@ -626,6 +628,39 @@ pub(crate) fn rebuild_request_projection(
     keys: &[(String, String)],
     sequence: i64,
 ) -> Result<()> {
+    if connection.is_autocommit() {
+        return Err(StoreError::Invalid(
+            "request projection rebuild requires writer transaction",
+        ));
+    }
+    if sequence < 0 {
+        return Err(StoreError::Invalid(
+            "request projection watermark is invalid",
+        ));
+    }
+
+    connection.execute_batch("SAVEPOINT c08_request_projection_rebuild")?;
+    let result = rebuild_request_projection_in_savepoint(connection, keys, sequence);
+    match result {
+        Ok(()) => {
+            connection.execute_batch("RELEASE c08_request_projection_rebuild")?;
+            Ok(())
+        }
+        Err(error) => {
+            connection.execute_batch(
+                "ROLLBACK TO c08_request_projection_rebuild;
+                 RELEASE c08_request_projection_rebuild",
+            )?;
+            Err(error)
+        }
+    }
+}
+
+fn rebuild_request_projection_in_savepoint(
+    connection: &Connection,
+    keys: &[(String, String)],
+    sequence: i64,
+) -> Result<()> {
     for (source_id, session_id) in keys.iter().collect::<BTreeSet<_>>() {
         rebuild_request_session(connection, source_id, session_id, sequence)?;
     }
@@ -638,6 +673,21 @@ fn rebuild_request_session(
     session_id: &str,
     sequence: i64,
 ) -> Result<()> {
+    let has_future_interval: bool = connection.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM agenturm_request_index
+             WHERE source_id = ?1 AND session_id = ?2
+               AND (valid_from > ?3 OR (valid_until IS NOT NULL AND valid_until > ?3))
+         )",
+        params![source_id, session_id, sequence],
+        |row| row.get(0),
+    )?;
+    if has_future_interval {
+        return Err(StoreError::Invalid(
+            "request projection watermark precedes retained intervals",
+        ));
+    }
+
     let source_key =
         v2_identity::lookup_source(connection, source_id).map_err(map_identity_error)?;
     let session_key = match source_key {

@@ -21,7 +21,9 @@
 //! historical pages aggregate compact observation rows at the snapshot
 //! watermark, and only the bounded page reverse-maps dictionary identities,
 //! decodes C04 kind/state codes and reads sparse lifecycle/relationship/worker
-//! facts through the C06 compact indexes.
+//! facts through the C06 compact indexes. Historical scans fail closed above
+//! [`HISTORICAL_SCAN_BUDGET`] examined compact rows; pinned historical scans
+//! account only for their indexed session-key ranges.
 //!
 //! # Projection helpers
 //!
@@ -89,11 +91,36 @@ pub(crate) const CURRENT_PINNED_SQL: &str = "WITH pinned(harness_id, session_id)
       AND session.session_id = CAST(summary.session_id AS BLOB)
      ORDER BY summary.last_activity_unix_ns DESC, summary.source_id DESC,
               summary.session_id DESC
-     LIMIT ?2";
+      LIMIT ?2";
+
+/// Maximum compact observation rows examined by a historical roster read.
+/// Current-summary reads are served by the activity index and do not use this
+/// budget. Historical reads fail closed rather than scanning an unbounded
+/// observation history.
+pub(crate) const HISTORICAL_SCAN_BUDGET: usize = 4_096;
+
+/// This bounded covering-index probe counts at most `budget + 1` rows. The
+/// unpinned historical aggregate traverses this same index, so it only runs
+/// after the probe proves the complete table is within budget.
+pub(crate) const HISTORICAL_SCAN_PROBE_SQL: &str = "SELECT COUNT(*) FROM (
+         SELECT 1 FROM agenturm_observations
+         INDEXED BY agenturm_observations_by_session
+         LIMIT ?1
+     )";
+
+/// Count at most `?3` rows in one indexed source/session range before running a
+/// historical pinned aggregate over that same range.
+pub(crate) const HISTORICAL_PINNED_SCAN_PROBE_SQL: &str = "SELECT COUNT(*) FROM (
+         SELECT 1 FROM agenturm_observations AS observation
+         INDEXED BY agenturm_observations_by_session
+         WHERE observation.source_key = ?1 AND observation.session_key = ?2
+         LIMIT ?3
+     )";
 
 /// Historical roster page at a pinned receipt watermark. Aggregate rows are
-/// bounded to the visible history and ordered by external source/session bytes
-/// from the C02 dictionaries; internal key allocation order is never ordering.
+/// bounded by [`HISTORICAL_SCAN_BUDGET`] and ordered by external source/session
+/// bytes from the C02 dictionaries; internal key allocation order is never
+/// ordering.
 pub(crate) const HISTORICAL_ROSTER_SQL: &str = "SELECT source.source_id,
             session.session_id, activity.latest_activity,
             activity.latest_sequence, activity.observation_count,
@@ -127,8 +154,8 @@ const HISTORICAL_PINNED_AGG_SQL: &str =
     "SELECT MAX(observed_at_unix_ns), MAX(history_sequence), COUNT(*)
      FROM agenturm_observations AS observation
      INDEXED BY agenturm_observations_by_session
-     WHERE observation.source_key = ?1 AND observation.session_key = ?2
-       AND observation.history_sequence <= ?3";
+      WHERE observation.source_key = ?1 AND observation.session_key = ?2
+        AND observation.history_sequence <= ?3";
 
 // Sparse lifecycle facts use the C06 `agenturm_session_facts_by_kind` index.
 // Superseded revisions and retired higher revisions are excluded exactly like
@@ -234,24 +261,24 @@ const RELATIONSHIP_SQL: &str = "SELECT relationship.kind_json, relationship.kind
             relationship.state_code
      FROM agenturm_observations AS relationship
      INDEXED BY agenturm_session_facts_by_kind
-     WHERE relationship.session_key = ?1 AND relationship.source_key = ?2
-       AND relationship.kind_code IN (9, 19) AND relationship.kind_code = 19
-       AND relationship.history_sequence <= ?3 AND relationship.history_sequence >= ?4
+      WHERE relationship.session_key = ?1 AND relationship.source_key = ?2
+        AND relationship.kind_code IN (9, 19) AND relationship.kind_code = 19
+        AND relationship.history_sequence <= ?3
        AND NOT EXISTS (
            SELECT 1 FROM agenturm_observations AS correction
            WHERE correction.source_key = relationship.source_key
              AND correction.event_id = relationship.event_id
              AND correction.revision > relationship.revision
              AND correction.history_sequence <= ?3)
-       AND NOT EXISTS (
-           SELECT 1 FROM agenturm_retired_observations AS retired
-           WHERE retired.source_id = ?5
+        AND NOT EXISTS (
+            SELECT 1 FROM agenturm_retired_observations AS retired
+            WHERE retired.source_id = ?4
              AND retired.event_id = relationship.event_id
              AND retired.revision > relationship.revision)
-       AND (relationship.turn_id IS NULL
-            OR (CASE WHEN relationship.turn_id = ?6 THEN ?7 ELSE ?8 END) IS NULL
-            OR relationship.history_sequence >=
-               (CASE WHEN relationship.turn_id = ?6 THEN ?7 ELSE ?8 END))
+        AND (relationship.turn_id IS NULL
+             OR (CASE WHEN relationship.turn_id = ?5 THEN ?6 ELSE ?7 END) IS NULL
+             OR relationship.history_sequence >=
+                (CASE WHEN relationship.turn_id = ?5 THEN ?6 ELSE ?7 END))
      ORDER BY relationship.observed_at_unix_ns DESC,
               relationship.event_id DESC, relationship.revision DESC
      LIMIT 1";
@@ -265,10 +292,11 @@ const WORKER_LIFECYCLE_SQL: &str = "WITH ranked AS (
                     ORDER BY lifecycle.observed_at_unix_ns DESC,
                              lifecycle.event_id DESC, lifecycle.revision DESC
                 ) AS anchor_rank
-         FROM agenturm_observations AS lifecycle
+          FROM agenturm_observations AS lifecycle
          INDEXED BY agenturm_worker_lifecycles_by_session
-         WHERE lifecycle.session_key = ?1 AND lifecycle.source_key = ?2
-           AND lifecycle.worker_id IS NOT NULL AND lifecycle.kind_code = 9
+          WHERE lifecycle.session_key = ?1 AND lifecycle.source_key = ?2
+            AND lifecycle.worker_id IS NOT NULL AND lifecycle.turn_id IS NOT NULL
+            AND lifecycle.kind_code = 9
            AND lifecycle.history_sequence <= ?3 AND lifecycle.history_sequence >= ?4
            AND NOT EXISTS (
                SELECT 1 FROM agenturm_observations AS correction
@@ -734,6 +762,7 @@ fn query_historical_rows(
             &keys.into_iter().collect::<Vec<_>>(),
         )?);
     }
+    ensure_unpinned_historical_scan_budget(connection)?;
     let (before_time, before_source, before_session) = match query.before.as_ref() {
         Some(before) => (
             Some(
@@ -803,7 +832,7 @@ fn query_historical_pinned(
     for key in keys {
         unique.insert((key.harness_id.clone(), key.session_id.clone()));
     }
-    let mut rows = Vec::new();
+    let mut resolved = Vec::new();
     for (harness_id, session_id) in unique {
         let Some((source_key, source_bytes)) = lookup_source_record(connection, &harness_id)?
         else {
@@ -820,6 +849,32 @@ fn query_historical_pinned(
         if decoded_session != session_id {
             return Err(StoreError::Invalid("stored session ID is invalid"));
         }
+        resolved.push((harness_id, session_id, source_key, session_key));
+    }
+
+    // Each probe uses the same source/session index range as the aggregate and
+    // reads at most the remaining budget plus one row. Prove the total work
+    // bound before running any pinned aggregate.
+    let mut remaining = HISTORICAL_SCAN_BUDGET;
+    for (_, _, source_key, session_key) in &resolved {
+        let probe_limit = remaining.checked_add(1).ok_or(StoreError::Invalid(
+            "historical session scan budget is invalid",
+        ))?;
+        let examined = historical_scan_probe_count(
+            connection,
+            Some((*source_key, *session_key)),
+            probe_limit,
+        )?;
+        if examined > remaining {
+            return Err(StoreError::Invalid(
+                "historical session scan budget exceeded",
+            ));
+        }
+        remaining -= examined;
+    }
+
+    let mut rows = Vec::new();
+    for (harness_id, session_id, source_key, session_key) in resolved {
         let (latest, sequence, count): (Option<i64>, Option<i64>, i64) = connection.query_row(
             HISTORICAL_PINNED_AGG_SQL,
             params![source_key, session_key, watermark],
@@ -848,6 +903,42 @@ fn query_historical_pinned(
             .then_with(|| right.session_id.as_bytes().cmp(left.session_id.as_bytes()))
     });
     Ok(rows)
+}
+
+fn ensure_unpinned_historical_scan_budget(connection: &Connection) -> Result<()> {
+    let probe_limit = HISTORICAL_SCAN_BUDGET
+        .checked_add(1)
+        .ok_or(StoreError::Invalid(
+            "historical session scan budget is invalid",
+        ))?;
+    let examined = historical_scan_probe_count(connection, None, probe_limit)?;
+    if examined > HISTORICAL_SCAN_BUDGET {
+        return Err(StoreError::Invalid(
+            "historical session scan budget exceeded",
+        ));
+    }
+    Ok(())
+}
+
+/// Return bounded index rows examined. The unpinned aggregate can traverse the
+/// complete observation index; pinned probes seek one source/session range.
+fn historical_scan_probe_count(
+    connection: &Connection,
+    source_session: Option<(i64, i64)>,
+    limit: usize,
+) -> Result<usize> {
+    let limit = i64::try_from(limit)
+        .map_err(|_| StoreError::Invalid("historical scan limit is invalid"))?;
+    let count: i64 = if let Some((source_key, session_key)) = source_session {
+        connection.query_row(
+            HISTORICAL_PINNED_SCAN_PROBE_SQL,
+            params![source_key, session_key, limit],
+            |row| row.get(0),
+        )?
+    } else {
+        connection.query_row(HISTORICAL_SCAN_PROBE_SQL, params![limit], |row| row.get(0))?
+    };
+    usize::try_from(count).map_err(|_| StoreError::Invalid("historical scan count is invalid"))
 }
 
 fn lookup_source_record(
@@ -1063,7 +1154,7 @@ fn load_facts(
     let mut worker_lifecycles_truncated = false;
     let mut seen_workers = BTreeSet::new();
     for (kind_json, kind_code, state_code, observed_at, worker_id, turn_id) in worker_rows {
-        let Some(worker_id) = worker_id else {
+        let (Some(worker_id), Some(turn_id)) = (worker_id, turn_id) else {
             continue;
         };
         if !seen_workers.insert((worker_id.clone(), turn_id.clone())) {
@@ -1079,7 +1170,7 @@ fn load_facts(
             state_code,
             observed_at,
             Some(worker_id),
-            turn_id,
+            Some(turn_id),
             "stored worker lifecycle is invalid",
         )?;
         worker_lifecycles.push(lifecycle);
@@ -1092,7 +1183,6 @@ fn load_facts(
                 keys.session_key,
                 keys.source_key,
                 watermark,
-                gap,
                 keys.source_id,
                 top_turn.as_deref(),
                 runner_sequence,
