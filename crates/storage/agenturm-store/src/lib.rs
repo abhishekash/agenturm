@@ -45,6 +45,7 @@ pub mod storage_status;
 mod telemetry_log_text;
 mod telemetry_payload;
 pub mod usage_history;
+pub(crate) mod v2_admission;
 #[cfg(test)]
 mod v2_fault_tests;
 mod v2_identity;
