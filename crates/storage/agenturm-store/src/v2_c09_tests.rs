@@ -3518,6 +3518,242 @@ fn v2_c09_cross_source_trace_anchor_work_is_bounded_and_indexed() {
 }
 
 #[test]
+fn v2_c09_cross_source_log_anchor_work_is_bounded_and_scope_safe() {
+    let mut fixture = PairFixture::open("log-anchor-work");
+    let day = 10 * DAY_NS;
+    let session = "log-anchor-budget-session";
+    let known_turn = "known-log-turn";
+    let known_worker = "known-log-worker";
+    fixture.commit_source(
+        HARNESS_A,
+        vec![stored_row(
+            "log-anchor-known",
+            0,
+            Some(session),
+            Some(known_worker),
+            Some(known_turn),
+            None,
+            day + 1,
+            StoredKind::Activity {
+                category: "work".into(),
+            },
+        )],
+    );
+    let make_log = |index: u64, turn: &str, worker: &str, at: u64, input: u64| {
+        stored_row(
+            &format!("otlp-log:{index:064x}"),
+            0,
+            Some(session),
+            Some(worker),
+            Some(turn),
+            None,
+            at,
+            StoredKind::OtlpActivityLog(OtlpActivityLog {
+                reported_error: false,
+                target_source_id: Some(HARNESS_A.to_owned()),
+                usage: Some(LogTokenUsage {
+                    input_tokens: Some(input),
+                    output_tokens: None,
+                    cache_read_input_tokens: None,
+                    cache_write_input_tokens: None,
+                    reasoning_output_tokens: None,
+                    total_tokens: None,
+                }),
+                cost: None,
+            }),
+        )
+    };
+    fixture.commit_source(
+        OTLP,
+        vec![
+            make_log(1, known_turn, known_worker, day + 30_000, 1),
+            make_log(
+                2,
+                "missing-log-turn",
+                "missing-log-worker",
+                day + 31_000,
+                100,
+            ),
+        ],
+    );
+    let query = UsageHistoryQuery {
+        source_id: Some(ExtensionId::parse(HARNESS_A).unwrap()),
+        session_id: Some(session.to_owned()),
+        snapshot_id: None,
+        end_unix_ns: day + 100_000,
+    };
+    let initial_v1 = fixture.v1.query_usage_history(&query, None).unwrap();
+    let initial_v2 = query_usage_history(&fixture.compact, &query, None).unwrap();
+    assert_eq!(initial_v2, initial_v1, "in-budget log scope matches V1");
+    let initial_logs = initial_v2.days[6].logs.as_ref().expect("known log");
+    assert_eq!(initial_logs.logs, 1);
+    assert_eq!(initial_logs.tokens.input_tokens.as_deref(), Some("1"));
+    assert!(!initial_v2.scan_limited);
+
+    let mut remaining = 16_384usize;
+    let mut ordinal = 0usize;
+    while remaining > 0 {
+        let count = remaining.min(1_024);
+        let rows = (ordinal..ordinal + count)
+            .map(|index| {
+                let turn = format!("decoy-log-turn-{index:05}");
+                let worker = format!("decoy-log-worker-{index:05}");
+                stored_row(
+                    &format!("log-anchor-decoy-{index:05}"),
+                    0,
+                    Some(session),
+                    Some(&worker),
+                    Some(&turn),
+                    None,
+                    day + 100 + index as u64,
+                    StoredKind::Activity {
+                        category: "work".into(),
+                    },
+                )
+            })
+            .collect();
+        fixture.commit_source(HARNESS_A, rows);
+        ordinal += count;
+        remaining -= count;
+    }
+    fixture.commit_source(
+        HARNESS_A,
+        vec![stored_row(
+            "log-anchor-late",
+            0,
+            Some(session),
+            Some("late-log-worker"),
+            Some("late-log-turn"),
+            None,
+            day + 20_000,
+            StoredKind::Activity {
+                category: "work".into(),
+            },
+        )],
+    );
+    fixture.commit_source(
+        OTLP,
+        vec![make_log(
+            3,
+            "late-log-turn",
+            "late-log-worker",
+            day + 32_000,
+            30,
+        )],
+    );
+
+    let latest_v1 = fixture.v1.query_usage_history(&query, None).unwrap();
+    let mut work = super::v2_projection_usage::UsageProjectionWork::default();
+    let latest_v2 = super::v2_projection_usage::query_usage_history_with_work(
+        &fixture.compact,
+        &query,
+        None,
+        &mut work,
+    )
+    .unwrap();
+    assert!(latest_v1.days[6].logs.is_some());
+    assert_eq!(latest_v1.days[6].logs.as_ref().unwrap().logs, 2);
+    assert!(latest_v2.scan_limited, "late anchor coverage is partial");
+    let logs = latest_v2.days[6]
+        .logs
+        .as_ref()
+        .expect("proven anchored log");
+    assert_eq!(
+        logs.logs, 1,
+        "missing and out-of-budget anchors do not leak"
+    );
+    assert_eq!(
+        logs.tokens.input_tokens.as_deref(),
+        Some("1"),
+        "unanchored token reports are not included"
+    );
+    assert_eq!(
+        latest_v2.days[6].combined.tokens.input_tokens.as_deref(),
+        Some("1"),
+        "combined usage includes only the proven anchor"
+    );
+    assert_eq!(work.scope_anchor_candidates, 16_385);
+    assert_eq!(work.activity_log_candidates, 16_385);
+    assert_eq!(work.activity_log_rows_examined, 3);
+    assert!(work.scope_anchor_vm_steps < 500_000);
+    assert!(work.activity_log_vm_steps < 2_000_000);
+
+    let log_plan = fixture
+        .compact
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             WITH candidates AS MATERIALIZED (
+                 SELECT o.source_key, o.event_id, o.revision, o.observed_at_unix_ns
+                 FROM agenturm_observations AS o
+                      INDEXED BY agenturm_observations_by_time
+                 WHERE o.observed_at_unix_ns >= ?1 AND o.observed_at_unix_ns < ?2
+                 ORDER BY o.observed_at_unix_ns DESC, o.source_key DESC,
+                          o.event_id DESC, o.revision DESC
+                 LIMIT ?3
+             )
+             SELECT o.observed_at_unix_ns
+             FROM candidates AS c
+             JOIN agenturm_observations AS o
+               ON o.source_key = c.source_key AND o.event_id = c.event_id
+                  AND o.revision = c.revision
+             JOIN agenturm_v2_source_keys AS s ON s.source_key = o.source_key
+             LEFT JOIN agenturm_v2_session_keys AS ss
+               ON ss.session_key = o.session_key AND ss.source_key = o.source_key
+             WHERE o.scope = 'session' AND o.kind_code = 15 AND o.revision = 0
+               AND substr(CAST(s.source_id AS TEXT), 1, 5) = 'otlp.'
+               AND json_extract(o.kind_json, '$.kind') = 'otlp_activity_log'
+               AND o.history_sequence <= ?7 AND ss.session_id = ?4
+               AND (s.source_id = ?5 OR
+                    json_extract(o.kind_json, '$.target_source_id') = ?6)
+               AND NOT EXISTS (
+                   SELECT 1 FROM agenturm_observations AS t
+                   WHERE t.scope = 'session' AND t.source_key = o.source_key
+                     AND t.session_key = o.session_key AND t.kind_code = 26
+                     AND t.revision = 0 AND t.history_sequence <= ?7
+                     AND t.event_id = 'otlp:' ||
+                         json_extract(t.kind_json, '$.trace_id') || ':' ||
+                         json_extract(t.kind_json, '$.span_id')
+                     AND json_extract(t.kind_json, '$.target_source_id')
+                         IS json_extract(o.kind_json, '$.target_source_id')
+               )",
+        )
+        .unwrap()
+        .query_map(
+            params![
+                day as i64,
+                (day + 100_000) as i64,
+                16_384,
+                session.as_bytes(),
+                HARNESS_A.as_bytes(),
+                HARNESS_A,
+                i64::MAX
+            ],
+            |row| row.get::<_, String>(3),
+        )
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        log_plan
+            .iter()
+            .any(|detail| detail.contains("agenturm_observations_by_time")),
+        "bounded log candidates must use the time index: {log_plan:?}"
+    );
+    assert!(
+        log_plan
+            .iter()
+            .all(|detail| !detail.contains("TEMP B-TREE")),
+        "bounded log scan must not sort: {log_plan:?}"
+    );
+    assert!(
+        log_plan
+            .iter()
+            .all(|detail| !detail.contains("agenturm_observations_by_session")),
+        "log scoping must not perform a correlated native-anchor session scan: {log_plan:?}"
+    );
+}
+
+#[test]
 fn v2_c09_eval_parity() {
     let mut fixture = PairFixture::open("eval-parity");
     let trace1 = "1".repeat(32);

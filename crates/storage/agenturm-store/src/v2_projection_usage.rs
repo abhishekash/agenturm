@@ -32,6 +32,7 @@ const MAX_PER_TRACE: usize = 1_024;
 const MAX_TRACE_LOOKUP_SCAN_ROWS: usize = MAX_MEMBERS;
 const MAX_LOGS: usize = 8_192;
 const MAX_LOG_SCAN_ROWS: usize = 16_384;
+const MAX_LOG_ANCHOR_SCAN_ROWS: usize = 16_384;
 pub(super) const MAX_STRUCTURAL_SCAN_ROWS: usize = 16_384;
 const USAGE_CANDIDATE_PAGE_ROWS: usize = 64;
 
@@ -43,6 +44,7 @@ pub(super) struct UsageProjectionWork {
     pub(super) scope_anchor_candidates: usize,
     pub(super) trace_member_candidates: usize,
     pub(super) activity_log_candidates: usize,
+    pub(super) activity_log_rows_examined: usize,
     pub(super) sqlite_vm_steps: usize,
     pub(super) raw_usage_vm_steps: usize,
     pub(super) structural_vm_steps: usize,
@@ -350,6 +352,8 @@ struct ScopeFilter {
 
 #[derive(Default)]
 struct ScopeAnchors {
+    loaded: bool,
+    scan_limited: bool,
     has_any: bool,
     turn_workers: BTreeSet<(String, Option<String>)>,
 }
@@ -397,13 +401,14 @@ fn query_scope_anchors(
     connection: &Connection,
     scope: &ScopeFilter,
     watermark: i64,
+    scan_budget: usize,
     work: &mut UsageProjectionWork,
 ) -> Result<(ScopeAnchors, bool)> {
     let (Some(source_key), Some(session_key)) = (scope.native_source_key, scope.native_session_key)
     else {
         return Ok((ScopeAnchors::default(), false));
     };
-    let limit = i64::try_from(MAX_STRUCTURAL_SCAN_ROWS.saturating_add(1))
+    let limit = i64::try_from(scan_budget.saturating_add(1))
         .map_err(|_| StoreError::Invalid("trace anchor scan limit is invalid"))?;
     let mut statement = connection.prepare(
         "SELECT scope, history_sequence, kind_code, turn_id, worker_id
@@ -416,7 +421,7 @@ fn query_scope_anchors(
     let mut candidates = 0usize;
     while let Some(row) = rows.next()? {
         candidates = candidates.saturating_add(1);
-        if candidates > MAX_STRUCTURAL_SCAN_ROWS {
+        if candidates > scan_budget {
             break;
         }
         let anchor_scope: String = row.get(0)?;
@@ -438,7 +443,10 @@ fn query_scope_anchors(
         .scope_anchor_vm_steps
         .saturating_add(record_vm_steps(&statement, work));
     work.scope_anchor_candidates = work.scope_anchor_candidates.saturating_add(candidates);
-    Ok((anchors, candidates > MAX_STRUCTURAL_SCAN_ROWS))
+    let scan_limited = candidates > scan_budget;
+    anchors.loaded = true;
+    anchors.scan_limited = scan_limited;
+    Ok((anchors, scan_limited))
 }
 
 struct UsageMergeItem {
@@ -1370,7 +1378,13 @@ fn query_structural_candidates(
             .is_some_and(|source_id| source_id != stream.source_id)
     });
     let (anchors, anchors_limited) = if needs_anchors {
-        query_scope_anchors(connection, &scope, watermark, work)?
+        query_scope_anchors(
+            connection,
+            &scope,
+            watermark,
+            MAX_STRUCTURAL_SCAN_ROWS,
+            work,
+        )?
     } else {
         (ScopeAnchors::default(), false)
     };
@@ -1826,7 +1840,7 @@ fn query_trace_window(
     native: &[NativeEvidence; USAGE_DAYS],
     totals: &mut DailyTelemetry,
     work: &mut UsageProjectionWork,
-) -> Result<()> {
+) -> Result<ScopeAnchors> {
     let scope = ScopeFilter::new(connection, query)?;
     let (candidates, cutoff_time, scan_limited, anchors) = query_structural_candidates(
         connection,
@@ -1938,7 +1952,7 @@ fn query_trace_window(
             &native[day],
         );
     }
-    Ok(())
+    Ok(anchors)
 }
 
 fn query_log_window(
@@ -1948,17 +1962,36 @@ fn query_log_window(
     cutoff: u64,
     watermark: i64,
     allowed_sources: Option<&BTreeSet<ExtensionId>>,
+    shared_anchors: &ScopeAnchors,
     native: &[NativeEvidence; USAGE_DAYS],
     totals: &mut DailyTelemetry,
     work: &mut UsageProjectionWork,
 ) -> Result<()> {
     let scope = ScopeFilter::new(connection, query)?;
+    let needs_anchor_scope = query.session_id.is_some()
+        && scope.native_source_key.is_some()
+        && scope.native_session_key.is_some();
+    let fallback_anchors = if needs_anchor_scope && !shared_anchors.loaded {
+        let (anchors, _) = query_scope_anchors(
+            connection,
+            &scope,
+            watermark,
+            MAX_LOG_ANCHOR_SCAN_ROWS,
+            work,
+        )?;
+        Some(anchors)
+    } else {
+        None
+    };
+    // Cross-source logs are admitted only by this bounded native-anchor set;
+    // when it is incomplete, unmatched candidates mark their day partial below.
+    let anchors = fallback_anchors.as_ref().unwrap_or(shared_anchors);
     let scan_limit = i64::try_from(MAX_LOG_SCAN_ROWS + 1)
         .map_err(|_| StoreError::Invalid("activity log scan limit is invalid"))?;
     let lower = first.max(cutoff);
     let mut scan = connection.prepare(
         "WITH candidates AS MATERIALIZED (
-             SELECT o.observed_at_unix_ns
+             SELECT o.source_key, o.event_id, o.revision, o.observed_at_unix_ns
              FROM agenturm_observations AS o INDEXED BY agenturm_observations_by_time
              WHERE o.observed_at_unix_ns >= ?1 AND o.observed_at_unix_ns < ?2
              ORDER BY o.observed_at_unix_ns DESC, o.source_key DESC,
@@ -2036,25 +2069,9 @@ fn query_log_window(
                 let own_source_ph = bindings.len();
                 bindings.push(Value::Text(filter_source.to_owned()));
                 let target_ph = bindings.len();
-                bindings.push(Value::Integer(
-                    scope.native_source_key.expect("native source"),
-                ));
-                let anchor_source_ph = bindings.len();
-                bindings.push(Value::Integer(
-                    scope.native_session_key.expect("native session"),
-                ));
-                let anchor_session_ph = bindings.len();
                 clauses.push(format!(
                     "(s.source_id = ?{own_source_ph}
-                      OR (json_extract(o.kind_json, '$.target_source_id') = ?{target_ph}
-                          AND EXISTS (SELECT 1 FROM agenturm_observations AS anchor
-                             WHERE anchor.source_key = ?{anchor_source_ph}
-                               AND anchor.session_key = ?{anchor_session_ph}
-                               AND anchor.scope = 'session'
-                               AND anchor.history_sequence <= {watermark_ph}
-                               AND anchor.kind_code <> 26
-                               AND (o.turn_id IS NULL OR (anchor.turn_id = o.turn_id
-                                    AND anchor.worker_id IS o.worker_id)))))"
+                      OR json_extract(o.kind_json, '$.target_source_id') = ?{target_ph})"
                 ));
             }
             _ => clauses.push(format!(
@@ -2077,19 +2094,10 @@ fn query_log_window(
               AND json_extract(t.kind_json, '$.target_source_id')
                   IS json_extract(o.kind_json, '$.target_source_id'))"
     ));
-    let limit_ph = bind(
-        &mut bindings,
-        Value::Integer(
-            i64::try_from(MAX_LOGS + 1)
-                .map_err(|_| StoreError::Invalid("activity log limit is invalid"))?,
-        ),
-    );
     let scan_limit_ph = bind(&mut bindings, Value::Integer(MAX_LOG_SCAN_ROWS as i64));
     let sql = format!(
         "WITH candidates AS MATERIALIZED (
-             SELECT o.source_key, o.event_id, o.revision, o.history_sequence,
-                    o.scope, o.session_key, o.turn_id, o.worker_id,
-                    o.observed_at_unix_ns, o.kind_json, o.kind_code, o.state_code
+             SELECT o.source_key, o.event_id, o.revision, o.observed_at_unix_ns
              FROM agenturm_observations AS o INDEXED BY agenturm_observations_by_time
              WHERE o.observed_at_unix_ns >= {lower_ph}
                AND o.observed_at_unix_ns < {end_ph}
@@ -2097,26 +2105,102 @@ fn query_log_window(
                       o.event_id DESC, o.revision DESC
              LIMIT {scan_limit_ph}
          )
-         SELECT o.observed_at_unix_ns, ss.session_id,
-                length(CAST(o.kind_json AS BLOB)), o.kind_json, o.kind_code, o.state_code
-         FROM candidates AS o
-         JOIN agenturm_v2_source_keys AS s ON s.source_key = o.source_key
-         LEFT JOIN agenturm_v2_session_keys AS ss
-           ON ss.session_key = o.session_key AND ss.source_key = o.source_key
-         WHERE {}
-         ORDER BY o.observed_at_unix_ns DESC, CAST(s.source_id AS TEXT), o.event_id
-         LIMIT {limit_ph}",
+          SELECT o.observed_at_unix_ns, ss.session_id, o.source_key, o.turn_id, o.worker_id,
+                 CAST(s.source_id AS TEXT), o.event_id, o.revision,
+                 json_extract(o.kind_json, '$.target_source_id')
+          FROM candidates AS c
+          JOIN agenturm_observations AS o
+            ON o.source_key = c.source_key AND o.event_id = c.event_id
+               AND o.revision = c.revision
+          JOIN agenturm_v2_source_keys AS s ON s.source_key = o.source_key
+          LEFT JOIN agenturm_v2_session_keys AS ss
+            ON ss.session_key = o.session_key AND ss.source_key = o.source_key
+          WHERE {}",
         clauses.join(" AND ")
     );
     let mut statement = connection.prepare(&sql)?;
     let mut rows = statement.query(params_from_iter(bindings.iter().cloned()))?;
-    for index in 0..=MAX_LOGS {
-        let Some(row) = rows.next()? else {
-            break;
-        };
+    let mut log_candidates = Vec::new();
+    let mut log_rows_examined = 0usize;
+    while let Some(row) = rows.next()? {
+        log_rows_examined = log_rows_examined.saturating_add(1);
         let observed_at: i64 = row.get(0)?;
         let observed_at = u64::try_from(observed_at)
             .map_err(|_| StoreError::Invalid("stored timestamp is invalid"))?;
+        let source_key: i64 = row.get(2)?;
+        let turn_id: Option<String> = row.get(3)?;
+        let worker_id: Option<String> = row.get(4)?;
+        let source_id: String = row.get(5)?;
+        let event_id: String = row.get(6)?;
+        let revision: i64 = row.get(7)?;
+        let target_source_id: Option<String> = row.get(8)?;
+        let scope_matches = match scope.source_filter.as_deref() {
+            None => true,
+            Some(_) if scope.native_source_key == Some(source_key) => true,
+            Some(source_id)
+                if target_source_id.as_deref() == Some(source_id)
+                    && query.session_id.is_some()
+                    && scope.native_source_key.is_some()
+                    && scope.native_session_key.is_some() =>
+            {
+                anchors.matches(turn_id.as_deref(), worker_id.as_deref())
+            }
+            Some(_) => false,
+        };
+        if !scope_matches {
+            let unresolved_cross_source = scope
+                .source_filter
+                .as_deref()
+                .zip(target_source_id.as_deref())
+                .is_some_and(|(source_id, target)| {
+                    target == source_id
+                        && scope.native_source_key.is_some_and(|key| key != source_key)
+                        && query.session_id.is_some()
+                        && anchors.scan_limited
+                });
+            if unresolved_cross_source {
+                let day = day_index(observed_at, first)?;
+                totals.partial_before_day = Some(
+                    totals
+                        .partial_before_day
+                        .map_or(day, |earlier| earlier.max(day)),
+                );
+            }
+            continue;
+        }
+        let session_bytes: Option<Vec<u8>> = row.get(1)?;
+        let session = session_bytes.map(decode_stored_session).transpose()?;
+        log_candidates.push((
+            observed_at,
+            source_id,
+            event_id,
+            source_key,
+            revision,
+            session,
+        ));
+    }
+    drop(rows);
+    work.activity_log_vm_steps = work
+        .activity_log_vm_steps
+        .saturating_add(record_vm_steps(&statement, work));
+    work.activity_log_rows_examined = work
+        .activity_log_rows_examined
+        .saturating_add(log_rows_examined);
+    log_candidates.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.as_bytes().cmp(right.1.as_bytes()))
+            .then_with(|| left.2.as_bytes().cmp(right.2.as_bytes()))
+    });
+    let mut payload_statement = connection.prepare(
+        "SELECT length(CAST(kind_json AS BLOB)), kind_json, kind_code, state_code
+         FROM agenturm_observations
+         WHERE source_key = ?1 AND event_id = ?2 AND revision = ?3",
+    )?;
+    for (index, (observed_at, _source_id, _event_id, source_key, revision, session)) in
+        log_candidates.into_iter().enumerate()
+    {
         let day = day_index(observed_at, first)?;
         if index == MAX_LOGS {
             totals.partial_before_day = Some(
@@ -2126,9 +2210,16 @@ fn query_log_window(
             );
             break;
         }
-        let session_bytes: Option<Vec<u8>> = row.get(1)?;
-        let session = session_bytes.map(decode_stored_session).transpose()?;
-        let length: i64 = row.get(2)?;
+        let payload = payload_statement
+            .query_row(params![source_key, _event_id, revision], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()?
+            .ok_or(StoreError::Invalid("retained activity log disappeared"))?;
+        let (length, json, kind_code, state_code): (i64, String, i64, Option<i64>) = payload;
+        work.activity_log_vm_steps = work
+            .activity_log_vm_steps
+            .saturating_add(record_vm_steps(&payload_statement, work));
         let length = usize::try_from(length)
             .map_err(|_| StoreError::Invalid("stored observation kind length is invalid"))?;
         if length > MAX_KIND_JSON_BYTES {
@@ -2136,14 +2227,11 @@ fn query_log_window(
                 "stored observation kind exceeds byte limit",
             ));
         }
-        let json: String = row.get(3)?;
         if json.len() != length {
             return Err(StoreError::Invalid(
                 "stored observation kind length is invalid",
             ));
         }
-        let kind_code: i64 = row.get(4)?;
-        let state_code: Option<i64> = row.get(5)?;
         let kind = decode_observation_kind(kind_code, state_code, &json)?;
         let KernelObservationKind::OtlpActivityLog(log) = kind else {
             return Err(StoreError::Invalid("unexpected retained activity log kind"));
@@ -2190,10 +2278,6 @@ fn query_log_window(
             combined.costs.add(&cost.currency, cost.nanounits);
         }
     }
-    drop(rows);
-    work.activity_log_vm_steps = work
-        .activity_log_vm_steps
-        .saturating_add(record_vm_steps(&statement, work));
     Ok(())
 }
 
@@ -2214,7 +2298,7 @@ fn query_daily_telemetry(
         partial_before_day: None,
         membership_limited: false,
     };
-    query_trace_window(
+    let anchors = query_trace_window(
         connection,
         query,
         first,
@@ -2232,6 +2316,7 @@ fn query_daily_telemetry(
         cutoff,
         watermark,
         allowed_sources,
+        &anchors,
         native,
         &mut totals,
         work,
