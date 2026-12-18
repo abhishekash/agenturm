@@ -1353,8 +1353,8 @@ def evaluate_evidence(evidence, *, artifact_root=None, ci_verifier=None):
         "and avoid dual writes.",
         "Run the full A01, candidate A03, candidate A04, and four-repeat million-row "
         "performance evidence against that wired implementation.",
-        "Resolve trace-overflow parity: V1 returns partial coverage while compact "
-        "currently fails with TraceScopeTooLarge; do not waive this mismatch.",
+        "Verify trace-overflow partial-coverage parity through the integrated "
+        "schema-36 Store dispatch; the compact fixture does not exercise that dispatch.",
     ]
     return {
         "schema": SCHEMA,
