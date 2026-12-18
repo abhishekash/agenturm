@@ -57,8 +57,8 @@ regardless of how often that page was written to the WAL.
 The committed image is smaller by **4,288,512 B (1,047 pages, 28.00%)** for
 standard and **4,329,472 B (1,057 pages, 33.67%)** for tool-heavy. The
 observation table is the largest committed object in every layout. The
-by-session index is the largest secondary index and remains present because
-session-ordered history and related readers use it.
+by-source-time index is the largest committed secondary index. The by-session
+index contributes the most WAL frames and supports session-ordered readers.
 
 ## WAL frame volume and write amplification
 
