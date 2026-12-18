@@ -2,6 +2,7 @@
 use super::navigation::{self, Pointer, Target};
 use super::*;
 use agenturm_kernel::native_review::NativeRequestKind;
+use agenturm_kernel::work_summary::{CoverageReason, SummaryValue};
 use ratatui::widgets::HighlightSpacing;
 use std::{collections::BTreeMap, ops::Range};
 
@@ -969,6 +970,7 @@ fn request_kind(request: &RequestEntry) -> Option<NativeRequestKind> {
     })
 }
 
+#[cfg(test)]
 pub(super) fn attention_context(row: &RecordedSession) -> Option<String> {
     if row.pending_requests.is_empty() {
         return None;
@@ -1609,6 +1611,107 @@ fn short_path(path: &str, width: u16) -> String {
     }
 }
 
+/// E01 semantics for the optional selected-task fields: absent evidence and
+/// unreported evidence are different, and neither renders a placeholder.
+fn pending_request_value(session: &RecordedSession) -> SummaryValue<&RequestEntry> {
+    match session
+        .pending_requests
+        .iter()
+        .max_by_key(|request| request.timestamp)
+    {
+        Some(request) => SummaryValue::Known(request),
+        None if session.pending_status_known => SummaryValue::Absent,
+        None => SummaryValue::Unknown,
+    }
+}
+
+fn pending_coverage_reason(pending: &SummaryValue<&RequestEntry>) -> Option<CoverageReason> {
+    matches!(pending, SummaryValue::Unknown).then_some(CoverageReason::PendingStatusUnknown)
+}
+
+fn pending_request_detail(
+    session: &RecordedSession,
+    pending: &SummaryValue<&RequestEntry>,
+) -> Option<String> {
+    let request = pending.known()?;
+    let mut labels = vec![request_label(request)];
+    if session.pending_requests.len() > 1 {
+        labels.push(format!("{} open", session.pending_requests.len()));
+    }
+    if request.owner.worker.is_some() && request.owner.worker != session.worker_id {
+        labels.push(fallback_name(
+            legacy_provider_label(&request.owner.source),
+            true,
+        ));
+    }
+    Some(labels.join(" · "))
+}
+
+fn next_request_action(request: &RequestEntry) -> String {
+    let label = request_label(request);
+    let action = home::request_action(request);
+    if action != label {
+        return action;
+    }
+    match label.as_str() {
+        "Input requested" => "Respond to input request".into(),
+        _ => "Inspect open request".into(),
+    }
+}
+
+/// One next action from the existing status classification, never a new
+/// lifecycle verdict. A key hint appears only when that key opens the action.
+fn selected_next_action(
+    session: &RecordedSession,
+    pending: &SummaryValue<&RequestEntry>,
+) -> (String, Option<&'static str>) {
+    if let Some(request) = pending.known() {
+        return (next_request_action(request), None);
+    }
+    if !session.worker_failures.is_empty() || session.worker_failures_truncated {
+        return ("Inspect failure evidence".into(), Some("s"));
+    }
+    match status(session) {
+        RosterStatus::Badge("Failed" | "Interrupt" | "Blocked") => {
+            ("Inspect failure evidence".into(), Some("s"))
+        }
+        RosterStatus::LastReported("Running") => {
+            ("Open session to verify current activity".into(), Some("s"))
+        }
+        RosterStatus::LastReported(_) => ("Refresh history or inspect evidence".into(), None),
+        RosterStatus::Badge("Working") => ("Monitor session activity".into(), Some("s")),
+        RosterStatus::Badge("Ready") => ("Review completed work".into(), Some("s")),
+        RosterStatus::Badge("Approval" | "Input" | "Request") => {
+            ("Inspect open request".into(), None)
+        }
+        RosterStatus::Badge("Waiting" | "Paused" | "Cancelled" | "Inactive") => {
+            ("Inspect session activity".into(), Some("s"))
+        }
+        RosterStatus::Badge(_) => ("Inspect session details".into(), None),
+        RosterStatus::NoSummary => ("Inspect session details".into(), None),
+    }
+}
+
+fn permission_value(session: &RecordedSession) -> SummaryValue<&str> {
+    let Some(context) = session.native_context.as_deref() else {
+        return SummaryValue::Unknown;
+    };
+    match context.recent_permission.as_deref().map(str::trim) {
+        Some(value) if !value.is_empty() => SummaryValue::Known(value),
+        Some(_) | None => SummaryValue::Absent,
+    }
+}
+
+fn activity_value(session: &RecordedSession) -> SummaryValue<&str> {
+    let Some(context) = session.native_context.as_deref() else {
+        return SummaryValue::Unknown;
+    };
+    match context.last_activity.as_deref().map(str::trim) {
+        Some(value) if !value.is_empty() => SummaryValue::Known(value),
+        Some(_) | None => SummaryValue::Absent,
+    }
+}
+
 fn draw_task_detail(
     frame: &mut Frame,
     area: Rect,
@@ -1642,7 +1745,8 @@ fn draw_task_detail(
     frame.render_widget(block, area);
     let [summary, actions] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(4)]).areas(inner);
-    let title = visible_text(&labels.session_name(session));
+    let session_name = labels.session_name(session);
+    let title = visible_text(&session_name);
     let mut lines = preview_lines(&title, summary.width, 2)
         .into_iter()
         .map(|line| {
@@ -1652,7 +1756,6 @@ fn draw_task_detail(
             )
         })
         .collect::<Vec<_>>();
-    lines.push(Line::from(""));
     let provider_label = Span::styled(
         roster_cell(provider(session), summary.width),
         theme::muted(),
@@ -1676,98 +1779,117 @@ fn draw_task_detail(
         Some(state) => lines.extend([Line::from(state), Line::from(provider_label)]),
         None => lines.push(Line::from(provider_label)),
     }
+    if session.project_origin.is_some() {
+        let budget = summary.width.saturating_sub(8);
+        lines.push(Line::from(vec![
+            Span::styled("Project ", theme::muted()),
+            Span::raw(short_path(project(session), budget)),
+        ]));
+    }
     if session.updated_at_unix_ns != 0 {
         lines.push(Line::styled(
-            format!("Updated {}", age(session.updated_at_unix_ns)),
+            roster_cell(
+                &format!("Updated {}", age(session.updated_at_unix_ns)),
+                summary.width,
+            ),
             theme::muted(),
         ));
     }
-    if let Some(context) = session.native_context.as_deref() {
-        let agent = context
-            .agent_name
-            .as_deref()
-            .filter(|name| usable_name(session, name) && *name != provider(session));
-        if let Some(agent) = agent {
-            let mut label = format!("Agent {agent}");
-            if let Some(role) = context
-                .agent_role
-                .as_deref()
-                .filter(|role| usable_name(session, role))
-            {
-                label.push_str(&format!(" · {role}"));
-            }
-            lines.push(Line::styled(
-                roster_cell(&label, summary.width),
-                theme::muted(),
-            ));
-        }
+    let pending = pending_request_value(session);
+    if let Some(reason) = pending_coverage_reason(&pending) {
+        let note = match reason {
+            CoverageReason::PendingStatusUnknown => "Request history incomplete",
+            CoverageReason::EarlierObservationsOmitted => "Earlier observations omitted",
+            CoverageReason::CollectionLimitReached => "Evidence collection truncated",
+        };
+        lines.push(Line::styled(
+            roster_cell(note, summary.width),
+            theme::muted(),
+        ));
     }
-    let attention = attention_context(session);
+    let attention = pending_request_detail(session, &pending);
     let outcome = if attention.is_none()
         || session.state.as_deref() == Some("failed")
         || !session.worker_failures.is_empty()
     {
-        outcome_context(session)
+        outcome_context(session).filter(|detail| !detail.trim().is_empty())
     } else {
         None
     };
     for detail in attention.into_iter().chain(outcome) {
-        lines.push(Line::default());
         lines.extend(
-            preview_lines(&detail, summary.width, 3)
+            preview_lines(&visible_text(&detail), summary.width, 2)
                 .into_iter()
                 .map(|line| Line::styled(line, status_style(session))),
         );
     }
-    if let Some(delay) = provider_failure(session).and_then(|failure| failure.reported_delay()) {
+    let (action, key) = selected_next_action(session, &pending);
+    let action = visible_text(&action);
+    let key = key.map(|key| format!(" · {key}")).unwrap_or_default();
+    lines.extend(
+        preview_lines(&format!("Next  {action}{key}"), summary.width, 2)
+            .into_iter()
+            .map(Line::from),
+    );
+    if let Some(permission) = permission_value(session).known() {
+        if usize::from(summary.height).saturating_sub(lines.len()) >= 4 {
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::styled("Recorded permissions", theme::muted()));
+        let limit = usize::from(summary.height)
+            .saturating_sub(lines.len())
+            .clamp(1, 2);
+        lines.extend(
+            preview_lines(&visible_text(permission), summary.width, limit)
+                .into_iter()
+                .map(Line::from),
+        );
+    }
+    if let Some(activity) = activity_value(session).known() {
+        let remaining = usize::from(summary.height).saturating_sub(lines.len());
+        if remaining >= 2 {
+            lines.push(Line::styled("Recent activity", theme::muted()));
+            lines.extend(
+                preview_lines(
+                    &visible_text(activity),
+                    summary.width,
+                    remaining.saturating_sub(1).min(2),
+                )
+                .into_iter()
+                .map(Line::from),
+            );
+        }
+    }
+    if let Some(delay) = provider_failure(session).and_then(|failure| failure.reported_delay())
+        && usize::from(summary.height).saturating_sub(lines.len()) >= 2
+    {
         lines.extend(
             preview_lines(&delay, summary.width, 2)
                 .into_iter()
                 .map(Line::from),
         );
     }
-    lines.push(Line::from(""));
-    lines.push(Line::styled("Recorded permissions", theme::muted()));
-    let permission = session
-        .native_context
-        .as_deref()
-        .and_then(|context| context.recent_permission.as_deref())
-        .unwrap_or("No decision in recent evidence");
-    lines.extend(
-        preview_lines(&visible_text(permission), summary.width, 3)
-            .into_iter()
-            .map(Line::from),
-    );
-    lines.push(Line::default());
-    if recorded_name(session).is_none() {
-        lines.push(Line::styled("Session name unavailable", theme::muted()));
-        if session.worker_id.is_none() {
-            lines.push(Line::from("b then n: add a task title"));
+    if let Some(context) = session.native_context.as_deref() {
+        let title_text = session_name.as_ref().trim();
+        let agent = context.agent_name.as_deref().filter(|name| {
+            let name = name.trim();
+            usable_name(session, name) && name != provider(session) && name != title_text
+        });
+        if let Some(agent) = agent
+            && usize::from(summary.height).saturating_sub(lines.len()) >= 1
+        {
+            let mut label = format!("Agent {}", agent.trim());
+            if let Some(role) = context.agent_role.as_deref().filter(|role| {
+                let role = role.trim();
+                usable_name(session, role) && role != provider(session) && role != agent.trim()
+            }) {
+                label.push_str(&format!(" · {}", role.trim()));
+            }
+            lines.push(Line::styled(
+                roster_cell(&label, summary.width),
+                theme::muted(),
+            ));
         }
-        lines.push(Line::from(""));
-    }
-    lines.push(Line::styled("Project", theme::muted()));
-    lines.push(Line::from(short_path(project(session), summary.width)));
-    if let Some(activity) = session
-        .native_context
-        .as_deref()
-        .and_then(|context| context.last_activity.as_deref())
-        .filter(|activity| !activity.trim().is_empty())
-        .filter(|_| usize::from(summary.height).saturating_sub(lines.len()) >= 3)
-    {
-        lines.push(Line::from(""));
-        lines.push(Line::styled("Recent activity", theme::muted()));
-        lines.extend(
-            preview_lines(
-                &visible_text(activity),
-                summary.width,
-                usize::from(summary.height)
-                    .saturating_sub(lines.len())
-                    .min(3),
-            )
-            .into_iter()
-            .map(Line::from),
-        );
     }
     frame.render_widget(Paragraph::new(lines), summary);
     frame.render_widget(
