@@ -256,7 +256,7 @@ impl WorkEditCounts {
 }
 
 /// Stable identity of one correlated operation occurrence.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct WorkLogEntryId {
     pub source_id: String,
     pub session_id: String,
@@ -269,6 +269,24 @@ pub struct WorkLogEntryId {
     pub invocation: ObservationPosition,
     pub result: Option<ObservationPosition>,
 }
+
+impl PartialEq for WorkLogEntryId {
+    fn eq(&self, other: &Self) -> bool {
+        // Selection identity names the same action occurrence across a
+        // result arriving, a revision correction or a newer read snapshot.
+        // The invocation and result selectors above stay distinct for
+        // technical references and copy output.
+        self.source_id == other.source_id
+            && self.session_id == other.session_id
+            && self.worker_id == other.worker_id
+            && self.turn_id == other.turn_id
+            && self.operation_id == other.operation_id
+            && self.invocation.harness_id == other.invocation.harness_id
+            && self.invocation.event_id == other.invocation.event_id
+    }
+}
+
+impl Eq for WorkLogEntryId {}
 
 /// One chronological developer-facing entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -687,6 +705,164 @@ mod tests {
         assert_eq!(
             WorkEditCounts::default().summary(),
             "no line counts reported"
+        );
+    }
+
+    #[test]
+    fn v2_g05_refs_reveal_technical_references_only_on_demand() {
+        use agenturm_kernel::{ExtensionId, PaneModel, Snapshot};
+        use ratatui::{Terminal, backend::TestBackend};
+        use std::collections::BTreeMap;
+        let id = ExtensionId::parse("app.session-activity").unwrap();
+        let snapshot = Snapshot {
+            panes: BTreeMap::from([(
+                id.clone(),
+                PaneModel {
+                    title: "Work log".into(),
+                    rows: Vec::new(),
+                },
+            )]),
+            ..Snapshot::default()
+        };
+        let mut model = crate::UiModel::from_snapshot(snapshot);
+        let mut table = log_table();
+        table.work_log[2].id.result = Some(ObservationPosition {
+            observed_at_unix_ns: 4_000_000_000,
+            harness_id: "harness.codex".into(),
+            event_id: "event-4".into(),
+            revision: 0,
+            snapshot_id: ReadSnapshot::default(),
+        });
+        model.evidence.insert(id, table);
+        model.set_viewport(120, 40);
+        model.scroll = 2;
+        let render = |model: &crate::UiModel| {
+            let table = model.selected_evidence().expect("work log table");
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            terminal
+                .draw(|frame| table.draw_with_inspector(frame, frame.area(), 2, true))
+                .unwrap();
+            terminal.backend().to_string()
+        };
+        let hidden = render(&model);
+        for secret in ["worker-secret-id", "event-3", "event-4", "call-3"] {
+            assert!(
+                !hidden.contains(secret),
+                "refs hidden by default: {secret}\n{hidden}"
+            );
+        }
+        assert_eq!(model.toggle_work_log_references(), Some(true));
+        let shown = render(&model);
+        for expected in [
+            "worker-secret-id",
+            "event-3",
+            "event-4",
+            "call-3",
+            "Turn  turn-1",
+        ] {
+            assert!(
+                shown.contains(expected),
+                "missing revealed ref {expected}:\n{shown}"
+            );
+        }
+        assert_eq!(model.toggle_work_log_references(), Some(false));
+        let hidden_again = render(&model);
+        assert!(!hidden_again.contains("worker-secret-id"));
+        assert!(!hidden_again.contains("event-4"));
+    }
+
+    #[test]
+    fn v2_g05_selection_survives_refresh_and_result_arrival() {
+        use agenturm_kernel::{ExtensionId, PaneModel, ReadSnapshot, Snapshot};
+        use std::collections::BTreeMap;
+        let id = ExtensionId::parse("app.session-activity").unwrap();
+        let snapshot = || Snapshot {
+            panes: BTreeMap::from([(
+                id.clone(),
+                PaneModel {
+                    title: "Work log".into(),
+                    rows: Vec::new(),
+                },
+            )]),
+            ..Snapshot::default()
+        };
+        let table_for = |entries: Vec<WorkLogEntry>| {
+            use crate::evidence_view::{EvidenceRow, EvidenceSpec};
+            let spec = EvidenceSpec {
+                title: "Work log",
+                inspector: "Selected operation",
+                columns: &[("Time", 3), ("Actor", 2), ("Action", 4), ("Result", 2)],
+                empty: "No recorded work on this page.",
+            };
+            let mut table = spec.table(
+                entries
+                    .iter()
+                    .map(|entry| EvidenceRow {
+                        cells: vec![
+                            clock_label(entry.observed_at_unix_ns),
+                            entry.actor.label().into(),
+                            entry.label.clone(),
+                            entry.result.label().into(),
+                        ],
+                        details: Vec::new(),
+                    })
+                    .collect(),
+            );
+            table.work_log = entries;
+            table
+        };
+        let mut user = entry(WorkLogAction::UserRequest, WorkLogResult::Recorded);
+        user.label = "User request · text not captured here".into();
+        user.observed_at_unix_ns = 1_000_000_000;
+        user.id.invocation.event_id = "event-user".into();
+        let mut started = entry(WorkLogAction::Command, WorkLogResult::Started);
+        started.label = "Command not captured".into();
+        started.observed_at_unix_ns = 2_000_000_000;
+        started.id.invocation.event_id = "event-start".into();
+        started.id.result = None;
+        started.id.operation_id = Some("call-live".into());
+        started.id.worker_id = Some("worker-a".into());
+        started.id.turn_id = Some("turn-1".into());
+        started.id.source_id = "harness.codex".into();
+        started.id.session_id = "session-a".into();
+        started.id.invocation.harness_id = "harness.codex".into();
+
+        let mut previous = crate::UiModel::from_snapshot(snapshot());
+        previous
+            .evidence
+            .insert(id.clone(), table_for(vec![user.clone(), started.clone()]));
+        previous.set_viewport(120, 40);
+        previous.scroll = 1;
+
+        let mut older = entry(WorkLogAction::Lifecycle, WorkLogResult::Recorded);
+        older.label = "Turn paused".into();
+        older.observed_at_unix_ns = 500_000_000;
+        older.id.invocation.event_id = "event-pause".into();
+        let mut finished = started.clone();
+        finished.result = WorkLogResult::Succeeded;
+        finished.id.result = Some(ObservationPosition {
+            observed_at_unix_ns: 3_000_000_000,
+            harness_id: "harness.codex".into(),
+            event_id: "event-finish".into(),
+            revision: 0,
+            snapshot_id: ReadSnapshot::from(2),
+        });
+        finished.id.invocation.snapshot_id = ReadSnapshot::from(2);
+        let mut next = crate::UiModel::from_snapshot(snapshot());
+        next.evidence
+            .insert(id, table_for(vec![older, user, finished]));
+        next.set_viewport(120, 40);
+        next.inherit_evidence_filters(&previous);
+        assert_eq!(next.evidence_actual_row(), Some(2));
+        let selected = &next.selected_evidence().unwrap().work_log[2];
+        assert_eq!(selected.id.invocation.event_id, "event-start");
+        assert_eq!(
+            selected
+                .id
+                .result
+                .as_ref()
+                .map(|result| result.event_id.as_str()),
+            Some("event-finish")
         );
     }
 }

@@ -138,7 +138,7 @@ def replay(f, width, height, save_cells, check_fixed):
                     require(fact in cells, f"{label}: missing human evidence {fact!r}")
                 if label == "Inspector overview" and width >= 120:
                     require(
-                        "1 reported target" in cells and "total unreported" in cells, "incorrect overview"
+                        "1 reported target" in cells and "not verified writes" in cells, "incorrect overview"
                     )
             sample = {"panel": label, "mode": mode, "flags": flags}
             if save_cells:
