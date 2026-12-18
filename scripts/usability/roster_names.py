@@ -182,8 +182,7 @@ def story(root, binaries, fixture_adapter):
         with terminal(f, 120, 36) as send:
             send("wait", present=["Fix tax rounding", "Review receipts"], absent=[CANARY])
             send("key", key="/tests failed")
-            cells = send("wait", present=["Session name unavailable"], absent=["Fix tax rounding", CANARY])
-            require("b then n: add a task title" in cells, "missing unnamed-session guidance")
+            send("wait", present=["Pi session · storefront", "Tests failed", "Next"], absent=["Fix tax rounding", CANARY])
             send("key", key="\r")
             send("key", key="b")
             send("wait", present=["No saved tasks"], absent=[CANARY])
