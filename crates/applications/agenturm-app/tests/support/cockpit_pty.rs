@@ -54,6 +54,36 @@ impl Cockpit {
         self.request(json!({"op": "key", "key": key}));
     }
 
+    /// Send a key and retry if a background refresh swallowed it before the
+    /// expected screen appeared. Useful for navigation keys pressed while the
+    /// cockpit is briefly pending.
+    pub fn key_until(
+        &mut self,
+        key: &str,
+        present: &[&str],
+        absent: &[&str],
+        attempts: usize,
+    ) -> String {
+        for _ in 0..attempts {
+            self.key(key);
+            let reply = self.request(json!({
+                "op": "wait",
+                "present": present,
+                "absent": absent,
+                "timeout": 0.75,
+                "soft": true,
+            }));
+            if reply.get("matched").and_then(|value| value.as_bool()) == Some(true) {
+                return reply
+                    .get("text")
+                    .and_then(|value| value.as_str())
+                    .expect("soft PTY wait returns visible screen")
+                    .to_owned();
+            }
+        }
+        self.wait(present, absent)
+    }
+
     pub fn resize(&mut self, width: u16, height: u16) {
         self.request(json!({"op": "resize", "width": width, "height": height}));
     }

@@ -181,10 +181,11 @@ fn run_story(source: &str, with_decision: bool, host: &str, adapter: &str) {
     cockpit.key("c");
     cockpit.wait(&["Agenturm / Request", "Awaiting response"], NO_HANDOFF);
     cockpit.resize(112, 28);
-    cockpit.key("g");
-    cockpit.wait(
+    cockpit.key_until(
+        "g",
         &["Permission history", AUTHORITY_UNKNOWN, "Request observed"],
         &["Decision", EXECUTION_SUCCEEDED],
+        12,
     );
 
     stage("resumed", "c-77f3");
@@ -228,14 +229,16 @@ fn run_story(source: &str, with_decision: bool, host: &str, adapter: &str) {
         ],
         NO_HANDOFF,
     );
-    cockpit.key("g");
-    cockpit.wait(
+    let absent: &[&str] = if with_decision {
+        &[EXECUTION_SUCCEEDED]
+    } else {
+        &["Decision", EXECUTION_SUCCEEDED]
+    };
+    cockpit.key_until(
+        "g",
         &["Permission history", "Request observed", AUTHORITY_UNKNOWN],
-        if with_decision {
-            &[EXECUTION_SUCCEEDED]
-        } else {
-            &["Decision", EXECUTION_SUCCEEDED]
-        },
+        absent,
+        12,
     );
 
     stage("completed", "c-139a");
@@ -407,10 +410,11 @@ fn saved_agents_open_while_an_older_writer_holds_the_history() {
         ],
         &["Loading session evidence", "Refreshing…"],
     );
-    screen.key("\r");
-    screen.wait(
+    screen.key_until(
+        "\r",
         &["Overview", "Recorded state"],
         &["Loading session evidence"],
+        12,
     );
     assert_eq!(
         schema
