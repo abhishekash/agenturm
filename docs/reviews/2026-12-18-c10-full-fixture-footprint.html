@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>C10 full-fixture footprint diagnosis</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f7fb;
+      --surface: #fff;
+      --ink: #172033;
+      --muted: #526078;
+      --line: #d7deea;
+      --accent: #185adb;
+      --warn-bg: #fff2dd;
+      --warn-border: #b65b00;
+      --code-bg: #eef2f8;
+      --link: #174fc4;
+      --shadow: 0 10px 30px rgb(23 32 51 / 8%);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #101521;
+        --surface: #171f2e;
+        --ink: #edf2fb;
+        --muted: #b5c0d3;
+        --line: #354156;
+        --accent: #8db4ff;
+        --warn-bg: #392712;
+        --warn-border: #efa350;
+        --code-bg: #222d40;
+        --link: #9dbdff;
+        --shadow: 0 10px 30px rgb(0 0 0 / 22%);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 2rem 1rem 4rem;
+      background: var(--bg);
+      color: var(--ink);
+      font: 16px/1.62 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    main { max-width: 1120px; margin: 0 auto; }
+    header, section, footer {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      box-shadow: var(--shadow);
+      margin: 0 0 1rem;
+      padding: clamp(1.1rem, 3vw, 2rem);
+    }
+    h1 { font-size: clamp(1.8rem, 4vw, 2.6rem); line-height: 1.15; margin: 0 0 .7rem; }
+    h2 { font-size: 1.45rem; line-height: 1.25; margin: 0 0 .85rem; }
+    h3 { font-size: 1.08rem; margin: 1.3rem 0 .5rem; }
+    p { margin: .55rem 0 1rem; }
+    a { color: var(--link); overflow-wrap: anywhere; }
+    .lede { color: var(--muted); font-size: 1.08rem; max-width: 78ch; }
+    .status {
+      border-left: 5px solid var(--warn-border);
+      background: var(--warn-bg);
+      padding: .8rem 1rem;
+      border-radius: 8px;
+      font-weight: 650;
+    }
+    .small, .muted { color: var(--muted); }
+    .table-wrap { overflow-x: auto; margin: .8rem 0 1rem; }
+    table { border-collapse: collapse; width: 100%; min-width: 720px; font-size: .92rem; }
+    th, td { border: 1px solid var(--line); padding: .55rem .65rem; text-align: left; vertical-align: top; }
+    th { background: var(--code-bg); font-weight: 700; }
+    td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    code { background: var(--code-bg); padding: .08rem .28rem; border-radius: 4px; font-size: .92em; }
+    .callout { border-left: 4px solid var(--accent); padding: .65rem 1rem; background: var(--code-bg); border-radius: 6px; }
+    .hash { overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85rem; }
+    ul { padding-left: 1.3rem; }
+    @media (max-width: 680px) {
+      body { padding: .75rem .5rem 2rem; }
+      header, section, footer { border-radius: 10px; padding: 1rem; }
+      table { min-width: 680px; }
+    }
+    @media print {
+      :root { color-scheme: light; --bg: #fff; --surface: #fff; --ink: #111; --muted: #444; --line: #bbb; }
+      body { padding: 0; font-size: 10pt; }
+      header, section, footer { box-shadow: none; break-inside: avoid; }
+      a { color: inherit; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>C10 full-fixture footprint diagnosis</h1>
+    <p class="status">Result: measured footprint blocker; neither profile qualifies.</p>
+    <p class="lede">This report attributes the retained synthetic run’s allocated DB/WAL/SHM bytes without changing the gate’s measurement point. The sealed qualification remains <code>measurement_only_not_qualified</code>.</p>
+  </header>
+
+  <section id="decision">
+    <h2>Decision summary</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Profile</th><th class="num">V1 allocated</th><th class="num">Compact allocated</th><th class="num">Gate reduction</th><th class="num">50% maximum compact size</th><th class="num">Compact exceeds maximum by</th></tr></thead>
+        <tbody>
+          <tr><td>standard</td><td class="num">65,560,576 B</td><td class="num">41,390,080 B</td><td class="num">36.86% (3,686 bp)</td><td class="num">32,780,288 B</td><td class="num"><strong>8,609,792 B</strong></td></tr>
+          <tr><td>tool-heavy</td><td class="num">61,136,896 B</td><td class="num">37,994,496 B</td><td class="num">37.85% (3,785 bp)</td><td class="num">30,568,448 B</td><td class="num"><strong>7,426,048 B</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The exact reductions from the allocated-byte totals are 36.8674% and 37.8534%; the gate records integer basis points by truncation. Compact would need another 20.80% of its current standard allocation and 19.55% of its current tool-heavy allocation removed to reach the existing limit.</p>
+    <p class="callout">The retained gate totals are the authoritative C10 footprint result. They count the sealed <code>history.sqlite</code>, <code>history.sqlite-wal</code>, and <code>history.sqlite-shm</code> files with automatic checkpointing disabled during the producer run. <code>dbstat</code> page bytes below describe the current committed main-plus-WAL database image; they are diagnostic attribution, <strong>not additional bytes to add to the gate total</strong>.</p>
+  </section>
+
+  <section id="gate">
+    <h2>Gate-measured file breakdown</h2>
+    <p>These are the filesystem-allocated bytes recorded in the sealed report. All three files are included; the component sums reconcile exactly to the gate totals.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Profile</th><th>Engine</th><th class="num"><code>history.sqlite</code></th><th class="num"><code>history.sqlite-wal</code></th><th class="num"><code>history.sqlite-shm</code></th><th class="num">Total</th></tr></thead>
+        <tbody>
+          <tr><td>standard</td><td>V1</td><td class="num">237,568 B</td><td class="num">65,191,936 B</td><td class="num">131,072 B</td><td class="num">65,560,576 B</td></tr>
+          <tr><td>standard</td><td>compact</td><td class="num">4,096 B</td><td class="num">41,287,680 B</td><td class="num">98,304 B</td><td class="num">41,390,080 B</td></tr>
+          <tr><td>tool-heavy</td><td>V1</td><td class="num">237,568 B</td><td class="num">60,768,256 B</td><td class="num">131,072 B</td><td class="num">61,136,896 B</td></tr>
+          <tr><td>tool-heavy</td><td>compact</td><td class="num">4,096 B</td><td class="num">37,892,096 B</td><td class="num">98,304 B</td><td class="num">37,994,496 B</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>WAL alone is 99.40–99.75% of each allocated total. The smaller compact main-file and SHM allocations help, but the remaining gap is dominated by retained WAL frames.</p>
+  </section>
+
+  <section id="dbstat">
+    <h2>Committed database pages (<code>dbstat</code>)</h2>
+    <p>Read-only inspection of fresh copies showed 4,096-byte pages and no freelist pages. These bytes count each page in the current committed database image once, regardless of how often that page was written to the WAL.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Profile</th><th>Engine</th><th class="num">Committed pages</th><th class="num">Committed page bytes</th><th>Largest b-tree page counts (pages; bytes)</th></tr></thead>
+        <tbody>
+          <tr><td>standard</td><td>V1</td><td class="num">3,739</td><td class="num">15,314,944 B</td><td>observations 1,824; 7,471,104 B · by-session 305; 1,249,280 B · by-source-time 579; 2,371,584 B · by-time 339; 1,388,544 B · usage-by-time 339; 1,388,544 B · observation PK 283; 1,159,168 B</td></tr>
+          <tr><td>standard</td><td>compact</td><td class="num">2,692</td><td class="num">11,026,432 B</td><td>observations 1,120; 4,587,520 B · by-session 238; 974,848 B · by-source-time 414; 1,695,744 B · by-time 249; 1,019,904 B · usage-by-source-time 414; 1,695,744 B · observation PK 189; 774,144 B</td></tr>
+          <tr><td>tool-heavy</td><td>V1</td><td class="num">3,139</td><td class="num">12,857,344 B</td><td>observations 1,544; 6,324,224 B · by-session 308; 1,261,568 B · by-source-time 579; 2,371,584 B · by-time 354; 1,449,984 B · observation PK 283; 1,159,168 B</td></tr>
+          <tr><td>tool-heavy</td><td>compact</td><td class="num">2,082</td><td class="num">8,527,872 B</td><td>observations 934; 3,825,664 B · by-session 238; 974,848 B · by-source-time 414; 1,695,744 B · by-time 238; 974,848 B · observation PK 189; 774,144 B</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The committed image is smaller by <strong>4,288,512 B (1,047 pages, 28.00%)</strong> for standard and <strong>4,329,472 B (1,057 pages, 33.67%)</strong> for tool-heavy. The observation table is the largest committed object in every layout. The by-session index is the largest secondary index and remains present because session-ordered history and related readers use it.</p>
+  </section>
+
+  <section id="wal">
+    <h2>WAL frame volume and write amplification</h2>
+    <p>The retained WALs use 4,096-byte pages plus 24 bytes of frame header (4,120 B per frame) and a 32-byte WAL header. All frame headers matched the WAL salts through the end of each file, and there were no frames after the final commit. Repeated frames are page-image writes, not extra committed database pages.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Profile</th><th>Engine</th><th class="num">Committed WAL frames</th><th class="num">WAL commits</th><th class="num">Distinct page numbers in WAL</th><th class="num">Repeated writes</th><th class="num">Frames / distinct page</th><th class="num">WAL logical bytes</th></tr></thead>
+        <tbody>
+          <tr><td>standard</td><td>V1</td><td class="num">15,822</td><td class="num">80</td><td class="num">3,698</td><td class="num">12,124</td><td class="num">4.28×</td><td class="num">65,186,672 B</td></tr>
+          <tr><td>standard</td><td>compact</td><td class="num">10,020</td><td class="num">90</td><td class="num">2,692</td><td class="num">7,328</td><td class="num">3.72×</td><td class="num">41,282,432 B</td></tr>
+          <tr><td>tool-heavy</td><td>V1</td><td class="num">14,748</td><td class="num">82</td><td class="num">3,097</td><td class="num">11,651</td><td class="num">4.76×</td><td class="num">60,761,792 B</td></tr>
+          <tr><td>tool-heavy</td><td>compact</td><td class="num">9,196</td><td class="num">92</td><td class="num">2,082</td><td class="num">7,114</td><td class="num">4.42×</td><td class="num">37,887,552 B</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The batch counts in the sealed report (80 standard, 82 tool-heavy) are not assumed to equal WAL commit counts. Compact had 10 additional WAL commit boundaries than the input-batch count in both profiles: 90 vs 80 for standard and 92 vs 82 for tool-heavy.</p>
+
+    <h3>Largest WAL b-tree contributors</h3>
+    <p>For this attribution, each commit was reconstructed in an isolated scratch copy. Frames in that transaction were assigned to the b-tree owning their page at the transaction’s commit boundary, as read with <code>dbstat</code>. All frames mapped to a b-tree at that boundary. The result is a page-write attribution, not an SSD/device-write measurement.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Profile</th><th>B-tree</th><th class="num">V1 frames (frame bytes)</th><th class="num">Compact frames (frame bytes)</th><th class="num">V1 share of WAL frames</th><th class="num">Compact share</th></tr></thead>
+        <tbody>
+          <tr><td>standard</td><td><code>agenturm_observations_by_session</code></td><td class="num">9,088 (37,442,560 B)</td><td class="num">4,755 (19,590,600 B)</td><td class="num">57.44%</td><td class="num">47.46%</td></tr>
+          <tr><td>standard</td><td><code>agenturm_observations</code></td><td class="num">2,004 (8,256,480 B)</td><td class="num">1,284 (5,290,080 B)</td><td class="num">12.67%</td><td class="num">12.81%</td></tr>
+          <tr><td>standard</td><td><code>agenturm_observations_by_source_time</code></td><td class="num">1,053 (4,338,360 B)</td><td class="num">802 (3,304,240 B)</td><td class="num">6.66%</td><td class="num">8.00%</td></tr>
+          <tr><td>tool-heavy</td><td><code>agenturm_observations_by_session</code></td><td class="num">9,265 (38,171,800 B)</td><td class="num">4,891 (20,150,920 B)</td><td class="num">62.82%</td><td class="num">53.19%</td></tr>
+          <tr><td>tool-heavy</td><td><code>agenturm_observations</code></td><td class="num">1,730 (7,127,600 B)</td><td class="num">1,097 (4,519,640 B)</td><td class="num">11.73%</td><td class="num">11.93%</td></tr>
+          <tr><td>tool-heavy</td><td><code>agenturm_observations_by_source_time</code></td><td class="num">1,058 (4,358,960 B)</td><td class="num">810 (3,337,200 B)</td><td class="num">7.17%</td><td class="num">8.81%</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The by-session index is only 974,848–1,261,568 B in the committed image, yet accounts for 18.68–36.40 MiB of WAL frame bytes: about 20.1–30.3 frame-bytes per committed index byte. At transaction boundaries, individual pages in that index were rewritten as many as 49–75 times. The source fixture cycles through 200 sessions while admitting batches of up to 256 rows, consistent with the observed repeated index-page updates; this diagnosis did not test a reordered admission strategy.</p>
+    <p>The four-page <code>agenturm_session_summaries_by_activity</code> tree is another small but repeatedly updated structure: 279–288 frames, or about 1.10–1.13 MB of frame bytes across these runs. This is secondary to the by-session index.</p>
+  </section>
+
+  <section id="checkpoint">
+    <h2>Separate checkpoint diagnostic — not the gate result</h2>
+    <p>I checkpointed fresh, separate copies using <code>PRAGMA wal_checkpoint(TRUNCATE)</code> with <code>synchronous=FULL</code> and <code>wal_autocheckpoint=0</code>. Both engines received the same explicit checkpoint operation. The checkpoint returned <code>(0, 0, 0)</code> in each case; the WAL was zero bytes while the DB connection remained open.</p>
+    <p>Before and after checkpoint, per-table row counts and SHA-256 digests matched for every table (20 V1 tables and 18 compact tables), <code>dbstat</code> page inventories matched, <code>PRAGMA integrity_check</code> returned <code>ok</code>, and <code>foreign_key_check</code> reported no violations. This establishes that this diagnostic checkpoint preserved the copied stores’ table contents; it does not change the sealed measurements.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Profile</th><th class="num">V1 checkpointed allocated (logical)</th><th class="num">Compact checkpointed allocated (logical)</th><th class="num">Allocated diagnostic reduction</th><th class="num">Compact over half of V1 allocated</th></tr></thead>
+        <tbody>
+          <tr><td>standard</td><td class="num">15,450,112 B (15,446,016 B)</td><td class="num">11,128,832 B (11,124,736 B)</td><td class="num">27.97%</td><td class="num"><strong>3,403,776 B</strong></td></tr>
+          <tr><td>tool-heavy</td><td class="num">12,992,512 B (12,988,416 B)</td><td class="num">8,626,176 B (8,626,176 B)</td><td class="num">33.61%</td><td class="num"><strong>2,129,920 B</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Allocated diagnostic totals are filesystem allocation on the scratch filesystem; logical totals are the exact file lengths. Both comparisons miss 50%.</p>
+    <p>Checkpointing the compact copy alone removes 30,260,096 logical bytes for standard and 29,363,776 B for tool-heavy from its sealed logical total. But checkpointing V1 under the same conditions also shrinks its comparison total. Even these matched diagnostic totals miss the 50% line. They are <strong>not a replacement</strong> for the measured gate totals above.</p>
+  </section>
+
+  <section id="finding">
+    <h2>Finding and next qualification step</h2>
+    <p>Checkpoint/truncate is a measured, content-preserving SQLite operation on these copies, but it does not reach the 50% target under matched comparison conditions. The evidence therefore supports a <strong>measured blocker</strong>, not a claim that a specific schema or admission optimization is qualified.</p>
+    <p>Removing or weakening the by-session index is not a safe footprint-only change: the existing C07/session-history and session-reader paths use that ordering, and C10 already records incomplete or differing C09 outcomes. Any change to index composition, row layout, or transaction scheduling needs the exact projection and C07/C08/C09 parity checks, plus the same untouched C10 storage gate. No such candidate was measured here.</p>
+    <p>The retained full-fixture report also has independent C09 blockers: standard is scan-limited in both engines; tool-heavy has differing bounded usage results and differing scan-limit status. This footprint diagnosis does not resolve those blockers or qualify the store.</p>
+  </section>
+
+  <section id="method">
+    <h2>Method and scope</h2>
+    <ul>
+      <li>Source: canonical synthetic full-fixture run, seed <code>35035</code>, 20,000 producer rows per profile, 80/82 input batches, WAL/FULL, no retention actions.</li>
+      <li>All live inspection, commit-boundary attribution, and checkpoint work used separate scratch copies below <code>/tmp/opencode</code>; the retained fixture was only listed, hashed, and copied. Its hashes were rechecked after analysis.</li>
+      <li>Read-only <code>dbstat</code> and WAL parsing used Python SQLite 3.45.1, Linux, and 4,096-byte pages. Checkpoint diagnostics used separate copies with matched <code>synchronous=FULL</code>, auto-checkpoint disabled, and an explicit truncate checkpoint.</li>
+      <li>WAL object ownership is measured at commit boundaries. A page reused by another b-tree within a transaction can be assigned to its owner at that commit; SQLite does not store a historical table/index label in each WAL frame. The total frame counts and file bytes do not depend on this attribution.</li>
+      <li>This fixture is synthetic and narrow: it does not exercise production runtime collection, payload/OTLP workloads, retention pruning, migration, large telemetry, or long-ID workloads. WAL frame bytes are not a claim about physical device writes.</li>
+    </ul>
+  </section>
+
+  <footer id="source">
+    <h2>Retained source identity</h2>
+    <p>The fixture root is <a href="file:///tmp/opencode/agenturm-c10-full-fixtures-20261218-final"><code>/tmp/opencode/agenturm-c10-full-fixtures-20261218-final</code></a>. The sealed machine report is <a href="file:///tmp/opencode/agenturm-c10-full-fixtures-20261218-final/report.json"><code>report.json</code></a>, SHA-256:</p>
+    <p class="hash">8a2474c5a7fc395f1faa4f0283ae00de1255ea6055d185f14991f5cc69106f78</p>
+    <p>The sorted file-manifest digest is <span class="hash">ce4f111ea251abe5367ad2ef3e45f58ec8ce84df94601530e99d9aac1acf5252</span>. It is SHA-256 over each sorted relative path, a NUL byte, the file’s lowercase SHA-256, then a newline. Individual DB/sidecar hashes:</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Profile</th><th>Engine</th><th><code>history.sqlite</code> SHA-256</th><th><code>history.sqlite-wal</code> SHA-256</th><th><code>history.sqlite-shm</code> SHA-256</th></tr></thead>
+        <tbody>
+          <tr><td>standard</td><td>V1</td><td class="hash">ba5333a3c35c3c122367677ab3ae8d1bce52bbb0f1aaadeaa93eb73b19432ed5</td><td class="hash">0644a0882751fcca342c7a6431affb459a41dd1f28da0daaabd3a729c18b294e</td><td class="hash">cee6ef6f61e42a82acda5c735ba654ce3922f7e9a9b36b067946981babb79683</td></tr>
+          <tr><td>standard</td><td>compact</td><td class="hash">edbee11a2e909b4413b8e2265b665c0f156aaba120e5c715a11d8fc30ba789d7</td><td class="hash">91c62ab644acc4a0d23608f810c161dac660cefcc9a070bead194e1f57fb5fc3</td><td class="hash">2f9fcfbaec04c2c8f1e4051c5e2099b85e4b4ea5d8f1b5bea3a827b7d85f638b</td></tr>
+          <tr><td>tool-heavy</td><td>V1</td><td class="hash">c6cd1df8ccf7719e99ad38f6ed68ab83ef125e8c014ec9cafe18344616ea0c48</td><td class="hash">9890ff68da2dbbd0d9a31af1c88a8ee44c566dba2d13bfce59e7d11bedbb523a</td><td class="hash">f9ebc88d816559ad2b85625cf9cc3efae3d8e720250cd49eb9ee1050518a4e9b</td></tr>
+          <tr><td>tool-heavy</td><td>compact</td><td class="hash">edbee11a2e909b4413b8e2265b665c0f156aaba120e5c715a11d8fc30ba789d7</td><td class="hash">53249ee47f75195ac93f75dee71b8ae3c5914394b29a3abbef8a07babfeb71d4</td><td class="hash">e6df1a39c1d388d89b406e381cb0cc6e70e4e3c816dc3e728adaa2cf0cb4da61</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The source <code>qualification-summary.md</code> and <code>.html</code> hashes are covered by the manifest. This report is an analysis of those retained synthetic artifacts, not a replacement qualification bundle.</p>
+  </footer>
+</main>
+</body>
+</html>
