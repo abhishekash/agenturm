@@ -8,10 +8,11 @@
 //! version, integrity and logical equivalence before the journal becomes
 //! `ready`.
 //!
-//! This module is self-contained so integration tests can include it with
-//! `#[path = "../src/v2_migration.rs"]` before the orchestrator registers it
-//! through `lib.rs`.
+//! Source snapshots use SQLite's online backup API inside a pinned read
+//! transaction; caller WAL/SHM/journal files are never written or created by
+//! this module.
 
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
@@ -24,8 +25,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
@@ -52,46 +55,9 @@ const SNAPSHOT_CHUNK_BYTES: usize = 1024 * 1024;
 
 static SNAPSHOT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// Baseline schema-35/36 named tables and indexes (SQLite internal objects are excluded).
-const BASELINE_OBJECTS: [(&str, &str); 37] = [
-    ("index", "agenturm_mcp_observations_by_time"),
-    ("index", "agenturm_metric_descriptions_by_series"),
-    ("index", "agenturm_metric_series_points"),
-    ("index", "agenturm_native_attention_by_request"),
-    ("index", "agenturm_native_attention_by_target"),
-    ("index", "agenturm_observations_by_session"),
-    ("index", "agenturm_observations_by_source_time"),
-    ("index", "agenturm_observations_by_time"),
-    ("index", "agenturm_observations_by_trace"),
-    ("index", "agenturm_request_index_active"),
-    ("index", "agenturm_request_index_by_age"),
-    ("index", "agenturm_request_index_closed"),
-    ("index", "agenturm_session_facts_by_kind"),
-    ("index", "agenturm_session_summaries_by_activity"),
-    ("index", "agenturm_source_gaps"),
-    ("index", "agenturm_trace_observations_by_time"),
-    ("index", "agenturm_usage_history_by_time"),
-    ("index", "agenturm_worker_lifecycles_by_session"),
-    ("table", "agenturm_content_cursor_proofs"),
-    ("table", "agenturm_content_grants"),
-    ("table", "agenturm_eval_detail_admissions"),
-    ("table", "agenturm_eval_details"),
-    ("table", "agenturm_eval_outcomes"),
-    ("table", "agenturm_history_batches"),
-    ("table", "agenturm_ingest_receipts"),
-    ("table", "agenturm_native_attention_events"),
-    ("table", "agenturm_native_attention_senders"),
-    ("table", "agenturm_observations"),
-    ("table", "agenturm_request_index"),
-    ("table", "agenturm_request_index_state"),
-    ("table", "agenturm_retention_state"),
-    ("table", "agenturm_retired_observations"),
-    ("table", "agenturm_session_catalog_state"),
-    ("table", "agenturm_session_summaries"),
-    ("table", "agenturm_source_state"),
-    ("table", "agenturm_store_meta"),
-    ("table", "agenturm_telemetry_payloads"),
-];
+const PAGES_PER_STEP: i32 = 128;
+const BACKUP_BUSY_WAIT: Duration = Duration::from_secs(5);
+const BACKUP_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 const STATE_SCHEMA_SQL: &str = "
 CREATE TABLE agenturm_v2_migration_state (
@@ -283,27 +249,24 @@ impl From<serde_json::Error> for MigrationError {
     }
 }
 
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FaultPoint {
-    AfterPending,
-    DuringCopying,
-    DuringCopyingRows,
-    AfterCopying,
-    DuringVerifying,
-    AfterVerifying,
-}
-
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FaultAction {
-    Fail,
-    Interrupt,
-    CorruptCandidate,
-}
-
-fn maybe_fault(point: FaultPoint, candidate: Option<&Path>) -> Result<(), MigrationError> {
+#[cfg(test)]
+fn maybe_fault(point: &'static str, candidate: Option<&Path>) -> Result<(), MigrationError> {
     test_faults::maybe_fault(point, candidate)
+}
+
+#[cfg(not(test))]
+fn maybe_fault(_point: &'static str, _candidate: Option<&Path>) -> Result<(), MigrationError> {
+    Ok(())
+}
+
+#[cfg(test)]
+fn take_interrupted() -> bool {
+    test_faults::take_interrupted()
+}
+
+#[cfg(not(test))]
+fn take_interrupted() -> bool {
+    false
 }
 
 pub fn migration_state_path(candidate: impl AsRef<Path>) -> PathBuf {
@@ -337,7 +300,7 @@ pub fn migrate_to_v2_candidate_with_batch_rows(
     let state_path = migration_state_path(&candidate);
     let result = run_migration(source.as_ref(), &candidate, batch_rows);
     if let Err(error) = &result {
-        let interrupted = test_faults::take_interrupted();
+        let interrupted = take_interrupted();
         record_failure_if_needed(&state_path, error, interrupted);
     }
     result
@@ -366,37 +329,99 @@ pub fn read_migration_transitions(
     let state_path = migration_state_path(&candidate);
     let connection = open_state_read_only(&state_path)?;
     validate_state_database(&connection)?;
-    let mut statement = connection
-        .prepare(
-            "SELECT sequence, phase, progress_json, source_schema_version,
-                    source_schema_sha256, source_snapshot_sha256,
-                    recorded_at_unix_ns, failed_from, failure_code
-             FROM agenturm_v2_migration_transitions
-             ORDER BY sequence DESC LIMIT ?1",
-        )
-        .map_err(|_| MigrationError::StateInvalid("migration transitions cannot be queried"))?;
-    let mut rows = statement
-        .query([limit as i64])
-        .map_err(|_| MigrationError::StateInvalid("migration transitions cannot be queried"))?;
-    let mut transitions = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .map_err(|_| MigrationError::StateInvalid("migration transitions cannot be read"))?
-    {
-        transitions.push(transition_from_row(row)?);
-    }
+    let mut transitions = transitions_from_connection(&connection, limit)?;
     transitions.reverse();
     Ok(transitions)
 }
 
+/// Read-only handle over a validated schema-36 candidate database.
+pub struct V2Candidate {
+    connection: Connection,
+}
+
+impl V2Candidate {
+    /// Candidate schema version (`36` for this framework).
+    pub fn schema_version(&self) -> Result<i64, MigrationError> {
+        self.connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|_| MigrationError::CandidateInvalid("candidate version is unavailable"))
+    }
+
+    /// Persisted baseline format marker.
+    pub fn format_marker(&self) -> Result<String, MigrationError> {
+        read_format_marker(&self.connection)
+            .map_err(|_| {
+                MigrationError::CandidateInvalid("candidate format marker is unavailable")
+            })?
+            .ok_or(MigrationError::CandidateInvalid(
+                "candidate format marker is missing",
+            ))
+    }
+
+    /// Named user tables in sorted order (SQLite internal tables omitted).
+    pub fn table_names(&self) -> Result<Vec<String>, MigrationError> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT name FROM sqlite_schema
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+                 ORDER BY name",
+            )
+            .map_err(|_| MigrationError::CandidateInvalid("candidate tables are unavailable"))?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|_| MigrationError::CandidateInvalid("candidate tables are unavailable"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| MigrationError::CandidateInvalid("candidate tables are unavailable"))?;
+        Ok(rows)
+    }
+
+    /// Aggregate row count for one existing user table.
+    pub fn table_row_count(&self, table: &str) -> Result<u64, MigrationError> {
+        let known: bool = self
+            .connection
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM sqlite_schema
+                     WHERE type = 'table' AND name = ?1 AND name NOT LIKE 'sqlite_%'
+                 )",
+                [table],
+                |row| row.get(0),
+            )
+            .map_err(|_| MigrationError::CandidateInvalid("candidate table lookup failed"))?;
+        if !known {
+            return Err(MigrationError::CandidateInvalid(
+                "candidate table is not recognized",
+            ));
+        }
+        let count: i64 = self
+            .connection
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {}", quote_identifier(table)),
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| MigrationError::CandidateInvalid("candidate table count failed"))?;
+        u64::try_from(count)
+            .map_err(|_| MigrationError::CandidateInvalid("candidate table count is invalid"))
+    }
+
+    /// Runs SQLite's full integrity check without exposing a mutable connection.
+    pub fn check_integrity(&self) -> Result<(), MigrationError> {
+        if !database_integrity_passes(&self.connection)
+            .map_err(|_| MigrationError::CandidateInvalid("candidate integrity check failed"))?
+        {
+            return Err(MigrationError::CandidateInvalid(
+                "candidate integrity check failed",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Opens and validates a schema-36 candidate database read-only.
-pub fn open_v2_candidate(path: impl AsRef<Path>) -> Result<Connection, MigrationError> {
-    let path = path.as_ref();
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| MigrationError::CandidateInvalid("candidate database cannot be opened"))?;
+pub fn open_v2_candidate(path: impl AsRef<Path>) -> Result<V2Candidate, MigrationError> {
+    let connection = open_candidate_read_only(path.as_ref())?;
     validate_candidate_shape(&connection)?;
     if !database_integrity_passes(&connection)
         .map_err(|_| MigrationError::CandidateInvalid("candidate integrity check failed"))?
@@ -405,10 +430,10 @@ pub fn open_v2_candidate(path: impl AsRef<Path>) -> Result<Connection, Migration
             "candidate integrity check failed",
         ));
     }
-    Ok(connection)
+    Ok(V2Candidate { connection })
 }
 
-/// Shape/version hook for the orchestrator's shared `validate_marked_shape`
+/// Full shape/version hook for the orchestrator's shared `validate_marked_shape`
 /// path for schema version 36. Integrity checks stay in migration/open paths.
 pub fn validate_candidate_shape(connection: &Connection) -> Result<(), MigrationError> {
     let version: i64 = connection
@@ -419,18 +444,8 @@ pub fn validate_candidate_shape(connection: &Connection) -> Result<(), Migration
             "candidate schema version is not 36",
         ));
     }
-    let marker = read_format_marker(connection)
-        .map_err(|_| MigrationError::CandidateInvalid("candidate format marker is unavailable"))?;
-    if marker.as_deref() != Some(V2_FORMAT_MARKER) {
-        return Err(MigrationError::CandidateInvalid(
-            "candidate format marker is not recognized",
-        ));
-    }
-    validate_baseline_outline(connection).map_err(|_| {
+    crate::validate_marked_shape_base(connection, V2_SCHEMA_VERSION).map_err(|_| {
         MigrationError::CandidateInvalid("candidate schema shape is not recognized")
-    })?;
-    validate_core_columns(connection).map_err(|_| {
-        MigrationError::CandidateInvalid("candidate core schema columns are not recognized")
     })?;
     Ok(())
 }
@@ -778,25 +793,7 @@ fn validate_state_database(connection: &Connection) -> Result<(), MigrationError
             "migration transitions do not match the state identity",
         ));
     }
-    let latest =
-        transitions_from_connection(connection, 1)?
-            .pop()
-            .ok_or(MigrationError::StateInvalid(
-                "migration transitions are missing",
-            ))?;
-    if latest.sequence != state.sequence
-        || latest.phase != state.phase
-        || latest.progress != state.progress
-        || latest.source != state.source
-        || latest.recorded_at_unix_ns != state.updated_at_unix_ns
-        || latest.failed_from != state.failed_from
-        || latest.failure_code != state.failure_code
-    {
-        return Err(MigrationError::StateInvalid(
-            "migration state does not match its latest transition",
-        ));
-    }
-    Ok(())
+    validate_transition_history(connection, &state)
 }
 
 fn validate_state_columns(connection: &Connection) -> Result<(), MigrationError> {
@@ -1057,6 +1054,168 @@ fn transition_from_row(row: &rusqlite::Row<'_>) -> Result<MigrationTransition, M
         failed_from,
         failure_code,
     })
+}
+
+fn validate_transition_history(
+    connection: &Connection,
+    state: &MigrationState,
+) -> Result<(), MigrationError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT sequence, phase, progress_json, source_schema_version,
+                    source_schema_sha256, source_snapshot_sha256,
+                    recorded_at_unix_ns, failed_from, failure_code
+             FROM agenturm_v2_migration_transitions
+             ORDER BY sequence ASC",
+        )
+        .map_err(|_| MigrationError::StateInvalid("migration transitions cannot be queried"))?;
+    let mut rows = statement
+        .query([])
+        .map_err(|_| MigrationError::StateInvalid("migration transitions cannot be queried"))?;
+    let mut expected_sequence = 1u64;
+    let mut previous: Option<MigrationTransition> = None;
+    while let Some(row) = rows
+        .next()
+        .map_err(|_| MigrationError::StateInvalid("migration transitions cannot be read"))?
+    {
+        let transition = transition_from_row(row)?;
+        if transition.sequence != expected_sequence {
+            return Err(MigrationError::StateInvalid(
+                "migration transitions are not contiguous",
+            ));
+        }
+        if transition.source != state.source {
+            return Err(MigrationError::StateInvalid(
+                "migration transition source identity does not match the state",
+            ));
+        }
+        match previous.as_ref() {
+            None => {
+                if transition.phase != MigrationPhase::Pending
+                    || transition.failed_from.is_some()
+                    || transition.failure_code.is_some()
+                {
+                    return Err(MigrationError::StateInvalid(
+                        "migration history must start with a clean pending transition",
+                    ));
+                }
+            }
+            Some(prev) => {
+                if transition.recorded_at_unix_ns < prev.recorded_at_unix_ns {
+                    return Err(MigrationError::StateInvalid(
+                        "migration transition timestamps go backwards",
+                    ));
+                }
+                let previous_state = MigrationState {
+                    state_schema_version: MIGRATION_STATE_SCHEMA_VERSION,
+                    sequence: prev.sequence,
+                    phase: prev.phase,
+                    progress: prev.progress.clone(),
+                    source: prev.source.clone(),
+                    updated_at_unix_ns: prev.recorded_at_unix_ns,
+                    failed_from: prev.failed_from,
+                    failure_code: prev.failure_code.clone(),
+                };
+                validate_transition(
+                    &previous_state,
+                    transition.phase,
+                    transition.failed_from,
+                    transition.failure_code.as_deref(),
+                )?;
+                validate_transition_progress(prev, &transition)?;
+            }
+        }
+        previous = Some(transition);
+        expected_sequence =
+            expected_sequence
+                .checked_add(1)
+                .ok_or(MigrationError::StateInvalid(
+                    "migration transition sequence overflow",
+                ))?;
+    }
+    let latest = previous.ok_or(MigrationError::StateInvalid(
+        "migration transitions are missing",
+    ))?;
+    if latest.sequence != state.sequence
+        || latest.phase != state.phase
+        || latest.progress != state.progress
+        || latest.source != state.source
+        || latest.recorded_at_unix_ns != state.updated_at_unix_ns
+        || latest.failed_from != state.failed_from
+        || latest.failure_code != state.failure_code
+    {
+        return Err(MigrationError::StateInvalid(
+            "migration state does not match its latest transition",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_transition_progress(
+    previous: &MigrationTransition,
+    next: &MigrationTransition,
+) -> Result<(), MigrationError> {
+    if next.phase != previous.phase {
+        if next.progress != previous.progress {
+            return Err(MigrationError::StateInvalid(
+                "migration phase change altered committed progress",
+            ));
+        }
+        return Ok(());
+    }
+    match next.phase {
+        MigrationPhase::Copying => {
+            if next.progress.tables_total != previous.progress.tables_total
+                || next.progress.tables_copied < previous.progress.tables_copied
+                || next.progress.rows_copied < previous.progress.rows_copied
+            {
+                return Err(MigrationError::StateInvalid(
+                    "migration copy progress is not monotonic",
+                ));
+            }
+            if next.progress.tables_copied == previous.progress.tables_copied {
+                if next.progress.rows_copied <= previous.progress.rows_copied
+                    || next.progress.current_table != previous.progress.current_table
+                    || next.progress.current_table_rows <= previous.progress.current_table_rows
+                {
+                    return Err(MigrationError::StateInvalid(
+                        "migration copy batch progress is not monotonic",
+                    ));
+                }
+            } else {
+                if next.progress.tables_copied > previous.progress.tables_copied + 1
+                    || next.progress.current_table_rows != 0
+                    || next.progress.copy_cursor.is_some()
+                {
+                    return Err(MigrationError::StateInvalid(
+                        "migration copy table completion skipped or corrupted progress",
+                    ));
+                }
+            }
+        }
+        MigrationPhase::Verifying => {
+            if next.progress.tables_total != previous.progress.tables_total
+                || next.progress.tables_copied != previous.progress.tables_copied
+                || next.progress.rows_copied != previous.progress.rows_copied
+                || next.progress.current_table != previous.progress.current_table
+                || next.progress.current_table_rows != previous.progress.current_table_rows
+                || next.progress.copy_cursor != previous.progress.copy_cursor
+                || next.progress.tables_verified <= previous.progress.tables_verified
+                || next.progress.tables_verified > previous.progress.tables_verified + 1
+                || next.progress.rows_verified < previous.progress.rows_verified
+            {
+                return Err(MigrationError::StateInvalid(
+                    "migration verification progress is not monotonic",
+                ));
+            }
+        }
+        _ => {
+            return Err(MigrationError::StateInvalid(
+                "migration repeated a phase without a progress update",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_transition(
@@ -1450,15 +1609,17 @@ fn capture_source_snapshot(source: &Path) -> Result<SourceSnapshot, MigrationErr
         .map_err(|_| MigrationError::SourceInvalid("source path identity is unavailable"))?;
     let snapshot_dir = create_snapshot_dir()?;
     let snapshot_db = snapshot_dir.path.join("source.sqlite");
-    copy_consistent_snapshot(&source, &snapshot_db)?;
+    capture_consistent_source_snapshot(&source, &snapshot_db)?;
     let connection = Connection::open_with_flags(
         &snapshot_db,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| MigrationError::SourceInvalid("source snapshot cannot be opened"))?;
     connection
-        .busy_timeout(std::time::Duration::from_millis(0))
+        .busy_timeout(Duration::from_millis(0))
         .map_err(|_| MigrationError::SourceInvalid("source snapshot busy timeout failed"))?;
+    // The snapshot is private; normalize it to a standalone rollback-journal
+    // file so later reads do not depend on private WAL/SHM sidecars.
     let _: String = connection
         .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
         .map_err(|_| MigrationError::SourceInvalid("source snapshot journal unavailable"))?;
@@ -1521,11 +1682,25 @@ fn create_snapshot_dir() -> Result<SnapshotDir, MigrationError> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SourceJournalMode {
+    Rollback,
+    Wal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FileStamp {
     len: u64,
     modified_ns: Option<u128>,
     dev: u64,
     ino: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SourceStamps {
+    main: Option<FileStamp>,
+    wal: Option<FileStamp>,
+    journal: Option<FileStamp>,
+    shm: Option<FileStamp>,
 }
 
 fn file_stamp(metadata: &fs::Metadata) -> FileStamp {
@@ -1554,57 +1729,77 @@ fn file_stamp(metadata: &fs::Metadata) -> FileStamp {
     }
 }
 
-fn capture_source_stamps(
-    source: &Path,
-) -> Result<[(&'static str, Option<FileStamp>); 3], MigrationError> {
-    let mut stamps = [("", None), ("-wal", None), ("-journal", None)];
-    for (suffix, slot) in stamps.iter_mut() {
-        let path = suffixed(source, suffix);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                if !metadata.is_file() {
-                    return Err(MigrationError::SourceInvalid(
-                        "source sidecar is not a regular file",
-                    ));
-                }
-                *slot = Some(file_stamp(&metadata));
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(_) => {
+fn optional_sidecar_stamp(path: &Path) -> Result<Option<FileStamp>, MigrationError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_file() {
                 return Err(MigrationError::SourceInvalid(
-                    "source sidecar cannot be inspected",
+                    "source sidecar is not a regular file",
                 ));
             }
+            Ok(Some(file_stamp(&metadata)))
         }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(MigrationError::SourceInvalid(
+            "source sidecar cannot be inspected",
+        )),
     }
-    Ok(stamps)
 }
 
-fn copy_consistent_snapshot(source: &Path, snapshot_db: &Path) -> Result<(), MigrationError> {
+fn capture_source_stamps(source: &Path) -> Result<SourceStamps, MigrationError> {
+    Ok(SourceStamps {
+        main: optional_sidecar_stamp(source)?,
+        wal: optional_sidecar_stamp(&suffixed(source, "-wal"))?,
+        journal: optional_sidecar_stamp(&suffixed(source, "-journal"))?,
+        shm: optional_sidecar_stamp(&suffixed(source, "-shm"))?,
+    })
+}
+
+fn source_journal_mode(source: &Path) -> Result<SourceJournalMode, MigrationError> {
+    let mut file = File::open(source)
+        .map_err(|_| MigrationError::SourceInvalid("source header cannot be opened"))?;
+    let mut header = [0u8; 100];
+    file.read_exact(&mut header).map_err(|error| {
+        if error.kind() == ErrorKind::UnexpectedEof {
+            MigrationError::SourceInvalid("source file is not a SQLite database")
+        } else {
+            MigrationError::SourceInvalid("source header cannot be read")
+        }
+    })?;
+    if &header[..16] != b"SQLite format 3\0" {
+        return Err(MigrationError::SourceInvalid(
+            "source file is not a SQLite database",
+        ));
+    }
+    match (header[18], header[19]) {
+        (2, _) | (_, 2) => Ok(SourceJournalMode::Wal),
+        (1, _) | (_, 1) => Ok(SourceJournalMode::Rollback),
+        _ => Err(MigrationError::SourceInvalid(
+            "source journal mode is not recognized",
+        )),
+    }
+}
+
+fn sidecar_exists(source: &Path, suffix: &str) -> Result<bool, MigrationError> {
+    match fs::symlink_metadata(suffixed(source, suffix)) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(MigrationError::SourceInvalid(
+            "source sidecar is not a regular file",
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(MigrationError::SourceInvalid(
+            "source sidecar cannot be inspected",
+        )),
+    }
+}
+
+fn capture_consistent_source_snapshot(
+    source: &Path,
+    snapshot_db: &Path,
+) -> Result<(), MigrationError> {
     for _ in 0..SNAPSHOT_ATTEMPTS {
-        remove_snapshot_files(snapshot_db);
-        let before = capture_source_stamps(source)?;
-        if before[0].1.is_none() {
-            return Err(MigrationError::SourceInvalid("source database is missing"));
-        }
-        let mut stable = true;
-        for (suffix, stamp) in before {
-            let destination = suffixed(snapshot_db, suffix);
-            match stamp {
-                Some(expected) => {
-                    if !copy_snapshot_file(&suffixed(source, suffix), &destination, expected)? {
-                        stable = false;
-                        break;
-                    }
-                }
-                None => remove_file_if_exists(&destination)?,
-            }
-        }
-        if !stable {
-            continue;
-        }
-        let after = capture_source_stamps(source)?;
-        if after == before {
+        remove_snapshot_artifacts(snapshot_db);
+        if capture_source_once(source, snapshot_db)? {
             return Ok(());
         }
     }
@@ -1613,39 +1808,57 @@ fn copy_consistent_snapshot(source: &Path, snapshot_db: &Path) -> Result<(), Mig
     ))
 }
 
-fn remove_snapshot_files(snapshot_db: &Path) {
-    for suffix in ["", "-wal", "-journal"] {
+fn capture_source_once(source: &Path, snapshot_db: &Path) -> Result<bool, MigrationError> {
+    let mode = source_journal_mode(source)?;
+    let wal_exists = sidecar_exists(source, "-wal")?;
+    let shm_exists = sidecar_exists(source, "-shm")?;
+    let journal_exists = sidecar_exists(source, "-journal")?;
+    match mode {
+        SourceJournalMode::Rollback => {
+            backup_read_only_source(source, snapshot_db, false)?;
+            Ok(true)
+        }
+        SourceJournalMode::Wal => {
+            if !wal_exists && !shm_exists && !journal_exists {
+                quiescent_wal_private_copy(source, snapshot_db)
+            } else if shm_exists {
+                match backup_read_only_source(source, snapshot_db, true) {
+                    Ok(()) => Ok(true),
+                    Err(error) if matches!(error, MigrationError::SourceBusy(_)) => Err(error),
+                    Err(live_error) => match private_wal_copy(source, snapshot_db) {
+                        Ok(true) => Ok(true),
+                        Ok(false) => Ok(false),
+                        Err(error) if matches!(error, MigrationError::SourceBusy(_)) => Err(error),
+                        Err(_) => Err(live_error),
+                    },
+                }
+            } else {
+                private_wal_copy(source, snapshot_db)
+            }
+        }
+    }
+}
+
+fn remove_snapshot_artifacts(snapshot_db: &Path) {
+    for suffix in ["", "-wal", "-journal", "-shm"] {
         let _ = remove_file_if_exists(&suffixed(snapshot_db, suffix));
     }
 }
 
-fn copy_snapshot_file(
-    source: &Path,
-    destination: &Path,
-    expected: FileStamp,
-) -> Result<bool, MigrationError> {
-    let mut input = match File::open(source) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(_) => {
-            return Err(MigrationError::SourceInvalid(
-                "source file cannot be opened",
-            ));
+fn copy_file_private(source: &Path, destination: &Path) -> Result<(), MigrationError> {
+    let _ = remove_file_if_exists(destination);
+    let mut input = File::open(source).map_err(|error| {
+        if error.kind() == ErrorKind::NotFound {
+            MigrationError::SourceInvalid("source file is missing")
+        } else {
+            MigrationError::SourceInvalid("source file cannot be opened")
         }
-    };
-    let before = input
-        .metadata()
-        .map_err(|_| MigrationError::SourceInvalid("source file cannot be inspected"))?;
-    if !before.is_file() || file_stamp(&before) != expected {
-        return Ok(false);
-    }
+    })?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
-    let mut output = options
-        .open(destination)
-        .map_err(|_| MigrationError::Io(io::Error::other("snapshot file cannot be created")))?;
+    let mut output = options.open(destination).map_err(MigrationError::Io)?;
     let mut buffer = vec![0u8; SNAPSHOT_CHUNK_BYTES];
     loop {
         let read = input
@@ -1656,28 +1869,177 @@ fn copy_snapshot_file(
         }
         output
             .write_all(&buffer[..read])
-            .map_err(|_| MigrationError::Io(io::Error::other("snapshot write failed")))?;
+            .map_err(MigrationError::Io)?;
     }
-    output
-        .flush()
-        .map_err(|_| MigrationError::Io(io::Error::other("snapshot flush failed")))?;
-    let after = input
-        .metadata()
-        .map_err(|_| MigrationError::SourceInvalid("source file cannot be inspected"))?;
-    let source_metadata = match fs::symlink_metadata(source) {
-        Ok(metadata) if metadata.is_file() => metadata,
-        _ => return Ok(false),
-    };
-    Ok(file_stamp(&after) == expected && file_stamp(&source_metadata) == expected)
+    output.flush().map_err(MigrationError::Io)?;
+    Ok(())
+}
+
+fn quiescent_wal_private_copy(source: &Path, snapshot_db: &Path) -> Result<bool, MigrationError> {
+    let before = capture_source_stamps(source)?;
+    if before.main.is_none()
+        || before.wal.is_some()
+        || before.shm.is_some()
+        || before.journal.is_some()
+    {
+        return Ok(false);
+    }
+    copy_file_private(source, snapshot_db)?;
+    let after = capture_source_stamps(source)?;
+    Ok(after == before && source_journal_mode(source)? == SourceJournalMode::Wal)
+}
+
+fn private_wal_copy(source: &Path, snapshot_db: &Path) -> Result<bool, MigrationError> {
+    let before = capture_source_stamps(source)?;
+    if before.main.is_none() {
+        return Err(MigrationError::SourceInvalid("source database is missing"));
+    }
+    if before.wal.is_none() {
+        return Ok(false);
+    }
+    copy_file_private(source, snapshot_db)?;
+    copy_file_private(&suffixed(source, "-wal"), &suffixed(snapshot_db, "-wal"))?;
+    if before.journal.is_some() {
+        copy_file_private(
+            &suffixed(source, "-journal"),
+            &suffixed(snapshot_db, "-journal"),
+        )?;
+    }
+    let after = capture_source_stamps(source)?;
+    Ok(after == before && source_journal_mode(source)? == SourceJournalMode::Wal)
+}
+
+fn sqlite_read_only_uri(source: &Path) -> String {
+    #[cfg(unix)]
+    let bytes = source.as_os_str().as_bytes();
+    #[cfg(not(unix))]
+    let path_text = source.to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = path_text.as_bytes();
+    let mut uri = String::from("file:");
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            uri.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    uri.push_str("?mode=ro&readonly_shm=1");
+    uri
+}
+
+fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+fn backup_error(error: &rusqlite::Error) -> MigrationError {
+    if is_sqlite_busy(error) {
+        MigrationError::SourceBusy("source remained busy during snapshot")
+    } else {
+        MigrationError::SourceInvalid("source snapshot failed")
+    }
+}
+
+fn backup_read_only_source(
+    source: &Path,
+    snapshot_db: &Path,
+    readonly_shm: bool,
+) -> Result<(), MigrationError> {
+    let _ = remove_file_if_exists(snapshot_db);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = remove_file_if_exists(&suffixed(snapshot_db, suffix));
+    }
+    let file = create_private_file(snapshot_db).map_err(MigrationError::Io)?;
+    drop(file);
+    let mut destination = Connection::open_with_flags(
+        snapshot_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| MigrationError::Io(io::Error::other("snapshot destination cannot be opened")))?;
+    destination
+        .busy_timeout(Duration::from_millis(0))
+        .map_err(|_| MigrationError::Io(io::Error::other("snapshot busy timeout failed")))?;
+
+    let source_connection = if readonly_shm {
+        let uri = sqlite_read_only_uri(source);
+        Connection::open_with_flags(
+            &uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+    } else {
+        Connection::open_with_flags(
+            source,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+    }
+    .map_err(|_| MigrationError::SourceInvalid("source snapshot connection failed"))?;
+    source_connection
+        .busy_timeout(Duration::from_millis(0))
+        .map_err(|_| MigrationError::SourceInvalid("source snapshot busy timeout failed"))?;
+    let deadline = Instant::now() + BACKUP_BUSY_WAIT;
+    let transaction = source_connection
+        .unchecked_transaction()
+        .map_err(|error| backup_error(&error))?;
+    loop {
+        match transaction.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(())) {
+            Ok(()) => break,
+            Err(error) if is_sqlite_busy(&error) => {
+                if Instant::now() >= deadline {
+                    return Err(MigrationError::SourceBusy(
+                        "source remained busy during snapshot",
+                    ));
+                }
+                std::thread::sleep(BACKUP_RETRY_DELAY);
+            }
+            Err(error) => return Err(backup_error(&error)),
+        }
+    }
+    {
+        let backup =
+            Backup::new(&transaction, &mut destination).map_err(|error| backup_error(&error))?;
+        loop {
+            match backup.step(PAGES_PER_STEP) {
+                Ok(StepResult::Done) => break,
+                Ok(StepResult::More) => {}
+                Ok(StepResult::Busy | StepResult::Locked) => {
+                    if Instant::now() >= deadline {
+                        return Err(MigrationError::SourceBusy(
+                            "source remained busy during snapshot",
+                        ));
+                    }
+                    std::thread::sleep(BACKUP_RETRY_DELAY);
+                }
+                Ok(_) => {
+                    return Err(MigrationError::SourceInvalid("source snapshot failed"));
+                }
+                Err(error) if is_sqlite_busy(&error) => {
+                    if Instant::now() >= deadline {
+                        return Err(MigrationError::SourceBusy(
+                            "source remained busy during snapshot",
+                        ));
+                    }
+                    std::thread::sleep(BACKUP_RETRY_DELAY);
+                }
+                Err(error) => return Err(backup_error(&error)),
+            }
+        }
+    }
+    transaction.commit().map_err(|error| backup_error(&error))?;
+    destination
+        .close()
+        .map_err(|_| MigrationError::Io(io::Error::other("snapshot close failed")))?;
+    Ok(())
 }
 
 fn validate_source_database(connection: &Connection) -> Result<(), MigrationError> {
-    let version: i64 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|_| MigrationError::SourceInvalid("source schema version unavailable"))?;
-    if version != V2_SOURCE_SCHEMA_VERSION {
-        return Err(MigrationError::UnsupportedSourceSchema(version));
-    }
+    crate::validate_marked_shape_base(connection, V2_SOURCE_SCHEMA_VERSION)
+        .map_err(|_| MigrationError::SourceInvalid("source schema shape is not recognized"))?;
     let quick: String = connection
         .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
         .map_err(|_| MigrationError::SourceInvalid("source integrity check failed"))?;
@@ -1700,17 +2062,6 @@ fn validate_source_database(connection: &Connection) -> Result<(), MigrationErro
     if has_foreign_key_violation {
         return Err(MigrationError::SourceInvalid("source link check failed"));
     }
-    validate_baseline_outline(connection)
-        .map_err(|_| MigrationError::SourceInvalid("source schema shape is not recognized"))?;
-    validate_core_columns(connection)
-        .map_err(|_| MigrationError::SourceInvalid("source core schema is not recognized"))?;
-    let marker = read_format_marker(connection)
-        .map_err(|_| MigrationError::SourceInvalid("source format marker unavailable"))?;
-    if marker.as_deref() != Some(V2_FORMAT_MARKER) {
-        return Err(MigrationError::SourceInvalid(
-            "source format marker is not recognized",
-        ));
-    }
     Ok(())
 }
 
@@ -1724,73 +2075,7 @@ fn read_format_marker(connection: &Connection) -> rusqlite::Result<Option<String
         .optional()
 }
 
-fn validate_baseline_outline(connection: &Connection) -> rusqlite::Result<()> {
-    let mut expected = BASELINE_OBJECTS
-        .iter()
-        .map(|(kind, name)| ((*kind).to_owned(), (*name).to_owned()))
-        .collect::<Vec<_>>();
-    expected.sort();
-    let mut statement = connection.prepare(
-        "SELECT type, name FROM sqlite_schema
-         WHERE name NOT LIKE 'sqlite_%' AND type IN ('table', 'index', 'view', 'trigger')
-         ORDER BY type, name",
-    )?;
-    let actual = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if actual != expected {
-        return Err(rusqlite::Error::InvalidQuery);
-    }
-    Ok(())
-}
-
-fn validate_core_columns(connection: &Connection) -> rusqlite::Result<()> {
-    let expected: [(&str, &[&str]); 5] = [
-        ("agenturm_store_meta", &["key", "value"]),
-        (
-            "agenturm_ingest_receipts",
-            &["request_id", "source_id", "batch_digest", "event_count"],
-        ),
-        ("agenturm_source_state", &["source_id", "cursor"]),
-        (
-            "agenturm_history_batches",
-            &["sequence", "request_id", "admitted_at_unix_ns"],
-        ),
-        (
-            "agenturm_observations",
-            &[
-                "source_id",
-                "event_id",
-                "revision",
-                "request_id",
-                "event_digest",
-                "scope",
-                "session_id",
-                "worker_id",
-                "turn_id",
-                "operation_id",
-                "observed_at_unix_ns",
-                "kind_json",
-            ],
-        ),
-    ];
-    for (table, columns) in expected {
-        let mut statement = connection.prepare("SELECT name FROM pragma_table_info(?1)")?;
-        let actual = statement
-            .query_map([table], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if actual != columns {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-    }
-    Ok(())
-}
-
 fn capture_schema_catalog(connection: &Connection) -> Result<SchemaCatalog, MigrationError> {
-    validate_baseline_outline(connection)
-        .map_err(|_| MigrationError::SourceInvalid("source schema outline is not recognized"))?;
     let mut statement = connection
         .prepare(
             "SELECT type, name, tbl_name, sql FROM sqlite_schema
@@ -2392,21 +2677,7 @@ fn validate_candidate_structure(
     connection: &Connection,
     snapshot: &SourceSnapshot,
 ) -> Result<(), MigrationError> {
-    let version: i64 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|_| MigrationError::CandidateInvalid("candidate version unavailable"))?;
-    if version != V2_SCHEMA_VERSION {
-        return Err(MigrationError::CandidateInvalid(
-            "candidate schema version is not 36",
-        ));
-    }
-    let marker = read_format_marker(connection)
-        .map_err(|_| MigrationError::CandidateInvalid("candidate format marker unavailable"))?;
-    if marker.as_deref() != Some(V2_FORMAT_MARKER) {
-        return Err(MigrationError::CandidateInvalid(
-            "candidate format marker is not recognized",
-        ));
-    }
+    validate_candidate_shape(connection)?;
     validate_candidate_objects_exact(connection, &snapshot.schema)?;
     let application_id: i64 = connection
         .pragma_query_value(None, "application_id", |row| row.get(0))
@@ -2832,7 +3103,7 @@ fn run_engine(
         state = journal.append(target, state.progress, None, None)?;
     }
     if state.phase == MigrationPhase::Pending {
-        maybe_fault(FaultPoint::AfterPending, Some(candidate))?;
+        maybe_fault("after_pending", Some(candidate))?;
         state = journal.append(MigrationPhase::Copying, state.progress, None, None)?;
     }
     if state.phase == MigrationPhase::Copying {
@@ -2916,16 +3187,16 @@ fn run_copy_phase(
         }
         journal.append(MigrationPhase::Copying, progress.clone(), None, None)?;
         if rows > 0 {
-            maybe_fault(FaultPoint::DuringCopying, Some(candidate))?;
+            maybe_fault("during_copying", Some(candidate))?;
         }
         if progress.copy_cursor.is_some() {
-            maybe_fault(FaultPoint::DuringCopyingRows, Some(candidate))?;
+            maybe_fault("during_copying_rows", Some(candidate))?;
         }
     }
     drop(candidate_connection);
     finalize_candidate(candidate, &snapshot.schema, &snapshot.auto_increment)?;
     let state = journal.append(MigrationPhase::Verifying, progress, None, None)?;
-    maybe_fault(FaultPoint::AfterCopying, Some(candidate))?;
+    maybe_fault("after_copying", Some(candidate))?;
     Ok(state)
 }
 
@@ -2979,10 +3250,10 @@ fn run_verify_phase(
             .checked_add(actual.rows)
             .ok_or(MigrationError::StateInvalid("verify row count overflow"))?;
         journal.append(MigrationPhase::Verifying, progress.clone(), None, None)?;
-        maybe_fault(FaultPoint::DuringVerifying, Some(candidate))?;
+        maybe_fault("during_verifying", Some(candidate))?;
     }
     validate_candidate_ready(candidate, snapshot)?;
-    maybe_fault(FaultPoint::AfterVerifying, Some(candidate))?;
+    maybe_fault("after_verifying", Some(candidate))?;
     journal.append(MigrationPhase::Ready, progress, None, None)
 }
 
@@ -3056,12 +3327,41 @@ fn hex_decode(encoded: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 pub mod test_faults {
     use super::MigrationError;
-    pub use super::{FaultAction, FaultPoint};
     use std::cell::{Cell, RefCell};
     use std::path::Path;
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum FaultPoint {
+        AfterPending,
+        DuringCopying,
+        DuringCopyingRows,
+        AfterCopying,
+        DuringVerifying,
+        AfterVerifying,
+    }
+
+    impl FaultPoint {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::AfterPending => "after_pending",
+                Self::DuringCopying => "during_copying",
+                Self::DuringCopyingRows => "during_copying_rows",
+                Self::AfterCopying => "after_copying",
+                Self::DuringVerifying => "during_verifying",
+                Self::AfterVerifying => "after_verifying",
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum FaultAction {
+        Fail,
+        Interrupt,
+        CorruptCandidate,
+    }
+
     thread_local! {
-        static PLAN: RefCell<Option<(FaultPoint, FaultAction)>> = const { RefCell::new(None) };
+        static PLAN: RefCell<Option<(&'static str, FaultAction)>> = const { RefCell::new(None) };
         static INTERRUPTED: Cell<bool> = const { Cell::new(false) };
     }
 
@@ -3075,13 +3375,13 @@ pub mod test_faults {
     }
 
     pub fn install(point: FaultPoint, action: FaultAction) -> FaultGuard {
-        PLAN.with(|plan| *plan.borrow_mut() = Some((point, action)));
+        PLAN.with(|plan| *plan.borrow_mut() = Some((point.as_str(), action)));
         INTERRUPTED.with(|flag| flag.set(false));
         FaultGuard
     }
 
     pub(crate) fn maybe_fault(
-        point: FaultPoint,
+        point: &'static str,
         candidate: Option<&Path>,
     ) -> Result<(), MigrationError> {
         let action = PLAN.with(|plan| {
@@ -3114,19 +3414,426 @@ pub mod test_faults {
     }
 }
 
-#[cfg(not(test))]
-mod test_faults {
-    use super::{FaultPoint, MigrationError};
-    use std::path::Path;
+#[cfg(test)]
+mod tests {
+    use super::test_faults::{FaultAction, FaultPoint, install as install_fault};
+    use super::*;
+    use crate::Store;
+    use agenturm_kernel::{
+        ExtensionId, Observation, ObservationIdentity, ObservationKind, ObservationQuery,
+        ObservationStore,
+    };
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    pub(crate) fn maybe_fault(
-        _point: FaultPoint,
-        _candidate: Option<&Path>,
-    ) -> Result<(), MigrationError> {
-        Ok(())
+    const SOURCE: &str = "harness.c01-unit";
+    static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch {
+        root: PathBuf,
     }
 
-    pub(crate) fn take_interrupted() -> bool {
-        false
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let sequence = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let base = Path::new("/tmp/opencode/agenturm-v2-c01-tests");
+            fs::create_dir_all(base).expect("create synthetic temporary root");
+            let root = base.join(format!("{label}-{}-{stamp}-{sequence}", std::process::id()));
+            fs::create_dir(&root).expect("create isolated synthetic scratch");
+            Self { root }
+        }
+
+        fn legacy_dir(&self) -> PathBuf {
+            let dir = self.root.join("legacy");
+            fs::create_dir(&dir).expect("create isolated legacy directory");
+            dir
+        }
+
+        fn candidate_dir(&self) -> PathBuf {
+            let dir = self.root.join("v2");
+            fs::create_dir_all(&dir).expect("create isolated candidate directory");
+            dir
+        }
+
+        fn source_db(&self) -> PathBuf {
+            self.legacy_dir().join("history.sqlite")
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn activity(index: usize) -> Observation {
+        Observation {
+            harness_id: ExtensionId::parse(SOURCE).expect("synthetic source ID"),
+            event_id: format!("v2-c01-unit-event-{index:04}"),
+            revision: 0,
+            identity: ObservationIdentity::session(format!("unit-session-{}", index % 3)),
+            observed_at_unix_ns: 1_700_000_000_000_000_000 + index as u64,
+            kind: ObservationKind::Activity {
+                category: "work".into(),
+            },
+        }
+    }
+
+    fn seed_source(scratch: &Scratch, observations: usize) -> PathBuf {
+        let db = scratch.source_db();
+        let mut store = Store::open(&db).expect("open legacy schema-35 source");
+        let mut cursor: Option<String> = None;
+        for (batch_index, chunk) in (0..observations).collect::<Vec<_>>().chunks(64).enumerate() {
+            let rows = chunk
+                .iter()
+                .map(|index| activity(*index))
+                .collect::<Vec<_>>();
+            let next = format!("unit-cursor-{batch_index}");
+            let outcome = store
+                .commit(SOURCE, cursor.as_deref(), &next, &rows)
+                .expect("seed synthetic legacy observations");
+            assert_eq!(outcome.inserted, chunk.len());
+            cursor = Some(next);
+        }
+        drop(store);
+        let connection = Connection::open(&db).expect("open seeded store to seal journal");
+        let mode: String = connection
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .expect("seal legacy journal mode");
+        assert!(mode.eq_ignore_ascii_case("delete"));
+        drop(connection);
+        let _ = fs::remove_file(suffixed(&db, "-wal"));
+        let _ = fs::remove_file(suffixed(&db, "-shm"));
+        db
+    }
+
+    fn sha256_file(path: &Path) -> String {
+        let bytes = fs::read(path).expect("read file for hash");
+        let mut hash = Sha256::new();
+        hash.update(&bytes);
+        format!("{:x}", hash.finalize())
+    }
+
+    fn tree_hashes(root: &Path) -> BTreeMap<String, String> {
+        let mut entries = BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).expect("read synthetic fixture directory") {
+                let entry = entry.expect("read directory entry");
+                let path = entry.path();
+                let metadata = fs::symlink_metadata(&path).expect("inspect fixture entry");
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("entry under fixture root")
+                    .to_string_lossy()
+                    .into_owned();
+                if metadata.is_dir() {
+                    stack.push(path);
+                } else if metadata.is_file() {
+                    entries.insert(relative, sha256_file(&path));
+                } else {
+                    entries.insert(relative, "non-file".into());
+                }
+            }
+        }
+        entries
+    }
+
+    fn table_counts(path: &Path) -> BTreeMap<String, i64> {
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open for counts");
+        let names = connection
+            .prepare(
+                "SELECT name FROM sqlite_schema
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .expect("prepare table list")
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query table list")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect table list");
+        let mut counts = BTreeMap::new();
+        for name in names {
+            let quoted = quote_identifier(&name);
+            let count: i64 = connection
+                .query_row(&format!("SELECT COUNT(*) FROM {quoted}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count fixture table");
+            counts.insert(name, count);
+        }
+        counts
+    }
+
+    fn candidate_counts(candidate: &Path) -> BTreeMap<String, i64> {
+        let handle = open_v2_candidate(candidate).expect("candidate opens");
+        let mut counts = BTreeMap::new();
+        for name in handle.table_names().expect("candidate table names") {
+            let count = handle
+                .table_row_count(&name)
+                .expect("candidate table count");
+            counts.insert(name, i64::try_from(count).expect("count fits i64"));
+        }
+        counts
+    }
+
+    fn assert_source_recoverable(
+        source: &Path,
+        expected: &BTreeMap<String, String>,
+        observations: i64,
+    ) {
+        let root = source.parent().expect("source parent");
+        assert_eq!(&tree_hashes(root), expected);
+        let reader = Store::open_read_only(source).expect("legacy source stays readable");
+        let rows = reader
+            .query_observations(&ObservationQuery::latest(10_000))
+            .expect("query legacy source");
+        assert_eq!(rows.observations.len() as i64, observations);
+    }
+
+    fn assert_transitions_match(candidate: &Path, state: &MigrationState) {
+        let transitions = read_migration_transitions(candidate, 4096).unwrap();
+        assert!(!transitions.is_empty());
+        assert_eq!(transitions.last().unwrap().sequence, state.sequence);
+        assert_eq!(transitions.last().unwrap().progress, state.progress);
+        assert_eq!(transitions.last().unwrap().source, state.source);
+    }
+
+    #[test]
+    fn v2_c01_resume() {
+        let scratch = Scratch::new("resume");
+        let source = seed_source(&scratch, 11);
+        let source_before = tree_hashes(source.parent().unwrap());
+        let candidate = scratch.candidate_dir().join("candidate.sqlite");
+
+        {
+            let _guard = install_fault(FaultPoint::DuringCopyingRows, FaultAction::Interrupt);
+            let interrupted = migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2)
+                .expect_err("copy interruption must not complete");
+            assert!(matches!(interrupted, MigrationError::InjectedFailure));
+        }
+        let partial = read_migration_state(&candidate).expect("partial state is valid");
+        assert_eq!(partial.phase, MigrationPhase::Copying);
+        assert!(partial.progress.rows_copied > 0);
+        assert!(partial.progress.current_table.is_some());
+        assert!(partial.progress.copy_cursor.is_some());
+        assert_transitions_match(&candidate, &partial);
+        assert_source_recoverable(&source, &source_before, 11);
+
+        let resumed = migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2)
+            .expect("partial migration resumes");
+        assert_eq!(resumed.state.phase, MigrationPhase::Ready);
+        assert!(resumed.resumed);
+        assert!(!resumed.already_ready);
+        assert!(resumed.state.sequence > partial.sequence);
+        assert_transitions_match(&candidate, &resumed.state);
+        assert_eq!(table_counts(&source), candidate_counts(&candidate));
+        assert_eq!(candidate_counts(&candidate)["agenturm_observations"], 11);
+        assert_source_recoverable(&source, &source_before, 11);
+        open_v2_candidate(&candidate).expect("resumed candidate validates");
+
+        let before_state = read_migration_state(&candidate).unwrap();
+        assert!(matches!(
+            migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 0),
+            Err(MigrationError::InvalidInput(_))
+        ));
+        assert_eq!(read_migration_state(&candidate).unwrap(), before_state);
+    }
+
+    #[test]
+    fn v2_c01_failure() {
+        let scratch = Scratch::new("failure");
+        let source = seed_source(&scratch, 9);
+        let source_before = tree_hashes(source.parent().unwrap());
+        let candidate = scratch.candidate_dir().join("candidate.sqlite");
+        {
+            let _guard = install_fault(FaultPoint::DuringCopyingRows, FaultAction::Fail);
+            assert!(matches!(
+                migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2),
+                Err(MigrationError::InjectedFailure)
+            ));
+        }
+        let failed = read_migration_state(&candidate).expect("failed state recorded");
+        assert_eq!(failed.phase, MigrationPhase::Failed);
+        assert_eq!(failed.failed_from, Some(MigrationPhase::Copying));
+        assert!(failed.failure_code.is_some());
+        assert_source_recoverable(&source, &source_before, 9);
+        let resumed = migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2)
+            .expect("failed copy resumes");
+        assert_eq!(resumed.state.phase, MigrationPhase::Ready);
+        assert_eq!(table_counts(&source), candidate_counts(&candidate));
+        assert_source_recoverable(&source, &source_before, 9);
+
+        let scratch_changed = Scratch::new("failure-changed");
+        let changed_source = seed_source(&scratch_changed, 8);
+        let candidate_changed = scratch_changed.candidate_dir().join("changed.sqlite");
+        {
+            let _guard = install_fault(FaultPoint::DuringCopyingRows, FaultAction::Interrupt);
+            assert!(matches!(
+                migrate_to_v2_candidate_with_batch_rows(&changed_source, &candidate_changed, 2),
+                Err(MigrationError::InjectedFailure)
+            ));
+        }
+        let partial = read_migration_state(&candidate_changed).unwrap();
+        assert_eq!(partial.phase, MigrationPhase::Copying);
+        {
+            let mut store = Store::open(&changed_source).expect("synthetic source writable");
+            let cursor = store.source_cursor(SOURCE).unwrap();
+            let outcome = store
+                .commit(
+                    SOURCE,
+                    cursor.as_deref(),
+                    "unit-post-interrupt-cursor",
+                    &[activity(100)],
+                )
+                .expect("mutate source after interruption");
+            assert_eq!(outcome.inserted, 1);
+        }
+        let changed_before = tree_hashes(changed_source.parent().unwrap());
+        assert!(matches!(
+            migrate_to_v2_candidate_with_batch_rows(&changed_source, &candidate_changed, 2),
+            Err(MigrationError::SourceChanged)
+        ));
+        assert_eq!(
+            tree_hashes(changed_source.parent().unwrap()),
+            changed_before
+        );
+        let refused = read_migration_state(&candidate_changed).unwrap();
+        assert_eq!(refused.phase, MigrationPhase::Failed);
+        assert_eq!(refused.failed_from, Some(MigrationPhase::Copying));
+        assert_eq!(refused.failure_code.as_deref(), Some("source_changed"));
+        assert_eq!(refused.source, partial.source);
+        assert_eq!(
+            Store::open_read_only(&changed_source)
+                .unwrap()
+                .query_observations(&ObservationQuery::latest(100))
+                .unwrap()
+                .observations
+                .len(),
+            9
+        );
+
+        let scratch_corrupt = Scratch::new("failure-corrupt");
+        let corrupt_source = seed_source(&scratch_corrupt, 6);
+        let corrupt_before = tree_hashes(corrupt_source.parent().unwrap());
+        let corrupt_candidate = scratch_corrupt.candidate_dir().join("corrupt.sqlite");
+        {
+            let _guard = install_fault(FaultPoint::AfterCopying, FaultAction::CorruptCandidate);
+            assert!(matches!(
+                migrate_to_v2_candidate(&corrupt_source, &corrupt_candidate),
+                Err(MigrationError::CandidateInvalid(_))
+            ));
+        }
+        let corrupt_state = read_migration_state(&corrupt_candidate).unwrap();
+        assert_eq!(corrupt_state.phase, MigrationPhase::Failed);
+        assert_eq!(corrupt_state.failed_from, Some(MigrationPhase::Verifying));
+        assert_eq!(
+            corrupt_state.failure_code.as_deref(),
+            Some("candidate_invalid")
+        );
+        assert_source_recoverable(&corrupt_source, &corrupt_before, 6);
+        assert!(matches!(
+            migrate_to_v2_candidate(&corrupt_source, &corrupt_candidate),
+            Err(MigrationError::CandidateInvalid(_))
+        ));
+        assert_source_recoverable(&corrupt_source, &corrupt_before, 6);
+        assert_eq!(
+            read_migration_state(&corrupt_candidate).unwrap().phase,
+            MigrationPhase::Failed
+        );
+    }
+
+    #[test]
+    fn v2_c01_phases() {
+        let cases = [
+            (
+                FaultPoint::AfterPending,
+                FaultAction::Fail,
+                MigrationPhase::Pending,
+            ),
+            (
+                FaultPoint::AfterPending,
+                FaultAction::Interrupt,
+                MigrationPhase::Pending,
+            ),
+            (
+                FaultPoint::DuringCopying,
+                FaultAction::Interrupt,
+                MigrationPhase::Copying,
+            ),
+            (
+                FaultPoint::DuringCopyingRows,
+                FaultAction::Fail,
+                MigrationPhase::Copying,
+            ),
+            (
+                FaultPoint::AfterCopying,
+                FaultAction::Fail,
+                MigrationPhase::Verifying,
+            ),
+            (
+                FaultPoint::DuringVerifying,
+                FaultAction::Interrupt,
+                MigrationPhase::Verifying,
+            ),
+            (
+                FaultPoint::AfterVerifying,
+                FaultAction::Fail,
+                MigrationPhase::Verifying,
+            ),
+            (
+                FaultPoint::AfterVerifying,
+                FaultAction::Interrupt,
+                MigrationPhase::Verifying,
+            ),
+        ];
+        for (index, (point, action, expected_from)) in cases.into_iter().enumerate() {
+            let scratch = Scratch::new(&format!("phase-{index}"));
+            let source = seed_source(&scratch, 6);
+            let source_before = tree_hashes(source.parent().unwrap());
+            let candidate = scratch.candidate_dir().join("candidate.sqlite");
+            {
+                let _guard = install_fault(point, action);
+                assert!(
+                    matches!(
+                        migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2),
+                        Err(MigrationError::InjectedFailure)
+                    ),
+                    "case {index} must inject failure"
+                );
+            }
+            let interrupted =
+                read_migration_state(&candidate).expect("state valid after injected failure");
+            match action {
+                FaultAction::Fail => {
+                    assert_eq!(interrupted.phase, MigrationPhase::Failed, "case {index}");
+                    assert_eq!(interrupted.failed_from, Some(expected_from), "case {index}");
+                    assert!(interrupted.failure_code.is_some(), "case {index}");
+                }
+                FaultAction::Interrupt => {
+                    assert_eq!(interrupted.phase, expected_from, "case {index}");
+                    assert!(interrupted.failed_from.is_none(), "case {index}");
+                }
+                FaultAction::CorruptCandidate => unreachable!(),
+            }
+            assert_source_recoverable(&source, &source_before, 6);
+            let resumed = migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2)
+                .unwrap_or_else(|error| panic!("case {index} did not resume: {error}"));
+            assert_eq!(resumed.state.phase, MigrationPhase::Ready, "case {index}");
+            assert!(resumed.resumed, "case {index}");
+            assert_eq!(
+                table_counts(&source),
+                candidate_counts(&candidate),
+                "case {index}"
+            );
+            assert_source_recoverable(&source, &source_before, 6);
+            assert_transitions_match(&candidate, &resumed.state);
+        }
     }
 }

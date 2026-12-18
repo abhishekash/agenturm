@@ -1,30 +1,28 @@
 //! Contract tests for the restartable schema-36 migration framework (C01).
 
-#[allow(dead_code)]
-#[path = "../src/v2_migration.rs"]
-mod v2_migration;
-
 use agenturm_kernel::{
     ExtensionId, Observation, ObservationIdentity, ObservationKind, ObservationQuery,
     ObservationStore,
 };
 use agenturm_store::Store;
-use rusqlite::{Connection, OpenFlags};
-use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-use v2_migration::test_faults::{FaultAction, FaultPoint, install as install_fault};
-use v2_migration::{
+use agenturm_store::v2_migration::{
     MIGRATION_STATE_SCHEMA_VERSION, MigrationError, MigrationPhase, V2_FORMAT_MARKER,
     V2_SCHEMA_VERSION, V2_SOURCE_SCHEMA_VERSION, migrate_to_v2_candidate,
     migrate_to_v2_candidate_with_batch_rows, migration_state_path, open_v2_candidate,
     read_migration_state, read_migration_transitions, validate_candidate_shape,
 };
+use rusqlite::{Connection, OpenFlags};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SOURCE: &str = "harness.c01-fixture";
+const WAIT: Duration = Duration::from_secs(15);
 static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
 
 struct Scratch {
@@ -53,6 +51,12 @@ impl Scratch {
     fn candidate_dir(&self) -> PathBuf {
         let dir = self.root.join("v2");
         fs::create_dir_all(&dir).expect("create isolated candidate directory");
+        dir
+    }
+
+    fn control_dir(&self) -> PathBuf {
+        let dir = self.root.join("control");
+        fs::create_dir_all(&dir).expect("create isolated control directory");
         dir
     }
 
@@ -101,18 +105,19 @@ fn seed_source(scratch: &Scratch, observations: usize) -> PathBuf {
         cursor = Some(next);
     }
     drop(store);
-    // Seal the synthetic legacy fixture in rollback-journal mode, matching an
-    // offline read-only legacy history with no live WAL writer.
-    let connection = Connection::open(&db).expect("open seeded store to seal journal");
+    seal_legacy_journal(&db);
+    db
+}
+
+fn seal_legacy_journal(db: &Path) {
+    let connection = Connection::open(db).expect("open seeded store to seal journal");
     let mode: String = connection
         .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
         .expect("seal legacy journal mode");
     assert!(mode.eq_ignore_ascii_case("delete"));
     drop(connection);
-    let _ = fs::remove_file(db.with_extension("sqlite-wal"));
-    let _ = fs::remove_file(db.with_extension("sqlite-shm"));
-    // The synthetic store is complete before migration starts.
-    db
+    let _ = fs::remove_file(format!("{}-wal", db.display()));
+    let _ = fs::remove_file(format!("{}-shm", db.display()));
 }
 
 fn sha256_file(path: &Path) -> String {
@@ -151,7 +156,10 @@ fn table_counts(path: &Path) -> BTreeMap<String, i64> {
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .expect("open for counts");
     let names = connection
-        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+        .prepare(
+            "SELECT name FROM sqlite_schema
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
         .expect("prepare table list")
         .query_map([], |row| row.get::<_, String>(0))
         .expect("query table list")
@@ -170,10 +178,17 @@ fn table_counts(path: &Path) -> BTreeMap<String, i64> {
     counts
 }
 
-fn pragma_i64(connection: &Connection, pragma: &str) -> i64 {
-    connection
-        .pragma_query_value(None, pragma, |row| row.get(0))
-        .expect("read pragma")
+fn candidate_table_counts(
+    candidate: &agenturm_store::v2_migration::V2Candidate,
+) -> BTreeMap<String, i64> {
+    let mut counts = BTreeMap::new();
+    for name in candidate.table_names().expect("candidate table names") {
+        let count = candidate
+            .table_row_count(&name)
+            .expect("candidate table count");
+        counts.insert(name, i64::try_from(count).expect("count fits i64"));
+    }
+    counts
 }
 
 fn format_marker(connection: &Connection) -> String {
@@ -187,9 +202,8 @@ fn format_marker(connection: &Connection) -> String {
 }
 
 fn assert_state_matches_transitions(
-    scratch: &Scratch,
     candidate: &Path,
-    state: &v2_migration::MigrationState,
+    state: &agenturm_store::v2_migration::MigrationState,
 ) {
     let transitions = read_migration_transitions(candidate, 4096).expect("read transitions");
     assert!(!transitions.is_empty());
@@ -217,8 +231,6 @@ fn assert_state_matches_transitions(
         previous_sequence = transition.sequence;
         previous_time = transition.recorded_at_unix_ns;
     }
-    let listed = scratch.root.join("unused");
-    assert!(!listed.exists());
 }
 
 fn assert_source_recoverable(
@@ -235,6 +247,32 @@ fn assert_source_recoverable(
     assert_eq!(rows.observations.len() as i64, observations);
 }
 
+fn mutate_wrong_non_core_index(db: &Path) {
+    let connection = Connection::open(db).expect("open synthetic db to mutate index");
+    connection
+        .execute_batch(
+            "DROP INDEX agenturm_source_gaps;
+             CREATE INDEX agenturm_source_gaps ON agenturm_observations(source_id);",
+        )
+        .expect("mutate non-core index shape");
+}
+
+fn mutate_wrong_non_core_column(db: &Path) {
+    let connection = Connection::open(db).expect("open synthetic db to mutate column");
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             DROP TABLE agenturm_retention_state;
+             CREATE TABLE agenturm_retention_state (
+                 singleton INTEGER PRIMARY KEY NOT NULL CHECK(singleton = 1),
+                 cutoff_unix_ns TEXT NOT NULL,
+                 snapshot_offset INTEGER NOT NULL,
+                 minimum_snapshot_id INTEGER NOT NULL
+             );",
+        )
+        .expect("mutate non-core table shape");
+}
+
 #[test]
 fn v2_c01_fresh() {
     let scratch = Scratch::new("fresh");
@@ -246,7 +284,7 @@ fn v2_c01_fresh() {
     assert_eq!(result.state.phase, MigrationPhase::Ready);
     assert!(!result.resumed);
     assert!(!result.already_ready);
-    assert_state_matches_transitions(&scratch, &candidate, &result.state);
+    assert_state_matches_transitions(&candidate, &result.state);
     let transitions = read_migration_transitions(&candidate, 4096).unwrap();
     assert!(
         transitions
@@ -270,27 +308,26 @@ fn v2_c01_fresh() {
     );
 
     assert_source_recoverable(&source, &source_before, 0);
-    let candidate_connection = open_v2_candidate(&candidate).expect("empty V2 candidate opens");
+    let candidate_handle = open_v2_candidate(&candidate).expect("empty V2 candidate opens");
     assert_eq!(
-        pragma_i64(&candidate_connection, "user_version"),
+        candidate_handle.schema_version().unwrap(),
         V2_SCHEMA_VERSION
     );
-    assert_eq!(format_marker(&candidate_connection), V2_FORMAT_MARKER);
-    let observations: i64 = candidate_connection
-        .query_row("SELECT COUNT(*) FROM agenturm_observations", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(observations, 0);
-    validate_candidate_shape(&candidate_connection).expect("fresh candidate shape validates");
-    let candidate_tables: i64 = candidate_connection
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(candidate_tables, 19);
+    assert_eq!(candidate_handle.format_marker().unwrap(), V2_FORMAT_MARKER);
+    assert_eq!(candidate_handle.table_names().unwrap().len(), 19);
+    assert_eq!(
+        candidate_handle
+            .table_row_count("agenturm_observations")
+            .unwrap(),
+        0
+    );
+    candidate_handle
+        .check_integrity()
+        .expect("fresh candidate integrity validates");
+    let read_only = Connection::open_with_flags(&candidate, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open candidate for direct shape check");
+    validate_candidate_shape(&read_only).expect("fresh candidate shape validates");
+    drop(read_only);
 
     // Negative controls: a legacy schema-35 file is not a V2 candidate, and an
     // existing candidate path is never overwritten.
@@ -322,7 +359,9 @@ fn v2_c01_legacy() {
     let before = tree_hashes(&source_root);
     let source_connection = Connection::open(&source).unwrap();
     assert_eq!(
-        pragma_i64(&source_connection, "user_version"),
+        source_connection
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
         V2_SOURCE_SCHEMA_VERSION
     );
     assert_eq!(format_marker(&source_connection), V2_FORMAT_MARKER);
@@ -347,7 +386,22 @@ fn v2_c01_legacy() {
     let result = migrate_to_v2_candidate(&source, &candidate).expect("legacy migration succeeds");
     assert_eq!(result.state.phase, MigrationPhase::Ready);
     assert_eq!(tree_hashes(&source_root), before);
-    assert_eq!(table_counts(&source), table_counts(&candidate));
+    let candidate_handle = open_v2_candidate(&candidate).expect("candidate opens at 36");
+    assert_eq!(
+        candidate_handle.schema_version().unwrap(),
+        V2_SCHEMA_VERSION
+    );
+    assert_eq!(candidate_handle.format_marker().unwrap(), V2_FORMAT_MARKER);
+    assert_eq!(
+        candidate_handle
+            .table_row_count("agenturm_observations")
+            .unwrap(),
+        8
+    );
+    assert_eq!(
+        candidate_table_counts(&candidate_handle),
+        table_counts(&source)
+    );
 
     let legacy_after = Store::open_read_only(&source).expect("legacy remains read-only");
     let after_rows = legacy_after
@@ -362,61 +416,6 @@ fn v2_c01_legacy() {
         legacy_ids
     );
     assert_eq!(tree_hashes(&source_root), before);
-
-    let candidate_connection = open_v2_candidate(&candidate).expect("candidate opens at 36");
-    assert_eq!(
-        pragma_i64(&candidate_connection, "user_version"),
-        V2_SCHEMA_VERSION
-    );
-    assert_eq!(format_marker(&candidate_connection), V2_FORMAT_MARKER);
-    let candidate_count: i64 = candidate_connection
-        .query_row("SELECT COUNT(*) FROM agenturm_observations", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(candidate_count, 8);
-}
-
-#[test]
-fn v2_c01_resume() {
-    let scratch = Scratch::new("resume");
-    let source = seed_source(&scratch, 11);
-    let source_before = tree_hashes(source.parent().unwrap());
-    let candidate = scratch.candidate_dir().join("candidate.sqlite");
-
-    {
-        let _guard = install_fault(FaultPoint::DuringCopyingRows, FaultAction::Interrupt);
-        let interrupted = migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2)
-            .expect_err("copy interruption must not complete");
-        assert!(matches!(interrupted, MigrationError::InjectedFailure));
-    }
-    let partial = read_migration_state(&candidate).expect("partial state is valid");
-    assert_eq!(partial.phase, MigrationPhase::Copying);
-    assert!(partial.progress.rows_copied > 0);
-    assert!(partial.progress.current_table.is_some());
-    assert!(partial.progress.copy_cursor.is_some());
-    assert_state_matches_transitions(&scratch, &candidate, &partial);
-    assert_source_recoverable(&source, &source_before, 11);
-
-    let resumed = migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2)
-        .expect("partial migration resumes");
-    assert_eq!(resumed.state.phase, MigrationPhase::Ready);
-    assert!(resumed.resumed);
-    assert!(!resumed.already_ready);
-    assert!(resumed.state.sequence > partial.sequence);
-    assert_state_matches_transitions(&scratch, &candidate, &resumed.state);
-    assert_eq!(table_counts(&source), table_counts(&candidate));
-    assert_eq!(table_counts(&candidate)["agenturm_observations"], 11);
-    assert_source_recoverable(&source, &source_before, 11);
-    open_v2_candidate(&candidate).expect("resumed candidate validates");
-
-    // Negative control: an invalid batch budget is refused without mutating state.
-    let before_state = read_migration_state(&candidate).unwrap();
-    assert!(matches!(
-        migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 0),
-        Err(MigrationError::InvalidInput(_))
-    ));
-    assert_eq!(read_migration_state(&candidate).unwrap(), before_state);
 }
 
 #[test]
@@ -430,7 +429,9 @@ fn v2_c01_repeat() {
     let state_before = read_migration_state(&candidate).unwrap();
     let candidate_hash = sha256_file(&candidate);
     let state_hash = sha256_file(&migration_state_path(&candidate));
-    let counts_before = table_counts(&candidate);
+    let handle = open_v2_candidate(&candidate).expect("candidate opens");
+    let counts_before = candidate_table_counts(&handle);
+    drop(handle);
 
     let second = migrate_to_v2_candidate(&source, &candidate).expect("completed rerun succeeds");
     assert_eq!(second.state, state_before);
@@ -439,212 +440,18 @@ fn v2_c01_repeat() {
     assert!(second.already_ready);
     assert_eq!(sha256_file(&candidate), candidate_hash);
     assert_eq!(sha256_file(&migration_state_path(&candidate)), state_hash);
-    assert_eq!(table_counts(&candidate), counts_before);
+    let handle = open_v2_candidate(&candidate).expect("repeat leaves valid candidate");
+    assert_eq!(candidate_table_counts(&handle), counts_before);
     assert_eq!(counts_before, table_counts(&source));
     assert_eq!(counts_before["agenturm_observations"], 14);
     assert_eq!(
         read_migration_state(&candidate).unwrap().sequence,
         state_before.sequence
     );
-    open_v2_candidate(&candidate).expect("repeat leaves valid candidate");
 
     // Positive control: the fixture actually contains rows that a duplicate
     // implementation would visibly double.
     assert!(counts_before["agenturm_observations"] > 1);
-}
-
-#[test]
-fn v2_c01_failure() {
-    // A recorded copying failure leaves the source intact and resumes exactly once.
-    let scratch = Scratch::new("failure");
-    let source = seed_source(&scratch, 9);
-    let source_before = tree_hashes(source.parent().unwrap());
-    let candidate = scratch.candidate_dir().join("candidate.sqlite");
-    {
-        let _guard = install_fault(FaultPoint::DuringCopyingRows, FaultAction::Fail);
-        assert!(matches!(
-            migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2),
-            Err(MigrationError::InjectedFailure)
-        ));
-    }
-    let failed = read_migration_state(&candidate).expect("failed state recorded");
-    assert_eq!(failed.phase, MigrationPhase::Failed);
-    assert_eq!(failed.failed_from, Some(MigrationPhase::Copying));
-    assert!(failed.failure_code.is_some());
-    assert_state_matches_transitions(&scratch, &candidate, &failed);
-    assert_source_recoverable(&source, &source_before, 9);
-    let resumed = migrate_to_v2_candidate(&source, &candidate).expect("failed copy resumes");
-    assert_eq!(resumed.state.phase, MigrationPhase::Ready);
-    assert_eq!(table_counts(&source), table_counts(&candidate));
-    assert_source_recoverable(&source, &source_before, 9);
-
-    // Changed source refuses stale resume, records failed state, and remains recoverable.
-    let scratch_changed = Scratch::new("failure-changed");
-    let changed_source = seed_source(&scratch_changed, 8);
-    let candidate_changed = scratch_changed.candidate_dir().join("changed.sqlite");
-    {
-        let _guard = install_fault(FaultPoint::DuringCopyingRows, FaultAction::Interrupt);
-        assert!(matches!(
-            migrate_to_v2_candidate_with_batch_rows(&changed_source, &candidate_changed, 2),
-            Err(MigrationError::InjectedFailure)
-        ));
-    }
-    let partial = read_migration_state(&candidate_changed).unwrap();
-    assert_eq!(partial.phase, MigrationPhase::Copying);
-    {
-        let mut store = Store::open(&changed_source).expect("synthetic source writable");
-        let cursor = store.source_cursor(SOURCE).unwrap();
-        let outcome = store
-            .commit(
-                SOURCE,
-                cursor.as_deref(),
-                "v2-c01-post-interrupt-cursor",
-                &[activity(100)],
-            )
-            .expect("mutate source after interruption");
-        assert_eq!(outcome.inserted, 1);
-    }
-    let changed_before = tree_hashes(changed_source.parent().unwrap());
-    assert!(matches!(
-        migrate_to_v2_candidate_with_batch_rows(&changed_source, &candidate_changed, 2),
-        Err(MigrationError::SourceChanged)
-    ));
-    assert_eq!(
-        tree_hashes(changed_source.parent().unwrap()),
-        changed_before
-    );
-    let refused = read_migration_state(&candidate_changed).unwrap();
-    assert_eq!(refused.phase, MigrationPhase::Failed);
-    assert_eq!(refused.failed_from, Some(MigrationPhase::Copying));
-    assert_eq!(refused.failure_code.as_deref(), Some("source_changed"));
-    assert_eq!(refused.source, partial.source);
-    assert_eq!(
-        Store::open_read_only(&changed_source)
-            .unwrap()
-            .query_observations(&ObservationQuery::latest(100))
-            .unwrap()
-            .observations
-            .len(),
-        9
-    );
-
-    // Corrupt/partial candidate fails closed and records failed state without touching source.
-    let scratch_corrupt = Scratch::new("failure-corrupt");
-    let corrupt_source = seed_source(&scratch_corrupt, 6);
-    let corrupt_before = tree_hashes(corrupt_source.parent().unwrap());
-    let corrupt_candidate = scratch_corrupt.candidate_dir().join("corrupt.sqlite");
-    {
-        let _guard = install_fault(FaultPoint::AfterCopying, FaultAction::CorruptCandidate);
-        assert!(matches!(
-            migrate_to_v2_candidate(&corrupt_source, &corrupt_candidate),
-            Err(MigrationError::CandidateInvalid(_))
-        ));
-    }
-    let corrupt_state = read_migration_state(&corrupt_candidate).unwrap();
-    assert_eq!(corrupt_state.phase, MigrationPhase::Failed);
-    assert_eq!(corrupt_state.failed_from, Some(MigrationPhase::Verifying));
-    assert_eq!(
-        corrupt_state.failure_code.as_deref(),
-        Some("candidate_invalid")
-    );
-    assert_source_recoverable(&corrupt_source, &corrupt_before, 6);
-    assert!(matches!(
-        migrate_to_v2_candidate(&corrupt_source, &corrupt_candidate),
-        Err(MigrationError::CandidateInvalid(_))
-    ));
-    assert_source_recoverable(&corrupt_source, &corrupt_before, 6);
-    assert_eq!(
-        read_migration_state(&corrupt_candidate).unwrap().phase,
-        MigrationPhase::Failed
-    );
-}
-
-#[test]
-fn v2_c01_phases() {
-    let cases = [
-        (
-            FaultPoint::AfterPending,
-            FaultAction::Fail,
-            MigrationPhase::Pending,
-        ),
-        (
-            FaultPoint::AfterPending,
-            FaultAction::Interrupt,
-            MigrationPhase::Pending,
-        ),
-        (
-            FaultPoint::DuringCopying,
-            FaultAction::Interrupt,
-            MigrationPhase::Copying,
-        ),
-        (
-            FaultPoint::DuringCopyingRows,
-            FaultAction::Fail,
-            MigrationPhase::Copying,
-        ),
-        (
-            FaultPoint::AfterCopying,
-            FaultAction::Fail,
-            MigrationPhase::Verifying,
-        ),
-        (
-            FaultPoint::DuringVerifying,
-            FaultAction::Interrupt,
-            MigrationPhase::Verifying,
-        ),
-        (
-            FaultPoint::AfterVerifying,
-            FaultAction::Fail,
-            MigrationPhase::Verifying,
-        ),
-        (
-            FaultPoint::AfterVerifying,
-            FaultAction::Interrupt,
-            MigrationPhase::Verifying,
-        ),
-    ];
-    for (index, (point, action, expected_from)) in cases.into_iter().enumerate() {
-        let scratch = Scratch::new(&format!("phase-{index}"));
-        let source = seed_source(&scratch, 6);
-        let source_before = tree_hashes(source.parent().unwrap());
-        let candidate = scratch.candidate_dir().join("candidate.sqlite");
-        {
-            let _guard = install_fault(point, action);
-            assert!(
-                matches!(
-                    migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2),
-                    Err(MigrationError::InjectedFailure)
-                ),
-                "case {index} must inject failure"
-            );
-        }
-        let interrupted =
-            read_migration_state(&candidate).expect("state valid after injected failure");
-        match action {
-            FaultAction::Fail => {
-                assert_eq!(interrupted.phase, MigrationPhase::Failed, "case {index}");
-                assert_eq!(interrupted.failed_from, Some(expected_from), "case {index}");
-                assert!(interrupted.failure_code.is_some(), "case {index}");
-            }
-            FaultAction::Interrupt => {
-                assert_eq!(interrupted.phase, expected_from, "case {index}");
-                assert!(interrupted.failed_from.is_none(), "case {index}");
-            }
-            FaultAction::CorruptCandidate => unreachable!(),
-        }
-        assert_source_recoverable(&source, &source_before, 6);
-        let resumed = migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2)
-            .unwrap_or_else(|error| panic!("case {index} did not resume: {error}"));
-        assert_eq!(resumed.state.phase, MigrationPhase::Ready, "case {index}");
-        assert!(resumed.resumed, "case {index}");
-        assert_eq!(
-            table_counts(&source),
-            table_counts(&candidate),
-            "case {index}"
-        );
-        assert_source_recoverable(&source, &source_before, 6);
-        assert_state_matches_transitions(&scratch, &candidate, &resumed.state);
-    }
 }
 
 #[test]
@@ -654,10 +461,7 @@ fn v2_c01_state() {
     let source = seed_source(&scratch, 5);
     let source_before = tree_hashes(source.parent().unwrap());
     let candidate = scratch.candidate_dir().join("candidate.sqlite");
-    {
-        let _guard = install_fault(FaultPoint::DuringCopyingRows, FaultAction::Interrupt);
-        assert!(migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2).is_err());
-    }
+    migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2).expect("seed migration");
     let candidate_before = sha256_file(&candidate);
     let state_path = migration_state_path(&candidate);
     {
@@ -700,4 +504,452 @@ fn v2_c01_state() {
         Err(MigrationError::InvalidInput(_))
     ));
     assert_eq!(fs::read(&orphan).unwrap(), b"orphan candidate");
+}
+
+#[test]
+fn v2_c01_transitions() {
+    // Intermediate transition with valid JSON but invalid progress counters.
+    let scratch = Scratch::new("transition-counters");
+    let source = seed_source(&scratch, 7);
+    let source_before = tree_hashes(source.parent().unwrap());
+    let candidate = scratch.candidate_dir().join("counters.sqlite");
+    migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2).expect("seed migration");
+    let state_path = migration_state_path(&candidate);
+    let candidate_before = sha256_file(&candidate);
+    {
+        let connection = Connection::open(&state_path).unwrap();
+        let (sequence, text): (i64, String) = connection
+            .query_row(
+                "SELECT sequence, progress_json FROM agenturm_v2_migration_transitions
+                 WHERE phase='copying' ORDER BY sequence LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let mut progress: serde_json::Value = serde_json::from_str(&text).unwrap();
+        progress["rows_copied"] = serde_json::json!(9_223_372_036_854_775_808_u64);
+        let tampered = serde_json::to_string(&progress).unwrap();
+        connection
+            .execute(
+                "UPDATE agenturm_v2_migration_transitions SET progress_json=?1 WHERE sequence=?2",
+                rusqlite::params![tampered, sequence],
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        read_migration_state(&candidate),
+        Err(MigrationError::StateInvalid(_))
+    ));
+    assert!(matches!(
+        migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2),
+        Err(MigrationError::StateInvalid(_))
+    ));
+    assert_eq!(sha256_file(&candidate), candidate_before);
+    assert_source_recoverable(&source, &source_before, 7);
+
+    // Intermediate transition with a legal phase/progress payload in an illegal
+    // phase order (pending -> ready -> copying ...).
+    let scratch = Scratch::new("transition-order");
+    let source = seed_source(&scratch, 6);
+    let candidate = scratch.candidate_dir().join("order.sqlite");
+    migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2).expect("seed migration");
+    let state_path = migration_state_path(&candidate);
+    {
+        let connection = Connection::open(&state_path).unwrap();
+        let (sequence, ready_progress): (i64, String) = connection
+            .query_row(
+                "SELECT sequence, progress_json FROM agenturm_v2_migration_transitions
+                 WHERE phase='ready' ORDER BY sequence DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let _ = sequence;
+        let (target_sequence,): (i64,) = connection
+            .query_row(
+                "SELECT sequence FROM agenturm_v2_migration_transitions
+                 WHERE phase='copying' ORDER BY sequence LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?,)),
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE agenturm_v2_migration_transitions
+                 SET phase='ready', progress_json=?1 WHERE sequence=?2",
+                rusqlite::params![ready_progress, target_sequence],
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        read_migration_state(&candidate),
+        Err(MigrationError::StateInvalid(_))
+    ));
+    assert!(matches!(
+        migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2),
+        Err(MigrationError::StateInvalid(_))
+    ));
+
+    // Failure metadata inconsistent with the preceding phase (pending -> failed
+    // with failed_from=copying) is rejected even when row/JSON constraints pass.
+    let scratch = Scratch::new("transition-failure");
+    let source = seed_source(&scratch, 5);
+    let candidate = scratch.candidate_dir().join("failure-meta.sqlite");
+    migrate_to_v2_candidate_with_batch_rows(&source, &candidate, 2).expect("seed migration");
+    let state_path = migration_state_path(&candidate);
+    {
+        let connection = Connection::open(&state_path).unwrap();
+        let (target_sequence,): (i64,) = connection
+            .query_row(
+                "SELECT sequence FROM agenturm_v2_migration_transitions
+                 WHERE phase='copying' ORDER BY sequence LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?,)),
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE agenturm_v2_migration_transitions
+                 SET phase='failed', failed_from='copying', failure_code='tamper'
+                 WHERE sequence=?1",
+                [target_sequence],
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        read_migration_state(&candidate),
+        Err(MigrationError::StateInvalid(_))
+    ));
+}
+
+#[test]
+fn v2_c01_shape() {
+    // Source non-core index SQL mutation is rejected before any candidate/state is created.
+    let scratch = Scratch::new("shape-source-index");
+    let source = seed_source(&scratch, 4);
+    mutate_wrong_non_core_index(&source);
+    let candidate = scratch.candidate_dir().join("candidate.sqlite");
+    assert!(matches!(
+        migrate_to_v2_candidate(&source, &candidate),
+        Err(MigrationError::SourceInvalid(_))
+    ));
+    assert!(!candidate.exists());
+    assert!(!migration_state_path(&candidate).exists());
+
+    // Source non-core column type mutation is rejected as a malformed source shape.
+    let scratch = Scratch::new("shape-source-column");
+    let source = seed_source(&scratch, 4);
+    mutate_wrong_non_core_column(&source);
+    let candidate = scratch.candidate_dir().join("candidate.sqlite");
+    assert!(matches!(
+        migrate_to_v2_candidate(&source, &candidate),
+        Err(MigrationError::SourceInvalid(_))
+    ));
+    assert!(!candidate.exists());
+    assert!(!migration_state_path(&candidate).exists());
+
+    // Candidate non-core index SQL mutation fails both direct validation and opening.
+    let scratch = Scratch::new("shape-candidate-index");
+    let source = seed_source(&scratch, 4);
+    let source_before = tree_hashes(source.parent().unwrap());
+    let candidate = scratch.candidate_dir().join("candidate.sqlite");
+    migrate_to_v2_candidate(&source, &candidate).expect("seed migration");
+    mutate_wrong_non_core_index(&candidate);
+    assert!(matches!(
+        open_v2_candidate(&candidate),
+        Err(MigrationError::CandidateInvalid(_))
+    ));
+    let read_only = Connection::open_with_flags(&candidate, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open candidate for shape check");
+    assert!(matches!(
+        validate_candidate_shape(&read_only),
+        Err(MigrationError::CandidateInvalid(_))
+    ));
+    drop(read_only);
+    assert!(matches!(
+        migrate_to_v2_candidate(&source, &candidate),
+        Err(MigrationError::CandidateInvalid(_))
+    ));
+    let failed = read_migration_state(&candidate).expect("failed state recorded");
+    assert_eq!(failed.phase, MigrationPhase::Failed);
+    assert_eq!(failed.failed_from, Some(MigrationPhase::Ready));
+    assert_eq!(failed.failure_code.as_deref(), Some("candidate_invalid"));
+    assert_source_recoverable(&source, &source_before, 4);
+
+    // Candidate non-core column type mutation fails closed and records failed state.
+    let scratch = Scratch::new("shape-candidate-column");
+    let source = seed_source(&scratch, 4);
+    let candidate = scratch.candidate_dir().join("candidate.sqlite");
+    migrate_to_v2_candidate(&source, &candidate).expect("seed migration");
+    mutate_wrong_non_core_column(&candidate);
+    assert!(matches!(
+        open_v2_candidate(&candidate),
+        Err(MigrationError::CandidateInvalid(_))
+    ));
+    assert!(matches!(
+        migrate_to_v2_candidate(&source, &candidate),
+        Err(MigrationError::CandidateInvalid(_))
+    ));
+    let failed = read_migration_state(&candidate).expect("failed state recorded");
+    assert_eq!(failed.phase, MigrationPhase::Failed);
+    assert_eq!(failed.failed_from, Some(MigrationPhase::Ready));
+}
+
+struct ChildGuard {
+    child: Child,
+    reaped: bool,
+}
+
+impl ChildGuard {
+    fn spawn(mode: &str, db: &Path, control: &Path) -> Self {
+        let mut command = Command::new(env::current_exe().expect("current test binary"));
+        command.args(["--exact", "v2_c01_wal_child", "--nocapture"]);
+        command.env("AGENTURM_V2_C01_WAL_MODE", mode);
+        command.env("AGENTURM_V2_C01_WAL_DB", db);
+        command.env("AGENTURM_V2_C01_WAL_CONTROL", control);
+        command.stdout(Stdio::null());
+        command.stderr(Stdio::inherit());
+        Self {
+            child: command.spawn().expect("spawn WAL writer child"),
+            reaped: false,
+        }
+    }
+
+    fn wait(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("wait child") {
+                self.reaped = true;
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                self.reaped = true;
+                panic!("WAL writer child did not exit within {WAIT:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn wait_for_file(path: &Path, child: &mut ChildGuard) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if path.is_file() {
+            return;
+        }
+        if let Some(status) = child.child.try_wait().expect("check child") {
+            child.reaped = true;
+            panic!("WAL writer child exited before signaling: {status}");
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for {}", path.display());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_count(path: &Path, minimum: u64, child: &mut ChildGuard) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Ok(text) = fs::read_to_string(path)
+            && let Ok(count) = text.trim().parse::<u64>()
+            && count >= minimum
+        {
+            return;
+        }
+        if let Some(status) = child.child.try_wait().expect("check child") {
+            child.reaped = true;
+            panic!("WAL writer child exited before reaching count: {status}");
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for writer count >= {minimum}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn stop_child(child: &mut ChildGuard, control: &Path) {
+    fs::write(control.join("stop"), b"stop").expect("signal child stop");
+    let status = child.wait();
+    assert!(status.success(), "WAL writer child failed: {status}");
+}
+
+#[test]
+fn v2_c01_wal_child() {
+    let Ok(mode) = env::var("AGENTURM_V2_C01_WAL_MODE") else {
+        return;
+    };
+    let db = PathBuf::from(env::var("AGENTURM_V2_C01_WAL_DB").expect("child db"));
+    let control = PathBuf::from(env::var("AGENTURM_V2_C01_WAL_CONTROL").expect("child control"));
+    let mut store = Store::open(&db).expect("child opens live WAL writer");
+    match mode.as_str() {
+        "idle" => {
+            let rows = (0..4)
+                .map(|index| Observation {
+                    harness_id: ExtensionId::parse(SOURCE).unwrap(),
+                    event_id: format!("v2-c01-wal-child-{index}"),
+                    revision: 0,
+                    identity: ObservationIdentity::session(format!("wal-child-session-{index}")),
+                    observed_at_unix_ns: 1_700_000_100_000_000_000 + index as u64,
+                    kind: ObservationKind::Activity {
+                        category: "wal".into(),
+                    },
+                })
+                .collect::<Vec<_>>();
+            let cursor = store.source_cursor(SOURCE).unwrap();
+            store
+                .commit(SOURCE, cursor.as_deref(), "v2-c01-wal-child-ready", &rows)
+                .expect("child commit WAL rows");
+            fs::write(control.join("ready"), b"ready").unwrap();
+            while !control.join("stop").is_file() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        "concurrent" => {
+            fs::write(control.join("ready"), b"ready").unwrap();
+            let mut batch = 0u64;
+            while !control.join("stop").is_file() {
+                let rows = [
+                    Observation {
+                        harness_id: ExtensionId::parse(SOURCE).unwrap(),
+                        event_id: format!("v2-c01-concurrent-{batch:04}-a"),
+                        revision: 0,
+                        identity: ObservationIdentity::session("wal-concurrent-session"),
+                        observed_at_unix_ns: 1_700_000_200_000_000_000 + batch * 2,
+                        kind: ObservationKind::Activity {
+                            category: "concurrent".into(),
+                        },
+                    },
+                    Observation {
+                        harness_id: ExtensionId::parse(SOURCE).unwrap(),
+                        event_id: format!("v2-c01-concurrent-{batch:04}-b"),
+                        revision: 0,
+                        identity: ObservationIdentity::session("wal-concurrent-session"),
+                        observed_at_unix_ns: 1_700_000_200_000_000_001 + batch * 2,
+                        kind: ObservationKind::Activity {
+                            category: "concurrent".into(),
+                        },
+                    },
+                ];
+                let cursor = store.source_cursor(SOURCE).unwrap();
+                store
+                    .commit(
+                        SOURCE,
+                        cursor.as_deref(),
+                        &format!("v2-c01-concurrent-cursor-{batch}"),
+                        &rows,
+                    )
+                    .expect("child concurrent commit");
+                batch += 1;
+                fs::write(control.join("count"), batch.to_string()).unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            fs::write(control.join("final-count"), batch.to_string()).unwrap();
+        }
+        _ => panic!("unknown child mode {mode}"),
+    }
+}
+
+#[test]
+fn v2_c01_wal_snapshot() {
+    let scratch = Scratch::new("wal-snapshot");
+    let source = seed_source(&scratch, 2);
+    let control = scratch.control_dir();
+    let mut child = ChildGuard::spawn("idle", &source, &control);
+    wait_for_file(&control.join("ready"), &mut child);
+
+    let source_before = tree_hashes(source.parent().unwrap());
+    assert!(
+        source_before.keys().any(|name| name.ends_with("-wal")),
+        "child writer must leave live WAL frames"
+    );
+    assert!(
+        source_before.keys().any(|name| name.ends_with("-shm")),
+        "child writer must hold live SHM"
+    );
+    let candidate = scratch.candidate_dir().join("candidate.sqlite");
+    let result = migrate_to_v2_candidate(&source, &candidate).expect("live WAL migration succeeds");
+    assert_eq!(result.state.phase, MigrationPhase::Ready);
+    assert_eq!(
+        tree_hashes(source.parent().unwrap()),
+        source_before,
+        "migration must not create or mutate caller WAL/SHM files"
+    );
+    let handle = open_v2_candidate(&candidate).expect("WAL candidate opens");
+    assert_eq!(
+        handle
+            .table_row_count("agenturm_observations")
+            .expect("candidate observation count"),
+        6,
+        "candidate snapshot must include committed rows held in the live WAL"
+    );
+    stop_child(&mut child, &control);
+    assert_eq!(
+        candidate_table_counts(&handle),
+        table_counts(&source),
+        "candidate table counts match the live source snapshot"
+    );
+}
+
+#[test]
+fn v2_c01_wal_concurrent() {
+    let scratch = Scratch::new("wal-concurrent");
+    let initial = 4usize;
+    let source = seed_source(&scratch, initial);
+    let control = scratch.control_dir();
+    let mut child = ChildGuard::spawn("concurrent", &source, &control);
+    wait_for_file(&control.join("ready"), &mut child);
+    wait_for_count(&control.join("count"), 5, &mut child);
+
+    let candidate = scratch.candidate_dir().join("candidate.sqlite");
+    let result = migrate_to_v2_candidate(&source, &candidate)
+        .expect("concurrent WAL migration succeeds with consistent snapshot");
+    assert_eq!(result.state.phase, MigrationPhase::Ready);
+    stop_child(&mut child, &control);
+    let final_batches: u64 = fs::read_to_string(control.join("final-count"))
+        .expect("child final count")
+        .trim()
+        .parse()
+        .expect("final count integer");
+    assert!(final_batches >= 5);
+    let handle = open_v2_candidate(&candidate).expect("concurrent candidate opens");
+    let candidate_rows = handle
+        .table_row_count("agenturm_observations")
+        .expect("candidate observation count");
+    assert!(
+        candidate_rows >= initial as u64 + 10,
+        "snapshot must include rows committed before migration started: {candidate_rows}"
+    );
+    assert!(
+        candidate_rows <= initial as u64 + final_batches * 2,
+        "snapshot cannot contain rows that were never committed: {candidate_rows}"
+    );
+    assert_eq!(
+        (candidate_rows - initial as u64) % 2,
+        0,
+        "snapshot must contain complete two-row transactions, never a torn pair"
+    );
+    handle
+        .check_integrity()
+        .expect("concurrent candidate integrity validates");
+
+    let reader =
+        Store::open_read_only(&source).expect("source remains recoverable after writer exits");
+    let source_rows = reader
+        .query_observations(&ObservationQuery::latest(1_000))
+        .expect("query source after writer exits")
+        .observations
+        .len() as u64;
+    assert_eq!(source_rows, initial as u64 + final_batches * 2);
 }
