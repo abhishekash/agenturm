@@ -49,6 +49,34 @@ impl Profile {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AdmissionOrder {
+    ProducerBatch,
+    SessionIndexLocality,
+}
+
+impl AdmissionOrder {
+    fn from_environment() -> Self {
+        match std::env::var("AGENTURM_C10_ADMISSION_ORDER") {
+            Ok(order) if order == "producer-batch" => Self::ProducerBatch,
+            Ok(order) if order == "session-index-locality" => Self::SessionIndexLocality,
+            Err(std::env::VarError::NotPresent) => Self::ProducerBatch,
+            Ok(_) | Err(std::env::VarError::NotUnicode(_)) => {
+                panic!(
+                    "AGENTURM_C10_ADMISSION_ORDER must be producer-batch or session-index-locality"
+                )
+            }
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::ProducerBatch => "producer-batch",
+            Self::SessionIndexLocality => "session-index-locality",
+        }
+    }
+}
+
 // Canonical full A01 contracts (not their smoke subsets).
 const PROFILES: [Profile; 2] = [
     Profile {
@@ -69,12 +97,13 @@ const PROFILES: [Profile; 2] = [
 #[ignore = "disk qualification writes retained synthetic DB/WAL/SHM evidence; set AGENTURM_C10_OUTPUT_DIR"]
 fn c10_disk_qualification_runner() {
     let output_root = reserve_output_root();
+    let admission_order = AdmissionOrder::from_environment();
     let work_root = output_root.join(".working");
     create_private_dir(&work_root);
     let mut profile_reports = Vec::new();
 
     for profile in PROFILES {
-        let evidence = qualify_profile(&output_root, &work_root, profile);
+        let evidence = qualify_profile(&output_root, &work_root, profile, admission_order);
         profile_reports.push(evidence);
         write_report(&output_root, &profile_reports);
     }
@@ -206,7 +235,12 @@ fn create_private_dir(path: &Path) {
         .unwrap_or_else(|error| panic!("create new directory {}: {error}", path.display()));
 }
 
-fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Value {
+fn qualify_profile(
+    output_root: &Path,
+    work_root: &Path,
+    profile: Profile,
+    admission_order: AdmissionOrder,
+) -> Value {
     let work = work_root.join(profile.name);
     let v1_work = work.join("v1");
     let compact_work = work.join("compact");
@@ -257,9 +291,13 @@ fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Va
             }
 
             let v1_outcome = v1.commit_batch(&batch).expect("admit A01 batch to V1");
-            let compact_outcome = compact
-                .admit_batch(&batch)
-                .expect("admit identical A01 batch to compact");
+            let compact_outcome = match admission_order {
+                AdmissionOrder::ProducerBatch => compact.admit_batch(&batch),
+                AdmissionOrder::SessionIndexLocality => {
+                    compact.admit_batch_session_locality(&batch)
+                }
+            }
+            .expect("admit identical A01 batch to compact");
             let inserted = match v1_outcome {
                 CommitOutcome::Committed { inserted } => inserted,
                 CommitOutcome::Replay => panic!("fresh V1 run unexpectedly replayed a batch"),
@@ -432,6 +470,7 @@ fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Va
             "sessions": profile.sessions,
             "batches": batches,
         },
+        "candidate_admission_order": admission_order.label(),
         "admission": {
             "matched_batch_digest_inputs": true,
             "v1_and_compact_inserted_rows": admitted_observations,

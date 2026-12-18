@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>C10 session-index locality experiment</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f7fb;
+      --panel: #fff;
+      --text: #172033;
+      --muted: #526078;
+      --line: #d7deea;
+      --accent: #2457c5;
+      --note: #fff5d8;
+      --code: #eef2f8;
+      font: 16px/1.65 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #10151e;
+        --panel: #18212d;
+        --text: #edf2fa;
+        --muted: #aab7ca;
+        --line: #344153;
+        --accent: #91b5ff;
+        --note: #3a3019;
+        --code: #222d3b;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); }
+    main { width: min(100% - 2rem, 920px); margin: 2rem auto; }
+    article {
+      background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
+      padding: clamp(1.2rem, 4vw, 2.7rem); box-shadow: 0 12px 40px #00000012;
+    }
+    h1 { font-size: clamp(1.8rem, 5vw, 2.6rem); line-height: 1.15; margin-top: 0; }
+    h2 { margin-top: 2rem; font-size: 1.3rem; }
+    p, li { max-width: 76ch; }
+    .lead { font-size: 1.08rem; }
+    .callout {
+      background: var(--note); border-left: 4px solid #d99a18; border-radius: 6px;
+      padding: .8rem 1rem; margin: 1.2rem 0;
+    }
+    .table-wrap { overflow-x: auto; margin: 1rem 0 1.4rem; }
+    table { border-collapse: collapse; width: 100%; min-width: 610px; font-variant-numeric: tabular-nums; }
+    th, td { padding: .65rem .75rem; border-bottom: 1px solid var(--line); text-align: left; }
+    th { color: var(--muted); font-size: .9rem; }
+    td:nth-child(n+3), th:nth-child(n+3) { text-align: right; }
+    code, pre { background: var(--code); border-radius: 5px; }
+    code { padding: .1rem .3rem; overflow-wrap: anywhere; }
+    pre { padding: 1rem; overflow-x: auto; line-height: 1.5; }
+    pre code { padding: 0; }
+    a { color: var(--accent); }
+    .muted { color: var(--muted); }
+    @media (max-width: 560px) {
+      main { width: min(100% - 1rem, 920px); margin: .5rem auto; }
+      article { border-radius: 10px; padding: 1rem; }
+    }
+  </style>
+</head>
+<body>
+<main>
+<article>
+  <h1>C10 session-index locality experiment</h1>
+  <p class="lead">Sorting compact-candidate observation inserts by the existing session-history index key reduced the sealed candidate footprint in both fresh full-fixture runs.</p>
+  <div class="callout"><strong>Preliminary measurement only—not qualification.</strong> The 50% allocated-storage target remains unmet, C09 blockers remain, and no latency or throughput benchmark was collected.</div>
+
+  <h2>Candidate change</h2>
+  <p>The test-only variant pre-interns session keys in producer order, then writes retained observations inside each unchanged batch transaction in <code>(session_key, observed_at_unix_ns, event_id, revision)</code> order. This is the existing <code>agenturm_observations_by_session</code> key. Producer contents, batches, commits, schema, index, readers, and the measurement endpoint were unchanged. Production admission has no locality-mode entry point.</p>
+
+  <h2>Storage results</h2>
+  <p>Each variant used fresh V1 and compact databases, identical deterministic A01 batches (seed 35035; 20,000 observations per profile), WAL/FULL, autocheckpoint disabled, 4 KiB pages, and neutral initial retention. No retention ran. Allocated bytes cover sealed DB + WAL + SHM. WAL frames are derived from raw WAL length: <code>(logical_bytes - 32) / (page_size + 24)</code>.</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Profile</th><th>Compact order</th><th>Allocated bytes</th><th>WAL frames</th><th>Candidate pages</th></tr></thead>
+      <tbody>
+        <tr><td>Standard</td><td>Producer batch (control)</td><td>41,390,080</td><td>10,020</td><td>2,692</td></tr>
+        <tr><td>Standard</td><td>Session-index locality</td><td>40,427,520</td><td>9,786</td><td>2,551</td></tr>
+        <tr><td>Tool-heavy</td><td>Producer batch (control)</td><td>37,994,496</td><td>9,196</td><td>2,082</td></tr>
+        <tr><td>Tool-heavy</td><td>Session-index locality</td><td>37,384,192</td><td>9,047</td><td>2,044</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Profile</th><th>Allocated reduction vs control</th><th>WAL logical-byte reduction</th><th>Target progress vs V1</th></tr></thead>
+      <tbody>
+        <tr><td>Standard</td><td>962,560 bytes (2.33%)</td><td>964,080 bytes (234 frames)</td><td>36.86% → 38.33%</td></tr>
+        <tr><td>Tool-heavy</td><td>610,304 bytes (1.61%)</td><td>613,880 bytes (149 frames)</td><td>37.85% → 38.85%</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>The 50% gate remains short by 7,647,232 bytes for Standard and 6,815,744 bytes for Tool-heavy.</p>
+
+  <h2>Read checks and remaining blockers</h2>
+  <ul>
+    <li><strong>C07:</strong> all 20,000 rows matched V1 page-for-page over 10 pages in each profile. Control and locality logical hashes were identical; the existing cursor derivation and query loop were unchanged.</li>
+    <li><strong>C08:</strong> all 200 sessions matched V1, with no extra page or partial lifecycle coverage. Control and locality roster hashes were identical.</li>
+    <li><strong>C09:</strong> unchanged between control and locality. Standard results matched but remained incomplete because both engines were scan-limited. Tool-heavy remained incomplete: V1 and compact results differed, and compact was scan-limited while V1 was not.</li>
+    <li>Neither profile qualified: the 50% storage gate and C09 completeness requirements remain unmet.</li>
+  </ul>
+
+  <h2>Reproduction</h2>
+  <pre><code>AGENTURM_C10_OUTPUT_DIR=/absolute/new/control \
+  cargo test -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture
+
+AGENTURM_C10_ADMISSION_ORDER=session-index-locality \
+AGENTURM_C10_OUTPUT_DIR=/absolute/new/experiment \
+  cargo test -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture</code></pre>
+  <p class="muted">Complete machine-readable reports: <a href="evidence/2026-12-18-c10-session-locality-control.json">control JSON</a> · <a href="evidence/2026-12-18-c10-session-locality-experiment.json">experiment JSON</a>.</p>
+</article>
+</main>
+</body>
+</html>

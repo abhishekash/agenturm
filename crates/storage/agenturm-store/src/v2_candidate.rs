@@ -205,6 +205,15 @@ impl SyntheticCandidateFixture {
             .map_err(|error| CandidateError::Admission(error.to_string()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn admit_batch_session_locality(
+        &mut self,
+        batch: &ObservationBatch,
+    ) -> std::result::Result<AdmissionOutcome, CandidateError> {
+        v2_admission::admit_compact_batch_session_locality(&mut self.connection, batch)
+            .map_err(|error| CandidateError::Admission(error.to_string()))
+    }
+
     /// Reads the C07 compact observation page.
     pub(crate) fn query_observations(
         &self,
