@@ -21,6 +21,25 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::BTreeSet;
 
+const MAX_CATALOG_SCAN_ROWS: usize = 65_536;
+const MAX_CATALOG_AUTHORIZED_SOURCES: usize = 256;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct MetricCatalogWork {
+    pub(super) source_rows: usize,
+    pub(super) point_rows: usize,
+    pub(super) description_lookups: usize,
+    pub(super) sqlite_vm_steps: usize,
+}
+
+fn record_metric_vm_steps(statement: &rusqlite::Statement<'_>, work: &mut MetricCatalogWork) {
+    work.sqlite_vm_steps = work.sqlite_vm_steps.saturating_add(
+        statement
+            .reset_status(rusqlite::StatementStatus::VmStep)
+            .max(0) as usize,
+    );
+}
+
 fn validate_source(
     source: &ExtensionId,
     allowed_sources: Option<&BTreeSet<ExtensionId>>,
@@ -77,6 +96,16 @@ pub(super) fn query_metric_history(
     query: &MetricHistoryQuery,
     allowed_sources: Option<&BTreeSet<ExtensionId>>,
 ) -> Result<MetricHistoryPage> {
+    let mut work = MetricCatalogWork::default();
+    query_metric_history_with_work(connection, query, allowed_sources, &mut work)
+}
+
+pub(super) fn query_metric_history_with_work(
+    connection: &Connection,
+    query: &MetricHistoryQuery,
+    allowed_sources: Option<&BTreeSet<ExtensionId>>,
+    work: &mut MetricCatalogWork,
+) -> Result<MetricHistoryPage> {
     if let Some(source) = query.source_id() {
         validate_source(source, allowed_sources)?;
     }
@@ -121,6 +150,7 @@ pub(super) fn query_metric_history(
                     limit: *limit,
                     allowed_sources,
                 },
+                work,
             )
         }
         MetricHistoryQuery::Points {
@@ -165,12 +195,182 @@ pub(super) fn query_metric_history(
     })
 }
 
+#[derive(Clone)]
+struct CatalogSource {
+    source_key: i64,
+    source_id: ExtensionId,
+}
+
+fn read_catalog_sources(
+    connection: &Connection,
+    source: Option<&ExtensionId>,
+    after: Option<&MetricSeriesPosition>,
+    allowed_sources: Option<&BTreeSet<ExtensionId>>,
+    work: &mut MetricCatalogWork,
+) -> Result<(Vec<CatalogSource>, bool)> {
+    if let Some(source_id) = source {
+        work.source_rows += 1;
+        return Ok((
+            lookup_source_key(connection, source_id.as_str())?
+                .map(|source_key| {
+                    vec![CatalogSource {
+                        source_key,
+                        source_id: source_id.clone(),
+                    }]
+                })
+                .unwrap_or_default(),
+            false,
+        ));
+    }
+
+    let after_source = after.map(|position| position.series.source_id.as_str());
+    if let Some(allowed) = allowed_sources {
+        let mut sources = Vec::new();
+        let mut scanned = 0usize;
+        let mut limited = false;
+        for source_id in allowed
+            .iter()
+            .filter(|source_id| after_source.is_none_or(|after| source_id.as_str() >= after))
+        {
+            if scanned == MAX_CATALOG_AUTHORIZED_SOURCES + 1 {
+                limited = true;
+                break;
+            }
+            scanned += 1;
+            work.source_rows += 1;
+            if let Some(source_key) = lookup_source_key(connection, source_id.as_str())? {
+                sources.push(CatalogSource {
+                    source_key,
+                    source_id: source_id.clone(),
+                });
+            }
+        }
+        limited |= scanned > MAX_CATALOG_AUTHORIZED_SOURCES;
+        return Ok((sources, limited));
+    }
+
+    let limit = i64::try_from(MAX_CATALOG_AUTHORIZED_SOURCES + 1)
+        .map_err(|_| StoreError::Invalid("metric catalog source limit is invalid"))?;
+    let (sql, bindings) = if let Some(after_source) = after_source {
+        (
+            "SELECT source_key, source_id FROM agenturm_v2_source_keys
+             WHERE source_id >= ?1 ORDER BY source_id ASC LIMIT ?2",
+            vec![
+                Value::Blob(after_source.as_bytes().to_vec()),
+                Value::Integer(limit),
+            ],
+        )
+    } else {
+        (
+            "SELECT source_key, source_id FROM agenturm_v2_source_keys
+             ORDER BY source_id ASC LIMIT ?1",
+            vec![Value::Integer(limit)],
+        )
+    };
+    let mut statement = connection.prepare_cached(sql)?;
+    let mut rows = statement.query(params_from_iter(bindings.iter().cloned()))?;
+    let mut sources = Vec::new();
+    while let Some(row) = rows.next()? {
+        let source_key: i64 = row.get(0)?;
+        let source_id = decode_stored_source(row.get::<_, Vec<u8>>(1)?)?;
+        let source_id = ExtensionId::parse(source_id)
+            .map_err(|_| StoreError::Invalid("stored metric source is invalid"))?;
+        sources.push(CatalogSource {
+            source_key,
+            source_id,
+        });
+    }
+    drop(rows);
+    work.source_rows += sources.len();
+    record_metric_vm_steps(&statement, work);
+    let limited = sources.len() > MAX_CATALOG_AUTHORIZED_SOURCES;
+    sources.truncate(MAX_CATALOG_AUTHORIZED_SOURCES);
+    Ok((sources, limited))
+}
+
+fn next_catalog_series_id(
+    connection: &Connection,
+    source_key: i64,
+    after: Option<&str>,
+    work: &mut MetricCatalogWork,
+) -> Result<Option<String>> {
+    let sql = if after.is_some() {
+        "SELECT json_extract(kind_json, '$.series.id')
+         FROM agenturm_observations INDEXED BY agenturm_metric_series_points
+         WHERE source_key = ?1 AND kind_code = 13
+           AND json_extract(kind_json, '$.series.id') > ?2
+         ORDER BY json_extract(kind_json, '$.series.id') ASC LIMIT 1"
+    } else {
+        "SELECT json_extract(kind_json, '$.series.id')
+         FROM agenturm_observations INDEXED BY agenturm_metric_series_points
+         WHERE source_key = ?1 AND kind_code = 13
+         ORDER BY json_extract(kind_json, '$.series.id') ASC LIMIT 1"
+    };
+    let mut statement = connection.prepare_cached(sql)?;
+    let series_id = match after {
+        Some(after) => statement
+            .query_row(params![source_key, after], |row| row.get(0))
+            .optional()?,
+        None => statement
+            .query_row(params![source_key], |row| row.get(0))
+            .optional()?,
+    };
+    record_metric_vm_steps(&statement, work);
+    Ok(series_id)
+}
+
+fn read_latest_catalog_point(
+    connection: &Connection,
+    source_key: i64,
+    series_id: &str,
+    watermark: i64,
+    candidate_limit: usize,
+    work: &mut MetricCatalogWork,
+) -> Result<Option<(String, u64)>> {
+    let limit = i64::try_from(candidate_limit)
+        .map_err(|_| StoreError::Invalid("metric catalog point limit is invalid"))?;
+    let mut statement = connection.prepare_cached(
+        "SELECT json_extract(o.kind_json, '$.series'), o.observed_at_unix_ns,
+                o.history_sequence
+         FROM agenturm_observations AS o INDEXED BY agenturm_metric_series_points
+         WHERE o.source_key = ?1 AND o.kind_code = 13
+           AND json_extract(o.kind_json, '$.series.id') = ?2
+         ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC
+         LIMIT ?3",
+    )?;
+    let mut rows = statement.query(params![source_key, series_id, limit])?;
+    let mut scanned = 0usize;
+    let mut latest = None;
+    while let Some(row) = rows.next()? {
+        scanned += 1;
+        if row.get::<_, i64>(2)? <= watermark {
+            latest = Some((row.get::<_, String>(0)?, row.get::<_, i64>(1)?));
+            break;
+        }
+    }
+    drop(rows);
+    work.point_rows = work.point_rows.saturating_add(scanned);
+    record_metric_vm_steps(&statement, work);
+    let Some((metadata, observed_at)) = latest else {
+        if scanned == candidate_limit {
+            return Err(StoreError::Invalid(
+                "metric catalog exceeds its bounded point work budget; narrow the query",
+            ));
+        }
+        return Ok(None);
+    };
+    let observed_at = u64::try_from(observed_at)
+        .map_err(|_| StoreError::Invalid("stored metric timestamp is invalid"))?;
+    Ok(Some((metadata, observed_at)))
+}
+
 fn catalog(
     connection: &Connection,
     source: Option<&ExtensionId>,
     snapshot: agenturm_kernel::ReadSnapshot,
     watermark: i64,
     selection: CatalogSelection<'_>,
+    work: &mut MetricCatalogWork,
 ) -> Result<MetricHistoryPage> {
     let CatalogSelection {
         after,
@@ -178,143 +378,109 @@ fn catalog(
         limit,
         allowed_sources,
     } = selection;
-    let mut bindings = Vec::<Value>::new();
-    let push = |bindings: &mut Vec<Value>, value: Value| -> String {
-        bindings.push(value);
-        format!("?{}", bindings.len())
-    };
-    let watermark_ph = push(&mut bindings, Value::Integer(watermark));
-    let source_filter = match source {
-        Some(source) => format!(
-            "AND s.source_id = {}",
-            push(
-                &mut bindings,
-                Value::Blob(source.as_str().as_bytes().to_vec())
-            )
-        ),
-        None => String::new(),
-    };
-    let cursor_filter = match after {
-        Some(item) => format!(
-            "AND (s.source_id, json_extract(o.kind_json, '$.series.id')) > ({}, {})",
-            push(
-                &mut bindings,
-                Value::Blob(item.series.source_id.as_str().as_bytes().to_vec())
-            ),
-            push(&mut bindings, Value::Text(item.series.series_id.clone()))
-        ),
-        None => String::new(),
-    };
-    let allowed_filter = match allowed_sources {
-        Some(allowed) if allowed.is_empty() => "AND 0".to_owned(),
-        Some(allowed) => {
-            let mut placeholders = Vec::new();
-            for source in allowed {
-                placeholders.push(push(
-                    &mut bindings,
-                    Value::Blob(source.as_str().as_bytes().to_vec()),
-                ));
+    let (sources, source_scan_limited) =
+        read_catalog_sources(connection, source, after, allowed_sources, work)?;
+    let needle = search.map(str::to_ascii_lowercase);
+    let mut entries = Vec::with_capacity(limit + 1);
+    let mut budget_exceeded = false;
+
+    'sources: for catalog_source in sources {
+        let mut series_after = after
+            .filter(|position| position.series.source_id == catalog_source.source_id)
+            .map(|position| position.series.series_id.clone());
+        loop {
+            if work.point_rows > MAX_CATALOG_SCAN_ROWS {
+                budget_exceeded = true;
+                break 'sources;
             }
-            format!("AND s.source_id IN ({})", placeholders.join(", "))
+            let Some(series_id) = next_catalog_series_id(
+                connection,
+                catalog_source.source_key,
+                series_after.as_deref(),
+                work,
+            )?
+            else {
+                break;
+            };
+            series_after = Some(series_id.clone());
+
+            let remaining = MAX_CATALOG_SCAN_ROWS.saturating_sub(work.point_rows);
+            if remaining == 0 {
+                budget_exceeded = true;
+                break 'sources;
+            }
+            let latest = read_latest_catalog_point(
+                connection,
+                catalog_source.source_key,
+                &series_id,
+                watermark,
+                remaining,
+                work,
+            )?;
+            let Some((metadata, latest_unix_ns)) = latest else {
+                if budget_exceeded {
+                    break 'sources;
+                }
+                continue;
+            };
+            if metadata.len() > MAX_KIND_JSON_BYTES {
+                return Err(StoreError::Invalid("stored metric series is invalid"));
+            }
+            let series: MetricSeries = serde_json::from_str(&metadata)?;
+            if series.id != series_id || !series.is_valid() {
+                return Err(StoreError::Invalid("stored metric series is invalid"));
+            }
+            let key = MetricSeriesKey {
+                source_id: catalog_source.source_id.clone(),
+                series_id,
+            };
+            let description = read_metric_description(
+                connection,
+                catalog_source.source_key,
+                &key.series_id,
+                watermark,
+                work,
+            )?;
+            if description
+                .as_deref()
+                .is_some_and(|description| !valid_metric_description(description))
+            {
+                return Err(StoreError::Invalid("stored metric description is invalid"));
+            }
+            if let Some(needle) = needle.as_deref() {
+                let metadata: serde_json::Value = serde_json::from_str(&metadata)?;
+                let matches = |value: Option<&str>| {
+                    value.is_some_and(|value| value.to_ascii_lowercase().contains(needle))
+                };
+                if !matches(Some(key.source_id.as_str()))
+                    && !matches(metadata.get("name").and_then(serde_json::Value::as_str))
+                    && !matches(metadata.get("service").and_then(serde_json::Value::as_str))
+                    && !matches(metadata.get("kind").and_then(serde_json::Value::as_str))
+                    && !matches(metadata.get("unit").and_then(serde_json::Value::as_str))
+                    && !matches(metadata.get("scope").and_then(serde_json::Value::as_str))
+                    && !matches(description.as_deref())
+                {
+                    continue;
+                }
+            }
+            entries.push(MetricSeriesEntry {
+                key,
+                series,
+                description,
+                latest_unix_ns,
+            });
+            if entries.len() == limit + 1 {
+                break 'sources;
+            }
         }
-        None => String::new(),
-    };
-    let search_filter = match search {
-        Some(term) => {
-            let p = push(&mut bindings, Value::Text(term.to_owned()));
-            format!(
-                "AND (instr(lower(CAST(source_id AS TEXT)), lower({p})) > 0
-                  OR instr(lower(json_extract(metadata, '$.name')), lower({p})) > 0
-                  OR instr(lower(json_extract(metadata, '$.service')), lower({p})) > 0
-                  OR instr(lower(json_extract(metadata, '$.kind')), lower({p})) > 0
-                  OR instr(lower(json_extract(metadata, '$.unit')), lower({p})) > 0
-                  OR instr(lower(json_extract(metadata, '$.scope')), lower({p})) > 0
-                  OR instr(lower(description), lower({p})) > 0)"
-            )
-        }
-        None => String::new(),
-    };
-    let limit_ph = push(
-        &mut bindings,
-        Value::Integer(
-            i64::try_from(limit + 1)
-                .map_err(|_| StoreError::Invalid("metric page limit is invalid"))?,
-        ),
-    );
-    let sql = format!(
-        "WITH series AS (
-            SELECT o.source_key AS source_key, s.source_id AS source_id,
-                   json_extract(o.kind_json, '$.series.id') AS series_id,
-                   json_extract(o.kind_json, '$.series') AS metadata,
-                   MAX(o.observed_at_unix_ns) AS latest_unix_ns
-            FROM agenturm_observations AS o
-            JOIN agenturm_v2_source_keys AS s ON s.source_key = o.source_key
-            WHERE o.kind_code = 13 AND o.history_sequence <= {watermark_ph}
-              {source_filter}
-              {cursor_filter}
-              {allowed_filter}
-            GROUP BY o.source_key, series_id
-        ),
-        catalog AS (
-            SELECT series.source_key, series.source_id, series.series_id,
-                   series.metadata, series.latest_unix_ns,
-                   (SELECT json_extract(d.kind_json, '$.description')
-                    FROM agenturm_observations AS d
-                    WHERE d.kind_code = 12
-                      AND d.source_key = series.source_key
-                      AND json_extract(d.kind_json, '$.series_id') = series.series_id
-                      AND d.history_sequence <= {watermark_ph}
-                    ORDER BY d.history_sequence DESC LIMIT 1) AS description
-            FROM series
-        )
-        SELECT source_id, series_id, metadata, latest_unix_ns, description
-        FROM catalog
-        WHERE 1 = 1 {search_filter}
-        ORDER BY source_id, series_id
-        LIMIT {limit_ph}"
-    );
-    let mut statement = connection.prepare(&sql)?;
-    let mut cursor = statement.query(params_from_iter(bindings.iter().cloned()))?;
-    let mut entries = Vec::with_capacity(limit);
-    let mut has_more = false;
-    while let Some(row) = cursor.next()? {
-        if entries.len() == limit {
-            has_more = true;
-            break;
-        }
-        let source_id = decode_stored_source(row.get::<_, Vec<u8>>(0)?)?;
-        let source_id = ExtensionId::parse(source_id)
-            .map_err(|_| StoreError::Invalid("stored metric source is invalid"))?;
-        let series_id: String = row.get(1)?;
-        let key = MetricSeriesKey {
-            source_id,
-            series_id,
-        };
-        let metadata: String = row.get(2)?;
-        if metadata.len() > MAX_KIND_JSON_BYTES {
-            return Err(StoreError::Invalid("stored metric series is invalid"));
-        }
-        let series: MetricSeries = serde_json::from_str(&metadata)?;
-        if series.id != key.series_id || !series.is_valid() {
-            return Err(StoreError::Invalid("stored metric series is invalid"));
-        }
-        let description: Option<String> = row.get(4)?;
-        if description
-            .as_deref()
-            .is_some_and(|description| !valid_metric_description(description))
-        {
-            return Err(StoreError::Invalid("stored metric description is invalid"));
-        }
-        let latest: i64 = row.get(3)?;
-        let latest_unix_ns = u64::try_from(latest)
-            .map_err(|_| StoreError::Invalid("stored metric timestamp is invalid"))?;
-        entries.push(MetricSeriesEntry {
-            key,
-            series,
-            description,
-            latest_unix_ns,
-        });
     }
+    if budget_exceeded || (source_scan_limited && entries.len() <= limit) {
+        return Err(StoreError::Invalid(
+            "metric catalog exceeds its bounded source or point work budget; narrow the query",
+        ));
+    }
+    let has_more = entries.len() > limit;
+    entries.truncate(limit);
     let next = entries
         .last()
         .filter(|_| has_more)
@@ -329,6 +495,29 @@ fn catalog(
         rows: entries,
         next,
     })
+}
+
+fn read_metric_description(
+    connection: &Connection,
+    source_key: i64,
+    series_id: &str,
+    watermark: i64,
+    work: &mut MetricCatalogWork,
+) -> Result<Option<String>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT json_extract(kind_json, '$.description')
+         FROM agenturm_observations INDEXED BY agenturm_metric_descriptions_by_series
+         WHERE source_key = ?1 AND kind_code = 12
+           AND json_extract(kind_json, '$.series_id') = ?2
+           AND history_sequence <= ?3
+         ORDER BY history_sequence DESC LIMIT 1",
+    )?;
+    let description = statement
+        .query_row(params![source_key, series_id, watermark], |row| row.get(0))
+        .optional()?;
+    work.description_lookups += 1;
+    record_metric_vm_steps(&statement, work);
+    Ok(description)
 }
 
 fn points(

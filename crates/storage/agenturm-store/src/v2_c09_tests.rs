@@ -2928,6 +2928,265 @@ fn v2_c09_metric_parity() {
 }
 
 #[test]
+fn v2_c09_metric_catalog_page_work_is_index_bounded() {
+    let mut fixture = PairFixture::open("metric-catalog-work");
+    let source = ExtensionId::parse(OTLP_METRIC).unwrap();
+    let total = 4_096usize;
+    for (batch_index, start) in (0..total).step_by(512).enumerate() {
+        let observations = (start..(start + 512).min(total))
+            .map(|index| {
+                metric_point(
+                    OTLP_METRIC,
+                    &format!("{index:064x}"),
+                    "catalog-work",
+                    "agenturm-test",
+                    index as u64 + 1,
+                    index as i64,
+                    None,
+                )
+            })
+            .collect::<Vec<_>>();
+        fixture.next_request += 1;
+        let sequence = fixture.next_request;
+        let next_cursor = format!("metric-work-cursor-{batch_index}");
+        let batch = ObservationBatch {
+            request_id: format!("c09-request-{sequence}"),
+            source_id: OTLP_METRIC.to_owned(),
+            expected_cursor: fixture.cursors.get(OTLP_METRIC).cloned(),
+            next_cursor: next_cursor.clone(),
+            observations,
+        };
+        let outcome = v2_admission::admit_compact_batch(&mut fixture.compact, &batch).unwrap();
+        assert!(matches!(
+            outcome,
+            AdmissionOutcome::Committed { inserted: 512, .. }
+        ));
+        fixture.cursors.insert(OTLP_METRIC.to_owned(), next_cursor);
+    }
+
+    let query = MetricHistoryQuery::Series {
+        source_id: Some(source),
+        snapshot_id: None,
+        after: None,
+        search: None,
+        limit: 1,
+    };
+    let mut work = super::v2_projection_metric::MetricCatalogWork::default();
+    let page = super::v2_projection_metric::query_metric_history_with_work(
+        &fixture.compact,
+        &query,
+        None,
+        &mut work,
+    )
+    .unwrap();
+    let MetricHistoryPage::Series { rows, next, .. } = page else {
+        panic!("series page");
+    };
+    assert_eq!(rows.len(), 1);
+    assert!(next.is_some());
+    assert_eq!(work.source_rows, 1);
+    assert_eq!(work.point_rows, 2);
+    assert_eq!(work.description_lookups, 2);
+    assert!(
+        work.sqlite_vm_steps < 50_000,
+        "metric catalog page used {} SQLite VM steps",
+        work.sqlite_vm_steps
+    );
+
+    let mut plan = fixture
+        .compact
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT json_extract(kind_json, '$.series.id')
+             FROM agenturm_observations INDEXED BY agenturm_metric_series_points
+             WHERE source_key = ?1 AND kind_code = 13
+             ORDER BY json_extract(kind_json, '$.series.id') ASC LIMIT 1",
+        )
+        .unwrap();
+    let details = plan
+        .query_map([1_i64], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail.contains("agenturm_metric_series_points")),
+        "metric catalog series seek lost its index plan: {details:?}"
+    );
+    assert!(
+        details.iter().all(|detail| !detail.contains("TEMP B-TREE")),
+        "metric catalog series seek requires an unbounded sort: {details:?}"
+    );
+    let mut point_plan = fixture
+        .compact
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT json_extract(kind_json, '$.series')
+             FROM agenturm_observations INDEXED BY agenturm_metric_series_points
+             WHERE source_key = ?1 AND kind_code = 13
+               AND json_extract(kind_json, '$.series.id') = ?2
+             ORDER BY observed_at_unix_ns DESC, event_id DESC
+             LIMIT 64",
+        )
+        .unwrap();
+    let point_details = point_plan
+        .query_map(
+            params![
+                1_i64,
+                "0000000000000000000000000000000000000000000000000000000000000000"
+            ],
+            |row| row.get::<_, String>(3),
+        )
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        point_details
+            .iter()
+            .any(|detail| detail.contains("agenturm_metric_series_points")),
+        "metric point page lost its index plan: {point_details:?}"
+    );
+    assert!(
+        point_details
+            .iter()
+            .all(|detail| !detail.contains("TEMP B-TREE")),
+        "metric point page requires an unbounded sort: {point_details:?}"
+    );
+}
+
+#[test]
+fn v2_c09_metric_catalog_work_budget_fails_closed_after_ceiling() {
+    let mut fixture = PairFixture::open("metric-catalog-budget");
+    let source = ExtensionId::parse(OTLP_METRIC).unwrap();
+    let before = MetricHistoryQuery::Series {
+        source_id: Some(source.clone()),
+        snapshot_id: None,
+        after: None,
+        search: None,
+        limit: 1,
+    };
+    let MetricHistoryPage::Series { snapshot_id, .. } =
+        query_metric_history(&fixture.compact, &before, None).unwrap()
+    else {
+        panic!("series page");
+    };
+
+    let total = 65_537usize;
+    for (batch_index, start) in (0..total).step_by(1_024).enumerate() {
+        let observations = (start..(start + 1_024).min(total))
+            .map(|index| {
+                metric_point(
+                    OTLP_METRIC,
+                    &"a".repeat(64),
+                    "catalog-budget",
+                    "agenturm-test",
+                    index as u64 + 1,
+                    index as i64,
+                    None,
+                )
+            })
+            .collect::<Vec<_>>();
+        fixture.next_request += 1;
+        let next_cursor = format!("metric-budget-cursor-{batch_index}");
+        let batch = ObservationBatch {
+            request_id: format!("metric-budget-request-{batch_index}"),
+            source_id: OTLP_METRIC.to_owned(),
+            expected_cursor: fixture.cursors.get(OTLP_METRIC).cloned(),
+            next_cursor: next_cursor.clone(),
+            observations,
+        };
+        assert!(matches!(
+            v2_admission::admit_compact_batch(&mut fixture.compact, &batch).unwrap(),
+            AdmissionOutcome::Committed { .. }
+        ));
+        fixture.cursors.insert(OTLP_METRIC.to_owned(), next_cursor);
+    }
+
+    let query = MetricHistoryQuery::Series {
+        source_id: Some(source),
+        snapshot_id: Some(snapshot_id),
+        after: None,
+        search: None,
+        limit: 1,
+    };
+    let mut work = super::v2_projection_metric::MetricCatalogWork::default();
+    assert!(matches!(
+        super::v2_projection_metric::query_metric_history_with_work(
+            &fixture.compact,
+            &query,
+            None,
+            &mut work,
+        ),
+        Err(StoreError::Invalid(
+            "metric catalog exceeds its bounded point work budget; narrow the query"
+        ))
+    ));
+    assert_eq!(work.point_rows, 65_536);
+    assert!(work.sqlite_vm_steps < 5_000_000);
+}
+
+#[test]
+fn v2_c09_trace_scope_candidate_work_is_bounded() {
+    let mut fixture = PairFixture::open("trace-membership-work");
+    let trace_id = "a".repeat(32);
+    let total = 1_100usize;
+    let observations = (0..total)
+        .map(|index| {
+            let span_id = format!("{:016x}", index + 1);
+            stored_row(
+                &format!("otlp:{trace_id}:{span_id}"),
+                0,
+                Some("trace-work-session"),
+                None,
+                None,
+                None,
+                10 * DAY_NS + index as u64 + 1,
+                StoredKind::TraceSpan(TraceSpan {
+                    trace_id: trace_id.clone(),
+                    span_id,
+                    parent_span_id: None,
+                    target_source_id: None,
+                    target_operation_id: None,
+                    started_at_unix_ns: 10 * DAY_NS + index as u64,
+                    status: TraceStatus::Ok,
+                }),
+            )
+        })
+        .collect();
+    fixture.commit_source(OTLP_METRIC, observations);
+
+    let query = UsageHistoryQuery {
+        source_id: Some(ExtensionId::parse(OTLP_METRIC).unwrap()),
+        session_id: Some("trace-work-session".into()),
+        snapshot_id: None,
+        end_unix_ns: 11 * DAY_NS,
+    };
+    let mut work = super::v2_projection_usage::UsageProjectionWork::default();
+    let compact = super::v2_projection_usage::query_usage_history_with_work(
+        &fixture.compact,
+        &query,
+        None,
+        &mut work,
+    );
+    assert!(matches!(
+        compact,
+        Err(StoreError::TraceScopeTooLarge { max_rows: 1_024 })
+    ));
+    // At this scope, compact storage fails closed when it cannot prove the
+    // absence of a later span within the lookup budget. V1 reports partial
+    // coverage for this over-budget case.
+    let v1 = fixture.v1.query_usage_history(&query, None).unwrap();
+    assert!(v1.scan_limited);
+    assert_eq!(work.trace_member_candidates, 1_025);
+    assert!(
+        work.trace_member_vm_steps < 250_000,
+        "trace membership projection used {} SQLite VM steps",
+        work.trace_member_vm_steps
+    );
+}
+
+#[test]
 fn v2_c09_eval_parity() {
     let mut fixture = PairFixture::open("eval-parity");
     let trace1 = "1".repeat(32);
@@ -4913,11 +5172,30 @@ fn v2_c09_usage_scan_coverage() {
         end_unix_ns: end,
     };
     let v1 = fixture.v1.query_usage_history(&query, None).unwrap();
-    let v2 = query_usage_history(&fixture.compact, &query, None).unwrap();
+    let mut work = super::v2_projection_usage::UsageProjectionWork::default();
+    let v2 = super::v2_projection_usage::query_usage_history_with_work(
+        &fixture.compact,
+        &query,
+        None,
+        &mut work,
+    )
+    .unwrap();
     assert_eq!(v2, v1);
     assert!(v2.scan_limited);
     assert_eq!(v2.days[6].native.reports, 16_384);
     assert!(v2.days[6].scan_partial);
     assert!(v2.days.iter().all(|day| day.scan_partial));
     assert_eq!(v2.retention_cutoff_unix_ns, v1.retention_cutoff_unix_ns);
+    assert_eq!(work.raw_usage_candidates, 16_385);
+    assert_eq!(work.activity_log_candidates, 16_385);
+    assert!(work.sqlite_vm_steps > 0);
+    assert!(
+        work.sqlite_vm_steps < 5_000_000,
+        "usage projection used {} SQLite VM steps (raw {}, structural {}, trace {}, logs {})",
+        work.sqlite_vm_steps,
+        work.raw_usage_vm_steps,
+        work.structural_vm_steps,
+        work.trace_member_vm_steps,
+        work.activity_log_vm_steps
+    );
 }
