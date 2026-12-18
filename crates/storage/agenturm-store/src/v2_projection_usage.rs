@@ -1830,6 +1830,53 @@ fn day_index(timestamp: u64, first: u64) -> Result<usize> {
         ))
 }
 
+/// Activity logs are only retained under OTLP sources. Discover that bounded
+/// source set before probing the global time index, otherwise unrelated
+/// observations from non-OTLP sources consume the log scan budget.
+fn activity_log_sources_present(
+    connection: &Connection,
+    query: &UsageHistoryQuery,
+    allowed_sources: Option<&BTreeSet<ExtensionId>>,
+    scope: &ScopeFilter,
+    work: &mut UsageProjectionWork,
+) -> Result<(bool, bool)> {
+    let cross_source_scope = query.session_id.is_some()
+        && scope.native_source_key.is_some()
+        && scope.native_session_key.is_some();
+    let exact_source = match query.source_id.as_ref() {
+        Some(source) if !source.as_str().starts_with("otlp.") && !cross_source_scope => {
+            return Ok((false, false));
+        }
+        Some(source) if source.as_str().starts_with("otlp.") && !cross_source_scope => Some(source),
+        _ => None,
+    };
+
+    if let Some(source) = exact_source {
+        work.source_rows_read = work.source_rows_read.saturating_add(1);
+        let Some((_, bytes)) = lookup_source_record(connection, source.as_str())? else {
+            return Ok((false, false));
+        };
+        let stored_source = decode_stored_source(bytes)?;
+        if stored_source != source.as_str() {
+            return Err(StoreError::Invalid("stored source ID is invalid"));
+        }
+        return Ok((true, false));
+    }
+
+    let discovery_query = UsageHistoryQuery {
+        source_id: None,
+        session_id: None,
+        snapshot_id: query.snapshot_id,
+        end_unix_ns: query.end_unix_ns,
+    };
+    let (streams, source_scan_limited) =
+        enumerate_streams(connection, &discovery_query, allowed_sources, work)?;
+    let found = streams
+        .iter()
+        .any(|stream| stream.source_id.starts_with("otlp."));
+    Ok((found, source_scan_limited))
+}
+
 fn query_trace_window(
     connection: &Connection,
     query: &UsageHistoryQuery,
@@ -1968,6 +2015,14 @@ fn query_log_window(
     work: &mut UsageProjectionWork,
 ) -> Result<()> {
     let scope = ScopeFilter::new(connection, query)?;
+    let (has_activity_log_sources, source_scan_limited) =
+        activity_log_sources_present(connection, query, allowed_sources, &scope, work)?;
+    if source_scan_limited {
+        totals.partial_before_day = Some(USAGE_DAYS - 1);
+    }
+    if !has_activity_log_sources && !source_scan_limited {
+        return Ok(());
+    }
     let needs_anchor_scope = query.session_id.is_some()
         && scope.native_source_key.is_some()
         && scope.native_session_key.is_some();
