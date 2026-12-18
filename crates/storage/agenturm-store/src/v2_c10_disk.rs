@@ -30,6 +30,7 @@ const A01_FRAME_BYTES: usize = 64 * 1024;
 const A01_POLL_RECORDS: usize = 256;
 const HISTORY_PAGE_SIZE: usize = 2_048;
 const USAGE_DAY_NS: u64 = 86_400_000_000_000;
+const DEFAULT_SQLITE_PAGE_SIZE: u32 = 4_096;
 
 #[derive(Clone, Copy)]
 struct Profile {
@@ -68,13 +69,22 @@ const PROFILES: [Profile; 2] = [
 #[test]
 #[ignore = "disk qualification writes retained synthetic DB/WAL/SHM evidence; set AGENTURM_C10_OUTPUT_DIR"]
 fn c10_disk_qualification_runner() {
+    let page_size = page_size_from_environment();
+    let page_size_diagnostic_only = page_size != DEFAULT_SQLITE_PAGE_SIZE
+        || std::env::var_os("AGENTURM_C10_PAGE_SIZE_BYTES").is_some();
     let output_root = reserve_output_root();
     let work_root = output_root.join(".working");
     create_private_dir(&work_root);
     let mut profile_reports = Vec::new();
 
     for profile in PROFILES {
-        let evidence = qualify_profile(&output_root, &work_root, profile);
+        let evidence = qualify_profile(
+            &output_root,
+            &work_root,
+            profile,
+            page_size,
+            page_size_diagnostic_only,
+        );
         profile_reports.push(evidence);
         write_report(&output_root, &profile_reports);
     }
@@ -86,6 +96,18 @@ fn c10_disk_qualification_runner() {
         "C10 disk qualification evidence: {}",
         output_root.join("report.json").display()
     );
+}
+
+fn page_size_from_environment() -> u32 {
+    match std::env::var("AGENTURM_C10_PAGE_SIZE_BYTES") {
+        Err(std::env::VarError::NotPresent) => DEFAULT_SQLITE_PAGE_SIZE,
+        Ok(value) if value == "1024" => 1_024,
+        Ok(value) if value == "2048" => 2_048,
+        Ok(value) if value == "4096" => 4_096,
+        Ok(_) | Err(std::env::VarError::NotUnicode(_)) => {
+            panic!("AGENTURM_C10_PAGE_SIZE_BYTES must be one of 1024, 2048, or 4096")
+        }
+    }
 }
 
 fn reserve_output_root() -> PathBuf {
@@ -206,7 +228,13 @@ fn create_private_dir(path: &Path) {
         .unwrap_or_else(|error| panic!("create new directory {}: {error}", path.display()));
 }
 
-fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Value {
+fn qualify_profile(
+    output_root: &Path,
+    work_root: &Path,
+    profile: Profile,
+    page_size: u32,
+    page_size_diagnostic_only: bool,
+) -> Value {
     let work = work_root.join(profile.name);
     let v1_work = work.join("v1");
     let compact_work = work.join("compact");
@@ -216,7 +244,14 @@ fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Va
     let v1_path = v1_work.join("history.sqlite");
     let compact_path = compact_work.join("history.sqlite");
 
-    let mut v1 = Store::open(&v1_path).expect("open new writable V1 fixture");
+    let mut v1 = Store::open_fresh_with_page_size(&v1_path, page_size)
+        .expect("open new writable V1 fixture with matched page size");
+    let v1_page_size: i64 = pragma(&v1.connection, "page_size");
+    assert_eq!(
+        v1_page_size,
+        i64::from(page_size),
+        "V1 page size must be set before schema initialization"
+    );
     v1.connection
         .pragma_update(None, "wal_autocheckpoint", 0)
         .expect("disable V1 automatic WAL checkpoint");
@@ -226,8 +261,19 @@ fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Va
         .expect("read V1 automatic checkpoint setting");
     assert_eq!(checkpoint, 0);
 
-    let mut compact = SyntheticCandidateFixture::create_new_disk(&compact_path)
-        .expect("create disk compact candidate");
+    let mut compact =
+        SyntheticCandidateFixture::create_new_disk_with_page_size(&compact_path, page_size)
+            .expect("create disk compact candidate with matched page size");
+    let compact_page_size: i64 = pragma(&compact.connection, "page_size");
+    assert_eq!(
+        compact_page_size,
+        i64::from(page_size),
+        "compact page size must be set before schema initialization"
+    );
+    assert_eq!(
+        v1_page_size, compact_page_size,
+        "refusing to compare databases with mismatched page sizes"
+    );
     let mut batches = 0usize;
     let mut admitted_observations = 0usize;
     let mut maximum_time = 0u64;
@@ -390,6 +436,8 @@ fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Va
 
     let v1_storage = snapshot_file_inventory(&v1_snapshot);
     let compact_storage = snapshot_file_inventory(&compact_snapshot);
+    let v1_wal_frames = wal_frame_count(&v1_storage, page_size);
+    let compact_wal_frames = wal_frame_count(&compact_storage, page_size);
     let storage_comparison = compare_storage(&v1_storage, &compact_storage);
     let target_met = storage_comparison["allocated_savings_basis_points"]
         .as_i64()
@@ -415,11 +463,27 @@ fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Va
         && history["complete"] == true
         && sessions["complete"] == true
         && usage["complete"] == true;
-    let qualified =
-        fixture_contract_matched && read_equivalence && target_met && blockers.is_empty();
+    let qualified = !page_size_diagnostic_only
+        && fixture_contract_matched
+        && read_equivalence
+        && target_met
+        && blockers.is_empty();
     json!({
         "profile": profile.name,
-        "status": if qualified { "qualified" } else { "measurement_only_not_qualified" },
+        "status": if qualified {
+            "qualified"
+        } else if page_size_diagnostic_only {
+            "page_size_sensitivity_diagnostic_only"
+        } else {
+            "measurement_only_not_qualified"
+        },
+        "qualification_claim": if page_size_diagnostic_only {
+            "none; page-size sensitivity measurement is diagnostic only"
+        } else if qualified {
+            "qualified at the default SQLite page size"
+        } else {
+            "not qualified"
+        },
         "producer": {
             "contract": "scripts/storage_v2/source.py",
             "expected_projection_contract": "scripts/storage_v2/expected.py:adapter_facts",
@@ -446,6 +510,12 @@ fn qualify_profile(output_root: &Path, work_root: &Path, profile: Profile) -> Va
         },
         "storage": {
             "basis": "raw sealed history.sqlite + history.sqlite-wal + history.sqlite-shm (+ any SQLite journal present)",
+            "page_size_bytes": page_size,
+            "page_size_sensitivity_diagnostic_only": page_size_diagnostic_only,
+            "wal_frames": {
+                "v1": v1_wal_frames,
+                "compact": compact_wal_frames,
+            },
             "target_allocated_reduction_percent": 50,
             "target_met": target_met,
             "v1": v1_storage,
@@ -1194,6 +1264,22 @@ fn snapshot_file_inventory(directory: &Path) -> Value {
         "logical_bytes": logical_bytes,
         "allocated_bytes": allocated_bytes,
     })
+}
+
+fn wal_frame_count(storage: &Value, page_size: u32) -> u64 {
+    let wal_bytes = storage["files"]["history.sqlite-wal"]["logical_bytes"]
+        .as_u64()
+        .expect("sealed WAL logical size");
+    let payload_bytes = wal_bytes
+        .checked_sub(32)
+        .expect("SQLite WAL contains its 32-byte header");
+    let frame_bytes = u64::from(page_size) + 24;
+    assert_eq!(
+        payload_bytes % frame_bytes,
+        0,
+        "sealed WAL size must contain complete frames at the selected page size"
+    );
+    payload_bytes / frame_bytes
 }
 
 fn hash_file(path: &Path) -> String {
