@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      c10_evidence:
+        description: Run the opt-in synthetic C10 A03/A04 evidence producer
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -114,3 +121,22 @@ jobs:
       - run: cargo build --locked --bin agenturm-count-observations
       - run: cargo build --locked --bin agenturm-loopback-inbound-connector
       - run: cargo build --locked -p agenturm-storage-service-contract --example v2_client
+      - name: Produce opt-in synthetic C10 A03/A04 evidence
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.c10_evidence }}
+        run: python3 -B scripts/storage_v2_c10_ci_evidence.py --opt-in --output-dir "$RUNNER_TEMP/agenturm-c10-evidence"
+      - name: Upload C10 A03 evidence
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.c10_evidence }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agenturm-c10-a03
+          path: ${{ runner.temp }}/agenturm-c10-evidence/a03/*
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload C10 A04 evidence
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.c10_evidence }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agenturm-c10-a04
+          path: ${{ runner.temp }}/agenturm-c10-evidence/a04/*
+          if-no-files-found: error
+          compression-level: 0

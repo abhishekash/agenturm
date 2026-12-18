@@ -631,6 +631,11 @@ class CompactGateTests(unittest.TestCase):
         self.assertEqual(report["status"], "blocked")
         self.assertEqual(report["approval"]["owner"], "orchestrator")
         self.assertFalse(report["approval"]["beads_write_performed"])
+        blockers = report["orchestrator_integration_requirements"]
+        self.assertTrue(any("trace-overflow partial-coverage parity" in blocker
+                            and "schema-36 Store dispatch" in blocker
+                            for blocker in blockers))
+        self.assertFalse(any("TraceScopeTooLarge" in blocker for blocker in blockers))
         json.dumps(report, allow_nan=False)
 
     def test_v2_c10_cli_missing_bundle_fails_closed(self):

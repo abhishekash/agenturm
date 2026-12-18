@@ -50,6 +50,8 @@ pub(crate) mod v2_attention;
 #[cfg(test)]
 mod v2_candidate;
 #[cfg(test)]
+mod v2_compact_qualification;
+#[cfg(test)]
 mod v2_fault_tests;
 pub(crate) mod v2_history;
 mod v2_identity;

@@ -1440,15 +1440,19 @@ pub(crate) fn admit_compact_batch_in(
 pub(crate) mod test_faults {
     use super::AdmissionError;
     use std::cell::RefCell;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
 
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    #[derive(Clone, Debug, Default, Eq, PartialEq)]
     pub(crate) enum FaultAction {
         #[default]
         None,
         Fail,
+        Pause(String),
     }
 
-    #[derive(Clone, Copy, Debug, Default)]
+    #[derive(Clone, Debug, Default)]
     struct FaultPlan {
         before: FaultAction,
         after: FaultAction,
@@ -1473,26 +1477,54 @@ pub(crate) mod test_faults {
         FaultGuard
     }
 
+    fn barrier_exchange(address: &str, phase: &str) -> Result<(), AdmissionError> {
+        let mut stream =
+            TcpStream::connect(address).map_err(|_| AdmissionError::InjectedFailure)?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .map_err(|_| AdmissionError::InjectedFailure)?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .map_err(|_| AdmissionError::InjectedFailure)?;
+        stream
+            .write_all(format!("{phase}\n").as_bytes())
+            .map_err(|_| AdmissionError::InjectedFailure)?;
+        stream
+            .flush()
+            .map_err(|_| AdmissionError::InjectedFailure)?;
+        let mut response = String::new();
+        BufReader::new(&mut stream)
+            .read_line(&mut response)
+            .map_err(|_| AdmissionError::InjectedFailure)?;
+        if response.trim() == "release" {
+            Ok(())
+        } else {
+            Err(AdmissionError::InjectedFailure)
+        }
+    }
+
     pub(super) fn before_commit() -> Result<(), AdmissionError> {
-        match FAULT_PLAN.with(|plan| plan.borrow().before) {
+        match FAULT_PLAN.with(|plan| plan.borrow().before.clone()) {
             FaultAction::None => Ok(()),
             FaultAction::Fail => Err(AdmissionError::InjectedFailure),
+            FaultAction::Pause(address) => barrier_exchange(&address, "precommit"),
         }
     }
 
     pub(super) fn after_commit() -> Result<(), AdmissionError> {
-        match FAULT_PLAN.with(|plan| plan.borrow().after) {
+        match FAULT_PLAN.with(|plan| plan.borrow().after.clone()) {
             FaultAction::None => Ok(()),
             FaultAction::Fail => Err(AdmissionError::InjectedFailure),
+            FaultAction::Pause(address) => barrier_exchange(&address, "postcommit"),
         }
     }
 }
 
 /// Atomically admits one compact batch in an Immediate writer transaction.
 ///
-/// Under unit-test builds this also calls the existing A04 pre/post-commit
-/// barrier hooks in `v2_fault_tests`, so compact admission participates in the
-/// shared fault harness contract.
+/// Under unit-test builds compact-specific barriers bracket the commit, and
+/// the existing A04 hooks in `v2_fault_tests` remain available to legacy
+/// callers. Candidate qualification must use the compact-specific controls.
 pub(crate) fn admit_compact_batch(
     connection: &mut Connection,
     batch: &ObservationBatch,
