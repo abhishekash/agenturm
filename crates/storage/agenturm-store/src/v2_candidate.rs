@@ -14,10 +14,8 @@
 //! the C01 schema-36 wide clone as compact, change schema-35 behavior, activate
 //! V2, or fall back to V1 to claim parity.
 //!
-//! This module is intentionally not registered by this change. The
-//! orchestrator owns shared `lib.rs` dispatch and migration wiring; C10
-//! qualification can register this module explicitly without changing the
-//! production Store path.
+//! This module is registered only for store tests. It exercises the compact
+//! components together without changing production dispatch or migration.
 
 #![allow(dead_code)]
 
