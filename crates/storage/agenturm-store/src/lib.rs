@@ -47,6 +47,7 @@ mod telemetry_payload;
 pub mod usage_history;
 #[cfg(test)]
 mod v2_fault_tests;
+pub mod v2_kind;
 pub mod v2_migration;
 mod workspace_ledger;
 
