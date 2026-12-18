@@ -15,11 +15,12 @@
 //! unmarked directories and other databases' staging are preserved. Free-space
 //! preflight is a peak bound rather than a single-copy estimate: actual
 //! compaction covers a full candidate copy, SQLite VACUUM temporary storage,
-//! cutover WAL frames, sidecars and a safety margin; dry-run additionally
-//! covers the source snapshot copy under the temporary directory whose
-//! filesystem capacity is measured. Dry-run projected after-bytes are a
-//! conservative bound that keeps pre-existing WAL, SHM and rollback journal
-//! sidecars instead of assuming they will be removed.
+//! existing WAL plus appended compacted WAL and main-file growth during
+//! checkpoint while the candidate still exists, sidecars and a safety margin;
+//! dry-run additionally covers the source snapshot copy under the temporary
+//! directory whose filesystem capacity is measured. Dry-run projected
+//! after-bytes are a conservative bound that keeps pre-existing WAL, SHM and
+//! rollback journal sidecars instead of assuming they will be removed.
 //!
 //! Compaction is not secure erasure. Reorganized pages may leave old bytes in
 //! filesystem snapshots, copies, storage media or existing backups, and this
@@ -440,15 +441,15 @@ mod platform {
             .main_bytes
             .checked_add(footprint.wal_bytes)
             .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
-        let doubled = source
-            .checked_mul(2)
+        let triple = source
+            .checked_mul(3)
             .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
         let sidecar_margin = footprint
             .journal_bytes
             .checked_add(footprint.shm_bytes)
             .and_then(|value| value.checked_add(footprint.other_sidecar_bytes))
             .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
-        doubled
+        triple
             .checked_add(sidecar_margin)
             .and_then(|value| value.checked_add(space_safety_margin(source)))
             .ok_or_else(|| Failure::error("required free space exceeds the supported range"))
@@ -462,18 +463,13 @@ mod platform {
         let snapshot = source
             .checked_add(footprint.journal_bytes)
             .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
-        let candidate_and_vacuum_peak = source
-            .checked_mul(2)
-            .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
-        let sidecar_margin = footprint
-            .journal_bytes
-            .checked_add(footprint.shm_bytes)
-            .and_then(|value| value.checked_add(footprint.other_sidecar_bytes))
-            .ok_or_else(|| Failure::error("required free space exceeds the supported range"))?;
+        // Keep the snapshot copy plus the full worst-case actual peak bound
+        // (candidate, VACUUM temporary storage, WAL-heavy cutover/checkpoint
+        // growth, sidecars and margin) so dry-run never understates a
+        // WAL-heavy source.
+        let actual_peak = required_candidate_space(footprint)?;
         snapshot
-            .checked_add(candidate_and_vacuum_peak)
-            .and_then(|value| value.checked_add(sidecar_margin))
-            .and_then(|value| value.checked_add(space_safety_margin(source)))
+            .checked_add(actual_peak)
             .ok_or_else(|| Failure::error("required free space exceeds the supported range"))
     }
 
@@ -1616,7 +1612,7 @@ mod platform {
             let wal_bytes = fs::symlink_metadata(suffixed(database_path, "-wal"))
                 .map(|metadata| metadata.len())
                 .unwrap_or(0);
-            test_faults::observe_cutover(candidate_bytes.saturating_add(wal_bytes));
+            test_faults::observe_cutover_before(candidate_bytes, wal_bytes);
         }
         maybe_fault(FaultPoint::AfterCutoverCommit, None)?;
         let journal_mode: String = destination
@@ -1632,6 +1628,12 @@ mod platform {
                 ));
             }
         }
+        #[cfg(test)]
+        test_faults::observe_cutover_after(
+            fs::symlink_metadata(database_path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0),
+        );
         let integrity = verify_database_integrity(&destination)
             .map_err(|_| Failure::error("compacted history integrity verification failed"))?;
         if !integrity {
@@ -1852,7 +1854,9 @@ pub(crate) mod test_faults {
         pub(crate) snapshot_bytes: u64,
         pub(crate) candidate_full_bytes: u64,
         pub(crate) candidate_final_bytes: u64,
-        pub(crate) cutover_bytes: u64,
+        pub(crate) cutover_candidate_bytes: u64,
+        pub(crate) cutover_wal_before_bytes: u64,
+        pub(crate) cutover_main_after_bytes: u64,
     }
 
     thread_local! {
@@ -1862,7 +1866,9 @@ pub(crate) mod test_faults {
             snapshot_bytes: 0,
             candidate_full_bytes: 0,
             candidate_final_bytes: 0,
-            cutover_bytes: 0,
+            cutover_candidate_bytes: 0,
+            cutover_wal_before_bytes: 0,
+            cutover_main_after_bytes: 0,
         }) };
     }
 
@@ -1912,8 +1918,16 @@ pub(crate) mod test_faults {
         PEAK.with(|peak| peak.borrow_mut().candidate_final_bytes = bytes);
     }
 
-    pub(crate) fn observe_cutover(bytes: u64) {
-        PEAK.with(|peak| peak.borrow_mut().cutover_bytes = bytes);
+    pub(crate) fn observe_cutover_before(candidate_bytes: u64, wal_bytes: u64) {
+        PEAK.with(|peak| {
+            let mut peak = peak.borrow_mut();
+            peak.cutover_candidate_bytes = candidate_bytes;
+            peak.cutover_wal_before_bytes = wal_bytes;
+        });
+    }
+
+    pub(crate) fn observe_cutover_after(main_bytes: u64) {
+        PEAK.with(|peak| peak.borrow_mut().cutover_main_after_bytes = main_bytes);
     }
 
     pub(crate) fn peak_observation() -> PeakObservation {
@@ -2185,6 +2199,54 @@ mod tests {
         db
     }
 
+    fn create_wal_heavy_fixture(scratch: &Scratch) -> PathBuf {
+        let source_dir = scratch.root.join("wal-heavy-source");
+        fs::create_dir(&source_dir).unwrap();
+        let source_db = source_dir.join("history.sqlite");
+        drop(Store::open_collector(&source_db).unwrap());
+        let writer = Connection::open(&source_db).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        for index in 0..16 {
+            let key = format!("v2_b06_wal_heavy_{index:02}");
+            let value = "x".repeat(1024 * 1024);
+            writer
+                .execute(
+                    "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)",
+                    rusqlite::params![key, value],
+                )
+                .unwrap();
+        }
+        let source_wal = sidecar_path(&source_db, "-wal");
+        let source_shm = sidecar_path(&source_db, "-shm");
+        let source_main_bytes = fs::metadata(&source_db).unwrap().len();
+        let source_wal_bytes = fs::metadata(&source_wal).unwrap().len();
+        assert!(
+            source_main_bytes < 2 * 1024 * 1024,
+            "WAL-heavy main file must remain small: {source_main_bytes}"
+        );
+        assert!(
+            source_wal_bytes >= 8 * 1024 * 1024,
+            "WAL-heavy fixture must have a large uncheckpointed WAL: {source_wal_bytes}"
+        );
+        let db = scratch.root.join("history.sqlite");
+        let wal = sidecar_path(&db, "-wal");
+        let shm = sidecar_path(&db, "-shm");
+        fs::copy(&source_db, &db).unwrap();
+        fs::copy(&source_wal, &wal).unwrap();
+        fs::copy(&source_shm, &shm).unwrap();
+        drop(writer);
+        fs::remove_dir_all(&source_dir).unwrap();
+        for path in [&db, &wal, &shm] {
+            set_private_mode(path);
+        }
+        assert!(fs::metadata(&db).unwrap().len() < 2 * 1024 * 1024);
+        assert!(fs::metadata(&wal).unwrap().len() >= 8 * 1024 * 1024);
+        assert!(fs::metadata(&shm).unwrap().len() > 0);
+        db
+    }
+
     fn remove_writer_lock(db: &Path) {
         let lock = db.parent().unwrap().join(format!(
             ".{}.agenturm-writer.lock",
@@ -2428,11 +2490,13 @@ mod tests {
 
     #[test]
     fn v2_b06_space_bound() {
-        for (label, keep_bytes, free_bytes) in
-            [("free-page", 0, 512 * 1024), ("dense", 1024 * 1024, 0)]
-        {
+        for label in ["free-page", "dense", "wal-heavy"] {
             let scratch = Scratch::new(&format!("space-bound-{label}"));
-            let db = create_database(&scratch, keep_bytes, free_bytes, 4);
+            let db = match label {
+                "free-page" => create_database(&scratch, 0, 512 * 1024, 4),
+                "dense" => create_database(&scratch, 1024 * 1024, 0, 4),
+                _ => create_wal_heavy_fixture(&scratch),
+            };
             let digest = database_digest(&db);
             if label == "free-page" {
                 let free_pages: i64 =
@@ -2453,6 +2517,11 @@ mod tests {
             );
             let dry_bound = dry.free_space.required_bytes.unwrap();
             let before = dry.before.clone().unwrap();
+            if label == "wal-heavy" {
+                assert!(before.main_bytes < 2 * 1024 * 1024);
+                assert!(before.wal_bytes >= 8 * 1024 * 1024);
+                assert!(before.wal_bytes > before.main_bytes * 4);
+            }
             let dry_observation = peak_observation();
             let dry_observed_peak = dry_observation
                 .snapshot_bytes
@@ -2501,16 +2570,44 @@ mod tests {
                 let vacuum_peak = observation
                     .candidate_full_bytes
                     .saturating_add(observation.candidate_final_bytes);
-                let observed_peak = vacuum_peak.max(observation.cutover_bytes);
+                let wal_growth = observation
+                    .cutover_wal_before_bytes
+                    .saturating_sub(before.wal_bytes);
+                let main_growth = observation
+                    .cutover_main_after_bytes
+                    .saturating_sub(before.main_bytes);
+                let checkpoint_overlap_peak = observation
+                    .cutover_candidate_bytes
+                    .saturating_add(wal_growth)
+                    .saturating_add(main_growth);
+                let observed_peak = vacuum_peak.max(checkpoint_overlap_peak);
                 assert!(observation.candidate_full_bytes > 0);
                 assert!(observation.candidate_final_bytes > 0);
-                assert!(observation.cutover_bytes > 0);
+                assert!(observation.cutover_candidate_bytes > 0);
+                assert!(observation.cutover_wal_before_bytes > 0);
+                assert!(observation.cutover_main_after_bytes > 0);
+                if label == "wal-heavy" {
+                    assert!(
+                        wal_growth >= 8 * 1024 * 1024,
+                        "WAL-heavy cutover must append large WAL: {wal_growth}"
+                    );
+                    assert!(
+                        main_growth >= 8 * 1024 * 1024,
+                        "WAL-heavy checkpoint must grow main while candidate exists: {main_growth}"
+                    );
+                    assert!(
+                        checkpoint_overlap_peak >= vacuum_peak,
+                        "WAL-heavy peak must include checkpoint overlap: {checkpoint_overlap_peak} vs {vacuum_peak}"
+                    );
+                }
                 assert!(
                     actual_bound >= observed_peak,
-                    "{label} actual bound {actual_bound} < observed peak {observed_peak} (full={}, final={}, cutover={})",
+                    "{label} actual bound {actual_bound} < observed peak {observed_peak} (full={}, final={}, cutover_candidate={}, wal_growth={}, main_growth={})",
                     observation.candidate_full_bytes,
                     observation.candidate_final_bytes,
-                    observation.cutover_bytes
+                    observation.cutover_candidate_bytes,
+                    wal_growth,
+                    main_growth
                 );
             }
             open_consistent(&db, &digest);
