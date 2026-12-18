@@ -49,6 +49,7 @@ pub(crate) mod v2_admission;
 #[cfg(test)]
 mod v2_fault_tests;
 mod v2_identity;
+pub(crate) mod v2_indexes;
 pub mod v2_kind;
 pub mod v2_migration;
 pub mod v2_receipts;
