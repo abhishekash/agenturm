@@ -1,9 +1,10 @@
 # C10 compact-store qualification gate
 
-**Status: blocked; compact storage is not qualified.** No candidate size,
-parity, fault, or million-row performance measurements are attached here. The
-gate is evidence tooling, not a compact-store implementation or a benchmark
-runner.
+**Status: blocked; compact storage is not qualified.** Compact-specific A03/A04
+tests and an opt-in CI artifact producer are present, but no fresh
+candidate-bound artifact run or candidate size/million-row performance
+measurements are attached here. The gate is evidence tooling, not a compact
+store implementation or a benchmark runner.
 
 ## What the gate accepts
 
@@ -49,8 +50,13 @@ The bundle must establish:
   and unaccounted allocation fail.
 - At least **50% reduction in both raw and filesystem-allocated bytes** for
   `standard` and `tool-heavy` independently.
-- Candidate-scoped A03 parity and A04 fault results, including every named test
-  in the baseline evidence contract, plus trace-overflow parity.
+- Candidate-scoped A03 parity and A04 fault results from the exact compact
+  qualification module, not legacy `Store`/collector tests. A03 compares
+  compact observation snapshots and the actual V1/compact trace-overflow
+  projection results. A04 kills a child process at compact-admission
+  precommit/postcommit barriers against a synthetic file-backed compact
+  database, then reopens it to verify rollback or replay; an injected
+  precommit rollback is also checked.
 - Four matched repeats of the million-observation workload, operation samples
   whose p50/p95 summaries reconcile, no p95 regression against the reference,
   and passing existing interaction-budget evidence.
@@ -78,11 +84,14 @@ observation columns; use the compact observation reference/digest path instead.
 Preserve writer leases and private-storage checks, bounded/resumable migration,
 atomic admission, and recovery behavior. Do not dual-write.
 
-There is a known A03 semantic mismatch to resolve, not waive:
-`v2_c09_trace_scope_candidate_work_is_bounded` documents that V1 returns
-**partial** coverage when the trace-member lookup exceeds its work budget,
-while compact returns `TraceScopeTooLarge`. The gate requires equal outcomes
-and a passing `v2_c10_trace_overflow_parity` result.
+The prior A03 trace-overflow mismatch is now covered by
+`v2_a03_compact_trace_overflow_matches_v1_partial_coverage` in
+`v2_compact_qualification.rs`. It compares the actual V1 and compact usage
+pages before deriving and printing the `C10_TRACE_OVERFLOW` marker; both must
+report partial coverage and the payloads must be equal. The historical
+`TraceScopeTooLarge` result is not accepted as a passing substitute. This
+synthetic fixture qualifies the selected reader behavior only; it does not
+establish production Store dispatch.
 
 The existing ignored `benchmark_million_observation_roster` currently compares
 the legacy aggregate and indexed paths, not the wired schema-36 compact
@@ -92,11 +101,17 @@ C10 compact performance evidence. The interaction cap in the gate is the
 existing 2,000 ms roster-page assertion in
 `session_catalog/tests.rs`; it is not a new product latency claim.
 
-There is not yet a C10 CI producer that publishes the versioned A03/A04
-run-result ZIPs required by the gate. The repository's current CI does not
-upload those test logs as digest-bound artifacts. Until that producer exists,
-real A03/A04 qualification evidence is unsupported and the gate remains
-blocked; synthetic ZIPs and injected test verifiers only exercise the gate.
+The opt-in `workflow_dispatch` C10 producer now runs the compact-specific A03
+and A04 selectors and uploads the versioned run-result ZIPs required by the
+gate. No fresh candidate-bound run or its original digest-bound ZIPs are
+attached to this review yet. Synthetic ZIPs and injected test verifiers only
+exercise the gate and cannot replace that CI provenance.
+
+The compact A04 tests use real file-backed SQLite/WAL state and process kills,
+but their schema is assembled directly from the candidate modules. They do
+not exercise `Store` writer leases, production open/dispatch, migration, or
+operator databases. Those integration and recovery paths remain unqualified
+and keep the overall gate blocked.
 
 ## Validation
 
@@ -104,9 +119,14 @@ Named controls use disposable synthetic SQLite/WAL layouts and synthetic
 digest-bound CI artifacts only:
 
 ```sh
-python3 -m unittest discover -s scripts -p "test_v2_c10_*.py" -v
+cargo test --locked --color never -p agenturm-store --lib v2_compact_qualification::v2_a03_ -- --nocapture
+cargo test --locked --color never -p agenturm-store --lib v2_compact_qualification::v2_a04_ -- --nocapture
+cargo test --locked -p agenturm-store
+cargo clippy --locked -p agenturm-store --all-targets -- -D warnings
+cargo fmt --all -- --check
+python3 -m unittest discover -s scripts -p "test_*c10*.py" -v
 python3 -m unittest discover -s scripts -p "test_benchmark_macos_cockpit.py" -v
-python3 -m py_compile scripts/storage_v2_compact_gate.py scripts/test_v2_c10_gate.py scripts/test_v2_c10_docs.py
+python3 -m py_compile scripts/storage_v2_compact_gate.py scripts/storage_v2_c10_ci_evidence.py scripts/test_v2_c10_gate.py scripts/test_storage_v2_c10_ci_evidence.py scripts/test_v2_c10_docs.py
 git diff --check
 ```
 
@@ -121,7 +141,7 @@ python3 scripts/storage_v2_compact_gate.py \
   --pretty
 ```
 
-No candidate evidence bundle or C10 CI artifact producer is included in this
-change. Passing synthetic unit controls verify the scan, provenance, digest,
-command, and test-result checks only; they are not candidate measurements and
-do not qualify the store.
+No fresh candidate evidence bundle or digest-bound C10 CI artifact run is
+attached here. Passing synthetic unit controls verify the scan, provenance,
+digest, command, and test-result checks only; they are not candidate size or
+performance measurements and do not qualify the integrated store.

@@ -66,7 +66,10 @@ class CompactDocumentTests(unittest.TestCase):
             "independently hashed",
             "server-side SHA-256",
             "digest-bound",
-            "There is not yet a C10 CI producer",
+            "compact-specific",
+            "workflow_dispatch",
+            "postcommit",
+            "No fresh candidate-bound run",
             "orchestrator",
         ):
             self.assertIn(term.lower(), markdown.lower())

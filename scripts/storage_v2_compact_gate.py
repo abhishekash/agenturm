@@ -39,9 +39,17 @@ PERFORMANCE_SCHEMA = "agenturm-storage-v2-compact-performance/1"
 DEFAULT_SEED = baseline.DEFAULT_SEED
 REQUIRED_FIXTURES = tuple(baseline.FAMILY_ORDER)
 REQUIRED_SIZE_FIXTURES = ("standard", "tool-heavy")
-REQUIRED_A03_TESTS = tuple(baseline.A03_EVIDENCE["tests"])
-REQUIRED_A04_TESTS = tuple(baseline.A04_EVIDENCE["tests"])
-TRACE_OVERFLOW_TEST = "v2_c10_trace_overflow_parity"
+REQUIRED_A03_TESTS = (
+    "v2_compact_qualification::v2_a03_compact_observation_snapshots_match_v1",
+)
+REQUIRED_A04_TESTS = (
+    "v2_compact_qualification::v2_a04_compact_precommit_kill_preserves_checkpoint",
+    "v2_compact_qualification::v2_a04_compact_postcommit_kill_keeps_replayable_commit",
+    "v2_compact_qualification::v2_a04_compact_failed_admission_rolls_back_rows_receipt_and_cursor",
+)
+TRACE_OVERFLOW_TEST = (
+    "v2_compact_qualification::v2_a03_compact_trace_overflow_matches_v1_partial_coverage"
+)
 REQUIRED_PERFORMANCE_TESTS = (
     "catalog_first_page_load_stays_bounded_on_telemetry_heavy_history",
 )
@@ -56,7 +64,8 @@ EXPECTED_INVOCATIONS = {
     "a03": {
         "argv": [
             "cargo", "test", "--locked", "--color", "never", "-p",
-            "agenturm-store", "--test", "v2_equivalence", "--", "--nocapture",
+            "agenturm-store", "--lib", "v2_compact_qualification::v2_a03_", "--",
+            "--nocapture",
         ],
         "environment": {},
         "tests": (*REQUIRED_A03_TESTS, TRACE_OVERFLOW_TEST),
@@ -64,10 +73,11 @@ EXPECTED_INVOCATIONS = {
     "a04": {
         "argv": [
             "cargo", "test", "--locked", "--color", "never", "-p",
-            "agenturm-store", "--lib", "v2_a04_", "--", "--nocapture",
+            "agenturm-store", "--lib", "v2_compact_qualification::v2_a04_", "--",
+            "--nocapture",
         ],
         "environment": {},
-        "tests": tuple(f"v2_fault_tests::{test}" for test in REQUIRED_A04_TESTS),
+        "tests": REQUIRED_A04_TESTS,
     },
 }
 PERFORMANCE_COMMAND = (

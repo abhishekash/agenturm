@@ -3,9 +3,9 @@
 
 This is deliberately an opt-in GitHub Actions producer, not a local evidence
 generator. The command vectors, result fields, markers, and artifact file names
-match the contract in storage_v2_compact_gate.py at 695315f249be302b0f4bc70a8cb6fbbe16d72122.
-Only the existing synthetic Rust tests are run; missing candidate tests fail
-qualification rather than being represented by generated output.
+match the contract in storage_v2_compact_gate.py. Only candidate-specific
+synthetic Rust tests are run; missing compact tests fail qualification rather
+than being represented by generated output.
 """
 
 import argparse
@@ -18,15 +18,14 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-
-import storage_v2_baseline as baseline  # noqa: E402
-
 
 RUN_RESULT_SCHEMA = "agenturm-storage-v2-compact-run-result/1"
-TRACE_OVERFLOW_TEST = "v2_c10_trace_overflow_parity"
+REQUIRED_A03_TESTS = (
+    "v2_compact_qualification::v2_a03_compact_observation_snapshots_match_v1",
+)
+TRACE_OVERFLOW_TEST = (
+    "v2_compact_qualification::v2_a03_compact_trace_overflow_matches_v1_partial_coverage"
+)
 TRACE_OVERFLOW_LINE = "C10_TRACE_OVERFLOW v1=partial compact=partial"
 RUN_RESULT_MAX_BYTES = 64 * 1024
 RUN_LOG_MAX_BYTES = 16 * 1024 * 1024
@@ -48,13 +47,13 @@ EXPECTED_INVOCATIONS = {
             "never",
             "-p",
             "agenturm-store",
-            "--test",
-            "v2_equivalence",
+            "--lib",
+            "v2_compact_qualification::v2_a03_",
             "--",
             "--nocapture",
         ],
         "environment": {},
-        "tests": (*baseline.A03_EVIDENCE["tests"], TRACE_OVERFLOW_TEST),
+        "tests": (*REQUIRED_A03_TESTS, TRACE_OVERFLOW_TEST),
     },
     "a04": {
         "argv": [
@@ -66,13 +65,15 @@ EXPECTED_INVOCATIONS = {
             "-p",
             "agenturm-store",
             "--lib",
-            "v2_a04_",
+            "v2_compact_qualification::v2_a04_",
             "--",
             "--nocapture",
         ],
         "environment": {},
-        "tests": tuple(
-            f"v2_fault_tests::{test}" for test in baseline.A04_EVIDENCE["tests"]
+        "tests": (
+            "v2_compact_qualification::v2_a04_compact_precommit_kill_preserves_checkpoint",
+            "v2_compact_qualification::v2_a04_compact_postcommit_kill_keeps_replayable_commit",
+            "v2_compact_qualification::v2_a04_compact_failed_admission_rolls_back_rows_receipt_and_cursor",
         ),
     },
 }

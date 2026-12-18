@@ -7,7 +7,6 @@ import subprocess
 import tempfile
 import unittest
 
-import storage_v2_baseline as baseline
 import storage_v2_c10_ci_evidence as producer
 
 
@@ -24,9 +23,10 @@ TEST_ENVIRONMENT = {
 class SyntheticCommandRunner:
     """Provide deterministic test-only output; artifacts stay in temporary test dirs."""
 
-    def __init__(self, *, a04_exit=0, a04_failure=False):
+    def __init__(self, *, a04_exit=0, a04_failure=False, omit_a03_trace=True):
         self.a04_exit = a04_exit
         self.a04_failure = a04_failure
+        self.omit_a03_trace = omit_a03_trace
         self.commands = []
 
     def __call__(self, argv, *, cwd, check, stdout, stderr):
@@ -36,16 +36,15 @@ class SyntheticCommandRunner:
                 argv, 0, stdout=(TEST_SHA + "\n").encode("ascii"), stderr=b""
             )
 
-        suite = "a03" if "--test" in argv else "a04"
-        if suite == "a03":
-            names = list(baseline.A03_EVIDENCE["tests"])
-            exit_code = 0
-        else:
-            names = [
-                f"v2_fault_tests::{name}"
-                for name in baseline.A04_EVIDENCE["tests"]
-            ]
-            exit_code = self.a04_exit
+        suite = (
+            "a03"
+            if "v2_compact_qualification::v2_a03_" in argv
+            else "a04"
+        )
+        names = list(producer.EXPECTED_INVOCATIONS[suite]["tests"])
+        if suite == "a03" and self.omit_a03_trace:
+            names.remove(producer.TRACE_OVERFLOW_TEST)
+        exit_code = 0 if suite == "a03" else self.a04_exit
         lines = [f"running {len(names)} tests"]
         for index, name in enumerate(names):
             outcome = "FAILED" if suite == "a04" and self.a04_failure and index == 0 else "ok"
@@ -57,6 +56,8 @@ class SyntheticCommandRunner:
             f"test result: {status}. {passed} passed; {failed} failed; "
             "0 ignored; 0 measured; 12 filtered out; finished in 0.01s"
         )
+        if suite == "a03" and producer.TRACE_OVERFLOW_TEST in names:
+            lines.append(producer.TRACE_OVERFLOW_LINE)
         stdout.write(("\n".join(lines) + "\n").encode("utf-8"))
         stderr.write(b"")
         return subprocess.CompletedProcess(argv, exit_code)
@@ -76,20 +77,29 @@ class C10EvidenceProducerTests(unittest.TestCase):
             producer.EXPECTED_INVOCATIONS["a03"]["argv"],
             [
                 "cargo", "test", "--locked", "--color", "never", "-p",
-                "agenturm-store", "--test", "v2_equivalence", "--", "--nocapture",
+                "agenturm-store", "--lib",
+                "v2_compact_qualification::v2_a03_", "--", "--nocapture",
             ],
         )
         self.assertEqual(
             producer.EXPECTED_INVOCATIONS["a04"]["argv"],
             [
                 "cargo", "test", "--locked", "--color", "never", "-p",
-                "agenturm-store", "--lib", "v2_a04_", "--", "--nocapture",
+                "agenturm-store", "--lib",
+                "v2_compact_qualification::v2_a04_", "--", "--nocapture",
             ],
         )
         self.assertEqual(
             producer.ARTIFACT_NAMES,
             {"a03": "agenturm-c10-a03", "a04": "agenturm-c10-a04"},
         )
+        for suite in ("a03", "a04"):
+            self.assertTrue(
+                all(
+                    name.startswith("v2_compact_qualification::")
+                    for name in producer.EXPECTED_INVOCATIONS[suite]["tests"]
+                )
+            )
 
     def test_missing_trace_test_fails_closed_without_fabricating_candidate_output(self):
         runner = SyntheticCommandRunner()
@@ -154,7 +164,13 @@ class C10EvidenceProducerTests(unittest.TestCase):
             status, diagnostics = self.run_producer(root, runner)
             self.assertEqual(status, 1)
             self.assertTrue(any("a04 cargo test exited 101" in item for item in diagnostics))
-            self.assertTrue(any("passed=6 failed=1 ignored=0" in item for item in diagnostics))
+            expected_a04 = len(producer.EXPECTED_INVOCATIONS["a04"]["tests"])
+            self.assertTrue(
+                any(
+                    f"passed={expected_a04 - 1} failed=1 ignored=0" in item
+                    for item in diagnostics
+                )
+            )
             result = json.loads(
                 (root / "evidence" / "a04" / "result.json").read_text(encoding="utf-8")
             )
@@ -209,6 +225,23 @@ class C10EvidenceProducerTests(unittest.TestCase):
             output.mkdir()
             with self.assertRaisesRegex(producer.ProducerError, "already exists"):
                 self.run_producer(root, SyntheticCommandRunner())
+
+    def test_candidate_specific_compact_commands_can_produce_valid_artifacts(self):
+        runner = SyntheticCommandRunner(omit_a03_trace=False)
+        with tempfile.TemporaryDirectory() as temporary:
+            status, diagnostics = self.run_producer(Path(temporary), runner)
+            self.assertEqual(status, 0, diagnostics)
+            self.assertEqual(
+                {
+                    call[0][8]
+                    for call in runner.commands
+                    if call[0][0] == "cargo"
+                },
+                {
+                    "v2_compact_qualification::v2_a03_",
+                    "v2_compact_qualification::v2_a04_",
+                },
+            )
 
 
 if __name__ == "__main__":
