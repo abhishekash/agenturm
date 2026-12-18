@@ -46,6 +46,7 @@ mod telemetry_log_text;
 mod telemetry_payload;
 pub mod usage_history;
 pub(crate) mod v2_admission;
+pub(crate) mod v2_attention;
 #[cfg(test)]
 mod v2_fault_tests;
 pub(crate) mod v2_history;
@@ -54,6 +55,7 @@ pub(crate) mod v2_indexes;
 pub mod v2_kind;
 pub mod v2_migration;
 pub mod v2_receipts;
+pub(crate) mod v2_roster;
 mod workspace_ledger;
 
 pub use automatic_retention::{
