@@ -1143,6 +1143,75 @@ impl Store {
         })
     }
 
+    /// Opens a fresh synthetic store after setting its page size and before
+    /// schema initialization. This is only for the disk-backed C10 sensitivity
+    /// experiment; normal callers must use `open`.
+    #[cfg(test)]
+    pub(crate) fn open_fresh_with_page_size(
+        path: impl AsRef<Path>,
+        page_size: u32,
+    ) -> Result<Self> {
+        if !(512..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
+            return Err(StoreError::Invalid("invalid test SQLite page size"));
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::fs::OpenOptions;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let path = std::path::absolute(path.as_ref()).map_err(StoreError::WriterLease)?;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(StoreError::WriterLease)?;
+            let lease = agenturm_storage_lease::WriterLease::acquire(&path)
+                .map_err(StoreError::WriterLease)?;
+            let connection = Self::open_leased_connection(&lease)?;
+            Self::set_test_page_size(&connection, page_size)?;
+            let connection = Self::initialize_writable_connection(connection)?;
+            lease.verify_admission().map_err(StoreError::WriterLease)?;
+            Ok(Self {
+                latest_session_page: Default::default(),
+                connection,
+                writer_lease: Some(lease),
+            })
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            use std::fs::OpenOptions;
+
+            let path = path.as_ref();
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(StoreError::WriterLease)?;
+            let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            Self::set_test_page_size(&connection, page_size)?;
+            let connection = Self::initialize_writable_connection(connection)?;
+            Ok(Self {
+                latest_session_page: Default::default(),
+                connection,
+            })
+        }
+    }
+
+    #[cfg(test)]
+    fn set_test_page_size(connection: &Connection, page_size: u32) -> Result<()> {
+        connection.pragma_update(None, "page_size", i64::from(page_size))?;
+        let actual: i64 = connection.pragma_query_value(None, "page_size", |row| row.get(0))?;
+        if actual != i64::from(page_size) {
+            return Err(StoreError::Invalid(
+                "SQLite did not accept the requested test page size",
+            ));
+        }
+        Ok(())
+    }
+
     /// Opens a writable store for collection using the same ownership rules
     /// as other store writers. Collection always uses a filesystem path.
     pub fn open_collector(path: impl AsRef<Path>) -> Result<Self> {

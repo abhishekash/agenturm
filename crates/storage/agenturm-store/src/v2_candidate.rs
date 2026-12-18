@@ -114,13 +114,30 @@ impl SyntheticCandidateFixture {
         let connection = Connection::open_in_memory()
             .map_err(|error| initialization_error("open synthetic database", error))?;
 
-        Self::initialize_connection(connection, fail_after, false)
+        Self::initialize_connection(connection, fail_after, false, None)
     }
 
     /// Opens only a newly reserved file. The disk qualification runner passes a
     /// path inside its newly-created synthetic output directory; an existing
     /// file, symlink, database, or operator archive is refused by `create_new`.
     pub(crate) fn create_new_disk(path: &Path) -> std::result::Result<Self, CandidateError> {
+        Self::create_new_disk_inner(path, None)
+    }
+
+    /// Creates a fresh candidate with a diagnostic page size before WAL or
+    /// schema initialization. Only the C10 test runner uses this sensitivity
+    /// hook.
+    pub(crate) fn create_new_disk_with_page_size(
+        path: &Path,
+        page_size: u32,
+    ) -> std::result::Result<Self, CandidateError> {
+        Self::create_new_disk_inner(path, Some(page_size))
+    }
+
+    fn create_new_disk_inner(
+        path: &Path,
+        page_size: Option<u32>,
+    ) -> std::result::Result<Self, CandidateError> {
         reject_existing_database_sidecars(path)?;
         OpenOptions::new()
             .write(true)
@@ -129,7 +146,7 @@ impl SyntheticCandidateFixture {
             .map_err(|error| initialization_error("reserve new compact database", error))?;
 
         let initialized = match Connection::open(path) {
-            Ok(connection) => Self::initialize_connection(connection, None, true),
+            Ok(connection) => Self::initialize_connection(connection, None, true, page_size),
             Err(error) => Err(initialization_error("open new compact database", error)),
         };
         if initialized.is_err() {
@@ -142,7 +159,22 @@ impl SyntheticCandidateFixture {
         connection: Connection,
         fail_after: Option<InitializationStage>,
         disk_backed: bool,
+        page_size: Option<u32>,
     ) -> std::result::Result<Self, CandidateError> {
+        if let Some(page_size) = page_size {
+            connection
+                .pragma_update(None, "page_size", i64::from(page_size))
+                .map_err(|error| initialization_error("configure synthetic page size", error))?;
+            let actual: i64 = connection
+                .pragma_query_value(None, "page_size", |row| row.get(0))
+                .map_err(|error| initialization_error("read synthetic page size", error))?;
+            if actual != i64::from(page_size) {
+                return Err(CandidateError::Initialization {
+                    stage: "configure synthetic page size",
+                    detail: format!("SQLite selected page size {actual}, expected {page_size}"),
+                });
+            }
+        }
         if disk_backed {
             configure_retention_neutral_journal(&connection)?;
         }
