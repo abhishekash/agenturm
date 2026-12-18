@@ -48,6 +48,7 @@ pub mod usage_history;
 pub(crate) mod v2_admission;
 #[cfg(test)]
 mod v2_fault_tests;
+pub(crate) mod v2_history;
 mod v2_identity;
 pub(crate) mod v2_indexes;
 pub mod v2_kind;
