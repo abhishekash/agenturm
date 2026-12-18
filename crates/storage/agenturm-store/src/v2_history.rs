@@ -25,11 +25,13 @@
 //! history `<= MAX_HOST_HISTORY_PAGE`) before snapshot resolution or SQL.
 //! Identifier/cursor byte limits use the baseline validation rules before any
 //! row read. Selection reads only compact key columns, never `kind_json`; the
-//! latest bounded page truncates before hydration, and hydration checks
-//! `MAX_KIND_JSON_BYTES` from SQLite `length(CAST(kind_json AS BLOB))` before
-//! materializing or decoding the JSON payload. Source/session strings come
-//! only from the C02 identity dictionaries, and invalid stored identities or
-//! kind/state code mismatches fail closed.
+//! latest bounded page truncates before hydration. Hydration selects
+//! `length(CAST(kind_json AS BLOB))` alongside `kind_json` and rejects values
+//! above `MAX_KIND_JSON_BYTES` before decoding the JSON payload; SQLite may
+//! still read or materialize the selected `kind_json` column when it steps
+//! that row, so this is a decode bound rather than a storage-read bound.
+//! Source/session strings come only from the C02 identity dictionaries, and
+//! invalid stored identities or kind/state code mismatches fail closed.
 //!
 //! # Ordering and cursor compatibility
 //!
@@ -70,7 +72,8 @@ use std::collections::{BTreeSet, BinaryHeap};
 /// The largest lawful payload is a metric histogram with bounded explicit
 /// buckets and histograms (under 64 KiB); 128 KiB leaves margin for every
 /// lawful observation while rejecting corrupted oversized blobs before they
-/// are materialized or deserialized into JSON.
+/// are deserialized into JSON (SQLite may still materialize the selected
+/// column when stepping the hydration row).
 pub(crate) const MAX_KIND_JSON_BYTES: usize = 128 * 1024;
 
 const HOST_SOURCE_PREFIX: &[u8] = b"host.";
@@ -532,9 +535,19 @@ fn build_stream_query(
     let limit = i64::try_from(limit)
         .map_err(|_| StoreError::Invalid("observation page limit is invalid"))?;
     bindings.push(Value::Integer(limit));
+    // A session stream has its own compact ordered index. Without an explicit
+    // guard SQLite can prefer `agenturm_observations_by_source_time` for the
+    // shared source predicate and walk every newer row in that source before
+    // reaching a sparse session. The session index exists in every C05/C06
+    // compact schema and matches the descending page order.
+    let index_clause = if stream.session_key.is_some() {
+        " INDEXED BY agenturm_observations_by_session"
+    } else {
+        ""
+    };
     let sql = format!(
         "SELECT o.event_id, o.revision, o.observed_at_unix_ns
-         FROM agenturm_observations AS o
+         FROM agenturm_observations AS o{index_clause}
          WHERE {}
          ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
          LIMIT ?",
@@ -929,6 +942,9 @@ fn hydrate_page(
         if observed_at_unix_ns != selected.observed_at_unix_ns {
             return Err(StoreError::Invalid("stored observation timestamp changed"));
         }
+        // SQLite reports the stored field length separately; this rejects an
+        // oversized payload before JSON decoding, although the selected
+        // `kind_json` column may already be materialized for this row.
         let kind_length: i64 = row.get(9)?;
         if kind_length < 0 {
             return Err(StoreError::Invalid(

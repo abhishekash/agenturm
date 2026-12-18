@@ -2,7 +2,8 @@
 //! controls for C07. Synthetic temporary fixtures only.
 
 use super::{
-    CoreOptions, MAX_KIND_JSON_BYTES, query_core, query_host_history, query_observations,
+    CoreOptions, CursorFilter, HistoryReadWork, MAX_KIND_JSON_BYTES, SourceStream,
+    build_stream_query, query_core, query_host_history, query_observations,
     query_observations_from_sources, query_turn_observations, query_worker_observations,
     query_worker_turn_observations,
 };
@@ -21,7 +22,8 @@ use agenturm_kernel::{
     ExtensionId, HostSample, MAX_DURABLE_SNAPSHOT_OBSERVATIONS, McpMethod, ObservationKind,
     ObservationPage, ObservationPosition, ObservationQuery, ReadSnapshot, RelationshipKind,
 };
-use rusqlite::{Connection, params};
+use rusqlite::types::Value;
+use rusqlite::{Connection, params, params_from_iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -2264,6 +2266,725 @@ fn v2_c07_read_only() {
     assert_eq!(older.observations.len(), 1);
     assert!(!older.has_more);
     assert_eq!(older.snapshot_id, first.snapshot_id);
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct SqlReadWork {
+    fullscan_steps: i32,
+    sort: i32,
+    vm_steps: i32,
+}
+
+fn explain_stream_plan(connection: &Connection, sql: &str, bindings: &[Value]) -> String {
+    let mut statement = connection
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .expect("prepare stream plan");
+    let rows = statement
+        .query_map(params_from_iter(bindings.iter().cloned()), |row| {
+            row.get::<_, String>(3)
+        })
+        .expect("explain stream plan rows");
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .expect("collect stream plan")
+        .join("\n")
+}
+
+fn run_stream_sql(connection: &Connection, sql: &str, bindings: &[Value]) -> (usize, SqlReadWork) {
+    let mut statement = connection.prepare(sql).expect("prepare stream work query");
+    let rows = statement
+        .query_map(params_from_iter(bindings.iter().cloned()), |_row| Ok(()))
+        .expect("run stream work query");
+    let mut row_count = 0usize;
+    for row in rows {
+        row.expect("consume stream work row");
+        row_count += 1;
+    }
+    let work = SqlReadWork {
+        fullscan_steps: statement.get_status(rusqlite::StatementStatus::FullscanStep),
+        sort: statement.get_status(rusqlite::StatementStatus::Sort),
+        vm_steps: statement.get_status(rusqlite::StatementStatus::VmStep),
+    };
+    (row_count, work)
+}
+
+fn assert_session_stream_plan(plan: &str, label: &str) {
+    assert!(
+        plan.contains("USING INDEX agenturm_observations_by_session")
+            || plan.contains("USING COVERING INDEX agenturm_observations_by_session"),
+        "{label}: expected agenturm_observations_by_session:\n{plan}"
+    );
+    assert!(
+        !plan.contains(v2_indexes::BY_SOURCE_TIME_INDEX_NAME),
+        "{label}: source-time index must not be chosen:\n{plan}"
+    );
+    assert!(
+        !plan.contains("TEMP B-TREE"),
+        "{label}: plan must not build a temporary B-tree:\n{plan}"
+    );
+    for line in plan.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("SCAN ") {
+            assert!(
+                rest.contains("USING INDEX") || rest.contains("USING COVERING INDEX"),
+                "{label}: full scan in plan:\n{plan}"
+            );
+        }
+    }
+}
+
+#[test]
+fn v2_c07_session_index() {
+    let mut fixture = PairFixture::open("session-index");
+    let alpha_sparse = vec![
+        activity_with(
+            "sparse-workerless-old",
+            0,
+            "session-sparse",
+            None,
+            None,
+            50,
+            "main",
+        ),
+        activity_with(
+            "sparse-workerless-turn",
+            0,
+            "session-sparse",
+            None,
+            Some("turn-sparse"),
+            100,
+            "main",
+        ),
+        activity_with(
+            "sparse-worker-a-turn",
+            0,
+            "session-sparse",
+            Some("worker-a"),
+            Some("turn-sparse"),
+            200,
+            "worker",
+        ),
+        activity_with(
+            "sparse-worker-b-noturn",
+            0,
+            "session-sparse",
+            Some("worker-b"),
+            None,
+            300,
+            "worker",
+        ),
+    ];
+    let mut alpha_rows: Vec<StoredObservation> = (0..1200usize)
+        .map(|index| {
+            activity_with(
+                &format!("alpha-filler-{index:04}"),
+                0,
+                &format!("alpha-filler-session-{:02}", index % 16),
+                None,
+                None,
+                10_000 + index as u64,
+                "filler",
+            )
+        })
+        .collect();
+    alpha_rows.extend(alpha_sparse);
+    fixture.commit_source(ALPHA, alpha_rows);
+    let mut beta_rows: Vec<StoredObservation> = (0..300usize)
+        .map(|index| {
+            activity_with(
+                &format!("beta-filler-{index:04}"),
+                0,
+                &format!("beta-filler-session-{:02}", index % 12),
+                None,
+                None,
+                20_000 + index as u64,
+                "filler",
+            )
+        })
+        .collect();
+    beta_rows.push(activity_with(
+        "beta-sparse-worker-a-turn",
+        0,
+        "session-sparse",
+        Some("worker-a"),
+        Some("turn-sparse"),
+        150,
+        "beta",
+    ));
+    fixture.commit_source(BETA, beta_rows);
+
+    let source_key = |source: &str| -> i64 {
+        fixture
+            .compact
+            .query_row(
+                "SELECT source_key FROM agenturm_v2_source_keys WHERE source_id = ?1",
+                params![source.as_bytes()],
+                |row| row.get(0),
+            )
+            .expect("resolve sparse fixture source key")
+    };
+    let session_key = |source_key: i64| -> i64 {
+        fixture
+            .compact
+            .query_row(
+                "SELECT session_key FROM agenturm_v2_session_keys
+                 WHERE source_key = ?1 AND session_id = ?2",
+                params![source_key, "session-sparse".as_bytes()],
+                |row| row.get(0),
+            )
+            .expect("resolve sparse fixture session key")
+    };
+    let alpha_source_key = source_key(ALPHA);
+    let beta_source_key = source_key(BETA);
+    let alpha_session_key = session_key(alpha_source_key);
+    let beta_session_key = session_key(beta_source_key);
+    let (_, watermark) = v2_admission::resolve_compact_snapshot(&fixture.compact, None)
+        .expect("resolve sparse fixture snapshot");
+
+    const PAGE_LIMIT: usize = 2;
+    const READ_LIMIT: usize = PAGE_LIMIT + 1;
+    let scope_options: Vec<(&str, CoreOptions<'_>)> = vec![
+        ("session", CoreOptions::default()),
+        (
+            "turn",
+            CoreOptions {
+                turn_id: Some("turn-sparse"),
+                worker_filter: None,
+                host_history: false,
+            },
+        ),
+        (
+            "worker-turn-a",
+            CoreOptions {
+                turn_id: Some("turn-sparse"),
+                worker_filter: Some(Some("worker-a")),
+                host_history: false,
+            },
+        ),
+        (
+            "workerless-turn",
+            CoreOptions {
+                turn_id: Some("turn-sparse"),
+                worker_filter: Some(None),
+                host_history: false,
+            },
+        ),
+        (
+            "worker-a",
+            CoreOptions {
+                turn_id: None,
+                worker_filter: Some(Some("worker-a")),
+                host_history: false,
+            },
+        ),
+        (
+            "workerless",
+            CoreOptions {
+                turn_id: None,
+                worker_filter: Some(None),
+                host_history: false,
+            },
+        ),
+        (
+            "worker-b",
+            CoreOptions {
+                turn_id: None,
+                worker_filter: Some(Some("worker-b")),
+                host_history: false,
+            },
+        ),
+    ];
+    let source_streams = [
+        (ALPHA, alpha_source_key, alpha_session_key),
+        (BETA, beta_source_key, beta_session_key),
+    ];
+    let mut max_vm_steps = 0i32;
+    for (label, options) in &scope_options {
+        for (source_id, source_key, session_key) in source_streams {
+            let stream = SourceStream {
+                source_key,
+                source_id: source_id.to_owned(),
+                session_key: Some(session_key),
+            };
+            let (sql, bindings) =
+                build_stream_query(&stream, *options, watermark, CursorFilter::None, READ_LIMIT)
+                    .expect("build session stream plan query");
+            let plan = explain_stream_plan(&fixture.compact, &sql, &bindings);
+            let plan_label = format!("{label}/{source_id}");
+            assert_session_stream_plan(&plan, &plan_label);
+            let (selected, work) = run_stream_sql(&fixture.compact, &sql, &bindings);
+            assert!(
+                selected <= READ_LIMIT,
+                "{plan_label}: selected rows exceed page read limit: {selected}"
+            );
+            assert_eq!(work.sort, 0, "{plan_label}: temporary sort: {work:?}");
+            assert!(
+                work.fullscan_steps <= 8,
+                "{plan_label}: unbounded scan steps: {work:?}"
+            );
+            assert!(
+                work.vm_steps < 500,
+                "{plan_label}: unbounded VM work: {work:?}"
+            );
+            max_vm_steps = max_vm_steps.max(work.vm_steps);
+            println!(
+                "v2_c07_session_index plan scope={plan_label} selected={selected} work={work:?} plan={plan}"
+            );
+        }
+    }
+    // Cursor plans keep the same session index and ordering.
+    let alpha_stream = SourceStream {
+        source_key: alpha_source_key,
+        source_id: ALPHA.to_owned(),
+        session_key: Some(alpha_session_key),
+    };
+    let (cursor_sql, cursor_bindings) = build_stream_query(
+        &alpha_stream,
+        CoreOptions::default(),
+        watermark,
+        CursorFilter::Tuple {
+            observed_at: 300,
+            event_id: "sparse-worker-b-noturn",
+            revision: 0,
+        },
+        READ_LIMIT,
+    )
+    .expect("build cursored session stream query");
+    let cursor_plan = explain_stream_plan(&fixture.compact, &cursor_sql, &cursor_bindings);
+    assert_session_stream_plan(&cursor_plan, "session-cursor");
+    let (cursor_selected, cursor_work) =
+        run_stream_sql(&fixture.compact, &cursor_sql, &cursor_bindings);
+    assert!(cursor_selected <= READ_LIMIT);
+    assert_eq!(cursor_work.sort, 0);
+    assert!(cursor_work.fullscan_steps <= 8);
+    assert!(cursor_work.vm_steps < 500);
+
+    let allowed_alpha = BTreeSet::from([ExtensionId::parse(ALPHA).unwrap()]);
+    let allowed_beta = BTreeSet::from([ExtensionId::parse(BETA).unwrap()]);
+    let allowed_both = BTreeSet::from([
+        ExtensionId::parse(ALPHA).unwrap(),
+        ExtensionId::parse(BETA).unwrap(),
+    ]);
+    let allowed_empty = BTreeSet::new();
+    let base = ObservationQuery::latest(PAGE_LIMIT);
+    let scoped = ObservationQuery {
+        harness_id: Some(ALPHA.into()),
+        session_id: Some("session-sparse".into()),
+        ..base.clone()
+    };
+    let global = ObservationQuery {
+        harness_id: None,
+        session_id: Some("session-sparse".into()),
+        ..base.clone()
+    };
+
+    let bounded_source_work = |work: &HistoryReadWork, label: &str| {
+        assert_eq!(work.source_pages, 0, "{label}: work={work:?}");
+        assert_eq!(work.source_lookups, 1, "{label}: work={work:?}");
+        assert_eq!(work.source_metadata_rows, 1, "{label}: work={work:?}");
+        assert_eq!(work.session_lookups, 1, "{label}: work={work:?}");
+        assert_eq!(work.head_seeks, 1, "{label}: work={work:?}");
+        assert_eq!(work.next_seeks, 0, "{label}: work={work:?}");
+        assert!(
+            work.selection_rows_fetched <= READ_LIMIT,
+            "{label}: work={work:?}"
+        );
+    };
+
+    let pages = walk_compare(
+        &fixture.v1,
+        &fixture.compact,
+        &scoped,
+        HistoryRead::Observations { allowed: None },
+        PAGE_LIMIT,
+    );
+    let rows: Vec<_> = pages
+        .iter()
+        .rev()
+        .flat_map(|page| page.observations.iter().cloned())
+        .collect();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.event_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "sparse-workerless-old",
+            "sparse-workerless-turn",
+            "sparse-worker-a-turn",
+            "sparse-worker-b-noturn",
+        ]
+    );
+    let allowed_pages = walk_compare(
+        &fixture.v1,
+        &fixture.compact,
+        &scoped,
+        HistoryRead::Observations {
+            allowed: Some(&allowed_alpha),
+        },
+        PAGE_LIMIT,
+    );
+    assert_eq!(
+        allowed_pages
+            .iter()
+            .map(|page| page.observations.len())
+            .sum::<usize>(),
+        rows.len()
+    );
+    let denied_pages = walk_compare(
+        &fixture.v1,
+        &fixture.compact,
+        &scoped,
+        HistoryRead::Observations {
+            allowed: Some(&allowed_beta),
+        },
+        PAGE_LIMIT,
+    );
+    assert!(denied_pages.iter().all(|page| page.observations.is_empty()));
+
+    let global_pages = walk_compare(
+        &fixture.v1,
+        &fixture.compact,
+        &global,
+        HistoryRead::Observations { allowed: None },
+        PAGE_LIMIT,
+    );
+    let global_rows: Vec<_> = global_pages
+        .iter()
+        .rev()
+        .flat_map(|page| page.observations.iter().cloned())
+        .collect();
+    assert_eq!(
+        global_rows
+            .iter()
+            .map(|row| row.event_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "sparse-workerless-old",
+            "sparse-workerless-turn",
+            "beta-sparse-worker-a-turn",
+            "sparse-worker-a-turn",
+            "sparse-worker-b-noturn",
+        ]
+    );
+    for (allowed, expected_count) in [
+        (&allowed_alpha, rows.len()),
+        (&allowed_both, global_rows.len()),
+    ] {
+        let global_pages = walk_compare(
+            &fixture.v1,
+            &fixture.compact,
+            &global,
+            HistoryRead::Observations {
+                allowed: Some(allowed),
+            },
+            PAGE_LIMIT,
+        );
+        let global_count: usize = global_pages
+            .iter()
+            .map(|page| page.observations.len())
+            .sum();
+        assert_eq!(global_count, expected_count);
+    }
+    let beta_global_pages = walk_compare(
+        &fixture.v1,
+        &fixture.compact,
+        &global,
+        HistoryRead::Observations {
+            allowed: Some(&allowed_beta),
+        },
+        PAGE_LIMIT,
+    );
+    let beta_global_rows: Vec<_> = beta_global_pages
+        .iter()
+        .flat_map(|page| page.observations.iter())
+        .collect();
+    assert_eq!(beta_global_rows.len(), 1);
+    assert_eq!(beta_global_rows[0].event_id, "beta-sparse-worker-a-turn");
+    let empty_pages = walk_compare(
+        &fixture.v1,
+        &fixture.compact,
+        &global,
+        HistoryRead::Observations {
+            allowed: Some(&allowed_empty),
+        },
+        PAGE_LIMIT,
+    );
+    assert!(empty_pages.iter().all(|page| page.observations.is_empty()));
+
+    let assert_turn = |read: HistoryRead<'_>, expected: &[&str], label: &str| {
+        let pages = walk_compare(&fixture.v1, &fixture.compact, &scoped, read, PAGE_LIMIT);
+        let events: Vec<String> = pages
+            .iter()
+            .rev()
+            .flat_map(|page| page.observations.iter())
+            .map(|row| row.event_id.clone())
+            .collect();
+        assert_eq!(events, expected, "{label}");
+        pages
+            .iter()
+            .rev()
+            .flat_map(|page| page.observations.iter().cloned())
+            .collect::<Vec<_>>()
+    };
+    let turn_rows = assert_turn(
+        HistoryRead::Turn("turn-sparse"),
+        &["sparse-workerless-turn", "sparse-worker-a-turn"],
+        "turn parity",
+    );
+    assert!(
+        turn_rows
+            .iter()
+            .all(|row| { row.identity.turn_id.as_deref() == Some("turn-sparse") })
+    );
+    let worker_turn_a = assert_turn(
+        HistoryRead::WorkerTurn("turn-sparse", Some("worker-a")),
+        &["sparse-worker-a-turn"],
+        "worker turn parity",
+    );
+    assert_eq!(
+        worker_turn_a[0].identity.worker_id.as_deref(),
+        Some("worker-a")
+    );
+    let worker_turn_none = assert_turn(
+        HistoryRead::WorkerTurn("turn-sparse", None),
+        &["sparse-workerless-turn"],
+        "workerless turn parity",
+    );
+    assert!(worker_turn_none[0].identity.worker_id.is_none());
+    let worker_a = assert_turn(
+        HistoryRead::Worker(Some("worker-a")),
+        &["sparse-worker-a-turn"],
+        "worker parity",
+    );
+    assert_eq!(worker_a[0].identity.worker_id.as_deref(), Some("worker-a"));
+    let worker_b = assert_turn(
+        HistoryRead::Worker(Some("worker-b")),
+        &["sparse-worker-b-noturn"],
+        "worker-b parity",
+    );
+    assert_eq!(worker_b[0].identity.worker_id.as_deref(), Some("worker-b"));
+    let workerless = assert_turn(
+        HistoryRead::Worker(None),
+        &["sparse-workerless-old", "sparse-workerless-turn"],
+        "workerless parity",
+    );
+    assert!(
+        workerless
+            .iter()
+            .all(|row| row.identity.worker_id.is_none()),
+        "workerless scope must not leak worker-bound rows"
+    );
+
+    let (session_page, session_work) =
+        query_core(&fixture.compact, &scoped, CoreOptions::default(), None)
+            .expect("session sparse page work");
+    assert_eq!(
+        session_page
+            .observations
+            .iter()
+            .map(|row| row.event_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["sparse-worker-a-turn", "sparse-worker-b-noturn"]
+    );
+    assert!(session_page.has_more);
+    bounded_source_work(&session_work, "session");
+    assert_eq!(session_work.selection_rows_fetched, READ_LIMIT);
+    assert_eq!(session_work.decoded_rows, PAGE_LIMIT);
+    assert_eq!(session_work.returned_rows, PAGE_LIMIT);
+
+    let turn_options = CoreOptions {
+        turn_id: Some("turn-sparse"),
+        worker_filter: None,
+        host_history: false,
+    };
+    let (turn_page, turn_work) =
+        query_core(&fixture.compact, &scoped, turn_options, None).expect("turn sparse page work");
+    assert_eq!(turn_page.observations.len(), 2);
+    assert!(!turn_page.has_more);
+    bounded_source_work(&turn_work, "turn");
+    assert_eq!(turn_work.selection_rows_fetched, 2);
+    assert_eq!(turn_work.decoded_rows, 2);
+    assert_eq!(turn_work.returned_rows, 2);
+
+    let worker_turn_options = CoreOptions {
+        turn_id: Some("turn-sparse"),
+        worker_filter: Some(Some("worker-a")),
+        host_history: false,
+    };
+    let (worker_turn_page, worker_turn_work) =
+        query_core(&fixture.compact, &scoped, worker_turn_options, None)
+            .expect("worker turn page work");
+    assert_eq!(worker_turn_page.observations.len(), 1);
+    assert_eq!(
+        worker_turn_page.observations[0].event_id,
+        "sparse-worker-a-turn"
+    );
+    assert!(!worker_turn_page.has_more);
+    bounded_source_work(&worker_turn_work, "worker-turn");
+    assert_eq!(worker_turn_work.selection_rows_fetched, 1);
+    assert_eq!(worker_turn_work.decoded_rows, 1);
+    assert_eq!(worker_turn_work.returned_rows, 1);
+
+    let workerless_turn_options = CoreOptions {
+        turn_id: Some("turn-sparse"),
+        worker_filter: Some(None),
+        host_history: false,
+    };
+    let (workerless_turn_page, workerless_turn_work) =
+        query_core(&fixture.compact, &scoped, workerless_turn_options, None)
+            .expect("workerless turn page work");
+    assert_eq!(workerless_turn_page.observations.len(), 1);
+    assert_eq!(
+        workerless_turn_page.observations[0].event_id,
+        "sparse-workerless-turn"
+    );
+    assert!(
+        workerless_turn_page.observations[0]
+            .identity
+            .worker_id
+            .is_none()
+    );
+    assert!(!workerless_turn_page.has_more);
+    bounded_source_work(&workerless_turn_work, "workerless-turn");
+    assert_eq!(workerless_turn_work.selection_rows_fetched, 1);
+    assert_eq!(workerless_turn_work.decoded_rows, 1);
+    assert_eq!(workerless_turn_work.returned_rows, 1);
+
+    let workerless_options = CoreOptions {
+        turn_id: None,
+        worker_filter: Some(None),
+        host_history: false,
+    };
+    let (workerless_page, workerless_work) =
+        query_core(&fixture.compact, &scoped, workerless_options, None)
+            .expect("workerless page work");
+    assert_eq!(
+        workerless_page
+            .observations
+            .iter()
+            .map(|row| row.event_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["sparse-workerless-old", "sparse-workerless-turn"]
+    );
+    assert!(
+        workerless_page
+            .observations
+            .iter()
+            .all(|row| row.identity.worker_id.is_none())
+    );
+    assert!(!workerless_page.has_more);
+    bounded_source_work(&workerless_work, "workerless");
+    assert_eq!(workerless_work.selection_rows_fetched, 2);
+    assert_eq!(workerless_work.decoded_rows, 2);
+    assert_eq!(workerless_work.returned_rows, 2);
+
+    let worker_options = CoreOptions {
+        turn_id: None,
+        worker_filter: Some(Some("worker-a")),
+        host_history: false,
+    };
+    let (worker_page, worker_work) =
+        query_core(&fixture.compact, &scoped, worker_options, None).expect("worker page work");
+    assert_eq!(worker_page.observations.len(), 1);
+    assert_eq!(worker_page.observations[0].event_id, "sparse-worker-a-turn");
+    bounded_source_work(&worker_work, "worker");
+    assert_eq!(worker_work.selection_rows_fetched, 1);
+    assert_eq!(worker_work.decoded_rows, 1);
+    assert_eq!(worker_work.returned_rows, 1);
+
+    let (denied_page, denied_work) = query_core(
+        &fixture.compact,
+        &scoped,
+        CoreOptions::default(),
+        Some(&allowed_beta),
+    )
+    .expect("unauthorized session scope");
+    assert!(denied_page.observations.is_empty());
+    assert_eq!(denied_work.source_lookups, 0);
+    assert_eq!(denied_work.source_metadata_rows, 0);
+    assert_eq!(denied_work.session_lookups, 0);
+    assert_eq!(denied_work.head_seeks, 0);
+    assert_eq!(denied_work.selection_rows_fetched, 0);
+
+    let (global_page, global_work) =
+        query_core(&fixture.compact, &global, CoreOptions::default(), None)
+            .expect("global session-only page work");
+    assert_eq!(global_page.observations.len(), PAGE_LIMIT);
+    assert!(global_page.has_more);
+    assert_eq!(global_work.source_pages, 1);
+    assert_eq!(global_work.source_lookups, 0);
+    assert_eq!(global_work.source_metadata_rows, 2);
+    assert_eq!(global_work.session_lookups, 2);
+    assert_eq!(global_work.head_seeks, 2);
+    assert!(global_work.next_seeks <= 2);
+    assert!(global_work.selection_rows_fetched <= global_work.head_seeks + global_work.next_seeks);
+    assert!(global_work.selection_rows_fetched <= 4);
+    assert_eq!(global_work.decoded_rows, PAGE_LIMIT);
+    assert_eq!(global_work.returned_rows, PAGE_LIMIT);
+
+    let (allowed_page, allowed_work) = query_core(
+        &fixture.compact,
+        &global,
+        CoreOptions::default(),
+        Some(&allowed_alpha),
+    )
+    .expect("allowed global session-only page work");
+    assert_eq!(allowed_page.observations.len(), PAGE_LIMIT);
+    assert!(
+        allowed_page
+            .observations
+            .iter()
+            .all(|row| row.harness_id.as_str() == ALPHA)
+    );
+    assert_eq!(allowed_work.source_pages, 0);
+    assert_eq!(allowed_work.source_lookups, 1);
+    assert_eq!(allowed_work.source_metadata_rows, 1);
+    assert_eq!(allowed_work.session_lookups, 1);
+    assert_eq!(allowed_work.head_seeks, 1);
+    assert_eq!(allowed_work.next_seeks, 2);
+    assert_eq!(allowed_work.selection_rows_fetched, 3);
+    assert_eq!(allowed_work.decoded_rows, PAGE_LIMIT);
+    assert_eq!(allowed_work.returned_rows, PAGE_LIMIT);
+
+    let (beta_allowed_page, beta_allowed_work) = query_core(
+        &fixture.compact,
+        &global,
+        CoreOptions::default(),
+        Some(&allowed_beta),
+    )
+    .expect("beta-only global session page work");
+    assert_eq!(beta_allowed_page.observations.len(), 1);
+    assert_eq!(
+        beta_allowed_page.observations[0].event_id,
+        "beta-sparse-worker-a-turn"
+    );
+    assert!(!beta_allowed_page.has_more);
+    assert_eq!(beta_allowed_work.source_pages, 0);
+    assert_eq!(beta_allowed_work.source_lookups, 1);
+    assert_eq!(beta_allowed_work.source_metadata_rows, 1);
+    assert_eq!(beta_allowed_work.session_lookups, 1);
+    assert_eq!(beta_allowed_work.head_seeks, 1);
+    assert_eq!(beta_allowed_work.next_seeks, 1);
+    assert_eq!(beta_allowed_work.selection_rows_fetched, 1);
+
+    let (empty_page, empty_work) = query_core(
+        &fixture.compact,
+        &global,
+        CoreOptions::default(),
+        Some(&allowed_empty),
+    )
+    .expect("empty authorization global session page");
+    assert!(empty_page.observations.is_empty());
+    assert_eq!(empty_work.source_pages, 0);
+    assert_eq!(empty_work.source_lookups, 0);
+    assert_eq!(empty_work.source_metadata_rows, 0);
+    assert_eq!(empty_work.session_lookups, 0);
+    assert_eq!(empty_work.head_seeks, 0);
+    assert_eq!(empty_work.selection_rows_fetched, 0);
+
+    println!(
+        "v2_c07_session_index sparse=4 alphas={} betas={} max_stream_vm_steps={max_vm_steps} scoped={session_work:?} global={global_work:?} allowed={allowed_work:?}",
+        1200usize, 300usize
+    );
 }
 
 #[test]
