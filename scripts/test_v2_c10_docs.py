@@ -62,7 +62,11 @@ class CompactDocumentTests(unittest.TestCase):
             "TraceScopeTooLarge",
             "partial",
             "benchmark_million_observation_roster",
-            "No evidence bundle is included",
+            "agenturm-storage-v2-compact-evidence/2",
+            "independently hashed",
+            "server-side SHA-256",
+            "digest-bound",
+            "There is not yet a C10 CI producer",
             "orchestrator",
         ):
             self.assertIn(term.lower(), markdown.lower())

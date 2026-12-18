@@ -1,34 +1,40 @@
 #!/usr/bin/env python3
 """Fail-closed C10 qualification gate for compact schema-36 storage evidence.
 
-The gate consumes an explicitly supplied JSON evidence bundle. It does not
-create a compact store, run benchmarks, read operator data, or infer missing
-measurements. All fixture and performance evidence must come from disposable,
-synthetic stores.
+The gate consumes an explicit evidence bundle and artifact root. It does not
+create stores, run benchmarks, read Agenturm homes, or infer missing
+measurements. Fixture layouts must be disposable synthetic stores; CI test
+artifacts are checked against live GitHub run metadata and artifact digests.
 """
 
 import argparse
+import hashlib
+import io
 import json
 import math
 import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
+import zipfile
+from pathlib import PurePosixPath
 
 sys.dont_write_bytecode = True
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import storage_v2_compare as compare  # noqa: E402
+import storage_v2_profile as profile  # noqa: E402
 import storage_v2_baseline as baseline  # noqa: E402
 
 
-SCHEMA = "agenturm-storage-v2-compact-gate/1"
-EVIDENCE_SCHEMA = "agenturm-storage-v2-compact-evidence/1"
-ALLOCATION_SCHEMA = "agenturm-storage-v2-allocation-evidence/1"
-A03_SCHEMA = "agenturm-storage-v2-compact-a03/1"
-A04_SCHEMA = "agenturm-storage-v2-compact-a04/1"
+SCHEMA = "agenturm-storage-v2-compact-gate/2"
+EVIDENCE_SCHEMA = "agenturm-storage-v2-compact-evidence/2"
+ALLOCATION_SCHEMA = "agenturm-storage-v2-allocation-evidence/2"
+RUN_RESULT_SCHEMA = "agenturm-storage-v2-compact-run-result/1"
 PERFORMANCE_SCHEMA = "agenturm-storage-v2-compact-performance/1"
 DEFAULT_SEED = baseline.DEFAULT_SEED
 REQUIRED_FIXTURES = tuple(baseline.FAMILY_ORDER)
@@ -39,6 +45,31 @@ TRACE_OVERFLOW_TEST = "v2_c10_trace_overflow_parity"
 REQUIRED_PERFORMANCE_TESTS = (
     "catalog_first_page_load_stays_bounded_on_telemetry_heavy_history",
 )
+REPOSITORY = "abhishekash/agenturm"
+WORKFLOW_PATH = ".github/workflows/ci.yml"
+CI_JOB_NAME = "Rust protocol and plugin adapters"
+RUN_ARTIFACT_NAMES = {
+    "a03": "agenturm-c10-a03",
+    "a04": "agenturm-c10-a04",
+}
+EXPECTED_INVOCATIONS = {
+    "a03": {
+        "argv": [
+            "cargo", "test", "--locked", "--color", "never", "-p",
+            "agenturm-store", "--test", "v2_equivalence", "--", "--nocapture",
+        ],
+        "environment": {},
+        "tests": (*REQUIRED_A03_TESTS, TRACE_OVERFLOW_TEST),
+    },
+    "a04": {
+        "argv": [
+            "cargo", "test", "--locked", "--color", "never", "-p",
+            "agenturm-store", "--lib", "v2_a04_", "--", "--nocapture",
+        ],
+        "environment": {},
+        "tests": tuple(f"v2_fault_tests::{test}" for test in REQUIRED_A04_TESTS),
+    },
+}
 PERFORMANCE_COMMAND = (
     "AGENTURM_CATALOG_BENCH_REPEATS=4 cargo test --release --locked "
     "-p agenturm-store benchmark_million_observation_roster -- "
@@ -46,34 +77,33 @@ PERFORMANCE_COMMAND = (
 )
 INTERACTION_ROSTER_BUDGET_MS = 2_000.0
 MAX_EVIDENCE_BYTES = 4 * 1024 * 1024
+MAX_LAYOUT_BYTES = 2 * 1024 * 1024 * 1024
+MAX_LAYOUT_FILES = 20_000
+MAX_RUN_ARTIFACT_BYTES = 64 * 1024 * 1024
+MAX_RUN_RESULT_BYTES = 64 * 1024
+MAX_RUN_LOG_BYTES = 16 * 1024 * 1024
 MAX_TEXT_LENGTH = 2_048
 MAX_SUPPORTED_INTEGER = (1 << 63) - 1
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+TEST_LINE = re.compile(r"^test\s+([A-Za-z0-9_:]+)\s+\.\.\.\s+(ok|FAILED|ignored)\s*$")
+RESULT_LINE = re.compile(r"^test result: (ok|FAILED)\.\s+(\d+) passed;\s+(\d+) failed;")
+TRACE_OVERFLOW_LINE = "C10_TRACE_OVERFLOW v1=partial compact=partial"
 
 # File inventory categories are summed once. SQLite page attribution below is
-# a breakdown of the main file and is deliberately never added a second time.
+# logical database metadata, not physical bytes added to the file inventory.
 FILE_ROLES = (
     "main",
     "wal",
     "shm",
     "journal",
     "index",
-    "dictionary",
     "auxiliary",
-    "receipts",
     "replay",
     "blocks",
     "other",
 )
-SQLITE_CATEGORIES = (
-    "tables",
-    "indexes",
-    "receipts",
-    "retired_identities",
-    "auxiliary_metadata",
-    "replay",
-    "other",
-)
+SQLITE_CATEGORIES = tuple(profile.CATEGORIES)
 PERFORMANCE_OPERATIONS = ("commit", "roster_refresh")
 INTEGRATION_REQUIREMENTS = (
     "schema_36_compact_shape",
@@ -127,6 +157,15 @@ def _add_reason(reasons, message):
         reasons.append(message)
 
 
+def _unique_json_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("JSON object contains a duplicate key")
+        value[key] = item
+    return value
+
+
 def _fixture_metadata_matches(value, family, label, missing, reasons):
     if not isinstance(value, dict):
         _add_missing(missing, f"{label} A01 fixture metadata")
@@ -157,181 +196,396 @@ def _fixture_metadata_matches(value, family, label, missing, reasons):
     return valid
 
 
-def _allocation_report(allocation, label, family, missing, reasons):
+def _safe_relative_path(root, value, label, reasons, *, directory=False):
+    if not _valid_text(value, 512) or "\\" in value:
+        _add_reason(reasons, f"{label} path is invalid")
+        return None
+    relative = PurePosixPath(value)
+    if relative.is_absolute() or any(part in ("", ".", "..") for part in relative.parts):
+        _add_reason(reasons, f"{label} path escapes the artifact root")
+        return None
+    root = Path(root)
+    try:
+        root_info = os.lstat(root)
+    except OSError:
+        _add_reason(reasons, "artifact root is unavailable")
+        return None
+    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        _add_reason(reasons, "artifact root is not a regular directory")
+        return None
+    current = root
+    try:
+        for part in relative.parts:
+            current = current / part
+            info = os.lstat(current)
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError("artifact path contains a symlink")
+        resolved_root = root.resolve(strict=True)
+        resolved = current.resolve(strict=True)
+        resolved.relative_to(resolved_root)
+    except (OSError, ValueError):
+        _add_reason(reasons, f"{label} path is missing, linked, or outside the artifact root")
+        return None
+    info = os.lstat(current)
+    if directory and not stat.S_ISDIR(info.st_mode):
+        _add_reason(reasons, f"{label} is not a directory")
+        return None
+    if not directory and not stat.S_ISREG(info.st_mode):
+        _add_reason(reasons, f"{label} is not a regular file")
+        return None
+    return current
+
+
+def _preflight_layout(layout, label, reasons):
+    file_count = 0
+    entry_count = 0
+    total_bytes = 0
+    seen_inodes = set()
+    walk_errors = []
+    try:
+        for current, dirnames, filenames in os.walk(
+            layout, followlinks=False, onerror=walk_errors.append
+        ):
+            dirnames.sort()
+            filenames.sort()
+            for name in dirnames:
+                entry_count += 1
+                if entry_count > MAX_LAYOUT_FILES:
+                    raise ValueError("layout exceeds the evidence scan limits")
+                info = os.lstat(Path(current) / name)
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                    raise ValueError("layout contains a linked or non-directory entry")
+            for name in filenames:
+                path = Path(current) / name
+                info = os.lstat(path)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("layout contains a linked or non-regular file")
+                if info.st_nlink != 1:
+                    raise ValueError("layout file has an external hard-link alias")
+                inode = (info.st_dev, info.st_ino)
+                if inode in seen_inodes:
+                    raise ValueError("layout contains a hard-linked file alias")
+                seen_inodes.add(inode)
+                file_count += 1
+                entry_count += 1
+                total_bytes += info.st_size
+                if entry_count > MAX_LAYOUT_FILES or total_bytes > MAX_LAYOUT_BYTES:
+                    raise ValueError("layout exceeds the evidence scan limits")
+    except (OSError, ValueError) as error:
+        _add_reason(reasons, f"{label} cannot be independently inventoried: {error}")
+        return False
+    if walk_errors:
+        _add_reason(reasons, f"{label} layout scan encountered an unreadable directory")
+        return False
+    if file_count == 0:
+        _add_reason(reasons, f"{label} artifact layout is empty")
+        return False
+    return True
+
+
+def _gate_file_role(role):
+    return {
+        "main": "main",
+        "wal": "wal",
+        "shm": "shm",
+        "journal": "journal",
+        "index": "index",
+        "locator": "index",
+        "sidecar": "auxiliary",
+        "replay": "replay",
+        "blocks": "blocks",
+        "other": "other",
+    }.get(role)
+
+
+def _compare_profile_file(snapshot, actual, label, reasons):
+    present = snapshot.get("present")
+    if actual is None:
+        if present is not False:
+            _add_reason(reasons, f"{label} profiler and disk inventory disagree")
+            return False
+        return True
+    if (
+        present is not True
+        or snapshot.get("bytes") != actual["bytes"]
+        or snapshot.get("allocated_bytes") != actual["allocated_bytes"]
+    ):
+        _add_reason(reasons, f"{label} profiler and disk inventory disagree")
+        return False
+    return True
+
+
+def _allocation_report(
+    allocation, label, family, artifact_root, conditions, missing, reasons
+):
     if not isinstance(allocation, dict):
         _add_missing(missing, f"{label} {family} allocation inventory")
         return None
-
-    file_valid = True
-    sqlite_valid = True
+    if artifact_root is None:
+        _add_missing(missing, f"{label} {family} independently scanned artifact layout")
+        return None
     if allocation.get("schema") != ALLOCATION_SCHEMA:
         _add_reason(reasons, f"{label} {family} allocation schema is unsupported")
-        file_valid = False
-    if allocation.get("inventory_complete") is not True:
-        _add_reason(reasons, f"{label} {family} file inventory is incomplete")
-        file_valid = False
-    if allocation.get("included_once") is not True:
-        _add_reason(reasons, f"{label} {family} files are not proven included once")
-        file_valid = False
-    if allocation.get("double_counted") is not False:
-        _add_reason(reasons, f"{label} {family} allocation may be double-counted")
-        file_valid = False
+        return None
+    expected_fields = {
+        "schema", "layout_path", "database_path", "files", "role_bytes",
+        "raw_bytes", "allocated_bytes", "sqlite_pages",
+    }
+    if set(allocation) != expected_fields:
+        _add_reason(reasons, f"{label} {family} allocation has unsupported fields")
+        return None
 
-    files = allocation.get("files")
-    if not isinstance(files, list) or not files:
-        _add_missing(missing, f"{label} {family} file inventory")
-        files = []
-    seen_ids = set()
+    layout = _safe_relative_path(
+        artifact_root, allocation.get("layout_path"),
+        f"{label} {family} layout", reasons, directory=True,
+    )
+    if layout is None or not _preflight_layout(layout, f"{label} {family}", reasons):
+        return None
+    database_relative = allocation.get("database_path")
+    database_path = _safe_relative_path(
+        layout, database_relative,
+        f"{label} {family} SQLite database", reasons,
+    )
+    if database_path is None:
+        return None
+
+    try:
+        inventory = compare.inventory_layout(layout)
+    except (compare.LayoutError, OSError) as error:
+        _add_reason(reasons, f"{label} {family} inventory failed: {error}")
+        return None
+    if inventory.get("status") != "ok":
+        _add_reason(reasons, f"{label} {family} layout inventory is incomplete")
+        return None
+    actual_files = inventory.get("files")
+    if not isinstance(actual_files, list) or len(actual_files) > MAX_LAYOUT_FILES:
+        _add_reason(reasons, f"{label} {family} file inventory is malformed")
+        return None
+    normalized_files = []
     sums = {role: {"bytes": 0, "allocated_bytes": 0} for role in FILE_ROLES}
-    for index, item in enumerate(files):
-        item_label = f"{label} {family} file {index}"
-        if not isinstance(item, dict):
-            _add_reason(reasons, f"{item_label} inventory entry is malformed")
-            file_valid = False
-            continue
-        file_id = item.get("id")
-        role = item.get("role")
-        if (
-            not _valid_text(file_id, 128)
-            or "/" in file_id
-            or "\\" in file_id
-            or file_id in seen_ids
-        ):
-            _add_reason(reasons, f"{item_label} identifier is invalid or duplicated")
-            file_valid = False
-        else:
-            seen_ids.add(file_id)
-        if role not in FILE_ROLES:
-            _add_reason(reasons, f"{item_label} role is unrecognized")
-            file_valid = False
-            continue
+    for item in actual_files:
+        role = _gate_file_role(item.get("role"))
         raw_bytes = item.get("bytes")
         allocated_bytes = item.get("allocated_bytes")
-        if not _nonnegative_integer(raw_bytes):
-            _add_missing(missing, f"{item_label} raw bytes")
-            file_valid = False
-        if not _nonnegative_integer(allocated_bytes):
-            _add_missing(missing, f"{item_label} allocated bytes")
-            file_valid = False
-        if _nonnegative_integer(raw_bytes) and _nonnegative_integer(allocated_bytes):
-            sums[role]["bytes"] += raw_bytes
-            sums[role]["allocated_bytes"] += allocated_bytes
+        if (
+            role not in FILE_ROLES
+            or not _nonnegative_integer(raw_bytes)
+            or not _nonnegative_integer(allocated_bytes)
+            or not isinstance(item.get("sha256"), str)
+            or not HEX64.fullmatch(item["sha256"])
+        ):
+            _add_reason(reasons, f"{label} {family} inventory lacks complete disk allocation")
+            return None
+        normalized = {
+            "path": item["path"],
+            "role": role,
+            "bytes": raw_bytes,
+            "allocated_bytes": allocated_bytes,
+            "sha256": item["sha256"],
+        }
+        normalized_files.append(normalized)
+        sums[role]["bytes"] += raw_bytes
+        sums[role]["allocated_bytes"] += allocated_bytes
 
-    if sum(1 for item in files if isinstance(item, dict)
-           and item.get("role") == "main") != 1:
-        _add_reason(reasons, f"{label} {family} must inventory exactly one main database")
-        file_valid = False
-
-    role_bytes = allocation.get("role_bytes")
-    if not isinstance(role_bytes, dict):
-        _add_missing(missing, f"{label} {family} role allocation totals")
-        role_bytes = {}
-        file_valid = False
-    elif set(role_bytes) - set(FILE_ROLES):
-        _add_reason(reasons, f"{label} {family} role totals contain unrecognized roles")
-        file_valid = False
-    for role in FILE_ROLES:
-        entry = role_bytes.get(role)
-        if not isinstance(entry, dict):
-            _add_missing(missing, f"{label} {family} {role} allocation total")
-            file_valid = False
-            continue
-        for field in ("bytes", "allocated_bytes"):
-            actual = entry.get(field)
-            if not _nonnegative_integer(actual):
-                _add_missing(missing, f"{label} {family} {role} {field}")
-                file_valid = False
-            elif actual != sums[role][field]:
-                _add_reason(
-                    reasons,
-                    f"{label} {family} {role} {field} does not match its file inventory",
-                )
-                file_valid = False
-
-    totals = {}
-    for field in ("raw_bytes", "allocated_bytes"):
-        role_field = "bytes" if field == "raw_bytes" else field
-        total = allocation.get(field)
-        if not _nonnegative_integer(total) or total == 0:
-            _add_missing(missing, f"{label} {family} total {field}")
-            file_valid = False
-        elif total != sum(values[role_field] for values in sums.values()):
-            _add_reason(
-                reasons,
-                f"{label} {family} total {field} does not match inventoried files",
-            )
-            file_valid = False
-        else:
-            totals[field] = total
-
-    sqlite = allocation.get("sqlite_pages")
-    sqlite_valid = isinstance(sqlite, dict)
-    if not sqlite_valid:
-        _add_missing(missing, f"{label} {family} SQLite page attribution")
-        sqlite = {}
-    if sqlite.get("complete") is not True:
-        _add_reason(reasons, f"{label} {family} SQLite page attribution is incomplete")
-        sqlite_valid = False
-    page_size = sqlite.get("page_size")
-    page_count = sqlite.get("page_count")
-    free_pages = sqlite.get("free_pages")
-    allocated_pages = sqlite.get("allocated_pages")
-    attributed_pages = sqlite.get("attributed_pages")
-    if not all(_nonnegative_integer(value) for value in (
-        page_size, page_count, free_pages, allocated_pages, attributed_pages
-    )) or page_size == 0:
-        _add_missing(missing, f"{label} {family} SQLite page counts")
-        sqlite_valid = False
-    elif (
-        allocated_pages != page_count
-        or free_pages > allocated_pages
-        or attributed_pages != allocated_pages - free_pages
+    main_files = [item for item in normalized_files if item["role"] == "main"]
+    if (
+        len(main_files) != 1
+        or main_files[0]["path"] != database_path.relative_to(layout).as_posix()
     ):
-        _add_reason(reasons, f"{label} {family} SQLite page coverage is inconsistent")
-        sqlite_valid = False
+        _add_reason(reasons, f"{label} {family} must profile its unique inventoried main database")
+        return None
 
-    categories = sqlite.get("categories")
-    if not isinstance(categories, dict):
-        _add_missing(missing, f"{label} {family} SQLite allocation categories")
-        categories = {}
-        sqlite_valid = False
-    elif set(categories) - set(SQLITE_CATEGORIES):
+    claimed_files = allocation.get("files")
+    claims_match = (
+        isinstance(claimed_files, list)
+        and len(claimed_files) == len(normalized_files)
+    )
+    if claims_match:
+        for claim, actual in zip(claimed_files, normalized_files):
+            if (
+                not isinstance(claim, dict)
+                or set(claim) != set(actual)
+                or claim.get("path") != actual["path"]
+                or claim.get("role") != actual["role"]
+                or not _nonnegative_integer(claim.get("bytes"))
+                or not _nonnegative_integer(claim.get("allocated_bytes"))
+                or claim.get("bytes") != actual["bytes"]
+                or claim.get("allocated_bytes") != actual["allocated_bytes"]
+                or claim.get("sha256") != actual["sha256"]
+            ):
+                claims_match = False
+                break
+    if not claims_match:
         _add_reason(
             reasons,
-            f"{label} {family} SQLite attribution contains unrecognized categories",
+            f"{label} {family} file manifest differs from the independently hashed layout",
         )
-        sqlite_valid = False
-    category_pages = 0
-    category_bytes = 0
-    for category in SQLITE_CATEGORIES:
-        item = categories.get(category)
-        if not isinstance(item, dict):
-            _add_missing(missing, f"{label} {family} SQLite {category} attribution")
-            sqlite_valid = False
-            continue
-        pages = item.get("pages")
-        page_bytes = item.get("bytes")
-        if not _nonnegative_integer(pages) or not _nonnegative_integer(page_bytes):
-            _add_missing(missing, f"{label} {family} SQLite {category} page bytes")
-            sqlite_valid = False
-            continue
-        if _nonnegative_integer(page_size) and page_bytes != pages * page_size:
+        return None
+
+    actual_role_bytes = {
+        role: dict(values) for role, values in sums.items()
+    }
+    role_claim = allocation.get("role_bytes")
+    role_claim_valid = isinstance(role_claim, dict) and set(role_claim) == set(FILE_ROLES)
+    if role_claim_valid:
+        for role, actual in actual_role_bytes.items():
+            claim = role_claim.get(role)
+            if (
+                not isinstance(claim, dict)
+                or set(claim) != {"bytes", "allocated_bytes"}
+                or not _nonnegative_integer(claim.get("bytes"))
+                or not _nonnegative_integer(claim.get("allocated_bytes"))
+                or claim != actual
+            ):
+                role_claim_valid = False
+                break
+    if not role_claim_valid:
+        _add_reason(reasons, f"{label} {family} role totals differ from the disk inventory")
+        return None
+    totals = {
+        "raw_bytes": inventory.get("raw_bytes"),
+        "allocated_bytes": inventory.get("allocated_bytes"),
+    }
+    if (
+        not _nonnegative_integer(totals["raw_bytes"])
+        or not _nonnegative_integer(totals["allocated_bytes"])
+        or totals["raw_bytes"] == 0
+        or totals["allocated_bytes"] == 0
+        or not _nonnegative_integer(allocation.get("raw_bytes"))
+        or not _nonnegative_integer(allocation.get("allocated_bytes"))
+        or allocation.get("raw_bytes") != totals["raw_bytes"]
+        or allocation.get("allocated_bytes") != totals["allocated_bytes"]
+    ):
+        _add_reason(reasons, f"{label} {family} totals differ from actual file allocation")
+        return None
+
+    try:
+        report = profile.profile_database(database_path, include_dbstat=True)
+    except (OSError, profile.SnapshotError, ValueError) as error:
+        _add_reason(reasons, f"{label} {family} SQLite profiler failed: {error}")
+        return None
+    if (
+        report.get("status") != "ok"
+        or report.get("database", {}).get("read_only") is not True
+        or report.get("inspection", {}).get("snapshot_copy") is not True
+        or report.get("inspection", {}).get("caller_opened_by_sqlite") is not False
+        or report.get("dbstat", {}).get("available") is not True
+        or report.get("dbstat", {}).get("coverage", {}).get("complete") is not True
+    ):
+        _add_reason(reasons, f"{label} {family} SQLite page attribution is not independently complete")
+        return None
+
+    if report["database"].get("journal_mode") != conditions.get("journal_mode"):
+        _add_reason(
+            reasons,
+            f"{label} {family} SQLite journal mode differs from run conditions",
+        )
+        return None
+
+    by_path = {item["path"]: item for item in normalized_files}
+    db_name = database_path.relative_to(layout).as_posix()
+    profiled_sidecars = {
+        db_name + suffix for _name, suffix in profile.SIDECAR_SUFFIXES
+    }
+    permitted_sqlite_sidecars = {
+        db_name + "-wal", db_name + "-shm", *profiled_sidecars,
+    }
+    if any(
+        item["role"] in ("wal", "shm", "journal")
+        and item["path"] not in permitted_sqlite_sidecars
+        for item in normalized_files
+    ):
+        _add_reason(
+            reasons,
+            f"{label} {family} contains an unbound SQLite WAL/SHM/journal file",
+        )
+        return None
+    for suffix, snapshot_name in (("", "main"), ("-wal", "wal"), ("-shm", "shm")):
+        relative = db_name + suffix
+        actual = by_path.get(relative)
+        snapshot = report.get("files", {}).get(snapshot_name)
+        if not isinstance(snapshot, dict) or not _compare_profile_file(
+            snapshot, actual, f"{label} {family} {snapshot_name}", reasons
+        ):
+            return None
+    for sidecar_label, suffix in profile.SIDECAR_SUFFIXES:
+        actual = by_path.get(db_name + suffix)
+        snapshot = report.get("files", {}).get("sidecars", {}).get(sidecar_label)
+        if not isinstance(snapshot, dict) or not _compare_profile_file(
+            snapshot, actual, f"{label} {family} {sidecar_label}", reasons
+        ):
+            return None
+
+    database = report["database"]
+    dbstat = report["dbstat"]
+    actual_sqlite = {
+        "page_size": database["page_size"],
+        "page_count": database["page_count"],
+        "free_pages": database["free_pages"],
+        "used_pages": database["used_pages"],
+        "categories": {
+            category: {
+                "pages": dbstat["categories"][category]["pages"],
+                "bytes": dbstat["categories"][category]["bytes"],
+            }
+            for category in SQLITE_CATEGORIES
+        },
+    }
+    claimed_sqlite = allocation.get("sqlite_pages")
+    sqlite_claim_valid = (
+        isinstance(claimed_sqlite, dict)
+        and set(claimed_sqlite) == set(actual_sqlite)
+    )
+    if sqlite_claim_valid:
+        for field in ("page_size", "page_count", "free_pages", "used_pages"):
+            if not _nonnegative_integer(claimed_sqlite.get(field)):
+                sqlite_claim_valid = False
+                break
+        categories_claim = claimed_sqlite.get("categories")
+        if (
+            not isinstance(categories_claim, dict)
+            or set(categories_claim) != set(SQLITE_CATEGORIES)
+        ):
+            sqlite_claim_valid = False
+        else:
+            for category in SQLITE_CATEGORIES:
+                values = categories_claim[category]
+                if (
+                    not isinstance(values, dict)
+                    or set(values) != {"pages", "bytes"}
+                    or not _nonnegative_integer(values.get("pages"))
+                    or not _nonnegative_integer(values.get("bytes"))
+                ):
+                    sqlite_claim_valid = False
+                    break
+    if not sqlite_claim_valid or claimed_sqlite != actual_sqlite:
+        _add_reason(
+            reasons,
+            f"{label} {family} logical SQLite page report differs from the read-only profile",
+        )
+        return None
+    if (
+        not _nonnegative_integer(actual_sqlite["page_size"])
+        or actual_sqlite["page_size"] == 0
+        or not _nonnegative_integer(actual_sqlite["page_count"])
+        or not _nonnegative_integer(actual_sqlite["free_pages"])
+        or actual_sqlite["free_pages"] > actual_sqlite["page_count"]
+        or actual_sqlite["used_pages"]
+        != actual_sqlite["page_count"] - actual_sqlite["free_pages"]
+    ):
+        _add_reason(reasons, f"{label} {family} logical SQLite page counts are inconsistent")
+        return None
+    for category, values in actual_sqlite["categories"].items():
+        if (
+            not _nonnegative_integer(values["pages"])
+            or not _nonnegative_integer(values["bytes"])
+            or values["bytes"] != values["pages"] * actual_sqlite["page_size"]
+        ):
             _add_reason(
                 reasons,
-                f"{label} {family} SQLite {category} bytes do not match page count",
+                f"{label} {family} SQLite {category} page attribution is inconsistent",
             )
-            sqlite_valid = False
-        category_pages += pages
-        category_bytes += page_bytes
-    if _nonnegative_integer(attributed_pages) and category_pages != attributed_pages:
-        _add_reason(reasons, f"{label} {family} SQLite categories omit used pages")
-        sqlite_valid = False
-    main_bytes = sums["main"]["bytes"]
-    if category_bytes > main_bytes:
-        _add_reason(reasons, f"{label} {family} SQLite page breakdown exceeds main file")
-        sqlite_valid = False
-    if not file_valid or not sqlite_valid:
-        return None
+            return None
     return totals
 
 
@@ -349,7 +603,7 @@ def _conditions_match(arm, conditions, label, family, missing, reasons):
     return True
 
 
-def _validate_fixtures(evidence, missing, reasons):
+def _validate_fixtures(evidence, artifact_root, missing, reasons):
     conditions = evidence.get("conditions")
     conditions_valid = True
     if not isinstance(conditions, dict):
@@ -410,7 +664,8 @@ def _validate_fixtures(evidence, missing, reasons):
                 _add_reason(reasons, f"{arm_name} {family} measurement did not complete")
                 arm_valid = False
             totals = _allocation_report(
-                arm.get("allocation"), arm_name, family, missing, reasons
+                arm.get("allocation"), arm_name, family, artifact_root,
+                conditions, missing, reasons,
             )
             if totals is not None:
                 validated_totals[(family, arm_name)] = totals
@@ -481,84 +736,375 @@ def _validate_fixtures(evidence, missing, reasons):
     return reduction, fixture_valid
 
 
-def _validate_test_evidence(item, *, schema, scope, required_tests, label,
-                            expected_candidate_sha, missing, reasons):
-    if not isinstance(item, dict):
-        _add_missing(missing, f"{label} candidate evidence")
-        return
-    if item.get("schema") != schema:
-        _add_reason(reasons, f"{label} candidate evidence schema is unsupported")
-    if item.get("scope") != scope:
-        _add_reason(reasons, f"{label} evidence does not cover the compact candidate")
-    if item.get("candidate_schema_version") != 36:
-        _add_reason(reasons, f"{label} evidence is not for schema 36")
-    if item.get("result_present") is not True:
-        _add_missing(missing, f"{label} candidate test result")
-    if item.get("passed") is not True:
-        _add_reason(reasons, f"{label} candidate test run did not pass")
-    if not _valid_text(item.get("command")):
-        _add_missing(missing, f"{label} test command")
-    if not _is_int(item.get("exit_code")) or item.get("exit_code") != 0:
-        _add_reason(reasons, f"{label} test command did not exit successfully")
-    candidate_sha = item.get("candidate_sha")
-    if not isinstance(candidate_sha, str) or not HEX40.fullmatch(candidate_sha):
-        _add_missing(missing, f"{label} candidate source SHA")
-    elif candidate_sha != expected_candidate_sha:
-        _add_reason(reasons, f"{label} candidate SHA differs from the evidence bundle")
-    tests = item.get("tests")
-    if not isinstance(tests, dict):
-        _add_missing(missing, f"{label} named test results")
-        tests = {}
-    for test in required_tests:
-        if tests.get(test) is not True:
-            _add_reason(reasons, f"{label} test {test} is missing or failed")
-    extras = set(tests) - set(required_tests)
-    if extras:
-        _add_reason(reasons, f"{label} test result set contains unrecognized cases")
+class GitHubArtifactVerifier:
+    """Fetch run/artifact provenance from GitHub rather than the evidence bundle."""
+
+    @staticmethod
+    def _api(path):
+        try:
+            response = subprocess.run(
+                ["gh", "api", "--hostname", "github.com", path],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=60,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise ValueError("GitHub Actions provenance could not be queried") from error
+        if response.returncode != 0:
+            raise ValueError("GitHub Actions provenance query failed")
+        try:
+            value = json.loads(response.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError("GitHub Actions API returned invalid JSON") from error
+        if not isinstance(value, dict):
+            raise ValueError("GitHub Actions API returned an unsupported response")
+        return value
+
+    def verify(self, run_id, run_attempt, artifact_id, artifact_name, candidate_sha):
+        run = self._api(f"repos/{REPOSITORY}/actions/runs/{run_id}")
+        repository = run.get("repository")
+        if not isinstance(repository, dict):
+            repository = {}
+        run_head_sha = run.get("head_sha")
+        event = run.get("event")
+        if event == "pull_request":
+            pull_requests = run.get("pull_requests")
+            candidate_matches = [
+                request for request in pull_requests
+                if isinstance(request, dict)
+                and isinstance(request.get("head"), dict)
+                and request["head"].get("sha") == candidate_sha
+            ] if isinstance(pull_requests, list) else []
+        else:
+            candidate_matches = [run_head_sha] if run_head_sha == candidate_sha else []
+        if (
+            repository.get("full_name") != REPOSITORY
+            or run.get("id") != run_id
+            or run.get("run_attempt") != run_attempt
+            or not isinstance(run_head_sha, str)
+            or not HEX40.fullmatch(run_head_sha)
+            or len(candidate_matches) != 1
+            or run.get("status") != "completed"
+            or run.get("conclusion") != "success"
+            or not isinstance(run.get("path"), str)
+            or run["path"].split("@", 1)[0] != WORKFLOW_PATH
+        ):
+            raise ValueError("GitHub Actions run is not a successful exact-candidate CI run")
+
+        jobs = self._api(
+            f"repos/{REPOSITORY}/actions/runs/{run_id}/jobs?per_page=100"
+        ).get("jobs")
+        if not isinstance(jobs, list):
+            raise ValueError("GitHub Actions job results are unsupported")
+        matching_jobs = [
+            job for job in jobs
+            if isinstance(job, dict)
+            and job.get("name") == CI_JOB_NAME
+            and job.get("run_attempt") == run_attempt
+        ]
+        if (
+            len(matching_jobs) != 1
+            or matching_jobs[0].get("status") != "completed"
+            or matching_jobs[0].get("conclusion") != "success"
+        ):
+            raise ValueError("required CI job did not pass for this run attempt")
+
+        artifacts = self._api(
+            f"repos/{REPOSITORY}/actions/runs/{run_id}/artifacts?per_page=100"
+        ).get("artifacts")
+        if not isinstance(artifacts, list):
+            raise ValueError("GitHub Actions artifact results are unsupported")
+        matches = [
+            artifact for artifact in artifacts
+            if isinstance(artifact, dict)
+            and artifact.get("id") == artifact_id
+            and artifact.get("name") == artifact_name
+        ]
+        if len(matches) != 1:
+            raise ValueError("run artifact is missing or ambiguous")
+        artifact = matches[0]
+        workflow_run = artifact.get("workflow_run")
+        if (
+            artifact.get("expired") is not False
+            or not isinstance(workflow_run, dict)
+            or workflow_run.get("id") != run_id
+            or workflow_run.get("head_sha") != run_head_sha
+        ):
+            raise ValueError("GitHub artifact is not bound to the exact candidate run")
+        digest = artifact.get("digest")
+        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ValueError("GitHub artifact has no supported SHA-256 digest")
+        return {
+            "repository": repository["full_name"],
+            "run_id": run_id,
+            "run_attempt": run_attempt,
+            "head_sha": candidate_sha,
+            "workflow_path": WORKFLOW_PATH,
+            "run_status": run["status"],
+            "run_conclusion": run["conclusion"],
+            "job_name": CI_JOB_NAME,
+            "job_status": matching_jobs[0]["status"],
+            "job_conclusion": matching_jobs[0]["conclusion"],
+            "artifact_id": artifact_id,
+            "artifact_name": artifact_name,
+            "artifact_digest": digest,
+        }
 
 
-def _validate_a03(item, candidate_sha, missing, reasons):
-    required = (*REQUIRED_A03_TESTS, TRACE_OVERFLOW_TEST)
-    _validate_test_evidence(
-        item,
-        schema=A03_SCHEMA,
-        scope="candidate-compact-schema-36",
-        required_tests=required,
-        label="A03 parity",
-        expected_candidate_sha=candidate_sha,
-        missing=missing,
-        reasons=reasons,
+def _read_run_archive(archive_path, expected_digest, suite, candidate_sha,
+                      run_id, run_attempt, missing, reasons):
+    try:
+        fd = os.open(
+            archive_path,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+        )
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("artifact archive is not a regular file")
+            if info.st_size > MAX_RUN_ARTIFACT_BYTES:
+                _add_reason(reasons, f"{suite} artifact archive exceeds the size limit")
+                return None
+            archive_bytes = stream.read(MAX_RUN_ARTIFACT_BYTES + 1)
+        if len(archive_bytes) > MAX_RUN_ARTIFACT_BYTES:
+            _add_reason(reasons, f"{suite} artifact archive exceeds the size limit")
+            return None
+    except (OSError, ValueError):
+        _add_missing(missing, f"{suite} run-result artifact archive")
+        return None
+    if "sha256:" + hashlib.sha256(archive_bytes).hexdigest() != expected_digest:
+        _add_reason(reasons, f"{suite} artifact archive digest differs from GitHub")
+        return None
+    try:
+        with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+            entries = archive.infolist()
+            if len(entries) != 3 or {entry.filename for entry in entries} != {
+                "result.json", "stdout.log", "stderr.log"
+            }:
+                raise ValueError("artifact must contain exactly the run result and two logs")
+            contents = {}
+            total_size = 0
+            for entry in entries:
+                mode = entry.external_attr >> 16
+                file_type = stat.S_IFMT(mode)
+                if (
+                    entry.is_dir()
+                    or file_type not in (0, stat.S_IFREG)
+                    or entry.flag_bits & 0x1
+                ):
+                    raise ValueError("artifact contains a linked or unsupported file")
+                limit = (
+                    MAX_RUN_RESULT_BYTES if entry.filename == "result.json"
+                    else MAX_RUN_LOG_BYTES
+                )
+                if entry.file_size > limit:
+                    raise ValueError("artifact member exceeds the size limit")
+                total_size += entry.file_size
+                if total_size > MAX_RUN_RESULT_BYTES + 2 * MAX_RUN_LOG_BYTES:
+                    raise ValueError("artifact uncompressed size exceeds the limit")
+                contents[entry.filename] = archive.read(entry)
+    except (OSError, zipfile.BadZipFile, RuntimeError, ValueError) as error:
+        _add_reason(reasons, f"{suite} run-result artifact is unsupported: {error}")
+        return None
+
+    try:
+        result = json.loads(
+            contents["result.json"].decode("utf-8"),
+            object_pairs_hook=_unique_json_object,
+        )
+        stdout = contents["stdout.log"].decode("utf-8")
+        stderr = contents["stderr.log"].decode("utf-8")
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as error:
+        _add_reason(reasons, f"{suite} run-result artifact content is invalid: {error}")
+        return None
+    if not isinstance(result, dict):
+        _add_reason(reasons, f"{suite} run-result metadata is not an object")
+        return None
+    expected_fields = {
+        "schema", "suite", "candidate_sha", "candidate_schema_version",
+        "run_id", "run_attempt", "invocation", "exit_code",
+        "stdout_sha256", "stderr_sha256",
+    }
+    if set(result) != expected_fields:
+        _add_reason(reasons, f"{suite} run-result metadata has unsupported fields")
+    if (
+        result.get("schema") != RUN_RESULT_SCHEMA
+        or result.get("suite") != suite
+        or result.get("candidate_sha") != candidate_sha
+        or result.get("candidate_schema_version") != 36
+        or result.get("run_id") != run_id
+        or result.get("run_attempt") != run_attempt
+    ):
+        _add_reason(reasons, f"{suite} run-result metadata is not bound to this candidate and run")
+    expected_invocation = EXPECTED_INVOCATIONS[suite]
+    if result.get("invocation") != {
+        "argv": expected_invocation["argv"],
+        "environment": expected_invocation["environment"],
+    }:
+        _add_reason(reasons, f"{suite} invocation differs from the required test command")
+    if result.get("exit_code") != 0 or not _is_int(result.get("exit_code")):
+        _add_reason(reasons, f"{suite} command did not exit successfully")
+    stdout_bytes = contents["stdout.log"]
+    stderr_bytes = contents["stderr.log"]
+    if (
+        result.get("stdout_sha256") != hashlib.sha256(stdout_bytes).hexdigest()
+        or result.get("stderr_sha256") != hashlib.sha256(stderr_bytes).hexdigest()
+    ):
+        _add_reason(reasons, f"{suite} raw test logs differ from their recorded digests")
+
+    invocation_marker = "C10_INVOKE " + json.dumps(
+        {
+            "argv": expected_invocation["argv"],
+            "environment": expected_invocation["environment"],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
     )
+    run_marker = (
+        f"C10_CANDIDATE suite={suite} schema=36 sha={candidate_sha} "
+        f"run={run_id} attempt={run_attempt}"
+    )
+    lines = stdout.splitlines()
+    if lines.count(invocation_marker) != 1 or lines.count(run_marker) != 1:
+        _add_reason(reasons, f"{suite} raw log lacks the exact invocation and candidate markers")
+
+    parsed_tests = {}
+    summaries = []
+    for line in lines:
+        match = TEST_LINE.fullmatch(line)
+        if match:
+            name, outcome = match.groups()
+            if name in parsed_tests:
+                _add_reason(reasons, f"{suite} raw log repeats test result {name}")
+            parsed_tests[name] = outcome
+        summary = RESULT_LINE.match(line)
+        if summary:
+            summaries.append((summary.group(1), int(summary.group(2)), int(summary.group(3))))
+    expected_tests = EXPECTED_INVOCATIONS[suite]["tests"]
+    if set(parsed_tests) != set(expected_tests):
+        _add_reason(reasons, f"{suite} raw test names differ from the required test set")
+    if any(parsed_tests.get(test) != "ok" for test in expected_tests):
+        _add_reason(reasons, f"{suite} has a missing, failed, or ignored required test")
+    if (
+        len(summaries) != 1
+        or summaries[0] != ("ok", len(expected_tests), 0)
+    ):
+        _add_reason(reasons, f"{suite} raw Cargo summary is missing or inconsistent")
+    result["parsed_tests"] = parsed_tests
+    result["stdout"] = stdout
+    return result
+
+
+def _verify_test_artifact(item, *, suite, label, candidate_sha, artifact_root,
+                          ci_verifier, missing, reasons):
     if not isinstance(item, dict):
-        return
-    overflow = item.get("trace_overflow")
-    if not isinstance(overflow, dict):
-        _add_missing(missing, "A03 trace-overflow parity evidence")
-        return
-    v1 = overflow.get("v1")
-    compact = overflow.get("compact")
-    if not _valid_text(v1, 128) or not _valid_text(compact, 128):
-        _add_missing(missing, "A03 trace-overflow outcomes")
-        return
-    if overflow.get("passed") is not True or v1 != "partial" or compact != "partial":
+        _add_missing(missing, f"{label} run-result artifact descriptor")
+        return None
+    required_fields = {
+        "run_id", "run_attempt", "artifact_id", "artifact_name", "archive",
+    }
+    if set(item) != required_fields:
+        _add_reason(reasons, f"{label} artifact descriptor has unsupported fields")
+        return None
+    run_id = item.get("run_id")
+    run_attempt = item.get("run_attempt")
+    artifact_id = item.get("artifact_id")
+    artifact_name = item.get("artifact_name")
+    if (
+        not _is_int(run_id) or run_id <= 0
+        or not _is_int(run_attempt) or run_attempt <= 0
+        or not _is_int(artifact_id) or artifact_id <= 0
+        or artifact_name != RUN_ARTIFACT_NAMES[suite]
+    ):
+        _add_reason(reasons, f"{label} run or artifact identity is unsupported")
+        return None
+    if ci_verifier is None:
+        _add_missing(missing, f"{label} live GitHub Actions provenance")
+        return None
+    if artifact_root is None:
+        _add_missing(missing, f"{label} independently retained artifact archive")
+        return None
+    try:
+        verified = ci_verifier.verify(
+            run_id, run_attempt, artifact_id, artifact_name, candidate_sha
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        _add_reason(reasons, f"{label} GitHub artifact verification failed: {error}")
+        return None
+    if not isinstance(verified, dict):
+        _add_reason(reasons, f"{label} GitHub verifier returned unsupported provenance")
+        return None
+    expected_provenance = {
+        "repository": REPOSITORY,
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+        "head_sha": candidate_sha,
+        "workflow_path": WORKFLOW_PATH,
+        "run_status": "completed",
+        "run_conclusion": "success",
+        "job_name": CI_JOB_NAME,
+        "job_status": "completed",
+        "job_conclusion": "success",
+        "artifact_id": artifact_id,
+        "artifact_name": artifact_name,
+    }
+    if any(verified.get(key) != value for key, value in expected_provenance.items()):
+        _add_reason(reasons, f"{label} GitHub provenance is not bound to the exact successful run")
+        return None
+    digest = verified.get("artifact_digest")
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        _add_reason(reasons, f"{label} GitHub artifact digest is unsupported")
+        return None
+    archive_path = _safe_relative_path(
+        artifact_root, item.get("archive"), f"{label} artifact archive",
+        reasons,
+    )
+    if archive_path is None:
+        return None
+    try:
+        if archive_path.stat().st_size > MAX_RUN_ARTIFACT_BYTES:
+            _add_reason(reasons, f"{label} artifact archive exceeds the size limit")
+            return None
+    except OSError:
+        _add_missing(missing, f"{label} run-result artifact archive")
+        return None
+    return _read_run_archive(
+        archive_path, digest, suite, candidate_sha, run_id, run_attempt,
+        missing, reasons,
+    )
+
+
+def _validate_a03(item, candidate_sha, artifact_root, ci_verifier, missing, reasons):
+    before = (len(missing), len(reasons))
+    result = _verify_test_artifact(
+        item, suite="a03", label="A03 parity", candidate_sha=candidate_sha,
+        artifact_root=artifact_root, ci_verifier=ci_verifier,
+        missing=missing, reasons=reasons,
+    )
+    if result is None:
+        return False
+    overflow_lines = [
+        line for line in result["stdout"].splitlines()
+        if line.startswith("C10_TRACE_OVERFLOW ")
+    ]
+    if overflow_lines != [TRACE_OVERFLOW_LINE]:
         _add_reason(
             reasons,
-            "trace-overflow parity fails: V1 reports partial coverage while compact "
-            "returns an error; preserve equivalent semantics before qualification",
+            "trace-overflow parity fails: expected the raw-run outcome "
+            "V1 partial and compact partial",
         )
+    return (len(missing), len(reasons)) == before
 
 
-def _validate_a04(item, candidate_sha, missing, reasons):
-    _validate_test_evidence(
-        item,
-        schema=A04_SCHEMA,
-        scope="candidate-compact-schema-36",
-        required_tests=REQUIRED_A04_TESTS,
-        label="A04 fault",
-        expected_candidate_sha=candidate_sha,
-        missing=missing,
-        reasons=reasons,
+def _validate_a04(item, candidate_sha, artifact_root, ci_verifier, missing, reasons):
+    before = (len(missing), len(reasons))
+    result = _verify_test_artifact(
+        item, suite="a04", label="A04 fault", candidate_sha=candidate_sha,
+        artifact_root=artifact_root, ci_verifier=ci_verifier,
+        missing=missing, reasons=reasons,
     )
+    return result is not None and (len(missing), len(reasons)) == before
 
 
 def _median(values):
@@ -706,7 +1252,7 @@ def _validate_integration(item, missing, reasons):
             _add_missing(missing, f"orchestrator integration: {requirement}")
 
 
-def evaluate_evidence(evidence):
+def evaluate_evidence(evidence, *, artifact_root=None, ci_verifier=None):
     """Evaluate one evidence bundle; malformed or absent evidence never passes."""
     missing = []
     reasons = []
@@ -721,20 +1267,16 @@ def evaluate_evidence(evidence):
     if not isinstance(source_sha, str) or not HEX40.fullmatch(source_sha):
         _add_missing(missing, "candidate source SHA")
 
-    reduction, fixtures_valid = _validate_fixtures(evidence, missing, reasons)
-    a03_missing_before = len(missing)
-    a03_reasons_before = len(reasons)
-    _validate_a03(evidence.get("a03"), source_sha, missing, reasons)
-    a03_valid = (
-        len(missing) == a03_missing_before
-        and len(reasons) == a03_reasons_before
+    reduction, fixtures_valid = _validate_fixtures(
+        evidence, artifact_root, missing, reasons
     )
-    a04_missing_before = len(missing)
-    a04_reasons_before = len(reasons)
-    _validate_a04(evidence.get("a04"), source_sha, missing, reasons)
-    a04_valid = (
-        len(missing) == a04_missing_before
-        and len(reasons) == a04_reasons_before
+    a03_valid = _validate_a03(
+        evidence.get("a03"), source_sha, artifact_root, ci_verifier,
+        missing, reasons,
+    )
+    a04_valid = _validate_a04(
+        evidence.get("a04"), source_sha, artifact_root, ci_verifier,
+        missing, reasons,
     )
     performance_missing_before = len(missing)
     performance_reasons_before = len(reasons)
@@ -842,7 +1384,9 @@ def _read_evidence(path):
             raw = stream.read(MAX_EVIDENCE_BYTES + 1)
         if len(raw) > MAX_EVIDENCE_BYTES:
             raise ValueError("evidence file exceeds the size limit")
-        value = json.loads(raw.decode("utf-8"))
+        value = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_unique_json_object
+        )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError,
             RecursionError, OverflowError) as error:
         raise ValueError("evidence file is not valid bounded JSON") from error
@@ -856,11 +1400,19 @@ def main(argv=None):
         required=True,
         help="explicit JSON evidence bundle from synthetic stores and test runs",
     )
+    parser.add_argument(
+        "--artifact-root",
+        help="root directory containing fixture layouts and downloaded CI artifact ZIPs",
+    )
     parser.add_argument("--pretty", action="store_true")
     args = parser.parse_args(argv)
     try:
         evidence = _read_evidence(args.evidence)
-        report = evaluate_evidence(evidence)
+        report = evaluate_evidence(
+            evidence,
+            artifact_root=args.artifact_root,
+            ci_verifier=GitHubArtifactVerifier() if args.artifact_root else None,
+        )
     except ValueError as error:
         report = evaluate_evidence(None)
         report["reasons"].append(str(error))

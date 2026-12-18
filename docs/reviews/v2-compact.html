@@ -103,23 +103,43 @@
 
   <h2>What the gate accepts</h2>
   <p><code>scripts/storage_v2_compact_gate.py</code> consumes one explicit JSON
-    evidence bundle (<code>agenturm-storage-v2-compact-evidence/1</code>). It
-    emits a JSON report and exits with status 2 unless every qualification
-    requirement passes. It does not open Agenturm homes, create fixture
-    databases, infer absent results, or write Beads. Use disposable synthetic
-    stores and preserve input evidence with its test-run provenance.</p>
+    evidence bundle (<code>agenturm-storage-v2-compact-evidence/2</code>) and a
+    separate artifact root. It emits a JSON report and exits with status 2
+    unless every qualification requirement passes. It does not open Agenturm
+    homes, create fixture databases, infer absent results, or write Beads. Use
+    disposable synthetic stores.</p>
+  <p>For file-allocation and A03/A04 evidence, the gate does not trust
+    <code>inventory_complete</code>, <code>included_once</code>,
+    <code>passed</code>, or <code>result_present</code> flags. It rescans each
+    layout with the A05 inventory implementation, hashes every file, rejects
+    aliases and links, and compares the independent results with the manifest.
+    It profiles the actual main SQLite database and its WAL, SHM, journals, and
+    known sidecars from a read-only snapshot using the A02 profiler. Logical
+    page size/count/free-page attribution is compared with that profile; it is
+    not added to raw or filesystem-allocated bytes. Sparse-file allocation
+    remains the OS-reported allocated size.</p>
+  <p>A03/A04 evidence must identify a GitHub Actions run attempt, artifact ID,
+    and local ZIP path. The gate queries GitHub for the exact repository,
+    candidate SHA, workflow, successful CI job, artifact identity, and
+    server-side SHA-256 digest, then verifies the downloaded ZIP digest. It
+    parses archived raw logs for the exact command marker, candidate/run
+    marker, expected test names, passing Cargo summary, and trace-overflow
+    outcome. Caller-supplied commands and test booleans are not evidence. Keep
+    original ZIP bytes under the artifact root; extracted/repacked artifacts
+    do not match GitHub's server-side digest.</p>
   <ul>
     <li>All seven <strong>full A01</strong> fixtures, with matching A01 seed,
       logical digest, counts, and coverage on reference and compact stores.</li>
     <li>Identical hardware, journal mode, SQLite version, source SHA, and seed;
       retained counts equal A01 and both stores are explicitly unpruned.</li>
     <li>A complete one-time file inventory for each store. Raw and allocated
-      bytes reconcile to role totals, including main DB, WAL, SHM, journals,
-      indexes, dictionaries, auxiliary files, receipts, replay data, blocks,
-      and other files. SQLite page attribution separately covers tables,
-      indexes, receipts, retired identities, auxiliary metadata, replay, and
-      other pages. It breaks down the main DB and is not added a second time.
-      Unknown, incomplete, duplicate, or unaccounted allocation fails.</li>
+      bytes reconcile to independently hashed files and role totals, including
+      main DB, WAL, SHM, journals, indexes, auxiliary files, replay data,
+      blocks, and other files. SQLite page attribution separately covers
+      tables, indexes, receipts, retired identities, auxiliary metadata, and
+      other pages. It is logical page accounting, not physical bytes added a
+      second time. Missing sidecars, forged page counts, sparse-allocation
+      mismatches, duplicate files, and unaccounted allocation fail.</li>
     <li>At least <strong>50% reduction in both raw and filesystem-allocated
       bytes</strong> for <code>standard</code> and <code>tool-heavy</code>
       independently.</li>
@@ -133,8 +153,8 @@
   </ul>
   <p>The gate compares integer byte totals at the exact 0.50 boundary; it will
     not accept missing metadata, unequal retention, or an omitted
-    WAL/index/auxiliary/replay allocation as a storage win. Ratios in gate
-    output are computed only from the caller's validated evidence.</p>
+    WAL/index/auxiliary/replay allocation as a storage win. Ratios are computed
+    from the independently scanned artifact files.</p>
 
   <h2>Current blockers</h2>
   <p>Schema 36 is reserved by
@@ -164,18 +184,30 @@
     Until then its output is not C10 compact performance evidence. The
     interaction cap is the existing 2,000 ms roster-page assertion in
     <code>session_catalog/tests.rs</code>, not a new product latency claim.</p>
+  <p>There is not yet a C10 CI producer that publishes the versioned A03/A04
+    run-result ZIPs required by the gate. Current CI does not upload those test
+    logs as digest-bound artifacts. Until that producer exists, real A03/A04
+    qualification evidence is unsupported and the gate remains blocked;
+    synthetic ZIPs and injected test verifiers only exercise the gate.</p>
 
   <h2>Validation</h2>
-  <p>Named controls use in-memory synthetic evidence only:</p>
+  <p>Named controls use disposable synthetic SQLite/WAL layouts and synthetic
+    digest-bound CI artifacts only:</p>
   <pre>python3 -m unittest discover -s scripts -p "test_v2_c10_*.py" -v
 python3 -m unittest discover -s scripts -p "test_benchmark_macos_cockpit.py" -v
-python3 -m py_compile scripts/storage_v2_compact_gate.py scripts/test_v2_c10_gate.py
+python3 -m py_compile scripts/storage_v2_compact_gate.py scripts/test_v2_c10_gate.py scripts/test_v2_c10_docs.py
 git diff --check</pre>
-  <p>Run the gate only with a real, explicit evidence bundle:</p>
-  <pre>python3 scripts/storage_v2_compact_gate.py --evidence /path/to/synthetic-c10-evidence.json --pretty</pre>
-  <p class="muted">No evidence bundle is included in this change. Passing
-    synthetic unit controls verifies gate logic only; they are not candidate
-    measurements and do not qualify the store.</p>
+  <p>Run the gate with an explicit bundle and the directory containing its
+    fixture layouts and downloaded GitHub artifact ZIPs. GitHub run and artifact
+    metadata are checked using <code>gh</code> authentication:</p>
+  <pre>python3 scripts/storage_v2_compact_gate.py \
+  --evidence /path/to/c10-evidence.json \
+  --artifact-root /path/to/c10-artifacts \
+  --pretty</pre>
+  <p class="muted">No candidate evidence bundle or C10 CI artifact producer is
+    included in this change. Passing synthetic unit controls verify the scan,
+    provenance, digest, command, and test-result checks only; they are not
+    candidate measurements and do not qualify the store.</p>
 </main>
 </body>
 </html>
