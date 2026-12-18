@@ -1,16 +1,57 @@
 //! Atomic compact observation admission for the opt-in Storage V2 candidate.
 //!
-//! This module is self-contained over `rusqlite`, `agenturm_kernel` and the
-//! public V2 identity, receipt and kind contracts. It is intentionally not
-//! wired into production admission dispatch or automatic V2 enablement: the
-//! orchestrator owns registration, schema-36 composition and dispatch.
+//! # Candidate-only status and integration obligations
 //!
-//! One caller-owned Immediate writer transaction performs all validation,
-//! identity interning (`v2_identity`), receipt/history batch allocation
-//! (`v2_receipts`), compact observation writes, projections, private content
-//! receipt proofs, retired checkpoint metadata, source cursor updates and
-//! snapshot watermark checks. Any validation, conflict, retention or injected
-//! failure rolls back the complete transaction.
+//! This module is a crate-private candidate implementation. It is intentionally
+//! not wired into `Store::open`, `Store::commit_batch`, schema-36 candidate
+//! validation, production admission dispatch or automatic V2 enablement.
+//! `Store` dispatch must retain its writer-lease and private-storage checks
+//! before calling these crate-private functions, and no dual write to another
+//! engine is permitted. External callers cannot reach these raw `Connection`
+//! APIs because both the module and every entry point are crate-private.
+//!
+//! One Immediate writer transaction performs all validation, identity
+//! interning (`v2_identity`), receipt/history batch allocation and digest
+//! checks (`v2_receipts`), typed kind/state encoding (`v2_kind`), compact
+//! observation writes, affected projections, private content receipt proofs,
+//! retired checkpoint metadata, source cursor updates and snapshot watermark
+//! checks. Any validation, conflict, retention or injected failure rolls back
+//! the complete transaction.
+//!
+//! # Schema composition and C01/C03 integration
+//!
+//! `create_schema` composes the shared C02 `v2_identity::create_schema` and C03
+//! `v2_receipts::install_schema` fragments inside one transaction, removes the
+//! C03 wide `agenturm_observations` placeholder table it creates, and installs
+//! the C05 compact observation, identity-key and projection/state tables with
+//! the C02 identity dictionaries and C03 receipt/history/retired tables.
+//! C04 has no separate schema fragment: `v2_kind` supplies the stable versioned
+//! integer codes stored in `kind_code`/`state_code`; the compact observation
+//! schema CHECK hardcodes stable lifecycle kind code 9
+//! (`v2_kind::KIND_CODE_LIFECYCLE`, `OBSERVATION_CODE_VERSION == 1`).
+//! `validate_schema` validates the C02 dictionaries, the exact C03 receipt,
+//! history and retired table SQL contracts, and the exact SQL of every compact
+//! observation/projection/state table and index.
+//!
+//! C01 schema-36 currently copies the baseline schema-35 wide layout. The
+//! orchestrator must replace schema-36 candidate shape creation/validation
+//! with this compact composition and update schema-36 shape expectations before
+//! enabling it; do not leave C03's wide `agenturm_observations` layout
+//! installed. C03 `v2_receipts::observation_reference` and
+//! `v2_receipts::observation_digest` still query the legacy wide
+//! `source_id`/`session_id` observation columns and are not compatible with
+//! the compact observation table; C05 exposes
+//! `compact_observation_reference`/`compact_observation_digest` for compact
+//! rows, and the orchestrator/C06 must update C03 helpers or route callers.
+//!
+//! # Candidate limitations
+//!
+//! This path implements standard observation batch admission only. Push-export
+//! cursor-retention semantics (`commit_push_export`), telemetry span/log private
+//! payload bindings, content grants and retention pruning maintenance remain
+//! unported candidate prerequisites. Bounded snapshot reads here use the
+//! explicit compact read boundary; C07 owns the full production newest-page
+//! cursor reader migration.
 
 #![allow(dead_code)]
 
@@ -26,8 +67,8 @@ use super::{
 };
 use agenturm_kernel::{
     ExtensionId, Observation as KernelObservation,
-    ObservationIdentity as KernelObservationIdentity, ObservationScope as KernelObservationScope,
-    ReadIncarnation, ReadSnapshot,
+    ObservationIdentity as KernelObservationIdentity, ObservationPosition,
+    ObservationScope as KernelObservationScope, ReadIncarnation, ReadSnapshot,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::BTreeMap;
@@ -35,40 +76,37 @@ use std::fmt::{self, Display, Formatter};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum byte length of an external request identifier, matching the store.
-pub const MAX_REQUEST_ID_BYTES: usize = 128;
+pub(crate) const MAX_REQUEST_ID_BYTES: usize = 128;
+const MAX_EVENT_ID_BYTES: usize = 256;
 const MAX_DURABLE_SNAPSHOT_OBSERVATIONS: usize = agenturm_kernel::MAX_DURABLE_SNAPSHOT_OBSERVATIONS;
 const REQUEST_INDEX_PAGE_ROWS: usize = 4096;
 const CONTENT_PROOF_MAX_FIELDS: usize = 6;
 
-/// Compact observation, identity-key, receipt-reference and projection schema
-/// proposed for the opt-in V2 candidate fixture.
-///
-/// The receipt/history/retired observation definitions stay identical to the
-/// C03 schema fragment; the observation table adds C02 source/session keys and
-/// C04 stable kind/state codes while retaining external event ID and revision.
-pub const SCHEMA_FRAGMENT: &str = r#"
-CREATE TABLE agenturm_store_meta (
+macro_rules! define_schema_objects {
+    ($(($kind:literal, $name:literal, $sql:literal)),+ $(,)?) => {
+        pub(crate) const SCHEMA_FRAGMENT: &str = concat!($($sql, ";\n\n",)+);
+        const SCHEMA_OBJECTS: &[(&str, &str, &str)] = &[$(($kind, $name, $sql)),+];
+    };
+}
+
+// C05-owned compact observation, projection and state schema fragment.
+// C02 dictionaries and the C03 receipt/history/retired tables are installed
+// from their authoritative shared modules before this fragment; C03's wide
+// observation table is removed in the same schema transaction and replaced
+// by this compact observation table.
+define_schema_objects!(
+    (
+        "table",
+        "agenturm_store_meta",
+        r#"CREATE TABLE agenturm_store_meta (
     key TEXT PRIMARY KEY NOT NULL,
     value TEXT NOT NULL
-);
-
-CREATE TABLE agenturm_ingest_receipts (
-    request_id TEXT PRIMARY KEY NOT NULL,
-    source_id TEXT NOT NULL,
-    batch_digest BLOB NOT NULL
-        CHECK (typeof(batch_digest) = 'blob' AND length(batch_digest) = 32),
-    event_count INTEGER NOT NULL CHECK (event_count >= 0)
-);
-
-CREATE TABLE agenturm_history_batches (
-    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-    request_id TEXT NOT NULL UNIQUE,
-    admitted_at_unix_ns INTEGER NOT NULL DEFAULT 0
-        CHECK (admitted_at_unix_ns >= 0),
-    FOREIGN KEY (request_id) REFERENCES agenturm_ingest_receipts(request_id)
-);
-
-CREATE TABLE agenturm_observations (
+)"#
+    ),
+    (
+        "table",
+        "agenturm_observations",
+        r#"CREATE TABLE agenturm_observations (
     source_key INTEGER NOT NULL
         REFERENCES agenturm_v2_source_keys(source_key),
     event_id TEXT NOT NULL,
@@ -94,50 +132,62 @@ CREATE TABLE agenturm_observations (
     PRIMARY KEY (source_key, event_id, revision),
     FOREIGN KEY (history_sequence) REFERENCES agenturm_history_batches(sequence)
         DEFERRABLE INITIALLY DEFERRED
-);
-
-CREATE INDEX agenturm_observations_by_session
-    ON agenturm_observations (session_key, observed_at_unix_ns, event_id, revision);
-
-CREATE TABLE agenturm_retired_observations (
-    source_id TEXT NOT NULL,
-    event_id TEXT NOT NULL,
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    event_digest BLOB NOT NULL
-        CHECK (typeof(event_digest) = 'blob' AND length(event_digest) = 32),
-    PRIMARY KEY (source_id, event_id, revision)
-);
-
-CREATE TABLE agenturm_source_state (
+)"#
+    ),
+    (
+        "index",
+        "agenturm_observations_by_session",
+        r#"CREATE INDEX agenturm_observations_by_session
+    ON agenturm_observations (session_key, observed_at_unix_ns, event_id, revision)"#
+    ),
+    (
+        "table",
+        "agenturm_source_state",
+        r#"CREATE TABLE agenturm_source_state (
     source_id TEXT PRIMARY KEY NOT NULL,
     cursor TEXT NOT NULL
-);
-
-CREATE TABLE agenturm_retention_state (
+)"#
+    ),
+    (
+        "table",
+        "agenturm_retention_state",
+        r#"CREATE TABLE agenturm_retention_state (
     singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
     cutoff_unix_ns INTEGER NOT NULL CHECK (cutoff_unix_ns >= 0),
     snapshot_offset INTEGER NOT NULL CHECK (snapshot_offset >= 0),
     minimum_snapshot_id INTEGER NOT NULL CHECK (minimum_snapshot_id >= snapshot_offset)
-);
-
-CREATE TABLE agenturm_content_cursor_proofs (
+)"#
+    ),
+    (
+        "table",
+        "agenturm_content_cursor_proofs",
+        r#"CREATE TABLE agenturm_content_cursor_proofs (
     request_id TEXT PRIMARY KEY NOT NULL REFERENCES agenturm_ingest_receipts(request_id),
     cursor TEXT NOT NULL
-);
-
-CREATE TABLE agenturm_session_summaries (
+)"#
+    ),
+    (
+        "table",
+        "agenturm_session_summaries",
+        r#"CREATE TABLE agenturm_session_summaries (
     source_id TEXT NOT NULL,
     session_id TEXT NOT NULL,
     last_activity_unix_ns INTEGER NOT NULL,
     observation_count INTEGER NOT NULL CHECK (observation_count > 0),
     latest_sequence INTEGER NOT NULL,
     PRIMARY KEY (source_id, session_id)
-);
-
-CREATE INDEX agenturm_session_summaries_by_activity
-    ON agenturm_session_summaries (last_activity_unix_ns DESC, source_id DESC, session_id DESC);
-
-CREATE TABLE agenturm_request_index (
+)"#
+    ),
+    (
+        "index",
+        "agenturm_session_summaries_by_activity",
+        r#"CREATE INDEX agenturm_session_summaries_by_activity
+    ON agenturm_session_summaries (last_activity_unix_ns DESC, source_id DESC, session_id DESC)"#
+    ),
+    (
+        "table",
+        "agenturm_request_index",
+        r#"CREATE TABLE agenturm_request_index (
     source_id TEXT NOT NULL,
     session_id TEXT NOT NULL,
     event_id TEXT NOT NULL,
@@ -151,30 +201,81 @@ CREATE TABLE agenturm_request_index (
     valid_from INTEGER NOT NULL CHECK (valid_from >= 0),
     valid_until INTEGER CHECK (valid_until > valid_from),
     PRIMARY KEY (source_id, session_id, event_id, valid_from)
-);
-
-CREATE UNIQUE INDEX agenturm_request_index_active
-    ON agenturm_request_index (source_id, session_id, event_id) WHERE valid_until IS NULL;
-
-CREATE INDEX agenturm_request_index_closed
-    ON agenturm_request_index (valid_until) WHERE valid_until IS NOT NULL;
-
-CREATE INDEX agenturm_request_index_by_age
+)"#
+    ),
+    (
+        "index",
+        "agenturm_request_index_active",
+        r#"CREATE UNIQUE INDEX agenturm_request_index_active
+    ON agenturm_request_index (source_id, session_id, event_id) WHERE valid_until IS NULL"#
+    ),
+    (
+        "index",
+        "agenturm_request_index_closed",
+        r#"CREATE INDEX agenturm_request_index_closed
+    ON agenturm_request_index (valid_until) WHERE valid_until IS NOT NULL"#
+    ),
+    (
+        "index",
+        "agenturm_request_index_by_age",
+        r#"CREATE INDEX agenturm_request_index_by_age
     ON agenturm_request_index ((observed_at_unix_ns=0), observed_at_unix_ns,
-                               source_id, session_id, event_id, revision);
-
-CREATE TABLE agenturm_request_index_state (
+                               source_id, session_id, event_id, revision)"#
+    ),
+    (
+        "table",
+        "agenturm_request_index_state",
+        r#"CREATE TABLE agenturm_request_index_state (
     singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
     ready INTEGER NOT NULL CHECK (ready IN (0, 1)),
     ready_from INTEGER NOT NULL CHECK (ready_from >= 0),
     legacy_watermark INTEGER NOT NULL CHECK (legacy_watermark >= 0),
     position TEXT,
     end_position TEXT
+)"#
+    ),
 );
-"#;
+
+/// Exact C03 receipt/history/retired table contracts composed by this module.
+const C03_RECEIPT_SCHEMA_OBJECTS: &[(&str, &str, &str)] = &[
+    (
+        "table",
+        "agenturm_ingest_receipts",
+        r#"CREATE TABLE agenturm_ingest_receipts (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    source_id TEXT NOT NULL,
+    batch_digest BLOB NOT NULL
+        CHECK (typeof(batch_digest) = 'blob' AND length(batch_digest) = 32),
+    event_count INTEGER NOT NULL CHECK (event_count >= 0)
+)"#,
+    ),
+    (
+        "table",
+        "agenturm_history_batches",
+        r#"CREATE TABLE agenturm_history_batches (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id TEXT NOT NULL UNIQUE,
+    admitted_at_unix_ns INTEGER NOT NULL DEFAULT 0
+        CHECK (admitted_at_unix_ns >= 0),
+    FOREIGN KEY (request_id) REFERENCES agenturm_ingest_receipts(request_id)
+)"#,
+    ),
+    (
+        "table",
+        "agenturm_retired_observations",
+        r#"CREATE TABLE agenturm_retired_observations (
+    source_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    event_digest BLOB NOT NULL
+        CHECK (typeof(event_digest) = 'blob' AND length(event_digest) = 32),
+    PRIMARY KEY (source_id, event_id, revision)
+)"#,
+    ),
+];
 
 #[derive(Debug)]
-pub enum AdmissionError {
+pub(crate) enum AdmissionError {
     Invalid(&'static str),
     RequestConflict,
     StaleCursor,
@@ -322,101 +423,52 @@ fn validate_identifier(
     Ok(())
 }
 
-/// Creates the compact candidate fixture schema: C02 identity dictionaries,
-/// C03-compatible receipts/history/retired observations, compact observations
-/// and the affected projection/state tables.
-pub fn create_schema(connection: &Connection) -> Result<(), AdmissionError> {
+/// Creates the compact candidate schema atomically: C02 identity dictionaries,
+/// shared C03 receipt/history/retired tables, then C05 compact observations and
+/// projection/state tables in one write transaction.
+pub(crate) fn create_schema(connection: &Connection) -> Result<(), AdmissionError> {
     connection.execute_batch("PRAGMA foreign_keys = ON;")?;
-    v2_identity::create_schema(connection).map_err(map_identity)?;
-    connection.execute_batch(SCHEMA_FRAGMENT)?;
-    connection.execute(
+    let transaction = connection.unchecked_transaction()?;
+    v2_identity::create_schema(&transaction).map_err(map_identity)?;
+    v2_receipts::install_schema(&transaction)?;
+    // C03's fragment includes its wide observation placeholder; the compact
+    // observation table below replaces it inside this same atomic transaction.
+    transaction.execute_batch("DROP TABLE agenturm_observations;")?;
+    transaction.execute_batch(SCHEMA_FRAGMENT)?;
+    transaction.execute(
         "INSERT INTO agenturm_retention_state
             (singleton, cutoff_unix_ns, snapshot_offset, minimum_snapshot_id)
          VALUES (1, 0, 0, 0)",
         [],
     )?;
-    connection.execute(
+    transaction.execute(
         "INSERT INTO agenturm_request_index_state
             (singleton, ready, ready_from, legacy_watermark, position, end_position)
          VALUES (1, 1, 0, 0, NULL, NULL)",
         [],
     )?;
+    transaction.commit()?;
     Ok(())
 }
 
-/// Validates the compact schema objects and required initialization rows.
-pub fn validate_schema(connection: &Connection) -> Result<(), AdmissionError> {
+/// Validates exact C02/C03/C04 contracts, compact schema SQL definitions and
+/// required initialization rows. Any altered column, type, nullability,
+/// default, check, foreign key or index definition is rejected.
+pub(crate) fn validate_schema(connection: &Connection) -> Result<(), AdmissionError> {
     v2_identity::validate_schema(connection).map_err(map_identity)?;
-    for table in [
-        "agenturm_store_meta",
-        "agenturm_ingest_receipts",
-        "agenturm_history_batches",
-        "agenturm_observations",
-        "agenturm_retired_observations",
-        "agenturm_source_state",
-        "agenturm_retention_state",
-        "agenturm_content_cursor_proofs",
-        "agenturm_session_summaries",
-        "agenturm_request_index",
-        "agenturm_request_index_state",
-    ] {
-        let exists: bool = connection.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1
-             )",
-            [table],
-            |row| row.get(0),
-        )?;
-        if !exists {
+    for (kind, name, expected) in SCHEMA_OBJECTS.iter().chain(C03_RECEIPT_SCHEMA_OBJECTS) {
+        let sql: Option<String> = connection
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type = ?1 AND name = ?2",
+                params![kind, name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if sql.as_deref() != Some(*expected) {
             return Err(AdmissionError::CorruptState(
-                "compact admission schema is incomplete",
+                "compact admission schema definition is invalid",
             ));
         }
-    }
-    for index in [
-        "agenturm_observations_by_session",
-        "agenturm_session_summaries_by_activity",
-        "agenturm_request_index_active",
-        "agenturm_request_index_closed",
-        "agenturm_request_index_by_age",
-    ] {
-        let exists: bool = connection.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1
-             )",
-            [index],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            return Err(AdmissionError::CorruptState(
-                "compact admission schema is incomplete",
-            ));
-        }
-    }
-    let mut statement = connection.prepare("PRAGMA table_info(agenturm_observations)")?;
-    let columns = statement
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let expected = [
-        "source_key",
-        "event_id",
-        "revision",
-        "history_sequence",
-        "event_digest",
-        "scope",
-        "session_key",
-        "worker_id",
-        "turn_id",
-        "operation_id",
-        "observed_at_unix_ns",
-        "kind_json",
-        "kind_code",
-        "state_code",
-    ];
-    if columns != expected {
-        return Err(AdmissionError::CorruptState(
-            "compact observation schema is invalid",
-        ));
     }
     let retention_rows: i64 = connection.query_row(
         "SELECT COUNT(*) FROM agenturm_retention_state WHERE singleton = 1",
@@ -505,7 +557,7 @@ fn snapshot_id(receipt_sequence: i64, offset: i64) -> Result<i64, AdmissionError
 
 /// Allocates one explicit history batch sequence past the global snapshot
 /// watermark domain, validating the retention offset for overflow.
-pub fn allocate_history_sequence(
+pub(crate) fn allocate_history_sequence(
     connection: &Connection,
 ) -> Result<HistorySequence, AdmissionError> {
     let next = receipt_head(connection)?
@@ -562,10 +614,19 @@ fn read_incarnation(connection: &Connection) -> Result<Option<ReadIncarnation>, 
         .transpose()
 }
 
-/// Resolves a requested or current snapshot exactly like the baseline receipt
-/// watermark plus retention offset, failing closed on expired/replaced/future
-/// tokens.
-pub fn resolve_compact_snapshot(
+fn with_read_fence<T>(
+    connection: &Connection,
+    read: impl FnOnce(&Connection) -> Result<T, AdmissionError>,
+) -> Result<T, AdmissionError> {
+    if connection.is_autocommit() {
+        let transaction = connection.unchecked_transaction()?;
+        read(&transaction)
+    } else {
+        read(connection)
+    }
+}
+
+fn resolve_compact_snapshot_in(
     connection: &Connection,
     requested: Option<ReadSnapshot>,
 ) -> Result<(ReadSnapshot, i64), AdmissionError> {
@@ -594,6 +655,18 @@ pub fn resolve_compact_snapshot(
     }
     let watermark = selected - state.snapshot_offset;
     Ok((ReadSnapshot::new(selected as u64, incarnation), watermark))
+}
+
+/// Resolves a requested or current snapshot exactly like the baseline receipt
+/// watermark plus retention offset, failing closed on expired/replaced/future
+/// tokens. Resolution runs inside one read fence.
+pub(crate) fn resolve_compact_snapshot(
+    connection: &Connection,
+    requested: Option<ReadSnapshot>,
+) -> Result<(ReadSnapshot, i64), AdmissionError> {
+    with_read_fence(connection, |connection| {
+        resolve_compact_snapshot_in(connection, requested)
+    })
 }
 
 fn prior_event_digest(
@@ -842,25 +915,52 @@ fn read_request_index_observations(
         .map_err(|_| AdmissionError::CorruptState("stored source ID is invalid"))?;
     let page_limit = i64::try_from(REQUEST_INDEX_PAGE_ROWS)
         .map_err(|_| AdmissionError::Invalid("request index page limit is invalid"))?;
+    let transition_kinds = [
+        v2_kind::KIND_CODE_LIFECYCLE,
+        v2_kind::KIND_CODE_NATIVE_REQUEST,
+        v2_kind::KIND_CODE_PERMISSION_DECISION,
+    ];
+    let select_columns = "SELECT o.event_id, o.revision, o.worker_id, o.turn_id,
+                o.operation_id, o.observed_at_unix_ns, o.kind_json,
+                o.kind_code, o.state_code
+         FROM agenturm_observations AS o
+         WHERE o.source_key = ?1 AND o.session_key = ?2
+           AND o.history_sequence <= ?3 AND o.scope = 'session'
+           AND o.kind_code IN (?4, ?5, ?6)
+           AND NOT EXISTS (
+               SELECT 1 FROM agenturm_observations AS correction
+               WHERE correction.source_key = o.source_key
+                 AND correction.event_id = o.event_id
+                 AND correction.revision > o.revision
+                 AND correction.history_sequence <= ?3
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM agenturm_retired_observations AS retired
+               WHERE retired.source_id = ?7
+                 AND retired.event_id = o.event_id
+                 AND retired.revision > o.revision
+           )";
     let mut observations = Vec::new();
     let mut before: Option<(i64, String, i64)> = None;
     loop {
         let mut raw_rows: Vec<RawIndexRow> = Vec::new();
         if let Some((before_time, before_event, before_revision)) = before.take() {
-            let mut statement = connection.prepare(
-                "SELECT event_id, revision, worker_id, turn_id, operation_id,
-                        observed_at_unix_ns, kind_json, kind_code, state_code
-                 FROM agenturm_observations
-                 WHERE source_key = ?1 AND session_key = ?2 AND history_sequence <= ?3
-                   AND (observed_at_unix_ns, event_id, revision) < (?4, ?5, ?6)
-                 ORDER BY observed_at_unix_ns DESC, event_id DESC, revision DESC
-                 LIMIT ?7",
-            )?;
+            let sql = format!(
+                "{select_columns}
+                 AND (o.observed_at_unix_ns, o.event_id, o.revision) < (?8, ?9, ?10)
+                 ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
+                 LIMIT ?11"
+            );
+            let mut statement = connection.prepare(&sql)?;
             let rows = statement.query_map(
                 params![
                     source_key.sql_value(),
                     session_key,
                     sequence,
+                    transition_kinds[0],
+                    transition_kinds[1],
+                    transition_kinds[2],
+                    source_id,
                     before_time,
                     before_event,
                     before_revision,
@@ -884,16 +984,23 @@ fn read_request_index_observations(
                 raw_rows.push(row?);
             }
         } else {
-            let mut statement = connection.prepare(
-                "SELECT event_id, revision, worker_id, turn_id, operation_id,
-                        observed_at_unix_ns, kind_json, kind_code, state_code
-                 FROM agenturm_observations
-                 WHERE source_key = ?1 AND session_key = ?2 AND history_sequence <= ?3
-                 ORDER BY observed_at_unix_ns DESC, event_id DESC, revision DESC
-                 LIMIT ?4",
-            )?;
+            let sql = format!(
+                "{select_columns}
+                 ORDER BY o.observed_at_unix_ns DESC, o.event_id DESC, o.revision DESC
+                 LIMIT ?8"
+            );
+            let mut statement = connection.prepare(&sql)?;
             let rows = statement.query_map(
-                params![source_key.sql_value(), session_key, sequence, page_limit],
+                params![
+                    source_key.sql_value(),
+                    session_key,
+                    sequence,
+                    transition_kinds[0],
+                    transition_kinds[1],
+                    transition_kinds[2],
+                    source_id,
+                    page_limit
+                ],
                 |row| {
                     Ok((
                         row.get(0)?,
@@ -929,7 +1036,7 @@ fn read_request_index_observations(
             let kind = v2_kind::decode_kind_fields(kind_code, state_code, &kind_json)?;
             let revision = u32::try_from(revision)
                 .map_err(|_| AdmissionError::CorruptState("stored revision is invalid"))?;
-            let observed_at = u64::try_from(observed_at)
+            let observed_at_u64 = u64::try_from(observed_at)
                 .map_err(|_| AdmissionError::CorruptState("stored timestamp is invalid"))?;
             observations.push(KernelObservation {
                 harness_id: harness_id.clone(),
@@ -942,15 +1049,10 @@ fn read_request_index_observations(
                     turn_id,
                     operation_id,
                 },
-                observed_at_unix_ns: observed_at,
+                observed_at_unix_ns: observed_at_u64,
                 kind,
             });
-            last_key = Some((
-                i64::try_from(observed_at)
-                    .map_err(|_| AdmissionError::Invalid("timestamp exceeds SQLite INTEGER"))?,
-                event_id,
-                i64::from(revision),
-            ));
+            last_key = Some((observed_at, event_id, i64::from(revision)));
         }
         if row_count < REQUEST_INDEX_PAGE_ROWS {
             break;
@@ -1080,7 +1182,7 @@ struct PreparedObservation<'a> {
 /// Atomically admits one validated observation batch inside a caller-owned
 /// Immediate write transaction. On any error the caller must roll back (or
 /// drop) the transaction; the top-level `admit_compact_batch` does so.
-pub fn admit_compact_batch_in(
+pub(crate) fn admit_compact_batch_in(
     transaction: &Transaction<'_>,
     batch: &ObservationBatch,
 ) -> Result<AdmissionOutcome, AdmissionError> {
@@ -1334,29 +1436,82 @@ pub fn admit_compact_batch_in(
     Ok(AdmissionOutcome::Committed { sequence, inserted })
 }
 
+#[cfg(test)]
+pub(crate) mod test_faults {
+    use super::AdmissionError;
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub(crate) enum FaultAction {
+        #[default]
+        None,
+        Fail,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct FaultPlan {
+        before: FaultAction,
+        after: FaultAction,
+    }
+
+    thread_local! {
+        static FAULT_PLAN: RefCell<FaultPlan> = RefCell::new(FaultPlan::default());
+    }
+
+    pub(crate) struct FaultGuard;
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            FAULT_PLAN.with(|plan| *plan.borrow_mut() = FaultPlan::default());
+        }
+    }
+
+    pub(crate) fn with_faults(before: FaultAction, after: FaultAction) -> FaultGuard {
+        FAULT_PLAN.with(|plan| {
+            *plan.borrow_mut() = FaultPlan { before, after };
+        });
+        FaultGuard
+    }
+
+    pub(super) fn before_commit() -> Result<(), AdmissionError> {
+        match FAULT_PLAN.with(|plan| plan.borrow().before) {
+            FaultAction::None => Ok(()),
+            FaultAction::Fail => Err(AdmissionError::InjectedFailure),
+        }
+    }
+
+    pub(super) fn after_commit() -> Result<(), AdmissionError> {
+        match FAULT_PLAN.with(|plan| plan.borrow().after) {
+            FaultAction::None => Ok(()),
+            FaultAction::Fail => Err(AdmissionError::InjectedFailure),
+        }
+    }
+}
+
 /// Atomically admits one compact batch in an Immediate writer transaction.
-pub fn admit_compact_batch(
+///
+/// Under unit-test builds this also calls the existing A04 pre/post-commit
+/// barrier hooks in `v2_fault_tests`, so compact admission participates in the
+/// shared fault harness contract.
+pub(crate) fn admit_compact_batch(
     connection: &mut Connection,
     batch: &ObservationBatch,
 ) -> Result<AdmissionOutcome, AdmissionError> {
-    admit_compact_batch_with_hooks(connection, batch, |_| Ok(()), |_| Ok(()))
-}
-
-pub(crate) fn admit_compact_batch_with_hooks<B, A>(
-    connection: &mut Connection,
-    batch: &ObservationBatch,
-    before_commit: B,
-    after_commit: A,
-) -> Result<AdmissionOutcome, AdmissionError>
-where
-    B: FnOnce(&Connection) -> Result<(), AdmissionError>,
-    A: FnOnce(&Connection) -> Result<(), AdmissionError>,
-{
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let outcome = admit_compact_batch_in(&transaction, batch)?;
-    before_commit(&transaction)?;
+    #[cfg(test)]
+    {
+        test_faults::before_commit()?;
+        crate::v2_fault_tests::v2_a04_before_commit()
+            .map_err(|_| AdmissionError::InjectedFailure)?;
+    }
     transaction.commit()?;
-    after_commit(connection)?;
+    #[cfg(test)]
+    {
+        crate::v2_fault_tests::v2_a04_after_commit()
+            .map_err(|_| AdmissionError::InjectedFailure)?;
+        test_faults::after_commit()?;
+    }
     Ok(outcome)
 }
 
@@ -1377,99 +1532,183 @@ struct RawCompactObservation {
     state_code: Option<i64>,
 }
 
-/// Bounded reverse-mapped read boundary mirroring the store's external
-/// chronological observation order. External source/session strings and absent
-/// session/worker semantics come only from the identity dictionaries.
-pub fn read_observations_at_snapshot(
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CompactObservationPage {
+    pub(crate) observations: Vec<(String, StoredObservation)>,
+    pub(crate) has_more: bool,
+    pub(crate) snapshot_id: ReadSnapshot,
+}
+
+/// Bounded V1-style newest observation page at a fenced compact snapshot.
+///
+/// `before` is the exclusive keyset cursor from a prior page and must carry the
+/// same requested snapshot token. Resolution, watermark/turnover checks and the
+/// result SELECT run in one read transaction, so concurrent commits or
+/// retention changes cannot desynchronize the snapshot token from its rows.
+/// External source/session strings and absence semantics are reverse-mapped
+/// from the identity dictionaries.
+pub(crate) fn query_compact_observations_at_snapshot(
     connection: &Connection,
     snapshot: Option<ReadSnapshot>,
+    before: Option<&ObservationPosition>,
     limit: usize,
-) -> Result<(ReadSnapshot, Vec<(String, StoredObservation)>), AdmissionError> {
+) -> Result<CompactObservationPage, AdmissionError> {
     if limit == 0 || limit > MAX_DURABLE_SNAPSHOT_OBSERVATIONS {
         return Err(AdmissionError::Invalid("observation page limit is invalid"));
     }
-    let (resolved, watermark) = resolve_compact_snapshot(connection, snapshot)?;
-    let limit = i64::try_from(limit)
-        .map_err(|_| AdmissionError::Invalid("observation page limit is invalid"))?;
-    let mut statement = connection.prepare(
-        "SELECT o.source_key, o.session_key, s.source_id, ss.session_id,
-                o.event_id, o.revision, o.scope, o.worker_id, o.turn_id,
-                o.operation_id, o.observed_at_unix_ns, o.kind_json,
-                o.kind_code, o.state_code
-         FROM agenturm_observations AS o
-         JOIN agenturm_history_batches AS h ON h.sequence = o.history_sequence
-         JOIN agenturm_v2_source_keys AS s ON s.source_key = o.source_key
-         LEFT JOIN agenturm_v2_session_keys AS ss
-           ON ss.session_key = o.session_key AND ss.source_key = o.source_key
-         WHERE h.sequence <= ?1
-         ORDER BY o.observed_at_unix_ns ASC, s.source_id ASC,
-                  o.event_id ASC, o.revision ASC
-         LIMIT ?2",
-    )?;
-    let raw = statement
-        .query_map(params![watermark, limit], |row| {
-            Ok(RawCompactObservation {
-                source_key: row.get(0)?,
-                session_key: row.get(1)?,
-                source_bytes: row.get(2)?,
-                session_bytes: row.get(3)?,
-                event_id: row.get(4)?,
-                revision: row.get(5)?,
-                scope: row.get(6)?,
-                worker_id: row.get(7)?,
-                turn_id: row.get(8)?,
-                operation_id: row.get(9)?,
-                observed_at: row.get(10)?,
-                kind_json: row.get(11)?,
-                kind_code: row.get(12)?,
-                state_code: row.get(13)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut rows = Vec::with_capacity(raw.len());
-    for row in raw {
-        let (source_key, source_id) =
-            decode_source_identity(connection, row.source_key, row.source_bytes)?;
-        let session_id =
-            decode_session_identity(connection, source_key, row.session_key, row.session_bytes)?;
-        let scope = match row.scope.as_str() {
-            "source" => StoredScope::Source,
-            "session" => StoredScope::Session,
-            _ => return Err(AdmissionError::CorruptState("unknown observation scope")),
-        };
-        if (scope == StoredScope::Session) != session_id.is_some() {
-            return Err(AdmissionError::CorruptState(
-                "stored observation scope does not match session identity",
+    if let Some(before) = before {
+        validate_identifier(
+            &before.harness_id,
+            v2_identity::SOURCE_ID_MAX_BYTES,
+            "harness ID",
+        )?;
+        ExtensionId::parse(before.harness_id.clone())
+            .map_err(|_| AdmissionError::Invalid("harness ID"))?;
+        validate_identifier(&before.event_id, MAX_EVENT_ID_BYTES, "event ID")?;
+        if before.observed_at_unix_ns > i64::MAX as u64 {
+            return Err(AdmissionError::Invalid(
+                "query timestamp exceeds SQLite INTEGER",
             ));
         }
-        let revision = u32::try_from(row.revision)
-            .map_err(|_| AdmissionError::CorruptState("stored revision is invalid"))?;
-        let observed_at = u64::try_from(row.observed_at)
-            .map_err(|_| AdmissionError::CorruptState("stored timestamp is invalid"))?;
-        let _ = v2_kind::decode_kind_fields(row.kind_code, row.state_code, &row.kind_json)?;
-        let kind: ObservationKind = serde_json::from_str(&row.kind_json)?;
-        rows.push((
-            source_id,
-            StoredObservation {
-                event_id: row.event_id,
-                revision,
-                identity: ObservationIdentity {
-                    scope,
-                    session_id,
-                    worker_id: row.worker_id,
-                    turn_id: row.turn_id,
-                    operation_id: row.operation_id,
-                },
-                observed_at_unix_ns: observed_at,
-                kind,
-            },
+        if snapshot != Some(before.snapshot_id) {
+            return Err(AdmissionError::Invalid(
+                "query cursor snapshot does not match",
+            ));
+        }
+    }
+    let read_limit = i64::try_from(limit + 1)
+        .map_err(|_| AdmissionError::Invalid("observation page limit is invalid"))?;
+    with_read_fence(connection, |connection| {
+        let (resolved, watermark) = resolve_compact_snapshot_in(connection, snapshot)?;
+        let raw = if let Some(before) = before {
+            let mut statement = connection.prepare(
+                "SELECT o.source_key, o.session_key, s.source_id, ss.session_id,
+                        o.event_id, o.revision, o.scope, o.worker_id, o.turn_id,
+                        o.operation_id, o.observed_at_unix_ns, o.kind_json,
+                        o.kind_code, o.state_code
+                 FROM agenturm_observations AS o
+                 JOIN agenturm_history_batches AS h ON h.sequence = o.history_sequence
+                 JOIN agenturm_v2_source_keys AS s ON s.source_key = o.source_key
+                 LEFT JOIN agenturm_v2_session_keys AS ss
+                   ON ss.session_key = o.session_key AND ss.source_key = o.source_key
+                 WHERE h.sequence <= ?1
+                   AND (o.observed_at_unix_ns, s.source_id, o.event_id, o.revision)
+                       < (?2, ?3, ?4, ?5)
+                 ORDER BY o.observed_at_unix_ns DESC, s.source_id DESC,
+                          o.event_id DESC, o.revision DESC
+                 LIMIT ?6",
+            )?;
+            let rows = statement.query_map(
+                params![
+                    watermark,
+                    before.observed_at_unix_ns as i64,
+                    before.harness_id.as_bytes(),
+                    before.event_id,
+                    i64::from(before.revision),
+                    read_limit
+                ],
+                raw_compact_observation,
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            let mut statement = connection.prepare(
+                "SELECT o.source_key, o.session_key, s.source_id, ss.session_id,
+                        o.event_id, o.revision, o.scope, o.worker_id, o.turn_id,
+                        o.operation_id, o.observed_at_unix_ns, o.kind_json,
+                        o.kind_code, o.state_code
+                 FROM agenturm_observations AS o
+                 JOIN agenturm_history_batches AS h ON h.sequence = o.history_sequence
+                 JOIN agenturm_v2_source_keys AS s ON s.source_key = o.source_key
+                 LEFT JOIN agenturm_v2_session_keys AS ss
+                   ON ss.session_key = o.session_key AND ss.source_key = o.source_key
+                 WHERE h.sequence <= ?1
+                 ORDER BY o.observed_at_unix_ns DESC, s.source_id DESC,
+                          o.event_id DESC, o.revision DESC
+                 LIMIT ?2",
+            )?;
+            let rows =
+                statement.query_map(params![watermark, read_limit], raw_compact_observation)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let has_more = raw.len() > limit;
+        let mut raw = raw;
+        raw.truncate(limit);
+        raw.reverse();
+        let mut rows = Vec::with_capacity(raw.len());
+        for row in raw {
+            rows.push(decode_compact_observation(connection, row)?);
+        }
+        Ok(CompactObservationPage {
+            observations: rows,
+            has_more,
+            snapshot_id: resolved,
+        })
+    })
+}
+
+fn raw_compact_observation(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawCompactObservation> {
+    Ok(RawCompactObservation {
+        source_key: row.get(0)?,
+        session_key: row.get(1)?,
+        source_bytes: row.get(2)?,
+        session_bytes: row.get(3)?,
+        event_id: row.get(4)?,
+        revision: row.get(5)?,
+        scope: row.get(6)?,
+        worker_id: row.get(7)?,
+        turn_id: row.get(8)?,
+        operation_id: row.get(9)?,
+        observed_at: row.get(10)?,
+        kind_json: row.get(11)?,
+        kind_code: row.get(12)?,
+        state_code: row.get(13)?,
+    })
+}
+
+fn decode_compact_observation(
+    connection: &Connection,
+    row: RawCompactObservation,
+) -> Result<(String, StoredObservation), AdmissionError> {
+    let (source_key, source_id) =
+        decode_source_identity(connection, row.source_key, row.source_bytes)?;
+    let session_id =
+        decode_session_identity(connection, source_key, row.session_key, row.session_bytes)?;
+    let scope = match row.scope.as_str() {
+        "source" => StoredScope::Source,
+        "session" => StoredScope::Session,
+        _ => return Err(AdmissionError::CorruptState("unknown observation scope")),
+    };
+    if (scope == StoredScope::Session) != session_id.is_some() {
+        return Err(AdmissionError::CorruptState(
+            "stored observation scope does not match session identity",
         ));
     }
-    Ok((resolved, rows))
+    let revision = u32::try_from(row.revision)
+        .map_err(|_| AdmissionError::CorruptState("stored revision is invalid"))?;
+    let observed_at = u64::try_from(row.observed_at)
+        .map_err(|_| AdmissionError::CorruptState("stored timestamp is invalid"))?;
+    let _ = v2_kind::decode_kind_fields(row.kind_code, row.state_code, &row.kind_json)?;
+    let kind: ObservationKind = serde_json::from_str(&row.kind_json)?;
+    Ok((
+        source_id,
+        StoredObservation {
+            event_id: row.event_id,
+            revision,
+            identity: ObservationIdentity {
+                scope,
+                session_id,
+                worker_id: row.worker_id,
+                turn_id: row.turn_id,
+                operation_id: row.operation_id,
+            },
+            observed_at_unix_ns: observed_at,
+            kind,
+        },
+    ))
 }
 
 /// Compact observation equivalent of the C03 external request lookup.
-pub fn compact_observation_reference(
+pub(crate) fn compact_observation_reference(
     connection: &Connection,
     source_id: &str,
     event_id: &str,
@@ -1501,7 +1740,7 @@ pub fn compact_observation_reference(
 }
 
 /// Reads a compact observation's exact 32-byte digest by external identity.
-pub fn compact_observation_digest(
+pub(crate) fn compact_observation_digest(
     connection: &Connection,
     source_id: &str,
     event_id: &str,
@@ -1523,7 +1762,7 @@ pub fn compact_observation_digest(
 }
 
 /// Reads a source's external opaque cursor (checkpoint) for API parity.
-pub fn compact_source_cursor(
+pub(crate) fn compact_source_cursor(
     connection: &Connection,
     source_id: &str,
 ) -> Result<Option<String>, AdmissionError> {
@@ -1536,3 +1775,7 @@ pub fn compact_source_cursor(
         )
         .optional()?)
 }
+
+#[cfg(test)]
+#[path = "v2_c05_tests.rs"]
+mod c05_tests;

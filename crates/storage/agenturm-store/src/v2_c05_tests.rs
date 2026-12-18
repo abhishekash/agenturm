@@ -1,34 +1,27 @@
-//! Contract tests for C05 atomic compact observation admission.
+//! Contract, fault, projection, schema and snapshot tests for C05 compact
+//! observation admission. These are unit tests of the registered crate-private
+//! module so no duplicate module copies are compiled.
 
-#[path = "../src/v2_admission.rs"]
-mod v2_admission;
-#[path = "../src/v2_identity.rs"]
-mod v2_identity;
-#[allow(dead_code)]
-#[path = "../src/v2_kind.rs"]
-mod v2_kind;
-#[allow(dead_code)]
-#[path = "../src/v2_receipts.rs"]
-mod v2_receipts;
-
-use agenturm_kernel::{ReadSnapshot, RelationshipKind};
-use agenturm_store::{
-    ObservationBatch, ObservationIdentity, ObservationKind, Store, StoreError, StoredObservation,
-    StoredScope, request_projection,
+use crate::v2_admission::{
+    self, AdmissionError, compact_observation_digest, compact_observation_reference,
+    compact_source_cursor,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::v2_kind;
+use crate::v2_receipts::{
+    self, AdmissionOutcome, Sha256Digest, batch_digest, event_digest,
+    install_schema as install_receipt_schema, retired_observation_digest,
+};
+use crate::{
+    ObservationBatch, ObservationIdentity, ObservationKind, Store, StoredObservation, StoredScope,
+};
+use agenturm_kernel::{ObservationPosition, ReadSnapshot, RelationshipKind};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-use v2_admission::{
-    AdmissionError, compact_observation_digest, compact_observation_reference,
-    compact_source_cursor,
-};
-use v2_receipts::{
-    AdmissionOutcome, Sha256Digest, batch_digest, event_digest,
-    install_schema as install_receipt_schema, retired_observation_digest,
-};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SOURCE_A: &str = "fixture.storage-a";
 const SOURCE_B: &str = "fixture.storage-b";
@@ -183,6 +176,15 @@ fn counts(connection: &Connection) -> Counts {
             )
             .expect("count retired checkpoints"),
     }
+}
+
+fn read_rows(
+    connection: &Connection,
+    snapshot: Option<ReadSnapshot>,
+    limit: usize,
+) -> Result<(ReadSnapshot, Vec<(String, StoredObservation)>), AdmissionError> {
+    v2_admission::query_compact_observations_at_snapshot(connection, snapshot, None, limit)
+        .map(|page| (page.snapshot_id, page.observations))
 }
 
 fn current_snapshot(connection: &Connection) -> (ReadSnapshot, i64) {
@@ -450,8 +452,7 @@ fn v2_c05_revision() {
     assert_eq!(new_watermark, 2);
     assert_ne!(new_snapshot, old_snapshot);
 
-    let old_read =
-        v2_admission::read_observations_at_snapshot(&connection, Some(old_snapshot), 16).unwrap();
+    let old_read = read_rows(&connection, Some(old_snapshot), 16).unwrap();
     assert_eq!(old_read.0, old_snapshot);
     assert_eq!(old_read.1.len(), 1);
     assert_eq!(old_read.1[0].0, SOURCE_A);
@@ -468,8 +469,7 @@ fn v2_c05_revision() {
         }
     );
 
-    let new_read =
-        v2_admission::read_observations_at_snapshot(&connection, Some(new_snapshot), 16).unwrap();
+    let new_read = read_rows(&connection, Some(new_snapshot), 16).unwrap();
     assert_eq!(new_read.0, new_snapshot);
     assert_eq!(new_read.1.len(), 2);
     assert_eq!(
@@ -522,8 +522,7 @@ fn v2_c05_revision() {
     assert_eq!(counts(&connection).observations, 2);
 
     // The old snapshot remains readable after the rejected correction attempt.
-    let old_again =
-        v2_admission::read_observations_at_snapshot(&connection, Some(old_snapshot), 16).unwrap();
+    let old_again = read_rows(&connection, Some(old_snapshot), 16).unwrap();
     assert_eq!(old_again.1.len(), 1);
     assert_eq!(old_again.1[0].1.revision, 0);
 }
@@ -611,7 +610,7 @@ fn v2_c05_rollback() {
     committed(v2_admission::admit_compact_batch(&mut connection, &seed).unwrap());
     let seeded_counts = counts(&connection);
     let seeded_snapshot = current_snapshot(&connection);
-    let seeded_rows = v2_admission::read_observations_at_snapshot(&connection, None, 64).unwrap();
+    let seeded_rows = read_rows(&connection, None, 64).unwrap();
 
     let proof_cursor = v2_proof_cursor();
     let failing = batch(
@@ -660,29 +659,42 @@ fn v2_c05_rollback() {
         ],
     );
 
-    // Inject a failure after all transaction writes are staged, before COMMIT.
-    let result = v2_admission::admit_compact_batch_with_hooks(
-        &mut connection,
-        &failing,
-        |staged| {
-            let staged_counts = counts(staged);
-            assert!(staged_counts.receipts > seeded_counts.receipts);
-            assert!(staged_counts.batches > seeded_counts.batches);
-            assert!(staged_counts.observations > seeded_counts.observations);
-            assert!(staged_counts.summaries > seeded_counts.summaries);
-            assert!(staged_counts.requests > seeded_counts.requests);
-            assert!(staged_counts.proofs > seeded_counts.proofs);
-            assert!(staged_counts.session_keys > seeded_counts.session_keys);
-            assert!(
-                staged_counts.retired_checkpoints > seeded_counts.retired_checkpoints,
-                "family change must stage a retired source checkpoint"
-            );
-            Err(AdmissionError::InjectedFailure)
-        },
-        |_| Ok(()),
-    );
-    assert!(matches!(result, Err(AdmissionError::InjectedFailure)));
+    // Stage the complete batch inside a caller-owned Immediate transaction and
+    // verify all writes exist before rolling the transaction back.
+    {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let staged = v2_admission::admit_compact_batch_in(&transaction, &failing).unwrap();
+        assert!(matches!(staged, AdmissionOutcome::Committed { .. }));
+        let staged_counts = counts(&transaction);
+        assert!(staged_counts.receipts > seeded_counts.receipts);
+        assert!(staged_counts.batches > seeded_counts.batches);
+        assert!(staged_counts.observations > seeded_counts.observations);
+        assert!(staged_counts.summaries > seeded_counts.summaries);
+        assert!(staged_counts.requests > seeded_counts.requests);
+        assert!(staged_counts.proofs > seeded_counts.proofs);
+        assert!(staged_counts.session_keys > seeded_counts.session_keys);
+        assert!(
+            staged_counts.retired_checkpoints > seeded_counts.retired_checkpoints,
+            "family change must stage a retired source checkpoint"
+        );
+        transaction.rollback().unwrap();
+    }
+    assert_eq!(counts(&connection), seeded_counts);
 
+    // Inject an A04-style pre-commit failure; the Immediate transaction must
+    // roll back every staged write.
+    {
+        let _guard = v2_admission::test_faults::with_faults(
+            v2_admission::test_faults::FaultAction::Fail,
+            v2_admission::test_faults::FaultAction::None,
+        );
+        assert!(matches!(
+            v2_admission::admit_compact_batch(&mut connection, &failing),
+            Err(AdmissionError::InjectedFailure)
+        ));
+    }
     assert_eq!(counts(&connection), seeded_counts);
     assert_eq!(current_snapshot(&connection), seeded_snapshot);
     assert_eq!(
@@ -691,10 +703,7 @@ fn v2_c05_rollback() {
             .as_deref(),
         Some("oldfam:one")
     );
-    assert_eq!(
-        v2_admission::read_observations_at_snapshot(&connection, None, 64).unwrap(),
-        seeded_rows
-    );
+    assert_eq!(read_rows(&connection, None, 64).unwrap(), seeded_rows);
     let checkpoint_count: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM agenturm_store_meta
@@ -855,7 +864,7 @@ fn v2_c05_worker() {
         )
     );
 
-    let (_, rows) = v2_admission::read_observations_at_snapshot(&connection, None, 16).unwrap();
+    let (_, rows) = read_rows(&connection, None, 16).unwrap();
     assert_eq!(rows.len(), 3);
     let row = |event_id: &str| {
         rows.iter()
@@ -924,11 +933,29 @@ fn v2_c05_worker() {
         .unwrap();
     assert_eq!(session_keys.len(), 2);
     assert_ne!(session_keys[0].1, session_keys[1].1);
-    let (_, rows) = v2_admission::read_observations_at_snapshot(&connection, None, 16).unwrap();
+    let (_, rows) = read_rows(&connection, None, 16).unwrap();
     assert_eq!(rows.len(), 4);
     assert!(rows.iter().any(|(source, observation)| {
         source == SOURCE_B && observation.event_id == "workerless-activity"
     }));
+}
+
+fn schema_sql(connection: &Connection, name: &str) -> String {
+    connection
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type IN ('table','index') AND name=?1",
+            [name],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn required_sql(name: &str) -> &'static str {
+    super::SCHEMA_OBJECTS
+        .iter()
+        .find(|(_, object, _)| *object == name)
+        .map(|(_, _, sql)| *sql)
+        .unwrap()
 }
 
 #[test]
@@ -964,9 +991,10 @@ fn v2_c05_schema() {
     for absent in ["source_id", "session_id", "request_id"] {
         assert!(!columns.iter().any(|column| column == absent));
     }
+    assert_eq!(v2_kind::OBSERVATION_CODE_VERSION, 1);
+    assert_eq!(v2_kind::KIND_CODE_LIFECYCLE, 9);
 
-    // Receipt, history batch and retired observation shapes stay compatible
-    // with the authoritative C03 schema fragment.
+    // Composition keeps exact C03 receipt/history/retired contracts.
     let c03 = Connection::open_in_memory().unwrap();
     install_receipt_schema(&c03).unwrap();
     for table in [
@@ -974,19 +1002,21 @@ fn v2_c05_schema() {
         "agenturm_history_batches",
         "agenturm_retired_observations",
     ] {
-        let shape = |connection: &Connection| -> Vec<(String, String, i64, i64)> {
-            connection
-                .prepare(&format!("PRAGMA table_info({table})"))
-                .unwrap()
-                .query_map([], |row| {
-                    Ok((row.get(1)?, row.get(2)?, row.get(3)?, row.get(5)?))
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-        };
-        assert_eq!(shape(&connection), shape(&c03), "{table} shape drift");
+        assert_eq!(
+            schema_sql(&connection, table),
+            schema_sql(&c03, table),
+            "{table} C03 contract drift"
+        );
     }
+    assert_ne!(
+        schema_sql(&connection, "agenturm_observations"),
+        schema_sql(&c03, "agenturm_observations"),
+        "compact observations must replace the C03 wide observation table"
+    );
+    assert_eq!(
+        schema_sql(&connection, "agenturm_observations"),
+        required_sql("agenturm_observations")
+    );
     connection
         .execute(
             "INSERT INTO agenturm_v2_source_keys(source_id) VALUES (?1)",
@@ -1075,6 +1105,155 @@ fn v2_c05_schema() {
         v2_admission::validate_schema(&connection),
         Err(AdmissionError::CorruptState(_))
     ));
+
+    // Exact SQL validation rejects drifted CHECK, column type/nullability,
+    // foreign-key/other table definitions, C03 contracts and missing init rows.
+    let drifted_check = Connection::open_in_memory().unwrap();
+    v2_admission::create_schema(&drifted_check).unwrap();
+    let compact_sql = required_sql("agenturm_observations");
+    let weakened = compact_sql.replace(
+        "state_code IS NULL OR state_code > 0",
+        "state_code IS NULL OR state_code >= 0",
+    );
+    assert_ne!(weakened, compact_sql);
+    drifted_check
+        .execute_batch("PRAGMA foreign_keys = OFF; DROP INDEX agenturm_observations_by_session; DROP TABLE agenturm_observations;")
+        .unwrap();
+    drifted_check
+        .execute_batch(&format!("{weakened};"))
+        .unwrap();
+    drifted_check
+        .execute_batch(
+            "CREATE INDEX agenturm_observations_by_session
+             ON agenturm_observations (session_key, observed_at_unix_ns, event_id, revision);",
+        )
+        .unwrap();
+    assert!(matches!(
+        v2_admission::validate_schema(&drifted_check),
+        Err(AdmissionError::CorruptState(_))
+    ));
+
+    let drifted_type = Connection::open_in_memory().unwrap();
+    v2_admission::create_schema(&drifted_type).unwrap();
+    drifted_type
+        .execute_batch(
+            "DROP TABLE agenturm_source_state;
+             CREATE TABLE agenturm_source_state (
+                 source_id TEXT PRIMARY KEY NOT NULL,
+                 cursor BLOB NOT NULL
+             );",
+        )
+        .unwrap();
+    assert!(matches!(
+        v2_admission::validate_schema(&drifted_type),
+        Err(AdmissionError::CorruptState(_))
+    ));
+
+    let drifted_c03 = Connection::open_in_memory().unwrap();
+    v2_admission::create_schema(&drifted_c03).unwrap();
+    drifted_c03
+        .execute_batch(
+            "DROP TABLE agenturm_retired_observations;
+             CREATE TABLE agenturm_retired_observations (
+                 source_id TEXT NOT NULL,
+                 event_id TEXT NOT NULL,
+                 revision INTEGER NOT NULL CHECK (revision >= 0),
+                 event_digest BLOB NOT NULL
+                     CHECK (typeof(event_digest) = 'blob' AND length(event_digest) = 31),
+                 PRIMARY KEY (source_id, event_id, revision)
+             );",
+        )
+        .unwrap();
+    assert!(matches!(
+        v2_admission::validate_schema(&drifted_c03),
+        Err(AdmissionError::CorruptState(_))
+    ));
+
+    let drifted_fk = Connection::open_in_memory().unwrap();
+    v2_admission::create_schema(&drifted_fk).unwrap();
+    drifted_fk
+        .execute_batch(
+            "DROP TABLE agenturm_content_cursor_proofs;
+             CREATE TABLE agenturm_content_cursor_proofs (
+                 request_id TEXT PRIMARY KEY NOT NULL,
+                 cursor TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+    assert!(matches!(
+        v2_admission::validate_schema(&drifted_fk),
+        Err(AdmissionError::CorruptState(_))
+    ));
+
+    let drifted_nullability = Connection::open_in_memory().unwrap();
+    v2_admission::create_schema(&drifted_nullability).unwrap();
+    drifted_nullability
+        .execute_batch(
+            "DROP TABLE agenturm_store_meta;
+             CREATE TABLE agenturm_store_meta (
+                 key TEXT PRIMARY KEY NOT NULL,
+                 value TEXT
+             );",
+        )
+        .unwrap();
+    assert!(matches!(
+        v2_admission::validate_schema(&drifted_nullability),
+        Err(AdmissionError::CorruptState(_))
+    ));
+
+    let drifted_default = Connection::open_in_memory().unwrap();
+    v2_admission::create_schema(&drifted_default).unwrap();
+    drifted_default
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE agenturm_history_batches;
+             CREATE TABLE agenturm_history_batches (
+                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                 request_id TEXT NOT NULL UNIQUE,
+                 admitted_at_unix_ns INTEGER NOT NULL DEFAULT 1
+                     CHECK (admitted_at_unix_ns >= 0),
+                 FOREIGN KEY (request_id) REFERENCES agenturm_ingest_receipts(request_id)
+             );",
+        )
+        .unwrap();
+    assert!(matches!(
+        v2_admission::validate_schema(&drifted_default),
+        Err(AdmissionError::CorruptState(_))
+    ));
+
+    let missing_init = Connection::open_in_memory().unwrap();
+    v2_admission::create_schema(&missing_init).unwrap();
+    missing_init
+        .execute("DELETE FROM agenturm_retention_state", [])
+        .unwrap();
+    assert!(matches!(
+        v2_admission::validate_schema(&missing_init),
+        Err(AdmissionError::CorruptState(_))
+    ));
+
+    // Schema creation is atomic: a late conflict rolls back C02/C03/C05 DDL.
+    let conflicting = Connection::open_in_memory().unwrap();
+    conflicting
+        .execute_batch(
+            "CREATE TABLE agenturm_request_index_state (
+                 singleton INTEGER PRIMARY KEY
+             );",
+        )
+        .unwrap();
+    assert!(v2_admission::create_schema(&conflicting).is_err());
+    let objects: Vec<String> = conflicting
+        .prepare(
+            "SELECT name FROM sqlite_schema
+             WHERE type IN ('table','index') AND name NOT LIKE 'sqlite_%'
+             ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(objects, vec!["agenturm_request_index_state"]);
+
     let second = Connection::open_in_memory().unwrap();
     v2_admission::create_schema(&second).unwrap();
     assert!(v2_admission::create_schema(&second).is_err());
@@ -1580,12 +1759,10 @@ fn v2_c05_snapshot() {
             if minimum_snapshot_id.watermark() == 16
     ));
     assert!(matches!(
-        v2_admission::read_observations_at_snapshot(&connection, Some(first_snapshot), 16),
+        read_rows(&connection, Some(first_snapshot), 16),
         Err(AdmissionError::ExpiredHistorySnapshot { .. })
     ));
-    let current =
-        v2_admission::read_observations_at_snapshot(&connection, Some(second_snapshot), 16)
-            .unwrap();
+    let current = read_rows(&connection, Some(second_snapshot), 16).unwrap();
     assert_eq!(current.1.len(), 2);
     assert!(matches!(
         v2_admission::resolve_compact_snapshot(&connection, Some(ReadSnapshot::from(18))),
@@ -1606,8 +1783,7 @@ fn v2_c05_snapshot() {
     ));
     let (incarnated, _) = current_snapshot(&connection);
     assert!(incarnated.incarnation().is_some());
-    let current =
-        v2_admission::read_observations_at_snapshot(&connection, Some(incarnated), 16).unwrap();
+    let current = read_rows(&connection, Some(incarnated), 16).unwrap();
     assert_eq!(current.1.len(), 2);
 
     // Overflow of sequence + retention offset rejects atomically.
@@ -1670,7 +1846,7 @@ fn v2_c05_reader() {
     );
     committed(v2_admission::admit_compact_batch(&mut writer, &seed).unwrap());
     let reader = Connection::open(&db).expect("open synthetic reader connection");
-    let (_, rows) = v2_admission::read_observations_at_snapshot(&reader, None, 16).unwrap();
+    let (_, rows) = read_rows(&reader, None, 16).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1.event_id, "reader-seed");
 
@@ -1695,30 +1871,26 @@ fn v2_c05_reader() {
             ),
         ],
     );
-    let (sequence, inserted) = committed(
-        v2_admission::admit_compact_batch_with_hooks(
-            &mut writer,
-            &update,
-            |_| {
-                // Uncommitted staged rows must remain invisible to readers.
-                let (_, old_rows) =
-                    v2_admission::read_observations_at_snapshot(&reader, None, 16).unwrap();
-                assert_eq!(old_rows.len(), 1);
-                assert_eq!(old_rows[0].1.event_id, "reader-seed");
-                assert_eq!(
-                    compact_source_cursor(&reader, SOURCE_A).unwrap().as_deref(),
-                    Some("reader-cursor-1")
-                );
-                assert_eq!(counts(&reader).receipts, 1);
-                Ok(())
-            },
-            |_| Ok(()),
-        )
-        .unwrap(),
-    );
+    let (sequence, inserted) = {
+        let transaction = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let staged = v2_admission::admit_compact_batch_in(&transaction, &update).unwrap();
+        // Uncommitted staged rows must remain invisible to readers.
+        let (_, old_rows) = read_rows(&reader, None, 16).unwrap();
+        assert_eq!(old_rows.len(), 1);
+        assert_eq!(old_rows[0].1.event_id, "reader-seed");
+        assert_eq!(
+            compact_source_cursor(&reader, SOURCE_A).unwrap().as_deref(),
+            Some("reader-cursor-1")
+        );
+        assert_eq!(counts(&reader).receipts, 1);
+        transaction.commit().unwrap();
+        committed(staged)
+    };
     assert_eq!(sequence, 2);
     assert_eq!(inserted, 2);
-    let (_, new_rows) = v2_admission::read_observations_at_snapshot(&reader, None, 16).unwrap();
+    let (_, new_rows) = read_rows(&reader, None, 16).unwrap();
     assert_eq!(new_rows.len(), 3);
     assert!(new_rows.iter().any(|(_, row)| row.event_id == "reader-new"));
     assert_eq!(
@@ -1735,14 +1907,15 @@ fn v2_c05_reader() {
         "reader-cursor-3",
         vec![activity("reader-postcommit", "session-reader", 300)],
     );
-    let result = v2_admission::admit_compact_batch_with_hooks(
-        &mut writer,
-        &postcommit,
-        |_| Ok(()),
-        |_| Err(AdmissionError::InjectedFailure),
-    );
+    let result = {
+        let _guard = v2_admission::test_faults::with_faults(
+            v2_admission::test_faults::FaultAction::None,
+            v2_admission::test_faults::FaultAction::Fail,
+        );
+        v2_admission::admit_compact_batch(&mut writer, &postcommit)
+    };
     assert!(matches!(result, Err(AdmissionError::InjectedFailure)));
-    let (_, rows) = v2_admission::read_observations_at_snapshot(&reader, None, 16).unwrap();
+    let (_, rows) = read_rows(&reader, None, 16).unwrap();
     assert_eq!(rows.len(), 4);
     assert!(
         rows.iter()
@@ -1762,6 +1935,363 @@ fn v2_c05_reader() {
         }
     );
     assert_eq!(counts(&reader), committed_counts);
+}
+
+#[test]
+fn v2_c05_projection_corrections() {
+    let paused = |session: &str, worker: &str, turn: &str, revision: u32, at: u64| {
+        obs(
+            "pending-event",
+            revision,
+            Some(session),
+            Some(worker),
+            Some(turn),
+            None,
+            at,
+            ObservationKind::Lifecycle {
+                state: "paused".to_owned(),
+                reason_code: Some("codex_approval_request".to_owned()),
+            },
+        )
+    };
+    let request_rows = |connection: &Connection| -> Vec<(String, u32, i64, Option<i64>)> {
+        connection
+            .prepare(
+                "SELECT session_id, revision, valid_from, valid_until
+                 FROM agenturm_request_index
+                 WHERE source_id=?1 AND event_id='pending-event'
+                 ORDER BY valid_from",
+            )
+            .unwrap()
+            .query_map(params![SOURCE_A], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+
+    // A -> B pending transition correction moves the active request and
+    // closes the superseded session even though the decision endpoint moved
+    // to another session.
+    let first_scratch = Scratch::new("projection-correction-ab");
+    let (mut connection, _db) = open_fixture(&first_scratch);
+    let seed = batch(
+        "c05-request-corr-1",
+        SOURCE_A,
+        None,
+        "cursor-corr-1",
+        vec![paused("session-a", "worker-a", "turn-a", 0, 100)],
+    );
+    committed(v2_admission::admit_compact_batch(&mut connection, &seed).unwrap());
+    assert_eq!(
+        request_rows(&connection),
+        vec![("session-a".to_owned(), 0, 1, None)]
+    );
+    let moved = batch(
+        "c05-request-corr-2",
+        SOURCE_A,
+        Some("cursor-corr-1"),
+        "cursor-corr-2",
+        vec![paused("session-b", "worker-b", "turn-b", 1, 200)],
+    );
+    committed(v2_admission::admit_compact_batch(&mut connection, &moved).unwrap());
+    assert_eq!(
+        request_rows(&connection),
+        vec![
+            ("session-a".to_owned(), 0, 1, Some(2)),
+            ("session-b".to_owned(), 1, 2, None),
+        ]
+    );
+
+    // Kind-away-from-request correction in another session still suppresses
+    // the old transition row and closes its active interval.
+    let kind_scratch = Scratch::new("projection-correction-kind");
+    let (mut connection, _db) = open_fixture(&kind_scratch);
+    let seed = batch(
+        "c05-request-corr-kind-1",
+        SOURCE_A,
+        None,
+        "cursor-corr-kind-1",
+        vec![paused("session-a", "worker-a", "turn-a", 0, 100)],
+    );
+    committed(v2_admission::admit_compact_batch(&mut connection, &seed).unwrap());
+    let away = batch(
+        "c05-request-corr-kind-2",
+        SOURCE_A,
+        Some("cursor-corr-kind-1"),
+        "cursor-corr-kind-2",
+        vec![obs(
+            "pending-event",
+            1,
+            Some("session-b"),
+            Some("worker-b"),
+            Some("turn-b"),
+            None,
+            200,
+            ObservationKind::Activity {
+                category: "work".to_owned(),
+            },
+        )],
+    );
+    committed(v2_admission::admit_compact_batch(&mut connection, &away).unwrap());
+    assert_eq!(
+        request_rows(&connection),
+        vec![("session-a".to_owned(), 0, 1, Some(2))]
+    );
+    let active: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM agenturm_request_index WHERE valid_until IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(active, 0);
+
+    // A higher revision that is retired at admission never enters compact
+    // observations, but must still suppress the older transition row.
+    let retired_scratch = Scratch::new("projection-correction-retired");
+    let (mut connection, _db) = open_fixture(&retired_scratch);
+    let seed = batch(
+        "c05-request-corr-ret-1",
+        SOURCE_A,
+        None,
+        "cursor-corr-ret-1",
+        vec![paused("session-a", "worker-a", "turn-a", 0, 100)],
+    );
+    committed(v2_admission::admit_compact_batch(&mut connection, &seed).unwrap());
+    connection
+        .execute(
+            "UPDATE agenturm_retention_state SET cutoff_unix_ns=?1 WHERE singleton=1",
+            [500_i64],
+        )
+        .unwrap();
+    let retired_observation = paused("session-b", "worker-b", "turn-b", 1, 100);
+    let retired_digest = event_digest(SOURCE_A, &retired_observation).unwrap();
+    let retired = batch(
+        "c05-request-corr-ret-2",
+        SOURCE_A,
+        Some("cursor-corr-ret-1"),
+        "cursor-corr-ret-2",
+        vec![retired_observation],
+    );
+    let (_, inserted) =
+        committed(v2_admission::admit_compact_batch(&mut connection, &retired).unwrap());
+    assert_eq!(inserted, 0);
+    assert_eq!(counts(&connection).observations, 1);
+    assert_eq!(counts(&connection).retired, 1);
+    assert_eq!(
+        retired_observation_digest(&connection, SOURCE_A, "pending-event", 1).unwrap(),
+        Some(retired_digest)
+    );
+    assert_eq!(
+        request_rows(&connection),
+        vec![("session-a".to_owned(), 0, 1, Some(2))]
+    );
+    let active: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM agenturm_request_index WHERE valid_until IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(active, 0);
+}
+
+#[test]
+fn v2_c05_snapshot_fence() {
+    let scratch = Scratch::new("snapshot-fence");
+    let (mut writer, db) = open_fixture(&scratch);
+    let seed_observation = activity("fence-seed", "session-fence", 100);
+    let seed_digest = event_digest(SOURCE_A, &seed_observation).unwrap();
+    let seed = batch(
+        "c05-request-fence-seed",
+        SOURCE_A,
+        None,
+        "fence-cursor-1",
+        vec![seed_observation],
+    );
+    committed(v2_admission::admit_compact_batch(&mut writer, &seed).unwrap());
+    let reader = Connection::open(&db).unwrap();
+
+    let (trigger_tx, trigger_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<Result<(), String>>();
+    let writer_thread = thread::spawn(move || {
+        if trigger_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+            return;
+        }
+        let result = (|| -> Result<(), String> {
+            let transaction = writer
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let update = batch(
+                "c05-request-fence-update",
+                SOURCE_A,
+                Some("fence-cursor-1"),
+                "fence-cursor-2",
+                vec![activity("fence-new", "session-fence-new", 200)],
+            );
+            let admitted = v2_admission::admit_compact_batch_in(&transaction, &update)
+                .map_err(|error| error.to_string())?;
+            assert!(matches!(
+                admitted,
+                AdmissionOutcome::Committed { inserted: 1, .. }
+            ));
+            // Simulate a concurrent retention commit pruning the seed row and
+            // advancing the snapshot offset/minimum in the same transaction.
+            transaction
+                .execute(
+                    "INSERT INTO agenturm_retired_observations
+                        (source_id, event_id, revision, event_digest)
+                     VALUES (?1, 'fence-seed', 0, ?2)",
+                    params![SOURCE_A, seed_digest],
+                )
+                .map_err(|error| error.to_string())?;
+            transaction
+                .execute(
+                    "DELETE FROM agenturm_observations
+                     WHERE event_id='fence-seed' AND revision=0",
+                    [],
+                )
+                .map_err(|error| error.to_string())?;
+            transaction
+                .execute(
+                    "DELETE FROM agenturm_session_summaries
+                     WHERE source_id=?1 AND session_id='session-fence'",
+                    [SOURCE_A],
+                )
+                .map_err(|error| error.to_string())?;
+            transaction
+                .execute(
+                    "UPDATE agenturm_retention_state
+                     SET cutoff_unix_ns=500, snapshot_offset=10,
+                         minimum_snapshot_id=12
+                     WHERE singleton=1",
+                    [],
+                )
+                .map_err(|error| error.to_string())?;
+            transaction.commit().map_err(|error| error.to_string())?;
+            Ok(())
+        })();
+        let _ = done_tx.send(result);
+    });
+
+    let writer_result = Arc::new(Mutex::new(None));
+    let callback_result = Arc::clone(&writer_result);
+    let mut triggered = false;
+    reader.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+        if !triggered
+            && matches!(
+                context.action,
+                rusqlite::hooks::AuthAction::Read { table_name, .. }
+                    if table_name == "agenturm_observations"
+            )
+        {
+            triggered = true;
+            if trigger_tx.send(()).is_ok() {
+                match done_rx.recv_timeout(Duration::from_secs(10)) {
+                    Ok(result) => {
+                        *callback_result.lock().unwrap() = Some(result);
+                    }
+                    Err(error) => {
+                        *callback_result.lock().unwrap() = Some(Err(error.to_string()));
+                        return rusqlite::hooks::Authorization::Deny;
+                    }
+                }
+                if callback_result
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(Result::is_err)
+                {
+                    return rusqlite::hooks::Authorization::Deny;
+                }
+            }
+        }
+        rusqlite::hooks::Authorization::Allow
+    }));
+    let page = v2_admission::query_compact_observations_at_snapshot(&reader, None, None, 16)
+        .expect("fenced snapshot read");
+    reader
+        .authorizer::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>(None);
+    writer_thread.join().unwrap();
+    assert_eq!(
+        writer_result
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|result| result.is_ok()),
+        Some(true)
+    );
+    assert_eq!(page.snapshot_id.watermark(), 1);
+    assert!(!page.has_more);
+    assert_eq!(page.observations.len(), 1);
+    assert_eq!(page.observations[0].1.event_id, "fence-seed");
+
+    let after = v2_admission::query_compact_observations_at_snapshot(&reader, None, None, 16)
+        .expect("post-commit snapshot read");
+    assert_eq!(after.snapshot_id.watermark(), 12);
+    assert_eq!(after.observations.len(), 1);
+    assert_eq!(after.observations[0].1.event_id, "fence-new");
+}
+
+#[test]
+fn v2_c05_page() {
+    let scratch = Scratch::new("page");
+    let (mut connection, _db) = open_fixture(&scratch);
+    let seed = batch(
+        "c05-request-page-1",
+        SOURCE_A,
+        None,
+        "page-cursor-1",
+        vec![
+            activity("page-1", "session-page", 100),
+            activity("page-2", "session-page", 200),
+            activity("page-3", "session-page", 300),
+        ],
+    );
+    committed(v2_admission::admit_compact_batch(&mut connection, &seed).unwrap());
+    let page =
+        v2_admission::query_compact_observations_at_snapshot(&connection, None, None, 2).unwrap();
+    assert_eq!(page.snapshot_id.watermark(), 1);
+    assert!(page.has_more);
+    assert_eq!(
+        page.observations
+            .iter()
+            .map(|(_, observation)| observation.event_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["page-2", "page-3"]
+    );
+    let before = ObservationPosition {
+        observed_at_unix_ns: 200,
+        harness_id: SOURCE_A.to_owned(),
+        event_id: "page-2".to_owned(),
+        revision: 0,
+        snapshot_id: page.snapshot_id,
+    };
+    let older = v2_admission::query_compact_observations_at_snapshot(
+        &connection,
+        Some(page.snapshot_id),
+        Some(&before),
+        2,
+    )
+    .unwrap();
+    assert!(!older.has_more);
+    assert_eq!(older.snapshot_id, page.snapshot_id);
+    assert_eq!(
+        older
+            .observations
+            .iter()
+            .map(|(_, observation)| observation.event_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["page-1"]
+    );
+    assert!(matches!(
+        v2_admission::query_compact_observations_at_snapshot(&connection, None, Some(&before), 2),
+        Err(AdmissionError::Invalid(
+            "query cursor snapshot does not match"
+        ))
+    ));
 }
 
 fn measured_object_bytes(connection: &Connection, names: &[&str]) -> i64 {
