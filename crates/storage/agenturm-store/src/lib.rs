@@ -47,6 +47,7 @@ mod telemetry_payload;
 pub mod usage_history;
 #[cfg(test)]
 mod v2_fault_tests;
+pub mod v2_migration;
 mod workspace_ledger;
 
 pub use automatic_retention::{
@@ -724,6 +725,10 @@ fn validate_marked_shape(connection: &Connection, version: i64) -> Result<()> {
     if version >= 35 {
         expected.push(("index".into(), history_read::SOURCE_GAP_INDEX_NAME.into()));
         history_read::validate_source_gap_index(connection)?;
+    }
+    if version >= 36 {
+        v2_migration::validate_candidate_shape(connection)
+            .map_err(|_| StoreError::UnrecognizedDatabase)?;
     }
     expected.sort();
     if objects != expected {
