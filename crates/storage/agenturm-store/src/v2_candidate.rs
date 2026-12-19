@@ -237,6 +237,17 @@ impl SyntheticCandidateFixture {
             .map_err(|error| CandidateError::Admission(error.to_string()))
     }
 
+    /// Replaces the default session index with the C10-only hybrid diagnostic.
+    ///
+    /// This changes only the private synthetic fixture and deliberately makes
+    /// its schema fail the normal C05/C06 candidate-shape validation.
+    #[cfg(test)]
+    pub(crate) fn configure_hybrid_session_index_for_test(
+        &mut self,
+    ) -> std::result::Result<(), CandidateError> {
+        configure_hybrid_session_index_for_test(&self.connection)
+    }
+
     #[cfg(test)]
     pub(crate) fn admit_batch_session_locality(
         &mut self,
@@ -313,6 +324,106 @@ fn initialization_error(stage: &'static str, error: impl Display) -> CandidateEr
         stage,
         detail: error.to_string(),
     }
+}
+
+/// Installs a test-only hybrid session index and transactionally classifies
+/// already-admitted dense `(session, timestamp)` groups.
+///
+/// The narrow index remains available to other compact readers. Only C07's
+/// test-only hybrid reader consults the sparse group directory and dense
+/// ordered index. Production schema, validation, and admission do not use
+/// these objects.
+#[cfg(test)]
+pub(crate) fn configure_hybrid_session_index_for_test(
+    connection: &Connection,
+) -> std::result::Result<(), CandidateError> {
+    const PROMOTION_THRESHOLD: usize = 32;
+    let threshold = i64::try_from(PROMOTION_THRESHOLD)
+        .map_err(|error| initialization_error("hybrid promotion threshold", error))?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| initialization_error("hybrid index transaction", error))?;
+    transaction
+        .execute_batch(&format!(
+            "ALTER TABLE agenturm_observations
+                 ADD COLUMN c10_test_order_promoted INTEGER NOT NULL DEFAULT 0
+                 CHECK (c10_test_order_promoted IN (0, 1));
+
+             CREATE TABLE agenturm_c10_dense_session_groups (
+                 session_key INTEGER NOT NULL,
+                 observed_at_unix_ns INTEGER NOT NULL,
+                 row_count INTEGER NOT NULL CHECK (row_count >= {threshold}),
+                 min_history_sequence INTEGER NOT NULL CHECK (min_history_sequence > 0),
+                 PRIMARY KEY (session_key, observed_at_unix_ns)
+             ) WITHOUT ROWID;
+
+             INSERT INTO agenturm_c10_dense_session_groups
+                 (session_key, observed_at_unix_ns, row_count, min_history_sequence)
+             SELECT session_key, observed_at_unix_ns, COUNT(*), MIN(history_sequence)
+             FROM agenturm_observations
+             WHERE session_key IS NOT NULL
+             GROUP BY session_key, observed_at_unix_ns
+             HAVING COUNT(*) >= {threshold};
+
+             UPDATE agenturm_observations
+             SET c10_test_order_promoted = 1
+             WHERE session_key IS NOT NULL
+               AND EXISTS (
+                   SELECT 1 FROM agenturm_c10_dense_session_groups AS dense
+                   WHERE dense.session_key = agenturm_observations.session_key
+                     AND dense.observed_at_unix_ns =
+                         agenturm_observations.observed_at_unix_ns
+               );
+
+             DROP INDEX agenturm_observations_by_session;
+             CREATE INDEX agenturm_observations_by_session
+                 ON agenturm_observations (session_key, observed_at_unix_ns);
+             CREATE INDEX agenturm_observations_by_dense_session
+                 ON agenturm_observations
+                    (session_key, observed_at_unix_ns, event_id, revision)
+                 WHERE c10_test_order_promoted = 1;
+
+             CREATE TRIGGER agenturm_c10_test_promote_dense_session_groups
+             AFTER INSERT ON agenturm_observations
+             WHEN NEW.session_key IS NOT NULL
+             BEGIN
+                 UPDATE agenturm_c10_dense_session_groups
+                 SET row_count = row_count + 1
+                 WHERE session_key = NEW.session_key
+                   AND observed_at_unix_ns = NEW.observed_at_unix_ns;
+
+                 INSERT OR IGNORE INTO agenturm_c10_dense_session_groups
+                     (session_key, observed_at_unix_ns, row_count,
+                      min_history_sequence)
+                 SELECT NEW.session_key, NEW.observed_at_unix_ns, COUNT(*),
+                        MIN(history_sequence)
+                 FROM agenturm_observations
+                 WHERE session_key = NEW.session_key
+                   AND observed_at_unix_ns = NEW.observed_at_unix_ns
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM agenturm_c10_dense_session_groups AS dense
+                       WHERE dense.session_key = NEW.session_key
+                         AND dense.observed_at_unix_ns = NEW.observed_at_unix_ns
+                   )
+                 HAVING COUNT(*) >= {threshold};
+
+                 UPDATE agenturm_observations
+                 SET c10_test_order_promoted = 1
+                 WHERE session_key = NEW.session_key
+                   AND observed_at_unix_ns = NEW.observed_at_unix_ns
+                   AND c10_test_order_promoted = 0
+                   AND EXISTS (
+                       SELECT 1 FROM agenturm_c10_dense_session_groups AS dense
+                       WHERE dense.session_key = NEW.session_key
+                         AND dense.observed_at_unix_ns = NEW.observed_at_unix_ns
+                   );
+             END;"
+        ))
+        .map_err(|error| initialization_error("hybrid session index", error))?;
+    transaction
+        .commit()
+        .map_err(|error| initialization_error("hybrid index commit", error))
 }
 
 /// Matches the writable V1 Store's WAL durability settings and disables

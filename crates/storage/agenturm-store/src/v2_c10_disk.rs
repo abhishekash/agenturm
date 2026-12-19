@@ -8,6 +8,7 @@
 //! that the compact candidate does not yet support.
 
 use super::SyntheticCandidateFixture;
+use crate::v2_indexes;
 use crate::v2_receipts::AdmissionOutcome;
 use crate::{
     CommitOutcome, ObservationBatch, ObservationIdentity, ObservationKind, SessionQuery, Store,
@@ -56,20 +57,35 @@ enum AdmissionOrder {
     SessionIndexLocality,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SessionIndexPath {
     FullOrder,
+    HybridPromoted,
     NarrowTimeOnly,
 }
 
 impl SessionIndexPath {
     fn from_environment() -> Self {
         match std::env::var("AGENTURM_C10_SESSION_INDEX_PATH") {
-            Ok(path) if path == "full-order" => Self::FullOrder,
-            Ok(path) if path == "narrow-time-only" => Self::NarrowTimeOnly,
-            Err(std::env::VarError::NotPresent) => Self::FullOrder,
-            Ok(_) | Err(std::env::VarError::NotUnicode(_)) => {
-                panic!("AGENTURM_C10_SESSION_INDEX_PATH must be full-order or narrow-time-only")
+            Ok(path) => Self::parse(Some(&path)),
+            Err(std::env::VarError::NotPresent) => Self::parse(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                panic!(
+                    "AGENTURM_C10_SESSION_INDEX_PATH must be full-order, hybrid-promoted, or narrow-time-only"
+                )
+            }
+        }
+    }
+
+    fn parse(path: Option<&str>) -> Self {
+        match path {
+            None | Some("full-order") => Self::FullOrder,
+            Some("hybrid-promoted") => Self::HybridPromoted,
+            Some("narrow-time-only") => Self::NarrowTimeOnly,
+            Some(_) => {
+                panic!(
+                    "AGENTURM_C10_SESSION_INDEX_PATH must be full-order, hybrid-promoted, or narrow-time-only"
+                )
             }
         }
     }
@@ -77,9 +93,27 @@ impl SessionIndexPath {
     fn label(self) -> &'static str {
         match self {
             Self::FullOrder => "full-order",
+            Self::HybridPromoted => "hybrid-promoted",
             Self::NarrowTimeOnly => "narrow-time-only",
         }
     }
+}
+
+#[test]
+fn c10_session_index_paths_keep_diagnostics_independent_and_default_wide() {
+    assert_eq!(SessionIndexPath::parse(None), SessionIndexPath::FullOrder);
+    assert_eq!(
+        SessionIndexPath::parse(Some("full-order")),
+        SessionIndexPath::FullOrder
+    );
+    assert_eq!(
+        SessionIndexPath::parse(Some("narrow-time-only")),
+        SessionIndexPath::NarrowTimeOnly
+    );
+    assert_eq!(
+        SessionIndexPath::parse(Some("hybrid-promoted")),
+        SessionIndexPath::HybridPromoted
+    );
 }
 
 impl AdmissionOrder {
@@ -324,11 +358,22 @@ fn qualify_profile(
     let mut compact =
         SyntheticCandidateFixture::create_new_disk_with_page_size(&compact_path, page_size)
             .expect("create disk compact candidate with matched page size");
-    if session_index_path == SessionIndexPath::NarrowTimeOnly {
-        compact
+    match session_index_path {
+        SessionIndexPath::FullOrder => {}
+        SessionIndexPath::HybridPromoted => compact
+            .configure_hybrid_session_index_for_test()
+            .expect("install test-only hybrid session index"),
+        SessionIndexPath::NarrowTimeOnly => compact
             .configure_narrow_session_index_for_test()
-            .expect("install diagnostic narrow session index");
+            .expect("install diagnostic narrow session index"),
     }
+    let _hybrid_query = match session_index_path {
+        SessionIndexPath::FullOrder => None,
+        SessionIndexPath::HybridPromoted => {
+            Some(crate::v2_history::use_hybrid_session_index_for_test())
+        }
+        SessionIndexPath::NarrowTimeOnly => None,
+    };
     let compact_page_size: i64 = pragma(&compact.connection, "page_size");
     assert_eq!(
         compact_page_size,
@@ -475,11 +520,19 @@ fn qualify_profile(
     seal_sqlite_files(&compact_path, &compact_snapshot);
 
     let history = verify_observation_pages(&v1, &compact, profile.observations);
+    let session_history = verify_session_observation_pages(&v1, &compact, profile.observations);
     let sessions = verify_sessions(&v1, &compact, profile.sessions);
     let usage = verify_usage(&v1, &compact, &usage_query);
     append_check_blockers("C07 history", &history, &mut blockers);
+    append_check_blockers(
+        "C07 session-scoped history",
+        &session_history,
+        &mut blockers,
+    );
     append_check_blockers("C08 roster", &sessions, &mut blockers);
     append_check_blockers("C09 usage", &usage, &mut blockers);
+    let session_index_accounting =
+        session_index_accounting(&compact.connection, session_index_path);
 
     // Close the live stores before checking that each sealed DB/WAL/SHM set can
     // independently answer a real query. These are byte copies of the live
@@ -508,6 +561,12 @@ fn qualify_profile(
     let v1_wal_frames = wal_frame_count(&v1_storage, page_size);
     let compact_wal_frames = wal_frame_count(&compact_storage, page_size);
     let storage_comparison = compare_storage(&v1_storage, &compact_storage);
+    let target_allocated_ceiling_bytes = v1_storage["allocated_bytes"]
+        .as_u64()
+        .map(|baseline| baseline / 2);
+    let target_allocated_headroom_bytes = target_allocated_ceiling_bytes
+        .zip(compact_storage["allocated_bytes"].as_u64())
+        .map(|(ceiling, candidate)| i128::from(ceiling) - i128::from(candidate));
     let target_met = storage_comparison["allocated_savings_basis_points"]
         .as_i64()
         .is_some_and(|savings| savings >= 5_000);
@@ -527,9 +586,11 @@ fn qualify_profile(
         .iter()
         .all(|projection| projection["matched"] == true);
     let read_equivalence = history["matched"] == true
+        && session_history["matched"] == true
         && sessions["matched"] == true
         && usage["matched"] == true
         && history["complete"] == true
+        && session_history["complete"] == true
         && sessions["complete"] == true
         && usage["complete"] == true;
     let qualified = session_index_path == SessionIndexPath::FullOrder
@@ -540,7 +601,9 @@ fn qualify_profile(
         && blockers.is_empty();
     json!({
         "profile": profile.name,
-        "status": if session_index_path == SessionIndexPath::NarrowTimeOnly {
+        "status": if session_index_path == SessionIndexPath::HybridPromoted {
+            "hybrid_session_index_diagnostic_only"
+        } else if session_index_path == SessionIndexPath::NarrowTimeOnly {
             "session_index_path_diagnostic_only"
         } else if qualified {
             "qualified"
@@ -549,7 +612,9 @@ fn qualify_profile(
         } else {
             "measurement_only_not_qualified"
         },
-        "qualification_claim": if session_index_path == SessionIndexPath::NarrowTimeOnly {
+        "qualification_claim": if session_index_path == SessionIndexPath::HybridPromoted {
+            "none; test-only hybrid session-index path is diagnostic only"
+        } else if session_index_path == SessionIndexPath::NarrowTimeOnly {
             "none; narrow session-index path is diagnostic only"
         } else if page_size_diagnostic_only {
             "none; page-size sensitivity measurement is diagnostic only"
@@ -572,7 +637,7 @@ fn qualify_profile(
         },
         "candidate_admission_order": admission_order.label(),
         "candidate_session_index_path": session_index_path.label(),
-        "session_index_path_diagnostic_only": session_index_path == SessionIndexPath::NarrowTimeOnly,
+        "session_index_path_diagnostic_only": session_index_path != SessionIndexPath::FullOrder,
         "admission": {
             "matched_batch_digest_inputs": true,
             "v1_and_compact_inserted_rows": admitted_observations,
@@ -582,6 +647,7 @@ fn qualify_profile(
         "read_equivalence": {
             "all_surfaces_equivalent": read_equivalence,
             "c07_observation_history": history,
+            "c07_session_scoped_observation_history": session_history,
             "c08_session_roster": sessions,
             "c09_usage_projection": usage,
         },
@@ -595,9 +661,12 @@ fn qualify_profile(
             },
             "target_allocated_reduction_percent": 50,
             "target_met": target_met,
+            "target_allocated_ceiling_bytes": target_allocated_ceiling_bytes,
+            "target_allocated_headroom_bytes": target_allocated_headroom_bytes,
             "v1": v1_storage,
             "compact": compact_storage,
             "comparison": storage_comparison,
+            "session_index_accounting": session_index_accounting,
         },
         "qualified": qualified,
         "blockers": blockers,
@@ -975,6 +1044,175 @@ fn verify_observation_pages(
             ..ObservationQuery::latest(HISTORY_PAGE_SIZE)
         };
     }
+}
+
+/// Reads every canonical A01 observation again through its exact source and
+/// session. This makes the hybrid C07 path exercise the full 20,000-row
+/// fixture, pinned to one roster snapshot, rather than only testing the global
+/// time-index path.
+fn verify_session_observation_pages(
+    v1: &Store,
+    compact: &SyntheticCandidateFixture,
+    expected_rows: usize,
+) -> Value {
+    const SESSION_PAGE_LIMIT: usize = 64;
+    let roster = match v1.query_sessions(&SessionQuery::latest(256)) {
+        Ok(page) => page,
+        Err(error) => {
+            return json!({
+                "matched": false,
+                "complete": false,
+                "rows": 0,
+                "sessions": 0,
+                "pages": 0,
+                "blockers": [format!("V1 C08 roster for scoped C07 reads failed: {error}")],
+            });
+        }
+    };
+    let mut rows = 0usize;
+    let mut pages = 0usize;
+    let mut matched = true;
+    let mut blockers = Vec::new();
+    let mut digest = Sha256::new();
+    for session in &roster.sessions {
+        let harness_id = session.harness_id.as_str().to_owned();
+        let session_id = session.session_id.clone();
+        let mut query = ObservationQuery {
+            harness_id: Some(harness_id.clone()),
+            session_id: Some(session_id.clone()),
+            snapshot_id: Some(roster.snapshot_id),
+            limit: SESSION_PAGE_LIMIT,
+            before: None,
+        };
+        loop {
+            let v1_page = match v1.query_observations(&query) {
+                Ok(page) => page,
+                Err(error) => {
+                    matched = false;
+                    blockers.push(format!(
+                        "V1 C07 scoped page {pages} failed for {harness_id}/{session_id}: {error}"
+                    ));
+                    break;
+                }
+            };
+            let compact_page = match compact.query_observations(&query) {
+                Ok(page) => page,
+                Err(error) => {
+                    matched = false;
+                    blockers.push(format!(
+                        "compact C07 scoped page {pages} failed for {harness_id}/{session_id}: {error}"
+                    ));
+                    break;
+                }
+            };
+            if compact_page != v1_page {
+                matched = false;
+                blockers.push(format!(
+                    "C07 V1/compact scoped page {pages} differs for {harness_id}/{session_id}"
+                ));
+            }
+            rows += v1_page.observations.len();
+            pages += 1;
+            digest.update(
+                serde_json::to_vec(&v1_page.observations)
+                    .expect("serialize one bounded scoped C07 page"),
+            );
+            digest.update(b"\n");
+            if !v1_page.has_more {
+                break;
+            }
+            let Some(before) = v1_page.older_position() else {
+                matched = false;
+                blockers.push(format!(
+                    "C07 scoped page for {harness_id}/{session_id} has_more without a cursor"
+                ));
+                break;
+            };
+            query = ObservationQuery {
+                harness_id: Some(harness_id.clone()),
+                session_id: Some(session_id.clone()),
+                snapshot_id: Some(v1_page.snapshot_id),
+                before: Some(before),
+                limit: SESSION_PAGE_LIMIT,
+            };
+        }
+    }
+    let complete = roster.sessions.len() == 200 && rows == expected_rows;
+    if !complete {
+        blockers.push(format!(
+            "C07 scoped reads covered {} rows across {} sessions; expected {expected_rows} rows across 200 sessions",
+            rows,
+            roster.sessions.len()
+        ));
+    }
+    json!({
+        "matched": matched,
+        "complete": complete,
+        "rows": rows,
+        "sessions": roster.sessions.len(),
+        "pages": pages,
+        "page_limit": SESSION_PAGE_LIMIT,
+        "snapshot_id": roster.snapshot_id,
+        "logical_sha256": format!("{:x}", digest.finalize()),
+        "blockers": blockers,
+    })
+}
+
+fn session_index_accounting(connection: &Connection, path: SessionIndexPath) -> Value {
+    let measurement = v2_indexes::measure_observation_storage(connection)
+        .expect("measure synthetic candidate session-index storage with dbstat");
+    let bytes = |name: &str| measurement.index_bytes.get(name).copied().unwrap_or(0);
+    let (promoted_groups, promoted_rows, group_table_bytes) =
+        if path == SessionIndexPath::HybridPromoted {
+            let groups = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM agenturm_c10_dense_session_groups",
+                    [],
+                    |row| row.get::<_, u64>(0),
+                )
+                .expect("count promoted C10 session groups");
+            let rows = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM agenturm_observations
+                     WHERE c10_test_order_promoted = 1",
+                    [],
+                    |row| row.get::<_, u64>(0),
+                )
+                .expect("count promoted C10 session observations");
+            let group_bytes = connection
+                .query_row(
+                    "SELECT COALESCE(SUM(pgsize), 0)
+                     FROM dbstat WHERE name = 'agenturm_c10_dense_session_groups'",
+                    [],
+                    |row| row.get::<_, u64>(0),
+                )
+                .expect("measure C10 promoted-group table bytes");
+            (groups, rows, group_bytes)
+        } else {
+            (0, 0, 0)
+        };
+    let narrow_index_bytes = bytes("agenturm_observations_by_session");
+    let dense_order_index_bytes = bytes("agenturm_observations_by_dense_session");
+    json!({
+        "method": "SQLite dbstat committed page bytes; group counts are exact row counts",
+        "observation_table_bytes": measurement.observation_table_bytes,
+        "narrow_session_time_index_bytes": narrow_index_bytes,
+        "promoted_dense_order_index_bytes": dense_order_index_bytes,
+        "promoted_group_table_bytes": group_table_bytes,
+        "hybrid_order_sidecar_bytes": dense_order_index_bytes + group_table_bytes,
+        "session_index_and_sidecar_bytes": narrow_index_bytes
+            + dense_order_index_bytes + group_table_bytes,
+        "original_full_order_index_bytes": if path == SessionIndexPath::FullOrder {
+            narrow_index_bytes
+        } else {
+            0
+        },
+        "promoted_group_count": promoted_groups,
+        "promoted_observation_count": promoted_rows,
+        "all_secondary_index_bytes": measurement.secondary_index_bytes,
+        "all_index_bytes": measurement.all_index_bytes,
+        "dbstat_total_bytes": measurement.dbstat_total_bytes,
+    })
 }
 
 fn verify_sessions(

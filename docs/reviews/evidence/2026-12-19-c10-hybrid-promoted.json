@@ -1,0 +1,663 @@
+{
+  "overall_status": "measurement_only_not_qualified",
+  "profiles": [
+    {
+      "admission": {
+        "matched_batch_digest_inputs": true,
+        "retention_actions": 0,
+        "retention_state_equivalent": true,
+        "v1_and_compact_inserted_rows": 20000
+      },
+      "blockers": [
+        "C09 usage: C09 unscoped query is scan-limited (V1=true, compact=true)"
+      ],
+      "candidate_admission_order": "producer-batch",
+      "candidate_session_index_path": "hybrid-promoted",
+      "compact_inventory": {
+        "freelist_count": 0,
+        "journal_mode": "wal",
+        "page_bytes": 10522624,
+        "page_count": 2569,
+        "page_size": 4096,
+        "retention_state": [
+          [
+            1,
+            0,
+            0,
+            0
+          ]
+        ],
+        "synchronous": 2,
+        "tables": {
+          "agenturm_c10_dense_session_groups": 0,
+          "agenturm_content_cursor_proofs": 0,
+          "agenturm_content_grants": 0,
+          "agenturm_eval_detail_admissions": 0,
+          "agenturm_eval_details": 0,
+          "agenturm_eval_outcomes": 0,
+          "agenturm_history_batches": 80,
+          "agenturm_ingest_receipts": 80,
+          "agenturm_observations": 20000,
+          "agenturm_request_index": 0,
+          "agenturm_request_index_state": 1,
+          "agenturm_retention_state": 1,
+          "agenturm_retired_observations": 0,
+          "agenturm_session_summaries": 200,
+          "agenturm_source_state": 2,
+          "agenturm_store_meta": 3,
+          "agenturm_v2_session_keys": 200,
+          "agenturm_v2_source_keys": 2
+        },
+        "wal_autocheckpoint": 0
+      },
+      "expected_projection": [
+        {
+          "actual": {
+            "by_kind": {
+              "usage": 10000
+            },
+            "logical_sha256": "a5e1a7a356e2f17c56d4e635bbf8d6ee268a6679d9306d39a23dfceb9422d628",
+            "rows": 10000
+          },
+          "expected": {
+            "by_kind": {
+              "usage": 10000
+            },
+            "logical_sha256": "a5e1a7a356e2f17c56d4e635bbf8d6ee268a6679d9306d39a23dfceb9422d628",
+            "rows": 10000
+          },
+          "matched": true,
+          "source_id": "fixture.storage-a"
+        },
+        {
+          "actual": {
+            "by_kind": {
+              "usage": 10000
+            },
+            "logical_sha256": "e9e3957a25b2e610642f77f95c168af1ee02e254543f05e171582873b7d66197",
+            "rows": 10000
+          },
+          "expected": {
+            "by_kind": {
+              "usage": 10000
+            },
+            "logical_sha256": "e9e3957a25b2e610642f77f95c168af1ee02e254543f05e171582873b7d66197",
+            "rows": 10000
+          },
+          "matched": true,
+          "source_id": "fixture.storage-b"
+        }
+      ],
+      "producer": {
+        "batches": 80,
+        "contract": "scripts/storage_v2/source.py",
+        "expected_projection_contract": "scripts/storage_v2/expected.py:adapter_facts",
+        "maximum_batch_records": 256,
+        "mode": "usage",
+        "producer_records": 20000,
+        "records_per_source": 10000,
+        "seed": 35035,
+        "sessions": 200,
+        "source_ids": [
+          "fixture.storage-a",
+          "fixture.storage-b"
+        ]
+      },
+      "profile": "standard",
+      "qualification_claim": "none; test-only hybrid session-index path is diagnostic only",
+      "qualified": false,
+      "read_equivalence": {
+        "all_surfaces_equivalent": false,
+        "c07_observation_history": {
+          "blockers": [],
+          "complete": true,
+          "logical_sha256": "e07c65c9ea01aa50d3f104172fc0623dd1123757ef62231b0fdc1601f5bdb0ad",
+          "matched": true,
+          "page_limit": 2048,
+          "pages": 10,
+          "rows": 20000
+        },
+        "c07_session_scoped_observation_history": {
+          "blockers": [],
+          "complete": true,
+          "logical_sha256": "64e58478700e0c312e74f3835a4310e05391c6edad5720dbaee79ee81dc6d536",
+          "matched": true,
+          "page_limit": 64,
+          "pages": 400,
+          "rows": 20000,
+          "sessions": 200,
+          "snapshot_id": 80
+        },
+        "c08_session_roster": {
+          "blockers": [],
+          "complete": true,
+          "has_more": false,
+          "lifecycle_coverage_partial": false,
+          "logical_sha256": "1ed87cbd7b9264c8aea6f1ad1e1e13b24745a664bd32ead8702e5f83e73c98a4",
+          "matched": true,
+          "sessions": 200
+        },
+        "c09_usage_projection": {
+          "blockers": [
+            "C09 unscoped query is scan-limited (V1=true, compact=true)"
+          ],
+          "complete": false,
+          "logical_sha256": "199340b3ccf5a14bc81d35ff4ccbd6269aa238f12f2f193203bd91c36aa5a842",
+          "matched": true,
+          "native_reports": 16384,
+          "scan_limited": {
+            "compact": true,
+            "v1": true
+          },
+          "scope": "bounded unscoped seven-day C09 query"
+        }
+      },
+      "sealed_query_row_counts": {
+        "compact": {
+          "observations": 20000,
+          "receipts": 80,
+          "tables": {
+            "agenturm_c10_dense_session_groups": 0,
+            "agenturm_content_cursor_proofs": 0,
+            "agenturm_content_grants": 0,
+            "agenturm_eval_detail_admissions": 0,
+            "agenturm_eval_details": 0,
+            "agenturm_eval_outcomes": 0,
+            "agenturm_history_batches": 80,
+            "agenturm_ingest_receipts": 80,
+            "agenturm_observations": 20000,
+            "agenturm_request_index": 0,
+            "agenturm_request_index_state": 1,
+            "agenturm_retention_state": 1,
+            "agenturm_retired_observations": 0,
+            "agenturm_session_summaries": 200,
+            "agenturm_source_state": 2,
+            "agenturm_store_meta": 3,
+            "agenturm_v2_session_keys": 200,
+            "agenturm_v2_source_keys": 2
+          }
+        },
+        "v1": {
+          "observations": 20000,
+          "receipts": 80,
+          "tables": {
+            "agenturm_content_cursor_proofs": 0,
+            "agenturm_content_grants": 0,
+            "agenturm_eval_detail_admissions": 0,
+            "agenturm_eval_details": 0,
+            "agenturm_eval_outcomes": 0,
+            "agenturm_history_batches": 80,
+            "agenturm_ingest_receipts": 80,
+            "agenturm_native_attention_events": 0,
+            "agenturm_native_attention_senders": 0,
+            "agenturm_observations": 20000,
+            "agenturm_request_index": 0,
+            "agenturm_request_index_state": 1,
+            "agenturm_retention_state": 1,
+            "agenturm_retired_observations": 0,
+            "agenturm_session_catalog_state": 1,
+            "agenturm_session_summaries": 200,
+            "agenturm_source_state": 2,
+            "agenturm_store_meta": 2,
+            "agenturm_telemetry_payloads": 0
+          }
+        }
+      },
+      "status": "hybrid_session_index_diagnostic_only",
+      "storage": {
+        "basis": "raw sealed history.sqlite + history.sqlite-wal + history.sqlite-shm (+ any SQLite journal present)",
+        "compact": {
+          "allocated_bytes": 30457856,
+          "files": {
+            "history.sqlite": {
+              "allocated_bytes": 4096,
+              "logical_bytes": 4096,
+              "sha256": "edbee11a2e909b4413b8e2265b665c0f156aaba120e5c715a11d8fc30ba789d7"
+            },
+            "history.sqlite-shm": {
+              "allocated_bytes": 65536,
+              "logical_bytes": 65536,
+              "sha256": "d75e376cef19506dbf73238f8df175e0bcdf4ed54893324309dbb4280a70be4d"
+            },
+            "history.sqlite-wal": {
+              "allocated_bytes": 30388224,
+              "logical_bytes": 30380912,
+              "sha256": "517a1d8f4ec5d928b03734d439204a87f4da8d79c4c39c74129dadc9ff4ec6a9"
+            }
+          },
+          "logical_bytes": 30450544
+        },
+        "comparison": {
+          "allocated_bytes": {
+            "compact": 30457856,
+            "v1": 65560576
+          },
+          "allocated_savings_basis_points": 5354,
+          "logical_bytes": {
+            "compact": 30450544,
+            "v1": 65555312
+          },
+          "logical_savings_basis_points": 5354
+        },
+        "page_size_bytes": 4096,
+        "page_size_sensitivity_diagnostic_only": false,
+        "session_index_accounting": {
+          "all_index_bytes": 5627904,
+          "all_secondary_index_bytes": 4853760,
+          "dbstat_total_bytes": 10522624,
+          "hybrid_order_sidecar_bytes": 8192,
+          "method": "SQLite dbstat committed page bytes; group counts are exact row counts",
+          "narrow_session_time_index_bytes": 405504,
+          "observation_table_bytes": 4640768,
+          "original_full_order_index_bytes": 0,
+          "promoted_dense_order_index_bytes": 4096,
+          "promoted_group_count": 0,
+          "promoted_group_table_bytes": 4096,
+          "promoted_observation_count": 0,
+          "session_index_and_sidecar_bytes": 413696
+        },
+        "target_allocated_ceiling_bytes": 32780288,
+        "target_allocated_headroom_bytes": 2322432,
+        "target_allocated_reduction_percent": 50,
+        "target_met": true,
+        "v1": {
+          "allocated_bytes": 65560576,
+          "files": {
+            "history.sqlite": {
+              "allocated_bytes": 237568,
+              "logical_bytes": 237568,
+              "sha256": "b5238e336826c74aa3f56acaa277bd2bf5f8835222840eeac8721e87586d7864"
+            },
+            "history.sqlite-shm": {
+              "allocated_bytes": 131072,
+              "logical_bytes": 131072,
+              "sha256": "f34e3569cc57795117583cd408424a62278664319f942421974de79b90667e81"
+            },
+            "history.sqlite-wal": {
+              "allocated_bytes": 65191936,
+              "logical_bytes": 65186672,
+              "sha256": "87a57eff12382a8734f0120929aebb253973b893f797c13af38c1bdb89b0f4c3"
+            }
+          },
+          "logical_bytes": 65555312
+        },
+        "wal_frames": {
+          "compact": 7374,
+          "v1": 15822
+        }
+      },
+      "v1_inventory": {
+        "freelist_count": 0,
+        "journal_mode": "wal",
+        "page_bytes": 15314944,
+        "page_count": 3739,
+        "page_size": 4096,
+        "retention_state": [
+          [
+            1,
+            0,
+            0,
+            0
+          ]
+        ],
+        "synchronous": 2,
+        "tables": {
+          "agenturm_content_cursor_proofs": 0,
+          "agenturm_content_grants": 0,
+          "agenturm_eval_detail_admissions": 0,
+          "agenturm_eval_details": 0,
+          "agenturm_eval_outcomes": 0,
+          "agenturm_history_batches": 80,
+          "agenturm_ingest_receipts": 80,
+          "agenturm_native_attention_events": 0,
+          "agenturm_native_attention_senders": 0,
+          "agenturm_observations": 20000,
+          "agenturm_request_index": 0,
+          "agenturm_request_index_state": 1,
+          "agenturm_retention_state": 1,
+          "agenturm_retired_observations": 0,
+          "agenturm_session_catalog_state": 1,
+          "agenturm_session_summaries": 200,
+          "agenturm_source_state": 2,
+          "agenturm_store_meta": 2,
+          "agenturm_telemetry_payloads": 0
+        },
+        "wal_autocheckpoint": 0
+      },
+      "workload_not_exercised": [
+        "tool lifecycle facts are absent from this workload"
+      ]
+    },
+    {
+      "admission": {
+        "matched_batch_digest_inputs": true,
+        "retention_actions": 0,
+        "retention_state_equivalent": true,
+        "v1_and_compact_inserted_rows": 20000
+      },
+      "blockers": [],
+      "candidate_admission_order": "producer-batch",
+      "candidate_session_index_path": "hybrid-promoted",
+      "compact_inventory": {
+        "freelist_count": 0,
+        "journal_mode": "wal",
+        "page_bytes": 8028160,
+        "page_count": 1960,
+        "page_size": 4096,
+        "retention_state": [
+          [
+            1,
+            0,
+            0,
+            0
+          ]
+        ],
+        "synchronous": 2,
+        "tables": {
+          "agenturm_c10_dense_session_groups": 0,
+          "agenturm_content_cursor_proofs": 0,
+          "agenturm_content_grants": 0,
+          "agenturm_eval_detail_admissions": 0,
+          "agenturm_eval_details": 0,
+          "agenturm_eval_outcomes": 0,
+          "agenturm_history_batches": 82,
+          "agenturm_ingest_receipts": 82,
+          "agenturm_observations": 20000,
+          "agenturm_request_index": 0,
+          "agenturm_request_index_state": 1,
+          "agenturm_retention_state": 1,
+          "agenturm_retired_observations": 0,
+          "agenturm_session_summaries": 200,
+          "agenturm_source_state": 2,
+          "agenturm_store_meta": 3,
+          "agenturm_v2_session_keys": 200,
+          "agenturm_v2_source_keys": 2
+        },
+        "wal_autocheckpoint": 0
+      },
+      "expected_projection": [
+        {
+          "actual": {
+            "by_kind": {
+              "tool": 10000
+            },
+            "logical_sha256": "16ea21873907588290eabac32fcc2371eed67a06efe34d750fa3fb2adcc455de",
+            "rows": 10000
+          },
+          "expected": {
+            "by_kind": {
+              "tool": 10000
+            },
+            "logical_sha256": "16ea21873907588290eabac32fcc2371eed67a06efe34d750fa3fb2adcc455de",
+            "rows": 10000
+          },
+          "matched": true,
+          "source_id": "fixture.storage-a"
+        },
+        {
+          "actual": {
+            "by_kind": {
+              "tool": 10000
+            },
+            "logical_sha256": "60d988680d559e802c50a402cf118633d0fbb59c26d1b359385b7272297437a1",
+            "rows": 10000
+          },
+          "expected": {
+            "by_kind": {
+              "tool": 10000
+            },
+            "logical_sha256": "60d988680d559e802c50a402cf118633d0fbb59c26d1b359385b7272297437a1",
+            "rows": 10000
+          },
+          "matched": true,
+          "source_id": "fixture.storage-b"
+        }
+      ],
+      "producer": {
+        "batches": 82,
+        "contract": "scripts/storage_v2/source.py",
+        "expected_projection_contract": "scripts/storage_v2/expected.py:adapter_facts",
+        "maximum_batch_records": 256,
+        "mode": "tool-heavy",
+        "producer_records": 20000,
+        "records_per_source": 10000,
+        "seed": 35035,
+        "sessions": 200,
+        "source_ids": [
+          "fixture.storage-a",
+          "fixture.storage-b"
+        ]
+      },
+      "profile": "tool-heavy",
+      "qualification_claim": "none; test-only hybrid session-index path is diagnostic only",
+      "qualified": false,
+      "read_equivalence": {
+        "all_surfaces_equivalent": true,
+        "c07_observation_history": {
+          "blockers": [],
+          "complete": true,
+          "logical_sha256": "416e2b2e85128e24cccdd8ce0648a48a85b5725c87fc28cdc77b9327f3c85a07",
+          "matched": true,
+          "page_limit": 2048,
+          "pages": 10,
+          "rows": 20000
+        },
+        "c07_session_scoped_observation_history": {
+          "blockers": [],
+          "complete": true,
+          "logical_sha256": "fcd9cdf1e3beac5632b7138c146f4ace9634110206758669fe375f517e7688e6",
+          "matched": true,
+          "page_limit": 64,
+          "pages": 400,
+          "rows": 20000,
+          "sessions": 200,
+          "snapshot_id": 82
+        },
+        "c08_session_roster": {
+          "blockers": [],
+          "complete": true,
+          "has_more": false,
+          "lifecycle_coverage_partial": false,
+          "logical_sha256": "bc4145b5dda491ef0f5c88ac84305e324047bf27b6ac081d3774a343f0d12480",
+          "matched": true,
+          "sessions": 200
+        },
+        "c09_usage_projection": {
+          "blockers": [],
+          "complete": true,
+          "logical_sha256": "30305196798da07e799858bb96e9497ed4c22162198bb04e6dc1afecc18602a7",
+          "matched": true,
+          "native_reports": 0,
+          "scan_limited": {
+            "compact": false,
+            "v1": false
+          },
+          "scope": "bounded unscoped seven-day C09 query"
+        }
+      },
+      "sealed_query_row_counts": {
+        "compact": {
+          "observations": 20000,
+          "receipts": 82,
+          "tables": {
+            "agenturm_c10_dense_session_groups": 0,
+            "agenturm_content_cursor_proofs": 0,
+            "agenturm_content_grants": 0,
+            "agenturm_eval_detail_admissions": 0,
+            "agenturm_eval_details": 0,
+            "agenturm_eval_outcomes": 0,
+            "agenturm_history_batches": 82,
+            "agenturm_ingest_receipts": 82,
+            "agenturm_observations": 20000,
+            "agenturm_request_index": 0,
+            "agenturm_request_index_state": 1,
+            "agenturm_retention_state": 1,
+            "agenturm_retired_observations": 0,
+            "agenturm_session_summaries": 200,
+            "agenturm_source_state": 2,
+            "agenturm_store_meta": 3,
+            "agenturm_v2_session_keys": 200,
+            "agenturm_v2_source_keys": 2
+          }
+        },
+        "v1": {
+          "observations": 20000,
+          "receipts": 82,
+          "tables": {
+            "agenturm_content_cursor_proofs": 0,
+            "agenturm_content_grants": 0,
+            "agenturm_eval_detail_admissions": 0,
+            "agenturm_eval_details": 0,
+            "agenturm_eval_outcomes": 0,
+            "agenturm_history_batches": 82,
+            "agenturm_ingest_receipts": 82,
+            "agenturm_native_attention_events": 0,
+            "agenturm_native_attention_senders": 0,
+            "agenturm_observations": 20000,
+            "agenturm_request_index": 0,
+            "agenturm_request_index_state": 1,
+            "agenturm_retention_state": 1,
+            "agenturm_retired_observations": 0,
+            "agenturm_session_catalog_state": 1,
+            "agenturm_session_summaries": 200,
+            "agenturm_source_state": 2,
+            "agenturm_store_meta": 2,
+            "agenturm_telemetry_payloads": 0
+          }
+        }
+      },
+      "status": "hybrid_session_index_diagnostic_only",
+      "storage": {
+        "basis": "raw sealed history.sqlite + history.sqlite-wal + history.sqlite-shm (+ any SQLite journal present)",
+        "compact": {
+          "allocated_bytes": 26767360,
+          "files": {
+            "history.sqlite": {
+              "allocated_bytes": 4096,
+              "logical_bytes": 4096,
+              "sha256": "edbee11a2e909b4413b8e2265b665c0f156aaba120e5c715a11d8fc30ba789d7"
+            },
+            "history.sqlite-shm": {
+              "allocated_bytes": 65536,
+              "logical_bytes": 65536,
+              "sha256": "84352f9cb748e453f8be3ab203520bc414f5005a0e48a2da184f4993e9db0a40"
+            },
+            "history.sqlite-wal": {
+              "allocated_bytes": 26697728,
+              "logical_bytes": 26693512,
+              "sha256": "95d3f8eea9223995655779b07e61ed8311874be0aabea527ec8d0a7ed649e280"
+            }
+          },
+          "logical_bytes": 26763144
+        },
+        "comparison": {
+          "allocated_bytes": {
+            "compact": 26767360,
+            "v1": 61136896
+          },
+          "allocated_savings_basis_points": 5621,
+          "logical_bytes": {
+            "compact": 26763144,
+            "v1": 61130432
+          },
+          "logical_savings_basis_points": 5621
+        },
+        "page_size_bytes": 4096,
+        "page_size_sensitivity_diagnostic_only": false,
+        "session_index_accounting": {
+          "all_index_bytes": 3891200,
+          "all_secondary_index_bytes": 3117056,
+          "dbstat_total_bytes": 8028160,
+          "hybrid_order_sidecar_bytes": 8192,
+          "method": "SQLite dbstat committed page bytes; group counts are exact row counts",
+          "narrow_session_time_index_bytes": 405504,
+          "observation_table_bytes": 3883008,
+          "original_full_order_index_bytes": 0,
+          "promoted_dense_order_index_bytes": 4096,
+          "promoted_group_count": 0,
+          "promoted_group_table_bytes": 4096,
+          "promoted_observation_count": 0,
+          "session_index_and_sidecar_bytes": 413696
+        },
+        "target_allocated_ceiling_bytes": 30568448,
+        "target_allocated_headroom_bytes": 3801088,
+        "target_allocated_reduction_percent": 50,
+        "target_met": true,
+        "v1": {
+          "allocated_bytes": 61136896,
+          "files": {
+            "history.sqlite": {
+              "allocated_bytes": 237568,
+              "logical_bytes": 237568,
+              "sha256": "9c3cfb6dce6662b29974781cabdc82ba5b2fa00f3d34724542cf810a0b8a5ac6"
+            },
+            "history.sqlite-shm": {
+              "allocated_bytes": 131072,
+              "logical_bytes": 131072,
+              "sha256": "62b8ccdaa91e070253d79ec7a522f2341b6b00fcabd315cce2498c2fb3ad77f3"
+            },
+            "history.sqlite-wal": {
+              "allocated_bytes": 60768256,
+              "logical_bytes": 60761792,
+              "sha256": "31df673e145e21b36288bff7906feedc00c143aa48575487c3ded24f62514b49"
+            }
+          },
+          "logical_bytes": 61130432
+        },
+        "wal_frames": {
+          "compact": 6479,
+          "v1": 14748
+        }
+      },
+      "v1_inventory": {
+        "freelist_count": 0,
+        "journal_mode": "wal",
+        "page_bytes": 12857344,
+        "page_count": 3139,
+        "page_size": 4096,
+        "retention_state": [
+          [
+            1,
+            0,
+            0,
+            0
+          ]
+        ],
+        "synchronous": 2,
+        "tables": {
+          "agenturm_content_cursor_proofs": 0,
+          "agenturm_content_grants": 0,
+          "agenturm_eval_detail_admissions": 0,
+          "agenturm_eval_details": 0,
+          "agenturm_eval_outcomes": 0,
+          "agenturm_history_batches": 82,
+          "agenturm_ingest_receipts": 82,
+          "agenturm_native_attention_events": 0,
+          "agenturm_native_attention_senders": 0,
+          "agenturm_observations": 20000,
+          "agenturm_request_index": 0,
+          "agenturm_request_index_state": 1,
+          "agenturm_retention_state": 1,
+          "agenturm_retired_observations": 0,
+          "agenturm_session_catalog_state": 1,
+          "agenturm_session_summaries": 200,
+          "agenturm_source_state": 2,
+          "agenturm_store_meta": 2,
+          "agenturm_telemetry_payloads": 0
+        },
+        "wal_autocheckpoint": 0
+      },
+      "workload_not_exercised": [
+        "native usage facts are absent from this workload"
+      ]
+    }
+  ],
+  "qualification": "full-fixture measurement only; each profile is qualified only if exact projection, paged parity, and the 50% allocated-storage target pass",
+  "schema": "agenturm-storage-v2-c10-disk-qualification/1",
+  "seed": 35035,
+  "unsupported": [
+    "A01 large, telemetry-heavy, payload-heavy, and long-id workloads",
+    "OTLP ingestion, telemetry payloads, linked traces, host inventory, retention pruning, and migration",
+    "production runtime collection/decoder path; batches come from the checked-in A01 source.py framed producer and are admitted directly to both stores"
+  ]
+}

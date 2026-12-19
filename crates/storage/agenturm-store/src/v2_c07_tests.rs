@@ -1758,6 +1758,372 @@ fn v2_c07_narrow_session_index_ties_and_pinned_newer_rows() {
 }
 
 #[test]
+fn v2_c07_hybrid_dense_ties_and_pinned_watermark() {
+    let mut fixture = PairFixture::open("hybrid-session-index");
+    let mut tied = Vec::with_capacity(4096);
+    for index in 0..4094 {
+        tied.push(activity(
+            &format!("tie-{index:04}"),
+            "hybrid-session",
+            TIE_TIME,
+        ));
+    }
+    tied.push(activity_with(
+        "tie-4094",
+        0,
+        "hybrid-session",
+        None,
+        None,
+        TIE_TIME,
+        "revision-zero",
+    ));
+    tied.push(activity_with(
+        "tie-4094",
+        1,
+        "hybrid-session",
+        None,
+        None,
+        TIE_TIME,
+        "revision-one",
+    ));
+    assert_eq!(tied.len(), 4096);
+    for batch in tied.chunks(1_000) {
+        fixture.commit_source(ALPHA, batch.to_vec());
+    }
+
+    let scoped = ObservationQuery {
+        harness_id: Some(ALPHA.to_owned()),
+        session_id: Some("hybrid-session".to_owned()),
+        ..ObservationQuery::latest(2)
+    };
+    let old_first = fixture
+        .v1
+        .query_observations(&scoped)
+        .expect("capture initial C07 snapshot");
+    assert_eq!(old_first.observations.len(), 2);
+    let snapshot_id = old_first.snapshot_id;
+    let revision_one = fixture
+        .v1
+        .query_observations(&ObservationQuery {
+            limit: 1,
+            ..scoped.clone()
+        })
+        .expect("read newest tied revision");
+    assert_eq!(revision_one.observations[0].event_id, "tie-4094");
+    assert_eq!(revision_one.observations[0].revision, 1);
+    let revision_cursor = revision_one
+        .older_position()
+        .expect("revision cursor is available");
+    let revision_zero_query = ObservationQuery {
+        before: Some(revision_cursor),
+        snapshot_id: Some(snapshot_id),
+        limit: 1,
+        ..scoped.clone()
+    };
+    let revision_zero = fixture
+        .v1
+        .query_observations(&revision_zero_query)
+        .expect("read immediately older revision");
+    assert_eq!(revision_zero.observations[0].event_id, "tie-4094");
+    assert_eq!(revision_zero.observations[0].revision, 0);
+
+    let mut appended = Vec::with_capacity(4098);
+    appended.push(activity_with(
+        "tie-0000",
+        1,
+        "hybrid-session",
+        None,
+        None,
+        TIE_TIME,
+        "corrected-after-snapshot",
+    ));
+    for index in 0..4097 {
+        appended.push(activity(
+            &format!("newer-{index:05}"),
+            "hybrid-session",
+            TIE_TIME + 1,
+        ));
+    }
+    for batch in appended.chunks(1_000) {
+        fixture.commit_source(ALPHA, batch.to_vec());
+    }
+
+    let tie_query = ObservationQuery {
+        before: Some(ObservationPosition {
+            observed_at_unix_ns: TIE_TIME + 1,
+            harness_id: ALPHA.to_owned(),
+            event_id: "0".to_owned(),
+            revision: 0,
+            snapshot_id,
+        }),
+        snapshot_id: Some(snapshot_id),
+        ..scoped.clone()
+    };
+    let pinned_query = ObservationQuery {
+        snapshot_id: Some(snapshot_id),
+        ..scoped.clone()
+    };
+    let (wide_tie_page, wide_tie_work, wide_tie_steps) =
+        query_with_vm_steps(&fixture.compact, &tie_query);
+    assert_eq!(
+        wide_tie_page,
+        fixture
+            .v1
+            .query_observations(&tie_query)
+            .expect("V1 equal-date tie page")
+    );
+    let (wide_pinned_page, wide_pinned_work, wide_pinned_steps) =
+        query_with_vm_steps(&fixture.compact, &pinned_query);
+    assert_eq!(wide_pinned_page, old_first);
+    let (wide_cursor_page, _, _) = query_with_vm_steps(&fixture.compact, &revision_zero_query);
+    assert_eq!(wide_cursor_page, revision_zero);
+
+    crate::v2_candidate::configure_hybrid_session_index_for_test(&fixture.compact)
+        .expect("install test-only hybrid session index");
+    let _hybrid = super::use_hybrid_session_index_for_test();
+
+    super::reset_hybrid_session_index_test_work();
+    let (hybrid_tie_page, hybrid_tie_work, hybrid_tie_steps) =
+        query_with_vm_steps(&fixture.compact, &tie_query);
+    let hybrid_tie_path = super::hybrid_session_index_test_work();
+    assert_eq!(
+        hybrid_tie_page, wide_tie_page,
+        "hybrid index must preserve the equal-date C07 page"
+    );
+    assert_eq!(hybrid_tie_path.all_newer_groups_skipped, 1);
+    assert_eq!(hybrid_tie_path.dense_rows_returned, 3);
+    assert_eq!(hybrid_tie_path.sparse_rows_examined, 0);
+
+    super::reset_hybrid_session_index_test_work();
+    let (hybrid_pinned_page, hybrid_pinned_work, hybrid_pinned_steps) =
+        query_with_vm_steps(&fixture.compact, &pinned_query);
+    let hybrid_pinned_path = super::hybrid_session_index_test_work();
+    assert_eq!(
+        hybrid_pinned_page, old_first,
+        "hybrid index must honor the original revision snapshot"
+    );
+    assert!(hybrid_pinned_path.all_newer_groups_skipped > 0);
+    assert_eq!(hybrid_pinned_path.sparse_rows_examined, 0);
+    assert!(hybrid_pinned_path.dense_rows_returned <= hybrid_pinned_work.selection_rows_fetched);
+
+    super::reset_hybrid_session_index_test_work();
+    let (hybrid_cursor_page, _, _) = query_with_vm_steps(&fixture.compact, &revision_zero_query);
+    assert_eq!(
+        hybrid_cursor_page, revision_zero,
+        "hybrid index must preserve exclusive revision cursor order"
+    );
+
+    for (wide, hybrid, label) in [
+        (wide_tie_work, hybrid_tie_work, "tie"),
+        (wide_pinned_work, hybrid_pinned_work, "pinned"),
+    ] {
+        assert_eq!(wide.selection_rows_fetched, 3, "{label}: wide selection");
+        assert_eq!(
+            hybrid.selection_rows_fetched, 3,
+            "{label}: hybrid selection"
+        );
+        assert_eq!(hybrid.returned_rows, 2, "{label}: returned page");
+    }
+    let no_worse_tie = hybrid_tie_steps <= wide_tie_steps;
+    let no_worse_pinned = hybrid_pinned_steps <= wide_pinned_steps;
+    println!(
+        "c07_hybrid_session_index: tie vm wide={wide_tie_steps} hybrid={hybrid_tie_steps} \
+         no_worse={no_worse_tie} path={hybrid_tie_path:?}; \
+         pinned vm wide={wide_pinned_steps} hybrid={hybrid_pinned_steps} \
+         no_worse={no_worse_pinned} path={hybrid_pinned_path:?}; \
+         selection rows fetched=3/3, returned rows=2/2; parity=yes"
+    );
+}
+
+#[test]
+fn v2_c07_hybrid_promotion_is_atomic_and_replay_safe() {
+    const SESSION: &str = "promotion-session";
+    let mut fixture = PairFixture::open("hybrid-promotion");
+    crate::v2_candidate::configure_hybrid_session_index_for_test(&fixture.compact)
+        .expect("install hybrid session index before admission");
+
+    let below_threshold: Vec<_> = (0..31)
+        .map(|index| activity(&format!("promotion-{index:02}"), SESSION, TIE_TIME))
+        .collect();
+    fixture.commit_source(ALPHA, below_threshold);
+    let group_count: i64 = fixture
+        .compact
+        .query_row(
+            "SELECT COUNT(*) FROM agenturm_c10_dense_session_groups",
+            [],
+            |row| row.get(0),
+        )
+        .expect("group count below promotion threshold");
+    let promoted_rows: i64 = fixture
+        .compact
+        .query_row(
+            "SELECT COUNT(*) FROM agenturm_observations
+             WHERE c10_test_order_promoted = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("promoted rows below threshold");
+    assert_eq!(group_count, 0);
+    assert_eq!(promoted_rows, 0);
+
+    let batch = ObservationBatch {
+        request_id: "c07-hybrid-promotion-crossing".into(),
+        source_id: ALPHA.into(),
+        expected_cursor: fixture.cursors.get(ALPHA).cloned(),
+        next_cursor: "c07-hybrid-promotion-cursor-32".into(),
+        observations: vec![activity("promotion-31", SESSION, TIE_TIME)],
+    };
+    let fault = v2_admission::test_faults::with_faults(
+        v2_admission::test_faults::FaultAction::Fail,
+        v2_admission::test_faults::FaultAction::None,
+    );
+    let failed = v2_admission::admit_compact_batch(&mut fixture.compact, &batch);
+    drop(fault);
+    assert!(matches!(
+        failed,
+        Err(crate::v2_admission::AdmissionError::InjectedFailure)
+    ));
+    let after_rollback: (i64, i64, i64) = fixture
+        .compact
+        .query_row(
+            "SELECT
+                 (SELECT COUNT(*) FROM agenturm_observations),
+                 (SELECT COUNT(*) FROM agenturm_c10_dense_session_groups),
+                 (SELECT COUNT(*) FROM agenturm_observations
+                  WHERE c10_test_order_promoted = 1)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read hybrid state after rollback");
+    assert_eq!(after_rollback, (31, 0, 0));
+
+    let committed = v2_admission::admit_compact_batch(&mut fixture.compact, &batch)
+        .expect("commit threshold-crossing admission");
+    let sequence = match committed {
+        AdmissionOutcome::Committed {
+            sequence,
+            inserted: 1,
+        } => sequence,
+        other => panic!("unexpected threshold-crossing outcome: {other:?}"),
+    };
+    fixture
+        .v1
+        .commit_batch(&batch)
+        .expect("commit threshold-crossing V1 oracle batch");
+
+    let promoted: (i64, i64, i64) = fixture
+        .compact
+        .query_row(
+            "SELECT row_count, min_history_sequence,
+                    (SELECT COUNT(*) FROM agenturm_observations
+                     WHERE c10_test_order_promoted = 1)
+             FROM agenturm_c10_dense_session_groups
+             WHERE session_key = (
+                 SELECT session_key FROM agenturm_v2_session_keys
+                 WHERE source_key = (
+                     SELECT source_key FROM agenturm_v2_source_keys
+                     WHERE source_id = ?1
+                 ) AND session_id = ?2
+             ) AND observed_at_unix_ns = ?3",
+            params![ALPHA.as_bytes(), SESSION.as_bytes(), TIE_TIME as i64],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read promoted group");
+    assert_eq!(promoted.0, 32);
+    assert_eq!(promoted.2, 32);
+    assert!(promoted.1 > 0);
+
+    let replay = v2_admission::admit_compact_batch(&mut fixture.compact, &batch)
+        .expect("replay threshold-crossing request");
+    assert_eq!(replay, AdmissionOutcome::Replay { sequence });
+    let after_replay: (i64, i64, i64) = fixture
+        .compact
+        .query_row(
+            "SELECT
+                 (SELECT COUNT(*) FROM agenturm_observations),
+                 (SELECT COUNT(*) FROM agenturm_c10_dense_session_groups),
+                 (SELECT row_count FROM agenturm_c10_dense_session_groups
+                  WHERE observed_at_unix_ns = ?1)",
+            [TIE_TIME as i64],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read hybrid state after replay");
+    assert_eq!(after_replay, (32, 1, 32));
+}
+
+#[test]
+fn v2_c07_hybrid_preserves_authorization_and_global_source_ties() {
+    let mut fixture = PairFixture::open("hybrid-auth");
+    for source in [ALPHA, BETA] {
+        fixture.commit_source(
+            source,
+            (0..40)
+                .map(|index| {
+                    activity(
+                        &format!("shared-{index:02}"),
+                        "shared-hybrid-session",
+                        TIE_TIME,
+                    )
+                })
+                .collect(),
+        );
+    }
+    let both = BTreeSet::from([
+        ExtensionId::parse(ALPHA).unwrap(),
+        ExtensionId::parse(BETA).unwrap(),
+    ]);
+    let only_alpha = BTreeSet::from([ExtensionId::parse(ALPHA).unwrap()]);
+    let denied = BTreeSet::from([ExtensionId::parse(GAMMA).unwrap()]);
+    let query = ObservationQuery {
+        session_id: Some("shared-hybrid-session".into()),
+        ..ObservationQuery::latest(7)
+    };
+    let wide_pages = walk_compare(
+        &fixture.v1,
+        &fixture.compact,
+        &query,
+        HistoryRead::Observations {
+            allowed: Some(&both),
+        },
+        7,
+    );
+
+    crate::v2_candidate::configure_hybrid_session_index_for_test(&fixture.compact)
+        .expect("install hybrid session index");
+    let _hybrid = super::use_hybrid_session_index_for_test();
+    let hybrid_pages = walk_compare(
+        &fixture.v1,
+        &fixture.compact,
+        &query,
+        HistoryRead::Observations {
+            allowed: Some(&both),
+        },
+        7,
+    );
+    assert_eq!(hybrid_pages, wide_pages);
+
+    for allowed in [&only_alpha, &denied] {
+        let expected = fixture
+            .v1
+            .query_observations_from_sources(&query, allowed)
+            .expect("V1 authorized history");
+        let actual = query_observations_from_sources(&fixture.compact, &query, allowed)
+            .expect("hybrid authorized history");
+        assert_eq!(actual, expected);
+    }
+    let flattened: Vec<_> = hybrid_pages
+        .iter()
+        .rev()
+        .flat_map(|page| page.observations.iter())
+        .collect();
+    assert!(
+        flattened
+            .windows(2)
+            .all(|pair| ordering_key(pair[0]) <= ordering_key(pair[1]))
+    );
+}
+
+#[test]
 fn v2_c07_limits() {
     let mut fixture = PairFixture::open("limits");
     fixture.commit_source(
