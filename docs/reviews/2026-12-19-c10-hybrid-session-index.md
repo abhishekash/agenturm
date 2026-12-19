@@ -145,3 +145,10 @@ During PR preparation, this branch was normally merged with #622 commit
 `a66b520e6cf5942386a812f29eaab21454c4bf09`, producing merge commit
 `13ee398cf4ca1e6ffb331a5e9b164eb814ece4d5`. The retained measurements were not
 rerun on that merged tree and make no qualification claim.
+
+The merged tree's unset-variable default was verified separately from merge
+commit `13ee398cf4ca1e6ffb331a5e9b164eb814ece4d5`: the C10 runner selected
+`full-order`, and session-scoped C07 matched all 20,000 rows in both profiles.
+Both remained measurement-only/not qualified. This check does not refresh the
+hybrid storage comparison or qualify either diagnostic. See the
+[post-merge default-run JSON](evidence/2026-12-19-c10-merge-full-order-default.json).
