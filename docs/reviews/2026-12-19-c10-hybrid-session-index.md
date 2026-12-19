@@ -142,5 +142,6 @@ The measurements were produced at task commit
 `01c6f4b044ad0fd7dbb0843501d702818507ea65`, based on
 `6e3d79e5cae241285a07b561c4bfd355908769ad`. They are pre-merge evidence.
 During PR preparation, this branch was normally merged with #622 commit
-`a66b520e6cf5942386a812f29eaab21454c4bf09`; the retained measurements were not
+`a66b520e6cf5942386a812f29eaab21454c4bf09`, producing merge commit
+`13ee398cf4ca1e6ffb331a5e9b164eb814ece4d5`. The retained measurements were not
 rerun on that merged tree and make no qualification claim.
