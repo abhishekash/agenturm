@@ -246,6 +246,22 @@ impl SyntheticCandidateFixture {
             .map_err(|error| CandidateError::Admission(error.to_string()))
     }
 
+    /// Replaces the full C07 session ordering index with a diagnostic-only
+    /// `(session_key, observed_at_unix_ns)` index. This deliberately does not
+    /// pass candidate schema validation and is available only to tests.
+    #[cfg(test)]
+    pub(crate) fn configure_narrow_session_index_for_test(
+        &mut self,
+    ) -> std::result::Result<(), CandidateError> {
+        self.connection
+            .execute_batch(
+                "DROP INDEX agenturm_observations_by_session;
+                 CREATE INDEX agenturm_observations_by_session
+                     ON agenturm_observations (session_key, observed_at_unix_ns);",
+            )
+            .map_err(|error| initialization_error("diagnostic narrow session index", error))
+    }
+
     /// Reads the C07 compact observation page.
     pub(crate) fn query_observations(
         &self,
