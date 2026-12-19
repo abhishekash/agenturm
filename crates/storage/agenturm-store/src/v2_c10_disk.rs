@@ -7,7 +7,7 @@
 //! production dispatch path, and it does not claim coverage for A01 workloads
 //! that the compact candidate does not yet support.
 
-use super::SyntheticCandidateFixture;
+use super::{CandidateError, InitializationStage, SyntheticCandidateFixture};
 use crate::v2_indexes;
 use crate::v2_receipts::AdmissionOutcome;
 use crate::{
@@ -1709,6 +1709,79 @@ fn c10_disk_constructor_refuses_existing_database_and_sidecars() {
         fs::read(format!("{}-wal", sidecar_database.display())).expect("operator WAL remains"),
         b"preserve operator sidecar"
     );
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[test]
+fn c10_fresh_disk_candidate_creation_is_atomic_and_reopens_as_compact() {
+    let root = temp_directory();
+    let failed_path = root.join("failed.sqlite");
+    let failure = match SyntheticCandidateFixture::create_new_disk_failing_after(
+        &failed_path,
+        InitializationStage::C06Indexes,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("injected partial initialization published a candidate"),
+    };
+    assert_eq!(
+        failure,
+        CandidateError::InjectedInitializationFailure("C06 indexes")
+    );
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        assert!(
+            !PathBuf::from(format!("{}{suffix}", failed_path.display())).exists(),
+            "failed synthetic initialization left owned file suffix {suffix:?}",
+        );
+    }
+
+    let database = root.join("fresh-compact.sqlite");
+    let mut candidate = SyntheticCandidateFixture::create_new_disk(&database)
+        .expect("create a fresh compact schema-36 candidate");
+    let identity = candidate
+        .history_identity()
+        .expect("fresh compact history identity");
+    let batch = ObservationBatch {
+        request_id: "c10-disk-reopen-request".to_owned(),
+        source_id: "fixture.c10-reopen".to_owned(),
+        expected_cursor: None,
+        next_cursor: "c10-disk-reopen-cursor".to_owned(),
+        observations: vec![StoredObservation {
+            event_id: "c10-disk-reopen-event".to_owned(),
+            revision: 0,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some("session-c10-reopen".to_owned()),
+                worker_id: None,
+                turn_id: None,
+                operation_id: None,
+            },
+            observed_at_unix_ns: 7 * USAGE_DAY_NS,
+            kind: ObservationKind::Activity {
+                category: "reopen fixture".to_owned(),
+            },
+        }],
+    };
+    candidate
+        .admit_batch(&batch)
+        .expect("write compact synthetic batch");
+    drop(candidate);
+
+    let reopened = Connection::open(&database).expect("reopen synthetic candidate");
+    super::validate_candidate_shape(&reopened).expect("reopened compact schema-36 shape");
+    assert_eq!(
+        crate::read_history_identity(&reopened).expect("reopened history identity"),
+        identity,
+        "history identity is stable across a close/reopen",
+    );
+    let page = crate::v2_history::query_observations(&reopened, &ObservationQuery::latest(10))
+        .expect("read compact synthetic history after reopen");
+    assert_eq!(page.observations.len(), 1);
+    assert_eq!(page.observations[0].event_id, "c10-disk-reopen-event");
+    assert_eq!(
+        page.observations[0].harness_id.as_str(),
+        "fixture.c10-reopen"
+    );
+    drop(reopened);
     fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
 }
 

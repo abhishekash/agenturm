@@ -1,8 +1,7 @@
 //! Synthetic end-to-end entrypoint and initialization controls for C10.
 
 use super::{
-    CandidateError, InitializationStage, SYNTHETIC_CANDIDATE_SCHEMA_VERSION,
-    SyntheticCandidateFixture,
+    COMPACT_SCHEMA36_CONTRACT, CandidateError, InitializationStage, SyntheticCandidateFixture,
 };
 use crate::v2_admission;
 use crate::v2_receipts::AdmissionOutcome;
@@ -12,7 +11,7 @@ use crate::{
 };
 use agenturm_kernel::retained_history::UsageHistoryQuery;
 use agenturm_kernel::{ObservationQuery, ReadSnapshot};
-use rusqlite::params;
+use rusqlite::{Connection, params};
 
 const DAY_NS: u64 = 86_400_000_000_000;
 const SOURCE: &str = "fixture.c10-source";
@@ -196,7 +195,8 @@ fn c10_entrypoint_composes_c05_admission_and_c07_c09_snapshot_reads() {
         Some("10")
     );
 
-    assert_eq!(SYNTHETIC_CANDIDATE_SCHEMA_VERSION, 1);
+    assert_eq!(COMPACT_SCHEMA36_CONTRACT.target_schema_version, 36);
+    assert_eq!(COMPACT_SCHEMA36_CONTRACT.synthetic_contract_version, 1);
 }
 
 #[test]
@@ -287,6 +287,20 @@ fn c10_shape_validation_rejects_candidate_version_index_and_auxiliary_drift() {
         Err(CandidateError::SchemaMismatch(_))
     ));
 
+    let wrong_target_version = SyntheticCandidateFixture::create().expect("candidate");
+    wrong_target_version
+        .connection
+        .execute(
+            "UPDATE agenturm_store_meta SET value = '35'
+             WHERE key = 'storage_candidate_target_schema_version'",
+            [],
+        )
+        .expect("tamper compact target schema version");
+    assert!(matches!(
+        wrong_target_version.validate_shape(),
+        Err(CandidateError::SchemaMismatch(_))
+    ));
+
     let wrong_index = SyntheticCandidateFixture::create().expect("candidate");
     wrong_index
         .connection
@@ -306,6 +320,207 @@ fn c10_shape_validation_rejects_candidate_version_index_and_auxiliary_drift() {
         wrong_auxiliary.validate_shape(),
         Err(CandidateError::SchemaMismatch(_))
     ));
+}
+
+#[test]
+fn c10_schema36_shape_is_exact_for_indexes_auxiliary_tables_and_history_identity() {
+    let fixture = SyntheticCandidateFixture::create().expect("candidate");
+    let expected = super::expected_schema_object_inventory().expect("reference schema");
+    let actual = super::schema_object_inventory(&fixture.connection).expect("candidate schema");
+    assert_eq!(actual, expected);
+
+    let expected_indexes = expected
+        .keys()
+        .filter(|(kind, _)| kind == "index")
+        .map(|(_, name)| name.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    for required in crate::v2_indexes::INDEX_NAMES {
+        assert!(expected_indexes.contains(required));
+    }
+
+    let expected_tables = expected
+        .keys()
+        .filter(|(kind, _)| kind == "table")
+        .map(|(_, name)| name.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    for required in super::AUXILIARY_TABLES {
+        assert!(expected_tables.contains(required));
+    }
+
+    let identity = fixture.history_identity().expect("history identity");
+    assert_eq!(identity.len(), 32);
+    assert!(
+        identity
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    );
+    fixture.validate_shape().expect("exact compact shape");
+}
+
+#[test]
+fn c10_shape_validation_rejects_unexpected_objects_and_invalid_history_identity() {
+    let unexpected_table = SyntheticCandidateFixture::create().expect("candidate");
+    unexpected_table
+        .connection
+        .execute_batch("CREATE TABLE c10_unexpected_wide_object (source_id TEXT)")
+        .expect("add unrelated/wide object");
+    assert!(matches!(
+        unexpected_table.validate_shape(),
+        Err(CandidateError::SchemaMismatch(_))
+    ));
+
+    let unexpected_index = SyntheticCandidateFixture::create().expect("candidate");
+    unexpected_index
+        .connection
+        .execute_batch(
+            "CREATE INDEX c10_unexpected_wide_index
+             ON agenturm_observations (event_id)",
+        )
+        .expect("add unrelated index");
+    assert!(matches!(
+        unexpected_index.validate_shape(),
+        Err(CandidateError::SchemaMismatch(_))
+    ));
+
+    let invalid_history_identity = SyntheticCandidateFixture::create().expect("candidate");
+    invalid_history_identity
+        .connection
+        .execute(
+            "UPDATE agenturm_store_meta SET value = 'not-an-identity'
+             WHERE key = 'history_identity'",
+            [],
+        )
+        .expect("tamper history identity");
+    assert!(matches!(
+        invalid_history_identity.validate_shape(),
+        Err(CandidateError::SchemaMismatch(_))
+    ));
+}
+
+#[test]
+fn c10_schema36_contract_rejects_schema35_and_c01_wide_schema36_without_relabeling() {
+    for (user_version, marker) in [
+        (35, crate::v2_migration::V2_FORMAT_MARKER),
+        (36, crate::v2_migration::V2_FORMAT_MARKER),
+    ] {
+        let connection = Connection::open_in_memory().expect("open stale/wide fixture");
+        connection
+            .execute_batch(
+                "CREATE TABLE agenturm_store_meta (
+                    key TEXT PRIMARY KEY NOT NULL,
+                    value TEXT NOT NULL
+                )",
+            )
+            .expect("create stale baseline metadata");
+        connection
+            .execute(
+                "INSERT INTO agenturm_store_meta(key, value)
+                 VALUES ('storage_candidate_format', ?1)",
+                [marker],
+            )
+            .expect("write baseline marker");
+        connection
+            .pragma_update(None, "user_version", user_version)
+            .expect("set stale production schema version");
+
+        assert!(matches!(
+            super::validate_candidate_shape(&connection),
+            Err(CandidateError::SchemaMismatch(_))
+        ));
+        let retained_version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("read unchanged production schema version");
+        let retained_marker: String = connection
+            .query_row(
+                "SELECT value FROM agenturm_store_meta
+                 WHERE key = 'storage_candidate_format'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read unchanged baseline marker");
+        assert_eq!(retained_version, user_version);
+        assert_eq!(retained_marker, marker);
+    }
+
+    let unrecognized = SyntheticCandidateFixture::create().expect("candidate");
+    unrecognized
+        .connection
+        .execute(
+            "UPDATE agenturm_store_meta SET value = 'agenturm.unknown'
+             WHERE key = 'storage_candidate_format'",
+            [],
+        )
+        .expect("replace candidate marker");
+    assert!(matches!(
+        unrecognized.validate_shape(),
+        Err(CandidateError::SchemaMismatch(_))
+    ));
+}
+
+#[test]
+fn c10_schema36_retention_and_observation_write_constraints_fail_closed() {
+    let mut fixture = SyntheticCandidateFixture::create().expect("candidate");
+    let initial_retention: (i64, i64, i64) = fixture
+        .connection
+        .query_row(
+            "SELECT cutoff_unix_ns, snapshot_offset, minimum_snapshot_id
+             FROM agenturm_retention_state WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("initial retention state");
+    assert_eq!(initial_retention, (0, 0, 0));
+    assert!(
+        fixture
+            .connection
+            .execute(
+                "UPDATE agenturm_retention_state SET cutoff_unix_ns = -1
+                 WHERE singleton = 1",
+                [],
+            )
+            .is_err(),
+        "negative retention cutoff must violate the schema CHECK",
+    );
+    assert!(
+        fixture
+            .connection
+            .execute(
+                "UPDATE agenturm_retention_state SET snapshot_offset = 1
+                 WHERE singleton = 1",
+                [],
+            )
+            .is_err(),
+        "minimum snapshot id must not fall behind the retention offset",
+    );
+
+    let request = batch(
+        "c10-constraints-request",
+        None,
+        "c10-constraints-cursor",
+        vec![observation(
+            "c10-constraints-event",
+            7 * DAY_NS,
+            ObservationKind::Activity {
+                category: "constraint fixture".to_owned(),
+            },
+        )],
+    );
+    fixture
+        .admit_batch(&request)
+        .expect("admit valid compact observation");
+    assert!(
+        fixture
+            .connection
+            .execute(
+                "UPDATE agenturm_observations SET observed_at_unix_ns = -1",
+                [],
+            )
+            .is_err(),
+        "negative observation time must violate the compact schema CHECK",
+    );
+    fixture
+        .validate_shape()
+        .expect("valid writes preserve schema");
 }
 
 #[test]
@@ -330,5 +545,18 @@ fn c10_candidate_keeps_production_sqlite_versions_unclaimed() {
             |row| row.get(0),
         )
         .expect("candidate-specific format marker");
-    assert_eq!(marker, "agenturm.storage-v2.synthetic-compact");
+    assert_eq!(marker, COMPACT_SCHEMA36_CONTRACT.format_marker);
+    let target_schema_version: String = fixture
+        .connection
+        .query_row(
+            "SELECT value FROM agenturm_store_meta
+             WHERE key = 'storage_candidate_target_schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("explicit compact schema-36 target marker");
+    assert_eq!(
+        target_schema_version,
+        COMPACT_SCHEMA36_CONTRACT.target_schema_version.to_string()
+    );
 }
