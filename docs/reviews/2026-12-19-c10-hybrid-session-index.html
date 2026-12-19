@@ -107,7 +107,7 @@
       </tbody>
     </table>
   </div>
-  <p>No canonical fixture group reached the 32-row promotion threshold. Thus 8,192 B is the measured base sidecar allocation in these fixtures, not a constant bound: promoted-group records and the dense-order index grow with promoted groups and rows. The promotion flag increased observation-table pages by 53,248 B (Standard) and 57,344 B (Tool-heavy). All-index <code>dbstat</code> bytes fell by 565,248 B in both profiles; total <code>dbstat</code> bytes fell by 503,808 B and 499,712 B. The larger sealed footprint changes are measured totals and are not attributed to index pages alone.</p>
+  <p>No canonical fixture group reached the 32-row promotion threshold. Thus 8,192 B is the measured base sidecar allocation in these fixtures, not a constant bound. Variable storage grows with promoted data: the group directory scales with promoted <code>(session, timestamp)</code> groups, while the dense-order index and promotion flags scale with observations in those groups. The promotion flag increased observation-table pages by 53,248 B (Standard) and 57,344 B (Tool-heavy). All-index <code>dbstat</code> bytes fell by 565,248 B in both profiles; total <code>dbstat</code> bytes fell by 503,808 B and 499,712 B. The larger sealed footprint changes are measured totals and are not attributed to index pages alone.</p>
   <p>The reader seeks timestamp groups through the narrow index, skips groups wholly newer than a pinned watermark using the group summary, bounds sparse reads below 32 rows, and limits promoted reads to the page selection count. The 31-to-32 promotion test checks transactional rollback and replay. Bounded query work does not mean fixed storage overhead.</p>
 
   <h2>C07 VM work and correctness</h2>
@@ -130,15 +130,18 @@
   </ul>
 
   <h2>Implementation boundary and reproduction</h2>
-  <p>Hybrid schema setup, trigger, reader dispatch, VM counters, and adversarial tests are behind <code>cfg(test)</code>. The default candidate layout and production admission/read dispatch are unchanged.</p>
+  <p>Hybrid schema setup, trigger, reader dispatch, VM counters, and adversarial tests are behind <code>cfg(test)</code>; narrow-only index setup and its diagnostic are also test-only. The default candidate layout and production admission/read dispatch are unchanged. The C10 runner independently selects <code>full-order</code> (the default when unset), <code>narrow-time-only</code>, or <code>hybrid-promoted</code>.</p>
   <pre><code>AGENTURM_C10_OUTPUT_DIR=/absolute/new/full-order \
-AGENTURM_C10_SESSION_INDEX_PATH=full-order \
+  cargo test --locked -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture
+
+AGENTURM_C10_OUTPUT_DIR=/absolute/new/narrow \
+AGENTURM_C10_SESSION_INDEX_PATH=narrow-time-only \
   cargo test --locked -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture
 
 AGENTURM_C10_OUTPUT_DIR=/absolute/new/hybrid \
 AGENTURM_C10_SESSION_INDEX_PATH=hybrid-promoted \
   cargo test --locked -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture</code></pre>
-  <p class="muted">Machine-readable evidence: <a href="evidence/2026-12-19-c10-hybrid-full-order.json">full-order baseline JSON</a> · <a href="evidence/2026-12-19-c10-hybrid-promoted.json">hybrid-promoted JSON</a>. Both runs used branch <code>v2/C10-hybrid-session</code> at baseline <code>6e3d79e5cae241285a07b561c4bfd355908769ad</code>.</p>
+  <p class="muted">Machine-readable evidence: <a href="evidence/2026-12-19-c10-hybrid-full-order.json">full-order baseline JSON</a> · <a href="evidence/2026-12-19-c10-hybrid-promoted.json">hybrid-promoted JSON</a>. Measurements were produced at task commit <code>01c6f4b044ad0fd7dbb0843501d702818507ea65</code>, based on <code>6e3d79e5cae241285a07b561c4bfd355908769ad</code>. They are pre-merge evidence. PR preparation merged #622 commit <code>a66b520e6cf5942386a812f29eaab21454c4bf09</code>; measurements were not rerun on the merged tree and make no qualification claim.</p>
 </article>
 </main>
 </body>

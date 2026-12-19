@@ -57,20 +57,35 @@ enum AdmissionOrder {
     SessionIndexLocality,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SessionIndexPath {
     FullOrder,
     HybridPromoted,
+    NarrowTimeOnly,
 }
 
 impl SessionIndexPath {
     fn from_environment() -> Self {
         match std::env::var("AGENTURM_C10_SESSION_INDEX_PATH") {
-            Ok(path) if path == "full-order" => Self::FullOrder,
-            Ok(path) if path == "hybrid-promoted" => Self::HybridPromoted,
-            Err(std::env::VarError::NotPresent) => Self::FullOrder,
-            Ok(_) | Err(std::env::VarError::NotUnicode(_)) => {
-                panic!("AGENTURM_C10_SESSION_INDEX_PATH must be full-order or hybrid-promoted")
+            Ok(path) => Self::parse(Some(&path)),
+            Err(std::env::VarError::NotPresent) => Self::parse(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                panic!(
+                    "AGENTURM_C10_SESSION_INDEX_PATH must be full-order, hybrid-promoted, or narrow-time-only"
+                )
+            }
+        }
+    }
+
+    fn parse(path: Option<&str>) -> Self {
+        match path {
+            None | Some("full-order") => Self::FullOrder,
+            Some("hybrid-promoted") => Self::HybridPromoted,
+            Some("narrow-time-only") => Self::NarrowTimeOnly,
+            Some(_) => {
+                panic!(
+                    "AGENTURM_C10_SESSION_INDEX_PATH must be full-order, hybrid-promoted, or narrow-time-only"
+                )
             }
         }
     }
@@ -79,8 +94,26 @@ impl SessionIndexPath {
         match self {
             Self::FullOrder => "full-order",
             Self::HybridPromoted => "hybrid-promoted",
+            Self::NarrowTimeOnly => "narrow-time-only",
         }
     }
+}
+
+#[test]
+fn c10_session_index_paths_keep_diagnostics_independent_and_default_wide() {
+    assert_eq!(SessionIndexPath::parse(None), SessionIndexPath::FullOrder);
+    assert_eq!(
+        SessionIndexPath::parse(Some("full-order")),
+        SessionIndexPath::FullOrder
+    );
+    assert_eq!(
+        SessionIndexPath::parse(Some("narrow-time-only")),
+        SessionIndexPath::NarrowTimeOnly
+    );
+    assert_eq!(
+        SessionIndexPath::parse(Some("hybrid-promoted")),
+        SessionIndexPath::HybridPromoted
+    );
 }
 
 impl AdmissionOrder {
@@ -325,16 +358,21 @@ fn qualify_profile(
     let mut compact =
         SyntheticCandidateFixture::create_new_disk_with_page_size(&compact_path, page_size)
             .expect("create disk compact candidate with matched page size");
-    if session_index_path == SessionIndexPath::HybridPromoted {
-        compact
+    match session_index_path {
+        SessionIndexPath::FullOrder => {}
+        SessionIndexPath::HybridPromoted => compact
             .configure_hybrid_session_index_for_test()
-            .expect("install test-only hybrid session index");
+            .expect("install test-only hybrid session index"),
+        SessionIndexPath::NarrowTimeOnly => compact
+            .configure_narrow_session_index_for_test()
+            .expect("install diagnostic narrow session index"),
     }
     let _hybrid_query = match session_index_path {
         SessionIndexPath::FullOrder => None,
         SessionIndexPath::HybridPromoted => {
             Some(crate::v2_history::use_hybrid_session_index_for_test())
         }
+        SessionIndexPath::NarrowTimeOnly => None,
     };
     let compact_page_size: i64 = pragma(&compact.connection, "page_size");
     assert_eq!(
@@ -565,6 +603,8 @@ fn qualify_profile(
         "profile": profile.name,
         "status": if session_index_path == SessionIndexPath::HybridPromoted {
             "hybrid_session_index_diagnostic_only"
+        } else if session_index_path == SessionIndexPath::NarrowTimeOnly {
+            "session_index_path_diagnostic_only"
         } else if qualified {
             "qualified"
         } else if page_size_diagnostic_only {
@@ -574,6 +614,8 @@ fn qualify_profile(
         },
         "qualification_claim": if session_index_path == SessionIndexPath::HybridPromoted {
             "none; test-only hybrid session-index path is diagnostic only"
+        } else if session_index_path == SessionIndexPath::NarrowTimeOnly {
+            "none; narrow session-index path is diagnostic only"
         } else if page_size_diagnostic_only {
             "none; page-size sensitivity measurement is diagnostic only"
         } else if qualified {
@@ -595,6 +637,7 @@ fn qualify_profile(
         },
         "candidate_admission_order": admission_order.label(),
         "candidate_session_index_path": session_index_path.label(),
+        "session_index_path_diagnostic_only": session_index_path != SessionIndexPath::FullOrder,
         "admission": {
             "matched_batch_digest_inputs": true,
             "v1_and_compact_inserted_rows": admitted_observations,

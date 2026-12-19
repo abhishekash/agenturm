@@ -54,10 +54,13 @@ index and hybrid sidecar:
 
 No canonical fixture group reached the 32-row promotion threshold, so the
 hybrid's 8,192 B sidecar footprint here is its measured base allocation, not a
-constant bound for arbitrary data. Promoted-group records and the dense-order
-index grow with promoted groups and rows. The per-observation test promotion
-flag also increased the observation table by 53,248 B (Standard) and 57,344 B
-(Tool-heavy). Across all indexes, `dbstat` bytes fell by 565,248 B in each
+constant bound for arbitrary data. Variable storage grows with promoted data:
+the group directory is proportional to the number of promoted
+`(session, timestamp)` groups, and the dense-order index and promotion flags
+are proportional to the number of observations in those groups. The
+per-observation test promotion flag also increased the observation table by
+53,248 B (Standard) and 57,344 B (Tool-heavy). Across all indexes, `dbstat`
+bytes fell by 565,248 B in each
 profile; total `dbstat` bytes fell by 503,808 B and 499,712 B, respectively.
 The substantially larger sealed DB/WAL/SHM differences above are the measured
 full-fixture totals; this report does not attribute all of that difference to
@@ -106,10 +109,11 @@ Additional synthetic checks passed:
 ## Implementation boundary
 
 The hybrid schema setup, promotion trigger, reader dispatch, VM counters, and
-adversarial tests are guarded by `cfg(test)`. The default candidate layout and
-production admission/read dispatch are unchanged. The C10 runner selects
-between the full-order baseline and test-only hybrid using
-`AGENTURM_C10_SESSION_INDEX_PATH`.
+adversarial tests are guarded by `cfg(test)`. The narrow-only index setup and
+diagnostic are also test-only. The default candidate layout and production
+admission/read dispatch are unchanged. The C10 runner independently selects
+`full-order` (the default when the variable is unset), `narrow-time-only`, or
+`hybrid-promoted` using `AGENTURM_C10_SESSION_INDEX_PATH`.
 
 ## Reproduction and evidence
 
@@ -117,7 +121,10 @@ Run each command with a new, empty absolute output directory:
 
 ```sh
 AGENTURM_C10_OUTPUT_DIR=/absolute/new/full-order \
-AGENTURM_C10_SESSION_INDEX_PATH=full-order \
+  cargo test --locked -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture
+
+AGENTURM_C10_OUTPUT_DIR=/absolute/new/narrow \
+AGENTURM_C10_SESSION_INDEX_PATH=narrow-time-only \
   cargo test --locked -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture
 
 AGENTURM_C10_OUTPUT_DIR=/absolute/new/hybrid \
@@ -131,5 +138,9 @@ actual threshold headroom, and blockers:
 - [Full-order baseline JSON](evidence/2026-12-19-c10-hybrid-full-order.json)
 - [Hybrid-promoted JSON](evidence/2026-12-19-c10-hybrid-promoted.json)
 
-Both runs used branch `v2/C10-hybrid-session` at baseline
-`6e3d79e5cae241285a07b561c4bfd355908769ad`.
+The measurements were produced at task commit
+`01c6f4b044ad0fd7dbb0843501d702818507ea65`, based on
+`6e3d79e5cae241285a07b561c4bfd355908769ad`. They are pre-merge evidence.
+During PR preparation, this branch was normally merged with #622 commit
+`a66b520e6cf5942386a812f29eaab21454c4bf09`; the retained measurements were not
+rerun on that merged tree and make no qualification claim.
