@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>C10 test-only hybrid session-index diagnostic</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f7fb;
+      --panel: #fff;
+      --text: #172033;
+      --muted: #526078;
+      --line: #d7deea;
+      --accent: #2457c5;
+      --note: #fff5d8;
+      --code: #eef2f8;
+      font: 16px/1.65 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #10151e;
+        --panel: #18212d;
+        --text: #edf2fa;
+        --muted: #aab7ca;
+        --line: #344153;
+        --accent: #91b5ff;
+        --note: #3a3019;
+        --code: #222d3b;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); }
+    main { width: min(100% - 2rem, 1020px); margin: 2rem auto; }
+    article {
+      background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
+      padding: clamp(1.2rem, 4vw, 2.7rem); box-shadow: 0 12px 40px #00000012;
+    }
+    h1 { font-size: clamp(1.8rem, 5vw, 2.6rem); line-height: 1.15; margin-top: 0; }
+    h2 { margin-top: 2rem; font-size: 1.3rem; }
+    p, li { max-width: 82ch; }
+    .lead { font-size: 1.08rem; }
+    .callout {
+      background: var(--note); border-left: 4px solid #d99a18; border-radius: 6px;
+      padding: .8rem 1rem; margin: 1.2rem 0;
+    }
+    .table-wrap { overflow-x: auto; margin: 1rem 0 1.4rem; }
+    table {
+      border-collapse: collapse; width: 100%; min-width: 760px;
+      font-variant-numeric: tabular-nums;
+    }
+    th, td { padding: .65rem .75rem; border-bottom: 1px solid var(--line); text-align: left; }
+    th { color: var(--muted); font-size: .9rem; }
+    td:nth-child(n+2), th:nth-child(n+2) { text-align: right; }
+    code, pre { background: var(--code); border-radius: 5px; }
+    code { padding: .1rem .3rem; overflow-wrap: anywhere; }
+    pre { padding: 1rem; overflow-x: auto; line-height: 1.5; }
+    pre code { padding: 0; }
+    a { color: var(--accent); }
+    .muted { color: var(--muted); }
+    @media (max-width: 560px) {
+      main { width: min(100% - 1rem, 1020px); margin: .5rem auto; }
+      article { border-radius: 10px; padding: 1rem; }
+    }
+  </style>
+</head>
+<body>
+<main>
+<article>
+  <h1>C10 test-only hybrid session-index diagnostic</h1>
+  <p class="lead">The test-only hybrid matched C07 and exceeded C10's actual 50% allocated DB/WAL/SHM reduction threshold in both canonical 20,000-observation profiles.</p>
+  <div class="callout"><strong>Diagnostic only—not qualification.</strong> The schema and reader path are test-only. Standard C09 remains incomplete because V1 and compact are both scan-limited. Dense ties also cost more VM steps than the full-order baseline. No production, latency, or release claim follows.</div>
+
+  <h2>Full-fixture storage comparison</h2>
+  <p>Each run used the same deterministic A01 fixture (seed 35035, two sources, 200 sessions, 20,000 observations), 4 KiB pages, WAL/FULL, disabled autocheckpoint, and no retention. Allocated bytes cover sealed <code>history.sqlite</code> + WAL + SHM. The ceiling is half of V1 allocated bytes; positive headroom means the candidate is below the actual 50% threshold, not a separate acceptance preference.</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Profile</th><th>V1 allocated</th><th>Full-order candidate</th><th>Full reduction</th><th>Hybrid candidate</th><th>Hybrid reduction</th><th>50% ceiling</th><th>Full gap</th><th>Hybrid headroom</th></tr></thead>
+      <tbody>
+        <tr><td>Standard</td><td>65,560,576 B</td><td>41,390,080 B</td><td>36.86%</td><td>30,457,856 B</td><td>53.54%</td><td>32,780,288 B</td><td>8,609,792 B</td><td>2,322,432 B</td></tr>
+        <tr><td>Tool-heavy</td><td>61,136,896 B</td><td>37,994,496 B</td><td>37.85%</td><td>26,767,360 B</td><td>56.21%</td><td>30,568,448 B</td><td>7,426,048 B</td><td>3,801,088 B</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Profile</th><th>V1 WAL frames</th><th>Full-order WAL frames</th><th>Hybrid WAL frames</th></tr></thead>
+      <tbody>
+        <tr><td>Standard</td><td>15,822</td><td>10,020</td><td>7,374</td></tr>
+        <tr><td>Tool-heavy</td><td>14,748</td><td>9,196</td><td>6,479</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>The hybrid met the storage gate in these test runs; the full-order baseline did not. Standard still has the C09 scan-limit blocker on both engines. Tool-heavy C09 completed and matched, but the hybrid remains test-only.</p>
+
+  <h2>Session-index overhead and boundedness</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Component</th><th>Full-order baseline</th><th>Hybrid</th></tr></thead>
+      <tbody>
+        <tr><td>Session/time index</td><td>974,848 B</td><td>405,504 B</td></tr>
+        <tr><td>Promoted dense-order index</td><td>—</td><td>4,096 B</td></tr>
+        <tr><td>Dense-group table</td><td>—</td><td>4,096 B</td></tr>
+        <tr><td>Session index plus sidecar</td><td>974,848 B</td><td>413,696 B</td></tr>
+        <tr><td>Net index/sidecar reduction</td><td>—</td><td>561,152 B</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>No canonical fixture group reached the 32-row promotion threshold. Thus 8,192 B is the measured base sidecar allocation in these fixtures, not a constant bound: promoted-group records and the dense-order index grow with promoted groups and rows. The promotion flag increased observation-table pages by 53,248 B (Standard) and 57,344 B (Tool-heavy). All-index <code>dbstat</code> bytes fell by 565,248 B in both profiles; total <code>dbstat</code> bytes fell by 503,808 B and 499,712 B. The larger sealed footprint changes are measured totals and are not attributed to index pages alone.</p>
+  <p>The reader seeks timestamp groups through the narrow index, skips groups wholly newer than a pinned watermark using the group summary, bounds sparse reads below 32 rows, and limits promoted reads to the page selection count. The 31-to-32 promotion test checks transactional rollback and replay. Bounded query work does not mean fixed storage overhead.</p>
+
+  <h2>C07 VM work and correctness</h2>
+  <p>VM steps were counted on every SQLite VM instruction. The same compact fixture was read first with the full-order index and then with the hybrid path; both returned the V1 page.</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Read</th><th>Full-order VM steps</th><th>Hybrid VM steps</th><th>Difference</th></tr></thead>
+      <tbody>
+        <tr><td>4,096 equal-time ties</td><td>423</td><td>530</td><td>+107 (+25.3%)</td></tr>
+        <tr><td>Pinned read with 4,097 later rows</td><td>29,074</td><td>492</td><td>−28,582 (98.3% fewer; 59.1× lower)</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Both paths fetched three rows for a two-row page, including the <code>has_more</code> lookahead. The hybrid skipped the newer dense group and returned no sparse rows in the adversarial reads. The tie regression is reported alongside the pinned-read improvement; no latency or throughput benchmark was run.</p>
+  <ul>
+    <li>Equal-time ties, revision cursor, and pinned snapshot pages matched V1 after later rows and a correction were admitted.</li>
+    <li>Authorization matched for two allowed sources, one allowed source, and a denied source; global source-tie order was preserved.</li>
+    <li>Threshold crossing was atomic: injected failure left 31 rows unpromoted; retry promoted exactly 32; replay returned the original sequence without duplicate rows or group count changes.</li>
+    <li>Both canonical fixtures matched all 20,000 global and session-scoped C07 rows and all 200 C08 sessions. C09 matched in both; Standard was scan-limited on both engines, while Tool-heavy completed.</li>
+  </ul>
+
+  <h2>Implementation boundary and reproduction</h2>
+  <p>Hybrid schema setup, trigger, reader dispatch, VM counters, and adversarial tests are behind <code>cfg(test)</code>. The default candidate layout and production admission/read dispatch are unchanged.</p>
+  <pre><code>AGENTURM_C10_OUTPUT_DIR=/absolute/new/full-order \
+AGENTURM_C10_SESSION_INDEX_PATH=full-order \
+  cargo test --locked -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture
+
+AGENTURM_C10_OUTPUT_DIR=/absolute/new/hybrid \
+AGENTURM_C10_SESSION_INDEX_PATH=hybrid-promoted \
+  cargo test --locked -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture</code></pre>
+  <p class="muted">Machine-readable evidence: <a href="evidence/2026-12-19-c10-hybrid-full-order.json">full-order baseline JSON</a> · <a href="evidence/2026-12-19-c10-hybrid-promoted.json">hybrid-promoted JSON</a>. Both runs used branch <code>v2/C10-hybrid-session</code> at baseline <code>6e3d79e5cae241285a07b561c4bfd355908769ad</code>.</p>
+</article>
+</main>
+</body>
+</html>

@@ -67,6 +67,66 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap};
 
+#[cfg(test)]
+thread_local! {
+    static HYBRID_SESSION_INDEX_TEST_MODE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static HYBRID_SESSION_INDEX_TEST_WORK: std::cell::RefCell<HybridSessionIndexTestWork> =
+        const { std::cell::RefCell::new(HybridSessionIndexTestWork::new()) };
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct HybridSessionIndexTestWork {
+    pub(crate) timestamp_group_seeks: usize,
+    pub(crate) group_summary_lookups: usize,
+    pub(crate) all_newer_groups_skipped: usize,
+    pub(crate) sparse_rows_examined: usize,
+    pub(crate) dense_rows_returned: usize,
+}
+
+#[cfg(test)]
+impl HybridSessionIndexTestWork {
+    const fn new() -> Self {
+        Self {
+            timestamp_group_seeks: 0,
+            group_summary_lookups: 0,
+            all_newer_groups_skipped: 0,
+            sparse_rows_examined: 0,
+            dense_rows_returned: 0,
+        }
+    }
+}
+
+/// Temporarily routes session-scoped C07 reads through the test-only hybrid
+/// index. Production builds and the default candidate path never set this.
+#[cfg(test)]
+pub(crate) struct HybridSessionIndexTestGuard(bool);
+
+#[cfg(test)]
+impl Drop for HybridSessionIndexTestGuard {
+    fn drop(&mut self) {
+        HYBRID_SESSION_INDEX_TEST_MODE.with(|enabled| enabled.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn use_hybrid_session_index_for_test() -> HybridSessionIndexTestGuard {
+    let previous = HYBRID_SESSION_INDEX_TEST_MODE.with(|enabled| enabled.replace(true));
+    HybridSessionIndexTestGuard(previous)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_hybrid_session_index_test_work() {
+    HYBRID_SESSION_INDEX_TEST_WORK
+        .with(|work| *work.borrow_mut() = HybridSessionIndexTestWork::new());
+}
+
+#[cfg(test)]
+pub(crate) fn hybrid_session_index_test_work() -> HybridSessionIndexTestWork {
+    HYBRID_SESSION_INDEX_TEST_WORK.with(|work| *work.borrow())
+}
+
 /// Maximum serialized observation kind payload bytes accepted per row.
 ///
 /// The largest lawful payload is a metric histogram with bounded explicit
@@ -564,6 +624,11 @@ fn query_stream_rows(
     cursor: CursorFilter<'_>,
     limit: usize,
 ) -> Result<Vec<SelectedKey>> {
+    #[cfg(test)]
+    if stream.session_key.is_some() && HYBRID_SESSION_INDEX_TEST_MODE.with(std::cell::Cell::get) {
+        return query_hybrid_session_rows(connection, stream, options, watermark, cursor, limit);
+    }
+
     let (sql, bindings) = build_stream_query(stream, options, watermark, cursor, limit)?;
     let mut statement = connection.prepare(&sql)?;
     let rows = statement.query_map(params_from_iter(bindings.iter().cloned()), |row| {
@@ -590,6 +655,326 @@ fn query_stream_rows(
         });
     }
     Ok(selected)
+}
+
+/// Reads one session stream through the C10 hybrid diagnostic.
+///
+/// The narrow session/time index identifies timestamp groups without walking
+/// their members. Groups below the fixed threshold are fetched as bounded
+/// runs and sorted by the exact row tuple in Rust. Promoted groups are read
+/// from the partial full-order index; groups wholly newer than the pinned
+/// watermark are skipped by their minimum history sequence.
+#[cfg(test)]
+fn query_hybrid_session_rows(
+    connection: &Connection,
+    stream: &SourceStream,
+    options: CoreOptions<'_>,
+    watermark: i64,
+    cursor: CursorFilter<'_>,
+    limit: usize,
+) -> Result<Vec<SelectedKey>> {
+    const SPARSE_GROUP_LIMIT: usize = 32;
+    let session_key = stream.session_key.ok_or(StoreError::Invalid(
+        "hybrid session stream has no session key",
+    ))?;
+    let cursor_time = match cursor {
+        CursorFilter::None => None,
+        CursorFilter::Tuple { observed_at, .. } => Some((observed_at, true)),
+        CursorFilter::Before(before) => {
+            let observed_at = i64::try_from(before.observed_at_unix_ns)
+                .map_err(|_| StoreError::Invalid("query timestamp exceeds SQLite INTEGER"))?;
+            Some((
+                observed_at,
+                stream.source_id.as_bytes() <= before.harness_id.as_bytes(),
+            ))
+        }
+    };
+
+    let mut selected = Vec::with_capacity(limit.min(4096));
+    let mut previous_time: Option<i64> = None;
+    while selected.len() < limit {
+        let mut clauses = vec![
+            "o.session_key = ?".to_owned(),
+            "o.source_key = ?".to_owned(),
+        ];
+        let mut bindings = vec![
+            Value::Integer(session_key),
+            Value::Integer(stream.source_key),
+        ];
+        if let Some(previous_time) = previous_time {
+            clauses.push("o.observed_at_unix_ns < ?".into());
+            bindings.push(Value::Integer(previous_time));
+        } else if let Some((observed_at, inclusive)) = cursor_time {
+            clauses.push(if inclusive {
+                "o.observed_at_unix_ns <= ?".into()
+            } else {
+                "o.observed_at_unix_ns < ?".into()
+            });
+            bindings.push(Value::Integer(observed_at));
+        }
+        let timestamp_sql = format!(
+            "SELECT o.observed_at_unix_ns, dense.min_history_sequence
+             FROM agenturm_observations AS o INDEXED BY agenturm_observations_by_session
+             LEFT JOIN agenturm_c10_dense_session_groups AS dense
+               ON dense.session_key = o.session_key
+              AND dense.observed_at_unix_ns = o.observed_at_unix_ns
+             WHERE {}
+             ORDER BY o.observed_at_unix_ns DESC LIMIT 1",
+            clauses.join(" AND ")
+        );
+        HYBRID_SESSION_INDEX_TEST_WORK.with(|work| {
+            work.borrow_mut().timestamp_group_seeks += 1;
+        });
+        let Some((observed_at, dense_min_sequence)) = connection
+            .query_row(
+                &timestamp_sql,
+                params_from_iter(bindings.iter().cloned()),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()?
+        else {
+            break;
+        };
+        previous_time = Some(observed_at);
+        if dense_min_sequence.is_some() {
+            HYBRID_SESSION_INDEX_TEST_WORK.with(|work| {
+                work.borrow_mut().group_summary_lookups += 1;
+            });
+        }
+        if dense_min_sequence.is_some_and(|minimum| minimum > watermark) {
+            HYBRID_SESSION_INDEX_TEST_WORK.with(|work| {
+                work.borrow_mut().all_newer_groups_skipped += 1;
+            });
+            continue;
+        }
+
+        let remaining = limit - selected.len();
+        let mut group_rows = if dense_min_sequence.is_some() {
+            query_hybrid_dense_group(
+                connection,
+                stream,
+                options,
+                watermark,
+                cursor,
+                observed_at,
+                remaining,
+            )?
+        } else {
+            query_hybrid_sparse_group(connection, stream, options, watermark, cursor, observed_at)?
+        };
+        if dense_min_sequence.is_none() && group_rows.len() >= SPARSE_GROUP_LIMIT {
+            return Err(StoreError::Invalid(
+                "hybrid sparse timestamp group was not promoted",
+            ));
+        }
+        HYBRID_SESSION_INDEX_TEST_WORK.with(|work| {
+            let mut work = work.borrow_mut();
+            if dense_min_sequence.is_some() {
+                work.dense_rows_returned += group_rows.len();
+            } else {
+                work.sparse_rows_examined += group_rows.len();
+            }
+        });
+        group_rows.sort_by(|left, right| {
+            right
+                .event_id
+                .as_bytes()
+                .cmp(left.event_id.as_bytes())
+                .then_with(|| right.revision.cmp(&left.revision))
+        });
+        selected.extend(group_rows.into_iter().take(remaining));
+    }
+    Ok(selected)
+}
+
+#[cfg(test)]
+fn hybrid_group_filter_sql(
+    stream: &SourceStream,
+    options: CoreOptions<'_>,
+    watermark: i64,
+    cursor: CursorFilter<'_>,
+    observed_at: i64,
+    promoted: bool,
+    limit: Option<usize>,
+) -> Result<(String, Vec<Value>)> {
+    let session_key = stream.session_key.ok_or(StoreError::Invalid(
+        "hybrid session stream has no session key",
+    ))?;
+    let mut clauses = vec![
+        "o.session_key = ?".to_owned(),
+        "o.source_key = ?".to_owned(),
+        "o.observed_at_unix_ns = ?".to_owned(),
+        "o.history_sequence <= ?".to_owned(),
+        if promoted {
+            "o.c10_test_order_promoted = 1".to_owned()
+        } else {
+            "o.c10_test_order_promoted = 0".to_owned()
+        },
+    ];
+    let mut bindings = vec![
+        Value::Integer(session_key),
+        Value::Integer(stream.source_key),
+        Value::Integer(observed_at),
+        Value::Integer(watermark),
+    ];
+    if options.host_history {
+        clauses.push("o.kind_code = ?".into());
+        bindings.push(Value::Integer(v2_kind::KIND_CODE_HOST_SAMPLE));
+    } else if source_starts_with_host_prefix(&stream.source_id) {
+        clauses.push("o.kind_code <> ?".into());
+        bindings.push(Value::Integer(v2_kind::KIND_CODE_HOST_SAMPLE));
+    }
+    if let Some(turn_id) = options.turn_id {
+        clauses.push("o.turn_id = ?".into());
+        bindings.push(Value::Text(turn_id.to_owned()));
+    }
+    match options.worker_filter {
+        Some(Some(worker_id)) => {
+            clauses.push("o.worker_id = ?".into());
+            bindings.push(Value::Text(worker_id.to_owned()));
+        }
+        Some(None) => clauses.push("o.worker_id IS NULL".into()),
+        None => {}
+    }
+    match cursor {
+        CursorFilter::None => {}
+        CursorFilter::Before(before) => {
+            let time = i64::try_from(before.observed_at_unix_ns)
+                .map_err(|_| StoreError::Invalid("query timestamp exceeds SQLite INTEGER"))?;
+            match stream
+                .source_id
+                .as_bytes()
+                .cmp(before.harness_id.as_bytes())
+            {
+                Ordering::Equal => {
+                    clauses
+                        .push("(o.observed_at_unix_ns, o.event_id, o.revision) < (?, ?, ?)".into());
+                    bindings.extend([
+                        Value::Integer(time),
+                        Value::Text(before.event_id.clone()),
+                        Value::Integer(i64::from(before.revision)),
+                    ]);
+                }
+                Ordering::Greater if observed_at >= time => clauses.push("0".into()),
+                Ordering::Less if observed_at > time => clauses.push("0".into()),
+                Ordering::Greater | Ordering::Less => {}
+            }
+        }
+        CursorFilter::Tuple {
+            observed_at: time,
+            event_id,
+            revision,
+        } => {
+            clauses.push("(o.observed_at_unix_ns, o.event_id, o.revision) < (?, ?, ?)".into());
+            bindings.extend([
+                Value::Integer(time),
+                Value::Text(event_id.to_owned()),
+                Value::Integer(revision),
+            ]);
+        }
+    }
+    let index_clause = if promoted {
+        " INDEXED BY agenturm_observations_by_dense_session"
+    } else {
+        " INDEXED BY agenturm_observations_by_session"
+    };
+    let order = if promoted {
+        " ORDER BY o.event_id DESC, o.revision DESC"
+    } else {
+        ""
+    };
+    let limit_clause = if let Some(limit) = limit {
+        bindings.push(Value::Integer(i64::try_from(limit).map_err(|_| {
+            StoreError::Invalid("observation page limit is invalid")
+        })?));
+        " LIMIT ?"
+    } else {
+        ""
+    };
+    Ok((
+        format!(
+            "SELECT o.event_id, o.revision, o.observed_at_unix_ns
+             FROM agenturm_observations AS o{index_clause}
+             WHERE {}{order}{limit_clause}",
+            clauses.join(" AND ")
+        ),
+        bindings,
+    ))
+}
+
+#[cfg(test)]
+fn collect_hybrid_group_rows(
+    connection: &Connection,
+    stream: &SourceStream,
+    sql: &str,
+    bindings: &[Value],
+) -> Result<Vec<SelectedKey>> {
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement.query_map(params_from_iter(bindings.iter().cloned()), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut selected = Vec::new();
+    for row in rows {
+        let (event_id, revision, observed_at) = row?;
+        validate_identifier(&event_id, EVENT_ID_MAX_BYTES, "event ID")?;
+        selected.push(SelectedKey {
+            source_key: stream.source_key,
+            source_id: stream.source_id.clone(),
+            event_id,
+            revision: u32::try_from(revision)
+                .map_err(|_| StoreError::Invalid("stored revision is invalid"))?,
+            observed_at_unix_ns: u64::try_from(observed_at)
+                .map_err(|_| StoreError::Invalid("stored timestamp is invalid"))?,
+        });
+    }
+    Ok(selected)
+}
+
+#[cfg(test)]
+fn query_hybrid_dense_group(
+    connection: &Connection,
+    stream: &SourceStream,
+    options: CoreOptions<'_>,
+    watermark: i64,
+    cursor: CursorFilter<'_>,
+    observed_at: i64,
+    limit: usize,
+) -> Result<Vec<SelectedKey>> {
+    let (sql, bindings) = hybrid_group_filter_sql(
+        stream,
+        options,
+        watermark,
+        cursor,
+        observed_at,
+        true,
+        Some(limit),
+    )?;
+    collect_hybrid_group_rows(connection, stream, &sql, &bindings)
+}
+
+#[cfg(test)]
+fn query_hybrid_sparse_group(
+    connection: &Connection,
+    stream: &SourceStream,
+    options: CoreOptions<'_>,
+    watermark: i64,
+    cursor: CursorFilter<'_>,
+    observed_at: i64,
+) -> Result<Vec<SelectedKey>> {
+    let (sql, bindings) = hybrid_group_filter_sql(
+        stream,
+        options,
+        watermark,
+        cursor,
+        observed_at,
+        false,
+        Some(32),
+    )?;
+    collect_hybrid_group_rows(connection, stream, &sql, &bindings)
 }
 
 fn select_page(
