@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C10 narrower session-index experiment</title>
+<style>
+:root { color-scheme: light dark; font: 1rem/1.6 system-ui, sans-serif; }
+body { max-width: 62rem; margin: 2rem auto; padding: 0 1rem 2rem; }
+h1, h2 { line-height: 1.2; }
+code { overflow-wrap: anywhere; }
+.table-wrap, pre { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; }
+th, td { padding: .5rem; border-bottom: 1px solid GrayText; text-align: left; }
+td { white-space: nowrap; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<main>
+<h1>C10 narrower session-index experiment</h1>
+<p><strong>Disposition: reject this layout for qualification.</strong> Replacing the compact session index <code>(session_key, observed_at_unix_ns, event_id, revision)</code> with <code>(session_key, observed_at_unix_ns)</code> cleared the footprint threshold on both full fixtures. It removed the ordered access path within a timestamp group, so the existing reader can sort or examine a large group before returning a small page. The default candidate layout is unchanged.</p>
+<h2>Measured footprint</h2>
+<p>Both experiments used the full 20,000-row A01 fixtures, seed <code>35035</code>, producer batch order, 4 KiB pages, WAL/FULL, autocheckpoint disabled, and zero retention actions. Allocated bytes include the sealed SQLite database, WAL, and SHM. The control used the existing compact index; the diagnostic used the narrower index.</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Allocated footprint">
+<table>
+<thead><tr><th scope="col">Profile</th><th scope="col">V1 allocated</th><th scope="col">Compact control</th><th scope="col">Narrow compact</th><th scope="col">Narrow savings vs V1</th><th scope="col">Below 50% ceiling by</th></tr></thead>
+<tbody>
+<tr><th scope="row">Standard</th><td>65,560,576 B</td><td>41,390,080 B</td><td>30,404,608 B</td><td>53.62%</td><td>2,375,680 B</td></tr>
+<tr><th scope="row">Tool-heavy</th><td>61,136,896 B</td><td>37,994,496 B</td><td>26,697,728 B</td><td>56.33%</td><td>3,870,720 B</td></tr>
+</tbody>
+</table>
+</div>
+<div class="table-wrap" tabindex="0" role="region" aria-label="WAL attribution">
+<table>
+<thead><tr><th scope="col">Profile</th><th scope="col">Total compact WAL frames, control → narrow</th><th scope="col">Session-index WAL frames, control → narrow</th></tr></thead>
+<tbody>
+<tr><th scope="row">Standard</th><td>10,020 → 7,361</td><td>4,755 → 2,089</td></tr>
+<tr><th scope="row">Tool-heavy</th><td>9,196 → 6,462</td><td>4,891 → 2,150</td></tr>
+</tbody>
+</table>
+</div>
+<p>The session index dropped from 974,848 to 405,504 committed bytes on both profiles. WAL attribution maps each committed transaction’s frames to b-tree ownership at that boundary, using scratch copies; it is not a measurement of physical device writes.</p>
+<h2>Read behavior</h2>
+<ul>
+<li>Both layouts matched all 20,000 C07 history rows and 200 C08 roster sessions per fixture. C09 matched between layouts and against V1: tool-heavy completed; standard reported partial coverage on both engines.</li>
+<li>The dedicated C07 diagnostic compares the original and narrower paths on 4,096 rows tied at one timestamp, with revision cursors, and on a pinned snapshot after a correction and 4,097 rows tied at a later timestamp. It checks exact results separately from SQLite VM work. Returning two rows after fetching three selection rows does not constrain the work inside SQLite.</li>
+<li>Measured VM steps rose from <strong>423 to 123,283</strong> for the tie page and from <strong>29,074 to 106,885</strong> for the pinned page. Both queries returned the same rows as the original index. This rules out simply substituting the narrower index with the current reader.</li>
+<li>Do not impose a new tie cap, silently omit rows from a pinned page, or change checkpoint conditions to claim qualification. A follow-up design needs an ordered seek within large timestamp groups and must be remeasured against both fixtures. This experiment provides no latency, production-dispatch, or C10 qualification evidence.</li>
+</ul>
+<h2>Reproduction</h2>
+<p>Use fresh synthetic output roots. The controls differ only in the candidate session index; the experimental setting is available only in the test runner.</p>
+<pre><code>AGENTURM_C10_OUTPUT_DIR=/absolute/new/control \
+  AGENTURM_C10_SESSION_INDEX_PATH=full-order \
+  cargo test --locked -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture
+
+AGENTURM_C10_OUTPUT_DIR=/absolute/new/narrow \
+  AGENTURM_C10_SESSION_INDEX_PATH=narrow-time-only \
+  cargo test --locked -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture
+
+python3 scripts/storage_v2_c10_narrow_index_attribution.py /absolute/new/control /absolute/new/narrow
+cargo test --locked -p agenturm-store --lib v2_c07_narrow_session_index_ties_and_pinned_newer_rows -- --nocapture</code></pre>
+<p>Retained synthetic reports: <code>/tmp/opencode/agenturm-c10-narrow-verified.atzUd9/control/report.json</code>, <code>/tmp/opencode/agenturm-c10-narrow-verified.atzUd9/narrow/report.json</code>, and <code>/tmp/opencode/agenturm-c10-narrow-verified.atzUd9/attribution.json</code>. File hashes, lengths, and allocated bytes were verified after attribution.</p>
+</main>
+</body>
+</html>

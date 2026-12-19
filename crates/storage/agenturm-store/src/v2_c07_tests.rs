@@ -27,6 +27,7 @@ use rusqlite::{Connection, params, params_from_iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -219,6 +220,35 @@ fn activity_with(
             category: category.into(),
         },
     )
+}
+
+fn query_with_vm_steps(
+    connection: &Connection,
+    query: &ObservationQuery,
+) -> (ObservationPage, HistoryReadWork, u64) {
+    let steps = Arc::new(AtomicU64::new(0));
+    let callback_steps = Arc::clone(&steps);
+    connection.progress_handler(
+        1,
+        Some(move || {
+            callback_steps.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    );
+    let result = query_core(connection, query, CoreOptions::default(), None);
+    connection.progress_handler(0, None::<fn() -> bool>);
+    let (page, work) = result.expect("read C07 page while counting SQLite VM steps");
+    (page, work, steps.load(Ordering::Relaxed))
+}
+
+fn configure_narrow_session_index_for_test(connection: &Connection) {
+    connection
+        .execute_batch(
+            "DROP INDEX agenturm_observations_by_session;
+             CREATE INDEX agenturm_observations_by_session
+                 ON agenturm_observations (session_key, observed_at_unix_ns);",
+        )
+        .expect("install diagnostic narrow session index");
 }
 
 fn host_row(event_id: &str, at: u64) -> StoredObservation {
@@ -1521,6 +1551,209 @@ fn v2_c07_append() {
         !old_all
             .iter()
             .any(|row| row.event_id.starts_with("phase2-"))
+    );
+}
+
+#[test]
+fn v2_c07_narrow_session_index_ties_and_pinned_newer_rows() {
+    let mut fixture = PairFixture::open("narrow-session-index");
+    let mut tied = Vec::with_capacity(4096);
+    for index in 0..4094 {
+        tied.push(activity(
+            &format!("tie-{index:04}"),
+            "narrow-session",
+            TIE_TIME,
+        ));
+    }
+    tied.push(activity_with(
+        "tie-4094",
+        0,
+        "narrow-session",
+        None,
+        None,
+        TIE_TIME,
+        "revision-zero",
+    ));
+    tied.push(activity_with(
+        "tie-4094",
+        1,
+        "narrow-session",
+        None,
+        None,
+        TIE_TIME,
+        "revision-one",
+    ));
+    assert_eq!(tied.len(), 4096);
+    for batch in tied.chunks(1_000) {
+        fixture.commit_source(ALPHA, batch.to_vec());
+    }
+
+    let old_first_query = ObservationQuery {
+        harness_id: Some(ALPHA.to_owned()),
+        session_id: Some("narrow-session".to_owned()),
+        ..ObservationQuery::latest(2)
+    };
+    let old_first = fixture
+        .v1
+        .query_observations(&old_first_query)
+        .expect("capture initial C07 snapshot");
+    assert_eq!(old_first.observations.len(), 2);
+    let snapshot_id = old_first.snapshot_id;
+    let revision_one = ObservationQuery {
+        limit: 1,
+        ..old_first_query.clone()
+    };
+    let revision_one = fixture
+        .v1
+        .query_observations(&revision_one)
+        .expect("read newest tied revision");
+    assert_eq!(revision_one.observations[0].event_id, "tie-4094");
+    assert_eq!(revision_one.observations[0].revision, 1);
+    let revision_cursor = revision_one
+        .older_position()
+        .expect("revision cursor is available");
+    let revision_zero_query = ObservationQuery {
+        before: Some(revision_cursor.clone()),
+        snapshot_id: Some(snapshot_id),
+        limit: 1,
+        ..old_first_query.clone()
+    };
+    let revision_zero = fixture
+        .v1
+        .query_observations(&revision_zero_query)
+        .expect("read immediately older revision");
+    assert_eq!(revision_zero.observations[0].event_id, "tie-4094");
+    assert_eq!(revision_zero.observations[0].revision, 0);
+
+    let all_ties = walk_compare(
+        &fixture.v1,
+        &fixture.compact,
+        &old_first_query,
+        HistoryRead::Observations { allowed: None },
+        257,
+    );
+    assert_eq!(
+        all_ties
+            .iter()
+            .map(|page| page.observations.len())
+            .sum::<usize>(),
+        4096
+    );
+
+    let mut appended = Vec::with_capacity(4098);
+    appended.push(activity_with(
+        "tie-0000",
+        1,
+        "narrow-session",
+        None,
+        None,
+        TIE_TIME,
+        "corrected-after-snapshot",
+    ));
+    for index in 0..4097 {
+        appended.push(activity(
+            &format!("newer-{index:05}"),
+            "narrow-session",
+            TIE_TIME + 1,
+        ));
+    }
+    for batch in appended.chunks(1_000) {
+        fixture.commit_source(ALPHA, batch.to_vec());
+    }
+
+    let tie_query = ObservationQuery {
+        before: Some(ObservationPosition {
+            observed_at_unix_ns: TIE_TIME + 1,
+            harness_id: ALPHA.to_owned(),
+            event_id: "0".to_owned(),
+            revision: 0,
+            snapshot_id,
+        }),
+        snapshot_id: Some(snapshot_id),
+        ..old_first_query.clone()
+    };
+    let pinned_query = ObservationQuery {
+        snapshot_id: Some(snapshot_id),
+        ..old_first_query.clone()
+    };
+    let (wide_tie_page, wide_tie_work, wide_tie_steps) =
+        query_with_vm_steps(&fixture.compact, &tie_query);
+    assert_eq!(
+        wide_tie_page,
+        fixture
+            .v1
+            .query_observations(&tie_query)
+            .expect("V1 equal-date tie page")
+    );
+    let (wide_pinned_page, wide_pinned_work, wide_pinned_steps) =
+        query_with_vm_steps(&fixture.compact, &pinned_query);
+    assert_eq!(wide_pinned_page, old_first);
+    let (wide_cursor_page, _, _) = query_with_vm_steps(&fixture.compact, &revision_zero_query);
+    assert_eq!(wide_cursor_page, revision_zero);
+
+    configure_narrow_session_index_for_test(&fixture.compact);
+
+    let pinned_ties = walk_compare(
+        &fixture.v1,
+        &fixture.compact,
+        &pinned_query,
+        HistoryRead::Observations { allowed: None },
+        1_024,
+    );
+    let pinned_tie_rows: Vec<_> = pinned_ties
+        .iter()
+        .rev()
+        .flat_map(|page| page.observations.iter())
+        .collect();
+    assert_eq!(pinned_tie_rows.len(), 4096);
+    assert!(
+        pinned_tie_rows
+            .iter()
+            .any(|row| { row.event_id == "tie-0000" && row.revision == 0 })
+    );
+    assert!(
+        !pinned_tie_rows
+            .iter()
+            .any(|row| { row.event_id == "tie-0000" && row.revision == 1 })
+    );
+
+    let (narrow_tie_page, narrow_tie_work, narrow_tie_steps) =
+        query_with_vm_steps(&fixture.compact, &tie_query);
+    assert_eq!(
+        narrow_tie_page, wide_tie_page,
+        "narrow index must preserve the equal-date C07 page"
+    );
+    let (narrow_pinned_page, narrow_pinned_work, narrow_pinned_steps) =
+        query_with_vm_steps(&fixture.compact, &pinned_query);
+    assert_eq!(
+        narrow_pinned_page, old_first,
+        "narrow index must honor the original revision snapshot"
+    );
+    let (narrow_cursor_page, _, _) = query_with_vm_steps(&fixture.compact, &revision_zero_query);
+    assert_eq!(
+        narrow_cursor_page, revision_zero,
+        "narrow index must preserve exclusive revision cursor order"
+    );
+    assert!(
+        narrow_tie_steps > wide_tie_steps.saturating_add(4096),
+        "4096 equal-date rows must expose tie-group scan work: wide={wide_tie_steps}, narrow={narrow_tie_steps}"
+    );
+    assert!(
+        narrow_pinned_steps > wide_pinned_steps.saturating_add(4096),
+        "4097 newer post-snapshot rows must expose watermark scan work: wide={wide_pinned_steps}, narrow={narrow_pinned_steps}"
+    );
+    assert_eq!(wide_tie_work.selection_rows_fetched, 3);
+    assert_eq!(wide_pinned_work.selection_rows_fetched, 3);
+    assert_eq!(narrow_tie_work.selection_rows_fetched, 3);
+    assert_eq!(narrow_pinned_work.selection_rows_fetched, 3);
+    assert_eq!(narrow_tie_work.returned_rows, 2);
+    assert_eq!(narrow_pinned_work.returned_rows, 2);
+
+    println!(
+        "c07_narrow_session_index diagnostic: equal-date rows=4096, newer post-snapshot rows=4097, \
+         tie VM steps wide={wide_tie_steps} narrow={narrow_tie_steps}, \
+         pinned VM steps wide={wide_pinned_steps} narrow={narrow_pinned_steps}; \
+         selection rows fetched=3/3, returned rows=2/2; parity=yes, bounded-access-path=no"
     );
 }
 

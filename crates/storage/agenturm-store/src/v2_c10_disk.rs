@@ -56,6 +56,32 @@ enum AdmissionOrder {
     SessionIndexLocality,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SessionIndexPath {
+    FullOrder,
+    NarrowTimeOnly,
+}
+
+impl SessionIndexPath {
+    fn from_environment() -> Self {
+        match std::env::var("AGENTURM_C10_SESSION_INDEX_PATH") {
+            Ok(path) if path == "full-order" => Self::FullOrder,
+            Ok(path) if path == "narrow-time-only" => Self::NarrowTimeOnly,
+            Err(std::env::VarError::NotPresent) => Self::FullOrder,
+            Ok(_) | Err(std::env::VarError::NotUnicode(_)) => {
+                panic!("AGENTURM_C10_SESSION_INDEX_PATH must be full-order or narrow-time-only")
+            }
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::FullOrder => "full-order",
+            Self::NarrowTimeOnly => "narrow-time-only",
+        }
+    }
+}
+
 impl AdmissionOrder {
     fn from_environment() -> Self {
         match std::env::var("AGENTURM_C10_ADMISSION_ORDER") {
@@ -102,6 +128,7 @@ fn c10_disk_qualification_runner() {
         || std::env::var_os("AGENTURM_C10_PAGE_SIZE_BYTES").is_some();
     let output_root = reserve_output_root();
     let admission_order = AdmissionOrder::from_environment();
+    let session_index_path = SessionIndexPath::from_environment();
     let work_root = output_root.join(".working");
     create_private_dir(&work_root);
     let mut profile_reports = Vec::new();
@@ -114,6 +141,7 @@ fn c10_disk_qualification_runner() {
             page_size,
             page_size_diagnostic_only,
             admission_order,
+            session_index_path,
         );
         profile_reports.push(evidence);
         write_report(&output_root, &profile_reports);
@@ -265,6 +293,7 @@ fn qualify_profile(
     page_size: u32,
     page_size_diagnostic_only: bool,
     admission_order: AdmissionOrder,
+    session_index_path: SessionIndexPath,
 ) -> Value {
     let work = work_root.join(profile.name);
     let v1_work = work.join("v1");
@@ -295,6 +324,11 @@ fn qualify_profile(
     let mut compact =
         SyntheticCandidateFixture::create_new_disk_with_page_size(&compact_path, page_size)
             .expect("create disk compact candidate with matched page size");
+    if session_index_path == SessionIndexPath::NarrowTimeOnly {
+        compact
+            .configure_narrow_session_index_for_test()
+            .expect("install diagnostic narrow session index");
+    }
     let compact_page_size: i64 = pragma(&compact.connection, "page_size");
     assert_eq!(
         compact_page_size,
@@ -498,21 +532,26 @@ fn qualify_profile(
         && history["complete"] == true
         && sessions["complete"] == true
         && usage["complete"] == true;
-    let qualified = !page_size_diagnostic_only
+    let qualified = session_index_path == SessionIndexPath::FullOrder
+        && !page_size_diagnostic_only
         && fixture_contract_matched
         && read_equivalence
         && target_met
         && blockers.is_empty();
     json!({
         "profile": profile.name,
-        "status": if qualified {
+        "status": if session_index_path == SessionIndexPath::NarrowTimeOnly {
+            "session_index_path_diagnostic_only"
+        } else if qualified {
             "qualified"
         } else if page_size_diagnostic_only {
             "page_size_sensitivity_diagnostic_only"
         } else {
             "measurement_only_not_qualified"
         },
-        "qualification_claim": if page_size_diagnostic_only {
+        "qualification_claim": if session_index_path == SessionIndexPath::NarrowTimeOnly {
+            "none; narrow session-index path is diagnostic only"
+        } else if page_size_diagnostic_only {
             "none; page-size sensitivity measurement is diagnostic only"
         } else if qualified {
             "qualified at the default SQLite page size"
@@ -532,6 +571,8 @@ fn qualify_profile(
             "batches": batches,
         },
         "candidate_admission_order": admission_order.label(),
+        "candidate_session_index_path": session_index_path.label(),
+        "session_index_path_diagnostic_only": session_index_path == SessionIndexPath::NarrowTimeOnly,
         "admission": {
             "matched_batch_digest_inputs": true,
             "v1_and_compact_inserted_rows": admitted_observations,
