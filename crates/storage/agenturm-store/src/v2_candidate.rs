@@ -35,13 +35,25 @@ use std::fmt::{self, Display, Formatter};
 use std::fs::{self, OpenOptions};
 use std::path::Path;
 
-/// This version is separate from the production SQLite `user_version`.
-pub(crate) const SYNTHETIC_CANDIDATE_SCHEMA_VERSION: i64 = 1;
+/// The compact target is schema 36, but this test-only candidate never claims
+/// that production SQLite version. Its private metadata records both the
+/// intended target and an independent synthetic-contract version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CompactSchema36Contract {
+    pub(crate) target_schema_version: i64,
+    pub(crate) synthetic_contract_version: i64,
+    pub(crate) format_marker: &'static str,
+}
+
+pub(crate) const COMPACT_SCHEMA36_CONTRACT: CompactSchema36Contract = CompactSchema36Contract {
+    target_schema_version: 36,
+    synthetic_contract_version: 1,
+    format_marker: "agenturm.storage-v2.schema-36.synthetic-compact",
+};
 
 const FORMAT_KEY: &str = "storage_candidate_format";
-const FORMAT_VALUE: &str = "agenturm.storage-v2.synthetic-compact";
 const VERSION_KEY: &str = "storage_candidate_schema_version";
-const VERSION_VALUE: &str = "1";
+const TARGET_VERSION_KEY: &str = "storage_candidate_target_schema_version";
 const AUXILIARY_TABLES: &[&str] = &[
     "agenturm_content_grants",
     "agenturm_eval_outcomes",
@@ -121,7 +133,7 @@ impl SyntheticCandidateFixture {
     /// path inside its newly-created synthetic output directory; an existing
     /// file, symlink, database, or operator archive is refused by `create_new`.
     pub(crate) fn create_new_disk(path: &Path) -> std::result::Result<Self, CandidateError> {
-        Self::create_new_disk_inner(path, None)
+        Self::create_new_disk_inner(path, None, None)
     }
 
     /// Creates a fresh candidate with a diagnostic page size before WAL or
@@ -131,12 +143,21 @@ impl SyntheticCandidateFixture {
         path: &Path,
         page_size: u32,
     ) -> std::result::Result<Self, CandidateError> {
-        Self::create_new_disk_inner(path, Some(page_size))
+        Self::create_new_disk_inner(path, Some(page_size), None)
+    }
+
+    #[cfg(test)]
+    fn create_new_disk_failing_after(
+        path: &Path,
+        stage: InitializationStage,
+    ) -> std::result::Result<Self, CandidateError> {
+        Self::create_new_disk_inner(path, None, Some(stage))
     }
 
     fn create_new_disk_inner(
         path: &Path,
         page_size: Option<u32>,
+        fail_after: Option<InitializationStage>,
     ) -> std::result::Result<Self, CandidateError> {
         reject_existing_database_sidecars(path)?;
         OpenOptions::new()
@@ -146,7 +167,7 @@ impl SyntheticCandidateFixture {
             .map_err(|error| initialization_error("reserve new compact database", error))?;
 
         let initialized = match Connection::open(path) {
-            Ok(connection) => Self::initialize_connection(connection, None, true, page_size),
+            Ok(connection) => Self::initialize_connection(connection, fail_after, true, page_size),
             Err(error) => Err(initialization_error("open new compact database", error)),
         };
         if initialized.is_err() {
@@ -210,15 +231,29 @@ impl SyntheticCandidateFixture {
         transaction
             .execute(
                 "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)",
-                params![FORMAT_KEY, FORMAT_VALUE],
+                params![FORMAT_KEY, COMPACT_SCHEMA36_CONTRACT.format_marker],
             )
             .map_err(|error| initialization_error("candidate format marker", error))?;
         transaction
             .execute(
                 "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)",
-                params![VERSION_KEY, VERSION_VALUE],
+                params![
+                    VERSION_KEY,
+                    COMPACT_SCHEMA36_CONTRACT
+                        .synthetic_contract_version
+                        .to_string()
+                ],
             )
             .map_err(|error| initialization_error("candidate version marker", error))?;
+        transaction
+            .execute(
+                "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)",
+                params![
+                    TARGET_VERSION_KEY,
+                    COMPACT_SCHEMA36_CONTRACT.target_schema_version.to_string()
+                ],
+            )
+            .map_err(|error| initialization_error("candidate target schema marker", error))?;
         transaction
             .commit()
             .map_err(|error| initialization_error("candidate marker commit", error))?;
@@ -542,6 +577,51 @@ fn schema_sql(
         .map_err(|_| CandidateError::SchemaMismatch("auxiliary schema is unreadable"))
 }
 
+type SchemaObjectInventory = std::collections::BTreeMap<(String, String), String>;
+
+fn schema_object_inventory(
+    connection: &Connection,
+) -> std::result::Result<SchemaObjectInventory, CandidateError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT type, name, sql FROM sqlite_schema
+             WHERE name NOT LIKE 'sqlite_%'
+             ORDER BY type, name",
+        )
+        .map_err(|_| CandidateError::SchemaMismatch("schema object inventory is unreadable"))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
+        })
+        .map_err(|_| CandidateError::SchemaMismatch("schema object inventory is unreadable"))?;
+    rows.map(|row| {
+        let (kind, name, sql) = row
+            .map_err(|_| CandidateError::SchemaMismatch("schema object inventory is unreadable"))?;
+        Ok(((kind, name), sql))
+    })
+    .collect()
+}
+
+fn expected_schema_object_inventory() -> std::result::Result<SchemaObjectInventory, CandidateError>
+{
+    let expected = Connection::open_in_memory()
+        .map_err(|_| CandidateError::SchemaMismatch("cannot build compact schema reference"))?;
+    expected
+        .pragma_update(None, "foreign_keys", "ON")
+        .map_err(|_| CandidateError::SchemaMismatch("cannot build compact schema reference"))?;
+    v2_admission::create_schema(&expected)
+        .map_err(|_| CandidateError::SchemaMismatch("cannot build compact schema reference"))?;
+    v2_indexes::install_indexes(&expected)
+        .map_err(|_| CandidateError::SchemaMismatch("cannot build compact schema reference"))?;
+    v2_projections::install_projection_schema(&expected)
+        .map_err(|_| CandidateError::SchemaMismatch("cannot build compact schema reference"))?;
+    schema_object_inventory(&expected)
+}
+
 fn validate_auxiliary_schema(connection: &Connection) -> std::result::Result<(), CandidateError> {
     // Ask the authoritative C09 installer to construct a reference schema in
     // an isolated in-memory database, then compare the exact SQLite contracts.
@@ -568,9 +648,11 @@ fn validate_auxiliary_schema(connection: &Connection) -> std::result::Result<(),
     Ok(())
 }
 
-/// Validates the independent C10 marker/version, compact C05 shape, C06 index
-/// set, C09 auxiliary table contracts and history identity. A wide clone with
-/// a production `user_version` cannot pass as this synthetic candidate.
+/// Validates the explicit schema-36 compact target marker, independent
+/// synthetic contract version, complete C02/C03/C05/C06/C09 object inventory,
+/// initialization constraints and history identity. This accepts only the
+/// fresh synthetic candidate; it does not open or relabel a schema-35 source or
+/// C01's schema-36 wide clone.
 fn validate_candidate_shape(connection: &Connection) -> std::result::Result<(), CandidateError> {
     let user_version = connection
         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
@@ -590,12 +672,16 @@ fn validate_candidate_shape(connection: &Connection) -> std::result::Result<(), 
         ));
     }
 
-    if metadata_value(connection, FORMAT_KEY)?.as_deref() != Some(FORMAT_VALUE)
-        || metadata_value(connection, VERSION_KEY)?.as_deref() != Some(VERSION_VALUE)
-        || VERSION_VALUE.parse::<i64>().ok() != Some(SYNTHETIC_CANDIDATE_SCHEMA_VERSION)
+    if metadata_value(connection, FORMAT_KEY)?.as_deref()
+        != Some(COMPACT_SCHEMA36_CONTRACT.format_marker)
+        || metadata_value(connection, VERSION_KEY)?.and_then(|value| value.parse::<i64>().ok())
+            != Some(COMPACT_SCHEMA36_CONTRACT.synthetic_contract_version)
+        || metadata_value(connection, TARGET_VERSION_KEY)?
+            .and_then(|value| value.parse::<i64>().ok())
+            != Some(COMPACT_SCHEMA36_CONTRACT.target_schema_version)
     {
         return Err(CandidateError::SchemaMismatch(
-            "synthetic candidate format or version marker is invalid",
+            "synthetic compact schema-36 contract marker is invalid",
         ));
     }
 
@@ -604,6 +690,11 @@ fn validate_candidate_shape(connection: &Connection) -> std::result::Result<(), 
     v2_indexes::validate_indexes(connection)
         .map_err(|_| CandidateError::SchemaMismatch("C06 compact indexes are invalid"))?;
     validate_auxiliary_schema(connection)?;
+    if schema_object_inventory(connection)? != expected_schema_object_inventory()? {
+        return Err(CandidateError::SchemaMismatch(
+            "compact schema object inventory is missing, unexpected, or drifted",
+        ));
+    }
     crate::read_history_identity(connection)
         .map_err(|_| CandidateError::SchemaMismatch("history identity is unavailable"))?;
     Ok(())
