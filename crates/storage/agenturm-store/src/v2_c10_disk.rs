@@ -523,6 +523,10 @@ fn qualify_profile(
     let session_history = verify_session_observation_pages(&v1, &compact, profile.observations);
     let sessions = verify_sessions(&v1, &compact, profile.sessions);
     let usage = verify_usage(&v1, &compact, &usage_query);
+    let usage_diagnostic = (profile.name == "standard"
+        && std::env::var_os("AGENTURM_C10_STANDARD_USAGE_DIAGNOSTIC").as_deref()
+            == Some(std::ffi::OsStr::new("1")))
+    .then(|| measure_standard_usage(&v1, &compact, &usage_query));
     append_check_blockers("C07 history", &history, &mut blockers);
     append_check_blockers(
         "C07 session-scoped history",
@@ -651,6 +655,7 @@ fn qualify_profile(
             "c08_session_roster": sessions,
             "c09_usage_projection": usage,
         },
+        "standard_usage_diagnostic": usage_diagnostic,
         "storage": {
             "basis": "raw sealed history.sqlite + history.sqlite-wal + history.sqlite-shm (+ any SQLite journal present)",
             "page_size_bytes": page_size,
@@ -1316,6 +1321,93 @@ fn verify_usage(
         "native_reports": v1_usage.days.iter().map(|day| day.native.reports).sum::<usize>(),
         "logical_sha256": value_sha256(&v1_usage),
         "blockers": blockers,
+    })
+}
+
+fn measure_standard_usage(
+    v1: &Store,
+    compact: &SyntheticCandidateFixture,
+    query: &UsageHistoryQuery,
+) -> Value {
+    const BUDGET: usize = 65_536;
+    const PAGE_ROWS: usize = 64;
+    // Frozen A01 standard fixture: 20,000 facts including 76 corrections.
+    const EXPECTED_CURRENT_REPORTS: usize = 19_924;
+    let mut reference_work = crate::usage_history::UsageHistoryDiagnosticWork::default();
+    let reference = v1
+        .query_usage_history_diagnostic_for_test(
+            query,
+            None,
+            BUDGET,
+            PAGE_ROWS,
+            &mut reference_work,
+        )
+        .expect("read V1 standard usage diagnostic");
+    let (candidate, compact_work) = crate::v2_projections::query_usage_history_diagnostic_for_test(
+        &compact.connection,
+        query,
+        BUDGET,
+        PAGE_ROWS,
+    )
+    .expect("read compact standard usage diagnostic");
+    let count = |page: &agenturm_kernel::retained_history::UsageHistoryPage| {
+        page.days
+            .iter()
+            .map(|day| day.native.reports)
+            .sum::<usize>()
+    };
+    const BOUNDARY_BUDGET: usize = 64;
+    let mut boundary_work = crate::usage_history::UsageHistoryDiagnosticWork::default();
+    let boundary_reference = v1
+        .query_usage_history_diagnostic_for_test(
+            query,
+            None,
+            BOUNDARY_BUDGET,
+            PAGE_ROWS,
+            &mut boundary_work,
+        )
+        .expect("read budget-limited V1 standard usage diagnostic");
+    let (boundary_candidate, _) = crate::v2_projections::query_usage_history_diagnostic_for_test(
+        &compact.connection,
+        query,
+        BOUNDARY_BUDGET,
+        PAGE_ROWS,
+    )
+    .expect("read budget-limited compact standard usage diagnostic");
+    assert!(!boundary_work.exhausted);
+    assert!(boundary_reference.scan_limited && boundary_candidate.scan_limited);
+    assert_eq!(count(&boundary_reference), BOUNDARY_BUDGET);
+    assert!(count(&boundary_candidate) <= BOUNDARY_BUDGET);
+    json!({
+        "qualification_claim": "none; test-only usage diagnostic",
+        "expected_native_reports": EXPECTED_CURRENT_REPORTS,
+        "budget": BUDGET,
+        "page_rows": PAGE_ROWS,
+        "matched": reference == candidate,
+        "complete": !reference.scan_limited && !candidate.scan_limited
+            && count(&reference) == EXPECTED_CURRENT_REPORTS
+            && count(&candidate) == EXPECTED_CURRENT_REPORTS,
+        "boundary_control": {
+            "budget": BOUNDARY_BUDGET,
+            "v1_native_reports": count(&boundary_reference),
+            "compact_native_reports": count(&boundary_candidate),
+            "both_scan_limited": true,
+        },
+        "v1": {
+            "native_reports": count(&reference),
+            "scan_limited": reference.scan_limited,
+            "rows_seen": reference_work.rows_seen,
+            "page_queries": reference_work.page_queries,
+            "raw_vm_steps": reference_work.sqlite_vm_steps,
+            "exhausted": reference_work.exhausted,
+            "query_plan": reference_work.query_plan,
+            "cursor_query_plan": reference_work.cursor_query_plan,
+        },
+        "compact": {
+            "native_reports": count(&candidate),
+            "scan_limited": candidate.scan_limited,
+            "work": compact_work,
+        },
     })
 }
 

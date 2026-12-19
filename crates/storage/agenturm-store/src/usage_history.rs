@@ -6,6 +6,8 @@ use crate::{
 };
 use agenturm_kernel::ExtensionId;
 use rusqlite::{Connection, params};
+#[cfg(test)]
+use rusqlite::{params_from_iter, types::Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod trace_graph;
@@ -18,6 +20,18 @@ pub use agenturm_kernel::retained_history::{
 
 const DAY_NS: u64 = 86_400_000_000_000;
 const MAX_USAGE_ROWS: usize = 16_384;
+
+/// Work evidence for the test-only indexed C10 diagnostic reader.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct UsageHistoryDiagnosticWork {
+    pub(crate) rows_seen: usize,
+    pub(crate) page_queries: usize,
+    pub(crate) sqlite_vm_steps: usize,
+    pub(crate) exhausted: bool,
+    pub(crate) query_plan: Vec<String>,
+    pub(crate) cursor_query_plan: Vec<String>,
+}
 
 #[derive(Clone, Copy, Default)]
 struct Counters {
@@ -169,6 +183,49 @@ impl Store {
         query: &UsageHistoryQuery,
         allowed_sources: Option<&BTreeSet<ExtensionId>>,
     ) -> Result<UsageHistoryPage> {
+        self.query_usage_history_with_limits(
+            query,
+            allowed_sources,
+            MAX_USAGE_ROWS,
+            #[cfg(test)]
+            None,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    /// Test-only C10 probe. It reads through the existing V1 usage index in
+    /// bounded keyset pages, with its own explicit row budget. Production
+    /// callers continue to use the unchanged 16,384-report reader above.
+    #[cfg(test)]
+    pub(crate) fn query_usage_history_diagnostic_for_test(
+        &self,
+        query: &UsageHistoryQuery,
+        allowed_sources: Option<&BTreeSet<ExtensionId>>,
+        row_budget: usize,
+        page_size: usize,
+        work: &mut UsageHistoryDiagnosticWork,
+    ) -> Result<UsageHistoryPage> {
+        assert!(row_budget > 0, "diagnostic row budget must be nonzero");
+        assert!(page_size > 0, "diagnostic page size must be nonzero");
+        *work = UsageHistoryDiagnosticWork::default();
+        self.query_usage_history_with_limits(
+            query,
+            allowed_sources,
+            row_budget,
+            Some(page_size),
+            Some(work),
+        )
+    }
+
+    fn query_usage_history_with_limits(
+        &self,
+        query: &UsageHistoryQuery,
+        allowed_sources: Option<&BTreeSet<ExtensionId>>,
+        row_budget: usize,
+        #[cfg(test)] page_size: Option<usize>,
+        #[cfg(test)] diagnostic_work: Option<&mut UsageHistoryDiagnosticWork>,
+    ) -> Result<UsageHistoryPage> {
         if let Some(session) = &query.session_id {
             if query.source_id.is_none() {
                 return Err(StoreError::Invalid(
@@ -193,62 +250,85 @@ impl Store {
         let (snapshot_id, watermark) =
             retention::resolve_read_snapshot(&transaction, query.snapshot_id)?;
         let cutoff = retention::read_state(&transaction)?.cutoff_unix_ns as u64;
-        let mut statement = transaction.prepare(
-            "SELECT o.observed_at_unix_ns, o.source_id, o.session_id, o.kind_json
-             FROM agenturm_observations o JOIN agenturm_history_batches b USING (request_id)
-             WHERE o.observed_at_unix_ns>=?1 AND o.observed_at_unix_ns<?2 AND b.sequence<=?3
-               AND json_extract(o.kind_json, '$.kind') IN ('usage', 'span_token_usage')
-               AND (?5 IS NULL OR o.session_id=?5)
-               AND (?6 IS NULL OR o.source_id IN (SELECT value FROM json_each(?6)))
-               AND (?4 IS NULL OR o.source_id=?4 OR (
-                   ?5 IS NOT NULL AND json_extract(o.kind_json,'$.kind')='span_token_usage'
-                   AND json_extract(o.kind_json, '$.target_source_id')=?4
-                   AND EXISTS (
-                       SELECT 1 FROM agenturm_observations anchor
-                       JOIN agenturm_history_batches ab USING (request_id)
-                       WHERE anchor.source_id=?4 AND anchor.session_id=?5 AND anchor.scope='session'
-                         AND ab.sequence<=?3 AND json_extract(anchor.kind_json,'$.kind')<>'trace_span'
-                         AND (o.turn_id IS NULL OR (anchor.turn_id=o.turn_id AND anchor.worker_id IS o.worker_id))
-                   )
-               ))
-               AND NOT EXISTS (
-                   SELECT 1 FROM agenturm_observations newer
-                   JOIN agenturm_history_batches nb USING (request_id)
-                   WHERE newer.source_id=o.source_id AND newer.event_id=o.event_id
-                     AND newer.revision>o.revision AND nb.sequence<=?3
-               )
-             ORDER BY o.observed_at_unix_ns DESC, o.source_id DESC, o.event_id DESC, o.revision DESC LIMIT ?7",
-        )?;
-        let mut rows = statement.query(params![
-            first.max(cutoff) as i64,
-            end as i64,
-            watermark,
-            query.source_id.as_ref().map(ExtensionId::as_str),
-            query.session_id,
-            allowed_sources.map(serde_json::to_string).transpose()?,
-            (MAX_USAGE_ROWS + 1) as i64,
-        ])?;
         let mut counters: [DayCounters; USAGE_DAYS] =
             std::array::from_fn(|_| DayCounters::default());
-        let mut truncated_day = None;
-        for index in 0..=MAX_USAGE_ROWS {
-            let Some(row) = rows.next()? else { break };
-            let at: u64 = row.get(0)?;
-            let day = usize::try_from((at - first) / DAY_NS)
-                .map_err(|_| StoreError::Invalid("usage observation time is outside its bucket"))?;
-            if index == MAX_USAGE_ROWS {
-                truncated_day = Some(day);
-                break;
+        let mut read_default = || -> Result<Option<usize>> {
+            let mut statement = transaction.prepare(
+                "SELECT o.observed_at_unix_ns, o.source_id, o.session_id, o.kind_json
+                 FROM agenturm_observations o JOIN agenturm_history_batches b USING (request_id)
+                 WHERE o.observed_at_unix_ns>=?1 AND o.observed_at_unix_ns<?2 AND b.sequence<=?3
+                   AND json_extract(o.kind_json, '$.kind') IN ('usage', 'span_token_usage')
+                   AND (?5 IS NULL OR o.session_id=?5)
+                   AND (?6 IS NULL OR o.source_id IN (SELECT value FROM json_each(?6)))
+                   AND (?4 IS NULL OR o.source_id=?4 OR (
+                       ?5 IS NOT NULL AND json_extract(o.kind_json,'$.kind')='span_token_usage'
+                       AND json_extract(o.kind_json, '$.target_source_id')=?4
+                       AND EXISTS (
+                           SELECT 1 FROM agenturm_observations anchor
+                           JOIN agenturm_history_batches ab USING (request_id)
+                           WHERE anchor.source_id=?4 AND anchor.session_id=?5 AND anchor.scope='session'
+                             AND ab.sequence<=?3 AND json_extract(anchor.kind_json,'$.kind')<>'trace_span'
+                             AND (o.turn_id IS NULL OR (anchor.turn_id=o.turn_id AND anchor.worker_id IS o.worker_id))
+                       )
+                   ))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agenturm_observations newer
+                       JOIN agenturm_history_batches nb USING (request_id)
+                       WHERE newer.source_id=o.source_id AND newer.event_id=o.event_id
+                         AND newer.revision>o.revision AND nb.sequence<=?3
+                   )
+                 ORDER BY o.observed_at_unix_ns DESC, o.source_id DESC, o.event_id DESC, o.revision DESC LIMIT ?7",
+            )?;
+            let mut rows = statement.query(params![
+                first.max(cutoff) as i64,
+                end as i64,
+                watermark,
+                query.source_id.as_ref().map(ExtensionId::as_str),
+                query.session_id,
+                allowed_sources.map(serde_json::to_string).transpose()?,
+                (row_budget + 1) as i64,
+            ])?;
+            let mut truncated_day = None;
+            for index in 0..=row_budget {
+                let Some(row) = rows.next()? else { break };
+                let at: u64 = row.get(0)?;
+                let day = usize::try_from((at - first) / DAY_NS).map_err(|_| {
+                    StoreError::Invalid("usage observation time is outside its bucket")
+                })?;
+                if index == row_budget {
+                    truncated_day = Some(day);
+                    break;
+                }
+                let bucket = counters.get_mut(day).ok_or(StoreError::Invalid(
+                    "usage observation time is outside its bucket",
+                ))?;
+                let source: String = row.get(1)?;
+                let session: Option<String> = row.get(2)?;
+                let kind: ObservationKind = serde_json::from_str(&row.get::<_, String>(3)?)?;
+                add_report(bucket, &source, session.as_deref(), kind);
             }
-            let bucket = counters.get_mut(day).ok_or(StoreError::Invalid(
-                "usage observation time is outside its bucket",
-            ))?;
-            let source: String = row.get(1)?;
-            let session: Option<String> = row.get(2)?;
-            let kind: ObservationKind = serde_json::from_str(&row.get::<_, String>(3)?)?;
-            add_report(bucket, &source, session.as_deref(), kind);
-        }
-        drop(rows);
+            drop(rows);
+            Ok(truncated_day)
+        };
+        #[cfg(not(test))]
+        let truncated_day = read_default()?;
+        #[cfg(test)]
+        let truncated_day = match (page_size, diagnostic_work) {
+            (Some(page_size), Some(work)) => read_usage_history_pages_for_test(
+                &transaction,
+                query,
+                allowed_sources,
+                first,
+                cutoff,
+                watermark,
+                row_budget,
+                page_size,
+                &mut counters,
+                work,
+            )?,
+            (None, None) => read_default()?,
+            _ => unreachable!("diagnostic paging requires both a page size and work counters"),
+        };
         let mut native: [NativeEvidence; USAGE_DAYS] =
             std::array::from_fn(|day| std::mem::take(&mut counters[day].native_rows));
         let mut telemetry = trace_history::Window {
@@ -297,6 +377,170 @@ impl Store {
             }),
         })
     }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn read_usage_history_pages_for_test(
+    connection: &Connection,
+    query: &UsageHistoryQuery,
+    allowed_sources: Option<&BTreeSet<ExtensionId>>,
+    first: u64,
+    cutoff: u64,
+    watermark: i64,
+    row_budget: usize,
+    page_size: usize,
+    counters: &mut [DayCounters; USAGE_DAYS],
+    work: &mut UsageHistoryDiagnosticWork,
+) -> Result<Option<usize>> {
+    let lower = first.max(cutoff) as i64;
+    let end = query.end_unix_ns as i64;
+    let source_filter = query.source_id.as_ref().map(ExtensionId::as_str);
+    let session_filter = query.session_id.as_deref();
+    let allowed_json = allowed_sources.map(serde_json::to_string).transpose()?;
+    let mut cursor: Option<(i64, String, String, i64)> = None;
+    let mut truncated_day = None;
+
+    loop {
+        let cursor_clause = if cursor.is_some() {
+            // Give SQLite a direct time-index seek for each subsequent page;
+            // the complete tuple still decides which equal-time rows follow.
+            "AND o.observed_at_unix_ns <= ?7
+             AND (o.observed_at_unix_ns, o.source_id COLLATE BINARY,
+                  o.event_id COLLATE BINARY, o.revision) < (?7, ?8, ?9, ?10)"
+        } else {
+            ""
+        };
+        let limit_parameter = if cursor.is_some() { 11 } else { 7 };
+        let sql = format!(
+            "SELECT o.observed_at_unix_ns, o.source_id, o.event_id, o.revision,
+                    o.session_id, o.kind_json
+             FROM agenturm_observations AS o
+             JOIN agenturm_history_batches AS b USING (request_id)
+             WHERE o.observed_at_unix_ns >= ?1 AND o.observed_at_unix_ns < ?2
+               AND b.sequence <= ?3
+               AND json_extract(o.kind_json, '$.kind') IN ('usage', 'span_token_usage')
+               AND (?5 IS NULL OR o.session_id = ?5)
+               AND (?6 IS NULL OR o.source_id IN (SELECT value FROM json_each(?6)))
+               AND (?4 IS NULL OR o.source_id = ?4 OR (
+                   ?5 IS NOT NULL
+                   AND json_extract(o.kind_json, '$.kind') = 'span_token_usage'
+                   AND json_extract(o.kind_json, '$.target_source_id') = ?4
+                   AND EXISTS (
+                       SELECT 1 FROM agenturm_observations AS anchor
+                       JOIN agenturm_history_batches AS ab USING (request_id)
+                       WHERE anchor.source_id = ?4 AND anchor.session_id = ?5
+                         AND anchor.scope = 'session' AND ab.sequence <= ?3
+                         AND json_extract(anchor.kind_json, '$.kind') <> 'trace_span'
+                         AND (o.turn_id IS NULL OR
+                              (anchor.turn_id = o.turn_id AND anchor.worker_id IS o.worker_id))
+                   )
+               ))
+               AND NOT EXISTS (
+                   SELECT 1 FROM agenturm_observations AS newer
+                   JOIN agenturm_history_batches AS nb USING (request_id)
+                   WHERE newer.source_id = o.source_id AND newer.event_id = o.event_id
+                     AND newer.revision > o.revision AND nb.sequence <= ?3
+               )
+               {cursor_clause}
+             ORDER BY o.observed_at_unix_ns DESC, o.source_id DESC,
+                      o.event_id DESC, o.revision DESC
+             LIMIT ?{limit_parameter}"
+        );
+        let remaining = row_budget
+            .saturating_add(1)
+            .saturating_sub(work.rows_seen)
+            .min(page_size);
+        if remaining == 0 {
+            truncated_day = Some(USAGE_DAYS - 1);
+            break;
+        }
+        let mut bindings = vec![
+            Value::Integer(lower),
+            Value::Integer(end),
+            Value::Integer(watermark),
+            source_filter.map_or(Value::Null, |value| Value::Text(value.to_owned())),
+            session_filter.map_or(Value::Null, |value| Value::Text(value.to_owned())),
+            allowed_json
+                .as_ref()
+                .map_or(Value::Null, |value| Value::Text(value.clone())),
+        ];
+        if let Some((at, source, event_id, revision)) = cursor.as_ref() {
+            bindings.extend([
+                Value::Integer(*at),
+                Value::Text(source.clone()),
+                Value::Text(event_id.clone()),
+                Value::Integer(*revision),
+            ]);
+        }
+        bindings.push(Value::Integer(remaining as i64));
+        let query_plan = if cursor.is_some() {
+            &mut work.cursor_query_plan
+        } else {
+            &mut work.query_plan
+        };
+        if query_plan.is_empty() {
+            *query_plan = explain_usage_query_for_test(connection, &sql, &bindings)?;
+        }
+
+        let mut statement = connection.prepare_cached(&sql)?;
+        let mut rows = statement.query(params_from_iter(bindings.iter().cloned()))?;
+        work.page_queries = work.page_queries.saturating_add(1);
+        let mut page_rows = 0usize;
+        while let Some(row) = rows.next()? {
+            page_rows = page_rows.saturating_add(1);
+            work.rows_seen = work.rows_seen.saturating_add(1);
+            if work.rows_seen > row_budget {
+                let at: u64 = row.get(0)?;
+                let day = usize::try_from((at - first) / DAY_NS).map_err(|_| {
+                    StoreError::Invalid("usage observation time is outside its bucket")
+                })?;
+                truncated_day = Some(day);
+                break;
+            }
+
+            let at: u64 = row.get(0)?;
+            let day = usize::try_from((at - first) / DAY_NS)
+                .map_err(|_| StoreError::Invalid("usage observation time is outside its bucket"))?;
+            let bucket = counters.get_mut(day).ok_or(StoreError::Invalid(
+                "usage observation time is outside its bucket",
+            ))?;
+            let source: String = row.get(1)?;
+            let event_id: String = row.get(2)?;
+            let revision: i64 = row.get(3)?;
+            let session: Option<String> = row.get(4)?;
+            let kind: ObservationKind = serde_json::from_str(&row.get::<_, String>(5)?)?;
+            add_report(bucket, &source, session.as_deref(), kind);
+            cursor = Some((at as i64, source, event_id, revision));
+        }
+        drop(rows);
+        work.sqlite_vm_steps = work.sqlite_vm_steps.saturating_add(
+            statement
+                .reset_status(rusqlite::StatementStatus::VmStep)
+                .max(0) as usize,
+        );
+        if truncated_day.is_some() {
+            break;
+        }
+        if page_rows < remaining {
+            work.exhausted = true;
+            break;
+        }
+    }
+    Ok(truncated_day)
+}
+
+#[cfg(test)]
+fn explain_usage_query_for_test(
+    connection: &Connection,
+    sql: &str,
+    bindings: &[Value],
+) -> Result<Vec<String>> {
+    let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+    let rows = statement.query(params_from_iter(bindings.iter().cloned()))?;
+    rows.mapped(|row| row.get::<_, String>(3))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
 }
 
 fn add_report(
