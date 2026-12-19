@@ -40,6 +40,8 @@ const USAGE_CANDIDATE_PAGE_ROWS: usize = 64;
 pub(super) struct UsageProjectionWork {
     pub(super) source_rows_read: usize,
     pub(super) raw_usage_candidates: usize,
+    pub(super) raw_usage_pages: usize,
+    pub(super) raw_usage_empty_pages: usize,
     pub(super) structural_candidates: usize,
     pub(super) scope_anchor_candidates: usize,
     pub(super) trace_member_candidates: usize,
@@ -650,6 +652,10 @@ fn read_usage_page(
     work.raw_usage_vm_steps = work
         .raw_usage_vm_steps
         .saturating_add(record_vm_steps(&statement, work));
+    work.raw_usage_pages = work.raw_usage_pages.saturating_add(1);
+    if page.is_empty() {
+        work.raw_usage_empty_pages = work.raw_usage_empty_pages.saturating_add(1);
+    }
     work.raw_usage_candidates = work.raw_usage_candidates.saturating_add(page.len());
     Ok(page)
 }
@@ -663,15 +669,17 @@ fn fill_usage_page(
     end: u64,
     watermark: i64,
     scope: &ScopeFilter,
+    scan_budget: usize,
+    page_rows: usize,
     work: &mut UsageProjectionWork,
     work_limited: &mut bool,
 ) -> Result<()> {
-    if work.raw_usage_candidates > MAX_USAGE_SCAN_ROWS {
+    if work.raw_usage_candidates > scan_budget {
         *work_limited = true;
         return Ok(());
     }
-    let remaining = MAX_USAGE_SCAN_ROWS + 1 - work.raw_usage_candidates;
-    let limit = remaining.min(USAGE_CANDIDATE_PAGE_ROWS);
+    let remaining = scan_budget + 1 - work.raw_usage_candidates;
+    let limit = remaining.min(page_rows);
     if limit == 0 {
         *work_limited = true;
         return Ok(());
@@ -701,7 +709,7 @@ fn fill_usage_page(
             i64::from(last.revision),
         ));
     }
-    if work.raw_usage_candidates > MAX_USAGE_SCAN_ROWS {
+    if work.raw_usage_candidates > scan_budget {
         *work_limited = true;
     }
     state.page = page.into();
@@ -715,6 +723,9 @@ fn query_raw_usage(
     cutoff: u64,
     watermark: i64,
     allowed_sources: Option<&BTreeSet<ExtensionId>>,
+    report_limit: usize,
+    scan_budget: usize,
+    page_rows: usize,
     work: &mut UsageProjectionWork,
 ) -> Result<([DayCounters; USAGE_DAYS], Option<usize>)> {
     let scope = ScopeFilter::new(connection, query)?;
@@ -740,6 +751,8 @@ fn query_raw_usage(
             query.end_unix_ns,
             watermark,
             &scope,
+            scan_budget,
+            page_rows,
             work,
             &mut work_limited,
         )?;
@@ -774,7 +787,7 @@ fn query_raw_usage(
                     KernelObservationKind::Usage { .. } | KernelObservationKind::SpanTokenUsage(_)
                 );
             if is_report {
-                if reports == MAX_USAGE_ROWS {
+                if reports == report_limit {
                     truncated_day = Some(truncated_day.map_or(day, |prior| prior.max(day)));
                     break;
                 }
@@ -798,6 +811,8 @@ fn query_raw_usage(
                 query.end_unix_ns,
                 watermark,
                 &scope,
+                scan_budget,
+                page_rows,
                 work,
                 &mut work_limited,
             )?;
@@ -2394,6 +2409,53 @@ pub(super) fn query_usage_history_with_work(
     allowed_sources: Option<&BTreeSet<ExtensionId>>,
     work: &mut UsageProjectionWork,
 ) -> Result<UsageHistoryPage> {
+    query_usage_history_with_limits(
+        connection,
+        query,
+        allowed_sources,
+        MAX_USAGE_ROWS,
+        MAX_USAGE_SCAN_ROWS,
+        USAGE_CANDIDATE_PAGE_ROWS,
+        work,
+    )
+}
+
+/// Test-only C10 probe that consumes the compact usage index in fixed-size
+/// keyset pages until exhaustion or the explicit candidate/report budgets.
+#[cfg(test)]
+pub(super) fn query_usage_history_diagnostic_for_test(
+    connection: &Connection,
+    query: &UsageHistoryQuery,
+    allowed_sources: Option<&BTreeSet<ExtensionId>>,
+    report_limit: usize,
+    scan_budget: usize,
+    page_rows: usize,
+) -> Result<(UsageHistoryPage, UsageProjectionWork)> {
+    assert!(report_limit > 0, "diagnostic report limit must be nonzero");
+    assert!(scan_budget > 0, "diagnostic scan budget must be nonzero");
+    assert!(page_rows > 0, "diagnostic page size must be nonzero");
+    let mut work = UsageProjectionWork::default();
+    let page = query_usage_history_with_limits(
+        connection,
+        query,
+        allowed_sources,
+        report_limit,
+        scan_budget,
+        page_rows,
+        &mut work,
+    )?;
+    Ok((page, work))
+}
+
+fn query_usage_history_with_limits(
+    connection: &Connection,
+    query: &UsageHistoryQuery,
+    allowed_sources: Option<&BTreeSet<ExtensionId>>,
+    report_limit: usize,
+    scan_budget: usize,
+    page_rows: usize,
+    work: &mut UsageProjectionWork,
+) -> Result<UsageHistoryPage> {
     if let Some(session) = &query.session_id {
         if query.source_id.is_none() {
             return Err(StoreError::Invalid(
@@ -2424,6 +2486,9 @@ pub(super) fn query_usage_history_with_work(
             cutoff,
             watermark,
             allowed_sources,
+            report_limit,
+            scan_budget,
+            page_rows,
             work,
         )?;
         let mut native: [NativeEvidence; USAGE_DAYS] =
