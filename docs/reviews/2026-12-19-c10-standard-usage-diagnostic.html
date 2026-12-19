@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C10 standard usage completeness diagnostic</title>
+<style>
+:root { color-scheme: light dark; font: 1rem/1.6 system-ui, sans-serif; }
+body { max-width: 60rem; margin: 2rem auto; padding: 0 1rem 2rem; }
+h1, h2 { line-height: 1.2; }
+pre, .table-wrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; }
+th, td { padding: .5rem; border-bottom: 1px solid GrayText; text-align: left; }
+td { white-space: nowrap; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<main>
+<h1>C10 standard usage completeness diagnostic</h1>
+<p><strong>Result:</strong> the opt-in test readers returned all <strong>19,924 current reports</strong> with exact V1/compact parity. The normal readers still stop at 16,384 and correctly report partial coverage. This diagnostic does not qualify C10 or establish a production-safe read budget.</p>
+<h2>What was measured</h2>
+<p>The canonical standard fixture admitted 20,000 observations from two sources with seed <code>35035</code>. Its 76 corrections supersede earlier revisions, leaving 19,924 current reports. Both stores used the same unpruned fixture, WAL/FULL, default 4 KiB pages, and producer batch order. The test read the same seven-day window in each store.</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Usage read results">
+<table>
+<thead><tr><th scope="col">Reader</th><th scope="col">Default reports</th><th scope="col">Diagnostic reports</th><th scope="col">Diagnostic scan limited</th><th scope="col">Raw page queries</th><th scope="col">Raw SQLite VM steps</th></tr></thead>
+<tbody>
+<tr><th scope="row">V1</th><td>16,384</td><td>19,924</td><td>No</td><td>312</td><td>19,531,563</td></tr>
+<tr><th scope="row">Compact</th><td>16,384</td><td>19,924</td><td>No</td><td>316</td><td>1,085,169</td></tr>
+</tbody>
+</table>
+</div>
+<p>Both opt-in readers use 64-row keyset pages with an explicit 65,536-row budget. V1's budget counts eligible rows returned by SQLite; compact also counts raw candidates (20,000 observed, including superseded revisions). An explicit timestamp upper bound for later V1 pages reduced raw VM work from 35,065,283 to 19,531,563 steps (44.3%) without changing the exact tuple cursor or results. The VM counters are not elapsed time or a hard VM budget. The V1 first and continuation pages use the usage-time index and correlated revision and scope predicates; the counted work remains higher than compact despite similar page counts. These plans and this fixture do not prove bounded physical work for arbitrary sparse scopes or deep pinned histories.</p>
+<p>The extra read is reported separately from the default usage result. It does not change qualification, production dispatch, retention, or the default report limit. The full-order storage comparison remains below 50%. The small-budget control checks that both diagnostic paths continue reporting partial coverage when they cannot cover the full window.</p>
+<h2>Reproduce</h2>
+<pre><code>AGENTURM_C10_STANDARD_USAGE_DIAGNOSTIC=1 \
+AGENTURM_C10_OUTPUT_DIR=/absolute/new/synthetic-output \
+  cargo test --locked -p agenturm-store --lib c10_disk_qualification_runner -- --ignored --nocapture</code></pre>
+<p>In <code>report.json</code>, find the standard profile's <code>standard_usage_diagnostic</code>, separate from <code>read_equivalence.c09_usage_projection</code>. Only synthetic test data is needed. The retained final run is <code>/tmp/opencode/agenturm-c10-standard-seek.4xHHrr/run/report.json</code>.</p>
+</main>
+</body>
+</html>

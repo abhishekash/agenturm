@@ -2180,6 +2180,28 @@ pub(crate) fn query_usage_history(
     v2_projection_usage::query_usage_history(connection, query, allowed_sources)
 }
 
+#[cfg(test)]
+pub(crate) fn query_usage_history_diagnostic_for_test(
+    connection: &Connection,
+    query: &UsageHistoryQuery,
+    budget: usize,
+    page_rows: usize,
+) -> Result<(UsageHistoryPage, serde_json::Value)> {
+    let (page, work) = v2_projection_usage::query_usage_history_diagnostic_for_test(
+        connection, query, None, budget, budget, page_rows,
+    )?;
+    Ok((
+        page,
+        serde_json::json!({
+            "raw_candidates": work.raw_usage_candidates,
+            "raw_page_queries": work.raw_usage_pages,
+            "raw_empty_pages": work.raw_usage_empty_pages,
+            "raw_vm_steps": work.raw_usage_vm_steps,
+            "all_counted_vm_steps": work.sqlite_vm_steps,
+        }),
+    ))
+}
+
 pub(crate) fn query_metric_history(
     connection: &Connection,
     query: &MetricHistoryQuery,
