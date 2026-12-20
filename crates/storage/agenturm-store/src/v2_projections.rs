@@ -90,23 +90,34 @@ pub(crate) struct ProjectionReadWork {
 /// One compact port of an approved content grant binding. Public V1
 /// `ContentGrant` keeps its fields private; orchestrator wiring can bridge this
 /// crate-private token to the public type at the store boundary.
-#[derive(Clone, Debug)]
-pub(crate) struct ProjectionContentGrant {
+#[derive(Clone)]
+pub struct ProjectionContentGrant {
     scope: ContentGrantScope,
     epoch: i64,
     nonce: [u8; 16],
 }
 
+impl std::fmt::Debug for ProjectionContentGrant {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CompactContentGrant")
+            .field("scope", &self.scope)
+            .field("epoch", &self.epoch)
+            .field("nonce", &"[REDACTED]")
+            .finish()
+    }
+}
+
 impl ProjectionContentGrant {
-    pub(crate) fn scope(&self) -> &ContentGrantScope {
+    pub fn scope(&self) -> &ContentGrantScope {
         &self.scope
     }
 
-    pub(crate) fn epoch(&self) -> i64 {
+    pub fn epoch(&self) -> i64 {
         self.epoch
     }
 
-    pub(crate) fn binding_fingerprint(&self) -> [u8; 32] {
+    pub fn binding_fingerprint(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         hash.update(b"agenturm-content-approval/1");
