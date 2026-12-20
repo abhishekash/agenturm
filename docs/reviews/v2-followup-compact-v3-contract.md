@@ -68,12 +68,14 @@ absence. Batch emptiness uses an indexed `EXISTS` probe, never `COUNT(*)`.
 No replay call performs a full-table row scan or decodes unbounded data. A
 bounded exact lookup cannot detect a deleted locator or a locator whose
 corrupted range has moved entirely before the lookup key. The orchestrator-owned
-v3 integrity path must perform a separate source-wide validation in bounded
-batch steps before making a whole-store integrity, backup, or qualification
-claim; D07 owns the compact backup validation and D08 must not count an
-unvalidated D06 index as passing corruption safety. This scope is explicit:
-the per-lookup fail-closed guarantee covers corruption within its indexed
-candidate/successor probe, not corruption outside that probe.
+v3 logical integrity path must separately validate source-wide locator/frame
+coverage in bounded batch steps before making a whole-store integrity, backup,
+or qualification claim. SQLite structural integrity and schema validation
+alone are insufficient to establish locator/frame coverage. D07 owns the
+compact backup validation and D08 must not count an unvalidated D06 index as
+passing corruption safety. This scope is explicit: the per-lookup fail-closed
+guarantee covers corruption within its indexed candidate/successor probe, not
+corruption outside that probe.
 
 The C24 `supported_capabilities()` method and
 `SUPPORTED_COMPACT_CAPABILITIES` remain the exact six-item v1 list. The
@@ -206,8 +208,9 @@ for these capabilities:
     `header_digest` is SHA-256 over the canonical owner, time bounds and exact
     D01 frame bytes. Its normative input is the domain separator
     `agenturm-v2-d02-evidence-header\0`, followed by length-prefixed UTF-8
-    source ID, one session-presence byte and (when present) length-prefixed
-    UTF-8 session ID, length-prefixed UTF-8 access domain, first and last
+    source ID, a session-presence byte (`0` absent, `1` present; absent adds no
+    session length or bytes), and when present a length-prefixed UTF-8 session
+    ID, length-prefixed UTF-8 access domain, first and last
     timestamps as little-endian `u64`, and the length-prefixed exact frame;
     every length is an eight-byte little-endian `u64`. SHA-256 of those bytes
     is the digest. This binds duplicated metadata to the frame and detects
