@@ -118,6 +118,10 @@ capability. E05 summary facade hooks exist only in unit-test builds, and E05
 and E06 remain unadvertised until their complete admission, correction,
 retention, authorized-read and integrity lifecycles are integrated. The v1/v2
 inventories and `create_fresh` behavior remain unchanged.
+The current `check_integrity()` validates SQLite structure and D06 replay
+consistency, but does not scan D02 evidence BLOBs; D02 headers and frames are
+validated when blocks are read. Do not treat this as whole-store payload
+integrity or qualification evidence.
 
 The module boundary is a validated SQLite transaction, not a path or a raw
 connection. Mutating functions do not begin or commit transactions; the
