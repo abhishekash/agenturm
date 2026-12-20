@@ -248,6 +248,95 @@ fn v2_d02_headers_match_verified_frame_and_reject_tampering() {
 }
 
 #[test]
+fn v2_d02_rejects_tampered_record_count_before_returning_records() {
+    let mut connection = database();
+    let scoped_owner = owner(
+        "synthetic.header-count-source",
+        Some("session-header-count"),
+        "private:42",
+    );
+    archive(
+        &mut connection,
+        &[
+            record(&scoped_owner, 123, b"count-one"),
+            record(&scoped_owner, 456, b"count-two"),
+        ],
+    );
+
+    connection
+        .execute("UPDATE agenturm_evidence_blocks SET record_count = 1", [])
+        .expect("tamper duplicated header record count");
+    assert!(matches!(
+        read_blocks(&mut connection, &scoped_owner, 1),
+        Err(EvidenceBlockError::CorruptStoredBlock(
+            "SQLite header does not match verified frame"
+        ))
+    ));
+}
+
+#[test]
+fn v2_d02_rejects_tampered_first_timestamp_before_returning_records() {
+    let mut connection = database();
+    let scoped_owner = owner(
+        "synthetic.header-first-time-source",
+        Some("session-header-first-time"),
+        "private:42",
+    );
+    archive(
+        &mut connection,
+        &[
+            record(&scoped_owner, 123, b"time-one"),
+            record(&scoped_owner, 456, b"time-two"),
+        ],
+    );
+
+    connection
+        .execute(
+            "UPDATE agenturm_evidence_blocks
+             SET first_observed_at_unix_ns = 124",
+            [],
+        )
+        .expect("tamper first observation timestamp");
+    assert!(matches!(
+        read_blocks(&mut connection, &scoped_owner, 1),
+        Err(EvidenceBlockError::CorruptStoredBlock(
+            "SQLite metadata digest does not match owner, time range, and frame"
+        ))
+    ));
+}
+
+#[test]
+fn v2_d02_rejects_tampered_last_timestamp_before_returning_records() {
+    let mut connection = database();
+    let scoped_owner = owner(
+        "synthetic.header-last-time-source",
+        Some("session-header-last-time"),
+        "private:42",
+    );
+    archive(
+        &mut connection,
+        &[
+            record(&scoped_owner, 123, b"time-one"),
+            record(&scoped_owner, 456, b"time-two"),
+        ],
+    );
+
+    connection
+        .execute(
+            "UPDATE agenturm_evidence_blocks
+             SET last_observed_at_unix_ns = 455",
+            [],
+        )
+        .expect("tamper last observation timestamp");
+    assert!(matches!(
+        read_blocks(&mut connection, &scoped_owner, 1),
+        Err(EvidenceBlockError::CorruptStoredBlock(
+            "SQLite metadata digest does not match owner, time range, and frame"
+        ))
+    ));
+}
+
+#[test]
 fn v2_d02_transaction_rolls_back_all_owner_groups_on_write_failure() {
     let mut connection = database();
     let first = owner("a.synthetic.source", Some("session-a"), "archive:private");

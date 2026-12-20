@@ -7,6 +7,7 @@
 
 use crate::evidence_codec::{self, CodecError, DecodedBlock, HEADER_BYTES, MAX_BLOCK_FRAME_BYTES};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
 
@@ -33,6 +34,8 @@ CREATE TABLE agenturm_evidence_blocks (
     codec_id INTEGER NOT NULL CHECK (codec_id = 1),
     checksum BLOB NOT NULL
         CHECK (typeof(checksum) = 'blob' AND length(checksum) = 32),
+    header_digest BLOB NOT NULL
+        CHECK (typeof(header_digest) = 'blob' AND length(header_digest) = 32),
     record_count INTEGER NOT NULL CHECK (record_count BETWEEN 1 AND 128),
     uncompressed_len INTEGER NOT NULL CHECK (uncompressed_len BETWEEN 1 AND 262144),
     compressed_len INTEGER NOT NULL CHECK (compressed_len BETWEEN 1 AND 524288),
@@ -231,6 +234,7 @@ struct PendingBlock {
     frame_version: u8,
     codec_id: u8,
     checksum: [u8; 32],
+    header_digest: [u8; 32],
     record_count: usize,
     uncompressed_len: usize,
     compressed_len: usize,
@@ -333,6 +337,12 @@ pub(crate) fn archive_evidence_records_in(
                     "codec output changed record order or bytes",
                 ));
             }
+            let header_digest = evidence_header_digest(
+                &owner,
+                first_observed_at_unix_ns,
+                last_observed_at_unix_ns,
+                &frame,
+            );
             archived_records += decoded.record_count;
             pending.push(PendingBlock {
                 owner: owner.clone(),
@@ -343,6 +353,7 @@ pub(crate) fn archive_evidence_records_in(
                 frame_version: decoded.frame_version,
                 codec_id: decoded.codec_id,
                 checksum: decoded.checksum,
+                header_digest,
                 record_count: decoded.record_count,
                 uncompressed_len: decoded.uncompressed_len,
                 compressed_len: decoded.compressed_len,
@@ -362,10 +373,10 @@ pub(crate) fn archive_evidence_records_in(
         let mut insert = transaction.prepare_cached(
             "INSERT INTO agenturm_evidence_blocks
                  (source_id, session_id, access_domain, frame_version, codec_id,
-                  checksum, record_count, uncompressed_len, compressed_len,
+                  checksum, header_digest, record_count, uncompressed_len, compressed_len,
                   first_observed_at_unix_ns, last_observed_at_unix_ns,
                   archived_at_unix_ns, frame)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )?;
         for block in &pending {
             insert.execute(params![
@@ -375,6 +386,7 @@ pub(crate) fn archive_evidence_records_in(
                 i64::from(block.frame_version),
                 i64::from(block.codec_id),
                 block.checksum.as_slice(),
+                block.header_digest.as_slice(),
                 i64::try_from(block.record_count)
                     .map_err(|_| EvidenceBlockError::CorruptStoredBlock("record count overflow"))?,
                 i64::try_from(block.uncompressed_len)
@@ -402,6 +414,7 @@ struct StoredHeader {
     frame_version: i64,
     codec_id: i64,
     checksum: Vec<u8>,
+    header_digest: Vec<u8>,
     record_count: i64,
     uncompressed_len: i64,
     compressed_len: i64,
@@ -429,7 +442,7 @@ pub(crate) fn read_evidence_blocks_in(
     let headers = {
         let mut statement = transaction.prepare(
             "SELECT block_id, source_id, session_id, access_domain,
-                    frame_version, codec_id, checksum, record_count,
+                    frame_version, codec_id, checksum, header_digest, record_count,
                     uncompressed_len, compressed_len,
                     first_observed_at_unix_ns, last_observed_at_unix_ns,
                     archived_at_unix_ns, length(frame)
@@ -457,13 +470,14 @@ pub(crate) fn read_evidence_blocks_in(
                         frame_version: row.get(4)?,
                         codec_id: row.get(5)?,
                         checksum: row.get(6)?,
-                        record_count: row.get(7)?,
-                        uncompressed_len: row.get(8)?,
-                        compressed_len: row.get(9)?,
-                        first_observed_at_unix_ns: row.get(10)?,
-                        last_observed_at_unix_ns: row.get(11)?,
-                        archived_at_unix_ns: row.get(12)?,
-                        frame_len: row.get(13)?,
+                        header_digest: row.get(7)?,
+                        record_count: row.get(8)?,
+                        uncompressed_len: row.get(9)?,
+                        compressed_len: row.get(10)?,
+                        first_observed_at_unix_ns: row.get(11)?,
+                        last_observed_at_unix_ns: row.get(12)?,
+                        archived_at_unix_ns: row.get(13)?,
+                        frame_len: row.get(14)?,
                     })
                 },
             )?
@@ -500,7 +514,7 @@ pub(crate) fn read_evidence_blocks_in(
             ));
         }
         let decoded = evidence_codec::decode_block(&frame)?;
-        validate_header(&header, &decoded, frame.len())?;
+        validate_header(&header, &decoded, &frame)?;
         blocks.push(StoredEvidenceBlock {
             block_id: header.block_id,
             owner: header.owner,
@@ -524,7 +538,7 @@ pub(crate) fn read_evidence_blocks_in(
 fn validate_header(
     header: &StoredHeader,
     decoded: &DecodedBlock,
-    frame_len: usize,
+    frame: &[u8],
 ) -> Result<(), EvidenceBlockError> {
     if header.frame_version != i64::from(decoded.frame_version)
         || header.codec_id != i64::from(decoded.codec_id)
@@ -532,10 +546,21 @@ fn validate_header(
         || header.record_count != decoded.record_count as i64
         || header.uncompressed_len != decoded.uncompressed_len as i64
         || header.compressed_len != decoded.compressed_len as i64
-        || frame_len != HEADER_BYTES + decoded.compressed_len
+        || frame.len() != HEADER_BYTES + decoded.compressed_len
     {
         return Err(EvidenceBlockError::CorruptStoredBlock(
             "SQLite header does not match verified frame",
+        ));
+    }
+    let expected_header_digest = evidence_header_digest(
+        &header.owner,
+        header.first_observed_at_unix_ns as u64,
+        header.last_observed_at_unix_ns as u64,
+        frame,
+    );
+    if header.header_digest.as_slice() != expected_header_digest {
+        return Err(EvidenceBlockError::CorruptStoredBlock(
+            "SQLite metadata digest does not match owner, time range, and frame",
         ));
     }
     let first = nonnegative_time(header.first_observed_at_unix_ns)?;
@@ -547,6 +572,36 @@ fn validate_header(
         ));
     }
     Ok(())
+}
+
+/// Binds D02 row ownership and observation bounds to the exact D01 frame
+/// without changing the D01 frame format.
+fn evidence_header_digest(
+    owner: &EvidenceOwner,
+    first_observed_at_unix_ns: u64,
+    last_observed_at_unix_ns: u64,
+    frame: &[u8],
+) -> [u8; 32] {
+    fn update_field(hasher: &mut Sha256, value: &[u8]) {
+        hasher.update((value.len() as u64).to_le_bytes());
+        hasher.update(value);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"agenturm-v2-d02-evidence-header\0");
+    update_field(&mut hasher, owner.source_id.as_bytes());
+    match owner.session_id.as_deref() {
+        Some(session_id) => {
+            hasher.update([1]);
+            update_field(&mut hasher, session_id.as_bytes());
+        }
+        None => hasher.update([0]),
+    }
+    update_field(&mut hasher, owner.access_domain.as_bytes());
+    hasher.update(first_observed_at_unix_ns.to_le_bytes());
+    hasher.update(last_observed_at_unix_ns.to_le_bytes());
+    update_field(&mut hasher, frame);
+    hasher.finalize().into()
 }
 
 /// Computes actual stored size with SQLite's BLOB lengths for one exact owner.
