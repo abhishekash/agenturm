@@ -8,10 +8,9 @@
 mod replay_index;
 
 use replay_index::{
-    ReplayIndexError, RetiredEvent, SCHEMA_FRAGMENT, V3_CAPABILITY_NAME,
-    has_newer_retired_revision_in, latest_retired_revision_in, prior_event_digest_in,
-    record_retired_event_in, record_retired_events_in, validate_schema,
-    validate_source_integrity_in,
+    ReplayIndexError, RetiredEvent, SCHEMA_FRAGMENT, has_newer_retired_revision_in,
+    latest_retired_revision_in, prior_event_digest_in, record_retired_event_in,
+    record_retired_events_in, validate_schema, validate_source_integrity_in,
 };
 use rusqlite::{Connection, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -138,7 +137,6 @@ fn assert_receipt_unchanged(connection: &Connection, request_id: &str, expected:
 
 #[test]
 fn v2_d06_exact_old_identical_replay_is_zero_write_and_receipts_remain_authoritative() {
-    assert_eq!(V3_CAPABILITY_NAME, "ReplayIndex");
     let mut connection = database();
     create_receipt_fixture(&connection);
     let request_digest = digest("request-batch");

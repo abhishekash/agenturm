@@ -17,6 +17,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
 use std::io::{Cursor, Read};
@@ -67,14 +68,13 @@ const MAX_EVENT_ID_BYTES: usize = 256;
 /// Limits decompression, records per frame, and worst-case encoded frame size.
 pub const MAX_BLOCK_RECORDS: usize = 256;
 pub const MAX_FRAME_BYTES: usize = 128 * 1024;
+#[cfg(test)]
+#[allow(dead_code)]
 const MAX_BATCH_RECORDS: usize = 4096;
 const FRAME_MAGIC: &[u8; 4] = b"ARIX";
 const FRAME_VERSION: u8 = 1;
 const FRAME_HEADER_BYTES: usize = 7;
 const MAX_ZSTD_WINDOW_LOG: u32 = 17;
-/// Capability name the orchestrator must expose only for compact format v3.
-pub(crate) const V3_CAPABILITY_NAME: &str = "ReplayIndex";
-
 const BLOCK_COLUMNS: &str = "CASE WHEN typeof(source_id) = 'text'
                                          AND length(CAST(source_id AS BLOB)) BETWEEN 1 AND 96
                                     THEN source_id ELSE '' END,
@@ -151,6 +151,8 @@ enum RecordOutcome {
 }
 
 /// One exact retired event revision and its full SHA-256 digest.
+#[cfg(test)]
+#[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RetiredEvent {
     pub(crate) source_id: String,
@@ -699,6 +701,8 @@ pub(crate) fn record_retired_event_in(
 /// Existing keys are checked byte-for-byte before any update. When the index
 /// already contains data, this falls back to the exact single-record path so
 /// existing locators and correction history are preserved.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn record_retired_events_in(
     tx: &Transaction<'_>,
     records: &[RetiredEvent],
@@ -964,6 +968,7 @@ fn add_integrity_count(current: i64, increment: usize) -> Result<i64, ReplayInde
 
 /// Counts unique event IDs without retaining a source's full inventory. Used
 /// by the v3 facade to validate its SQL-visible latest-revision projection.
+#[allow(dead_code)]
 pub(crate) fn unique_retired_event_count_in(
     tx: &Transaction<'_>,
     source_id: &str,

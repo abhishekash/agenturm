@@ -207,6 +207,7 @@ pub struct EncodedBatch {
 }
 
 /// Whether a raw record can be framed inside one bounded block.
+#[allow(dead_code)]
 pub fn record_fits_block(record_len: usize) -> bool {
     checked_framed_len(record_len)
         .is_some_and(|framed_len| framed_len <= MAX_BLOCK_UNCOMPRESSED_BYTES)

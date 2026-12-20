@@ -81,11 +81,13 @@ consistency and compare stored revisions with the per-source expected-count
 manifest before making a replay-index integrity claim. The manifest detects
 replay-row count mismatches, including unilateral row or whole-frame deletion,
 provided the manifest remains present and unchanged. It does not identify
-count-preserving substitutions or detect coordinated data-and-manifest rewrites;
-it is unkeyed mutable state, not an authenticity commitment. If every replay
-row and the manifest for a source are deleted together, the source is no longer
-enumerated and that deletion is undetectable. This path does not validate every
-v3 table or payload; whole-store integrity, backup or
+count-preserving substitutions that also disagree with the latest-retired
+projection are detected by the orchestrator's projection check. The manifest
+and projection are unkeyed mutable state, not an authenticity commitment;
+coordinated rewrites can evade detection. If every replay row, manifest and
+corresponding latest-retired projection row for a source are deleted together,
+the source is no longer enumerated and that deletion is undetectable. This path
+does not validate every v3 table or payload; whole-store integrity, backup or
 qualification claims must also invoke all other v3 validators. SQLite
 structural integrity and schema validation alone are insufficient to establish
 locator/frame consistency or row-count coverage. D07 owns the
@@ -108,7 +110,10 @@ Add these five capability variants without changing existing variant
 semantics. A capability is advertised only when its API and required hooks are
 integrated. Every v3-only operation calls `require_capability` before SQL. On
 v1/v2 it returns `StoreError::UnsupportedCompactCapability` and performs no
-write. Capability lists are not unions across file versions.
+write. Capability lists are not unions across file versions. This rule applies
+to production-facing operations; `#[cfg(test)]` E05 facade helpers exist only
+to exercise transaction and snapshot behavior and are absent from production
+builds.
 
 **Integration status (2026-12-20):** the table above is the target contract,
 not a claim that every family is implemented. The current fresh-v3 facade
