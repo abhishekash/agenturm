@@ -1,5 +1,8 @@
 //! Portable history and saved workbench backups.
 
+#[path = "compact.rs"]
+mod compact;
+
 use super::{
     BackupError, StagingDirectory, Store, copy_committed_snapshot, ensure_destination_is_fresh,
 };
@@ -162,6 +165,28 @@ impl Store {
             }
             Ok(())
         })
+    }
+}
+
+impl crate::CompactStore {
+    /// Publishes a portable workspace bundle from an exact compact-v4 history.
+    ///
+    /// This is deliberately separate from the legacy `Store` backup path:
+    /// compact and legacy database formats are never converted implicitly.
+    pub fn backup_workspace_bundle_v4(
+        history_path: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+    ) -> Result<()> {
+        compact::backup_workspace_bundle_v4(history_path.as_ref(), destination.as_ref())
+    }
+
+    /// Restores a compact-v4 workspace bundle to a new private directory.
+    /// Content approvals are disabled and its read incarnation is renewed.
+    pub fn restore_workspace_bundle_v4(
+        archive: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+    ) -> Result<()> {
+        compact::restore_workspace_bundle_v4(archive.as_ref(), destination.as_ref())
     }
 }
 
