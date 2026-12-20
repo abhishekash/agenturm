@@ -5,6 +5,8 @@
 //! fragment and call these helpers only after its existing writer-lease and
 //! access checks; this module never opens a path or creates a sidecar.
 
+#![allow(dead_code)]
+
 use crate::evidence_codec::{self, CodecError, DecodedBlock, HEADER_BYTES, MAX_BLOCK_FRAME_BYTES};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
@@ -214,6 +216,22 @@ pub struct EvidenceArchiveReport {
     pub oversized: Vec<OversizedEvidenceRecord>,
 }
 
+/// Exact mapping captured while D02 input records are assigned to encoded
+/// block slots. D04 uses these assignments directly instead of reconstructing
+/// slot numbers from a later scan or sort.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EvidenceArchiveAssignment {
+    pub(crate) input_index: usize,
+    pub(crate) block_id: i64,
+    pub(crate) slot: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct EvidenceArchiveWithAssignments {
+    pub(crate) report: EvidenceArchiveReport,
+    pub(crate) assignments: Vec<EvidenceArchiveAssignment>,
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub struct StoredEvidenceBlock {
     pub block_id: i64,
@@ -270,6 +288,7 @@ struct PendingBlock {
     checksum: [u8; 32],
     header_digest: [u8; 32],
     record_count: usize,
+    input_indices: Vec<usize>,
     uncompressed_len: usize,
     compressed_len: usize,
     first_observed_at_unix_ns: u64,
@@ -284,6 +303,17 @@ pub(crate) fn archive_evidence_records_in(
     records: &[EvidenceRecord],
     archived_at_unix_ns: u64,
 ) -> Result<EvidenceArchiveReport, EvidenceBlockError> {
+    archive_evidence_records_with_assignments_in(transaction, records, archived_at_unix_ns)
+        .map(|archived| archived.report)
+}
+
+/// Archives records and preserves each original input index through owner
+/// grouping, oversized-record filtering, encoding, and block insertion.
+pub(crate) fn archive_evidence_records_with_assignments_in(
+    transaction: &Transaction<'_>,
+    records: &[EvidenceRecord],
+    archived_at_unix_ns: u64,
+) -> Result<EvidenceArchiveWithAssignments, EvidenceBlockError> {
     if records.is_empty() {
         return Err(EvidenceBlockError::EmptyBatch);
     }
@@ -327,11 +357,11 @@ pub(crate) fn archive_evidence_records_in(
                 bytes: record.bytes.len(),
             });
         }
-        let eligible: Vec<&EvidenceRecord> = group
+        let eligible: Vec<(usize, &EvidenceRecord)> = group
             .iter()
             .enumerate()
             .filter(|(index, _)| !oversized_indices.contains(index))
-            .map(|(_, (_, record))| *record)
+            .map(|(_, (input_index, record))| (*input_index, *record))
             .collect();
 
         let mut offset = 0usize;
@@ -348,14 +378,14 @@ pub(crate) fn archive_evidence_records_in(
                     ))?;
             let first_observed_at_unix_ns = block_records
                 .iter()
-                .map(|record| record.observed_at_unix_ns)
+                .map(|(_, record)| record.observed_at_unix_ns)
                 .min()
                 .ok_or(EvidenceBlockError::CorruptStoredBlock(
                     "encoded block has no observations",
                 ))?;
             let last_observed_at_unix_ns = block_records
                 .iter()
-                .map(|record| record.observed_at_unix_ns)
+                .map(|(_, record)| record.observed_at_unix_ns)
                 .max()
                 .ok_or(EvidenceBlockError::CorruptStoredBlock(
                     "encoded block has no observations",
@@ -365,7 +395,7 @@ pub(crate) fn archive_evidence_records_in(
                     .records
                     .iter()
                     .zip(block_records)
-                    .any(|(encoded, original)| encoded != &original.bytes)
+                    .any(|(encoded, (_, original))| encoded != &original.bytes)
             {
                 return Err(EvidenceBlockError::CorruptStoredBlock(
                     "codec output changed record order or bytes",
@@ -389,6 +419,10 @@ pub(crate) fn archive_evidence_records_in(
                 checksum: decoded.checksum,
                 header_digest,
                 record_count: decoded.record_count,
+                input_indices: block_records
+                    .iter()
+                    .map(|(input_index, _)| *input_index)
+                    .collect(),
                 uncompressed_len: decoded.uncompressed_len,
                 compressed_len: decoded.compressed_len,
                 first_observed_at_unix_ns,
@@ -403,6 +437,7 @@ pub(crate) fn archive_evidence_records_in(
         }
     }
 
+    let mut assignments = Vec::with_capacity(archived_records);
     {
         let mut insert = transaction.prepare_cached(
             "INSERT INTO agenturm_evidence_blocks
@@ -432,13 +467,30 @@ pub(crate) fn archive_evidence_records_in(
                 archived_at,
                 block.frame,
             ])?;
+            let block_id = transaction.last_insert_rowid();
+            assignments.extend(block.input_indices.iter().copied().enumerate().map(
+                |(slot, input_index)| EvidenceArchiveAssignment {
+                    input_index,
+                    block_id,
+                    slot,
+                },
+            ));
         }
     }
 
-    Ok(EvidenceArchiveReport {
-        stored_blocks: pending.len(),
-        archived_records,
-        oversized,
+    if assignments.len() != archived_records {
+        return Err(EvidenceBlockError::CorruptStoredBlock(
+            "archive assignments do not match encoded record count",
+        ));
+    }
+
+    Ok(EvidenceArchiveWithAssignments {
+        report: EvidenceArchiveReport {
+            stored_blocks: pending.len(),
+            archived_records,
+            oversized,
+        },
+        assignments,
     })
 }
 
@@ -568,6 +620,98 @@ pub(crate) fn read_evidence_blocks_in(
     }
     blocks.reverse();
     Ok(blocks)
+}
+
+/// Reads one exact block ID after checking its metadata owner and BLOB length.
+/// The caller supplies the authorized owner; owner mismatch is rejected before
+/// the frame BLOB is loaded or decompressed.
+pub(crate) fn read_evidence_block_by_id_in(
+    transaction: &Transaction<'_>,
+    expected_owner: &EvidenceOwner,
+    block_id: i64,
+) -> Result<StoredEvidenceBlock, EvidenceBlockError> {
+    expected_owner.validate()?;
+    if block_id <= 0 {
+        return Err(EvidenceBlockError::CorruptStoredBlock(
+            "block ID is not positive",
+        ));
+    }
+
+    let header = transaction
+        .query_row(
+            "SELECT block_id, source_id, session_id, access_domain,
+                    frame_version, codec_id,
+                    CASE WHEN typeof(checksum) = 'blob' AND length(checksum) = 32
+                         THEN checksum END,
+                    CASE WHEN typeof(header_digest) = 'blob' AND length(header_digest) = 32
+                         THEN header_digest END,
+                    record_count, uncompressed_len, compressed_len,
+                    first_observed_at_unix_ns, last_observed_at_unix_ns,
+                    archived_at_unix_ns, length(frame)
+             FROM agenturm_evidence_blocks
+             WHERE block_id = ?1",
+            [block_id],
+            |row| {
+                Ok(StoredHeader {
+                    block_id: row.get(0)?,
+                    owner: EvidenceOwner {
+                        source_id: row.get(1)?,
+                        session_id: row.get(2)?,
+                        access_domain: row.get(3)?,
+                    },
+                    frame_version: row.get(4)?,
+                    codec_id: row.get(5)?,
+                    checksum: row.get(6)?,
+                    header_digest: row.get(7)?,
+                    record_count: row.get(8)?,
+                    uncompressed_len: row.get(9)?,
+                    compressed_len: row.get(10)?,
+                    first_observed_at_unix_ns: row.get(11)?,
+                    last_observed_at_unix_ns: row.get(12)?,
+                    archived_at_unix_ns: row.get(13)?,
+                    frame_len: row.get(14)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or(EvidenceBlockError::CorruptStoredBlock(
+            "referenced block is missing",
+        ))?;
+    if header.owner != *expected_owner {
+        return Err(EvidenceBlockError::CorruptStoredBlock(
+            "referenced block owner does not match exact authorization scope",
+        ));
+    }
+    let frame_len = admitted_frame_len(header.frame_len).ok_or(
+        EvidenceBlockError::CorruptStoredBlock("frame BLOB length exceeds codec bounds"),
+    )?;
+    let frame: Vec<u8> = transaction.query_row(
+        "SELECT frame FROM agenturm_evidence_blocks WHERE block_id = ?1",
+        [block_id],
+        |row| row.get(0),
+    )?;
+    if frame.len() != frame_len {
+        return Err(EvidenceBlockError::CorruptStoredBlock(
+            "frame length changed during lookup",
+        ));
+    }
+    let decoded = evidence_codec::decode_block(&frame)?;
+    validate_header(&header, &decoded, &frame)?;
+    Ok(StoredEvidenceBlock {
+        block_id: header.block_id,
+        owner: header.owner,
+        frame_version: decoded.frame_version,
+        codec_id: decoded.codec_id,
+        checksum: decoded.checksum,
+        record_count: decoded.record_count,
+        uncompressed_len: decoded.uncompressed_len,
+        compressed_len: decoded.compressed_len,
+        first_observed_at_unix_ns: nonnegative_time(header.first_observed_at_unix_ns)?,
+        last_observed_at_unix_ns: nonnegative_time(header.last_observed_at_unix_ns)?,
+        archived_at_unix_ns: nonnegative_time(header.archived_at_unix_ns)?,
+        stored_frame_bytes: frame.len(),
+        records: decoded.records,
+    })
 }
 
 fn admitted_frame_len(frame_len: i64) -> Option<usize> {

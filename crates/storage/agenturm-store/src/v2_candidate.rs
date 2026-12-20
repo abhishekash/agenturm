@@ -30,11 +30,13 @@ use crate::evidence_blocks;
 use crate::evidence_blocks::{
     EvidenceArchiveReport, EvidenceBlockError, EvidenceOwner, EvidenceRecord, StoredEvidenceBlock,
 };
+use crate::evidence_locator;
 use crate::host_rollup;
 use crate::replay_index;
 use crate::usage_rollup;
 use crate::v2_admission::{self, AdmissionError};
 use crate::v2_history;
+use crate::v2_identity;
 use crate::v2_indexes;
 use crate::v2_projections;
 use crate::v2_receipts::AdmissionOutcome;
@@ -48,7 +50,7 @@ use crate::{
 use agenturm_kernel::ReadSnapshot;
 use agenturm_kernel::retained_history::{UsageHistoryPage, UsageHistoryQuery};
 use agenturm_kernel::{ExtensionId, ObservationPage, ObservationQuery};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::fmt::{self, Display, Formatter};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -92,6 +94,7 @@ pub enum CompactCapability {
     TelemetryPayloads,
     PushExport,
     EvidenceBlocks,
+    ExactEvidenceLocators,
     ReplayIndex,
     WorkSummaries,
     UsageRollups,
@@ -121,6 +124,7 @@ impl CompactCapability {
             Self::TelemetryPayloads => "telemetry payload bindings",
             Self::PushExport => "push export admission",
             Self::EvidenceBlocks => "evidence blocks",
+            Self::ExactEvidenceLocators => "exact evidence locators",
             Self::ReplayIndex => "replay index",
             Self::WorkSummaries => "work summaries",
             Self::UsageRollups => "usage rollups",
@@ -173,7 +177,21 @@ const V3_COMPACT_CAPABILITIES: &[CompactCapability] = &[
     CompactCapability::EvidenceBlocks,
 ];
 
+const V4_COMPACT_CAPABILITIES: &[CompactCapability] = &[
+    CompactCapability::BatchAdmission,
+    CompactCapability::ObservationHistory,
+    CompactCapability::TurnHistory,
+    CompactCapability::WorkerHistory,
+    CompactCapability::SessionRoster,
+    CompactCapability::UsageProjection,
+    CompactCapability::TelemetryAdmission,
+    CompactCapability::PushExport,
+    CompactCapability::EvidenceBlocks,
+    CompactCapability::ExactEvidenceLocators,
+];
+
 const FORMAT_V3: i64 = 3;
+const FORMAT_V4: i64 = 4;
 
 const FORMAT_KEY: &str = "storage_format";
 const VERSION_KEY: &str = "storage_format_version";
@@ -241,6 +259,18 @@ pub struct CompactStore {
     writer_lease: Option<WriterLease>,
 }
 
+pub(crate) enum ExactEvidenceReadV4 {
+    Unavailable,
+    Stale,
+    Archived(crate::evidence_envelope::EvidenceEnvelopeV4),
+}
+
+pub(crate) struct EvidenceArchiveInputV4 {
+    pub(crate) owner: EvidenceOwner,
+    pub(crate) locator: evidence_locator::ObservationLocator,
+    pub(crate) payload: Vec<u8>,
+}
+
 #[cfg(test)]
 pub(crate) type SyntheticCandidateFixture = CompactStore;
 
@@ -266,6 +296,13 @@ impl CompactStore {
             .map_err(map_candidate_error)
     }
 
+    /// Creates a new schema-36 compact file with the exact fresh-only format-v4
+    /// inventory. Existing formats are not migrated or relabeled.
+    pub fn create_fresh_v4(path: impl AsRef<Path>) -> Result<Self> {
+        Self::create_new_disk_inner(path.as_ref(), None, None, FORMAT_V4)
+            .map_err(map_candidate_error)
+    }
+
     /// Opens an existing compact schema-36 database after read-only preflight
     /// and exact-shape validation. This is not a migration or format detector
     /// for legacy `Store::open`.
@@ -286,6 +323,7 @@ impl CompactStore {
     /// version.
     pub fn available_capabilities(&self) -> &'static [CompactCapability] {
         match self.format_contract_version {
+            FORMAT_V4 => V4_COMPACT_CAPABILITIES,
             FORMAT_V3 => V3_COMPACT_CAPABILITIES,
             version if version == COMPACT_SCHEMA36_CONTRACT.format_contract_version => {
                 V2_COMPACT_CAPABILITIES
@@ -337,6 +375,11 @@ impl CompactStore {
         archived_at_unix_ns: u64,
     ) -> Result<EvidenceArchiveReport> {
         self.require_capability(CompactCapability::EvidenceBlocks)?;
+        if self.format_contract_version >= FORMAT_V4 {
+            return Err(StoreError::UnsupportedCompactCapability(
+                "unlocated evidence archival is disabled for format v4",
+            ));
+        }
         self.verify_write_admission().map_err(map_candidate_error)?;
         self.verify_private_telemetry_storage()?;
         let transaction = self
@@ -358,6 +401,128 @@ impl CompactStore {
         .map_err(map_evidence_error)?;
         transaction.commit()?;
         Ok(report)
+    }
+
+    /// Atomically wraps admitted v4 payloads, archives them, and updates their
+    /// locator block/slot pointers using D02's exact input assignments.
+    pub(crate) fn archive_v4_evidence_records(
+        &mut self,
+        scope: &ContentGrantScope,
+        grant: &crate::CompactContentGrant,
+        inputs: &[EvidenceArchiveInputV4],
+        archived_at_unix_ns: u64,
+    ) -> Result<EvidenceArchiveReport> {
+        self.require_capability(CompactCapability::EvidenceBlocks)?;
+        if self.format_contract_version < FORMAT_V4 {
+            return Err(StoreError::UnsupportedCompactCapability(
+                "v4 exact evidence archival",
+            ));
+        }
+        if inputs.len() > evidence_blocks::MAX_ARCHIVE_INPUT_RECORDS {
+            return Err(map_evidence_error(
+                EvidenceBlockError::TooManyInputRecords {
+                    count: inputs.len(),
+                    limit: evidence_blocks::MAX_ARCHIVE_INPUT_RECORDS,
+                },
+            ));
+        }
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        self.verify_private_telemetry_storage()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        v2_projections::verify_content_grant(&transaction, scope, grant)?;
+        let mut records = Vec::with_capacity(inputs.len());
+        let mut encoded_envelopes = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            validate_evidence_owner_for_grant(scope, grant, &input.owner)?;
+            let source_key = v2_identity::lookup_source(&transaction, input.owner.source_id())
+                .map_err(|error| StoreError::CompactStore(error.to_string()))?
+                .ok_or_else(|| {
+                    StoreError::CompactStore("v4 archive source has no admitted key".to_owned())
+                })?;
+            if source_key.sql_value() != input.locator.source_key
+                || input.owner.session_id() != input.locator.session_id.as_deref()
+            {
+                return Err(StoreError::Invalid(
+                    "v4 archive owner differs from its observation locator",
+                ));
+            }
+            let stored = evidence_locator::lookup_locator_in(
+                &transaction,
+                source_key.sql_value(),
+                input.owner.session_id(),
+                &input.locator.event_id,
+                input.locator.revision,
+                None,
+                input.locator.worker_id.as_deref(),
+                input.locator.turn_id.as_deref(),
+            )
+            .map_err(|error| StoreError::CompactStore(error.to_string()))?
+            .ok_or_else(|| {
+                StoreError::CompactStore("v4 archive locator is not admitted".to_owned())
+            })?;
+            if stored != input.locator
+                || !matches!(stored.state, evidence_locator::LocatorState::Hot)
+            {
+                return Err(StoreError::Invalid(
+                    "v4 archive requires the exact current hot locator",
+                ));
+            }
+            let envelope = crate::evidence_envelope::EvidenceEnvelopeV4 {
+                history_sequence: input.locator.history_sequence,
+                observed_at_unix_ns: input.locator.observed_at_unix_ns,
+                event_id: input.locator.event_id.clone(),
+                revision: input.locator.revision,
+                event_digest: input.locator.event_digest,
+                worker_id: input.locator.worker_id.clone(),
+                turn_id: input.locator.turn_id.clone(),
+                operation_id: input.locator.operation_id.clone(),
+                payload: input.payload.clone(),
+            };
+            let encoded = envelope
+                .encode()
+                .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+            records.push(EvidenceRecord::new(
+                input.owner.clone(),
+                input.locator.observed_at_unix_ns,
+                encoded.clone(),
+            ));
+            encoded_envelopes.push(encoded);
+        }
+        let archived = evidence_blocks::archive_evidence_records_with_assignments_in(
+            &transaction,
+            &records,
+            archived_at_unix_ns,
+        )
+        .map_err(map_evidence_error)?;
+        for assignment in &archived.assignments {
+            let input = inputs.get(assignment.input_index).ok_or_else(|| {
+                StoreError::CompactStore("D02 returned an invalid input assignment".to_owned())
+            })?;
+            let encoded = encoded_envelopes
+                .get(assignment.input_index)
+                .ok_or_else(|| {
+                    StoreError::CompactStore("D02 assignment has no envelope bytes".to_owned())
+                })?;
+            evidence_locator::set_locator_archive_in(
+                &transaction,
+                input.locator.source_key,
+                &input.locator.event_id,
+                input.locator.revision,
+                input.locator.history_sequence,
+                input.locator.event_digest,
+                assignment.block_id,
+                u8::try_from(assignment.slot).map_err(|_| {
+                    StoreError::CompactStore("D02 locator slot is out of range".to_owned())
+                })?,
+                encoded,
+            )
+            .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+        }
+        v2_projections::verify_content_grant(&transaction, scope, grant)?;
+        transaction.commit()?;
+        Ok(archived.report)
     }
 
     /// Reads exact-owner evidence only after validating the current grant,
@@ -403,6 +568,123 @@ impl CompactStore {
         v2_projections::verify_content_grant(&transaction, scope, grant)?;
         transaction.commit()?;
         Ok(blocks)
+    }
+
+    /// Resolves one exact v4 event revision at the receipt watermark in the
+    /// requested snapshot. Scope and grant checks are completed before the D02
+    /// block reader can decompress any record.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_archived_evidence_revision_v4(
+        &self,
+        scope: &ContentGrantScope,
+        grant: &crate::CompactContentGrant,
+        owner: &EvidenceOwner,
+        authorized_sessions: &std::collections::BTreeSet<String>,
+        event_id: &str,
+        worker_id: Option<&str>,
+        turn_id: Option<&str>,
+        snapshot: Option<ReadSnapshot>,
+    ) -> Result<ExactEvidenceReadV4> {
+        self.require_capability(CompactCapability::EvidenceBlocks)?;
+        if self.format_contract_version < FORMAT_V4 {
+            return Err(StoreError::UnsupportedCompactCapability(
+                "v4 exact archived evidence",
+            ));
+        }
+        self.verify_private_telemetry_storage()?;
+        validate_evidence_owner_for_grant(scope, grant, owner)?;
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(StoreError::Sqlite)?;
+        v2_projections::verify_content_grant(&transaction, scope, grant)?;
+        if owner
+            .session_id()
+            .is_some_and(|session_id| !authorized_sessions.contains(session_id))
+        {
+            return Err(StoreError::Invalid(
+                "evidence owner session is outside the authorized query",
+            ));
+        }
+        let (_, watermark) = v2_projections::resolve_snapshot(&transaction, snapshot)?;
+        let receipt_watermark = u64::try_from(watermark)
+            .map_err(|_| StoreError::Invalid("snapshot watermark is out of range"))?;
+        validate_evidence_owner_in_history(&transaction, owner, receipt_watermark)?;
+        let source_key = v2_identity::lookup_source(&transaction, owner.source_id())
+            .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+        let Some(source_key) = source_key else {
+            transaction.commit()?;
+            return Ok(ExactEvidenceReadV4::Unavailable);
+        };
+        let locator = evidence_locator::latest_locator_in(
+            &transaction,
+            source_key.sql_value(),
+            owner.session_id(),
+            event_id,
+            receipt_watermark,
+            worker_id,
+            turn_id,
+        )
+        .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+        let Some(locator) = locator else {
+            transaction.commit()?;
+            return Ok(ExactEvidenceReadV4::Unavailable);
+        };
+        let result = match &locator.state {
+            evidence_locator::LocatorState::Retired => ExactEvidenceReadV4::Stale,
+            evidence_locator::LocatorState::Hot => ExactEvidenceReadV4::Unavailable,
+            evidence_locator::LocatorState::Archive {
+                block_id,
+                record_ordinal,
+                ..
+            } => {
+                evidence_locator::validate_archive_scope_in(
+                    &transaction,
+                    &locator,
+                    owner.source_id(),
+                    owner.session_id(),
+                    owner.access_domain(),
+                )
+                .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+                let block =
+                    evidence_blocks::read_evidence_block_by_id_in(&transaction, owner, *block_id)
+                        .map_err(map_evidence_error)?;
+                let encoded = block
+                    .records
+                    .get(usize::from(*record_ordinal))
+                    .ok_or_else(|| {
+                        StoreError::CompactStore(
+                            "v4 locator record ordinal is outside its block".to_owned(),
+                        )
+                    })?;
+                evidence_locator::verify_archived_envelope_bytes(&locator, encoded)
+                    .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+                let envelope = crate::evidence_envelope::EvidenceEnvelopeV4::decode(encoded)
+                    .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+                if envelope.event_id != locator.event_id
+                    || envelope.revision != locator.revision
+                    || envelope.history_sequence != locator.history_sequence
+                    || envelope.event_digest != locator.event_digest
+                {
+                    return Err(StoreError::CompactStore(
+                        "decoded v4 envelope identity differs from its locator".to_owned(),
+                    ));
+                }
+                evidence_locator::verify_envelope_metadata(
+                    &locator,
+                    envelope.operation_id.as_deref(),
+                    envelope.observed_at_unix_ns,
+                    envelope.worker_id.as_deref(),
+                    envelope.turn_id.as_deref(),
+                )
+                .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+                ExactEvidenceReadV4::Archived(envelope)
+            }
+        };
+        v2_projections::verify_content_grant(&transaction, scope, grant)?;
+        transaction.commit()?;
+        Ok(result)
     }
 
     /// Reports bounded accounting for one exact authorized evidence owner.
@@ -524,11 +806,121 @@ impl CompactStore {
                 structural.join("; ")
             )));
         }
-        if self.format_contract_version == FORMAT_V3 {
+        if self.format_contract_version >= FORMAT_V3 {
             v3_integrity::validate_replay_index_in(&transaction)
                 .map_err(|error| StoreError::CompactStore(error.to_string()))?;
         }
+        if self.format_contract_version >= FORMAT_V4 {
+            evidence_locator::validate_source_integrity_in(&transaction)
+                .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+            Self::validate_v4_archived_envelopes_in(&transaction)?;
+        }
         transaction.commit()?;
+        Ok(())
+    }
+
+    /// Validates one-to-one agreement between all v4 D02 block records and
+    /// archived locator slots. Memory is bounded to one D02 block and its
+    /// maximum 128 locator rows at a time.
+    fn validate_v4_archived_envelopes_in(transaction: &Transaction<'_>) -> Result<()> {
+        let block_count: i64 =
+            transaction.query_row("SELECT COUNT(*) FROM agenturm_evidence_blocks", [], |row| {
+                row.get(0)
+            })?;
+        let located_block_count: i64 = transaction.query_row(
+            "SELECT COUNT(DISTINCT block_id)
+             FROM agenturm_v4_observation_locators
+             WHERE state = 'archive'",
+            [],
+            |row| row.get(0),
+        )?;
+        if block_count != located_block_count {
+            return Err(StoreError::CompactStore(
+                "v4 evidence blocks and locator-backed blocks are not one-to-one".to_owned(),
+            ));
+        }
+
+        let mut block_ids = transaction.prepare(
+            "SELECT DISTINCT block_id
+             FROM agenturm_v4_observation_locators
+             WHERE state = 'archive'
+             ORDER BY block_id",
+        )?;
+        let mut rows = block_ids.query([])?;
+        while let Some(row) = rows.next()? {
+            let block_id: i64 = row.get(0)?;
+            let locators = evidence_locator::archived_locators_for_block_in(transaction, block_id)
+                .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+            let (source_id, session_id, access_domain, record_count): (
+                String,
+                Option<String>,
+                String,
+                i64,
+            ) = transaction.query_row(
+                "SELECT source_id, session_id, access_domain, record_count
+                 FROM agenturm_evidence_blocks
+                 WHERE block_id = ?1",
+                [block_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+            let owner = EvidenceOwner::new(source_id, session_id, access_domain)
+                .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+            if record_count != i64::try_from(locators.len()).unwrap_or(i64::MAX) {
+                return Err(StoreError::CompactStore(
+                    "v4 locator count does not match the D02 block record count".to_owned(),
+                ));
+            }
+            let block =
+                evidence_blocks::read_evidence_block_by_id_in(transaction, &owner, block_id)
+                    .map_err(map_evidence_error)?;
+            for locator in locators {
+                let evidence_locator::LocatorState::Archive {
+                    block_id: locator_block_id,
+                    record_ordinal,
+                    ..
+                } = &locator.state
+                else {
+                    return Err(StoreError::CompactStore(
+                        "v4 archive query returned a non-archived locator".to_owned(),
+                    ));
+                };
+                if *locator_block_id != block_id {
+                    return Err(StoreError::CompactStore(
+                        "v4 locator points at a different block".to_owned(),
+                    ));
+                }
+                let encoded = block
+                    .records
+                    .get(usize::from(*record_ordinal))
+                    .ok_or_else(|| {
+                        StoreError::CompactStore(
+                            "v4 locator ordinal is outside its decoded block".to_owned(),
+                        )
+                    })?;
+                evidence_locator::verify_archived_envelope_bytes(&locator, encoded)
+                    .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+                let envelope = crate::evidence_envelope::EvidenceEnvelopeV4::decode(encoded)
+                    .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+                if envelope.event_id != locator.event_id
+                    || envelope.revision != locator.revision
+                    || envelope.history_sequence != locator.history_sequence
+                    || envelope.event_digest != locator.event_digest
+                    || locator.session_id.as_deref() != owner.session_id()
+                {
+                    return Err(StoreError::CompactStore(
+                        "decoded v4 envelope identity differs from its locator or owner".to_owned(),
+                    ));
+                }
+                evidence_locator::verify_envelope_metadata(
+                    &locator,
+                    envelope.operation_id.as_deref(),
+                    envelope.observed_at_unix_ns,
+                    envelope.worker_id.as_deref(),
+                    envelope.turn_id.as_deref(),
+                )
+                .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+            }
+        }
         Ok(())
     }
 
@@ -804,12 +1196,17 @@ impl CompactStore {
 
         v2_projections::install_projection_schema(&connection)
             .map_err(|error| initialization_error("C09 auxiliary schema", error))?;
-        if format_contract_version == FORMAT_V3 {
+        if format_contract_version >= FORMAT_V3 {
             for fragment in format_v3_schema_fragments() {
                 connection
                     .execute_batch(fragment)
                     .map_err(|error| initialization_error("compact format-v3 schema", error))?;
             }
+        }
+        if format_contract_version >= FORMAT_V4 {
+            connection
+                .execute_batch(evidence_locator::SCHEMA_FRAGMENT)
+                .map_err(|error| initialization_error("compact format-v4 locator schema", error))?;
         }
         crate::initialize_history_identity(&connection)
             .map_err(|error| initialization_error("history identity", error))?;
@@ -860,7 +1257,8 @@ impl CompactStore {
             &mut self.connection,
             batch,
             self.format_contract_version >= COMPACT_SCHEMA36_CONTRACT.format_contract_version,
-            self.format_contract_version == FORMAT_V3,
+            self.format_contract_version >= FORMAT_V3,
+            self.format_contract_version >= FORMAT_V4,
         )
         .map_err(map_admission_error)
     }
@@ -884,7 +1282,8 @@ impl CompactStore {
             )),
             false,
             true,
-            self.format_contract_version == FORMAT_V3,
+            self.format_contract_version >= FORMAT_V3,
+            self.format_contract_version >= FORMAT_V4,
         )
         .map_err(map_admission_error)
     }
@@ -907,7 +1306,8 @@ impl CompactStore {
             )),
             false,
             true,
-            self.format_contract_version == FORMAT_V3,
+            self.format_contract_version >= FORMAT_V3,
+            self.format_contract_version >= FORMAT_V4,
         )
         .map_err(map_admission_error)
     }
@@ -923,7 +1323,8 @@ impl CompactStore {
             None,
             true,
             true,
-            self.format_contract_version == FORMAT_V3,
+            self.format_contract_version >= FORMAT_V3,
+            self.format_contract_version >= FORMAT_V4,
         )
         .map_err(map_admission_error)
     }
@@ -1762,11 +2163,18 @@ fn expected_schema_object_inventory_for_format(
         expected
             .execute_batch("DROP TABLE agenturm_telemetry_payloads;")
             .map_err(|_| CandidateError::SchemaMismatch("cannot build compact schema reference"))?;
-    } else if format_contract_version == FORMAT_V3 {
+    } else if format_contract_version >= FORMAT_V3 {
         for fragment in format_v3_schema_fragments() {
             expected.execute_batch(fragment).map_err(|_| {
                 CandidateError::SchemaMismatch("cannot build compact schema reference")
             })?;
+        }
+        if format_contract_version >= FORMAT_V4 {
+            expected
+                .execute_batch(evidence_locator::SCHEMA_FRAGMENT)
+                .map_err(|_| {
+                    CandidateError::SchemaMismatch("cannot build compact schema reference")
+                })?;
         }
     }
     schema_object_inventory(&expected)
@@ -1800,8 +2208,8 @@ fn validate_auxiliary_schema(connection: &Connection) -> std::result::Result<(),
 
 /// Validates the explicit schema-36 compact marker and one exact object
 /// inventory. Format v1 retains the C24 shape; v2 adds telemetry admission;
-/// v3 adds the D/E schema fragments to the exact v2 shape. No version migrates
-/// or relabels a schema-35 source or C01's schema-36 wide clone.
+/// v3 adds the D/E schema fragments; v4 adds only the D03 locator ledger. No
+/// version migrates or relabels a schema-35 source or C01's schema-36 wide clone.
 fn validate_candidate_shape(connection: &Connection) -> std::result::Result<i64, CandidateError> {
     let user_version = connection
         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
@@ -1834,6 +2242,7 @@ fn validate_candidate_shape(connection: &Connection) -> std::result::Result<i64,
             COMPACT_SCHEMA36_V1_CONTRACT.format_contract_version,
             COMPACT_SCHEMA36_CONTRACT.format_contract_version,
             FORMAT_V3,
+            FORMAT_V4,
         ]
         .contains(&format_contract_version)
         || target_schema_version != Some(COMPACT_SCHEMA36_CONTRACT.target_schema_version)
@@ -1850,9 +2259,13 @@ fn validate_candidate_shape(connection: &Connection) -> std::result::Result<i64,
     v2_indexes::validate_indexes(connection)
         .map_err(|_| CandidateError::SchemaMismatch("C06 compact indexes are invalid"))?;
     validate_auxiliary_schema(connection)?;
-    if format_contract_version == FORMAT_V3 {
+    if format_contract_version >= FORMAT_V3 {
         replay_index::validate_schema(connection)
             .map_err(|_| CandidateError::SchemaMismatch("D06 replay schema is invalid"))?;
+    }
+    if format_contract_version >= FORMAT_V4 {
+        evidence_locator::validate_schema(connection)
+            .map_err(|_| CandidateError::SchemaMismatch("D03 locator schema is invalid"))?;
     }
     if schema_object_inventory(connection)?
         != expected_schema_object_inventory_for_format(format_contract_version)?

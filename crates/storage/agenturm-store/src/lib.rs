@@ -23,6 +23,8 @@ mod eval_inventory;
 mod eval_outcome;
 mod evidence_blocks;
 pub mod evidence_codec;
+mod evidence_envelope;
+mod evidence_locator;
 mod history_projection;
 mod history_read;
 mod host_inventory;
