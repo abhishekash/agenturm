@@ -167,7 +167,9 @@ disclosure fence, not merely when evidence is admitted.
 
 E06 snapshot arguments first pass the existing compact `ReadSnapshot`
 resolver. Future, expired/below-retention-floor, or wrong-incarnation tokens
-return existing typed snapshot errors; they are not converted to bucket
+return the existing typed snapshot errors (`StoreError::Invalid` for a future
+token, `ExpiredHistorySnapshot` below the retention floor, and
+`SnapshotReplaced` for a wrong incarnation); they are not converted to bucket
 coverage. Contribution selection and correction state are evaluated as of the
 resolved watermark. Only a valid token for which a rollup lacks complete
 historical coverage may return partial or unavailable bucket coverage.
@@ -195,9 +197,12 @@ for these capabilities:
 2. **D06 — replay index:** exact retired-event identity and digest information
    sufficient to preserve request replay, event conflict, revision and
    post-retention correction semantics. The logical key is exact
-   `(source, event, revision)`; the digest is the full 32-byte SHA-256 value.
-   Existing request receipts and history-batch identity remain authoritative.
-   No TTL-only deletion, truncated hash or probabilistic-only membership check.
+    `(source, event, revision)`; the digest is the full 32-byte SHA-256 value.
+    Existing request receipts and history-batch identity remain authoritative.
+    No TTL-only deletion, truncated hash, probabilistic-only membership check,
+    overlapping per-source block ranges, or ambiguous duplicate state between
+    compressed blocks and exact overflow. Any such state fails closed rather
+    than returning "not found."
 3. **E05 — work summaries:** typed provider-neutral summaries keyed by exact
    source/session/worker/turn scope, with schema version, contributing history
    watermark, coverage and exact evidence references. Persisted summaries
@@ -211,8 +216,9 @@ for these capabilities:
    known-counts, reported costs by currency and explicit coverage. Host metrics
    retain unit, count, min, max and exact sum only for supported additive
    metrics. Exact event/revision contribution state makes replay and correction
-   idempotent; retention folds details once and reports unverifiable corrections
-   rather than inventing totals.
+    idempotent, including stale replay after a correction moves a contribution
+    to another bucket; retention folds details once and reports unverifiable
+    corrections rather than inventing totals.
 
 Concrete DDL belongs to one compact-v3 schema bundle, composed in one place and
 used by both fresh creation and exact-shape validation. Each worker defines
