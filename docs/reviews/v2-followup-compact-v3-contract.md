@@ -49,29 +49,46 @@ inventories:
 - v3: exact v2 inventory plus these exact objects (definitions are fixed by
   the module fragments at their task commits): tables
   `agenturm_evidence_blocks`, `agenturm_v3_replay_blocks`,
-  `agenturm_v3_replay_overflow`, `agenturm_work_summaries`,
+  `agenturm_v3_replay_overflow`, `agenturm_v3_replay_manifest`,
+  `agenturm_work_summaries`,
   `agenturm_e06_usage_rollups`, and `agenturm_e06_host_rollups`; indexes
   `agenturm_evidence_blocks_by_owner`,
   `agenturm_work_summaries_by_snapshot`,
   `agenturm_e06_usage_rollups_by_watermark`, and
-  `agenturm_e06_host_rollups_by_watermark`. The replay module has no secondary
-  indexes; its two tables' primary keys are the lookup indexes. The five
+  `agenturm_e06_host_rollups_by_watermark`. The replay module declares no
+  secondary indexes; each of its three `WITHOUT ROWID` tables is keyed by its
+  primary key. The five
   fragments are D02, D06, E05, and the two E06 reducer fragments. Never derive
   the v2 expected inventory from the v3 schema.
 
-The replay lookup budget is normative: exact overflow lookup is one primary-key
-probe; compressed lookup uses the `(source_id,last_event_id)` primary-key range,
+The replay lookup budget is normative: an overflow digest read is one exact
+`(source_id,event_id,revision)` primary-key probe; the surrounding replay lookup
+also performs bounded compressed-candidate/successor checks and may decode one
+candidate frame. Compressed lookup uses the `(source_id,last_event_id)` primary-key range,
 inspects no more than two candidate headers, and decodes no more than one
 128-KiB frame (at most 256 records and 128 KiB raw payload). More than one
 matching range or any overlap/overflow ambiguity returns corruption, not
 absence. Batch emptiness uses an indexed `EXISTS` probe, never `COUNT(*)`.
-No replay call performs a full-table row scan or decodes unbounded data. A
+Ordinary replay lookups and writes do not scan all replay rows or decode
+unbounded frames. The explicit integrity path is the exception: it enumerates
+sources in pages of 64, then streams all block and overflow rows for each
+source, decoding one bounded frame at a time. Per-source work is unbounded in
+row count, though frame size and working memory are bounded. A
 bounded exact lookup cannot detect a deleted locator or a locator whose
 corrupted range has moved entirely before the lookup key. The orchestrator-owned
 v3 logical integrity path must separately validate source-wide locator/frame
-coverage in bounded batch steps before making a whole-store integrity, backup,
-or qualification claim. SQLite structural integrity and schema validation
-alone are insufficient to establish locator/frame coverage. D07 owns the
+consistency and compare stored revisions with the per-source expected-count
+manifest before making a replay-index integrity claim. The manifest detects
+replay-row count mismatches, including unilateral row or whole-frame deletion,
+provided the manifest remains present and unchanged. It does not identify
+count-preserving substitutions or detect coordinated data-and-manifest rewrites;
+it is unkeyed mutable state, not an authenticity commitment. If every replay
+row and the manifest for a source are deleted together, the source is no longer
+enumerated and that deletion is undetectable. This path does not validate every
+v3 table or payload; whole-store integrity, backup or
+qualification claims must also invoke all other v3 validators. SQLite
+structural integrity and schema validation alone are insufficient to establish
+locator/frame consistency or row-count coverage. D07 owns the
 compact backup validation and D08 must not count an unvalidated D06 index as
 passing corruption safety. This scope is explicit: the per-lookup fail-closed
 guarantee covers corruption within its indexed candidate/successor probe, not
@@ -97,7 +114,8 @@ The module boundary is a validated SQLite transaction, not a path or a raw
 connection. Mutating functions do not begin or commit transactions; the
 orchestrator-owned facade owns the atomic boundary. Read helpers perform no
 authorization and cannot widen scope. The required internal function shapes
-are:
+below are the minimum integration surface; the modules may expose companion
+helpers for batching, revision checks and schema validation:
 
 ```rust
 // evidence_blocks.rs
@@ -125,6 +143,10 @@ pub(crate) fn record_retired_event_in(
     event_id: &str,
     revision: u32,
     digest: [u8; 32],
+) -> Result<(), ReplayIndexError>;
+pub(crate) fn validate_source_integrity_in(
+    tx: &rusqlite::Transaction<'_>,
+    source_id: &str,
 ) -> Result<(), ReplayIndexError>;
 
 // work_summary.rs
@@ -228,13 +250,23 @@ for these capabilities:
     original input index.
 2. **D06 — replay index:** exact retired-event identity and digest information
    sufficient to preserve request replay, event conflict, revision and
-   post-retention correction semantics. The logical key is exact
+    post-retention correction semantics. The logical key is exact
     `(source, event, revision)`; the digest is the full 32-byte SHA-256 value.
     Existing request receipts and history-batch identity remain authoritative.
-    No TTL-only deletion, truncated hash, probabilistic-only membership check,
-    overlapping per-source block ranges, or ambiguous duplicate state between
-    compressed blocks and exact overflow. Any such state fails closed rather
-    than returning "not found."
+    The third D06 table, `agenturm_v3_replay_manifest`, stores an exact
+    nonnegative retired-revision count per source. A new exact retired revision
+    increments that count in the same caller-owned transaction; exact replay
+    does not. The logical integrity scan streams each source's bounded frames
+    and overflow rows, validates frame checksums and exact locator bounds,
+    checks range/tier consistency, and compares actual revision count with the
+    manifest. A missing manifest while replay rows remain, or any count
+    mismatch, fails closed. The count and
+    frame checksums are unkeyed mutable state, not authentication against a
+    writer able to rewrite data and recompute them; this is corruption
+    detection, not a tamper-proof commitment. No TTL-only deletion, truncated
+    hash, probabilistic-only membership check, overlapping per-source block
+    ranges, or ambiguous duplicate state between compressed blocks and exact
+    overflow. Any such state fails closed rather than returning "not found."
 3. **E05 — work summaries:** typed provider-neutral summaries keyed by exact
    source/session/worker/turn scope, with schema version, contributing history
    watermark, coverage and exact evidence references. Persisted summaries
