@@ -708,6 +708,69 @@ fn v2_d06_integrity_tampered_compressed_frame_fails_closed() {
 }
 
 #[test]
+fn v2_d06_integrity_checksum_valid_malformed_frame_fails_closed() {
+    let mut connection = database();
+    write_retired(
+        &mut connection,
+        SOURCE,
+        "event-malformed-frame",
+        0,
+        digest("malformed-frame-payload"),
+    )
+    .expect("write malformed-frame fixture");
+
+    // ARIX v1, one group, then an impossible one-byte shared prefix with no
+    // previous event. Keep the compressed bytes and their checksum consistent
+    // so the bounded decoder reaches and rejects the malformed frame parser data.
+    let mut raw = b"ARIX\x01\x01\x00\x01\x00\x01\x00x\x01\x00".to_vec();
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw.extend_from_slice(&digest("malformed-frame-digest"));
+    let frame = zstd::stream::encode_all(std::io::Cursor::new(&raw), 3)
+        .expect("compress malformed but bounded frame");
+    let frame_digest: [u8; 32] = Sha256::digest(&frame).into();
+    connection
+        .execute(
+            "UPDATE agenturm_v3_replay_blocks
+             SET raw_length = ?2, frame_digest = ?3, frame = ?4
+             WHERE source_id = ?1 AND last_event_id = 'event-malformed-frame'",
+            params![SOURCE, raw.len() as i64, frame_digest.as_slice(), frame],
+        )
+        .expect("store malformed frame with matching checksum");
+    let (stored_frame, stored_digest): (Vec<u8>, Vec<u8>) = connection
+        .query_row(
+            "SELECT frame, frame_digest FROM agenturm_v3_replay_blocks
+             WHERE source_id = ?1 AND last_event_id = 'event-malformed-frame'",
+            [SOURCE],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read malformed frame and matching checksum");
+    let actual_digest: [u8; 32] = Sha256::digest(stored_frame).into();
+    assert_eq!(
+        stored_digest, actual_digest,
+        "the parser rejection must happen after the stored checksum passes"
+    );
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin checksum-valid malformed-frame read");
+    assert!(matches!(
+        prior_event_digest_in(&transaction, SOURCE, "event-malformed-frame", 0),
+        Err(ReplayIndexError::CorruptState(
+            "replay frame event prefix is invalid"
+        ))
+    ));
+    assert!(matches!(
+        validate_source_integrity_in(&transaction, SOURCE),
+        Err(ReplayIndexError::CorruptState(
+            "replay frame event prefix is invalid"
+        ))
+    ));
+    transaction
+        .commit()
+        .expect("close checksum-valid malformed-frame read");
+}
+
+#[test]
 fn v2_d06_integrity_manifest_detects_deleted_whole_block_row() {
     let mut connection = database();
     write_retired(
@@ -781,6 +844,51 @@ fn v2_d06_integrity_manifest_detects_deleted_overflow_row() {
 }
 
 #[test]
+fn v2_d06_integrity_manifest_detects_deleted_whole_overflow_event_group() {
+    let mut connection = database();
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin whole-overflow-group fixture");
+    for event_id in ["event-overflow-kept", "event-overflow-group-deleted"] {
+        for revision in 0..=replay_index::MAX_BLOCK_RECORDS as u32 {
+            record_retired_event_in(
+                &transaction,
+                SOURCE,
+                event_id,
+                revision,
+                digest(&format!("{event_id}-{revision}")),
+            )
+            .expect("write overflow revision and manifest count");
+        }
+    }
+    transaction
+        .commit()
+        .expect("commit whole-overflow-group fixture");
+
+    let deleted = connection
+        .execute(
+            "DELETE FROM agenturm_v3_replay_overflow
+             WHERE source_id = ?1 AND event_id = 'event-overflow-group-deleted'",
+            [SOURCE],
+        )
+        .expect("delete every revision in one overflow event group");
+    assert_eq!(deleted, replay_index::MAX_BLOCK_RECORDS + 1);
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin whole-overflow-group integrity scan");
+    assert!(matches!(
+        validate_source_integrity_in(&transaction, SOURCE),
+        Err(ReplayIndexError::CorruptState(
+            "replay manifest revision count does not match stored records"
+        ))
+    ));
+    transaction
+        .commit()
+        .expect("close whole-overflow-group integrity scan");
+}
+
+#[test]
 fn v2_d06_integrity_manifest_rejects_moved_locator_range() {
     let mut connection = database();
     write_retired(
@@ -794,22 +902,28 @@ fn v2_d06_integrity_manifest_rejects_moved_locator_range() {
     connection
         .execute(
             "UPDATE agenturm_v3_replay_blocks
-             SET first_event_id = 'event-another'
+             SET first_event_id = 'event-before', last_event_id = 'event-before'
              WHERE source_id = ?1 AND last_event_id = 'event-locator'",
             [SOURCE],
         )
-        .expect("move locator without changing frame");
+        .expect("move both indexed locators earlier without changing frame");
 
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .expect("begin moved-locator integrity scan");
+        .expect("begin moved-locator checks");
+    assert_eq!(
+        prior_event_digest_in(&transaction, SOURCE, "event-locator", 0)
+            .expect("ordinary query follows the moved last-event locator"),
+        None,
+        "moving last_event_id earlier makes the ordinary indexed query miss the frame"
+    );
     assert!(matches!(
         validate_source_integrity_in(&transaction, SOURCE),
         Err(ReplayIndexError::CorruptState(
             "replay frame does not match its exact locator header"
         ))
     ));
-    transaction.commit().expect("close moved-locator scan");
+    transaction.commit().expect("close moved-locator checks");
 }
 
 #[test]

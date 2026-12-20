@@ -11,6 +11,9 @@
 //! making exact digest lookup and newer-revision checks bounded to one frame.
 //! An event with more revisions than fit in one frame is kept in an exact
 //! WITHOUT ROWID overflow table rather than split or truncated.
+//! Integrity checks are consistency checks, not authenticity: the expected-count
+//! manifest, frame checksums, and locators are unkeyed values in the same
+//! mutable database and cannot authenticate against a writer able to change it.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
