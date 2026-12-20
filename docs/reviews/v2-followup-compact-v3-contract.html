@@ -34,12 +34,36 @@ table{width:100%;border-collapse:collapse;display:block;overflow-x:auto}th,td{te
 <p class="callout">C10’s owner waiver is an iterative disposition, not qualification. Reported 53.54%/56.21% values are allocated-file savings only; raw-byte reduction remains unproven.</p>
 </section>
 <section>
+<h2>Frozen schema and capability contract</h2>
+<p>The marker remains <code>agenturm.storage-v2.schema-36.compact</code>; shape selection also checks <code>storage_schema_version=36</code> and the exact <code>storage_format_version</code>. Validation uses a separate canonical inventory for each format: v1 is the exact C24 inventory, v2 is the exact C25 inventory, and v3 is the exact v2 inventory plus the four module fragments below. Never derive the expected v2 shape from v3.</p>
+<p>The C24 zero-argument <code>supported_capabilities()</code> and <code>SUPPORTED_COMPACT_CAPABILITIES</code> remain the exact six-item v1 list. Per-file <code>available_capabilities()</code> is:</p>
+<table>
+<thead><tr><th>Version</th><th>Exact set</th></tr></thead>
+<tbody>
+<tr><td>v1</td><td>BatchAdmission, ObservationHistory, TurnHistory, WorkerHistory, SessionRoster, UsageProjection</td></tr>
+<tr><td>v2</td><td>v1 plus TelemetryAdmission and PushExport</td></tr>
+<tr><td>v3</td><td>v2 plus EvidenceBlocks, ReplayIndex, WorkSummaries, UsageRollups and HostRollups</td></tr>
+</tbody></table>
+<p>Add those five variants without changing existing semantics. Advertise a capability only after its API and hooks are integrated. Every v3-only operation calls <code>require_capability</code> before SQL; v1/v2 return <code>UnsupportedCompactCapability</code> without writes. These sets are exact, not unions.</p>
+</section>
+<section>
+<h2>Frozen module and authorization boundaries</h2>
+<p>Module helpers accept an already-open <code>rusqlite::Transaction</code>, not a path or raw connection. Mutators never begin or commit transactions; the orchestrator facade owns atomic boundaries. Module schema fragments remain local until composed once by the v3 schema owner.</p>
+<ul>
+<li>D02: <code>archive_evidence_records_in(tx, records, archived_at) -&gt; EvidenceArchiveReport</code>; <code>read_evidence_blocks_in(tx, exact_owner, limit) -&gt; Vec&lt;StoredEvidenceBlock&gt;</code>.</li>
+<li>D06: <code>prior_event_digest_in(tx, source, event, revision)</code>; <code>record_retired_event_in(tx, source, event, revision, full_digest)</code>.</li>
+<li>E05: <code>apply_summary_update_in(tx, update)</code>; <code>query_work_summaries_in(tx, query, pinned_snapshot)</code>.</li>
+<li>E06: <code>apply_usage_rollup_in(tx, update)</code>, <code>apply_host_rollup_in(tx, update)</code>, and corresponding bounded queries that take a pinned snapshot.</li>
+</ul>
+<p>Public facade methods accept an explicit authorized scope and optional <code>ReadSnapshot</code>. The facade validates current <code>ContentGrant</code> for the exact source inside the same read fence; D02 helpers do not authorize. E06 historical reads use the supplied snapshot watermark or return explicit partial/unavailable coverage, never current totals disguised as historical data.</p>
+</section>
+<section>
 <h2>V3 capability families</h2>
 <ol>
-<li><strong>D02 evidence blocks:</strong> bounded in-SQLite BLOB frames, exact source/session/access-domain ownership, frame and codec versions, checksum, record count, compressed/uncompressed lengths, time bounds and actual stored bytes. Verify all duplicated headers. Keep oversized records hot and report them. Never coalesce across source or access domains.</li>
-<li><strong>D06 replay index:</strong> preserve exact <code>(source,event,revision)</code> identity and full 32-byte digest, request receipts and history sequence. Preserve exact replay/conflict, correction and post-retention behavior. No TTL-only deletion, truncated digest or probabilistic-only check.</li>
+<li><strong>D02 evidence blocks:</strong> bounded in-SQLite BLOB frames, exact source/session/access-domain ownership; source-wide scope is distinct from session scope. Include frame/codec versions, checksum, record count, compressed/uncompressed lengths and time bounds. Verify every duplicated header. Keep oversized records hot and report them; never group across sources or access domains.</li>
+<li><strong>D06 replay index:</strong> preserve exact <code>(source,event,revision)</code> identity and full 32-byte digest, existing request receipts and history-batch identity. Preserve exact replay/conflict, correction and post-retention behavior. No TTL-only deletion, truncated digest or probabilistic-only check.</li>
 <li><strong>E05 work summaries:</strong> typed provider-neutral facts keyed by exact source/session/worker scope, with version, history watermark, coverage and evidence references. No prompt, command, private payload or provider inference. Corrections atomic; pinned reads never substitute current state.</li>
-<li><strong>E06 rollups:</strong> bounded daily usage and hourly host aggregates. Bucket keys include timezone ID, local label and UTC half-open bounds for DST correctness. Preserve native/span dedupe, known counts, costs by currency, coverage, supported host metric units and exact correction/expiry state.</li>
+<li><strong>E06 rollups:</strong> bounded daily usage and hourly host aggregates. Bucket keys include timezone ID, local label and UTC half-open bounds for DST correctness. Preserve native/span dedupe, known counts, reported costs by currency and explicit coverage. Host aggregation retains unit, count, min, max and exact sum only for supported additive metrics. Exact event/revision state makes correction idempotent; retention folds details once and reports unverifiable corrections rather than inventing totals.</li>
 </ol>
 <p>Concrete DDL is composed once into the v3 exact schema inventory. Modules may own schema fragments and connection-level helpers, but the orchestrator alone registers DDL and changes validators or shared hooks.</p>
 </section>
@@ -59,7 +83,7 @@ table{width:100%;border-collapse:collapse;display:block;overflow-x:auto}th,td{te
 <h2>Integration order and acceptance</h2>
 <ol>
 <li>Freeze schema inventory and module/store signatures.</li>
-<li>Implement each module in disjoint files against connection-level contracts.</li>
+<li>Implement each module in disjoint files against the frozen transaction-level contracts.</li>
 <li>Integrate v3 DDL, exact validator, explicit constructor and version-specific capabilities.</li>
 <li>Wire transactionally: admission/correction; retention and maintenance; snapshot/access-fenced reads. Do not remove hot evidence until later D03/D04/D05 unified-reader work.</li>
 <li>Extend backup/restore and integrity checks for every v3 object while preserving v1/v2.</li>

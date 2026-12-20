@@ -29,6 +29,112 @@ The existing C24 zero-argument `CompactStore::supported_capabilities()` API is
 preserved. `available_capabilities(&self)` reports the opened file's actual
 version-specific capabilities.
 
+## Frozen schema, capabilities, and module interfaces
+
+The family marker remains `agenturm.storage-v2.schema-36.compact`; shape
+selection uses that marker, `storage_schema_version=36`, and the exact
+`storage_format_version`. Validation dispatches to separate canonical object
+inventories:
+
+- v1: exact C24 inventory, unchanged.
+- v2: exact C25 inventory, unchanged (v1 plus telemetry admission and push
+  export).
+- v3: exact v2 inventory plus the four module fragments below. Never derive
+  the v2 expected inventory from the v3 schema.
+
+The C24 `supported_capabilities()` method and
+`SUPPORTED_COMPACT_CAPABILITIES` remain the exact six-item v1 list. The
+instance-level `available_capabilities(&self)` sets are:
+
+| Version | Exact capability set |
+|---|---|
+| v1 | `BatchAdmission`, `ObservationHistory`, `TurnHistory`, `WorkerHistory`, `SessionRoster`, `UsageProjection` |
+| v2 | v1 plus `TelemetryAdmission`, `PushExport` |
+| v3 | v2 plus `EvidenceBlocks`, `ReplayIndex`, `WorkSummaries`, `UsageRollups`, `HostRollups` |
+
+Add these five capability variants without changing existing variant
+semantics. A capability is advertised only when its API and required hooks are
+integrated. Every v3-only operation calls `require_capability` before SQL. On
+v1/v2 it returns `StoreError::UnsupportedCompactCapability` and performs no
+write. Capability lists are not unions across file versions.
+
+The module boundary is a validated SQLite transaction, not a path or a raw
+connection. Mutating functions do not begin or commit transactions; the
+orchestrator-owned facade owns the atomic boundary. Read helpers perform no
+authorization and cannot widen scope. The required internal function shapes
+are:
+
+```rust
+// evidence_blocks.rs
+pub(crate) fn archive_evidence_records_in(
+    tx: &rusqlite::Transaction<'_>,
+    records: &[EvidenceRecord],
+    archived_at_unix_ns: u64,
+) -> Result<EvidenceArchiveReport, EvidenceBlockError>;
+pub(crate) fn read_evidence_blocks_in(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &EvidenceOwner,
+    limit: usize,
+) -> Result<Vec<StoredEvidenceBlock>, EvidenceBlockError>;
+
+// replay_index.rs
+pub(crate) fn prior_event_digest_in(
+    tx: &rusqlite::Transaction<'_>,
+    source_id: &str,
+    event_id: &str,
+    revision: u32,
+) -> Result<Option<[u8; 32]>, ReplayIndexError>;
+pub(crate) fn record_retired_event_in(
+    tx: &rusqlite::Transaction<'_>,
+    source_id: &str,
+    event_id: &str,
+    revision: u32,
+    digest: [u8; 32],
+) -> Result<(), ReplayIndexError>;
+
+// work_summary.rs
+pub(crate) fn apply_summary_update_in(
+    tx: &rusqlite::Transaction<'_>,
+    update: &WorkSummaryUpdate,
+) -> Result<(), WorkSummaryError>;
+pub(crate) fn query_work_summaries_in(
+    tx: &rusqlite::Transaction<'_>,
+    query: &WorkSummaryQuery,
+    snapshot: agenturm_kernel::ReadSnapshot,
+) -> Result<WorkSummaryPage, WorkSummaryError>;
+
+// usage_rollup.rs and host_rollup.rs
+pub(crate) fn apply_usage_rollup_in(
+    tx: &rusqlite::Transaction<'_>,
+    update: &UsageRollupUpdate,
+) -> Result<(), RollupError>;
+pub(crate) fn apply_host_rollup_in(
+    tx: &rusqlite::Transaction<'_>,
+    update: &HostRollupUpdate,
+) -> Result<(), RollupError>;
+pub(crate) fn query_usage_rollups_in(
+    tx: &rusqlite::Transaction<'_>,
+    query: &UsageRollupQuery,
+    snapshot: agenturm_kernel::ReadSnapshot,
+) -> Result<UsageRollupPage, RollupError>;
+pub(crate) fn query_host_rollups_in(
+    tx: &rusqlite::Transaction<'_>,
+    query: &HostRollupQuery,
+    snapshot: agenturm_kernel::ReadSnapshot,
+) -> Result<HostRollupPage, RollupError>;
+```
+
+Module-owned types may add fields but cannot weaken these boundaries. Each
+module exposes a module-local `SCHEMA_FRAGMENT` for one-time v3 composition.
+Adding public facade methods and registering those fragments are
+orchestrator-owned. Public read methods accept an explicit authorized scope
+and `Option<ReadSnapshot>`. The facade revalidates the current `ContentGrant`
+for the exact source scope inside the same read fence before returning private
+evidence; the D02 helper itself is not authorization. E06 uses a pinned
+`ReadSnapshot` when supplied. If a bucket cannot prove coverage at that
+watermark, it returns explicit partial/unavailable coverage, never current
+totals masquerading as historical values.
+
 ## Schema capability set
 
 Format v3 preserves the existing v2 tables and supported C07–C09,
