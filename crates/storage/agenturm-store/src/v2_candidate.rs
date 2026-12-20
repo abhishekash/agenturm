@@ -1733,6 +1733,36 @@ fn open_leased_candidate_connection(
     Ok(connection)
 }
 
+/// Validates that an existing file is a compact schema-36 database of the
+/// expected shape and returns its format contract version, without taking a
+/// writer lease or opening it for writing.
+///
+/// Use this for inputs that are only read, such as a backup source or a
+/// restore archive. It performs the same exact-shape validation as
+/// [`Self::open_existing`] and never initializes or migrates the file. It
+/// does not run whole-store integrity; callers that copy or publish data
+/// must run [`Self::check_integrity`] on the copy.
+pub(crate) fn preflight_existing(path: &Path) -> Result<i64> {
+    preflight_existing_format(path).map_err(map_candidate_error)
+}
+
+fn preflight_existing_format(path: &Path) -> std::result::Result<i64, CandidateError> {
+    let path = absolute_database_path(path)?;
+    let connection = Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| initialization_error("preflight compact candidate", error))?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| initialization_error("preflight compact candidate", error))?;
+    let format_contract_version = validate_candidate_shape(&transaction)?;
+    transaction
+        .commit()
+        .map_err(|error| initialization_error("finish compact candidate preflight", error))?;
+    Ok(format_contract_version)
+}
+
 fn preflight_existing_candidate(path: &Path) -> std::result::Result<(), CandidateError> {
     let connection = Connection::open_with_flags(
         path,
