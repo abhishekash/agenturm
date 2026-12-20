@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agenturm V2 Follow-up Storage Contract</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f7fb;--fg:#172033;--muted:#526079;--card:#fff;--line:#d5dce8;--accent:#2459a6;--code:#edf1f7}
+@media(prefers-color-scheme:dark){:root{--bg:#111722;--fg:#e5eaf2;--muted:#a9b5c8;--card:#192231;--line:#303d50;--accent:#91baff;--code:#222e3e}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:980px;margin:0 auto;padding:clamp(1rem,4vw,3rem)}header,section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:clamp(1rem,3vw,2rem);margin:0 0 1.2rem}
+h1,h2,h3{line-height:1.25}h1{font-size:clamp(1.8rem,4vw,2.7rem);margin:.2rem 0 .7rem}h2{font-size:1.45rem;margin-top:0}p,li{max-width:82ch}a{color:var(--accent)}code{background:var(--code);padding:.12em .35em;border-radius:4px;overflow-wrap:anywhere}
+.meta{color:var(--muted)}.callout{border-left:4px solid var(--accent);padding:.6rem 1rem;background:var(--code);border-radius:4px}
+table{width:100%;border-collapse:collapse;display:block;overflow-x:auto}th,td{text-align:left;vertical-align:top;padding:.65rem;border-bottom:1px solid var(--line)}th{white-space:nowrap}
+@media(max-width:600px){main{padding:.75rem}header,section{padding:1rem}body{font-size:15px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<p class="meta">Orchestrator proposal · Base <code>89f6fd43f2c462ad16643825edb397c26f87e811</code></p>
+<h1>Agenturm V2 Follow-up Storage Contract</h1>
+<p>D02, D06, E05 and E06 share a single explicit compact-store target and one fresh-only schema contract. This is a library capability proposal; it does not switch application storage.</p>
+<p class="callout"><strong>Summary only:</strong> this HTML is a readable overview. The normative schema object list, Rust signatures, error behavior, authorization binding and snapshot rules are in the adjacent <a href="v2-followup-compact-v3-contract.md">Markdown contract</a>.</p>
+</header>
+<section>
+<h2>Decision: compact format v3</h2>
+<p>All four tasks target SQLite <code>CompactStore</code> format version 3. Keep SQLite <code>user_version=36</code> and the existing compact marker; set the private format contract version to <code>3</code>.</p>
+<ul>
+<li>Keep exact format-v1 and format-v2 inventories unchanged. Open valid old files without rewriting them.</li>
+<li>Keep <code>create_fresh</code> behavior on v2; add a distinct <code>create_fresh_v3</code> path.</li>
+<li>No migration, default <code>Store::open</code> switch, app startup/collector routing, or fallback. New operations on v1/v2 fail with typed unsupported-capability errors before SQL.</li>
+<li>Use v3 only through the explicit CompactStore boundary after writer lease and owner-only permission checks. Preserve the C24 <code>supported_capabilities()</code> API.</li>
+</ul>
+<p class="callout">C10’s owner waiver is an iterative disposition, not qualification. Reported 53.54%/56.21% values are allocated-file savings only; raw-byte reduction remains unproven.</p>
+</section>
+<section>
+<h2>Frozen schema and capability contract</h2>
+<p>The marker remains <code>agenturm.storage-v2.schema-36.compact</code>; shape selection also checks <code>storage_schema_version=36</code> and the exact <code>storage_format_version</code>. Validation uses a separate canonical inventory for each format: v1 is the exact C24 inventory, v2 is the exact C25 inventory, and v3 is the exact v2 inventory plus six exact tables and four indexes. The five fragments are D02, D06, E05, and the two E06 reducer fragments. Never derive the expected v2 shape from v3. Replay lookups use indexed bounded probes: at most two range headers and one 128 KiB frame/256 records; overlap or overflow ambiguity within those probes fails closed, and no full-table count is allowed. A lookup cannot discover a deleted locator or a corrupted range moved entirely before its key. The orchestrator-owned logical v3 integrity path must validate locator/frame coverage source-wide in bounded batches before claiming whole-store integrity, backup or qualification; SQLite structural integrity and schema validation alone are insufficient.</p>
+<p>The C24 zero-argument <code>supported_capabilities()</code> and <code>SUPPORTED_COMPACT_CAPABILITIES</code> remain the exact six-item v1 list. Per-file <code>available_capabilities()</code> is:</p>
+<table>
+<thead><tr><th>Version</th><th>Exact set</th></tr></thead>
+<tbody>
+<tr><td>v1</td><td>BatchAdmission, ObservationHistory, TurnHistory, WorkerHistory, SessionRoster, UsageProjection</td></tr>
+<tr><td>v2</td><td>v1 plus TelemetryAdmission and PushExport</td></tr>
+<tr><td>v3</td><td>v2 plus EvidenceBlocks, ReplayIndex, WorkSummaries, UsageRollups and HostRollups</td></tr>
+</tbody></table>
+<p>Add those five variants without changing existing semantics. Advertise a capability only after its API and hooks are integrated. Every v3-only operation calls <code>require_capability</code> before SQL; v1/v2 return <code>UnsupportedCompactCapability</code> without writes. These sets are exact, not unions.</p>
+<p>There is no compact-aware backup/restore API today. The existing backup path is legacy schema 35 and must not receive format-v3 files. <code>BackupRestore</code> stays unavailable until D07 adds a compact-aware path that validates v3 payloads and disables grants in the restored copy while preserving the source.</p>
+</section>
+<section>
+<h2>Frozen module and authorization boundaries</h2>
+<p>Module helpers accept an already-open <code>rusqlite::Transaction</code>, not a path or raw connection. Mutators never begin or commit transactions; the orchestrator facade owns atomic boundaries. Module schema fragments remain local until composed once by the v3 schema owner.</p>
+<p>Any helper error after writes begin aborts the entire outer transaction. The facade must not commit a partially applied archive, replay, summary or rollup operation.</p>
+<ul>
+<li>D02: <code>archive_evidence_records_in(tx, records, archived_at) -&gt; EvidenceArchiveReport</code>; <code>read_evidence_blocks_in(tx, exact_owner, limit) -&gt; Vec&lt;StoredEvidenceBlock&gt;</code>.</li>
+<li>D06: <code>prior_event_digest_in(tx, source, event, revision)</code>; <code>record_retired_event_in(tx, source, event, revision, full_digest)</code>.</li>
+<li>E05: <code>apply_summary_update_in(tx, update)</code>; <code>query_work_summaries_in(tx, query, pinned_snapshot)</code>.</li>
+<li>E06: <code>apply_usage_rollup_in(tx, update)</code>, <code>apply_host_rollup_in(tx, update)</code>, and corresponding bounded queries that take a pinned snapshot.</li>
+</ul>
+<p>Public facade methods accept an explicit authorized scope and optional <code>ReadSnapshot</code>. The facade validates the current <code>ContentGrant</code> for the exact <code>(source_id, ContentKind, source_fingerprint)</code> inside the same read fence; absent, stale, revoked, wrong-kind or wrong-source grants fail closed. For private D02 evidence, owner source must match and access_domain is the lowercase hex grant binding fingerprint; D02 helpers do not authorize. E06 uses the existing compact snapshot-token resolver: future, expired and wrong-incarnation tokens return typed snapshot errors. For valid tokens, historical contribution/correction state is evaluated at the resolved watermark; partial/unavailable coverage is only for missing proof of a valid historical bucket.</p>
+</section>
+<section>
+<h2>V3 capability families</h2>
+<ol>
+<li><strong>D02 evidence blocks:</strong> bounded in-SQLite BLOB frames, exact source/session/access-domain ownership; source-wide scope is distinct from session scope. Include frame/codec versions, checksum, a 32-byte <code>header_digest</code>, record count, compressed/uncompressed lengths, time bounds and archive time. Digest input is the domain separator <code>agenturm-v2-d02-evidence-header\0</code>, then length-prefixed UTF-8 source ID, session-presence byte (<code>0</code> absent, no session length/bytes; <code>1</code> present) and optional length-prefixed session ID, length-prefixed access domain, first/last timestamps as little-endian u64, and length-prefixed exact D01 frame; lengths are little-endian u64. SHA-256 detects independent corruption but is unkeyed, not authenticity against a writer able to recompute it. Verify every duplicated header before returning decoded records. Reads cap at eight blocks (524,344-byte frame and 262,144-byte decoded limits per block). Keep oversized records hot and report input indices; never group across sources or access domains.</li>
+<li><strong>D06 replay index:</strong> preserve exact <code>(source,event,revision)</code> identity and full 32-byte digest, existing request receipts and history-batch identity. Preserve exact replay/conflict, correction and post-retention behavior. No TTL-only deletion, truncated digest, probabilistic-only check, overlapping block ranges or ambiguous overflow/frame duplicates; corrupt state fails closed.</li>
+<li><strong>E05 work summaries:</strong> typed provider-neutral facts keyed by exact source/session/worker/turn scope, with schema version, history watermark, explicit coverage and exact evidence references. No prompt, command, private payload or provider inference. The reducer does not redact arbitrary text: the producer/facade must supply safe neutral metadata, never raw prompt/command/private text. Corrections across affected scopes are atomic; backfill/maintenance are explicit; pinned reads never substitute current state.</li>
+<li><strong>E06 rollups:</strong> bounded daily usage is keyed by source or session scope; hourly host aggregates are source-scoped. Both include timezone ID, local label and UTC half-open bounds for DST correctness. Preserve native/span dedupe, known counts, reported costs by currency and explicit coverage. Host aggregation retains unit, count, min, max and exact sum only for supported additive metrics. Exact event/revision state makes correction and stale replay idempotent, including when a correction moves buckets; retention folds details once and reports unverifiable corrections rather than inventing totals.</li>
+</ol>
+<p>Concrete DDL is composed once into the v3 exact schema inventory. Modules may own schema fragments and connection-level helpers, but the orchestrator alone registers DDL and changes validators or shared hooks.</p>
+</section>
+<section>
+<h2>Ownership</h2>
+<table>
+<thead><tr><th>Task</th><th>Worker-owned</th><th>Orchestrator-owned</th></tr></thead>
+<tbody>
+<tr><td>D02</td><td><code>evidence_blocks.rs</code> and synthetic tests</td><td>V3 DDL/validation, CompactStore API/capability, backup validation</td></tr>
+<tr><td>D06</td><td><code>replay_index.rs</code> and synthetic tests</td><td>V3 DDL/validation, admission/replay, retention and projection hooks</td></tr>
+<tr><td>E05</td><td><code>work_summary.rs</code> and synthetic tests</td><td>V3 DDL/validation, admission/correction, retention, maintenance, snapshot reads</td></tr>
+<tr><td>E06</td><td>Usage/host rollup and bucket modules plus tests</td><td>V3 DDL/validation, transactions, retention and bounded authorized reads</td></tr>
+</tbody></table>
+<p>Workers do not edit <code>lib.rs</code>, <code>v2_candidate.rs</code>, shared admission/retention/maintenance/read paths, backup shape validation, schema constants, manifests or <code>Cargo.lock</code>. Preserve the existing isolated worktrees and reuse their code after review.</p>
+</section>
+<section>
+<h2>Integration order and acceptance</h2>
+<ol>
+<li>Freeze schema inventory and module/store signatures.</li>
+<li>Implement each module in disjoint files against the frozen transaction-level contracts.</li>
+<li>Integrate v3 DDL, exact validator, explicit constructor and version-specific capabilities.</li>
+<li>Wire transactionally: admission/correction; retention and maintenance; snapshot/access-fenced reads. Do not remove hot evidence until later D03/D04/D05 unified-reader work.</li>
+<li>Integrate v3 schema/payload integrity checks. D07 owns the future compact-aware backup/restore path; legacy schema-35 backup stays unchanged and must reject compact files.</li>
+<li>Test synthetic v1/v2/v3, byte stability, typed unsupported behavior, rollback, permissions/lease, exact replay, correction/retention races, DST, summary snapshot fences, authorization and integrity. D07 later tests backup/restore, BLOB/rollup corruption and grant-disable-on-restore. Run focused tests, full store/workspace suites, Clippy, formatting and diff checks.</li>
+</ol>
+<p>App startup and collectors stay on legacy storage. No C10 technical qualification is claimed.</p>
+</section>
+</main>
+</body>
+</html>
