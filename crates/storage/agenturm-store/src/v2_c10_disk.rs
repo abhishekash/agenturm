@@ -1900,16 +1900,60 @@ fn c10_fresh_creation_rejects_replaced_reservation_before_initialization() {
     fs::rename(&database, &moved).expect("move originally reserved inode");
     fs::write(&database, b"replacement must survive cleanup").expect("install replacement");
     assert!(
-        super::verify_reserved_identity(&database, &reservation, &lease).is_err(),
+        super::verify_fresh_reservation(&database, &reservation, &lease).is_err(),
         "replacement between reservation and SQLite initialization must fail closed",
     );
-    super::remove_owned_database_files(&database, &reservation, &lease);
     assert_eq!(
         fs::read(&database).expect("replacement path remains"),
         b"replacement must survive cleanup",
     );
     drop(lease);
     drop(reservation);
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn c10_failed_post_lease_identity_check_cleans_the_matching_reservation() {
+    use agenturm_storage_lease::WriterLease;
+
+    let root = temp_directory();
+    let database = root.join("lease-identity.sqlite");
+    let reservation =
+        super::reserve_new_candidate_file(&database).expect("reserve compact database");
+    let lease = WriterLease::acquire(&database).expect("acquire compact writer lease");
+
+    // Break only the lease lock path after acquisition. The database path
+    // still names the original reservation, so guarded cleanup should remove
+    // the unusable empty file and leave the replacement lock untouched.
+    let lock_path = root.join(".lease-identity.sqlite.agenturm-writer.lock");
+    let displaced_lock = root.join("displaced-writer-lock");
+    fs::rename(&lock_path, &displaced_lock).expect("displace acquired lock pathname");
+    fs::write(&lock_path, b"replacement lock file").expect("install replacement lock file");
+    assert!(
+        lease.verify_admission().is_err(),
+        "lease identity is broken"
+    );
+
+    assert!(
+        super::verify_fresh_reservation(&database, &reservation, &lease).is_err(),
+        "post-lease identity check must fail",
+    );
+    assert!(
+        !database.exists(),
+        "failed post-lease check must remove the still-matching reservation",
+    );
+    assert_eq!(
+        fs::read(&lock_path).expect("replacement lock file remains untouched"),
+        b"replacement lock file",
+    );
+    drop(lease);
+    drop(reservation);
+    fs::remove_file(&lock_path).expect("remove only the test-created lock replacement");
+    drop(
+        CompactStore::create_fresh(&database)
+            .expect("retry succeeds after failed reservation cleanup"),
+    );
     fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
 }
 

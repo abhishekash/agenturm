@@ -303,11 +303,14 @@ impl CompactStore {
                 }
             };
 
-            verify_reserved_identity(
+            if let Err(error) = verify_fresh_reservation(
                 &path,
                 &reservation,
                 writer_lease.as_ref().expect("new candidate lease"),
-            )?;
+            ) {
+                drop(writer_lease);
+                return Err(error);
+            }
             let opened = open_new_candidate_connection(
                 &path,
                 &reservation,
@@ -330,7 +333,7 @@ impl CompactStore {
                         writer_lease.as_ref().expect("new candidate lease"),
                     ) {
                         drop(candidate);
-                        remove_owned_database_files(
+                        cleanup_failed_creation(
                             &path,
                             &reservation,
                             writer_lease.as_ref().expect("new candidate lease"),
@@ -342,7 +345,7 @@ impl CompactStore {
                     Ok(candidate)
                 }
                 Err(error) => {
-                    remove_owned_database_files(
+                    cleanup_failed_creation(
                         &path,
                         &reservation,
                         writer_lease.as_ref().expect("new candidate lease"),
@@ -797,6 +800,33 @@ fn remove_owned_database_files(path: &Path, reservation: &File, lease: &WriterLe
         && reserved_file_matches_path(path, reservation).unwrap_or(false)
     {
         let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cleanup_failed_creation(path: &Path, reservation: &File, lease: &WriterLease) {
+    if lease.verify_admission().is_ok() {
+        remove_owned_database_files(path, reservation, lease);
+    } else {
+        // A broken lease identity must not strand our unchanged empty reserve.
+        // The reservation FD still lets us remove only that inode; if the path
+        // was replaced, this check leaves the replacement untouched.
+        remove_reserved_database_file(path, reservation);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn verify_fresh_reservation(
+    path: &Path,
+    reservation: &File,
+    lease: &WriterLease,
+) -> std::result::Result<(), CandidateError> {
+    match verify_reserved_identity(path, reservation, lease) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            cleanup_failed_creation(path, reservation, lease);
+            Err(error)
+        }
     }
 }
 
