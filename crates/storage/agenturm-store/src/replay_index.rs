@@ -46,11 +46,19 @@ pub const SCHEMA_FRAGMENT: &str = concat!(
     "    event_digest BLOB NOT NULL\n",
     "        CHECK(typeof(event_digest) = 'blob' AND length(event_digest) = 32),\n",
     "    PRIMARY KEY(source_id, event_id, revision)\n",
+    ") WITHOUT ROWID;\n",
+    "\n",
+    "CREATE TABLE agenturm_v3_replay_manifest (\n",
+    "    source_id TEXT NOT NULL COLLATE BINARY\n",
+    "        CHECK(length(CAST(source_id AS BLOB)) BETWEEN 1 AND 96),\n",
+    "    retired_revision_count INTEGER NOT NULL CHECK(retired_revision_count >= 0),\n",
+    "    PRIMARY KEY(source_id)\n",
     ") WITHOUT ROWID;"
 );
 
 const BLOCK_TABLE: &str = "agenturm_v3_replay_blocks";
 const OVERFLOW_TABLE: &str = "agenturm_v3_replay_overflow";
+const MANIFEST_TABLE: &str = "agenturm_v3_replay_manifest";
 const MAX_SOURCE_ID_BYTES: usize = 96;
 const MAX_EVENT_ID_BYTES: usize = 256;
 /// Limits decompression, records per frame, and worst-case encoded frame size.
@@ -64,12 +72,21 @@ const MAX_ZSTD_WINDOW_LOG: u32 = 17;
 /// Capability name the orchestrator must expose only for compact format v3.
 pub(crate) const V3_CAPABILITY_NAME: &str = "ReplayIndex";
 
-const BLOCK_COLUMNS: &str = "source_id, first_event_id, last_event_id, record_count,
-                              raw_length,
+const BLOCK_COLUMNS: &str = "CASE WHEN typeof(source_id) = 'text'
+                                         AND length(CAST(source_id AS BLOB)) BETWEEN 1 AND 96
+                                    THEN source_id ELSE '' END,
+                              CASE WHEN typeof(first_event_id) = 'text'
+                                         AND length(CAST(first_event_id AS BLOB)) BETWEEN 1 AND 256
+                                    THEN first_event_id ELSE '' END,
+                              CASE WHEN typeof(last_event_id) = 'text'
+                                         AND length(CAST(last_event_id AS BLOB)) BETWEEN 1 AND 256
+                                    THEN last_event_id ELSE '' END,
+                              record_count, raw_length,
                               CASE WHEN typeof(frame_digest) = 'blob'
                                          AND length(frame_digest) = 32
                                    THEN frame_digest ELSE NULL END,
-                              CASE WHEN length(frame) BETWEEN 1 AND 131072
+                              CASE WHEN typeof(frame) = 'blob'
+                                         AND length(frame) BETWEEN 1 AND 131072
                                    THEN frame ELSE NULL END";
 
 /// Errors returned by the exact retired-event replay index.
@@ -242,6 +259,20 @@ impl<'connection> ReplayIndex<'connection> {
         revision: u32,
         event_digest: [u8; 32],
     ) -> Result<RecordOutcome, ReplayIndexError> {
+        let outcome = self.record_data(source_id, event_id, revision, event_digest)?;
+        if outcome == RecordOutcome::Inserted {
+            self.increment_manifest(source_id, 1)?;
+        }
+        Ok(outcome)
+    }
+
+    fn record_data(
+        &self,
+        source_id: &str,
+        event_id: &str,
+        revision: u32,
+        event_digest: [u8; 32],
+    ) -> Result<RecordOutcome, ReplayIndexError> {
         validate_identity(source_id, event_id)?;
 
         let overflow_has_event = self.overflow_has_event(source_id, event_id)?;
@@ -318,6 +349,58 @@ impl<'connection> ReplayIndex<'connection> {
         Ok(RecordOutcome::Inserted)
     }
 
+    fn increment_manifest(&self, source_id: &str, increment: i64) -> Result<(), ReplayIndexError> {
+        if increment <= 0 {
+            return Err(ReplayIndexError::CorruptState(
+                "replay manifest increment is not positive",
+            ));
+        }
+        let current: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT CASE WHEN typeof(retired_revision_count) = 'integer'
+                          AND retired_revision_count >= 0
+                     THEN retired_revision_count ELSE -1 END
+         FROM agenturm_v3_replay_manifest
+         WHERE source_id = ?1",
+                [source_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(current) = current {
+            let next = current
+                .checked_add(increment)
+                .filter(|value| current >= 0 && *value >= 0)
+                .ok_or(ReplayIndexError::CorruptState(
+                    "replay manifest revision count overflowed",
+                ))?;
+            let updated = self.connection.execute(
+                "UPDATE agenturm_v3_replay_manifest
+                 SET retired_revision_count = ?2
+                 WHERE source_id = ?1 AND retired_revision_count = ?3",
+                params![source_id, next, current],
+            )?;
+            if updated != 1 {
+                return Err(ReplayIndexError::CorruptState(
+                    "replay manifest changed during a write transaction",
+                ));
+            }
+        } else {
+            let inserted = self.connection.execute(
+                "INSERT INTO agenturm_v3_replay_manifest
+                     (source_id, retired_revision_count)
+                 VALUES (?1, ?2)",
+                params![source_id, increment],
+            )?;
+            if inserted != 1 {
+                return Err(ReplayIndexError::CorruptState(
+                    "replay manifest insert did not affect one row",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Reads the single indexed candidate and verifies its immediate locator
     /// neighbors before allowing a gap lookup to return `None`.
     ///
@@ -359,7 +442,13 @@ impl<'connection> ReplayIndex<'connection> {
         source_id: &str,
         last_event_id: &str,
     ) -> Result<Option<BlockRange>, ReplayIndexError> {
-        let sql = "SELECT first_event_id, last_event_id
+        let sql = "SELECT
+                       CASE WHEN typeof(first_event_id) = 'text'
+                                  AND length(CAST(first_event_id AS BLOB)) BETWEEN 1 AND 256
+                            THEN first_event_id ELSE '' END,
+                       CASE WHEN typeof(last_event_id) = 'text'
+                                  AND length(CAST(last_event_id AS BLOB)) BETWEEN 1 AND 256
+                            THEN last_event_id ELSE '' END
              FROM agenturm_v3_replay_blocks
              WHERE source_id = ?1 AND last_event_id > ?2 COLLATE BINARY
              ORDER BY last_event_id COLLATE BINARY LIMIT 1";
@@ -438,7 +527,13 @@ impl<'connection> ReplayIndex<'connection> {
         source_id: &str,
         event_id: &str,
     ) -> Result<Option<BlockRange>, ReplayIndexError> {
-        let sql = "SELECT first_event_id, last_event_id
+        let sql = "SELECT
+                       CASE WHEN typeof(first_event_id) = 'text'
+                                  AND length(CAST(first_event_id AS BLOB)) BETWEEN 1 AND 256
+                            THEN first_event_id ELSE '' END,
+                       CASE WHEN typeof(last_event_id) = 'text'
+                                  AND length(CAST(last_event_id AS BLOB)) BETWEEN 1 AND 256
+                            THEN last_event_id ELSE '' END
              FROM agenturm_v3_replay_blocks
              WHERE source_id = ?1 AND last_event_id >= ?2 COLLATE BINARY
              ORDER BY last_event_id COLLATE BINARY LIMIT 1";
@@ -631,7 +726,8 @@ pub(crate) fn record_retired_events_in(
 
     let has_existing_rows: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agenturm_v3_replay_blocks LIMIT 1)
-             OR EXISTS(SELECT 1 FROM agenturm_v3_replay_overflow LIMIT 1)",
+             OR EXISTS(SELECT 1 FROM agenturm_v3_replay_overflow LIMIT 1)
+             OR EXISTS(SELECT 1 FROM agenturm_v3_replay_manifest LIMIT 1)",
         [],
         |row| row.get(0),
     )?;
@@ -645,7 +741,18 @@ pub(crate) fn record_retired_events_in(
     }
 
     let mut source_groups = BTreeMap::<String, Vec<EventGroup>>::new();
+    let mut source_counts = BTreeMap::<String, i64>::new();
     for ((source_id, event_id), revisions) in grouped {
+        let revision_count = i64::try_from(revisions.len()).map_err(|_| {
+            ReplayIndexError::CorruptState("retired revision count is out of range")
+        })?;
+        let source_count = source_counts.entry(source_id.clone()).or_default();
+        *source_count =
+            source_count
+                .checked_add(revision_count)
+                .ok_or(ReplayIndexError::CorruptState(
+                    "retired revision count overflowed",
+                ))?;
         source_groups
             .entry(source_id)
             .or_default()
@@ -681,7 +788,175 @@ pub(crate) fn record_retired_events_in(
             index.insert_block(&source_id, &block)?;
         }
     }
+    for (source_id, count) in source_counts {
+        index.increment_manifest(&source_id, count)?;
+    }
     Ok(())
+}
+
+/// Validates all replay metadata for one source in the caller's stable
+/// transaction, using memory bounded to one frame and one overflow row.
+///
+/// The manifest detects missing or extra revision rows, including a whole
+/// block/frame deletion. Frame checksums and canonical locators detect
+/// accidental corruption, but are unkeyed and do not authenticate against a
+/// writer able to recompute them.
+pub(crate) fn validate_source_integrity_in(
+    tx: &Transaction<'_>,
+    source_id: &str,
+) -> Result<(), ReplayIndexError> {
+    if !valid_identifier(source_id, MAX_SOURCE_ID_BYTES) {
+        return Err(ReplayIndexError::InvalidInput("source ID"));
+    }
+
+    let manifest_count: Option<i64> = tx
+        .query_row(
+            "SELECT CASE WHEN typeof(retired_revision_count) = 'integer'
+                              AND retired_revision_count >= 0
+                         THEN retired_revision_count ELSE -1 END
+             FROM agenturm_v3_replay_manifest
+             WHERE source_id = ?1",
+            [source_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if manifest_count.is_some_and(|count| count < 0) {
+        return Err(ReplayIndexError::CorruptState(
+            "replay manifest revision count is negative",
+        ));
+    }
+
+    let mut actual_count = 0i64;
+    let mut has_records = false;
+    let mut previous_block_last: Option<String> = None;
+    {
+        let sql = format!(
+            "SELECT {BLOCK_COLUMNS} FROM agenturm_v3_replay_blocks
+             WHERE source_id = ?1
+             ORDER BY last_event_id COLLATE BINARY"
+        );
+        let mut statement = tx.prepare(&sql)?;
+        let mut rows = statement.query([source_id])?;
+        while let Some(row) = rows.next()? {
+            let block = stored_block_from_raw((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))?;
+            if block.source_id != source_id {
+                return Err(ReplayIndexError::CorruptState(
+                    "replay block source does not match its scan",
+                ));
+            }
+            if previous_block_last
+                .as_ref()
+                .is_some_and(|previous| previous >= &block.first_event_id)
+            {
+                return Err(ReplayIndexError::CorruptState(
+                    "replay block locator ranges overlap",
+                ));
+            }
+            decode_block(&block)?;
+            actual_count = add_integrity_count(actual_count, block.record_count)?;
+            has_records = true;
+            previous_block_last = Some(block.last_event_id);
+        }
+    }
+
+    let index = ReplayIndex { connection: tx };
+    let mut previous_overflow_event: Option<String> = None;
+    let mut previous_overflow_revision: Option<u32> = None;
+    {
+        let mut statement = tx.prepare(
+            "SELECT CASE WHEN typeof(source_id) = 'text'
+                              AND length(CAST(source_id AS BLOB)) BETWEEN 1 AND 96
+                         THEN source_id ELSE '' END,
+                    CASE WHEN typeof(event_id) = 'text'
+                              AND length(CAST(event_id AS BLOB)) BETWEEN 1 AND 256
+                         THEN event_id ELSE '' END,
+                    CASE WHEN typeof(revision) = 'integer'
+                              AND revision BETWEEN 0 AND 4294967295
+                         THEN revision ELSE -1 END,
+                    CASE WHEN typeof(event_digest) = 'blob'
+                              AND length(event_digest) = 32
+                         THEN event_digest ELSE NULL END
+             FROM agenturm_v3_replay_overflow
+             WHERE source_id = ?1
+             ORDER BY event_id COLLATE BINARY, revision",
+        )?;
+        let mut rows = statement.query([source_id])?;
+        while let Some(row) = rows.next()? {
+            let row_source: String = row.get(0)?;
+            let event_id: String = row.get(1)?;
+            let revision: i64 = row.get(2)?;
+            let event_digest: Option<Vec<u8>> = row.get(3)?;
+            if row_source != source_id || !valid_identifier(&event_id, MAX_EVENT_ID_BYTES) {
+                return Err(ReplayIndexError::CorruptState(
+                    "overflow identity is outside its bounds",
+                ));
+            }
+            let revision = u32::try_from(revision)
+                .map_err(|_| ReplayIndexError::CorruptState("overflow revision is out of range"))?;
+            exact_digest(
+                event_digest
+                    .as_deref()
+                    .ok_or(ReplayIndexError::CorruptState(
+                        "stored event digest is not exactly 32 bytes",
+                    ))?,
+            )?;
+
+            if let Some(previous_event) = previous_overflow_event.as_deref()
+                && (previous_event > event_id.as_str()
+                    || (previous_event == event_id
+                        && previous_overflow_revision.is_some_and(|prior| prior >= revision)))
+            {
+                return Err(ReplayIndexError::CorruptState(
+                    "overflow revisions are not strictly ordered",
+                ));
+            }
+            if previous_overflow_event.as_deref() != Some(event_id.as_str())
+                && let Some(block) = index.next_block(source_id, &event_id)?
+                && block.first_event_id <= event_id
+            {
+                let groups = decode_block(&block)?;
+                if find_group(&groups, &event_id).is_some() {
+                    return Err(ReplayIndexError::CorruptState(
+                        "event revisions are split between replay storage tiers",
+                    ));
+                }
+            }
+
+            actual_count = add_integrity_count(actual_count, 1)?;
+            has_records = true;
+            previous_overflow_event = Some(event_id);
+            previous_overflow_revision = Some(revision);
+        }
+    }
+
+    match manifest_count {
+        Some(expected) if expected == actual_count => Ok(()),
+        Some(_) => Err(ReplayIndexError::CorruptState(
+            "replay manifest revision count does not match stored records",
+        )),
+        None if has_records => Err(ReplayIndexError::CorruptState(
+            "replay records are missing their manifest",
+        )),
+        None => Ok(()),
+    }
+}
+
+fn add_integrity_count(current: i64, increment: usize) -> Result<i64, ReplayIndexError> {
+    let increment = i64::try_from(increment)
+        .map_err(|_| ReplayIndexError::CorruptState("replay revision count is out of range"))?;
+    current
+        .checked_add(increment)
+        .ok_or(ReplayIndexError::CorruptState(
+            "replay revision count overflowed",
+        ))
 }
 
 /// Returns the latest exact retired revision for correction-aware callers.
@@ -709,6 +984,7 @@ pub(crate) fn validate_schema(connection: &Connection) -> Result<(), ReplayIndex
     let expected = [
         ("table", BLOCK_TABLE, BLOCK_TABLE_SQL),
         ("table", OVERFLOW_TABLE, OVERFLOW_TABLE_SQL),
+        ("table", MANIFEST_TABLE, MANIFEST_TABLE_SQL),
     ];
     for (kind, name, sql) in expected {
         let stored: Option<String> = connection
@@ -725,17 +1001,19 @@ pub(crate) fn validate_schema(connection: &Connection) -> Result<(), ReplayIndex
     let mut statement = connection.prepare(
         "SELECT type, name FROM sqlite_schema
          WHERE name NOT LIKE 'sqlite_%'
-           AND (name IN (?1, ?2) OR tbl_name IN (?1, ?2))
+           AND (name IN (?1, ?2, ?3) OR tbl_name IN (?1, ?2, ?3))
          ORDER BY type, name",
     )?;
     let objects = statement
-        .query_map(params![BLOCK_TABLE, OVERFLOW_TABLE], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
+        .query_map(
+            params![BLOCK_TABLE, OVERFLOW_TABLE, MANIFEST_TABLE],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if objects
         != [
             ("table".to_owned(), BLOCK_TABLE.to_owned()),
+            ("table".to_owned(), MANIFEST_TABLE.to_owned()),
             ("table".to_owned(), OVERFLOW_TABLE.to_owned()),
         ]
     {
@@ -770,6 +1048,13 @@ const OVERFLOW_TABLE_SQL: &str = "CREATE TABLE agenturm_v3_replay_overflow (
     event_digest BLOB NOT NULL
         CHECK(typeof(event_digest) = 'blob' AND length(event_digest) = 32),
     PRIMARY KEY(source_id, event_id, revision)
+) WITHOUT ROWID";
+
+const MANIFEST_TABLE_SQL: &str = "CREATE TABLE agenturm_v3_replay_manifest (
+    source_id TEXT NOT NULL COLLATE BINARY
+        CHECK(length(CAST(source_id AS BLOB)) BETWEEN 1 AND 96),
+    retired_revision_count INTEGER NOT NULL CHECK(retired_revision_count >= 0),
+    PRIMARY KEY(source_id)
 ) WITHOUT ROWID";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -823,41 +1108,41 @@ fn read_block<P: rusqlite::Params>(
             ))
         })
         .optional()?;
-    raw.map(
-        |(source_id, first, last, count, raw_length, digest, frame)| -> Result<_, ReplayIndexError> {
-            let digest = digest.ok_or(ReplayIndexError::CorruptState(
-                "replay frame digest is not exactly 32 bytes",
-            ))?;
-            let frame = frame.ok_or(ReplayIndexError::CorruptState(
-                "compressed replay frame exceeds its bound",
-            ))?;
-            if !(1..=MAX_BLOCK_RECORDS as i64).contains(&count)
-                || !(1..=MAX_FRAME_BYTES as i64).contains(&raw_length)
-                || frame.is_empty()
-                || frame.len() > MAX_FRAME_BYTES
-                || first.is_empty()
-                || last.is_empty()
-                || first > last
-                || !valid_identifier(&source_id, MAX_SOURCE_ID_BYTES)
-                || !valid_identifier(&first, MAX_EVENT_ID_BYTES)
-                || !valid_identifier(&last, MAX_EVENT_ID_BYTES)
-            {
-                return Err(ReplayIndexError::CorruptState(
-                    "replay block header is outside its bounds",
-                ));
-            }
-            Ok(StoredBlock {
-                source_id,
-                first_event_id: first,
-                last_event_id: last,
-                record_count: count as usize,
-                raw_length: raw_length as usize,
-                frame_digest: exact_digest(&digest)?,
-                frame,
-            })
-        },
-    )
-    .transpose()
+    raw.map(stored_block_from_raw).transpose()
+}
+
+fn stored_block_from_raw(raw: RawBlock) -> Result<StoredBlock, ReplayIndexError> {
+    let (source_id, first, last, count, raw_length, digest, frame) = raw;
+    let digest = digest.ok_or(ReplayIndexError::CorruptState(
+        "replay frame digest is not exactly 32 bytes",
+    ))?;
+    let frame = frame.ok_or(ReplayIndexError::CorruptState(
+        "compressed replay frame exceeds its bound",
+    ))?;
+    if !(1..=MAX_BLOCK_RECORDS as i64).contains(&count)
+        || !(1..=MAX_FRAME_BYTES as i64).contains(&raw_length)
+        || frame.is_empty()
+        || frame.len() > MAX_FRAME_BYTES
+        || first.is_empty()
+        || last.is_empty()
+        || first > last
+        || !valid_identifier(&source_id, MAX_SOURCE_ID_BYTES)
+        || !valid_identifier(&first, MAX_EVENT_ID_BYTES)
+        || !valid_identifier(&last, MAX_EVENT_ID_BYTES)
+    {
+        return Err(ReplayIndexError::CorruptState(
+            "replay block header is outside its bounds",
+        ));
+    }
+    Ok(StoredBlock {
+        source_id,
+        first_event_id: first,
+        last_event_id: last,
+        record_count: count as usize,
+        raw_length: raw_length as usize,
+        frame_digest: exact_digest(&digest)?,
+        frame,
+    })
 }
 
 fn read_block_range<P: rusqlite::Params>(

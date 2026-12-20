@@ -11,6 +11,7 @@ use replay_index::{
     ReplayIndexError, RetiredEvent, SCHEMA_FRAGMENT, V3_CAPABILITY_NAME,
     has_newer_retired_revision_in, latest_retired_revision_in, prior_event_digest_in,
     record_retired_event_in, record_retired_events_in, validate_schema,
+    validate_source_integrity_in,
 };
 use rusqlite::{Connection, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -28,6 +29,32 @@ fn database() -> Connection {
         .expect("install isolated replay schema");
     validate_schema(&connection).expect("validate isolated replay schema");
     connection
+}
+
+#[test]
+fn v2_d06_schema_fragment_owns_three_tables_and_no_named_indexes() {
+    let connection = database();
+    let objects = connection
+        .prepare(
+            "SELECT type, name FROM sqlite_schema
+             WHERE name NOT LIKE 'sqlite_%'
+             ORDER BY type, name",
+        )
+        .expect("prepare D06 schema inventory")
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .expect("query D06 schema inventory")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("read D06 schema inventory");
+    assert_eq!(
+        objects,
+        [
+            ("table".to_owned(), "agenturm_v3_replay_blocks".to_owned()),
+            ("table".to_owned(), "agenturm_v3_replay_manifest".to_owned()),
+            ("table".to_owned(), "agenturm_v3_replay_overflow".to_owned()),
+        ]
+    );
 }
 
 fn write_retired(
@@ -131,6 +158,20 @@ fn v2_d06_exact_old_identical_replay_is_zero_write_and_receipts_remain_authorita
     );
     record_retired_event_in(&transaction, SOURCE, "event-older", 2, event_digest)
         .expect("exact replay must be accepted");
+    assert_eq!(
+        transaction
+            .query_row(
+                "SELECT retired_revision_count FROM agenturm_v3_replay_manifest
+                 WHERE source_id = ?1",
+                [SOURCE],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("read manifest after exact replay"),
+        1,
+        "an exact replay must not increment the retired revision count"
+    );
+    validate_source_integrity_in(&transaction, SOURCE)
+        .expect("exact replay must leave source integrity valid");
     assert_eq!(
         transaction.total_changes(),
         before_replay,
@@ -353,6 +394,19 @@ fn v2_d06_crash_rolls_back_replay_index_and_checkpoint_together() {
             .expect("read post-crash event digest"),
         None
     );
+    assert!(
+        !transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM agenturm_v3_replay_manifest
+                 WHERE source_id = ?1)",
+                [SOURCE],
+                |row| row.get::<_, bool>(0),
+            )
+            .expect("check rolled-back manifest"),
+        "the manifest insert must roll back with the replay row"
+    );
+    validate_source_integrity_in(&transaction, SOURCE)
+        .expect("empty rolled-back source has no manifest or retired rows");
     assert_eq!(
         transaction
             .query_row(
@@ -373,11 +427,29 @@ fn v2_d06_oversized_revision_group_uses_bounded_exact_overflow() {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .expect("begin oversized event fixture");
+    record_retired_events_in(
+        &transaction,
+        &[
+            RetiredEvent {
+                source_id: SOURCE.to_owned(),
+                event_id: "event/a".to_owned(),
+                revision: 0,
+                event_digest: digest("event-a"),
+            },
+            RetiredEvent {
+                source_id: SOURCE.to_owned(),
+                event_id: "event/z".to_owned(),
+                revision: 0,
+                event_digest: digest("event-z"),
+            },
+        ],
+    )
+    .expect("seed frame surrounding the overflow identity");
     for revision in 0..=replay_index::MAX_BLOCK_RECORDS as u32 {
         record_retired_event_in(
             &transaction,
             SOURCE,
-            "event-with-many-revisions",
+            "event/m",
             revision,
             digest(&format!("revision-{revision}")),
         )
@@ -386,17 +458,19 @@ fn v2_d06_oversized_revision_group_uses_bounded_exact_overflow() {
     let overflow_count: i64 = transaction
         .query_row(
             "SELECT COUNT(*) FROM agenturm_v3_replay_overflow
-             WHERE source_id = ?1 AND event_id = 'event-with-many-revisions'",
+             WHERE source_id = ?1 AND event_id = 'event/m'",
             [SOURCE],
             |row| row.get(0),
         )
         .expect("count overflow rows");
     assert_eq!(overflow_count, (replay_index::MAX_BLOCK_RECORDS + 1) as i64);
     assert_eq!(
-        latest_retired_revision_in(&transaction, SOURCE, "event-with-many-revisions")
+        latest_retired_revision_in(&transaction, SOURCE, "event/m")
             .expect("read exact overflow head"),
         Some(replay_index::MAX_BLOCK_RECORDS as u32)
     );
+    validate_source_integrity_in(&transaction, SOURCE)
+        .expect("overflow identity inside a locator gap remains tier-disjoint");
     transaction
         .commit()
         .expect("commit oversized event fixture");
@@ -446,6 +520,19 @@ fn v2_d06_split_frames_keep_exact_locators_across_boundaries() {
         None,
         "a locator range must not act as probabilistic membership"
     );
+    assert_eq!(
+        transaction
+            .query_row(
+                "SELECT retired_revision_count FROM agenturm_v3_replay_manifest
+                 WHERE source_id = ?1",
+                [SOURCE],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("read batch-written manifest count"),
+        records.len() as i64
+    );
+    validate_source_integrity_in(&transaction, SOURCE)
+        .expect("fresh batch source integrity must validate");
     transaction.commit().expect("commit split-frame fixture");
 }
 
@@ -489,6 +576,12 @@ fn v2_d06_overlapping_schema_valid_block_ranges_fail_closed() {
             "replay block locator ranges overlap"
         ))
     ));
+    assert!(matches!(
+        validate_source_integrity_in(&transaction, SOURCE),
+        Err(ReplayIndexError::CorruptState(
+            "replay block locator ranges overlap"
+        ))
+    ));
     transaction
         .commit()
         .expect("close overlapping-range lookup");
@@ -521,6 +614,12 @@ fn v2_d06_event_split_between_overflow_and_block_fails_closed() {
     ));
     assert!(matches!(
         latest_retired_revision_in(&transaction, SOURCE, "event-split-tier"),
+        Err(ReplayIndexError::CorruptState(
+            "event revisions are split between replay storage tiers"
+        ))
+    ));
+    assert!(matches!(
+        validate_source_integrity_in(&transaction, SOURCE),
         Err(ReplayIndexError::CorruptState(
             "event revisions are split between replay storage tiers"
         ))
@@ -601,7 +700,169 @@ fn v2_d06_integrity_tampered_compressed_frame_fails_closed() {
         prior_event_digest_in(&transaction, SOURCE, "event-integrity", 0),
         Err(ReplayIndexError::CorruptState(_))
     ));
+    assert!(matches!(
+        validate_source_integrity_in(&transaction, SOURCE),
+        Err(ReplayIndexError::CorruptState(_))
+    ));
     transaction.commit().expect("close integrity read");
+}
+
+#[test]
+fn v2_d06_integrity_manifest_detects_deleted_whole_block_row() {
+    let mut connection = database();
+    write_retired(
+        &mut connection,
+        SOURCE,
+        "event-block-deleted",
+        0,
+        digest("event-block-deleted"),
+    )
+    .expect("write block record and manifest");
+    let deleted = connection
+        .execute(
+            "DELETE FROM agenturm_v3_replay_blocks
+             WHERE source_id = ?1 AND last_event_id = 'event-block-deleted'",
+            [SOURCE],
+        )
+        .expect("delete complete replay block");
+    assert_eq!(deleted, 1);
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin deleted-block integrity scan");
+    assert!(matches!(
+        validate_source_integrity_in(&transaction, SOURCE),
+        Err(ReplayIndexError::CorruptState(
+            "replay manifest revision count does not match stored records"
+        ))
+    ));
+    transaction.commit().expect("close deleted-block scan");
+}
+
+#[test]
+fn v2_d06_integrity_manifest_detects_deleted_overflow_row() {
+    let mut connection = database();
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin overflow integrity fixture");
+    for revision in 0..=replay_index::MAX_BLOCK_RECORDS as u32 {
+        record_retired_event_in(
+            &transaction,
+            SOURCE,
+            "event-overflow-deleted",
+            revision,
+            digest(&format!("overflow-deleted-{revision}")),
+        )
+        .expect("write overflow record and manifest");
+    }
+    transaction
+        .commit()
+        .expect("commit overflow integrity fixture");
+    let deleted = connection
+        .execute(
+            "DELETE FROM agenturm_v3_replay_overflow
+             WHERE source_id = ?1 AND event_id = 'event-overflow-deleted'
+               AND revision = 100",
+            [SOURCE],
+        )
+        .expect("delete one complete overflow row");
+    assert_eq!(deleted, 1);
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin deleted-overflow integrity scan");
+    assert!(matches!(
+        validate_source_integrity_in(&transaction, SOURCE),
+        Err(ReplayIndexError::CorruptState(
+            "replay manifest revision count does not match stored records"
+        ))
+    ));
+    transaction.commit().expect("close deleted-overflow scan");
+}
+
+#[test]
+fn v2_d06_integrity_manifest_rejects_moved_locator_range() {
+    let mut connection = database();
+    write_retired(
+        &mut connection,
+        SOURCE,
+        "event-locator",
+        0,
+        digest("event-locator"),
+    )
+    .expect("write canonical block");
+    connection
+        .execute(
+            "UPDATE agenturm_v3_replay_blocks
+             SET first_event_id = 'event-another'
+             WHERE source_id = ?1 AND last_event_id = 'event-locator'",
+            [SOURCE],
+        )
+        .expect("move locator without changing frame");
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin moved-locator integrity scan");
+    assert!(matches!(
+        validate_source_integrity_in(&transaction, SOURCE),
+        Err(ReplayIndexError::CorruptState(
+            "replay frame does not match its exact locator header"
+        ))
+    ));
+    transaction.commit().expect("close moved-locator scan");
+}
+
+#[test]
+fn v2_d06_integrity_manifest_detects_missing_and_mismatched_counts() {
+    let mut connection = database();
+    write_retired(
+        &mut connection,
+        SOURCE,
+        "event-manifest-count",
+        0,
+        digest("event-manifest-count"),
+    )
+    .expect("write record and manifest");
+
+    for (count, label) in [(0, "undercount"), (2, "overcount")] {
+        connection
+            .execute(
+                "UPDATE agenturm_v3_replay_manifest SET retired_revision_count = ?2
+                 WHERE source_id = ?1",
+                params![SOURCE, count],
+            )
+            .expect("tamper manifest count");
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .expect("begin count integrity scan");
+        assert!(
+            matches!(
+                validate_source_integrity_in(&transaction, SOURCE),
+                Err(ReplayIndexError::CorruptState(
+                    "replay manifest revision count does not match stored records"
+                ))
+            ),
+            "{label} must fail integrity validation"
+        );
+        transaction.commit().expect("close count integrity scan");
+    }
+
+    connection
+        .execute(
+            "DELETE FROM agenturm_v3_replay_manifest WHERE source_id = ?1",
+            [SOURCE],
+        )
+        .expect("remove source manifest");
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin missing-manifest scan");
+    assert!(matches!(
+        validate_source_integrity_in(&transaction, SOURCE),
+        Err(ReplayIndexError::CorruptState(
+            "replay records are missing their manifest"
+        ))
+    ));
+    transaction.commit().expect("close missing-manifest scan");
 }
 
 #[test]
@@ -626,7 +887,11 @@ fn v2_d06_growth_reports_exact_retired_and_mandatory_receipt_bytes() {
         );
         let compact_retired = dbstat_bytes(
             &compact,
-            &["agenturm_v3_replay_blocks", "agenturm_v3_replay_overflow"],
+            &[
+                "agenturm_v3_replay_blocks",
+                "agenturm_v3_replay_overflow",
+                "agenturm_v3_replay_manifest",
+            ],
         );
         let receipt_names = [
             "agenturm_ingest_receipts",
