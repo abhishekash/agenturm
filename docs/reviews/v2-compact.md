@@ -4,7 +4,7 @@
 qualification waiver.** The storage-reduction minimum was revised from 50% to
 **strictly more than 40%**, and the owner waived the broader C10 qualification
 campaign for iteration. The existing combined test-only diagnostic reports
-53.54% and 56.21% savings on Standard and Tool-heavy, with matching measured
+53.54% and 56.21% allocated-file savings on Standard and Tool-heavy, with
 matching C07/C08 reads, and a separate opt-in usage diagnostic with 19,924
 exact standard reports. The normal Standard C09 query remains partial at
 16,384 reports; the opt-in result does not change the default reader. These
