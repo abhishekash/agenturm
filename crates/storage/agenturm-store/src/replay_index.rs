@@ -673,6 +673,18 @@ pub(crate) fn prior_event_digest_in(
     ReplayIndex { connection: tx }.digest(source_id, event_id, revision)
 }
 
+/// Reads the exact retired-event digest from a connection already protected by
+/// the caller's read transaction.
+#[allow(dead_code)]
+pub(crate) fn prior_event_digest_on_connection(
+    connection: &Connection,
+    source_id: &str,
+    event_id: &str,
+    revision: u32,
+) -> Result<Option<[u8; 32]>, ReplayIndexError> {
+    ReplayIndex { connection }.digest(source_id, event_id, revision)
+}
+
 /// Records one exact retired-event digest inside the caller-owned transaction.
 ///
 /// Identical `(source,event,revision,digest)` retries are no-ops; a changed

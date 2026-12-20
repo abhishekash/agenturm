@@ -1607,26 +1607,32 @@ fn validate_retired_observation(
     connection: &rusqlite::Connection,
     locator: &ObservationLocator,
 ) -> Result<(), EvidenceLocatorError> {
-    let retired_digest: Option<Vec<u8>> = connection
+    let source_id: Option<String> = connection
         .query_row(
-            "SELECT retired.event_digest
-             FROM agenturm_v2_source_keys AS source
-             JOIN agenturm_retired_observations AS retired
-               ON retired.source_id = CAST(source.source_id AS TEXT) COLLATE BINARY
-             WHERE source.source_key = ?1
-               AND retired.event_id = ?2 COLLATE BINARY
-               AND retired.revision = ?3",
-            params![
-                locator.source_key,
-                locator.event_id,
-                i64::from(locator.revision)
-            ],
+            "SELECT CAST(source_id AS TEXT)
+             FROM agenturm_v2_source_keys
+             WHERE source_key = ?1",
+            [locator.source_key],
             |row| row.get(0),
         )
         .optional()?;
-    if retired_digest.as_deref() != Some(locator.event_digest.as_slice()) {
+    let Some(source_id) = source_id else {
         return Err(EvidenceLocatorError::CorruptState(
-            "retired locator differs from its retired observation digest",
+            "retired locator source is missing",
+        ));
+    };
+    let retired_digest = crate::replay_index::prior_event_digest_on_connection(
+        connection,
+        &source_id,
+        &locator.event_id,
+        locator.revision,
+    )
+    .map_err(|_| {
+        EvidenceLocatorError::CorruptState("retired locator replay-index entry is invalid")
+    })?;
+    if retired_digest != Some(locator.event_digest) {
+        return Err(EvidenceLocatorError::CorruptState(
+            "retired locator differs from its replay-index digest",
         ));
     }
     Ok(())
@@ -1997,13 +2003,6 @@ mod tests {
                        sequence INTEGER PRIMARY KEY NOT NULL CHECK(sequence > 0),
                        request_id TEXT NOT NULL
                    );
-                  CREATE TABLE agenturm_retired_observations (
-                      source_id TEXT NOT NULL,
-                      event_id TEXT NOT NULL,
-                      revision INTEGER NOT NULL,
-                      event_digest BLOB NOT NULL,
-                      PRIMARY KEY(source_id, event_id, revision)
-                   );
                   CREATE TABLE agenturm_v2_session_keys (
                       source_key INTEGER NOT NULL,
                       session_key INTEGER NOT NULL,
@@ -2044,6 +2043,9 @@ mod tests {
         connection
             .execute_batch(SCHEMA_FRAGMENT)
             .expect("install exact v4 locator schema");
+        connection
+            .execute_batch(crate::replay_index::SCHEMA_FRAGMENT)
+            .expect("install replay-index fixture schema");
         connection
     }
 
@@ -2289,14 +2291,14 @@ mod tests {
             )
             .expect("read logical-row manifest count");
         assert_eq!(count, 1, "state changes do not change logical row count");
-        transaction
-            .execute(
-                "INSERT INTO agenturm_retired_observations
-                     (source_id, event_id, revision, event_digest)
-                 VALUES ('source.a', 'event/one', 0, ?1)",
-                [[0x5a; 32].as_slice()],
-            )
-            .expect("record matching retired observation");
+        crate::replay_index::record_retired_event_in(
+            &transaction,
+            "source.a",
+            "event/one",
+            0,
+            [0x5a; 32],
+        )
+        .expect("record matching retired replay-index entry");
         validate_integrity(&transaction).expect("validate retired locator and manifest");
         transaction.commit().expect("commit locator state fixture");
     }
@@ -2658,14 +2660,14 @@ mod tests {
                 [lower_revision.event_digest.as_slice()],
             )
             .expect("insert retained observation for hot locator");
-        transaction
-            .execute(
-                "INSERT INTO agenturm_retired_observations
-                     (source_id, event_id, revision, event_digest)
-                 VALUES ('source.a', 'event/one', 2, ?1)",
-                [higher_revision.event_digest.as_slice()],
-            )
-            .expect("insert matching retired winner");
+        crate::replay_index::record_retired_event_in(
+            &transaction,
+            "source.a",
+            "event/one",
+            2,
+            higher_revision.event_digest,
+        )
+        .expect("record matching retired replay-index winner");
         assert_eq!(
             latest_locator_in(&transaction, 1, None, "event/one", 9, None, None)
                 .expect("no revision is eligible"),
@@ -2684,15 +2686,15 @@ mod tests {
         validate_integrity(&transaction).expect("validate both logical revisions");
         transaction
             .execute(
-                "UPDATE agenturm_retired_observations SET event_digest = ?1
-                 WHERE source_id = 'source.a' AND event_id = 'event/one' AND revision = 2",
-                [[0x33; 32].as_slice()],
+                "DELETE FROM agenturm_v3_replay_blocks
+                 WHERE source_id = 'source.a' AND last_event_id = 'event/one'",
+                [],
             )
-            .expect("tamper retired observation digest");
+            .expect("remove retired replay-index evidence");
         assert!(matches!(
             validate_integrity(&transaction),
             Err(EvidenceLocatorError::CorruptState(
-                "retired locator differs from its retired observation digest"
+                "retired locator differs from its replay-index digest"
             ))
         ));
         transaction.commit().expect("commit exact winner fixture");

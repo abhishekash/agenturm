@@ -3884,6 +3884,60 @@ fn compact_v3_work_summary_updates_validate_provenance_and_rollback_as_a_batch()
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn v2_d03_v4_retired_admission_uses_replay_index_integrity() {
+    let root = temp_directory();
+    let database = root.join("compact-v4-retired-integrity.sqlite");
+    let mut compact = CompactStore::create_fresh_v4(&database).expect("create fresh compact v4");
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_retention_state SET cutoff_unix_ns = 2 WHERE singleton = 1",
+            [],
+        )
+        .expect("set synthetic cutoff to retire timestamp-one records");
+    let batch = ObservationBatch::new_deterministic(
+        "fixture.v4-retired",
+        None,
+        "cursor-1",
+        vec![StoredObservation {
+            event_id: "retired-event".to_owned(),
+            revision: 3,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some("session-v4-retired".to_owned()),
+                worker_id: Some("worker-v4".to_owned()),
+                turn_id: Some("turn-v4".to_owned()),
+                operation_id: None,
+            },
+            observed_at_unix_ns: 1,
+            kind: ObservationKind::Activity {
+                category: "synthetic".to_owned(),
+            },
+        }],
+    )
+    .expect("build retired v4 observation");
+    compact
+        .admit_batch(&batch)
+        .expect("admit expired observation into replay index and locator ledger");
+    let state: String = compact
+        .connection
+        .query_row(
+            "SELECT state FROM agenturm_v4_observation_locators
+             WHERE event_id = 'retired-event' AND revision = 3",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read retired v4 locator state");
+    assert_eq!(state, "retired");
+    compact
+        .check_integrity()
+        .expect("retired locator matches its replay-index digest");
+    drop(compact);
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn compact_v3_retired_correction_hides_older_retained_observation() {
     let root = temp_directory();
     let database = root.join("compact-v3-retired-correction.sqlite");
