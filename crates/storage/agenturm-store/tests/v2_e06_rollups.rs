@@ -647,16 +647,6 @@ fn v2_e06_usage_moved_tombstone_rejects_stale_older_revision_replay() {
     tx.commit().unwrap();
 
     let tx = connection.unchecked_transaction().unwrap();
-    apply_usage_rollup_in(
-        &tx,
-        &UsageRollupUpdate {
-            scope: scope.clone(),
-            bucket: old_bucket.clone(),
-            history_sequence: 3,
-            record: original,
-        },
-    )
-    .unwrap();
     // Exact replay of the moved revision remains idempotent in the old bucket.
     apply_usage_rollup_in(
         &tx,
@@ -665,6 +655,18 @@ fn v2_e06_usage_moved_tombstone_rejects_stale_older_revision_replay() {
             bucket: old_bucket.clone(),
             history_sequence: 3,
             record: correction,
+        },
+    )
+    .unwrap();
+    // Keep the stale replay last so an old implementation cannot erase its
+    // resurrection with a later correction before the query below.
+    apply_usage_rollup_in(
+        &tx,
+        &UsageRollupUpdate {
+            scope: scope.clone(),
+            bucket: old_bucket.clone(),
+            history_sequence: 3,
+            record: original,
         },
     )
     .unwrap();
@@ -737,17 +739,19 @@ fn v2_e06_host_moved_tombstone_rejects_stale_older_revision_replay() {
             source_id: "host.fixture".into(),
             bucket: old_bucket.clone(),
             history_sequence: 3,
-            record: original,
+            record: correction.clone(),
         },
     )
     .unwrap();
+    // Keep the stale replay last so an old implementation cannot erase its
+    // resurrection with a later correction before the query below.
     apply_host_rollup_in(
         &tx,
         &HostRollupUpdate {
             source_id: "host.fixture".into(),
             bucket: old_bucket.clone(),
             history_sequence: 3,
-            record: correction.clone(),
+            record: original,
         },
     )
     .unwrap();
