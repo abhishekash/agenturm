@@ -60,7 +60,7 @@
 
 #![allow(dead_code)]
 
-use super::replay_index::{self, ReplayIndexError};
+use super::replay_index::{self, ReplayIndexError, RetiredEvent};
 use super::v2_identity::{self, IdentityError, SourceKey};
 use super::v2_kind::{self, KindCodeError};
 use super::v2_receipts::{
@@ -1804,6 +1804,7 @@ fn admit_compact_batch_in_with_policy(
     let mut inserted = 0usize;
     let mut deltas = BTreeMap::<String, SessionDelta>::new();
     let mut request_events = Vec::new();
+    let mut retired_events = Vec::new();
     for prepared_index in prepared_order {
         let prepared_observation = &prepared[prepared_index];
         if prepared_observation.duplicate {
@@ -1830,13 +1831,12 @@ fn admit_compact_batch_in_with_policy(
         }
         if !prepared_observation.retained {
             if features.replay_index {
-                replay_index::record_retired_event_in(
-                    transaction,
-                    &batch.source_id,
-                    &observation.event_id,
-                    observation.revision,
-                    *prepared_observation.event_digest.as_bytes(),
-                )?;
+                retired_events.push(RetiredEvent {
+                    source_id: batch.source_id.clone(),
+                    event_id: observation.event_id.clone(),
+                    revision: observation.revision,
+                    event_digest: *prepared_observation.event_digest.as_bytes(),
+                });
                 project_latest_retired_revision(
                     transaction,
                     &batch.source_id,
@@ -1912,6 +1912,10 @@ fn admit_compact_batch_in_with_policy(
             delta.timestamp = delta.timestamp.max(prepared_observation.timestamp);
         }
         inserted += 1;
+    }
+
+    if features.replay_index && !retired_events.is_empty() {
+        replay_index::record_retired_events_in(transaction, &retired_events)?;
     }
 
     if batch.observations.iter().any(needs_content_proof) {

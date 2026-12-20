@@ -8,6 +8,7 @@
 //! that the compact candidate does not yet support.
 
 use super::{CandidateError, InitializationStage, SyntheticCandidateFixture};
+use crate::replay_index;
 use crate::v2_indexes;
 use crate::v2_receipts::AdmissionOutcome;
 use crate::{
@@ -3595,6 +3596,104 @@ fn compact_v3_admission_uses_replay_manifest_atomically_for_retired_rows() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn compact_v3_admission_batches_multiple_retired_events_into_replay_index() {
+    let root = temp_directory();
+    let database = root.join("compact-v3-replay-batch.sqlite");
+    let mut compact = CompactStore::create_fresh_v3(&database).expect("create fresh compact v3");
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_retention_state SET cutoff_unix_ns = 2 WHERE singleton = 1",
+            [],
+        )
+        .expect("retire timestamp-one observations");
+    let make_batch = |expected: Option<&str>, next: &str| {
+        ObservationBatch::new_deterministic(
+            "fixture.v3-replay-batch",
+            expected.map(str::to_owned),
+            next,
+            ["retired-batch-a", "retired-batch-b"]
+                .into_iter()
+                .map(|event_id| StoredObservation {
+                    event_id: event_id.to_owned(),
+                    revision: 0,
+                    identity: ObservationIdentity {
+                        scope: StoredScope::Session,
+                        session_id: Some("session-v3-replay-batch".to_owned()),
+                        worker_id: None,
+                        turn_id: None,
+                        operation_id: None,
+                    },
+                    observed_at_unix_ns: 1,
+                    kind: ObservationKind::Activity {
+                        category: format!("content-{event_id}"),
+                    },
+                })
+                .collect(),
+        )
+        .expect("construct two-event retired batch")
+    };
+
+    compact
+        .admit_batch(&make_batch(None, "cursor-batch-1"))
+        .expect("admit multiple retired events through the production batch path");
+    let manifest_count: i64 = compact
+        .connection
+        .query_row(
+            "SELECT retired_revision_count FROM agenturm_v3_replay_manifest
+             WHERE source_id = 'fixture.v3-replay-batch'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read batch manifest count");
+    assert_eq!(manifest_count, 2);
+    let transaction = compact
+        .connection
+        .unchecked_transaction()
+        .expect("begin exact batch digest lookup");
+    for event_id in ["retired-batch-a", "retired-batch-b"] {
+        assert!(
+            replay_index::prior_event_digest_in(
+                &transaction,
+                "fixture.v3-replay-batch",
+                event_id,
+                0,
+            )
+            .expect("read exact admitted event digest")
+            .is_some(),
+            "batch admission persists an exact digest for {event_id}"
+        );
+    }
+    transaction
+        .commit()
+        .expect("close exact batch digest lookup");
+
+    compact
+        .admit_batch(&make_batch(Some("cursor-batch-1"), "cursor-batch-2"))
+        .expect("admit exact batch replay");
+    let manifest_after_replay: i64 = compact
+        .connection
+        .query_row(
+            "SELECT retired_revision_count FROM agenturm_v3_replay_manifest
+             WHERE source_id = 'fixture.v3-replay-batch'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read manifest after exact batch replay");
+    assert_eq!(
+        manifest_after_replay, 2,
+        "replay does not increment the manifest"
+    );
+    compact
+        .check_integrity()
+        .expect("batched admission preserves replay and projection integrity");
+
+    drop(compact);
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn compact_v3_retired_projection_replacement_is_atomic_and_revision_exact() {
     let root = temp_directory();
     let database = root.join("compact-v3-replay-projection-correction.sqlite");
@@ -3879,21 +3978,24 @@ fn compact_v3_retired_replay_projection_rolls_back_with_failed_admission() {
         "fixture.v3-rollback",
         Some("cursor-before".to_owned()),
         "cursor-after",
-        vec![StoredObservation {
-            event_id: "retired-event".to_owned(),
-            revision: 1,
-            identity: ObservationIdentity {
-                scope: StoredScope::Session,
-                session_id: Some("session-rollback".to_owned()),
-                worker_id: None,
-                turn_id: None,
-                operation_id: None,
-            },
-            observed_at_unix_ns: 1,
-            kind: ObservationKind::Activity {
-                category: "synthetic".to_owned(),
-            },
-        }],
+        ["retired-event-a", "retired-event-b"]
+            .into_iter()
+            .map(|event_id| StoredObservation {
+                event_id: event_id.to_owned(),
+                revision: 1,
+                identity: ObservationIdentity {
+                    scope: StoredScope::Session,
+                    session_id: Some("session-rollback".to_owned()),
+                    worker_id: None,
+                    turn_id: None,
+                    operation_id: None,
+                },
+                observed_at_unix_ns: 1,
+                kind: ObservationKind::Activity {
+                    category: format!("synthetic-{event_id}"),
+                },
+            })
+            .collect(),
     )
     .expect("construct synthetic retired event");
     assert!(compact.admit_batch(&batch).is_err());
