@@ -218,8 +218,12 @@ for these capabilities:
    source/session/worker/turn scope, with schema version, contributing history
    watermark, coverage and exact evidence references. Persisted summaries
    contain no prompt, command, private payload or provider-specific inference.
-   Corrections update all affected scopes atomically; reads cannot substitute a
-   current summary for a pinned historical snapshot.
+   The reducer persists only its typed input and is not a text-redaction
+   boundary: the orchestrator-owned producer/facade must construct neutral,
+   bounded metadata and must never pass raw prompt/command/private payload text
+   into free-form label fields. Corrections update all affected scopes
+   atomically; reads cannot substitute a current summary for a pinned
+   historical snapshot.
 4. **E06 — usage and host rollups:** bounded daily usage and hourly host
    aggregates. Bucket identity includes source/scope, timezone identity,
    local label and half-open UTC start/end bounds, so DST transitions are
