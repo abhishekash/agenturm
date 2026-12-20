@@ -295,25 +295,28 @@ struct PendingBlock {
     last_observed_at_unix_ns: u64,
 }
 
-/// Encodes and stores records within the caller's transaction, keeping every
-/// block within one exact `(source_id, session_id, access_domain)` owner group.
-/// The validated private-store facade owns transaction creation and commit.
-pub(crate) fn archive_evidence_records_in(
-    transaction: &Transaction<'_>,
-    records: &[EvidenceRecord],
-    archived_at_unix_ns: u64,
-) -> Result<EvidenceArchiveReport, EvidenceBlockError> {
-    archive_evidence_records_with_assignments_in(transaction, records, archived_at_unix_ns)
-        .map(|archived| archived.report)
+/// Fully validated and encoded archive data, prepared without a SQLite
+/// transaction. The exact original input indices are retained until insertion
+/// assigns block IDs, so callers can safely prepare outside writer ownership
+/// and then atomically insert blocks and update their locators.
+pub(crate) struct PreparedEvidenceArchive {
+    pending: Vec<PendingBlock>,
+    oversized: Vec<OversizedEvidenceRecord>,
+    archived_records: usize,
+    input_count: usize,
+    archived_at_unix_ns: i64,
 }
 
-/// Archives records and preserves each original input index through owner
-/// grouping, oversized-record filtering, encoding, and block insertion.
-pub(crate) fn archive_evidence_records_with_assignments_in(
-    transaction: &Transaction<'_>,
+/// Validates and encodes records without reading or writing SQLite.
+///
+/// Every block remains within one exact
+/// `(source_id, session_id, access_domain)` owner group. This operation is
+/// suitable for running between a bounded read selection and a later
+/// `BEGIN IMMEDIATE` transaction.
+pub(crate) fn prepare_evidence_records(
     records: &[EvidenceRecord],
     archived_at_unix_ns: u64,
-) -> Result<EvidenceArchiveWithAssignments, EvidenceBlockError> {
+) -> Result<PreparedEvidenceArchive, EvidenceBlockError> {
     if records.is_empty() {
         return Err(EvidenceBlockError::EmptyBatch);
     }
@@ -437,7 +440,24 @@ pub(crate) fn archive_evidence_records_with_assignments_in(
         }
     }
 
-    let mut assignments = Vec::with_capacity(archived_records);
+    Ok(PreparedEvidenceArchive {
+        pending,
+        oversized,
+        archived_records,
+        input_count: records.len(),
+        archived_at_unix_ns: archived_at,
+    })
+}
+
+/// Inserts a previously prepared archive in the caller's transaction and
+/// returns the exact block/slot assignment for each archived original input.
+/// This performs no compression or other encoding while holding the writer
+/// transaction.
+pub(crate) fn insert_prepared_evidence_records_in(
+    transaction: &Transaction<'_>,
+    prepared: PreparedEvidenceArchive,
+) -> Result<EvidenceArchiveWithAssignments, EvidenceBlockError> {
+    let mut assignments = Vec::with_capacity(prepared.archived_records);
     {
         let mut insert = transaction.prepare_cached(
             "INSERT INTO agenturm_evidence_blocks
@@ -447,7 +467,7 @@ pub(crate) fn archive_evidence_records_with_assignments_in(
                   archived_at_unix_ns, frame)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )?;
-        for block in &pending {
+        for block in &prepared.pending {
             insert.execute(params![
                 block.owner.source_id,
                 block.owner.session_id,
@@ -464,7 +484,7 @@ pub(crate) fn archive_evidence_records_with_assignments_in(
                     .map_err(|_| EvidenceBlockError::CorruptStoredBlock("length overflow"))?,
                 sqlite_time(block.first_observed_at_unix_ns)?,
                 sqlite_time(block.last_observed_at_unix_ns)?,
-                archived_at,
+                prepared.archived_at_unix_ns,
                 block.frame,
             ])?;
             let block_id = transaction.last_insert_rowid();
@@ -478,7 +498,11 @@ pub(crate) fn archive_evidence_records_with_assignments_in(
         }
     }
 
-    if assignments.len() != archived_records {
+    if assignments.len() != prepared.archived_records
+        || assignments
+            .iter()
+            .any(|assignment| assignment.input_index >= prepared.input_count)
+    {
         return Err(EvidenceBlockError::CorruptStoredBlock(
             "archive assignments do not match encoded record count",
         ));
@@ -486,12 +510,36 @@ pub(crate) fn archive_evidence_records_with_assignments_in(
 
     Ok(EvidenceArchiveWithAssignments {
         report: EvidenceArchiveReport {
-            stored_blocks: pending.len(),
-            archived_records,
-            oversized,
+            stored_blocks: prepared.pending.len(),
+            archived_records: prepared.archived_records,
+            oversized: prepared.oversized.clone(),
         },
         assignments,
     })
+}
+
+/// Encodes and stores records within the caller's transaction, preserving the
+/// existing API behavior and exact input assignments. New background callers
+/// should call [`prepare_evidence_records`] before opening their writer
+/// transaction, then [`insert_prepared_evidence_records_in`] inside it.
+pub(crate) fn archive_evidence_records_in(
+    transaction: &Transaction<'_>,
+    records: &[EvidenceRecord],
+    archived_at_unix_ns: u64,
+) -> Result<EvidenceArchiveReport, EvidenceBlockError> {
+    archive_evidence_records_with_assignments_in(transaction, records, archived_at_unix_ns)
+        .map(|archived| archived.report)
+}
+
+/// Archives records and preserves each original input index through owner
+/// grouping, oversized-record filtering, encoding, and block insertion.
+pub(crate) fn archive_evidence_records_with_assignments_in(
+    transaction: &Transaction<'_>,
+    records: &[EvidenceRecord],
+    archived_at_unix_ns: u64,
+) -> Result<EvidenceArchiveWithAssignments, EvidenceBlockError> {
+    let prepared = prepare_evidence_records(records, archived_at_unix_ns)?;
+    insert_prepared_evidence_records_in(transaction, prepared)
 }
 
 struct StoredHeader {
