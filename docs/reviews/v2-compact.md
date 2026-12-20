@@ -1,10 +1,18 @@
 # C10 compact-store qualification gate
 
-**Status: blocked; compact storage is not qualified.** Compact-specific A03/A04
-tests and an opt-in CI artifact producer are present, but no fresh
-candidate-bound artifact run or candidate size/million-row performance
-measurements are attached here. The gate is evidence tooling, not a compact
-store implementation or a benchmark runner.
+**Owner decision: accepted for iterative development under an explicit C10
+qualification waiver.** The storage-reduction minimum was revised from 50% to
+**strictly more than 40%**, and the owner waived the broader C10 qualification
+campaign for iteration. The existing combined test-only diagnostic reports
+53.54% and 56.21% savings on Standard and Tool-heavy, with matching measured
+matching C07/C08 reads, and a separate opt-in usage diagnostic with 19,924
+exact standard reports. The normal Standard C09 query remains partial at
+16,384 reports; the opt-in result does not change the default reader. These
+results are diagnostic evidence, not a technical qualification of an
+integrated production store; C10 is not technically qualified. The explicit
+fresh-store production activation is tracked separately;
+it has not yet been activated. The evidence gate below remains available for
+later full qualification.
 
 ## What the gate accepts
 
@@ -48,7 +56,7 @@ The bundle must establish:
   logical page accounting, not physical bytes added a second time. Missing
   sidecars, forged page counts, sparse-allocation mismatches, duplicate files,
   and unaccounted allocation fail.
-- At least **50% reduction in both raw and filesystem-allocated bytes** for
+- **Strictly more than 40% reduction in both raw and filesystem-allocated bytes** for
   `standard` and `tool-heavy` independently.
 - Candidate-scoped A03 parity and A04 fault results from the exact compact
   qualification module, not legacy `Store`/collector tests. A03 compares
@@ -63,7 +71,8 @@ The bundle must establish:
 - Explicit integration evidence for schema 36, migration, Store dispatch,
   admission, C08/C09 readers, maintenance and receipt helpers.
 
-The gate compares integer byte totals at the exact 0.50 boundary; it will not
+The gate compares integer byte totals and requires a reduction strictly greater
+than 40% (compact bytes strictly below 60% of reference); it will not
 accept missing metadata, unequal retention, or an omitted WAL/index/auxiliary/
 replay allocation as a storage win. Size ratios are computed from the
 independently scanned artifact files.

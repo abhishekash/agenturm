@@ -567,16 +567,19 @@ fn qualify_profile(
     let storage_comparison = compare_storage(&v1_storage, &compact_storage);
     let target_allocated_ceiling_bytes = v1_storage["allocated_bytes"]
         .as_u64()
-        .map(|baseline| baseline / 2);
+        .and_then(maximum_allocated_bytes_for_strict_40_percent_reduction);
     let target_allocated_headroom_bytes = target_allocated_ceiling_bytes
         .zip(compact_storage["allocated_bytes"].as_u64())
         .map(|(ceiling, candidate)| i128::from(ceiling) - i128::from(candidate));
-    let target_met = storage_comparison["allocated_savings_basis_points"]
-        .as_i64()
-        .is_some_and(|savings| savings >= 5_000);
+    let target_met = v1_storage["allocated_bytes"]
+        .as_u64()
+        .zip(compact_storage["allocated_bytes"].as_u64())
+        .is_some_and(|(baseline, candidate)| {
+            allocated_reduction_exceeds_40_percent(baseline, candidate)
+        });
     if !target_met {
         blockers.push(format!(
-            "50% allocated DB/WAL/SHM reduction target not met: {} basis points",
+            "allocated DB/WAL/SHM reduction must exceed 40%: {} basis points",
             storage_comparison["allocated_savings_basis_points"]
         ));
     }
@@ -664,7 +667,7 @@ fn qualify_profile(
                 "v1": v1_wal_frames,
                 "compact": compact_wal_frames,
             },
-            "target_allocated_reduction_percent": 50,
+            "target_allocated_reduction_percent": 40,
             "target_met": target_met,
             "target_allocated_ceiling_bytes": target_allocated_ceiling_bytes,
             "target_allocated_headroom_bytes": target_allocated_headroom_bytes,
@@ -1452,6 +1455,14 @@ fn savings_basis_points(baseline: u64, candidate: u64) -> Option<i64> {
         .then(|| (((baseline as i128 - candidate as i128) * 10_000) / baseline as i128) as i64)
 }
 
+fn allocated_reduction_exceeds_40_percent(baseline: u64, candidate: u64) -> bool {
+    baseline > 0 && u128::from(candidate) * 10_000 < u128::from(baseline) * 6_000
+}
+
+fn maximum_allocated_bytes_for_strict_40_percent_reduction(baseline: u64) -> Option<u64> {
+    (baseline > 0).then(|| ((u128::from(baseline) * 3 - 1) / 5) as u64)
+}
+
 struct ProducerProcess<'a> {
     child: &'a mut Child,
     stdin: ChildStdin,
@@ -1748,7 +1759,7 @@ fn value_sha256<T: serde::Serialize>(value: &T) -> String {
 fn write_report(output_root: &Path, profiles: &[Value]) {
     let report = json!({
         "schema": "agenturm-storage-v2-c10-disk-qualification/1",
-        "qualification": "full-fixture measurement only; each profile is qualified only if exact projection, paged parity, and the 50% allocated-storage target pass",
+        "qualification": "full-fixture measurement only; each profile is diagnostic-only; the current storage target is strictly over 40%, while parity, recovery, candidate integration and performance gates remain separate",
         "overall_status": if profiles.iter().all(|profile| profile["qualified"] == true) {
             "qualified"
         } else {
@@ -1802,6 +1813,26 @@ fn c10_disk_constructor_refuses_existing_database_and_sidecars() {
         b"preserve operator sidecar"
     );
     fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[test]
+fn c10_storage_reduction_target_uses_exact_integer_boundary() {
+    assert!(allocated_reduction_exceeds_40_percent(100, 59));
+    assert!(!allocated_reduction_exceeds_40_percent(100, 60));
+    assert!(allocated_reduction_exceeds_40_percent(10_001, 6_000));
+    assert!(!allocated_reduction_exceeds_40_percent(0, 0));
+    assert_eq!(
+        maximum_allocated_bytes_for_strict_40_percent_reduction(100),
+        Some(59)
+    );
+    assert_eq!(
+        maximum_allocated_bytes_for_strict_40_percent_reduction(101),
+        Some(60)
+    );
+    assert_eq!(
+        maximum_allocated_bytes_for_strict_40_percent_reduction(0),
+        None
+    );
 }
 
 #[test]

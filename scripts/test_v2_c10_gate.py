@@ -387,6 +387,15 @@ class CompactGateTests(unittest.TestCase):
             ci_verifier=self.verifier,
         )
 
+    def test_v2_c10_storage_threshold_is_strictly_over_40_percent(self):
+        qualifies = gate._exceeds_storage_reduction_target
+        self.assertTrue(qualifies(100, 59))
+        self.assertFalse(qualifies(100, 60))
+        self.assertFalse(qualifies(100, 61))
+        self.assertFalse(qualifies(0, 0))
+        self.assertFalse(qualifies(100, -1))
+        self.assertFalse(qualifies(True, 0))
+
     def test_v2_c10_synthetic_provenance_positive_control(self):
         report = self.evaluate(self.evidence)
         self.assertTrue(report["qualified"], report)
@@ -394,7 +403,7 @@ class CompactGateTests(unittest.TestCase):
         self.assertTrue(report["requirements"]["a04_candidate_fault"])
         for family in gate.REQUIRED_SIZE_FIXTURES:
             for measurement in report["size_reduction"][family].values():
-                self.assertLessEqual(measurement["ratio"], 0.5)
+                self.assertLess(measurement["ratio"], 0.6)
                 self.assertTrue(measurement["passed"])
 
     def test_v2_c10_file_and_logical_page_inventory_are_independent(self):
