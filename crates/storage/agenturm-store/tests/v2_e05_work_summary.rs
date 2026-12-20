@@ -5,8 +5,8 @@ mod work_summary;
 
 use agenturm_kernel::work_summary::{
     ActionResult, ActionSummary, CoverageState, EvidenceCoverage, FactRef, SourceSessionKey,
-    SourceSessionSummary, SummaryValue, TurnWorkerKey, WORK_SUMMARY_CONTRACT_VERSION,
-    WorkActionKind, WorkSummary, WorkSummaryScope,
+    SourceSessionSummary, SummaryValue, TaskOrigin, TurnWorkerKey, WORK_SUMMARY_CONTRACT_VERSION,
+    WorkActionKind, WorkSummary, WorkSummaryScope, WorkTask,
 };
 use agenturm_kernel::{ExtensionId, ReadSnapshot};
 use rusqlite::{Connection, TransactionBehavior};
@@ -143,7 +143,7 @@ fn read(
 }
 
 #[test]
-fn e05_schema_fragment_is_module_local_and_has_the_expected_inventory() {
+fn v2_e05_schema_fragment_is_module_local_and_has_the_expected_inventory() {
     let connection = open_schema();
     assert_eq!(SCHEMA_OBJECTS.len(), 2);
     assert_eq!(
@@ -176,8 +176,42 @@ fn e05_schema_fragment_is_module_local_and_has_the_expected_inventory() {
 }
 
 #[test]
-fn e05_summary_is_typed_scoped_and_contains_no_private_payload_fields() {
+fn v2_e05_summary_is_typed_scoped_and_contains_no_private_payload_fields() {
     let mut connection = open_schema();
+    let mut rejected = summary(
+        "harness.synthetic-e05",
+        "same-session",
+        Some("worker-a"),
+        Some("turn-a"),
+        Some(ReadSnapshot::from(7)),
+        7,
+        "private command sentinel",
+    );
+    rejected.task = SummaryValue::Known(WorkTask {
+        title: Some("private prompt sentinel".to_owned()),
+        origin: TaskOrigin::OperatorTask,
+        reference: None,
+        completed: None,
+        archived: None,
+    });
+    rejected.evidence_refs[0].source_id = source("harness.other-e05");
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin rejected private-text test");
+    assert!(matches!(
+        apply_summary_update_in(&tx, &WorkSummaryUpdate::Upsert(rejected)),
+        Err(WorkSummaryError::ScopeMismatch)
+    ));
+    drop(tx);
+    assert_eq!(
+        connection
+            .query_row("SELECT COUNT(*) FROM agenturm_work_summaries", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("rejected private-text input was not persisted"),
+        0
+    );
+
     let stored = summary(
         "harness.synthetic-e05",
         "same-session",
@@ -219,7 +253,7 @@ fn e05_summary_is_typed_scoped_and_contains_no_private_payload_fields() {
 }
 
 #[test]
-fn e05_replay_is_idempotent_and_same_watermark_conflict_fails_closed() {
+fn v2_e05_replay_is_idempotent_and_same_watermark_conflict_fails_closed() {
     let mut connection = open_schema();
     let original = summary(
         "harness.synthetic-e05",
@@ -268,7 +302,61 @@ fn e05_replay_is_idempotent_and_same_watermark_conflict_fails_closed() {
 }
 
 #[test]
-fn e05_corrected_scope_updates_share_one_facade_transaction() {
+fn v2_e05_same_session_workerless_and_delegated_scopes_are_separate() {
+    let mut connection = open_schema();
+    let workerless = summary(
+        "harness.synthetic-e05",
+        "same-session",
+        None,
+        None,
+        Some(ReadSnapshot::from(7)),
+        7,
+        "Workerless action",
+    );
+    let delegated = summary(
+        "harness.synthetic-e05",
+        "same-session",
+        Some("worker-a"),
+        Some("turn-a"),
+        Some(ReadSnapshot::from(7)),
+        7,
+        "Delegated worker action",
+    );
+    write(
+        &mut connection,
+        &[
+            WorkSummaryUpdate::Upsert(workerless.clone()),
+            WorkSummaryUpdate::Upsert(delegated.clone()),
+        ],
+    );
+
+    assert_eq!(
+        read(
+            &mut connection,
+            &query("harness.synthetic-e05", "same-session", None, None),
+            ReadSnapshot::from(7),
+        )
+        .summaries,
+        [workerless]
+    );
+    assert_eq!(
+        read(
+            &mut connection,
+            &query(
+                "harness.synthetic-e05",
+                "same-session",
+                Some("worker-a"),
+                Some("turn-a"),
+            ),
+            ReadSnapshot::from(7),
+        )
+        .summaries,
+        [delegated]
+    );
+}
+
+#[test]
+fn v2_e05_corrected_scope_updates_share_one_facade_transaction() {
     let mut connection = open_schema();
     let old_a = summary(
         "harness.synthetic-e05",
@@ -343,7 +431,7 @@ fn e05_corrected_scope_updates_share_one_facade_transaction() {
 }
 
 #[test]
-fn e05_failed_correction_leaves_all_scopes_unchanged_when_facade_rolls_back() {
+fn v2_e05_failed_correction_leaves_all_scopes_unchanged_when_facade_rolls_back() {
     let mut connection = open_schema();
     let old_a = summary(
         "harness.synthetic-e05",
@@ -420,7 +508,7 @@ fn e05_failed_correction_leaves_all_scopes_unchanged_when_facade_rolls_back() {
 }
 
 #[test]
-fn e05_pinned_query_never_substitutes_current_or_newer_summary() {
+fn v2_e05_pinned_query_never_substitutes_current_or_newer_summary() {
     let mut connection = open_schema();
     let current = summary(
         "harness.synthetic-e05",
@@ -458,7 +546,7 @@ fn e05_pinned_query_never_substitutes_current_or_newer_summary() {
 }
 
 #[test]
-fn e05_current_scope_removal_keeps_watermark_tombstone_against_replay() {
+fn v2_e05_current_scope_removal_keeps_watermark_tombstone_against_replay() {
     let mut connection = open_schema();
     let old = summary(
         "harness.synthetic-e05",
@@ -500,7 +588,7 @@ fn e05_current_scope_removal_keeps_watermark_tombstone_against_replay() {
 }
 
 #[test]
-fn e05_scope_is_exact_and_stored_payload_integrity_is_checked() {
+fn v2_e05_scope_is_exact_and_stored_payload_integrity_is_checked() {
     let mut connection = open_schema();
     let mut wrong_scope = summary(
         "harness.synthetic-e05",
