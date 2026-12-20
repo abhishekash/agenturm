@@ -1,10 +1,12 @@
 use super::*;
-use crate::CommitOutcome;
 use crate::TelemetryPayload;
+use crate::{CommitOutcome, CompactStore};
 use agenturm_kernel::telemetry_summary::{OtlpActivityLog, OtlpErrorLog};
 use agenturm_kernel::{TraceSpan, TraceStatus};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::PathBuf;
 
 const SOURCE: &str = "otlp.compact-test";
 const TARGET: &str = "harness.codex.selected";
@@ -18,6 +20,46 @@ fn connection() -> Connection {
     create_schema(&connection).expect("create compact admission schema");
     validate_schema(&connection).expect("validate compact admission schema");
     connection
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct CompactFileFixture {
+    root: PathBuf,
+    database: PathBuf,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl CompactFileFixture {
+    fn new() -> Self {
+        use std::io::ErrorKind;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        loop {
+            let root = std::env::temp_dir().join(format!(
+                "agenturm-compact-telemetry-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            match std::fs::create_dir(&root) {
+                Ok(()) => {
+                    return Self {
+                        database: root.join("history.sqlite"),
+                        root,
+                    };
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create compact telemetry test directory: {error}"),
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for CompactFileFixture {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.root).expect("remove compact telemetry test directory");
+    }
 }
 
 fn telemetry_binding(target: Option<&str>) -> TelemetryBinding {
@@ -594,6 +636,23 @@ fn compact_retention_purge_drops_text_but_preserves_digest_on_replay() {
             [],
         )
         .unwrap();
+    assert_eq!(
+        admit_compact_collection_batch(&mut connection, &first, telemetry, false).unwrap(),
+        CommitOutcome::Replay
+    );
+    let (digest_after_exact_replay, json_after_exact_replay): (Vec<u8>, Option<String>) =
+        connection
+            .query_row(
+                "SELECT payload_digest, payload_json FROM agenturm_telemetry_payloads
+                 WHERE event_id = ?1",
+                [&event_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+    assert_eq!(digest_after_exact_replay, digest_before_expiry);
+    assert_eq!(json_after_exact_replay, None);
+    assert_eq!(receipt_counts(&connection), counts);
+
     let retry = make_batch(
         Some("cursor-expired"),
         "cursor-expired-old-export",
@@ -654,28 +713,166 @@ fn compact_retention_purge_drops_text_but_preserves_digest_on_replay() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn compact_store_wrapper_fails_closed_for_unleased_telemetry_storage() {
-    let mut store = Store::open(":memory:").expect("open unleased synthetic Store");
+fn compact_store_file_handle_admits_span_log_and_push_exports() {
+    let fixture = CompactFileFixture::new();
+    let mut store =
+        CompactStore::create_fresh(&fixture.database).expect("create file-backed CompactStore");
+    let supported = CompactStore::supported_capabilities();
+    assert!(supported.contains(&crate::CompactCapability::TelemetryAdmission));
+    assert!(supported.contains(&crate::CompactCapability::PushExport));
+    assert!(!supported.contains(&crate::CompactCapability::TelemetryPayloads));
+
+    let binding = telemetry_binding(Some(TARGET));
+    let observation = span(SPAN_ID, 10, Some(TARGET));
+    let event_id = observation.event_id.clone();
+    let span_batch = make_batch(None, "cursor-compact-span", vec![observation.clone()]);
+    let span_record = payload(&event_id, SPAN_TEXT, None);
+    assert_eq!(
+        store
+            .commit_telemetry_batch(&span_batch, &binding, std::slice::from_ref(&span_record),)
+            .unwrap(),
+        CommitOutcome::Committed { inserted: 1 }
+    );
+
+    let log_event = format!("otlp-error-log:{}", "c".repeat(64));
+    let error = StoredObservation {
+        event_id: log_event.clone(),
+        revision: 0,
+        identity: super::ObservationIdentity {
+            scope: StoredScope::Session,
+            session_id: Some("session-file-log".to_owned()),
+            worker_id: None,
+            turn_id: None,
+            operation_id: None,
+        },
+        observed_at_unix_ns: 20,
+        kind: ObservationKind::OtlpErrorLog(OtlpErrorLog {
+            severity_number: 17,
+            source_time_unix_ns: Some(20),
+            observed_time_unix_ns: None,
+            trace_id: None,
+            span_id: None,
+            target_source_id: Some(TARGET.to_owned()),
+        }),
+    };
+    let activity = StoredObservation {
+        event_id: format!("otlp-log:{}", "d".repeat(64)),
+        revision: 0,
+        identity: super::ObservationIdentity {
+            scope: StoredScope::Session,
+            session_id: Some("session-file-log".to_owned()),
+            worker_id: None,
+            turn_id: None,
+            operation_id: None,
+        },
+        observed_at_unix_ns: 21,
+        kind: ObservationKind::OtlpActivityLog(OtlpActivityLog {
+            reported_error: true,
+            target_source_id: Some(TARGET.to_owned()),
+            usage: None,
+            cost: None,
+        }),
+    };
+    let log_batch = make_batch(
+        Some("cursor-compact-span"),
+        "cursor-compact-log",
+        vec![error, activity],
+    );
+    let log_binding = TelemetryLogTextBinding::from(&binding);
+    let log_record = payload(&log_event, LOG_TEXT, None);
+    assert_eq!(
+        store
+            .commit_telemetry_log_batch(
+                &log_batch,
+                &log_binding,
+                std::slice::from_ref(&log_record),
+            )
+            .unwrap(),
+        CommitOutcome::Committed { inserted: 2 }
+    );
+
+    let push_observation = span("fedcba0987654321", 30, None);
+    let push_batch = make_batch(
+        Some("cursor-compact-log"),
+        "cursor-compact-push",
+        vec![push_observation],
+    );
+    assert_eq!(
+        store.commit_push_export(&push_batch).unwrap(),
+        CommitOutcome::Committed { inserted: 1 }
+    );
+    let cursor_after_push = store.source_cursor(SOURCE).unwrap();
+    assert_eq!(cursor_after_push.as_deref(), Some("cursor-compact-push"));
+    assert_eq!(
+        store.commit_push_export(&push_batch).unwrap(),
+        CommitOutcome::Replay
+    );
+
+    let older_push = make_batch(
+        Some("cursor-compact-push"),
+        "cursor-compact-log",
+        vec![observation],
+    );
+    assert_eq!(
+        store.commit_push_export(&older_push).unwrap(),
+        CommitOutcome::Replay
+    );
+    assert_eq!(store.source_cursor(SOURCE).unwrap(), cursor_after_push);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn compact_store_file_handle_fails_closed_when_database_mode_is_not_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = CompactFileFixture::new();
+    let mut store =
+        CompactStore::create_fresh(&fixture.database).expect("create file-backed CompactStore");
+    let mut permissions = std::fs::metadata(&fixture.database)
+        .expect("stat compact database")
+        .permissions();
+    permissions.set_mode(0o640);
+    std::fs::set_permissions(&fixture.database, permissions).expect("weaken test DB mode");
+
     let observation = span(SPAN_ID, 50, None);
     let event_id = observation.event_id.clone();
-    let batch = make_batch(None, "cursor-unleased", vec![observation]);
+    let batch = make_batch(None, "cursor-private-fail", vec![observation]);
     let binding = telemetry_binding(None);
     let record = payload(&event_id, SPAN_TEXT, None);
-
     assert!(matches!(
-        store.admit_compact_collection(
-            &batch,
-            Some(CompactTelemetryAdmission::Spans(
-                &binding,
-                std::slice::from_ref(&record)
-            )),
-            false,
-        ),
+        store.commit_telemetry_batch(&batch, &binding, std::slice::from_ref(&record)),
         Err(crate::StoreError::Invalid(
-            "telemetry text requires a private leased history"
+            "telemetry payloads require a private leased compact history"
         ))
     ));
+    assert_eq!(store.source_cursor(SOURCE).unwrap(), None);
+
+    let mut database_permissions = std::fs::metadata(&fixture.database)
+        .expect("stat compact database again")
+        .permissions();
+    database_permissions.set_mode(0o600);
+    std::fs::set_permissions(&fixture.database, database_permissions)
+        .expect("restore compact database mode");
+    let lease = agenturm_storage_lease::WriterLease::acquire(&fixture.database)
+        .expect("reopen the active compact writer lease");
+    let lock_path = lease.lock_path().to_path_buf();
+    let mut lock_permissions = std::fs::metadata(&lock_path)
+        .expect("stat compact writer lock")
+        .permissions();
+    lock_permissions.set_mode(0o640);
+    std::fs::set_permissions(&lock_path, lock_permissions).expect("weaken test lock mode");
+    assert!(matches!(
+        store.commit_telemetry_batch(&batch, &binding, std::slice::from_ref(&record)),
+        Err(crate::StoreError::CompactStore(_))
+    ));
+    assert_eq!(store.source_cursor(SOURCE).unwrap(), None);
+    let mut lock_permissions = std::fs::metadata(&lock_path)
+        .expect("stat compact writer lock after rejection")
+        .permissions();
+    lock_permissions.set_mode(0o600);
+    std::fs::set_permissions(&lock_path, lock_permissions).expect("restore compact lock mode");
 }
 
 #[test]

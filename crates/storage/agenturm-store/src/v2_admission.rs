@@ -47,7 +47,7 @@
 //! # Candidate limitations
 //!
 //! Compact span/log payload admission and push-export duplicate cursor
-//! semantics are available only through the crate-private Store wrapper, which
+//! semantics are available only through the typed CompactStore wrapper, which
 //! enforces the writer-lease and private-storage checks. Production activation
 //! remains separate. Compact payload disclosure remains unported here: callers
 //! must not read `agenturm_telemetry_payloads` without the existing
@@ -67,7 +67,7 @@ use super::v2_receipts::{
 };
 use super::{
     MAX_OTLP_BATCH_SPANS, MAX_TELEMETRY_PAYLOAD_BATCH_BYTES, MAX_TELEMETRY_PAYLOAD_TEXT_BYTES,
-    ObservationBatch, ObservationIdentity, ObservationKind, Store, StoreError, StoredObservation,
+    ObservationBatch, ObservationIdentity, ObservationKind, StoreError, StoredObservation,
     StoredScope, TelemetryBinding, TelemetryLogText, TelemetryLogTextBinding,
     TelemetryPayloadRecord, bounded_text_preview,
 };
@@ -1555,6 +1555,8 @@ fn admit_compact_batch_in_with_policy(
     }
     let existing_source_key =
         v2_identity::lookup_source(transaction, &batch.source_id).map_err(map_identity)?;
+    let retention = read_retention_state(transaction)?;
+    purge_expired_compact_telemetry_text(transaction, retention.cutoff_unix_ns)?;
     if let Some(existing) = v2_receipts::receipt_for_request(transaction, &batch.request_id)? {
         if existing.source_id == batch.source_id && existing.batch_digest == digest {
             let sequence =
@@ -1584,8 +1586,6 @@ fn admit_compact_batch_in_with_policy(
     if current_cursor != batch.expected_cursor {
         return Err(AdmissionError::StaleCursor);
     }
-    let retention = read_retention_state(transaction)?;
-    purge_expired_compact_telemetry_text(transaction, retention.cutoff_unix_ns)?;
     let admitted_at = batch_admission_time();
     let mut prepared = Vec::with_capacity(batch.observations.len());
     for observation in &batch.observations {
@@ -2008,13 +2008,13 @@ fn admit_compact_batch_with_order(
         .into_admission()
 }
 
-/// Compact collection implementation for the authenticated Store wrapper.
+/// Compact collection primitive for the typed `CompactStore` wrapper.
 ///
-/// This raw-connection helper remains private to this module. Any text
-/// disclosure must separately stay inside the current content-grant,
-/// history-identity, and compact-snapshot fence. This function performs no V1
-/// writes or fallback.
-fn admit_compact_collection_batch(
+/// The caller must enforce `CompactStore`'s writer lease, and private storage
+/// boundary when `telemetry` is present. Any text disclosure must separately
+/// stay inside the current content-grant, history-identity, and compact-snapshot
+/// fence. This function performs no V1 writes or fallback.
+pub(crate) fn admit_compact_collection_batch(
     connection: &mut Connection,
     batch: &ObservationBatch,
     telemetry: Option<CompactTelemetryAdmission<'_>>,
@@ -2028,47 +2028,6 @@ fn admit_compact_collection_batch(
         ObservationWriteOrder::Batch,
     )
     .map(CompactCommitOutcome::into_commit)
-}
-
-impl Store {
-    /// Admits compact collection evidence only after the Store's writer lease
-    /// has been checked. Telemetry payloads additionally require the existing
-    /// owner-only 0600 leased-history boundary; no raw-connection route is
-    /// exposed to sibling production modules.
-    pub(crate) fn admit_compact_collection(
-        &mut self,
-        batch: &ObservationBatch,
-        telemetry: Option<CompactTelemetryAdmission<'_>>,
-        push_export: bool,
-    ) -> Result<crate::CommitOutcome, StoreError> {
-        self.verify_write_admission()?;
-        if telemetry.is_some() {
-            self.verify_telemetry_storage()?;
-        }
-        admit_compact_collection_batch(&mut self.connection, batch, telemetry, push_export)
-            .map_err(map_collection_error)
-    }
-}
-
-fn map_collection_error(error: AdmissionError) -> StoreError {
-    match error {
-        AdmissionError::Invalid(message) => StoreError::Invalid(message),
-        AdmissionError::RequestConflict => StoreError::RequestConflict,
-        AdmissionError::StaleCursor => StoreError::StaleCursor,
-        AdmissionError::EventConflict { event_id } => StoreError::EventConflict { event_id },
-        AdmissionError::CorruptState(message) => StoreError::Invalid(message),
-        AdmissionError::InjectedFailure => StoreError::InjectedFailure,
-        AdmissionError::ExpiredHistorySnapshot {
-            minimum_snapshot_id,
-        } => StoreError::ExpiredHistorySnapshot {
-            minimum_snapshot_id,
-        },
-        AdmissionError::SnapshotReplaced => StoreError::SnapshotReplaced,
-        AdmissionError::Sqlite(error) => StoreError::Sqlite(error),
-        AdmissionError::Serialization(error) => StoreError::Serialization(error),
-        AdmissionError::Receipt(_) => StoreError::Invalid("compact receipt admission failed"),
-        AdmissionError::Kind(_) => StoreError::Invalid("compact observation kind is invalid"),
-    }
 }
 
 fn admit_compact_collection_with_order(

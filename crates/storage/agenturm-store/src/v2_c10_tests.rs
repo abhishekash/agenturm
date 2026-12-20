@@ -29,6 +29,8 @@ fn c10_supported_candidate_surface_is_explicit_and_narrow() {
             CandidateCapability::WorkerHistory,
             CandidateCapability::SessionRoster,
             CandidateCapability::UsageProjection,
+            CandidateCapability::TelemetryAdmission,
+            CandidateCapability::PushExport,
         ]
     );
 }

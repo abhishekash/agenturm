@@ -9,8 +9,9 @@
 //! later opens are explicit and validate the exact compact format without
 //! initializing or migrating the file.
 //! The public compact surface is limited to C05 batch admission, C07 paged
-//! observation reads, C08 session/roster reads, C09 usage reads, and source /
-//! history identity inspection. It is not a full replacement for `Store`.
+//! observation reads, C08 session/roster reads, C09 usage reads, C10 telemetry
+//! and push-export admission, and source/history identity inspection. It is not
+//! a full replacement for `Store`.
 //!
 //! The compact file uses SQLite `user_version` 36 and a distinct format marker.
 //! It does not relabel or convert a schema-35 database, switch the legacy
@@ -27,7 +28,10 @@ use crate::v2_indexes;
 use crate::v2_projections;
 use crate::v2_receipts::AdmissionOutcome;
 use crate::v2_roster;
-use crate::{ObservationBatch, Result, SessionPage, SessionQuery, StoreError};
+use crate::{
+    CommitOutcome, ObservationBatch, Result, SessionPage, SessionQuery, StoreError,
+    TelemetryBinding, TelemetryLogTextBinding, TelemetryPayloadRecord,
+};
 use agenturm_kernel::retained_history::{UsageHistoryPage, UsageHistoryQuery};
 use agenturm_kernel::{ExtensionId, ObservationPage, ObservationQuery};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -112,6 +116,8 @@ pub const SUPPORTED_COMPACT_CAPABILITIES: &[CompactCapability] = &[
     CompactCapability::WorkerHistory,
     CompactCapability::SessionRoster,
     CompactCapability::UsageProjection,
+    CompactCapability::TelemetryAdmission,
+    CompactCapability::PushExport,
 ];
 
 #[cfg(test)]
@@ -511,6 +517,55 @@ impl CompactStore {
         v2_admission::admit_compact_batch(&mut self.connection, batch).map_err(map_admission_error)
     }
 
+    /// Commits private input/output text bound to exact compact span
+    /// observations. This requires the compact file and its sibling lease to
+    /// retain the owner-only private-storage boundary.
+    pub fn commit_telemetry_batch(
+        &mut self,
+        batch: &ObservationBatch,
+        binding: &TelemetryBinding,
+        payloads: &[TelemetryPayloadRecord],
+    ) -> Result<CommitOutcome> {
+        self.verify_private_telemetry_storage()?;
+        v2_admission::admit_compact_collection_batch(
+            &mut self.connection,
+            batch,
+            Some(v2_admission::CompactTelemetryAdmission::Spans(
+                binding, payloads,
+            )),
+            false,
+        )
+        .map_err(map_admission_error)
+    }
+
+    /// Commits scalar text bound to exact compact OTLP error-log observations.
+    /// Activity logs are never admitted as private text.
+    pub fn commit_telemetry_log_batch(
+        &mut self,
+        batch: &ObservationBatch,
+        binding: &TelemetryLogTextBinding,
+        records: &[TelemetryPayloadRecord],
+    ) -> Result<CommitOutcome> {
+        self.verify_private_telemetry_storage()?;
+        v2_admission::admit_compact_collection_batch(
+            &mut self.connection,
+            batch,
+            Some(v2_admission::CompactTelemetryAdmission::Logs(
+                binding, records,
+            )),
+            false,
+        )
+        .map_err(map_admission_error)
+    }
+
+    /// Commits one push export. Re-exporting events already admitted leaves the
+    /// latest source cursor, receipt set, and history sequence unchanged.
+    pub fn commit_push_export(&mut self, batch: &ObservationBatch) -> Result<CommitOutcome> {
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        v2_admission::admit_compact_collection_batch(&mut self.connection, batch, None, true)
+            .map_err(map_admission_error)
+    }
+
     /// Replaces the default session index with the C10-only hybrid diagnostic.
     ///
     /// This changes only the private synthetic fixture and deliberately makes
@@ -661,6 +716,42 @@ impl CompactStore {
                 .map_err(|error| CandidateError::WriterLease(error.to_string()))?;
         }
         Ok(())
+    }
+
+    fn verify_private_telemetry_storage(&self) -> Result<()> {
+        const REQUIRED: &str = "telemetry payloads require a private leased compact history";
+        self.verify_write_admission().map_err(map_candidate_error)?;
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let lease = self
+                .writer_lease
+                .as_ref()
+                .ok_or(StoreError::Invalid(REQUIRED))?;
+            lease.verify_admission().map_err(StoreError::WriterLease)?;
+            let database =
+                fs::symlink_metadata(lease.database_path()).map_err(StoreError::WriterLease)?;
+            let lock = fs::symlink_metadata(lease.lock_path()).map_err(StoreError::WriterLease)?;
+            if !database.is_file()
+                || !lock.is_file()
+                || database.mode() & 0o7777 != 0o600
+                || lock.mode() & 0o7777 != 0o600
+                || database.nlink() != 1
+                || lock.nlink() != 1
+                || database.uid() != lock.uid()
+            {
+                return Err(StoreError::Invalid(REQUIRED));
+            }
+            lease.verify_admission().map_err(StoreError::WriterLease)?;
+            Ok(())
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Err(StoreError::Invalid(REQUIRED))
+        }
     }
 
     /// Returns the same SQLite connection used by the typed admission and

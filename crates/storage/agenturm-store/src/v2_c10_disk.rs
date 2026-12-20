@@ -2015,6 +2015,8 @@ fn compact_store_public_entrypoint_is_explicit_and_never_uses_legacy_dispatch() 
             CompactCapability::WorkerHistory,
             CompactCapability::SessionRoster,
             CompactCapability::UsageProjection,
+            CompactCapability::TelemetryAdmission,
+            CompactCapability::PushExport,
         ]
     );
     for capability in [
@@ -2024,18 +2026,18 @@ fn compact_store_public_entrypoint_is_explicit_and_never_uses_legacy_dispatch() 
         CompactCapability::WorkerHistory,
         CompactCapability::SessionRoster,
         CompactCapability::UsageProjection,
+        CompactCapability::TelemetryAdmission,
+        CompactCapability::PushExport,
     ] {
         compact
             .require_capability(capability)
             .expect("supported compact API capability");
     }
     for (capability, label) in [
-        (CompactCapability::TelemetryAdmission, "telemetry admission"),
         (
             CompactCapability::TelemetryPayloads,
             "telemetry payload bindings",
         ),
-        (CompactCapability::PushExport, "push export admission"),
         (CompactCapability::ContentGrants, "content grants"),
         (
             CompactCapability::Attention,
