@@ -9,6 +9,7 @@ use evidence_blocks::{
     EvidenceArchiveReport, EvidenceBlockError, EvidenceOwner, EvidenceRecord, MAX_LOOKUP_BLOCKS,
     SCHEMA_FRAGMENT, archive_evidence_records, evidence_size_accounting, read_evidence_blocks,
 };
+use evidence_codec::MAX_RECORD_BYTES;
 use rusqlite::Connection;
 
 fn database() -> Connection {
@@ -307,5 +308,95 @@ fn v2_d02_size_accounting_uses_actual_stored_blob_lengths() {
     assert_eq!(
         blocks[0].stored_frame_bytes,
         evidence_codec::HEADER_BYTES + blocks[0].compressed_len
+    );
+}
+
+#[test]
+fn v2_d02_mixed_oversized_records_stay_on_hot_path_and_are_reported() {
+    let mut connection = database();
+    let scoped_owner = owner(
+        "synthetic.oversized-mixed",
+        Some("session-oversized"),
+        "private",
+    );
+    let oversized = vec![b'x'; MAX_RECORD_BYTES + 1];
+    let inputs = [
+        record(&scoped_owner, 10, b"archive before oversized"),
+        record(&scoped_owner, 20, &oversized),
+        record(&scoped_owner, 30, b"archive after oversized"),
+    ];
+
+    let report = archive(&mut connection, &inputs);
+    assert_eq!(report.stored_blocks, 1);
+    assert_eq!(report.archived_records, 2);
+    assert_eq!(report.oversized.len(), 1);
+    assert_eq!(report.oversized[0].input_index, 1);
+    assert_eq!(report.oversized[0].owner, scoped_owner);
+    assert_eq!(report.oversized[0].bytes, MAX_RECORD_BYTES + 1);
+
+    let blocks =
+        read_evidence_blocks(&mut connection, &scoped_owner, 8).expect("read eligible records");
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(
+        blocks[0].records,
+        vec![
+            b"archive before oversized".to_vec(),
+            b"archive after oversized".to_vec()
+        ],
+        "oversized input remains outside the archived block"
+    );
+    let accounting =
+        evidence_size_accounting(&connection, &scoped_owner).expect("account eligible records");
+    assert_eq!(accounting.block_count, 1);
+    assert_eq!(accounting.record_count, 2);
+    assert_eq!(
+        accounting.uncompressed_bytes,
+        (b"archive before oversized".len()
+            + b"archive after oversized".len()
+            + 2 * evidence_codec::RECORD_LEN_BYTES) as u64
+    );
+    assert_eq!(
+        accounting.actual_stored_bytes,
+        blocks[0].stored_frame_bytes as u64
+    );
+}
+
+#[test]
+fn v2_d02_all_oversized_records_are_reported_without_storage() {
+    let mut connection = database();
+    let scoped_owner = owner("synthetic.oversized-only", None, "private");
+    let oversized = vec![b'y'; MAX_RECORD_BYTES + 1];
+    let inputs = [
+        record(&scoped_owner, 10, &oversized),
+        record(&scoped_owner, 20, &oversized),
+        record(&scoped_owner, 30, &oversized),
+    ];
+
+    let report = archive(&mut connection, &inputs);
+    assert_eq!(report.stored_blocks, 0);
+    assert_eq!(report.archived_records, 0);
+    assert_eq!(
+        report
+            .oversized
+            .iter()
+            .map(|record| record.input_index)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert!(
+        report
+            .oversized
+            .iter()
+            .all(|record| record.owner == scoped_owner && record.bytes == MAX_RECORD_BYTES + 1)
+    );
+
+    assert!(
+        read_evidence_blocks(&mut connection, &scoped_owner, 8)
+            .expect("read empty archived scope")
+            .is_empty()
+    );
+    assert_eq!(
+        evidence_size_accounting(&connection, &scoped_owner).expect("account empty scope"),
+        Default::default()
     );
 }

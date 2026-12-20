@@ -228,7 +228,12 @@ pub(crate) struct EvidenceSizeAccounting {
 struct PendingBlock {
     owner: EvidenceOwner,
     frame: Vec<u8>,
-    decoded: DecodedBlock,
+    frame_version: u8,
+    codec_id: u8,
+    checksum: [u8; 32],
+    record_count: usize,
+    uncompressed_len: usize,
+    compressed_len: usize,
     first_observed_at_unix_ns: u64,
     last_observed_at_unix_ns: u64,
 }
@@ -334,7 +339,15 @@ pub(crate) fn archive_evidence_records(
             pending.push(PendingBlock {
                 owner: owner.clone(),
                 frame,
-                decoded,
+                // Retain decoded record payloads only while checking this block.
+                // Pending blocks keep the encoded frame and compact metadata for
+                // atomic insertion, bounding decoded memory to one codec block.
+                frame_version: decoded.frame_version,
+                codec_id: decoded.codec_id,
+                checksum: decoded.checksum,
+                record_count: decoded.record_count,
+                uncompressed_len: decoded.uncompressed_len,
+                compressed_len: decoded.compressed_len,
                 first_observed_at_unix_ns,
                 last_observed_at_unix_ns,
             });
@@ -362,14 +375,14 @@ pub(crate) fn archive_evidence_records(
                 block.owner.source_id,
                 block.owner.session_id,
                 block.owner.access_domain,
-                i64::from(block.decoded.frame_version),
-                i64::from(block.decoded.codec_id),
-                block.decoded.checksum.as_slice(),
-                i64::try_from(block.decoded.record_count)
+                i64::from(block.frame_version),
+                i64::from(block.codec_id),
+                block.checksum.as_slice(),
+                i64::try_from(block.record_count)
                     .map_err(|_| EvidenceBlockError::CorruptStoredBlock("record count overflow"))?,
-                i64::try_from(block.decoded.uncompressed_len)
+                i64::try_from(block.uncompressed_len)
                     .map_err(|_| EvidenceBlockError::CorruptStoredBlock("length overflow"))?,
-                i64::try_from(block.decoded.compressed_len)
+                i64::try_from(block.compressed_len)
                     .map_err(|_| EvidenceBlockError::CorruptStoredBlock("length overflow"))?,
                 sqlite_time(block.first_observed_at_unix_ns)?,
                 sqlite_time(block.last_observed_at_unix_ns)?,
