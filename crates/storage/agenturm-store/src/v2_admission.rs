@@ -60,6 +60,7 @@
 
 #![allow(dead_code)]
 
+use super::evidence_locator::{self, EvidenceLocatorError, LocatorState, ObservationLocator};
 use super::replay_index::{self, ReplayIndexError, RetiredEvent};
 use super::v2_identity::{self, IdentityError, SourceKey};
 use super::v2_kind::{self, KindCodeError};
@@ -318,12 +319,40 @@ pub(crate) enum AdmissionError {
     Sqlite(rusqlite::Error),
     Serialization(serde_json::Error),
     ReplayIndex(ReplayIndexError),
+    Locator(EvidenceLocatorError),
 }
 
 #[derive(Clone, Copy)]
 struct CompactAdmissionFeatures {
     telemetry_payload_table: bool,
     replay_index: bool,
+    locator_ledger: bool,
+}
+
+fn record_admitted_locator_in(
+    transaction: &Transaction<'_>,
+    source_key: SourceKey,
+    observation: &StoredObservation,
+    sequence: HistorySequence,
+    event_digest: [u8; 32],
+    state: LocatorState,
+) -> Result<(), AdmissionError> {
+    let locator = ObservationLocator {
+        source_key: source_key.sql_value(),
+        session_id: observation.identity.session_id.clone(),
+        event_id: observation.event_id.clone(),
+        revision: observation.revision,
+        history_sequence: u64::try_from(sequence.get())
+            .map_err(|_| AdmissionError::CorruptState("history sequence is negative"))?,
+        event_digest,
+        operation_id: observation.identity.operation_id.clone(),
+        observed_at_unix_ns: observation.observed_at_unix_ns,
+        worker_id: observation.identity.worker_id.clone(),
+        turn_id: observation.identity.turn_id.clone(),
+        state,
+    };
+    evidence_locator::insert_locator_in(transaction, &locator)?;
+    Ok(())
 }
 
 impl Display for AdmissionError {
@@ -355,6 +384,7 @@ impl Display for AdmissionError {
             Self::Sqlite(error) => Display::fmt(error, formatter),
             Self::Serialization(error) => Display::fmt(error, formatter),
             Self::ReplayIndex(error) => Display::fmt(error, formatter),
+            Self::Locator(error) => Display::fmt(error, formatter),
         }
     }
 }
@@ -367,6 +397,7 @@ impl std::error::Error for AdmissionError {
             Self::Sqlite(error) => Some(error),
             Self::Serialization(error) => Some(error),
             Self::ReplayIndex(error) => Some(error),
+            Self::Locator(error) => Some(error),
             _ => None,
         }
     }
@@ -412,6 +443,12 @@ impl From<ReplayIndexError> for AdmissionError {
             ReplayIndexError::EventConflict { event_id } => Self::EventConflict { event_id },
             other => Self::ReplayIndex(other),
         }
+    }
+}
+
+impl From<EvidenceLocatorError> for AdmissionError {
+    fn from(error: EvidenceLocatorError) -> Self {
+        Self::Locator(error)
     }
 }
 
@@ -1572,6 +1609,7 @@ fn admit_compact_batch_in_with_order_and_format(
         CompactAdmissionFeatures {
             telemetry_payload_table: has_telemetry_payload_table,
             replay_index: false,
+            locator_ledger: false,
         },
     )?
     .into_admission()
@@ -1830,6 +1868,22 @@ fn admit_compact_batch_in_with_policy(
             )?;
         }
         if !prepared_observation.retained {
+            if features.locator_ledger {
+                if source_key.is_none() {
+                    source_key = Some(
+                        v2_identity::intern_source(transaction, &batch.source_id)
+                            .map_err(map_identity)?,
+                    );
+                }
+                record_admitted_locator_in(
+                    transaction,
+                    source_key.expect("v4 retired locator source was interned"),
+                    observation,
+                    sequence,
+                    *prepared_observation.event_digest.as_bytes(),
+                    LocatorState::Retired,
+                )?;
+            }
             if features.replay_index {
                 retired_events.push(RetiredEvent {
                     source_id: batch.source_id.clone(),
@@ -1883,6 +1937,16 @@ fn admit_compact_batch_in_with_policy(
             StoredScope::Source => "source",
             StoredScope::Session => "session",
         };
+        if features.locator_ledger {
+            record_admitted_locator_in(
+                transaction,
+                source_key,
+                observation,
+                sequence,
+                *prepared_observation.event_digest.as_bytes(),
+                LocatorState::Hot,
+            )?;
+        }
         transaction.execute(
             "INSERT INTO agenturm_observations
                 (source_key, event_id, revision, history_sequence, event_digest,
@@ -2135,6 +2199,7 @@ pub(crate) fn admit_compact_batch_for_format(
     batch: &ObservationBatch,
     has_telemetry_payload_table: bool,
     use_replay_index: bool,
+    use_locator_ledger: bool,
 ) -> Result<AdmissionOutcome, AdmissionError> {
     admit_compact_collection_with_format(
         connection,
@@ -2145,6 +2210,7 @@ pub(crate) fn admit_compact_batch_for_format(
         CompactAdmissionFeatures {
             telemetry_payload_table: has_telemetry_payload_table,
             replay_index: use_replay_index,
+            locator_ledger: use_locator_ledger,
         },
     )
     .and_then(CompactCommitOutcome::into_admission)
@@ -2190,6 +2256,7 @@ pub(crate) fn admit_compact_collection_batch(
         push_export,
         true,
         false,
+        false,
     )
 }
 
@@ -2200,6 +2267,7 @@ pub(crate) fn admit_compact_collection_batch_for_format(
     push_export: bool,
     has_telemetry_payload_table: bool,
     use_replay_index: bool,
+    use_locator_ledger: bool,
 ) -> Result<crate::CommitOutcome, AdmissionError> {
     admit_compact_collection_with_format(
         connection,
@@ -2210,6 +2278,7 @@ pub(crate) fn admit_compact_collection_batch_for_format(
         CompactAdmissionFeatures {
             telemetry_payload_table: has_telemetry_payload_table,
             replay_index: use_replay_index,
+            locator_ledger: use_locator_ledger,
         },
     )
     .map(CompactCommitOutcome::into_commit)
@@ -2231,6 +2300,7 @@ fn admit_compact_collection_with_order(
         CompactAdmissionFeatures {
             telemetry_payload_table: true,
             replay_index: false,
+            locator_ledger: false,
         },
     )
 }

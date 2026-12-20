@@ -2888,6 +2888,476 @@ fn temp_directory() -> PathBuf {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn v2_d03_fresh_v4_admission_archive_exact_read_and_integrity() {
+    let root = temp_directory();
+    let database = root.join("explicit-compact-v4.sqlite");
+    let expected_capabilities = [
+        CompactCapability::BatchAdmission,
+        CompactCapability::ObservationHistory,
+        CompactCapability::TurnHistory,
+        CompactCapability::WorkerHistory,
+        CompactCapability::SessionRoster,
+        CompactCapability::UsageProjection,
+        CompactCapability::TelemetryAdmission,
+        CompactCapability::PushExport,
+        CompactCapability::EvidenceBlocks,
+        CompactCapability::ExactEvidenceLocators,
+    ];
+    let expected_locator_objects = [
+        "agenturm_v4_observation_locators",
+        "agenturm_v4_observation_locators_by_sequence",
+        "agenturm_v4_locator_manifest",
+    ];
+
+    let mut compact = CompactStore::create_fresh_v4(&database)
+        .expect("explicitly create fresh compact format v4");
+    assert_eq!(compact.format_contract_version, 4);
+    assert_eq!(compact.available_capabilities(), &expected_capabilities);
+    compact
+        .require_capability(CompactCapability::ExactEvidenceLocators)
+        .expect("format v4 admits the D03 exact-evidence-locator capability");
+    let make_observation = |revision, observed_at_unix_ns| StoredObservation {
+        event_id: "fixture.event".to_owned(),
+        revision,
+        identity: ObservationIdentity {
+            scope: StoredScope::Session,
+            session_id: Some("fixture.session".to_owned()),
+            worker_id: Some("fixture.worker".to_owned()),
+            turn_id: Some("fixture.turn".to_owned()),
+            operation_id: Some("fixture.operation".to_owned()),
+        },
+        observed_at_unix_ns,
+        kind: ObservationKind::Activity {
+            category: "fixture".to_owned(),
+        },
+    };
+    let first = ObservationBatch::new_deterministic(
+        "fixture.d03",
+        None,
+        "cursor-1",
+        vec![make_observation(1, 10)],
+    )
+    .expect("build first admitted v4 event");
+    let first_sequence = match compact.admit_batch(&first).expect("admit first v4 event") {
+        AdmissionOutcome::Committed { sequence, .. } => sequence.get() as u64,
+        AdmissionOutcome::Replay { .. } => panic!("fresh fixture must admit new event"),
+    };
+    let correction = ObservationBatch::new_deterministic(
+        "fixture.d03",
+        Some("cursor-1".to_owned()),
+        "cursor-2",
+        vec![make_observation(2, 20)],
+    )
+    .expect("build v4 correction");
+    let correction_sequence = match compact
+        .admit_batch(&correction)
+        .expect("admit v4 correction")
+    {
+        AdmissionOutcome::Committed { sequence, .. } => sequence.get() as u64,
+        AdmissionOutcome::Replay { .. } => panic!("fresh correction must be admitted"),
+    };
+    let source_key = crate::v2_identity::lookup_source(&compact.connection, "fixture.d03")
+        .expect("resolve fixture source")
+        .expect("source key was admitted")
+        .sql_value();
+    let transaction = compact
+        .connection
+        .unchecked_transaction()
+        .expect("begin pinned exact revision reads");
+    let prior = crate::evidence_locator::latest_locator_in(
+        &transaction,
+        source_key,
+        Some("fixture.session"),
+        "fixture.event",
+        first_sequence,
+        Some("fixture.worker"),
+        Some("fixture.turn"),
+    )
+    .expect("resolve prior receipt watermark")
+    .expect("revision one is visible at first receipt");
+    let current = crate::evidence_locator::latest_locator_in(
+        &transaction,
+        source_key,
+        Some("fixture.session"),
+        "fixture.event",
+        correction_sequence,
+        Some("fixture.worker"),
+        Some("fixture.turn"),
+    )
+    .expect("resolve correction receipt watermark")
+    .expect("revision two is visible at correction receipt");
+    assert_eq!(prior.revision, 1);
+    assert_eq!(current.revision, 2);
+    transaction
+        .commit()
+        .expect("finish pinned exact revision reads");
+    let scope = crate::ContentGrantScope::new(
+        ExtensionId::parse("fixture.d03").expect("valid synthetic source"),
+        crate::ContentKind::CodexUserText,
+        [0x35; 32],
+    );
+    let grant = compact
+        .grant_evidence_content(&scope)
+        .expect("grant exact v4 source content");
+    let mut access_domain = String::new();
+    for byte in grant.binding_fingerprint() {
+        access_domain.push_str(&format!("{byte:02x}"));
+    }
+    let owner = EvidenceOwner::new(
+        "fixture.d03",
+        Some("fixture.session".to_owned()),
+        access_domain,
+    )
+    .expect("construct exact v4 evidence owner");
+    let duplicate_archive = compact.archive_v4_evidence_records(
+        &scope,
+        &grant,
+        &[
+            super::EvidenceArchiveInputV4 {
+                owner: owner.clone(),
+                locator: current.clone(),
+                payload: b"first duplicate evidence".to_vec(),
+            },
+            super::EvidenceArchiveInputV4 {
+                owner: owner.clone(),
+                locator: current.clone(),
+                payload: b"second duplicate evidence".to_vec(),
+            },
+        ],
+        29,
+    );
+    assert!(
+        duplicate_archive.is_err(),
+        "a repeated locator cannot acquire two block slots"
+    );
+    let blocks_after_rollback: i64 = compact
+        .connection
+        .query_row("SELECT COUNT(*) FROM agenturm_evidence_blocks", [], |row| {
+            row.get(0)
+        })
+        .expect("count blocks after rejected duplicate archive");
+    let hot_after_rollback: String = compact
+        .connection
+        .query_row(
+            "SELECT state FROM agenturm_v4_observation_locators
+             WHERE event_id = 'fixture.event' AND revision = 2",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read locator state after rejected duplicate archive");
+    assert_eq!(blocks_after_rollback, 0);
+    assert_eq!(hot_after_rollback, "hot");
+    let archived = compact
+        .archive_v4_evidence_records(
+            &scope,
+            &grant,
+            &[super::EvidenceArchiveInputV4 {
+                owner: owner.clone(),
+                locator: current,
+                payload: b"exact v4 evidence payload".to_vec(),
+            }],
+            30,
+        )
+        .expect("archive v4 payload and update its exact locator");
+    assert_eq!(archived.archived_records, 1);
+    let authorized_sessions = ["fixture.session".to_owned()].into_iter().collect();
+    let exact_block: (i64, Vec<u8>) = compact
+        .connection
+        .query_row(
+            "SELECT block_id, frame FROM agenturm_evidence_blocks",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read exact fixture block frame");
+    let corrupt_frame: Vec<u8> = vec![0; exact_block.1.len()];
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_evidence_blocks SET frame = ?1 WHERE block_id = ?2",
+            rusqlite::params![corrupt_frame, exact_block.0],
+        )
+        .expect("corrupt the frame to prove scope checks run first");
+    let denied = compact.read_archived_evidence_revision_v4(
+        &scope,
+        &grant,
+        &owner,
+        &authorized_sessions,
+        "fixture.event",
+        Some("different.worker"),
+        Some("fixture.turn"),
+        None,
+    );
+    assert!(
+        matches!(denied, Err(StoreError::CompactStore(message)) if message.contains("scope")),
+        "wrong worker is rejected before the deliberately corrupt frame is decoded"
+    );
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_evidence_blocks SET frame = ?1 WHERE block_id = ?2",
+            rusqlite::params![exact_block.1, exact_block.0],
+        )
+        .expect("restore the exact frame after pre-decode authorization check");
+    let read = compact
+        .read_archived_evidence_revision_v4(
+            &scope,
+            &grant,
+            &owner,
+            &authorized_sessions,
+            "fixture.event",
+            Some("fixture.worker"),
+            Some("fixture.turn"),
+            None,
+        )
+        .expect("read exact archived v4 revision");
+    match read {
+        super::ExactEvidenceReadV4::Archived(envelope) => {
+            assert_eq!(envelope.revision, 2);
+            assert_eq!(envelope.payload, b"exact v4 evidence payload");
+        }
+        super::ExactEvidenceReadV4::Unavailable | super::ExactEvidenceReadV4::Stale => {
+            panic!("latest admitted revision should resolve to archived evidence")
+        }
+    }
+    compact
+        .check_integrity()
+        .expect("archived v4 passes schema, structural and logical integrity");
+
+    let inventory =
+        super::schema_object_inventory(&compact.connection).expect("read exact v4 inventory");
+    assert_eq!(
+        inventory,
+        super::expected_schema_object_inventory_for_format(4)
+            .expect("format-v4 reference inventory")
+    );
+    for object in expected_locator_objects {
+        assert!(
+            inventory.keys().any(|(_, name)| name == object),
+            "format v4 contains exact D03 object {object}"
+        );
+    }
+
+    let checkpoint: (i64, i64, i64) = compact
+        .connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .expect("checkpoint the v4 fixture before reopening");
+    assert_eq!(checkpoint.0, 0, "the v4 fixture checkpoint must complete");
+    drop(compact);
+
+    let reopened = CompactStore::open_existing(&database).expect("reopen exact v4 file");
+    assert_eq!(reopened.format_contract_version, 4);
+    assert_eq!(reopened.available_capabilities(), &expected_capabilities);
+    reopened
+        .require_capability(CompactCapability::ExactEvidenceLocators)
+        .expect("reopened format v4 retains the D03 capability");
+    assert_eq!(
+        super::schema_object_inventory(&reopened.connection).expect("reopened v4 inventory"),
+        super::expected_schema_object_inventory_for_format(4)
+            .expect("format-v4 reference inventory")
+    );
+    reopened
+        .check_integrity()
+        .expect("reopened v4 keeps logical integrity validation");
+    drop(reopened);
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn compact_store_v1_v2_v3_inventories_stay_unchanged_and_reject_v4_objects() {
+    let root = temp_directory();
+    let locator_objects = [
+        "agenturm_v4_observation_locators",
+        "agenturm_v4_observation_locators_by_sequence",
+        "agenturm_v4_locator_manifest",
+    ];
+    let v1_capabilities = [
+        CompactCapability::BatchAdmission,
+        CompactCapability::ObservationHistory,
+        CompactCapability::TurnHistory,
+        CompactCapability::WorkerHistory,
+        CompactCapability::SessionRoster,
+        CompactCapability::UsageProjection,
+    ];
+    let v2_capabilities = [
+        CompactCapability::BatchAdmission,
+        CompactCapability::ObservationHistory,
+        CompactCapability::TurnHistory,
+        CompactCapability::WorkerHistory,
+        CompactCapability::SessionRoster,
+        CompactCapability::UsageProjection,
+        CompactCapability::TelemetryAdmission,
+        CompactCapability::PushExport,
+    ];
+    let v3_capabilities = [
+        CompactCapability::BatchAdmission,
+        CompactCapability::ObservationHistory,
+        CompactCapability::TurnHistory,
+        CompactCapability::WorkerHistory,
+        CompactCapability::SessionRoster,
+        CompactCapability::UsageProjection,
+        CompactCapability::TelemetryAdmission,
+        CompactCapability::PushExport,
+        CompactCapability::EvidenceBlocks,
+    ];
+
+    let v1_path = root.join("compat-v1.sqlite");
+    let v1 = CompactStore::create_fresh(&v1_path).expect("create v1 compatibility fixture");
+    v1.connection
+        .execute_batch(
+            "DROP TABLE agenturm_telemetry_payloads;
+             UPDATE agenturm_store_meta
+             SET value = '1'
+             WHERE key = 'storage_format_version';",
+        )
+        .expect("restore the exact format-v1 inventory");
+    let v1_inventory = super::schema_object_inventory(&v1.connection).expect("v1 inventory");
+    assert_eq!(
+        v1_inventory,
+        super::expected_schema_object_inventory_for_format(1).expect("v1 reference inventory")
+    );
+    for object in locator_objects {
+        assert!(
+            !v1_inventory.keys().any(|(_, name)| name == object),
+            "format v1 does not contain format-v4 object {object}"
+        );
+    }
+    drop(v1);
+    let v1 = CompactStore::open_existing(&v1_path).expect("reopen unchanged format v1");
+    assert_eq!(v1.format_contract_version, 1);
+    assert_eq!(v1.available_capabilities(), &v1_capabilities);
+    assert!(matches!(
+        v1.require_capability(CompactCapability::ExactEvidenceLocators),
+        Err(StoreError::UnsupportedCompactCapability(_))
+    ));
+    drop(v1);
+
+    let v2_path = root.join("compat-v2.sqlite");
+    let v2 = CompactStore::create_fresh(&v2_path).expect("create existing format-v2 fixture");
+    assert_eq!(v2.format_contract_version, 2);
+    assert_eq!(v2.available_capabilities(), &v2_capabilities);
+    let v2_inventory = super::schema_object_inventory(&v2.connection).expect("v2 inventory");
+    assert_eq!(
+        v2_inventory,
+        super::expected_schema_object_inventory_for_format(2).expect("v2 reference inventory")
+    );
+    for object in locator_objects {
+        assert!(
+            !v2_inventory.keys().any(|(_, name)| name == object),
+            "format v2 does not contain format-v4 object {object}"
+        );
+    }
+    assert!(matches!(
+        v2.require_capability(CompactCapability::ExactEvidenceLocators),
+        Err(StoreError::UnsupportedCompactCapability(_))
+    ));
+    drop(v2);
+
+    let v3_path = root.join("compat-v3.sqlite");
+    let v3 = CompactStore::create_fresh_v3(&v3_path).expect("create existing format-v3 fixture");
+    assert_eq!(v3.format_contract_version, 3);
+    assert_eq!(v3.available_capabilities(), &v3_capabilities);
+    let v3_inventory = super::schema_object_inventory(&v3.connection).expect("v3 inventory");
+    assert_eq!(
+        v3_inventory,
+        super::expected_schema_object_inventory_for_format(3).expect("v3 reference inventory")
+    );
+    assert!(matches!(
+        v3.require_capability(CompactCapability::ExactEvidenceLocators),
+        Err(StoreError::UnsupportedCompactCapability(_))
+    ));
+    for object in locator_objects {
+        assert!(
+            !v3_inventory.keys().any(|(_, name)| name == object),
+            "format v3 does not contain format-v4 object {object}"
+        );
+    }
+
+    // Copy the exact definitions installed by the v4 constructor into this v3
+    // fixture. Its existing format marker must not silently accept the wider
+    // inventory, and opening it must remain read-only on failure.
+    let v4_path = root.join("compat-v4-source.sqlite");
+    let v4 = CompactStore::create_fresh_v4(&v4_path).expect("create source format-v4 fixture");
+    for object in [
+        "agenturm_v4_observation_locators",
+        "agenturm_v4_locator_manifest",
+        "agenturm_v4_observation_locators_by_sequence",
+    ] {
+        let definition: String = v4
+            .connection
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name = ?1",
+                [object],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|error| panic!("read exact v4 schema object {object}: {error}"));
+        v3.connection
+            .execute_batch(&definition)
+            .unwrap_or_else(|error| panic!("install exact v4 schema object {object}: {error}"));
+    }
+    let checkpoint: (i64, i64, i64) = v4
+        .connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .expect("checkpoint v4 source before v3 create attempt");
+    assert_eq!(checkpoint.0, 0, "the v4 source checkpoint must complete");
+    let checkpoint: (i64, i64, i64) = v3
+        .connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .expect("checkpoint v3 fixture with injected v4 objects");
+    assert_eq!(checkpoint.0, 0, "the v3 fixture checkpoint must complete");
+    drop(v3);
+    drop(v4);
+
+    let v3_before_rejected_open = fs::read(&v3_path).expect("read v3 bytes before rejected open");
+    assert!(
+        CompactStore::create_fresh_v3(&v3_path).is_err(),
+        "the fresh-only v3 constructor refuses a file carrying exact v4 objects"
+    );
+    assert_eq!(
+        fs::read(&v3_path).expect("read v3 bytes after fresh-only refusal"),
+        v3_before_rejected_open,
+        "the fresh-only v3 constructor does not modify the file"
+    );
+    assert!(
+        CompactStore::open_existing(&v3_path).is_err(),
+        "format v3 rejects the exact format-v4 object inventory"
+    );
+    assert_eq!(
+        fs::read(&v3_path).expect("read v3 bytes after rejected open"),
+        v3_before_rejected_open,
+        "rejecting D03 objects does not modify the v3 file"
+    );
+
+    let v4_before_v3_create = fs::read(&v4_path).expect("read v4 bytes before v3 create attempt");
+    assert!(
+        CompactStore::create_fresh_v3(&v4_path).is_err(),
+        "the fresh-only v3 constructor refuses an existing v4 file"
+    );
+    assert_eq!(
+        fs::read(&v4_path).expect("read v4 bytes after v3 create attempt"),
+        v4_before_v3_create,
+        "the v3 constructor does not modify the existing v4 file"
+    );
+    let reopened_v4 =
+        CompactStore::open_existing(&v4_path).expect("v4 remains openable after v3 refusal");
+    assert_eq!(reopened_v4.format_contract_version, 4);
+    assert_eq!(
+        reopened_v4.available_capabilities().last(),
+        Some(&CompactCapability::ExactEvidenceLocators)
+    );
+    drop(reopened_v4);
+
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn compact_store_fresh_v3_has_exact_inventory_and_logical_integrity_path() {
     let root = temp_directory();
     let database = root.join("explicit-compact-v3.sqlite");
