@@ -410,6 +410,15 @@ pub(crate) fn compact_one_batch_with_hook(
             return Err(HistoryCompactionError::StaleCandidate);
         }
     }
+    // Selection and encoding intentionally happen before BEGIN IMMEDIATE. The
+    // process-crash test checkpoints for those completed stages are deferred
+    // until the write transaction is open, so every precommit crash probe
+    // exercises SQLite recovery from an in-flight transaction.
+    #[cfg(test)]
+    {
+        test_faults::pause_if_requested(Phase::Selection, &transaction);
+        test_faults::pause_if_requested(Phase::Encoding, &transaction);
+    }
 
     let archived = evidence_blocks::insert_prepared_evidence_records_in(&transaction, prepared)?;
     if archived.assignments.is_empty() {
@@ -424,7 +433,10 @@ pub(crate) fn compact_one_batch_with_hook(
     }
     hook(Phase::BlockInsert);
     #[cfg(test)]
-    maybe_fault(Phase::BlockInsert)?;
+    {
+        maybe_fault(Phase::BlockInsert)?;
+        test_faults::pause_if_requested(Phase::BlockInsert, &transaction);
+    }
 
     for EvidenceArchiveAssignment {
         input_index,
@@ -478,7 +490,10 @@ pub(crate) fn compact_one_batch_with_hook(
     }
     hook(Phase::LocatorUpdate);
     #[cfg(test)]
-    maybe_fault(Phase::LocatorUpdate)?;
+    {
+        maybe_fault(Phase::LocatorUpdate)?;
+        test_faults::pause_if_requested(Phase::LocatorUpdate, &transaction);
+    }
 
     for assignment in &archived.assignments {
         let item = selected.get(assignment.input_index).ok_or(
@@ -524,7 +539,10 @@ pub(crate) fn compact_one_batch_with_hook(
     }
     hook(Phase::HotDelete);
     #[cfg(test)]
-    maybe_fault(Phase::HotDelete)?;
+    {
+        maybe_fault(Phase::HotDelete)?;
+        test_faults::pause_if_requested(Phase::HotDelete, &transaction);
+    }
 
     let archived_count = archived.assignments.len();
     let oversized_count = archived.report.oversized.len();
@@ -533,7 +551,10 @@ pub(crate) fn compact_one_batch_with_hook(
     maybe_fault(Phase::Commit)?;
     transaction.commit()?;
     #[cfg(test)]
-    maybe_fault_after_commit(Phase::Commit)?;
+    {
+        maybe_fault_after_commit(Phase::Commit)?;
+        test_faults::pause_if_requested(Phase::Commit, connection);
+    }
 
     Ok(HistoryCompactionOutcome {
         selected_records: selected_count,
@@ -784,12 +805,18 @@ fn select_headers(
                  AND newer.event_id=o.event_id COLLATE BINARY
                  AND newer.revision > o.revision
            )
-           AND NOT EXISTS (
-               SELECT 1 FROM agenturm_observations AS active
-               WHERE active.source_key=o.source_key
-                 AND active.session_key IS o.session_key
-                 AND active.kind_code=9 AND active.state_code IN (1, 5)
-           )
+            AND NOT EXISTS (
+                SELECT 1 FROM agenturm_observations AS active
+                WHERE active.source_key=o.source_key
+                  AND active.session_key IS o.session_key
+                  AND active.kind_code=9 AND active.state_code IN (1, 5)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM agenturm_v4_observation_locators AS active_newer
+                      WHERE active_newer.source_key=active.source_key
+                        AND active_newer.event_id=active.event_id COLLATE BINARY
+                        AND active_newer.revision > active.revision
+                  )
+            )
          ORDER BY o.history_sequence, o.event_id COLLATE BINARY, o.revision
          LIMIT ?6",
     )?;
@@ -1239,9 +1266,15 @@ fn is_still_eligible(
     }
     let in_flight: bool = connection.query_row(
         "SELECT EXISTS(
-             SELECT 1 FROM agenturm_observations
-             WHERE source_key=?1 AND session_key IS ?2
-               AND kind_code=9 AND state_code IN (1, 5)
+             SELECT 1 FROM agenturm_observations AS active
+             WHERE active.source_key=?1 AND active.session_key IS ?2
+               AND active.kind_code=9 AND active.state_code IN (1, 5)
+               AND NOT EXISTS (
+                   SELECT 1 FROM agenturm_v4_observation_locators AS active_newer
+                   WHERE active_newer.source_key=active.source_key
+                     AND active_newer.event_id=active.event_id COLLATE BINARY
+                     AND active_newer.revision > active.revision
+               )
          )",
         params![candidate.source_key, candidate.session_key],
         |row| row.get(0),
@@ -1275,10 +1308,14 @@ pub(crate) enum FaultPoint {
 #[cfg(test)]
 pub(crate) mod test_faults {
     use super::{FaultPoint, HistoryCompactionError, Phase};
-    use std::cell::Cell;
+    use rusqlite::Connection;
+    use std::cell::{Cell, RefCell};
+    use std::io::Write;
+    use std::net::TcpStream;
 
     thread_local! {
         static POINT: Cell<FaultPoint> = const { Cell::new(FaultPoint::None) };
+        static PAUSE: RefCell<Option<(FaultPoint, String)>> = const { RefCell::new(None) };
     }
 
     pub(crate) struct Guard;
@@ -1294,8 +1331,63 @@ pub(crate) mod test_faults {
         Guard
     }
 
+    pub(crate) struct PauseGuard;
+
+    impl Drop for PauseGuard {
+        fn drop(&mut self) {
+            PAUSE.with(|pause| *pause.borrow_mut() = None);
+        }
+    }
+
+    pub(crate) fn pause_at(point: FaultPoint, address: String) -> PauseGuard {
+        PAUSE.with(|pause| *pause.borrow_mut() = Some((point, address)));
+        PauseGuard
+    }
+
     fn current() -> FaultPoint {
         POINT.with(Cell::get)
+    }
+
+    pub(super) fn pause_if_requested(phase: Phase, connection: &Connection) {
+        let Some((point, address)) = PAUSE.with(|pause| pause.borrow().clone()) else {
+            return;
+        };
+        let matches = match phase {
+            Phase::Selection => point == FaultPoint::AfterSelection,
+            Phase::Encoding => point == FaultPoint::AfterEncoding,
+            Phase::BlockInsert => point == FaultPoint::AfterBlockInsert,
+            Phase::LocatorUpdate => point == FaultPoint::AfterLocatorUpdate,
+            Phase::HotDelete => point == FaultPoint::AfterHotDelete,
+            Phase::Commit => point == FaultPoint::AfterCommit,
+        };
+        if !matches {
+            return;
+        }
+
+        assert_eq!(
+            connection.is_autocommit(),
+            phase == Phase::Commit,
+            "precommit crash checkpoints must be inside the write transaction"
+        );
+        let label = match phase {
+            Phase::Selection => "selection",
+            Phase::Encoding => "encoding",
+            Phase::BlockInsert => "block-insert",
+            Phase::LocatorUpdate => "locator-update",
+            Phase::HotDelete => "hot-delete",
+            Phase::Commit => "postcommit",
+        };
+        let mut stream =
+            TcpStream::connect(address).expect("connect D04 child to crash-test barrier");
+        writeln!(stream, "{label}").expect("send D04 crash-test phase");
+        stream.flush().expect("flush D04 crash-test phase");
+        // The parent deliberately kills this process while it is parked. Keep
+        // the connection open so the parent has an unambiguous checkpoint.
+        // `park` may wake spuriously, so re-park forever: only external
+        // termination ends this checkpoint.
+        loop {
+            std::thread::park();
+        }
     }
 
     pub(super) fn fail(phase: Phase) -> Result<(), HistoryCompactionError> {

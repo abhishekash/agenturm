@@ -27,8 +27,12 @@ use history_compactor::{
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::{BufRead, BufReader};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 const SOURCE: &str = "fixture.d04";
 const SESSION_A: &str = "session-a";
@@ -341,16 +345,28 @@ fn seed_activity(connection: &Connection, session_id: &str, event_id: &str, sequ
 }
 
 fn seed_running(connection: &Connection, session_id: &str, event_id: &str, sequence: i64) {
+    seed_lifecycle(connection, session_id, event_id, 0, sequence, 1, "running");
+}
+
+fn seed_lifecycle(
+    connection: &Connection,
+    session_id: &str,
+    event_id: &str,
+    revision: u32,
+    sequence: i64,
+    state_code: i64,
+    state: &str,
+) {
     seed_row(
         connection,
         session_id,
         event_id,
-        0,
+        revision,
         sequence,
         10,
         9,
-        Some(1),
-        r#"{"kind":"lifecycle","state":"running"}"#,
+        Some(state_code),
+        &format!(r#"{{"kind":"lifecycle","state":"{state}"}}"#),
     );
 }
 
@@ -421,6 +437,285 @@ fn assert_archived_payload(
     transaction.commit().expect("finish archive verification");
 }
 
+fn locator_counts(connection: &Connection) -> (i64, i64, i64) {
+    connection
+        .query_row(
+            "SELECT COUNT(*),
+                    SUM(CASE WHEN state='hot' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN state='archive' THEN 1 ELSE 0 END)
+             FROM agenturm_v4_observation_locators",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("count all, hot and archived locators")
+}
+
+fn locator_state(connection: &Connection, event_id: &str, revision: u32) -> String {
+    connection
+        .query_row(
+            "SELECT state FROM agenturm_v4_observation_locators
+             WHERE source_key=1 AND event_id=?1 COLLATE BINARY AND revision=?2",
+            params![event_id, i64::from(revision)],
+            |row| row.get(0),
+        )
+        .expect("read exact locator state")
+}
+
+/// The precommit locator is the one row a failed compaction must leave alone:
+/// it still names the exact hot observation and carries no archive assignment.
+/// Aggregate counts and payload text cannot prove those per-column invariants.
+fn assert_precommit_locator_exact(connection: &Connection, event_id: &str, revision: u32) {
+    let locator_rows: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM agenturm_v4_observation_locators
+             WHERE source_key=1 AND event_id=?1 COLLATE BINARY AND revision=?2",
+            params![event_id, i64::from(revision)],
+            |row| row.get(0),
+        )
+        .expect("count exact precommit locator rows");
+    assert_eq!(
+        locator_rows, 1,
+        "{event_id} revision {revision} keeps exactly one locator row"
+    );
+    let exact: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM agenturm_observations AS o
+                 JOIN agenturm_v4_observation_locators AS l
+                   ON l.source_key=o.source_key AND l.event_id=o.event_id COLLATE BINARY
+                  AND l.revision=o.revision
+                 LEFT JOIN agenturm_v2_session_keys AS session
+                   ON session.source_key=o.source_key
+                  AND session.session_key=o.session_key
+                 WHERE o.source_key=1 AND o.event_id=?1 COLLATE BINARY AND o.revision=?2
+                   AND l.state='hot'
+                   AND l.session_id IS CAST(session.session_id AS TEXT)
+                   AND l.history_sequence=o.history_sequence
+                   AND l.event_digest=o.event_digest
+                   AND l.operation_id IS o.operation_id
+                   AND l.observed_at_unix_ns=o.observed_at_unix_ns
+                   AND l.worker_id IS o.worker_id
+                   AND l.turn_id IS o.turn_id
+                   AND l.block_id IS NULL
+                   AND l.record_ordinal IS NULL
+                   AND l.record_digest IS NULL
+             )",
+            params![event_id, i64::from(revision)],
+            |row| row.get(0),
+        )
+        .expect("check exact precommit locator metadata");
+    assert!(
+        exact,
+        "{event_id} revision {revision} locator must match its observation exactly \
+         with no block assignment"
+    );
+}
+
+fn hot_payloads(connection: &Connection, event_id: &str) -> Vec<String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT kind_json FROM agenturm_observations
+             WHERE source_key=1 AND event_id=?1 COLLATE BINARY AND revision=0",
+        )
+        .expect("prepare exact hot payload query");
+    statement
+        .query_map([event_id], |row| row.get(0))
+        .expect("query exact hot payload")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("read exact hot payload")
+}
+
+const CRASH_CHILD_ENV: &str = "AGENTURM_V2_D04_CRASH_POINT";
+const CRASH_DB_ENV: &str = "AGENTURM_V2_D04_CRASH_DB";
+const CRASH_BARRIER_ENV: &str = "AGENTURM_V2_D04_CRASH_BARRIER";
+const CRASH_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct CrashBarrier {
+    listener: TcpListener,
+}
+
+impl CrashBarrier {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind D04 crash barrier");
+        listener
+            .set_nonblocking(true)
+            .expect("set D04 crash barrier nonblocking");
+        Self { listener }
+    }
+
+    fn address(&self) -> String {
+        self.listener
+            .local_addr()
+            .expect("read D04 crash barrier address")
+            .to_string()
+    }
+
+    fn accept_phase(&self, child: &mut CrashChild) -> (TcpStream, String) {
+        let deadline = Instant::now() + CRASH_TEST_TIMEOUT;
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(CRASH_TEST_TIMEOUT))
+                        .expect("set D04 crash phase timeout");
+                    let mut line = String::new();
+                    BufReader::new(&stream)
+                        .read_line(&mut line)
+                        .expect("read D04 child crash phase");
+                    return (stream, line.trim().to_owned());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Some(status) = child.child.try_wait().expect("check D04 crash child") {
+                        child.reaped = true;
+                        panic!("D04 child exited before crash checkpoint: {status}");
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for D04 child crash checkpoint"
+                    );
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("accept D04 child crash checkpoint: {error}"),
+            }
+        }
+    }
+}
+
+struct CrashChild {
+    child: Child,
+    reaped: bool,
+}
+
+impl CrashChild {
+    fn spawn(point: &str, database: &std::path::Path, barrier: &str) -> Self {
+        let child = Command::new(std::env::current_exe().expect("locate D04 test executable"))
+            .args([
+                "--exact",
+                "v2_d04_process_kill_recovers_exact_copy_at_every_phase",
+                "--nocapture",
+            ])
+            .env(CRASH_CHILD_ENV, point)
+            .env(CRASH_DB_ENV, database)
+            .env(CRASH_BARRIER_ENV, barrier)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn D04 crash-test child");
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    fn kill_and_wait(&mut self) -> std::process::ExitStatus {
+        let _ = self.child.kill();
+        let status = self.child.wait().expect("reap killed D04 child");
+        self.reaped = true;
+        status
+    }
+}
+
+impl Drop for CrashChild {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// A child that panics at or just after its checkpoint also exits unsuccessfully,
+/// so `!success` alone would let that failure mode pose as a crash-recovery
+/// kill. Require the termination signal the harness actually delivers.
+#[cfg(unix)]
+fn assert_child_forcibly_killed(phase: &str, status: &std::process::ExitStatus) {
+    use std::os::unix::process::ExitStatusExt;
+    // SIGKILL is 9 on every Unix target the workspace supports.
+    assert_eq!(
+        status.signal(),
+        Some(9),
+        "the child must be killed by SIGKILL at {phase}, got {status:?}"
+    );
+}
+
+/// Windows termination is `TerminateProcess` with a nonzero exit code and is
+/// not reported as a signal, so only rule out a clean exit there.
+#[cfg(not(unix))]
+fn assert_child_forcibly_killed(phase: &str, status: &std::process::ExitStatus) {
+    assert!(
+        !status.success(),
+        "the child must be terminated at {phase}, got {status}"
+    );
+}
+
+#[test]
+fn v2_d04_process_kill_recovers_exact_copy_at_every_phase() {
+    let phases = [
+        ("selection", FaultPoint::AfterSelection),
+        ("encoding", FaultPoint::AfterEncoding),
+        ("block-insert", FaultPoint::AfterBlockInsert),
+        ("locator-update", FaultPoint::AfterLocatorUpdate),
+        ("hot-delete", FaultPoint::AfterHotDelete),
+        ("postcommit", FaultPoint::AfterCommit),
+    ];
+    let payload = r#"{"kind":"activity","category":"fixture"}"#;
+
+    if let Ok(child_phase) = std::env::var(CRASH_CHILD_ENV) {
+        let point = phases
+            .iter()
+            .find_map(|(name, point)| (*name == child_phase).then_some(*point))
+            .expect("known D04 crash child phase");
+        let database =
+            PathBuf::from(std::env::var_os(CRASH_DB_ENV).expect("D04 crash child database path"));
+        let barrier = std::env::var(CRASH_BARRIER_ENV).expect("D04 crash child barrier address");
+        let mut writer = Connection::open(database).expect("open D04 child writer");
+        let _pause = test_faults::pause_at(point, barrier);
+        let result = compact_one_batch(&mut writer, &grant(SESSION_A), 100, None, &[]);
+        panic!("D04 child passed its {child_phase} crash checkpoint: {result:?}");
+    }
+
+    for (phase, point) in phases {
+        let scratch = Scratch::new(&format!("kill-{phase}"));
+        let database = scratch.db();
+        let connection = open_fixture(&database);
+        seed_activity(&connection, SESSION_A, "event-killed", 1);
+        drop(connection);
+
+        let barrier = CrashBarrier::new();
+        let mut child = CrashChild::spawn(phase, &database, &barrier.address());
+        let (stream, observed_phase) = barrier.accept_phase(&mut child);
+        assert_eq!(observed_phase, phase, "child reached requested phase");
+        let status = child.kill_and_wait();
+        drop(stream);
+        assert_child_forcibly_killed(phase, &status);
+
+        let reopened = Connection::open(&database).expect("reopen D04 database after child kill");
+        assert_eq!(
+            visible_copy_count(&reopened, "event-killed", 0),
+            1,
+            "{phase} kill must leave one canonical copy"
+        );
+        let (hot, archived, blocks) = counts(&reopened);
+        let locator_counts = locator_counts(&reopened);
+        if point == FaultPoint::AfterCommit {
+            assert_eq!((hot, archived, blocks), (0, 1, 1));
+            assert_eq!(locator_counts, (1, 0, 1));
+            assert!(hot_payloads(&reopened, "event-killed").is_empty());
+            assert_archived_payload(&reopened, &grant(SESSION_A), "event-killed", 0, payload);
+        } else {
+            assert_eq!((hot, archived, blocks), (1, 0, 0), "{phase} row counts");
+            assert_eq!(locator_counts, (1, 1, 0), "{phase} locator counts");
+            assert_precommit_locator_exact(&reopened, "event-killed", 0);
+            assert_eq!(
+                hot_payloads(&reopened, "event-killed"),
+                vec![payload.to_owned()],
+                "{phase} preserves the exact hot payload"
+            );
+        }
+    }
+}
+
 #[test]
 fn v2_d04_interrupt_keeps_one_exact_copy_across_reopen_at_every_phase() {
     let points = [
@@ -469,6 +764,7 @@ fn v2_d04_interrupt_keeps_one_exact_copy_across_reopen_at_every_phase() {
             );
         } else {
             assert_eq!((hot, archived, blocks), (1, 0, 0));
+            assert_precommit_locator_exact(&reopened, "event-interrupt", 0);
         }
     }
 }
@@ -696,6 +992,219 @@ fn v2_d04_protected_pins_inflight_recent_grants_and_snapshot_are_not_moved() {
         compact_one_batch(&mut writer, &wrong_grant, 100, None, &[]),
         Err(HistoryCompactionError::GrantChanged)
     ));
+}
+
+#[test]
+fn v2_d04_superseded_running_lifecycle_does_not_block_cold_activity() {
+    let scratch = Scratch::new("lifecycle-correction");
+    let db = scratch.db();
+    let mut writer = open_fixture(&db);
+    seed_lifecycle(
+        &writer,
+        SESSION_A,
+        "lifecycle-corrected",
+        0,
+        1,
+        1,
+        "running",
+    );
+    seed_lifecycle(
+        &writer,
+        SESSION_A,
+        "lifecycle-corrected",
+        1,
+        2,
+        2,
+        "completed",
+    );
+    seed_activity(&writer, SESSION_A, "activity-after-completion", 3);
+
+    let result = compact_one_batch(&mut writer, &grant(SESSION_A), 100, None, &[])
+        .expect("compact after the lifecycle completion correction");
+    assert_eq!(result.selected_records, 2);
+    assert_eq!(result.archived_records, 2);
+    assert!(result.committed);
+    assert_eq!(
+        visible_copy_count(&writer, "activity-after-completion", 0),
+        1
+    );
+    assert_eq!(visible_copy_count(&writer, "lifecycle-corrected", 0), 1);
+    assert_eq!(visible_copy_count(&writer, "lifecycle-corrected", 1), 1);
+    assert_eq!(counts(&writer), (1, 2, 1));
+    assert_eq!(locator_counts(&writer), (3, 1, 2));
+    // The superseded running revision stays the untouched hot copy; the
+    // completed revision is the one this batch archived.
+    assert_eq!(
+        locator_state(&writer, "lifecycle-corrected", 0),
+        "hot",
+        "the superseded running revision stays hot"
+    );
+    assert_precommit_locator_exact(&writer, "lifecycle-corrected", 0);
+    assert_eq!(
+        locator_state(&writer, "lifecycle-corrected", 1),
+        "archive",
+        "the completed revision is archived"
+    );
+    assert_archived_payload(
+        &writer,
+        &grant(SESSION_A),
+        "activity-after-completion",
+        0,
+        r#"{"kind":"activity","category":"fixture"}"#,
+    );
+    assert_archived_payload(
+        &writer,
+        &grant(SESSION_A),
+        "lifecycle-corrected",
+        1,
+        r#"{"kind":"lifecycle","state":"completed"}"#,
+    );
+
+    // A later cold admission must still commit even though this session holds
+    // an archived higher revision and an old running row that selection and
+    // revalidation both keep out of the batch.
+    seed_activity(&writer, SESSION_A, "activity-after-archive", 4);
+    let second = compact_one_batch(&mut writer, &grant(SESSION_A), 100, None, &[])
+        .expect("compact a later cold activity despite the archived correction");
+    assert_eq!(second.selected_records, 1);
+    assert_eq!(second.archived_records, 1);
+    assert!(second.committed);
+    assert_eq!(
+        locator_state(&writer, "activity-after-archive", 0),
+        "archive"
+    );
+    assert_archived_payload(
+        &writer,
+        &grant(SESSION_A),
+        "activity-after-archive",
+        0,
+        r#"{"kind":"activity","category":"fixture"}"#,
+    );
+    assert_eq!(
+        locator_state(&writer, "lifecycle-corrected", 0),
+        "hot",
+        "the old running revision is never rewritten by the second batch"
+    );
+    assert_precommit_locator_exact(&writer, "lifecycle-corrected", 0);
+    assert_eq!(
+        locator_state(&writer, "lifecycle-corrected", 1),
+        "archive",
+        "the archived correction keeps its assignment"
+    );
+    assert_archived_payload(
+        &writer,
+        &grant(SESSION_A),
+        "lifecycle-corrected",
+        1,
+        r#"{"kind":"lifecycle","state":"completed"}"#,
+    );
+    assert_eq!(counts(&writer), (1, 3, 2));
+    assert_eq!(locator_counts(&writer), (4, 1, 3));
+    assert_eq!(
+        visible_copy_count(&writer, "activity-after-completion", 0),
+        1
+    );
+    assert_eq!(visible_copy_count(&writer, "activity-after-archive", 0), 1);
+    assert_eq!(visible_copy_count(&writer, "lifecycle-corrected", 0), 1);
+    assert_eq!(visible_copy_count(&writer, "lifecycle-corrected", 1), 1);
+}
+
+#[test]
+fn v2_d04_latest_running_or_paused_lifecycle_protects_session() {
+    for (tag, state_code, state) in [("running", 1, "running"), ("paused", 5, "paused")] {
+        let scratch = Scratch::new(&format!("latest-lifecycle-{tag}"));
+        let db = scratch.db();
+        let mut writer = open_fixture(&db);
+        seed_lifecycle(
+            &writer,
+            SESSION_A,
+            &format!("latest-{tag}"),
+            0,
+            1,
+            state_code,
+            state,
+        );
+        seed_activity(&writer, SESSION_A, "activity-protected", 2);
+
+        let result = compact_one_batch(&mut writer, &grant(SESSION_A), 100, None, &[])
+            .expect("latest active lifecycle protects its session");
+        assert_eq!(result.selected_records, 0, "latest {tag} lifecycle");
+        assert_eq!(result.archived_records, 0, "latest {tag} lifecycle");
+        assert!(!result.committed, "latest {tag} lifecycle");
+        assert_eq!(counts(&writer), (2, 0, 0), "latest {tag} row counts");
+        assert_eq!(locator_counts(&writer), (2, 2, 0), "latest {tag} locators");
+        assert_eq!(visible_copy_count(&writer, &format!("latest-{tag}"), 0), 1);
+        assert_eq!(visible_copy_count(&writer, "activity-protected", 0), 1);
+        assert_precommit_locator_exact(&writer, &format!("latest-{tag}"), 0);
+        assert_precommit_locator_exact(&writer, "activity-protected", 0);
+    }
+}
+
+#[test]
+fn v2_d04_lifecycle_admitted_during_encoding_rejects_selected_cold_activity() {
+    // A latest running or paused lifecycle event admitted after selection but
+    // before the `BEGIN IMMEDIATE` revalidation makes the session ineligible.
+    // The selected cold activity must be discarded with no block, locator, or
+    // hot-row mutation escaping, including for the row that caused the fence.
+    for (tag, state_code, state) in [("running", 1, "running"), ("paused", 5, "paused")] {
+        let activity_payload = r#"{"kind":"activity","category":"fixture"}"#.to_owned();
+        let activity_id = format!("activity-race-{tag}");
+        let lifecycle_id = format!("lifecycle-race-{tag}");
+        let lifecycle_payload = format!(r#"{{"kind":"lifecycle","state":"{state}"}}"#);
+
+        // Control: without the concurrent admission this exact cold activity is
+        // selected and archived, so the race below cannot pass vacuously.
+        let control_scratch = Scratch::new(&format!("lifecycle-race-control-{tag}"));
+        let control_db = control_scratch.db();
+        let mut control = open_fixture(&control_db);
+        seed_activity(&control, SESSION_A, &activity_id, 1);
+        let eligible = compact_one_batch(&mut control, &grant(SESSION_A), 100, None, &[])
+            .expect("compact eligible control activity");
+        assert_eq!(eligible.selected_records, 1, "control {tag} selection");
+        assert_eq!(eligible.archived_records, 1, "control {tag} archive");
+
+        let scratch = Scratch::new(&format!("lifecycle-race-{tag}"));
+        let db = scratch.db();
+        let mut writer = open_fixture(&db);
+        seed_activity(&writer, SESSION_A, &activity_id, 1);
+        let racer = Connection::open(&db).expect("open synthetic lifecycle racer");
+        let mut inserted = false;
+        let result =
+            compact_one_batch_with_hook(&mut writer, &grant(SESSION_A), 100, None, &[], |phase| {
+                if phase == Phase::Encoding && !inserted {
+                    seed_lifecycle(&racer, SESSION_A, &lifecycle_id, 0, 2, state_code, state);
+                    inserted = true;
+                }
+            });
+        assert!(
+            matches!(result, Err(HistoryCompactionError::StaleCandidate)),
+            "a latest {tag} lifecycle admitted during encoding must reject the candidate"
+        );
+        assert_eq!(
+            counts(&writer),
+            (2, 0, 0),
+            "{tag} writes no block or archive row"
+        );
+        assert_eq!(
+            locator_counts(&writer),
+            (2, 2, 0),
+            "{tag} leaves every locator hot"
+        );
+        assert_eq!(visible_copy_count(&writer, &activity_id, 0), 1);
+        assert_eq!(visible_copy_count(&writer, &lifecycle_id, 0), 1);
+        assert_precommit_locator_exact(&writer, &activity_id, 0);
+        assert_precommit_locator_exact(&writer, &lifecycle_id, 0);
+        assert_eq!(
+            hot_payloads(&writer, &activity_id),
+            vec![activity_payload],
+            "{tag} preserves the exact selected hot payload"
+        );
+        assert_eq!(
+            hot_payloads(&writer, &lifecycle_id),
+            vec![lifecycle_payload],
+            "{tag} keeps the admitted lifecycle row unchanged"
+        );
+    }
 }
 
 #[test]
