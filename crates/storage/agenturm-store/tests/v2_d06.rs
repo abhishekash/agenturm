@@ -450,6 +450,133 @@ fn v2_d06_split_frames_keep_exact_locators_across_boundaries() {
 }
 
 #[test]
+fn v2_d06_overlapping_schema_valid_block_ranges_fail_closed() {
+    let mut connection = database();
+    let records = (0..300)
+        .map(|index| RetiredEvent {
+            source_id: SOURCE.to_owned(),
+            event_id: format!("event/{index:04}"),
+            revision: 0,
+            event_digest: digest(&format!("overlap-event-{index}")),
+        })
+        .collect::<Vec<_>>();
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin overlapping-range fixture");
+    record_retired_events_in(&transaction, &records).expect("seed disjoint replay blocks");
+    transaction.commit().expect("commit disjoint replay blocks");
+
+    // Keep the table definition and every row-level CHECK valid, but move the
+    // second locator into the first block's range. The frame mismatch is not
+    // needed to detect the overlap: the indexed candidate's neighbor is enough.
+    let changed = connection
+        .execute(
+            "UPDATE agenturm_v3_replay_blocks
+             SET first_event_id = 'event/0100'
+             WHERE source_id = ?1 AND last_event_id = 'event/0299'",
+            [SOURCE],
+        )
+        .expect("corrupt only the second block locator");
+    assert_eq!(changed, 1);
+    validate_schema(&connection).expect("schema remains exact after row corruption");
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin overlapping-range lookup");
+    assert!(matches!(
+        prior_event_digest_in(&transaction, SOURCE, "event/0100", 0),
+        Err(ReplayIndexError::CorruptState(
+            "replay block locator ranges overlap"
+        ))
+    ));
+    transaction
+        .commit()
+        .expect("close overlapping-range lookup");
+}
+
+#[test]
+fn v2_d06_event_split_between_overflow_and_block_fails_closed() {
+    let mut connection = database();
+    let block_digest = digest("block-tier-revision");
+    write_retired(&mut connection, SOURCE, "event-split-tier", 3, block_digest)
+        .expect("seed block-tier revision");
+    connection
+        .execute(
+            "INSERT INTO agenturm_v3_replay_overflow
+                 (source_id, event_id, revision, event_digest)
+             VALUES (?1, 'event-split-tier', 4, ?2)",
+            params![SOURCE, digest("overflow-tier-revision").as_slice()],
+        )
+        .expect("seed schema-valid duplicate event in overflow");
+    validate_schema(&connection).expect("schema remains exact after tier corruption");
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin split-tier lookups");
+    assert!(matches!(
+        prior_event_digest_in(&transaction, SOURCE, "event-split-tier", 3),
+        Err(ReplayIndexError::CorruptState(
+            "event revisions are split between replay storage tiers"
+        ))
+    ));
+    assert!(matches!(
+        latest_retired_revision_in(&transaction, SOURCE, "event-split-tier"),
+        Err(ReplayIndexError::CorruptState(
+            "event revisions are split between replay storage tiers"
+        ))
+    ));
+    transaction.commit().expect("close split-tier lookups");
+}
+
+#[test]
+fn v2_d06_batch_append_uses_exact_existing_overflow_rows() {
+    let mut connection = database();
+    for revision in 0..=replay_index::MAX_BLOCK_RECORDS as u32 {
+        write_retired(
+            &mut connection,
+            SOURCE,
+            "event-overflow-batch",
+            revision,
+            digest(&format!("overflow-batch-{revision}")),
+        )
+        .expect("seed overflow-only replay state");
+    }
+
+    let existing_digest = digest("overflow-batch-0");
+    let new_digest = digest("after-overflow-batch");
+    let records = [
+        RetiredEvent {
+            source_id: SOURCE.to_owned(),
+            event_id: "event-overflow-batch".to_owned(),
+            revision: 0,
+            event_digest: existing_digest,
+        },
+        RetiredEvent {
+            source_id: SOURCE.to_owned(),
+            event_id: "event-after-overflow".to_owned(),
+            revision: 0,
+            event_digest: new_digest,
+        },
+    ];
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin batch append against overflow-only index");
+    record_retired_events_in(&transaction, &records)
+        .expect("bounded existence probe must select the existing-index path");
+    assert_eq!(
+        prior_event_digest_in(&transaction, SOURCE, "event-overflow-batch", 0)
+            .expect("read exact overflow replay"),
+        Some(existing_digest)
+    );
+    assert_eq!(
+        prior_event_digest_in(&transaction, SOURCE, "event-after-overflow", 0)
+            .expect("read batch append"),
+        Some(new_digest)
+    );
+    transaction.commit().expect("commit batch append");
+}
+
+#[test]
 fn v2_d06_integrity_tampered_compressed_frame_fails_closed() {
     let mut connection = database();
     write_retired(

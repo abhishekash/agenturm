@@ -153,19 +153,26 @@ impl<'connection> ReplayIndex<'connection> {
         revision: u32,
     ) -> Result<Option<[u8; 32]>, ReplayIndexError> {
         validate_identity(source_id, event_id)?;
-        if let Some(digest) = self.overflow_digest(source_id, event_id, revision)? {
-            return Ok(Some(digest));
+        let block = self.checked_next_block(source_id, event_id)?;
+        let block_group = block
+            .as_ref()
+            .and_then(|(_, groups)| find_group(groups, event_id));
+        if let Some(group) = block_group {
+            if self
+                .latest_overflow_revision(source_id, event_id)?
+                .is_some()
+            {
+                return Err(ReplayIndexError::CorruptState(
+                    "event revisions are split between replay storage tiers",
+                ));
+            }
+            return Ok(group
+                .revisions
+                .iter()
+                .find(|(value, _)| *value == revision)
+                .map(|(_, digest)| *digest));
         }
-        let Some(block) = self.next_block(source_id, event_id)? else {
-            return Ok(None);
-        };
-        let groups = decode_block(&block)?;
-        if event_id < block.first_event_id.as_str() || event_id > block.last_event_id.as_str() {
-            return Ok(None);
-        }
-        Ok(find_group(&groups, event_id)
-            .and_then(|group| group.revisions.iter().find(|(value, _)| *value == revision))
-            .map(|(_, digest)| *digest))
+        self.overflow_digest(source_id, event_id, revision)
     }
 
     /// Returns the greatest retired revision for one exact source/event key.
@@ -175,27 +182,39 @@ impl<'connection> ReplayIndex<'connection> {
         event_id: &str,
     ) -> Result<Option<u32>, ReplayIndexError> {
         validate_identity(source_id, event_id)?;
+        let overflow_latest = self.latest_overflow_revision(source_id, event_id)?;
+        let block = self.checked_next_block(source_id, event_id)?;
+        let block_latest = block
+            .as_ref()
+            .and_then(|(_, groups)| find_group(groups, event_id))
+            .and_then(|group| group.revisions.last())
+            .map(|(revision, _)| *revision);
+        if overflow_latest.is_some() && block_latest.is_some() {
+            return Err(ReplayIndexError::CorruptState(
+                "event revisions are split between replay storage tiers",
+            ));
+        }
+        Ok(overflow_latest.or(block_latest))
+    }
+
+    fn latest_overflow_revision(
+        &self,
+        source_id: &str,
+        event_id: &str,
+    ) -> Result<Option<u32>, ReplayIndexError> {
         let overflow_latest: Option<i64> = self.connection.query_row(
             "SELECT MAX(revision) FROM agenturm_v3_replay_overflow
                  WHERE source_id = ?1 AND event_id = ?2",
             params![source_id, event_id],
             |row| row.get(0),
         )?;
-        if let Some(revision) = overflow_latest {
-            return u32::try_from(revision)
-                .map(Some)
-                .map_err(|_| ReplayIndexError::CorruptState("overflow revision is out of range"));
-        }
-        let Some(block) = self.next_block(source_id, event_id)? else {
-            return Ok(None);
-        };
-        let groups = decode_block(&block)?;
-        if event_id < block.first_event_id.as_str() || event_id > block.last_event_id.as_str() {
-            return Ok(None);
-        }
-        Ok(find_group(&groups, event_id)
-            .and_then(|group| group.revisions.last())
-            .map(|(revision, _)| *revision))
+        overflow_latest
+            .map(|revision| {
+                u32::try_from(revision).map_err(|_| {
+                    ReplayIndexError::CorruptState("overflow revision is out of range")
+                })
+            })
+            .transpose()
     }
 
     /// Whether a newer retired revision supersedes `revision`.
@@ -225,7 +244,18 @@ impl<'connection> ReplayIndex<'connection> {
     ) -> Result<RecordOutcome, ReplayIndexError> {
         validate_identity(source_id, event_id)?;
 
-        if self.overflow_has_event(source_id, event_id)? {
+        let overflow_has_event = self.overflow_has_event(source_id, event_id)?;
+        let next_block = self.checked_next_block(source_id, event_id)?;
+        let block_group = next_block
+            .as_ref()
+            .and_then(|(_, groups)| find_group(groups, event_id));
+        if overflow_has_event && block_group.is_some() {
+            return Err(ReplayIndexError::CorruptState(
+                "event revisions are split between replay storage tiers",
+            ));
+        }
+
+        if overflow_has_event {
             if let Some(existing) = self.overflow_digest(source_id, event_id, revision)? {
                 return compare_existing(event_id, existing, event_digest);
             }
@@ -233,8 +263,7 @@ impl<'connection> ReplayIndex<'connection> {
             return Ok(RecordOutcome::Inserted);
         }
 
-        if let Some(block) = self.next_block(source_id, event_id)? {
-            let mut groups = decode_block(&block)?;
+        if let Some((block, mut groups)) = next_block {
             if let Some(group) = find_group_mut(&mut groups, event_id) {
                 if let Some((_, existing)) = group
                     .revisions
@@ -287,6 +316,54 @@ impl<'connection> ReplayIndex<'connection> {
             self.insert_block(source_id, &[group])?;
         }
         Ok(RecordOutcome::Inserted)
+    }
+
+    /// Reads the single indexed candidate and verifies its immediate locator
+    /// neighbors before allowing a gap lookup to return `None`.
+    ///
+    /// This is deliberately bounded to the candidate and one following header.
+    /// The following range detects a later overlapping locator that could hide
+    /// an exact record behind the first candidate. A source-wide integrity
+    /// sweep belongs to the orchestrator's v3 integrity path, not an ordinary
+    /// exact lookup. Consequently, this cannot discover a row whose corrupted
+    /// `last_event_id` moves it entirely outside the indexed candidate set, or
+    /// a row deleted from the index; those cases require the source-wide path.
+    fn checked_next_block(
+        &self,
+        source_id: &str,
+        event_id: &str,
+    ) -> Result<Option<(StoredBlock, Vec<EventGroup>)>, ReplayIndexError> {
+        let Some(block) = self.next_block(source_id, event_id)? else {
+            return Ok(None);
+        };
+        self.validate_block_neighbors(&block)?;
+        let groups = decode_block(&block)?;
+        Ok(Some((block, groups)))
+    }
+
+    fn validate_block_neighbors(&self, block: &StoredBlock) -> Result<(), ReplayIndexError> {
+        let next = self.following_block_range(&block.source_id, &block.last_event_id)?;
+        if next
+            .as_ref()
+            .is_some_and(|candidate| candidate.first_event_id <= block.last_event_id)
+        {
+            return Err(ReplayIndexError::CorruptState(
+                "replay block locator ranges overlap",
+            ));
+        }
+        Ok(())
+    }
+
+    fn following_block_range(
+        &self,
+        source_id: &str,
+        last_event_id: &str,
+    ) -> Result<Option<BlockRange>, ReplayIndexError> {
+        let sql = "SELECT first_event_id, last_event_id
+             FROM agenturm_v3_replay_blocks
+             WHERE source_id = ?1 AND last_event_id > ?2 COLLATE BINARY
+             ORDER BY last_event_id COLLATE BINARY LIMIT 1";
+        read_block_range(self.connection, sql, params![source_id, last_event_id])
     }
 
     fn overflow_has_event(
@@ -356,6 +433,18 @@ impl<'connection> ReplayIndex<'connection> {
         read_block(self.connection, &sql, params![source_id, event_id])
     }
 
+    fn next_block_range(
+        &self,
+        source_id: &str,
+        event_id: &str,
+    ) -> Result<Option<BlockRange>, ReplayIndexError> {
+        let sql = "SELECT first_event_id, last_event_id
+             FROM agenturm_v3_replay_blocks
+             WHERE source_id = ?1 AND last_event_id >= ?2 COLLATE BINARY
+             ORDER BY last_event_id COLLATE BINARY LIMIT 1";
+        read_block_range(self.connection, sql, params![source_id, event_id])
+    }
+
     fn last_block(&self, source_id: &str) -> Result<Option<StoredBlock>, ReplayIndexError> {
         let sql = format!(
             "SELECT {BLOCK_COLUMNS} FROM agenturm_v3_replay_blocks
@@ -423,20 +512,17 @@ impl<'connection> ReplayIndex<'connection> {
         }
         let first = &groups[0].event_id;
         let last = &groups[groups.len() - 1].event_id;
-        let overlap: bool = self.connection.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM agenturm_v3_replay_blocks
-                 WHERE source_id = ?1
-                   AND NOT (last_event_id < ?2 COLLATE BINARY
-                            OR first_event_id > ?3 COLLATE BINARY)
-             )",
-            params![source_id, first, last],
-            |row| row.get(0),
-        )?;
-        if overlap {
-            return Err(ReplayIndexError::CorruptState(
-                "replay block locator ranges overlap",
-            ));
+        if let Some(candidate) = self.next_block_range(source_id, first)? {
+            let following = self.following_block_range(source_id, &candidate.last_event_id)?;
+            if following
+                .as_ref()
+                .is_some_and(|range| range.first_event_id <= candidate.last_event_id)
+                || candidate.first_event_id <= *last
+            {
+                return Err(ReplayIndexError::CorruptState(
+                    "replay block locator ranges overlap",
+                ));
+            }
         }
 
         let raw = encode_frame(groups)?;
@@ -543,14 +629,13 @@ pub(crate) fn record_retired_events_in(
         }
     }
 
-    let existing_rows: i64 = tx.query_row(
-        "SELECT
-             (SELECT COUNT(*) FROM agenturm_v3_replay_blocks) +
-             (SELECT COUNT(*) FROM agenturm_v3_replay_overflow)",
+    let has_existing_rows: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agenturm_v3_replay_blocks LIMIT 1)
+             OR EXISTS(SELECT 1 FROM agenturm_v3_replay_overflow LIMIT 1)",
         [],
         |row| row.get(0),
     )?;
-    if existing_rows != 0 {
+    if has_existing_rows {
         for ((source_id, event_id), revisions) in grouped {
             for (revision, event_digest) in revisions {
                 index.record(&source_id, &event_id, revision, event_digest)?;
@@ -704,6 +789,12 @@ struct StoredBlock {
     frame: Vec<u8>,
 }
 
+#[derive(Debug)]
+struct BlockRange {
+    first_event_id: String,
+    last_event_id: String,
+}
+
 type RawBlock = (
     String,
     String,
@@ -766,6 +857,31 @@ fn read_block<P: rusqlite::Params>(
             })
         },
     )
+    .transpose()
+}
+
+fn read_block_range<P: rusqlite::Params>(
+    connection: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<Option<BlockRange>, ReplayIndexError> {
+    let raw: Option<(String, String)> = connection
+        .query_row(sql, params, |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    raw.map(|(first_event_id, last_event_id)| {
+        if !valid_identifier(&first_event_id, MAX_EVENT_ID_BYTES)
+            || !valid_identifier(&last_event_id, MAX_EVENT_ID_BYTES)
+            || first_event_id > last_event_id
+        {
+            return Err(ReplayIndexError::CorruptState(
+                "replay block locator is outside its bounds",
+            ));
+        }
+        Ok(BlockRange {
+            first_event_id,
+            last_event_id,
+        })
+    })
     .transpose()
 }
 
