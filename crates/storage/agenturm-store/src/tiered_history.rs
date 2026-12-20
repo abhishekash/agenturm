@@ -7,6 +7,10 @@
 //! result until the schema owner installs the per-source locator time index;
 //! this bounds candidate materialization and archive decoding, not SQLite's
 //! work to order the candidates.
+//!
+//! Authorization is tier-specific: hot observations require an exact source
+//! and session owner match; archived observations additionally require the
+//! owner's access domain to match before their block can be read.
 
 #![allow(dead_code)]
 
@@ -226,7 +230,13 @@ where
         let locator =
             resolve_candidate_locator(transaction, &candidate, snapshot.history_watermark)?;
         let observation = match candidate.state {
-            CandidateState::Hot => hydrate_hot(transaction, &candidate, &locator)?,
+            CandidateState::Hot => {
+                if !hot_owner_is_authorized(&candidate, query) {
+                    last_processed = Some(position_for(&candidate, snapshot.snapshot_id));
+                    continue;
+                }
+                hydrate_hot(transaction, &candidate, &locator)?
+            }
             CandidateState::Archive => {
                 let block_id = candidate.block_id.ok_or(TieredHistoryError::Corrupt(
                     "archived candidate has no block ID",
@@ -838,6 +848,14 @@ fn archive_owner_for_locator(
     Err(TieredHistoryError::Corrupt(
         "archived locator has no authorized exact owner",
     ))
+}
+
+/// Hot rows are authorized by exact source and session; archived rows additionally require the access domain.
+fn hot_owner_is_authorized(candidate: &Candidate, query: &TieredHistoryQuery<'_>) -> bool {
+    query.authorized_owners.iter().any(|owner| {
+        owner.source_id() == candidate.source_id
+            && owner.session_id() == candidate.session_id.as_deref()
+    })
 }
 
 fn locator_source_id(

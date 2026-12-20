@@ -479,6 +479,64 @@ fn v2_d05_boundary() {
 }
 
 #[test]
+fn v2_d05_hot_rows_require_exact_authorized_session_and_keep_cursor() {
+    let connection = database();
+    connection
+        .execute(
+            "INSERT INTO agenturm_v2_session_keys(session_key, source_key, session_id)
+             VALUES (2, 1, ?1)",
+            [b"session-b".as_slice()],
+        )
+        .expect("insert unauthorized hot session");
+    seed(
+        &connection,
+        1,
+        "harness.alpha",
+        2,
+        "session-b",
+        "unauthorized-hot",
+        0,
+        1,
+        50,
+        Some(WORKER_A),
+        Some(TURN_A),
+        "unauthorized",
+    );
+    for (event, time, sequence) in [("authorized-new", 40, 2), ("authorized-old", 30, 3)] {
+        seed(
+            &connection,
+            1,
+            "harness.alpha",
+            1,
+            "session-a",
+            event,
+            0,
+            sequence,
+            time,
+            Some(WORKER_A),
+            Some(TURN_A),
+            event,
+        );
+    }
+
+    let owners = [owner("harness.alpha", "session-a")];
+    let first = page(&connection, &request(&owners, 1, None), |_| true);
+    assert_eq!(
+        ids(&first),
+        vec![("harness.alpha".into(), "authorized-new".into(), 0)]
+    );
+    assert!(first.page.has_more);
+
+    let before = first.page.older_position().expect("page cursor");
+    let second = page(&connection, &request(&owners, 1, Some(&before)), |_| true);
+    assert_eq!(
+        ids(&second),
+        vec![("harness.alpha".into(), "authorized-old".into(), 0)]
+    );
+    assert!(!second.page.has_more);
+}
+
+#[test]
 fn v2_d05_ties() {
     let connection = database();
     add_source(&connection, 2, "harness.beta", 2, "session-b");
