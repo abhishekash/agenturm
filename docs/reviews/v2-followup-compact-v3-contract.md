@@ -39,7 +39,17 @@ inventories:
 - v1: exact C24 inventory, unchanged.
 - v2: exact C25 inventory, unchanged (v1 plus telemetry admission and push
   export).
-- v3: exact v2 inventory plus the four module fragments below. Never derive
+- v3: exact v2 inventory plus these exact objects (definitions are fixed by
+  the module fragments at their task commits): tables
+  `agenturm_evidence_blocks`, `agenturm_v3_replay_blocks`,
+  `agenturm_v3_replay_overflow`, `agenturm_work_summaries`,
+  `agenturm_e06_usage_rollups`, and `agenturm_e06_host_rollups`; indexes
+  `agenturm_evidence_blocks_by_owner`,
+  `agenturm_work_summaries_by_snapshot`,
+  `agenturm_e06_usage_rollups_by_watermark`, and
+  `agenturm_e06_host_rollups_by_watermark`. The replay module has no secondary
+  indexes; its two tables' primary keys are the lookup indexes. The five
+  fragments are D02, D06, E05, and the two E06 reducer fragments. Never derive
   the v2 expected inventory from the v3 schema.
 
 The C24 `supported_capabilities()` method and
@@ -135,6 +145,26 @@ evidence; the D02 helper itself is not authorization. E06 uses a pinned
 watermark, it returns explicit partial/unavailable coverage, never current
 totals masquerading as historical values.
 
+For private evidence, the D02 facade receives both the expected
+`ContentGrantScope` and caller's `ContentGrant`. It checks that the grant's
+embedded scope equals the expected scope, fetches the currently enabled grant
+for that exact `(source_id, ContentKind, source_fingerprint)` inside the same
+SQLite read transaction, and requires exact equality with the supplied grant.
+Absent, revoked, stale, differently fingerprinted, or wrong-kind grants fail
+closed before any block BLOB is read. `EvidenceOwner.source_id` must equal the
+grant scope's source ID; `access_domain` must equal the lowercase hex encoding
+of the current grant's 32-byte `binding_fingerprint()`; session scope is
+separately checked against the authorized query. The adapter does not supply
+or derive this binding. A successful authorization is rechecked at the
+disclosure fence, not merely when evidence is admitted.
+
+E06 snapshot arguments first pass the existing compact `ReadSnapshot`
+resolver. Future, expired/below-retention-floor, or wrong-incarnation tokens
+return existing typed snapshot errors; they are not converted to bucket
+coverage. Contribution selection and correction state are evaluated as of the
+resolved watermark. Only a valid token for which a rollup lacks complete
+historical coverage may return partial or unavailable bucket coverage.
+
 ## Schema capability set
 
 Format v3 preserves the existing v2 tables and supported C07–C09,
@@ -144,10 +174,17 @@ for these capabilities:
 1. **D02 — evidence blocks:** an in-database bounded frame BLOB table. A block
    has one exact source/session/access-domain owner, codec/frame version,
    checksum, record count, compressed and uncompressed lengths, time bounds,
-   archive time and the encoded frame. The BLOB is verified against every
-   duplicated header before returning records. Source-wide scope is distinct
-   from session scope. Cross-source or cross-access-domain grouping is
-   forbidden. Oversized records remain on the hot path and are reported.
+   archive time and encoded frame. `read_evidence_blocks_in` verifies every
+   duplicated header and returns `StoredEvidenceBlock` values including
+   decoded records; it never exposes an unverified frame. Its row limit is
+   `1..=8`, each frame is at most 524,344 bytes and each decoded block at most
+   262,144 bytes, so one call reads at most 4,194,752 stored frame bytes and
+   2,097,152 decoded record bytes, excluding small fixed metadata. Archive
+   batches accept at most 4,096 inputs and build codec-bounded blocks of at
+   most 128 records and 262,144 uncompressed bytes. Source-wide scope is
+   distinct from session scope. Cross-source or cross-access-domain grouping
+   is forbidden. Oversized records remain on the hot path and are reported by
+   original input index.
 2. **D06 — replay index:** exact retired-event identity and digest information
    sufficient to preserve request replay, event conflict, revision and
    post-retention correction semantics. The logical key is exact
@@ -171,8 +208,8 @@ for these capabilities:
    rather than inventing totals.
 
 Concrete DDL belongs to one compact-v3 schema bundle, composed in one place and
-used by both fresh creation and exact-shape validation. Each worker may define
-an isolated module schema fragment and connection-level helpers, but may not
+used by both fresh creation and exact-shape validation. Each worker defines
+one or (E06) two isolated module schema fragments and transaction-level helpers, but may not
 register DDL, change format markers, edit shared schema validators, or wire
 cross-module hooks. The orchestrator owns the final object inventory and
 coordinates all fragments before v3 is exposed.
@@ -194,7 +231,7 @@ serialized by the orchestrator.
 
 ## Required invariants and integration order
 
-1. Freeze the v3 schema object inventory and the four module-to-store function
+1. Freeze the v3 schema object inventory and the five module-to-store function
    signatures before any worker changes shared code.
 2. Implement D02, D06, E05 and E06 in non-overlapping module/test scopes.
    Preserve existing isolated worktrees; review and reuse their code rather

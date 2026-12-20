@@ -21,6 +21,7 @@ table{width:100%;border-collapse:collapse;display:block;overflow-x:auto}th,td{te
 <p class="meta">Orchestrator proposal · Base <code>89f6fd43f2c462ad16643825edb397c26f87e811</code></p>
 <h1>Agenturm V2 Follow-up Storage Contract</h1>
 <p>D02, D06, E05 and E06 share a single explicit compact-store target and one fresh-only schema contract. This is a library capability proposal; it does not switch application storage.</p>
+<p class="callout"><strong>Summary only:</strong> this HTML is a readable overview. The normative schema object list, Rust signatures, error behavior, authorization binding and snapshot rules are in the adjacent <a href="v2-followup-compact-v3-contract.md">Markdown contract</a>.</p>
 </header>
 <section>
 <h2>Decision: compact format v3</h2>
@@ -35,7 +36,7 @@ table{width:100%;border-collapse:collapse;display:block;overflow-x:auto}th,td{te
 </section>
 <section>
 <h2>Frozen schema and capability contract</h2>
-<p>The marker remains <code>agenturm.storage-v2.schema-36.compact</code>; shape selection also checks <code>storage_schema_version=36</code> and the exact <code>storage_format_version</code>. Validation uses a separate canonical inventory for each format: v1 is the exact C24 inventory, v2 is the exact C25 inventory, and v3 is the exact v2 inventory plus the four module fragments below. Never derive the expected v2 shape from v3.</p>
+<p>The marker remains <code>agenturm.storage-v2.schema-36.compact</code>; shape selection also checks <code>storage_schema_version=36</code> and the exact <code>storage_format_version</code>. Validation uses a separate canonical inventory for each format: v1 is the exact C24 inventory, v2 is the exact C25 inventory, and v3 is the exact v2 inventory plus six exact tables and four indexes. The five fragments are D02, D06, E05, and the two E06 reducer fragments. Never derive the expected v2 shape from v3.</p>
 <p>The C24 zero-argument <code>supported_capabilities()</code> and <code>SUPPORTED_COMPACT_CAPABILITIES</code> remain the exact six-item v1 list. Per-file <code>available_capabilities()</code> is:</p>
 <table>
 <thead><tr><th>Version</th><th>Exact set</th></tr></thead>
@@ -55,15 +56,15 @@ table{width:100%;border-collapse:collapse;display:block;overflow-x:auto}th,td{te
 <li>E05: <code>apply_summary_update_in(tx, update)</code>; <code>query_work_summaries_in(tx, query, pinned_snapshot)</code>.</li>
 <li>E06: <code>apply_usage_rollup_in(tx, update)</code>, <code>apply_host_rollup_in(tx, update)</code>, and corresponding bounded queries that take a pinned snapshot.</li>
 </ul>
-<p>Public facade methods accept an explicit authorized scope and optional <code>ReadSnapshot</code>. The facade validates current <code>ContentGrant</code> for the exact source inside the same read fence; D02 helpers do not authorize. E06 historical reads use the supplied snapshot watermark or return explicit partial/unavailable coverage, never current totals disguised as historical data.</p>
+<p>Public facade methods accept an explicit authorized scope and optional <code>ReadSnapshot</code>. The facade validates the current <code>ContentGrant</code> for the exact <code>(source_id, ContentKind, source_fingerprint)</code> inside the same read fence; absent, stale, revoked, wrong-kind or wrong-source grants fail closed. For private D02 evidence, owner source must match and access_domain is the lowercase hex grant binding fingerprint; D02 helpers do not authorize. E06 uses the existing compact snapshot-token resolver: future, expired and wrong-incarnation tokens return typed snapshot errors. For valid tokens, historical contribution/correction state is evaluated at the resolved watermark; partial/unavailable coverage is only for missing proof of a valid historical bucket.</p>
 </section>
 <section>
 <h2>V3 capability families</h2>
 <ol>
-<li><strong>D02 evidence blocks:</strong> bounded in-SQLite BLOB frames, exact source/session/access-domain ownership; source-wide scope is distinct from session scope. Include frame/codec versions, checksum, record count, compressed/uncompressed lengths and time bounds. Verify every duplicated header. Keep oversized records hot and report them; never group across sources or access domains.</li>
+<li><strong>D02 evidence blocks:</strong> bounded in-SQLite BLOB frames, exact source/session/access-domain ownership; source-wide scope is distinct from session scope. Include frame/codec versions, checksum, record count, compressed/uncompressed lengths, time bounds and archive time. Verify every duplicated header before returning decoded records. Reads cap at eight blocks (524,344-byte frame and 262,144-byte decoded limits per block). Keep oversized records hot and report input indices; never group across sources or access domains.</li>
 <li><strong>D06 replay index:</strong> preserve exact <code>(source,event,revision)</code> identity and full 32-byte digest, existing request receipts and history-batch identity. Preserve exact replay/conflict, correction and post-retention behavior. No TTL-only deletion, truncated digest or probabilistic-only check.</li>
-<li><strong>E05 work summaries:</strong> typed provider-neutral facts keyed by exact source/session/worker scope, with version, history watermark, coverage and evidence references. No prompt, command, private payload or provider inference. Corrections atomic; pinned reads never substitute current state.</li>
-<li><strong>E06 rollups:</strong> bounded daily usage and hourly host aggregates. Bucket keys include timezone ID, local label and UTC half-open bounds for DST correctness. Preserve native/span dedupe, known counts, reported costs by currency and explicit coverage. Host aggregation retains unit, count, min, max and exact sum only for supported additive metrics. Exact event/revision state makes correction idempotent; retention folds details once and reports unverifiable corrections rather than inventing totals.</li>
+<li><strong>E05 work summaries:</strong> typed provider-neutral facts keyed by exact source/session/worker/turn scope, with schema version, history watermark, explicit coverage and exact evidence references. No prompt, command, private payload or provider inference. Corrections across affected scopes are atomic; backfill/maintenance are explicit; pinned reads never substitute current state.</li>
+<li><strong>E06 rollups:</strong> bounded daily usage and hourly host aggregates keyed by source/session scope, timezone ID, local label and UTC half-open bounds for DST correctness. Preserve native/span dedupe, known counts, reported costs by currency and explicit coverage. Host aggregation retains unit, count, min, max and exact sum only for supported additive metrics. Exact event/revision state makes correction idempotent; retention folds details once and reports unverifiable corrections rather than inventing totals.</li>
 </ol>
 <p>Concrete DDL is composed once into the v3 exact schema inventory. Modules may own schema fragments and connection-level helpers, but the orchestrator alone registers DDL and changes validators or shared hooks.</p>
 </section>
