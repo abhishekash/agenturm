@@ -266,6 +266,12 @@ pub struct HostRollup {
     source_id: String,
     bucket: TimeBucket,
     details: BTreeMap<String, HostSampleRecord>,
+    #[serde(default)]
+    tombstones: BTreeMap<String, HostSampleRecord>,
+    // Missing in older serialized state: fail closed rather than allowing a
+    // replay whose removal revision was not retained to re-enter the bucket.
+    #[serde(default)]
+    tombstone_index_complete: bool,
     expired_keys: BTreeMap<String, u32>,
     expired_index_complete: bool,
     folded: HostAccumulator,
@@ -283,6 +289,8 @@ impl HostRollup {
             source_id,
             bucket,
             details: BTreeMap::new(),
+            tombstones: BTreeMap::new(),
+            tombstone_index_complete: true,
             expired_keys: BTreeMap::new(),
             expired_index_complete: true,
             folded: HostAccumulator::default(),
@@ -306,9 +314,36 @@ impl HostRollup {
             if record.source_id == self.source_id
                 && self.bucket.contains(record.observed_at_unix_ns)
             {
+                self.tombstones.remove(&key);
                 self.details.insert(key, record);
             } else {
                 self.details.remove(&key);
+                self.remember_tombstone(key, record);
+            }
+            self.coverage.details_retained = self.details.len();
+            return Ok(true);
+        }
+        if let Some(current) = self.tombstones.get(&key) {
+            if record.revision < current.revision {
+                return Ok(false);
+            }
+            if record.revision == current.revision {
+                if record == *current {
+                    return Ok(false);
+                }
+                return Err("host event revision conflicts with removed contribution");
+            }
+            if record.source_id == self.source_id
+                && self.bucket.contains(record.observed_at_unix_ns)
+            {
+                if self.details.len() >= MAX_HOST_ROLLUP_DETAILS {
+                    self.coverage.mark_partial(CoverageReason::ScanLimit);
+                    return Err("host rollup detail limit exceeded");
+                }
+                self.tombstones.remove(&key);
+                self.details.insert(key, record);
+            } else {
+                self.tombstones.insert(key, record);
             }
             self.coverage.details_retained = self.details.len();
             return Ok(true);
@@ -321,7 +356,9 @@ impl HostRollup {
                 .mark_partial(CoverageReason::UnverifiableCorrection);
             return Ok(false);
         }
-        if !self.expired_index_complete && self.coverage.details_expired > 0 {
+        if (!self.expired_index_complete && self.coverage.details_expired > 0)
+            || !self.tombstone_index_complete
+        {
             self.coverage
                 .mark_partial(CoverageReason::UnverifiableCorrection);
             return Ok(false);
@@ -375,6 +412,16 @@ impl HostRollup {
             sample_count: totals.sample_count,
             metrics: totals.public(),
             coverage,
+        }
+    }
+
+    fn remember_tombstone(&mut self, key: String, record: HostSampleRecord) {
+        if self.tombstones.contains_key(&key) {
+            self.tombstones.insert(key, record);
+        } else if self.tombstones.len() < MAX_HOST_ROLLUP_IDENTITIES {
+            self.tombstones.insert(key, record);
+        } else {
+            self.tombstone_index_complete = false;
         }
     }
 }
@@ -645,6 +692,7 @@ fn validate_stored_host_state(
     if state.source_id != source_id
         || state.bucket != *bucket
         || state.details.len() > MAX_HOST_ROLLUP_DETAILS
+        || state.tombstones.len() > MAX_HOST_ROLLUP_IDENTITIES
         || state.expired_keys.len() > MAX_HOST_ROLLUP_IDENTITIES
         || state
             .folded
@@ -655,6 +703,11 @@ fn validate_stored_host_state(
             *key != record_key(&row.source_id, &row.event_id)
                 || row.source_id != source_id
                 || !bucket.contains(row.observed_at_unix_ns)
+                || validate_record(row).is_err()
+        })
+        || state.tombstones.iter().any(|(key, row)| {
+            *key != record_key(&row.source_id, &row.event_id)
+                || (row.source_id == source_id && bucket.contains(row.observed_at_unix_ns))
                 || validate_record(row).is_err()
         })
     {

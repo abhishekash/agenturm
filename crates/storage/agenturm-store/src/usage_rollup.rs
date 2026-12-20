@@ -416,6 +416,12 @@ pub struct UsageRollup {
     bucket: TimeBucket,
     scope: UsageScope,
     details: BTreeMap<String, UsageRecord>,
+    #[serde(default)]
+    tombstones: BTreeMap<String, UsageRecord>,
+    // Missing in older serialized state: fail closed rather than allowing a
+    // replay whose removal revision was not retained to re-enter the bucket.
+    #[serde(default)]
+    tombstone_index_complete: bool,
     expired_keys: BTreeMap<String, u32>,
     expired_index_complete: bool,
     folded: UsageAccumulator,
@@ -429,6 +435,8 @@ impl UsageRollup {
             bucket,
             scope,
             details: BTreeMap::new(),
+            tombstones: BTreeMap::new(),
+            tombstone_index_complete: true,
             expired_keys: BTreeMap::new(),
             expired_index_complete: true,
             folded: UsageAccumulator {
@@ -455,9 +463,36 @@ impl UsageRollup {
             if record_in_scope(&record, &self.scope)
                 && self.bucket.contains(record.observed_at_unix_ns)
             {
+                self.tombstones.remove(&key);
                 self.details.insert(key, record);
             } else {
                 self.details.remove(&key);
+                self.remember_tombstone(key, record);
+            }
+            self.rebuild_detail_coverage();
+            return Ok(true);
+        }
+        if let Some(current) = self.tombstones.get(&key) {
+            if record.revision < current.revision {
+                return Ok(false);
+            }
+            if record.revision == current.revision {
+                if record == *current {
+                    return Ok(false);
+                }
+                return Err("usage event revision conflicts with removed contribution");
+            }
+            if record_in_scope(&record, &self.scope)
+                && self.bucket.contains(record.observed_at_unix_ns)
+            {
+                if self.details.len() >= MAX_USAGE_ROLLUP_DETAILS {
+                    self.coverage.mark_partial(CoverageReason::ScanLimit);
+                    return Err("usage rollup detail limit exceeded");
+                }
+                self.tombstones.remove(&key);
+                self.details.insert(key, record);
+            } else {
+                self.tombstones.insert(key, record);
             }
             self.rebuild_detail_coverage();
             return Ok(true);
@@ -470,7 +505,9 @@ impl UsageRollup {
                 .mark_partial(CoverageReason::UnverifiableCorrection);
             return Ok(false);
         }
-        if !self.expired_index_complete && self.coverage.details_expired > 0 {
+        if (!self.expired_index_complete && self.coverage.details_expired > 0)
+            || !self.tombstone_index_complete
+        {
             self.coverage
                 .mark_partial(CoverageReason::UnverifiableCorrection);
             return Ok(false);
@@ -538,6 +575,16 @@ impl UsageRollup {
 
     fn rebuild_detail_coverage(&mut self) {
         self.coverage.details_retained = self.details.len();
+    }
+
+    fn remember_tombstone(&mut self, key: String, record: UsageRecord) {
+        if self.tombstones.contains_key(&key) {
+            self.tombstones.insert(key, record);
+        } else if self.tombstones.len() < MAX_USAGE_ROLLUP_IDENTITIES {
+            self.tombstones.insert(key, record);
+        } else {
+            self.tombstone_index_complete = false;
+        }
     }
 }
 
@@ -889,11 +936,17 @@ fn validate_stored_usage_state(
     if state.scope != *scope
         || state.bucket != *bucket
         || state.details.len() > MAX_USAGE_ROLLUP_DETAILS
+        || state.tombstones.len() > MAX_USAGE_ROLLUP_IDENTITIES
         || state.expired_keys.len() > MAX_USAGE_ROLLUP_IDENTITIES
         || state.details.iter().any(|(key, row)| {
             *key != record_key(&row.source_id, &row.event_id)
                 || !record_in_scope(row, scope)
                 || !bucket.contains(row.observed_at_unix_ns)
+                || validate_record(row).is_err()
+        })
+        || state.tombstones.iter().any(|(key, row)| {
+            *key != record_key(&row.source_id, &row.event_id)
+                || (record_in_scope(row, scope) && bucket.contains(row.observed_at_unix_ns))
                 || validate_record(row).is_err()
         })
     {

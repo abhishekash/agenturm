@@ -594,6 +594,196 @@ fn v2_e06_late_correction_recomputes_affected_buckets_at_watermark() {
 }
 
 #[test]
+fn v2_e06_usage_moved_tombstone_rejects_stale_older_revision_replay() {
+    let connection = setup();
+    let old_bucket = bucket("UTC", "2030-03-10", 10 * DAY_NS, 11 * DAY_NS);
+    let new_bucket = bucket("UTC", "2030-03-11", 11 * DAY_NS, 12 * DAY_NS);
+    let scope = UsageScope::new("harness.fixture", Some("session-a".into())).unwrap();
+    let original = native(
+        "harness.fixture",
+        "moved-usage-event",
+        10 * DAY_NS + 1,
+        "session-a",
+        Some(5),
+    );
+    let correction = usage_record(
+        "harness.fixture",
+        "moved-usage-event",
+        1,
+        11 * DAY_NS + 1,
+        Some("session-a"),
+        UsageEvidence::Native(UsageValues::new([Some(8), None, None, None, None, None])),
+    );
+
+    let tx = connection.unchecked_transaction().unwrap();
+    apply_usage_rollup_in(
+        &tx,
+        &UsageRollupUpdate {
+            scope: scope.clone(),
+            bucket: old_bucket.clone(),
+            history_sequence: 1,
+            record: original.clone(),
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let tx = connection.unchecked_transaction().unwrap();
+    for (window, record) in [
+        (old_bucket.clone(), correction.clone()),
+        (new_bucket.clone(), correction.clone()),
+    ] {
+        apply_usage_rollup_in(
+            &tx,
+            &UsageRollupUpdate {
+                scope: scope.clone(),
+                bucket: window,
+                history_sequence: 2,
+                record,
+            },
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+
+    let tx = connection.unchecked_transaction().unwrap();
+    apply_usage_rollup_in(
+        &tx,
+        &UsageRollupUpdate {
+            scope: scope.clone(),
+            bucket: old_bucket.clone(),
+            history_sequence: 3,
+            record: original,
+        },
+    )
+    .unwrap();
+    // Exact replay of the moved revision remains idempotent in the old bucket.
+    apply_usage_rollup_in(
+        &tx,
+        &UsageRollupUpdate {
+            scope: scope.clone(),
+            bucket: old_bucket.clone(),
+            history_sequence: 3,
+            record: correction,
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let tx = connection.unchecked_transaction().unwrap();
+    let page = query_usage_rollups_in(
+        &tx,
+        &usage_query(scope, vec![old_bucket, new_bucket]),
+        ReadSnapshot::new(3, None),
+    )
+    .unwrap();
+    assert_eq!(page.buckets[0].totals.as_ref().unwrap().native.reports, 0);
+    assert_eq!(
+        page.buckets[0]
+            .totals
+            .as_ref()
+            .unwrap()
+            .coverage
+            .details_expired,
+        0
+    );
+    assert_eq!(
+        page.buckets[1].totals.as_ref().unwrap().native.sums[0],
+        Some(8)
+    );
+    tx.commit().unwrap();
+}
+
+#[test]
+fn v2_e06_host_moved_tombstone_rejects_stale_older_revision_replay() {
+    let connection = setup();
+    let old_bucket = bucket("UTC", "2030-03-10T10", 10 * HOUR_NS, 11 * HOUR_NS);
+    let new_bucket = bucket("UTC", "2030-03-10T11", 11 * HOUR_NS, 12 * HOUR_NS);
+    let original = host_record("moved-host-event", 0, 10 * HOUR_NS + 1, Some(20));
+    let correction = host_record("moved-host-event", 1, 11 * HOUR_NS + 1, Some(30));
+
+    let tx = connection.unchecked_transaction().unwrap();
+    apply_host_rollup_in(
+        &tx,
+        &HostRollupUpdate {
+            source_id: "host.fixture".into(),
+            bucket: old_bucket.clone(),
+            history_sequence: 1,
+            record: original.clone(),
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let tx = connection.unchecked_transaction().unwrap();
+    for window in [old_bucket.clone(), new_bucket.clone()] {
+        apply_host_rollup_in(
+            &tx,
+            &HostRollupUpdate {
+                source_id: "host.fixture".into(),
+                bucket: window,
+                history_sequence: 2,
+                record: correction.clone(),
+            },
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+
+    let tx = connection.unchecked_transaction().unwrap();
+    apply_host_rollup_in(
+        &tx,
+        &HostRollupUpdate {
+            source_id: "host.fixture".into(),
+            bucket: old_bucket.clone(),
+            history_sequence: 3,
+            record: original,
+        },
+    )
+    .unwrap();
+    apply_host_rollup_in(
+        &tx,
+        &HostRollupUpdate {
+            source_id: "host.fixture".into(),
+            bucket: old_bucket.clone(),
+            history_sequence: 3,
+            record: correction.clone(),
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let tx = connection.unchecked_transaction().unwrap();
+    let page = query_host_rollups_in(
+        &tx,
+        &host_query(vec![old_bucket, new_bucket]),
+        ReadSnapshot::new(3, None),
+    )
+    .unwrap();
+    let old = page.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(old.sample_count, 0);
+    assert_eq!(
+        old.metrics
+            .iter()
+            .find(|metric| metric.metric == HostMetric::Load1mMilli)
+            .unwrap()
+            .sum,
+        None
+    );
+    let new = page.buckets[1].totals.as_ref().unwrap();
+    assert_eq!(
+        new.metrics
+            .iter()
+            .find(|metric| metric.metric == HostMetric::Load1mMilli)
+            .unwrap()
+            .sum
+            .as_deref(),
+        Some("30")
+    );
+    tx.commit().unwrap();
+}
+
+#[test]
 fn v2_e06_expiry_folds_exactly_once_and_marks_late_corrections_unverifiable() {
     let connection = setup();
     let usage_window = bucket("UTC", "2030-04-01", 4 * DAY_NS, 5 * DAY_NS);
