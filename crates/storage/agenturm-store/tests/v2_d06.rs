@@ -1,0 +1,675 @@
+//! Synthetic contract tests for the isolated compact-v3 replay index.
+//!
+//! These tests exercise the module against its local schema fragment. They do
+//! not imply that CompactStore admission, retention, projection, or capability
+//! hooks are integrated; those remain orchestrator-owned.
+
+#[path = "../src/replay_index.rs"]
+mod replay_index;
+
+use replay_index::{
+    ReplayIndexError, RetiredEvent, SCHEMA_FRAGMENT, V3_CAPABILITY_NAME,
+    has_newer_retired_revision_in, latest_retired_revision_in, prior_event_digest_in,
+    record_retired_event_in, record_retired_events_in, validate_schema,
+};
+use rusqlite::{Connection, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
+
+const SOURCE: &str = "fixture.source";
+
+fn digest(seed: &str) -> [u8; 32] {
+    Sha256::digest(seed.as_bytes()).into()
+}
+
+fn database() -> Connection {
+    let connection = Connection::open_in_memory().expect("open synthetic database");
+    connection
+        .execute_batch(SCHEMA_FRAGMENT)
+        .expect("install isolated replay schema");
+    validate_schema(&connection).expect("validate isolated replay schema");
+    connection
+}
+
+fn write_retired(
+    connection: &mut Connection,
+    source: &str,
+    event: &str,
+    revision: u32,
+    event_digest: [u8; 32],
+) -> Result<(), ReplayIndexError> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin writer transaction");
+    record_retired_event_in(&transaction, source, event, revision, event_digest)?;
+    transaction.commit().expect("commit writer transaction");
+    Ok(())
+}
+
+fn create_receipt_fixture(connection: &Connection) {
+    connection
+        .execute_batch(
+            "CREATE TABLE agenturm_ingest_receipts (
+                 request_id TEXT PRIMARY KEY NOT NULL,
+                 source_id TEXT NOT NULL,
+                 batch_digest BLOB NOT NULL,
+                 event_count INTEGER NOT NULL
+             );
+             CREATE TABLE agenturm_history_batches (
+                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                 request_id TEXT NOT NULL UNIQUE,
+                 admitted_at_unix_ns INTEGER NOT NULL
+             );
+             CREATE TABLE fixture_source_state (
+                 source_id TEXT PRIMARY KEY NOT NULL,
+                 cursor TEXT NOT NULL
+             );",
+        )
+        .expect("create synthetic authoritative receipt controls");
+}
+
+fn seed_receipt(connection: &Connection, request_id: &str, request_digest: [u8; 32]) {
+    connection
+        .execute(
+            "INSERT INTO agenturm_ingest_receipts
+                 (request_id, source_id, batch_digest, event_count)
+             VALUES (?1, ?2, ?3, 1)",
+            params![request_id, SOURCE, request_digest.as_slice()],
+        )
+        .expect("seed exact request receipt");
+    connection
+        .execute(
+            "INSERT INTO agenturm_history_batches (sequence, request_id, admitted_at_unix_ns)
+             VALUES (73, ?1, 123)",
+            [request_id],
+        )
+        .expect("seed exact history-batch identity");
+}
+
+fn assert_receipt_unchanged(connection: &Connection, request_id: &str, expected: [u8; 32]) {
+    let (source, stored_digest, event_count): (String, Vec<u8>, i64) = connection
+        .query_row(
+            "SELECT source_id, batch_digest, event_count
+             FROM agenturm_ingest_receipts WHERE request_id = ?1",
+            [request_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read authoritative receipt");
+    assert_eq!(source, SOURCE);
+    assert_eq!(stored_digest, expected);
+    assert_eq!(event_count, 1);
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT sequence FROM agenturm_history_batches WHERE request_id = ?1",
+                [request_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("read authoritative history identity"),
+        73
+    );
+}
+
+#[test]
+fn v2_d06_exact_old_identical_replay_is_zero_write_and_receipts_remain_authoritative() {
+    assert_eq!(V3_CAPABILITY_NAME, "ReplayIndex");
+    let mut connection = database();
+    create_receipt_fixture(&connection);
+    let request_digest = digest("request-batch");
+    seed_receipt(&connection, "request-original", request_digest);
+    let event_digest = digest("retired-event");
+    write_retired(&mut connection, SOURCE, "event-older", 2, event_digest)
+        .expect("write retired event");
+
+    let before_replay = connection.total_changes();
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin replay transaction");
+    assert_eq!(
+        prior_event_digest_in(&transaction, SOURCE, "event-older", 2)
+            .expect("read exact old digest"),
+        Some(event_digest)
+    );
+    record_retired_event_in(&transaction, SOURCE, "event-older", 2, event_digest)
+        .expect("exact replay must be accepted");
+    assert_eq!(
+        transaction.total_changes(),
+        before_replay,
+        "identical replay must not write a row or rewrite a block"
+    );
+    transaction.commit().expect("commit zero-write replay");
+
+    assert_receipt_unchanged(&connection, "request-original", request_digest);
+}
+
+#[test]
+fn v2_d06_conflict_changed_old_payload_is_rejected_by_all_digest_bytes() {
+    let mut connection = database();
+    let original = digest("old-payload");
+    write_retired(&mut connection, SOURCE, "event-conflict", 4, original)
+        .expect("write original retired event");
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin conflicting replay");
+    let changed = digest("changed-old-payload");
+    assert!(matches!(
+        record_retired_event_in(&transaction, SOURCE, "event-conflict", 4, changed),
+        Err(ReplayIndexError::EventConflict { event_id }) if event_id == "event-conflict"
+    ));
+    drop(transaction);
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin exact read");
+    assert_eq!(
+        prior_event_digest_in(&transaction, SOURCE, "event-conflict", 4)
+            .expect("read retained digest"),
+        Some(original)
+    );
+    transaction.commit().expect("close read transaction");
+}
+
+#[test]
+fn v2_d06_older_retired_correction_blocks_restoring_old_content() {
+    let mut connection = database();
+    let original = digest("revision-zero");
+    let correction = digest("revision-two");
+    write_retired(&mut connection, SOURCE, "event-corrected", 0, original)
+        .expect("write original revision");
+    write_retired(&mut connection, SOURCE, "event-corrected", 2, correction)
+        .expect("write correcting revision");
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin correction checks");
+    assert_eq!(
+        prior_event_digest_in(&transaction, SOURCE, "event-corrected", 0)
+            .expect("read exact old revision"),
+        Some(original)
+    );
+    assert_eq!(
+        latest_retired_revision_in(&transaction, SOURCE, "event-corrected")
+            .expect("read highest retired revision"),
+        Some(2)
+    );
+    assert!(
+        has_newer_retired_revision_in(&transaction, SOURCE, "event-corrected", 0)
+            .expect("check newer correction")
+    );
+    assert!(
+        !has_newer_retired_revision_in(&transaction, SOURCE, "event-corrected", 2)
+            .expect("check current correction")
+    );
+    assert!(matches!(
+        record_retired_event_in(
+            &transaction,
+            SOURCE,
+            "event-corrected",
+            0,
+            digest("restored-but-changed")
+        ),
+        Err(ReplayIndexError::EventConflict { .. })
+    ));
+    transaction.commit().expect("close correction checks");
+}
+
+#[test]
+fn v2_d06_late_below_cutoff_event_advances_only_a_valid_committed_checkpoint() {
+    let mut connection = database();
+    create_receipt_fixture(&connection);
+    let valid_request_digest = digest("valid-late-request");
+    seed_receipt(&connection, "late-request", valid_request_digest);
+    connection
+        .execute(
+            "INSERT INTO fixture_source_state (source_id, cursor) VALUES (?1, 'cursor-before')",
+            [SOURCE],
+        )
+        .expect("seed source checkpoint");
+    connection
+        .execute_batch(
+            "CREATE TABLE fixture_retention (
+                 singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                 cutoff_unix_ns INTEGER NOT NULL
+             );
+             INSERT INTO fixture_retention VALUES (1, 100);",
+        )
+        .expect("seed retention cutoff");
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin valid late-event transaction");
+    let (stored_source, stored_request_digest): (String, Vec<u8>) = transaction
+        .query_row(
+            "SELECT source_id, batch_digest FROM agenturm_ingest_receipts
+             WHERE request_id = 'late-request'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read exact request identity");
+    assert_eq!(stored_source, SOURCE);
+    assert_eq!(stored_request_digest, valid_request_digest);
+    let observed_at = 50;
+    let cutoff: i64 = transaction
+        .query_row(
+            "SELECT cutoff_unix_ns FROM fixture_retention WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read cutoff");
+    assert!(observed_at < cutoff);
+    record_retired_event_in(
+        &transaction,
+        SOURCE,
+        "late-event",
+        0,
+        digest("late-event-payload"),
+    )
+    .expect("record exact late event");
+    transaction
+        .execute(
+            "UPDATE fixture_source_state SET cursor = 'cursor-after'
+             WHERE source_id = ?1 AND cursor = 'cursor-before'",
+            [SOURCE],
+        )
+        .expect("advance valid source checkpoint");
+    transaction
+        .commit()
+        .expect("commit late event and checkpoint");
+
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT cursor FROM fixture_source_state WHERE source_id = ?1",
+                [SOURCE],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("read committed checkpoint"),
+        "cursor-after"
+    );
+
+    // Reusing a receipt ID with a changed request digest is invalid and must
+    // not advance the checkpoint. The receipt/history identity stays exact.
+    let invalid = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin invalid late retry");
+    let changed_request_digest = digest("different-late-request");
+    let receipt_matches: bool = invalid
+        .query_row(
+            "SELECT EXISTS(
+             SELECT 1 FROM agenturm_ingest_receipts
+             WHERE request_id = 'late-request' AND source_id = ?1 AND batch_digest = ?2
+         )",
+            params![SOURCE, changed_request_digest.as_slice()],
+            |row| row.get(0),
+        )
+        .expect("check exact request receipt");
+    assert!(!receipt_matches);
+    drop(invalid);
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT cursor FROM fixture_source_state WHERE source_id = ?1",
+                [SOURCE],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("read checkpoint after invalid retry"),
+        "cursor-after"
+    );
+    assert_receipt_unchanged(&connection, "late-request", valid_request_digest);
+}
+
+#[test]
+fn v2_d06_crash_rolls_back_replay_index_and_checkpoint_together() {
+    let mut connection = database();
+    create_receipt_fixture(&connection);
+    let request_digest = digest("crash-request");
+    seed_receipt(&connection, "crash-request", request_digest);
+    connection
+        .execute(
+            "INSERT INTO fixture_source_state (source_id, cursor) VALUES (?1, 'before-crash')",
+            [SOURCE],
+        )
+        .expect("seed source checkpoint");
+    let event_digest = digest("crash-event");
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin transaction that will be interrupted");
+    record_retired_event_in(&transaction, SOURCE, "crash-event", 1, event_digest)
+        .expect("write replay index before injected crash");
+    transaction
+        .execute(
+            "UPDATE fixture_source_state SET cursor = 'must-rollback' WHERE source_id = ?1",
+            [SOURCE],
+        )
+        .expect("write checkpoint before injected crash");
+    transaction.rollback().expect("rollback injected crash");
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin post-crash checks");
+    assert_eq!(
+        prior_event_digest_in(&transaction, SOURCE, "crash-event", 1)
+            .expect("read post-crash event digest"),
+        None
+    );
+    assert_eq!(
+        transaction
+            .query_row(
+                "SELECT cursor FROM fixture_source_state WHERE source_id = ?1",
+                [SOURCE],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("read post-crash checkpoint"),
+        "before-crash"
+    );
+    transaction.commit().expect("close post-crash checks");
+    assert_receipt_unchanged(&connection, "crash-request", request_digest);
+}
+
+#[test]
+fn v2_d06_oversized_revision_group_uses_bounded_exact_overflow() {
+    let mut connection = database();
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin oversized event fixture");
+    for revision in 0..=replay_index::MAX_BLOCK_RECORDS as u32 {
+        record_retired_event_in(
+            &transaction,
+            SOURCE,
+            "event-with-many-revisions",
+            revision,
+            digest(&format!("revision-{revision}")),
+        )
+        .expect("record full exact revision");
+    }
+    let overflow_count: i64 = transaction
+        .query_row(
+            "SELECT COUNT(*) FROM agenturm_v3_replay_overflow
+             WHERE source_id = ?1 AND event_id = 'event-with-many-revisions'",
+            [SOURCE],
+            |row| row.get(0),
+        )
+        .expect("count overflow rows");
+    assert_eq!(overflow_count, (replay_index::MAX_BLOCK_RECORDS + 1) as i64);
+    assert_eq!(
+        latest_retired_revision_in(&transaction, SOURCE, "event-with-many-revisions")
+            .expect("read exact overflow head"),
+        Some(replay_index::MAX_BLOCK_RECORDS as u32)
+    );
+    transaction
+        .commit()
+        .expect("commit oversized event fixture");
+}
+
+#[test]
+fn v2_d06_split_frames_keep_exact_locators_across_boundaries() {
+    let mut connection = database();
+    let records = (0..300)
+        .map(|index| RetiredEvent {
+            source_id: SOURCE.to_owned(),
+            event_id: format!("event/{index:04}"),
+            revision: 0,
+            event_digest: digest(&format!("split-event-{index}")),
+        })
+        .collect::<Vec<_>>();
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin split-frame fixture");
+    record_retired_events_in(&transaction, &records).expect("pack records into exact frames");
+    assert_eq!(
+        transaction
+            .query_row(
+                "SELECT COUNT(*) FROM agenturm_v3_replay_blocks",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("count bounded frames"),
+        2
+    );
+    for (index, record) in records.iter().enumerate() {
+        assert_eq!(
+            prior_event_digest_in(
+                &transaction,
+                &record.source_id,
+                &record.event_id,
+                record.revision
+            )
+            .expect("read exact record across frame boundary"),
+            Some(record.event_digest),
+            "record {index} lost its exact digest"
+        );
+    }
+    assert_eq!(
+        prior_event_digest_in(&transaction, SOURCE, "event/0150-a", 0)
+            .expect("check exact gap lookup"),
+        None,
+        "a locator range must not act as probabilistic membership"
+    );
+    transaction.commit().expect("commit split-frame fixture");
+}
+
+#[test]
+fn v2_d06_integrity_tampered_compressed_frame_fails_closed() {
+    let mut connection = database();
+    write_retired(
+        &mut connection,
+        SOURCE,
+        "event-integrity",
+        0,
+        digest("integrity-payload"),
+    )
+    .expect("write integrity fixture");
+    connection
+        .execute(
+            "UPDATE agenturm_v3_replay_blocks
+             SET frame = zeroblob(length(frame)) WHERE source_id = ?1",
+            [SOURCE],
+        )
+        .expect("tamper compressed frame");
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin integrity read");
+    assert!(matches!(
+        prior_event_digest_in(&transaction, SOURCE, "event-integrity", 0),
+        Err(ReplayIndexError::CorruptState(_))
+    ));
+    transaction.commit().expect("close integrity read");
+}
+
+#[test]
+fn v2_d06_growth_reports_exact_retired_and_mandatory_receipt_bytes() {
+    const ROWS: usize = 1024;
+    let mut measurements = Vec::new();
+    for (profile, source, long_events, long_requests) in [
+        ("short", "s".to_owned(), false, false),
+        ("long", "s".repeat(96), true, true),
+    ] {
+        let legacy = growth_database(false);
+        let compact = growth_database(true);
+        seed_growth_rows(&legacy, &source, long_events, long_requests, ROWS, false);
+        seed_growth_rows(&compact, &source, long_events, long_requests, ROWS, true);
+
+        let legacy_retired = dbstat_bytes(
+            &legacy,
+            &[
+                "agenturm_retired_observations",
+                "sqlite_autoindex_agenturm_retired_observations_1",
+            ],
+        );
+        let compact_retired = dbstat_bytes(
+            &compact,
+            &["agenturm_v3_replay_blocks", "agenturm_v3_replay_overflow"],
+        );
+        let receipt_names = [
+            "agenturm_ingest_receipts",
+            "sqlite_autoindex_agenturm_ingest_receipts_1",
+            "agenturm_history_batches",
+            "sqlite_autoindex_agenturm_history_batches_1",
+        ];
+        let legacy_receipt_history = dbstat_bytes(&legacy, &receipt_names);
+        let compact_receipt_history = dbstat_bytes(&compact, &receipt_names);
+        assert_eq!(
+            legacy_receipt_history, compact_receipt_history,
+            "D06 must not rewrite or compact authoritative receipts/history identities"
+        );
+        assert!(
+            compact_retired < legacy_retired,
+            "{profile} replay metadata did not shrink: legacy={legacy_retired}, compact={compact_retired}"
+        );
+        measurements.push((
+            profile,
+            legacy_retired,
+            compact_retired,
+            compact_receipt_history,
+        ));
+    }
+
+    for (profile, legacy, compact, mandatory) in measurements {
+        eprintln!(
+            "v2_d06_growth profile={profile} retired_legacy_bytes={legacy} \
+             retired_index_bytes={compact} retired_legacy_bytes_per_event={:.2} \
+             retired_index_bytes_per_event={:.2} mandatory_receipt_history_bytes={mandatory} \
+             mandatory_bytes_per_request={:.2}",
+            legacy as f64 / ROWS as f64,
+            compact as f64 / ROWS as f64,
+            mandatory as f64 / ROWS as f64,
+        );
+    }
+}
+
+fn growth_database(with_replay_index: bool) -> Connection {
+    let connection = Connection::open_in_memory().expect("open growth database");
+    connection
+        .execute_batch(
+            "CREATE TABLE agenturm_ingest_receipts (
+                 request_id TEXT PRIMARY KEY NOT NULL,
+                 source_id TEXT NOT NULL,
+                 batch_digest BLOB NOT NULL
+                     CHECK(typeof(batch_digest) = 'blob' AND length(batch_digest) = 32),
+                 event_count INTEGER NOT NULL CHECK(event_count >= 0)
+             );
+             CREATE TABLE agenturm_history_batches (
+                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                 request_id TEXT NOT NULL UNIQUE,
+                 admitted_at_unix_ns INTEGER NOT NULL,
+                 FOREIGN KEY(request_id) REFERENCES agenturm_ingest_receipts(request_id)
+             );",
+        )
+        .expect("create mandatory receipt/history controls");
+    if with_replay_index {
+        connection
+            .execute_batch(SCHEMA_FRAGMENT)
+            .expect("install replay index schema");
+    } else {
+        connection
+            .execute_batch(
+                "CREATE TABLE agenturm_retired_observations (
+                     source_id TEXT NOT NULL,
+                     event_id TEXT NOT NULL,
+                     revision INTEGER NOT NULL CHECK(revision >= 0),
+                     event_digest BLOB NOT NULL
+                         CHECK(typeof(event_digest) = 'blob' AND length(event_digest) = 32),
+                     PRIMARY KEY(source_id, event_id, revision)
+                 );",
+            )
+            .expect("create exact row baseline");
+    }
+    connection
+}
+
+fn seed_growth_rows(
+    connection: &Connection,
+    source: &str,
+    long_events: bool,
+    long_requests: bool,
+    rows: usize,
+    use_replay_index: bool,
+) {
+    let transaction = connection
+        .unchecked_transaction()
+        .expect("begin growth seed");
+    let mut receipts = transaction
+        .prepare(
+            "INSERT INTO agenturm_ingest_receipts
+                 (request_id, source_id, batch_digest, event_count)
+             VALUES (?1, ?2, ?3, 1)",
+        )
+        .expect("prepare synthetic receipt insert");
+    let mut history = transaction
+        .prepare(
+            "INSERT INTO agenturm_history_batches (request_id, admitted_at_unix_ns)
+             VALUES (?1, 1)",
+        )
+        .expect("prepare synthetic history insert");
+    let mut legacy = if use_replay_index {
+        None
+    } else {
+        Some(
+            transaction
+                .prepare(
+                    "INSERT INTO agenturm_retired_observations
+                         (source_id, event_id, revision, event_digest)
+                     VALUES (?1, ?2, 0, ?3)",
+                )
+                .expect("prepare baseline retired insert"),
+        )
+    };
+    let mut retired_records = Vec::new();
+    for index in 0..rows {
+        let event_id = if long_events {
+            format!("event/{:04}/{}/{index:04}", index / 16, "x".repeat(200))
+        } else {
+            format!("e{index:08}")
+        };
+        let request_id = if long_requests {
+            format!("r{}-{index:04}", "q".repeat(92))
+        } else {
+            format!("r{index:08}")
+        };
+        let event_digest = digest(&format!("synthetic-event-{index}"));
+        receipts
+            .execute(params![
+                request_id,
+                source,
+                digest(&format!("synthetic-request-{index}")).as_slice()
+            ])
+            .expect("insert mandatory request receipt");
+        history
+            .execute([&request_id])
+            .expect("insert mandatory history identity");
+        if let Some(statement) = legacy.as_mut() {
+            statement
+                .execute(params![source, event_id, event_digest.as_slice()])
+                .expect("insert exact retired row");
+        } else {
+            retired_records.push(RetiredEvent {
+                source_id: source.to_owned(),
+                event_id,
+                revision: 0,
+                event_digest,
+            });
+        }
+    }
+    drop((receipts, history, legacy));
+    if use_replay_index {
+        record_retired_events_in(&transaction, &retired_records)
+            .expect("insert compressed exact retired records");
+    }
+    transaction.commit().expect("commit growth seed");
+}
+
+fn dbstat_bytes(connection: &Connection, names: &[&str]) -> u64 {
+    let mut total = 0u64;
+    for name in names {
+        let bytes: i64 = connection
+            .query_row(
+                "SELECT COALESCE(SUM(pgsize), 0) FROM dbstat WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .expect("measure SQLite object pages");
+        total += u64::try_from(bytes).expect("non-negative dbstat bytes");
+    }
+    total
+}
