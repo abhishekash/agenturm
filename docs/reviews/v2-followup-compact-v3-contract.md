@@ -192,19 +192,23 @@ telemetry-admission and push-export behavior, then adds exact D/E schema objects
 for these capabilities:
 
 1. **D02 — evidence blocks:** an in-database bounded frame BLOB table. A block
-   has one exact source/session/access-domain owner, codec/frame version,
-   checksum, record count, compressed and uncompressed lengths, time bounds,
-   archive time and encoded frame. `read_evidence_blocks_in` verifies every
-   duplicated header and returns `StoredEvidenceBlock` values including
-   decoded records; it never exposes an unverified frame. Its row limit is
-   `1..=8`, each frame is at most 524,344 bytes and each decoded block at most
-   262,144 bytes, so one call reads at most 4,194,752 stored frame bytes and
-   2,097,152 decoded record bytes, excluding small fixed metadata. Archive
-   batches accept at most 4,096 inputs and build codec-bounded blocks of at
-   most 128 records and 262,144 uncompressed bytes. Source-wide scope is
-   distinct from session scope. Cross-source or cross-access-domain grouping
-   is forbidden. Oversized records remain on the hot path and are reported by
-   original input index.
+    has one exact source/session/access-domain owner, codec/frame version,
+    checksum, a 32-byte `header_digest`, record count, compressed and
+    uncompressed lengths, time bounds, archive time and encoded frame.
+    `header_digest` is SHA-256 over the canonical owner, time bounds and exact
+    D01 frame bytes; it binds duplicated metadata to the frame and detects
+    independent corruption, but is unkeyed and is not an authenticity boundary
+    against a writer that can recompute it. `read_evidence_blocks_in` verifies
+    every duplicated header and returns `StoredEvidenceBlock` values including
+    decoded records; it never exposes an unverified frame. Its row limit is
+    `1..=8`, each frame is at most 524,344 bytes and each decoded block at most
+    262,144 bytes, so one call reads at most 4,194,752 stored frame bytes and
+    2,097,152 decoded record bytes, excluding small fixed metadata. Archive
+    batches accept at most 4,096 inputs and build codec-bounded blocks of at
+    most 128 records and 262,144 uncompressed bytes. Source-wide scope is
+    distinct from session scope. Cross-source or cross-access-domain grouping
+    is forbidden. Oversized records remain on the hot path and are reported by
+    original input index.
 2. **D06 — replay index:** exact retired-event identity and digest information
    sufficient to preserve request replay, event conflict, revision and
    post-retention correction semantics. The logical key is exact
