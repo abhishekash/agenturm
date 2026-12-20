@@ -18,32 +18,25 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::fmt::{self, Display, Formatter};
 
-/// One bounded D04 batch never selects more than one maximum-size D02 block's
-/// worth of logical records for a single exact owner.
+/// One bounded D04 batch is limited to 512 KiB of prepared envelopes, which
+/// D02 may encode as one to three codec-bounded blocks for a single owner.
 pub(crate) const MAX_COMPACTION_BATCH_RECORDS: usize = 128;
 /// Bounds the sum of prepared envelope bytes, not just the selected row count.
 pub(crate) const MAX_COMPACTION_BATCH_BYTES: usize = 512 * 1024;
 const MAX_PROTECTED_REVISIONS: usize = 128;
 const MAX_SELECTION_HEADERS: usize = MAX_COMPACTION_BATCH_RECORDS + MAX_PROTECTED_REVISIONS;
-const MAX_ENVELOPE_METADATA_BYTES: usize = 8
-    + 1
-    + 1
-    + 8
-    + 8
-    + 4
-    + 2
-    + crate::evidence_envelope::MAX_EVENT_ID_BYTES
-    + 3 * (1 + 2 + crate::evidence_envelope::MAX_IDENTITY_ID_BYTES)
-    + 32
-    + 4;
-const MAX_COMPACTION_PAYLOAD_BYTES: usize =
-    crate::evidence_codec::MAX_RECORD_BYTES - MAX_ENVELOPE_METADATA_BYTES;
+const MAX_COMPACTION_PAYLOAD_BYTES: usize = crate::evidence_envelope::MAX_PAYLOAD_BYTES;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct HistoryCompactionGrant {
     pub(crate) source_id: String,
     pub(crate) session_id: Option<String>,
     pub(crate) kind: String,
+    /// The stored observation kind that `kind` authorizes, resolved from the
+    /// content-grant contract by the caller. Callers derive it with
+    /// `ContentKind::observation_kind_name` and `v2_kind::kind_code_for_name`
+    /// so the mapping has one owner and this module carries no provider names.
+    pub(crate) observation_kind_code: i64,
     pub(crate) source_fingerprint: [u8; 32],
     pub(crate) epoch: i64,
     pub(crate) nonce: [u8; 16],
@@ -279,6 +272,7 @@ pub(crate) fn compact_one_batch_with_hook(
             "protected revision list contains duplicates",
         ));
     }
+    let kind_code = observation_kind_for_grant(grant)?;
     let owner = grant.owner()?;
     let cutoff = i64::try_from(cold_before_unix_ns).map_err(|_| {
         HistoryCompactionError::InvalidRequest("cold-history cutoff exceeds SQLite time")
@@ -296,6 +290,7 @@ pub(crate) fn compact_one_batch_with_hook(
             &transaction,
             source_key,
             session_key,
+            kind_code,
             cutoff,
             fence.watermark,
         )?;
@@ -397,11 +392,13 @@ pub(crate) fn compact_one_batch_with_hook(
             session_key,
             &item.candidate.event_id,
             item.candidate.revision,
+            kind_code,
         )?;
         if current.as_ref() != Some(&item.candidate)
             || !is_still_eligible(
                 &transaction,
                 &item.candidate,
+                kind_code,
                 cutoff,
                 fence.watermark,
                 &pins,
@@ -771,10 +768,27 @@ impl SnapshotFence {
     }
 }
 
+/// Accepts only an observation kind code that the stable kind contract
+/// defines. The caller resolves the content grant kind to this code through
+/// the content-grant contract; a grant without an exact observation-kind
+/// mapping must not reach compaction.
+fn observation_kind_for_grant(
+    grant: &HistoryCompactionGrant,
+) -> Result<i64, HistoryCompactionError> {
+    crate::v2_kind::kind_spec(grant.observation_kind_code)
+        .map(|_| grant.observation_kind_code)
+        .map_err(|_| {
+            HistoryCompactionError::InvalidRequest(
+                "content grant kind has no exact observation-kind mapping",
+            )
+        })
+}
+
 fn select_headers(
     connection: &Connection,
     source_key: i64,
     session_key: Option<i64>,
+    kind_code: i64,
     cold_before_unix_ns: i64,
     watermark: i64,
 ) -> Result<Vec<CandidateHeader>, HistoryCompactionError> {
@@ -795,8 +809,9 @@ fn select_headers(
            ON session.source_key=o.source_key AND session.session_key=o.session_key
          WHERE o.source_key=?1 AND o.session_key IS ?2
            AND o.observed_at_unix_ns <= ?3 AND o.history_sequence <= ?4
+           AND o.kind_code=?5
            AND o.kind_json IS NOT NULL
-           AND length(CAST(o.kind_json AS BLOB)) BETWEEN 1 AND ?5
+           AND length(CAST(o.kind_json AS BLOB)) BETWEEN 1 AND ?6
            AND l.state='hot'
            AND l.block_id IS NULL AND l.record_ordinal IS NULL AND l.record_digest IS NULL
            AND NOT EXISTS (
@@ -818,7 +833,7 @@ fn select_headers(
                   )
             )
          ORDER BY o.history_sequence, o.event_id COLLATE BINARY, o.revision
-         LIMIT ?6",
+         LIMIT ?7",
     )?;
     let raw = statement
         .query_map(
@@ -827,6 +842,7 @@ fn select_headers(
                 session_key,
                 cold_before_unix_ns,
                 watermark,
+                kind_code,
                 i64::try_from(MAX_COMPACTION_PAYLOAD_BYTES).expect("constant fits SQLite"),
                 i64::try_from(MAX_SELECTION_HEADERS).expect("constant fits SQLite"),
             ],
@@ -1086,6 +1102,7 @@ fn read_exact_candidate(
     session_key: Option<i64>,
     event_id: &str,
     revision: u32,
+    expected_kind_code: i64,
 ) -> Result<Option<Candidate>, HistoryCompactionError> {
     let raw: Option<(
         Option<i64>,
@@ -1128,8 +1145,14 @@ fn read_exact_candidate(
                ON session.source_key=o.source_key AND session.session_key=o.session_key
              WHERE o.source_key=?1 AND o.session_key IS ?2
                AND o.event_id=?3 COLLATE BINARY AND o.revision=?4
-               AND l.state='hot'",
-            params![source_key, session_key, event_id, i64::from(revision)],
+               AND l.state='hot' AND o.kind_code=?5",
+            params![
+                source_key,
+                session_key,
+                event_id,
+                i64::from(revision),
+                expected_kind_code,
+            ],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -1233,16 +1256,19 @@ fn read_exact_candidate(
 fn is_still_eligible(
     connection: &Connection,
     candidate: &Candidate,
+    expected_kind_code: i64,
     cutoff: i64,
     watermark: i64,
     pins: &std::collections::BTreeSet<PinnedRevision>,
 ) -> Result<bool, HistoryCompactionError> {
-    if pins.contains(&PinnedRevision {
-        event_id: candidate.event_id.clone(),
-        revision: candidate.revision,
-    }) || i64::try_from(candidate.observed_at_unix_ns)
-        .ok()
-        .is_none_or(|time| time > cutoff)
+    if candidate.kind_code != expected_kind_code
+        || pins.contains(&PinnedRevision {
+            event_id: candidate.event_id.clone(),
+            revision: candidate.revision,
+        })
+        || i64::try_from(candidate.observed_at_unix_ns)
+            .ok()
+            .is_none_or(|time| time > cutoff)
         || i64::try_from(candidate.history_sequence)
             .ok()
             .is_none_or(|sequence| sequence > watermark)

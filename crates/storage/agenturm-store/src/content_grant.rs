@@ -68,6 +68,25 @@ impl ContentKind {
             Self::TelemetryLogText => "telemetry.log_text",
         }
     }
+
+    /// The stored observation kind that this content kind authorizes, when
+    /// the mapping is unconditional. Kinds whose observation kind depends on
+    /// the selected observation, or that authorize no retained observation
+    /// kind, return `None` so callers fail closed.
+    pub(crate) fn observation_kind_name(self) -> Option<&'static str> {
+        match self {
+            Self::PiUserText
+            | Self::CodexUserText
+            | Self::ClaudeUserText
+            | Self::KiroUserText
+            | Self::OpenCodeUserText => Some("message"),
+            Self::CodexMcpPayload | Self::ClaudeMcpPayload => Some("mcp_call"),
+            Self::CodexEditDetail | Self::ClaudeEditDetail => Some("file_edit"),
+            Self::PiEditDetail | Self::OpenCodeEditDetail => Some("file_change"),
+            Self::PiMcpDetail | Self::CodexCommandDetail => Some("tool"),
+            Self::TelemetrySpanPayload | Self::EvalResultDetail | Self::TelemetryLogText => None,
+        }
+    }
 }
 
 /// An exact source and content kind, bound to a fingerprint of the trusted
@@ -544,16 +563,22 @@ impl Store {
     ) -> Result<Option<CodexOperationEvidence>> {
         self.verify_content_writer()?;
         let observation_kind = match scope.kind {
-            ContentKind::CodexMcpPayload => "mcp_call",
-            ContentKind::ClaudeMcpPayload => "mcp_call",
-            ContentKind::CodexEditDetail if selection.turn_id.is_some() => "file_edit",
-            ContentKind::PiEditDetail if selection.turn_id.is_some() => "file_change",
-            ContentKind::PiMcpDetail if selection.turn_id.is_some() => "tool",
-            ContentKind::ClaudeEditDetail if selection.turn_id.is_some() => "file_edit",
-            ContentKind::OpenCodeEditDetail if selection.turn_id.is_some() => "file_change",
-            ContentKind::CodexCommandDetail if selection.turn_id.is_some() => "tool",
-            _ => return Err(StoreError::StaleContentGrant),
-        };
+            ContentKind::CodexMcpPayload | ContentKind::ClaudeMcpPayload => {
+                scope.kind.observation_kind_name()
+            }
+            ContentKind::CodexEditDetail
+            | ContentKind::PiEditDetail
+            | ContentKind::PiMcpDetail
+            | ContentKind::ClaudeEditDetail
+            | ContentKind::OpenCodeEditDetail
+            | ContentKind::CodexCommandDetail
+                if selection.turn_id.is_some() =>
+            {
+                scope.kind.observation_kind_name()
+            }
+            _ => None,
+        }
+        .ok_or(StoreError::StaleContentGrant)?;
         // JSONL operations need their receipt's prefix proof. OpenCode patch
         // observations instead retain a canonical content commitment, so they
         // remain provable after cursor advances without a prompt-row proof in

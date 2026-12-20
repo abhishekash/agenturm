@@ -13,7 +13,14 @@ mod evidence_codec;
 mod evidence_envelope;
 #[path = "../src/history_compactor.rs"]
 mod history_compactor;
+#[path = "../src/v2_kind.rs"]
+mod v2_kind;
 
+use agenturm_kernel::ExtensionId;
+use agenturm_store::{
+    CompactStore, ContentGrantScope, ContentKind, ObservationBatch, ObservationIdentity,
+    ObservationKind, StoredObservation, StoredScope,
+};
 use evidence_blocks::{EvidenceOwner, read_evidence_block_by_id_in};
 use evidence_blocks::{
     EvidenceRecord, insert_prepared_evidence_records_in, prepare_evidence_records,
@@ -75,6 +82,8 @@ fn grant(session_id: &str) -> HistoryCompactionGrant {
         source_id: SOURCE.to_owned(),
         session_id: Some(session_id.to_owned()),
         kind: KIND.to_owned(),
+        observation_kind_code: v2_kind::kind_code_for_name("message")
+            .expect("message is a stable observation kind"),
         source_fingerprint: FINGERPRINT,
         epoch: 1,
         nonce: NONCE,
@@ -341,6 +350,20 @@ fn seed_activity(connection: &Connection, session_id: &str, event_id: &str, sequ
         1,
         None,
         r#"{"kind":"activity","category":"fixture"}"#,
+    );
+}
+
+fn seed_message(connection: &Connection, session_id: &str, event_id: &str, sequence: i64) {
+    seed_row(
+        connection,
+        session_id,
+        event_id,
+        0,
+        sequence,
+        10,
+        11,
+        None,
+        r#"{"kind":"message","role":"user"}"#,
     );
 }
 
@@ -650,6 +673,277 @@ fn assert_child_forcibly_killed(phase: &str, status: &std::process::ExitStatus) 
 }
 
 #[test]
+fn v2_d04_grant_kind_limits_selection_to_its_observation_kind() {
+    let scratch = Scratch::new("grant-kind-mixed");
+    let mut writer = open_fixture(&scratch.db());
+    seed_activity(&writer, SESSION_A, "wrong-activity", 1);
+    seed_lifecycle(&writer, SESSION_A, "wrong-lifecycle", 0, 2, 2, "completed");
+    seed_row(
+        &writer,
+        SESSION_A,
+        "wrong-native-request",
+        0,
+        3,
+        10,
+        14,
+        None,
+        r#"{"kind":"native_request","method":"fixture"}"#,
+    );
+    seed_message(&writer, SESSION_A, "approved-message", 4);
+
+    let outcome = compact_one_batch(&mut writer, &grant(SESSION_A), 100, None, &[])
+        .expect("compact only the observation kind covered by the grant");
+    assert_eq!(outcome.selected_records, 1);
+    assert_eq!(outcome.archived_records, 1);
+    assert_eq!(locator_state(&writer, "approved-message", 0), "archive");
+    for event_id in ["wrong-activity", "wrong-lifecycle", "wrong-native-request"] {
+        assert_eq!(
+            locator_state(&writer, event_id, 0),
+            "hot",
+            "grant kind must not archive {event_id}"
+        );
+    }
+
+    let before = counts(&writer);
+    let no_op = compact_one_batch(&mut writer, &grant(SESSION_A), 100, None, &[])
+        .expect("remaining wrong-kind observations are ineligible");
+    assert_eq!(no_op.selected_records, 0);
+    assert_eq!(no_op.archived_records, 0);
+    assert!(!no_op.committed);
+    assert_eq!(
+        counts(&writer),
+        before,
+        "ineligible compaction is mutation-free"
+    );
+}
+
+#[test]
+fn v2_d04_ineligible_grant_kind_is_a_mutation_free_no_op() {
+    let scratch = Scratch::new("grant-kind-ineligible");
+    let mut writer = open_fixture(&scratch.db());
+    seed_activity(&writer, SESSION_A, "wrong-activity", 1);
+    seed_lifecycle(&writer, SESSION_A, "wrong-lifecycle", 0, 2, 2, "completed");
+    seed_row(
+        &writer,
+        SESSION_A,
+        "wrong-native-request",
+        0,
+        3,
+        10,
+        14,
+        None,
+        r#"{"kind":"native_request","method":"fixture"}"#,
+    );
+    let before = counts(&writer);
+
+    let outcome = compact_one_batch(&mut writer, &grant(SESSION_A), 100, None, &[])
+        .expect("no observation matches the content grant kind");
+    assert_eq!(outcome.selected_records, 0);
+    assert_eq!(outcome.archived_records, 0);
+    assert!(!outcome.committed);
+    assert_eq!(counts(&writer), before);
+
+    // The caller resolves the grant kind through the content-grant contract.
+    // A telemetry or eval grant kind has no observation-kind mapping, so it
+    // must never be handed to compaction as a valid kind code. A code the
+    // stable kind contract does not define must fail closed here.
+    let mut unmapped_grant = grant(SESSION_A);
+    unmapped_grant.kind = "telemetry.log_text".to_owned();
+    unmapped_grant.observation_kind_code = 0;
+    assert!(matches!(
+        compact_one_batch(&mut writer, &unmapped_grant, 100, None, &[]),
+        Err(HistoryCompactionError::InvalidRequest(message))
+            if message.contains("no exact observation-kind mapping")
+    ));
+    unmapped_grant.observation_kind_code = 9999;
+    assert!(matches!(
+        compact_one_batch(&mut writer, &unmapped_grant, 100, None, &[]),
+        Err(HistoryCompactionError::InvalidRequest(message))
+            if message.contains("no exact observation-kind mapping")
+    ));
+    assert_eq!(counts(&writer), before, "unmapped grant fails closed");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn v2_d04_real_v4_source_scope_compaction_preserves_locator_block_integrity() {
+    let scratch = Scratch::new("real-v4-source-scope");
+    let database = scratch.db();
+    let source_scope = ContentGrantScope::new(
+        ExtensionId::parse(SOURCE).expect("valid synthetic source"),
+        ContentKind::CodexUserText,
+        FINGERPRINT,
+    );
+    let mut compact =
+        CompactStore::create_fresh_v4(&database).expect("create the real compact-v4 schema");
+    let batch = ObservationBatch::new_deterministic(
+        SOURCE,
+        None,
+        "cursor-v4-source",
+        vec![
+            StoredObservation {
+                event_id: "source-diagnostic".to_owned(),
+                revision: 0,
+                identity: ObservationIdentity {
+                    scope: StoredScope::Source,
+                    session_id: None,
+                    worker_id: None,
+                    turn_id: None,
+                    operation_id: None,
+                },
+                observed_at_unix_ns: 10,
+                kind: ObservationKind::Diagnostic {
+                    code: "possible_source_gap".to_owned(),
+                    severity: "warning".to_owned(),
+                },
+            },
+            StoredObservation {
+                event_id: "session-message".to_owned(),
+                revision: 0,
+                identity: ObservationIdentity {
+                    scope: StoredScope::Session,
+                    session_id: Some("session-v4".to_owned()),
+                    worker_id: None,
+                    turn_id: Some("turn-v4".to_owned()),
+                    operation_id: None,
+                },
+                observed_at_unix_ns: 10,
+                kind: ObservationKind::Message {
+                    role: "user".to_owned(),
+                },
+            },
+        ],
+    )
+    .expect("build source- and session-scope observations");
+    compact
+        .admit_batch(&batch)
+        .expect("admit through the compact-v4 admission path");
+    compact
+        .grant_evidence_content(&source_scope)
+        .expect("grant the exact source content kind");
+
+    let mut writer = Connection::open(&database).expect("open second v4 compaction connection");
+    writer
+        .execute_batch("PRAGMA foreign_keys=ON;")
+        .expect("enable real-v4 foreign-key enforcement on compactor connection");
+    writer
+        .execute(
+            "INSERT INTO agenturm_store_meta(key, value)
+             VALUES ('read_incarnation', ?1)",
+            [INCARNATION],
+        )
+        .expect("seed the dormant compactor's read-snapshot fence metadata");
+    let foreign_keys: i64 = writer
+        .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+        .expect("read second-connection foreign-key setting");
+    assert_eq!(foreign_keys, 1);
+    let (epoch, nonce): (i64, Vec<u8>) = writer
+        .query_row(
+            "SELECT epoch, nonce FROM agenturm_content_grants
+             WHERE source_id=?1 AND kind=?2 AND source_fingerprint=?3 AND enabled=1",
+            params![SOURCE, KIND, FINGERPRINT.as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read the exact enabled source grant");
+    let grant = HistoryCompactionGrant {
+        source_id: SOURCE.to_owned(),
+        session_id: Some("session-v4".to_owned()),
+        kind: KIND.to_owned(),
+        observation_kind_code: v2_kind::kind_code_for_name("message")
+            .expect("message is a stable observation kind"),
+        source_fingerprint: FINGERPRINT,
+        epoch,
+        nonce: nonce.try_into().expect("grant nonce has exact length"),
+    };
+
+    let result = compact_one_batch(&mut writer, &grant, 100, None, &[])
+        .expect("compact admitted v4 history through the second connection");
+    assert_eq!(result.selected_records, 1);
+    assert_eq!(result.archived_records, 1);
+    assert!(result.committed);
+    let source_scope_assignment: (Option<String>, String) = writer
+        .query_row(
+            "SELECT session_id, state FROM agenturm_v4_observation_locators
+             WHERE event_id='source-diagnostic' AND revision=0",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read the source-scope locator");
+    assert_eq!(source_scope_assignment, (None, "hot".to_owned()));
+    let source_scope_grant = HistoryCompactionGrant {
+        session_id: None,
+        ..grant
+    };
+    let before_source_scope = counts(&writer);
+    let source_scope = compact_one_batch(&mut writer, &source_scope_grant, 100, None, &[])
+        .expect("source-scope compaction sees only source-scoped observations");
+    assert_eq!(source_scope.selected_records, 0);
+    assert_eq!(source_scope.archived_records, 0);
+    assert!(!source_scope.committed);
+    assert_eq!(counts(&writer), before_source_scope);
+
+    drop(writer);
+    drop(compact);
+    let reopened =
+        CompactStore::open_existing(&database).expect("reopen the real compact-v4 database");
+    reopened
+        .check_integrity()
+        .expect("real v4 schema and archived evidence pass integrity checks");
+    let verify = Connection::open(&database).expect("open readback for v4 one-to-one assertion");
+    let (blocks, archive_locators, distinct_blocks, distinct_slots, block_records): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = verify
+        .query_row(
+            "SELECT
+                 (SELECT COUNT(*) FROM agenturm_evidence_blocks),
+                 (SELECT COUNT(*) FROM agenturm_v4_observation_locators
+                  WHERE state='archive'),
+                 (SELECT COUNT(DISTINCT block_id)
+                  FROM agenturm_v4_observation_locators WHERE state='archive'),
+                 (SELECT COUNT(DISTINCT printf('%lld:%lld', block_id, record_ordinal))
+                  FROM agenturm_v4_observation_locators WHERE state='archive'),
+                 (SELECT COALESCE(SUM(record_count), 0)
+                  FROM agenturm_evidence_blocks)",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .expect("count real-v4 blocks and exact archive slots");
+    assert_eq!(blocks, distinct_blocks, "every block has archive locators");
+    assert_eq!(
+        archive_locators, distinct_slots,
+        "every archive slot is unique"
+    );
+    assert_eq!(
+        block_records, archive_locators,
+        "D02 records and archived locators are one-to-one"
+    );
+    let count_mismatched_blocks: i64 = verify
+        .query_row(
+            "SELECT COUNT(*) FROM agenturm_evidence_blocks AS block
+             WHERE block.record_count <> (
+                 SELECT COUNT(*) FROM agenturm_v4_observation_locators AS locator
+                 WHERE locator.state='archive' AND locator.block_id=block.block_id
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .expect("check per-block locator coverage");
+    assert_eq!(count_mismatched_blocks, 0);
+}
+
+#[test]
 fn v2_d04_process_kill_recovers_exact_copy_at_every_phase() {
     let phases = [
         ("selection", FaultPoint::AfterSelection),
@@ -659,7 +953,7 @@ fn v2_d04_process_kill_recovers_exact_copy_at_every_phase() {
         ("hot-delete", FaultPoint::AfterHotDelete),
         ("postcommit", FaultPoint::AfterCommit),
     ];
-    let payload = r#"{"kind":"activity","category":"fixture"}"#;
+    let payload = r#"{"kind":"message","role":"user"}"#;
 
     if let Ok(child_phase) = std::env::var(CRASH_CHILD_ENV) {
         let point = phases
@@ -679,7 +973,7 @@ fn v2_d04_process_kill_recovers_exact_copy_at_every_phase() {
         let scratch = Scratch::new(&format!("kill-{phase}"));
         let database = scratch.db();
         let connection = open_fixture(&database);
-        seed_activity(&connection, SESSION_A, "event-killed", 1);
+        seed_message(&connection, SESSION_A, "event-killed", 1);
         drop(connection);
 
         let barrier = CrashBarrier::new();
@@ -730,7 +1024,7 @@ fn v2_d04_interrupt_keeps_one_exact_copy_across_reopen_at_every_phase() {
         let scratch = Scratch::new(&format!("interrupt-{point:?}"));
         let db = scratch.db();
         let connection = open_fixture(&db);
-        seed_activity(&connection, SESSION_A, "event-interrupt", 1);
+        seed_message(&connection, SESSION_A, "event-interrupt", 1);
         drop(connection);
 
         let mut writer = Connection::open(&db).expect("open synthetic writer");
@@ -760,7 +1054,7 @@ fn v2_d04_interrupt_keeps_one_exact_copy_across_reopen_at_every_phase() {
                 &grant(SESSION_A),
                 "event-interrupt",
                 0,
-                r#"{"kind":"activity","category":"fixture"}"#,
+                r#"{"kind":"message","role":"user"}"#,
             );
         } else {
             assert_eq!((hot, archived, blocks), (1, 0, 0));
@@ -776,7 +1070,7 @@ fn v2_d04_race_correction_prune_and_owner_change_invalidate_selected_work() {
     let correction_scratch = Scratch::new("race-correction");
     let correction_db = correction_scratch.db();
     let mut writer = open_fixture(&correction_db);
-    seed_activity(&writer, SESSION_A, "event-race", 1);
+    seed_message(&writer, SESSION_A, "event-race", 1);
     let racer = Connection::open(&correction_db).expect("open synthetic correction connection");
     let mut inserted = false;
     let result =
@@ -789,9 +1083,9 @@ fn v2_d04_race_correction_prune_and_owner_change_invalidate_selected_work() {
                     1,
                     2,
                     20,
-                    1,
+                    11,
                     None,
-                    r#"{"kind":"activity","category":"correction"}"#,
+                    r#"{"kind":"message","role":"user"}"#,
                 );
                 inserted = true;
             }
@@ -809,7 +1103,7 @@ fn v2_d04_race_correction_prune_and_owner_change_invalidate_selected_work() {
     let prune_scratch = Scratch::new("race-prune");
     let prune_db = prune_scratch.db();
     let mut writer = open_fixture(&prune_db);
-    seed_activity(&writer, SESSION_A, "event-prune", 1);
+    seed_message(&writer, SESSION_A, "event-prune", 1);
     let racer = Connection::open(&prune_db).expect("open synthetic prune connection");
     let mut pruned = false;
     let result =
@@ -837,7 +1131,7 @@ fn v2_d04_race_correction_prune_and_owner_change_invalidate_selected_work() {
     let pruned_row_scratch = Scratch::new("race-pruned-row");
     let pruned_row_db = pruned_row_scratch.db();
     let mut writer = open_fixture(&pruned_row_db);
-    seed_activity(&writer, SESSION_A, "event-pruned-row", 1);
+    seed_message(&writer, SESSION_A, "event-pruned-row", 1);
     let racer = Connection::open(&pruned_row_db).expect("open synthetic row-prune connection");
     let mut row_pruned = false;
     let result =
@@ -871,7 +1165,7 @@ fn v2_d04_race_correction_prune_and_owner_change_invalidate_selected_work() {
     let grant_scratch = Scratch::new("race-grant");
     let grant_db = grant_scratch.db();
     let mut writer = open_fixture(&grant_db);
-    seed_activity(&writer, SESSION_A, "event-grant-race", 1);
+    seed_message(&writer, SESSION_A, "event-grant-race", 1);
     let racer = Connection::open(&grant_db).expect("open synthetic grant connection");
     let mut changed = false;
     let result =
@@ -897,7 +1191,7 @@ fn v2_d04_yield_admission_commits_between_bounded_batches() {
     let db = scratch.db();
     let mut writer = open_fixture(&db);
     for index in 0..(MAX_COMPACTION_BATCH_RECORDS + 2) {
-        seed_activity(
+        seed_message(
             &writer,
             SESSION_A,
             &format!("old-{index:03}"),
@@ -915,7 +1209,7 @@ fn v2_d04_yield_admission_commits_between_bounded_batches() {
     // A second admission connection commits while no compaction transaction is
     // open. The next batch sees both remaining cold rows and the new row.
     let admitter = Connection::open(&db).expect("open synthetic admission connection");
-    seed_activity(&admitter, SESSION_A, "pending-admission", 200);
+    seed_message(&admitter, SESSION_A, "pending-admission", 200);
     let second = compact_one_batch(&mut writer, &grant(SESSION_A), 100, None, &[])
         .expect("compact after admission yielded between batches");
     assert_eq!(second.selected_records, 3);
@@ -933,9 +1227,9 @@ fn v2_d04_protected_pins_inflight_recent_grants_and_snapshot_are_not_moved() {
     let scratch = Scratch::new("protected");
     let db = scratch.db();
     let mut writer = open_fixture(&db);
-    seed_activity(&writer, SESSION_A, "eligible", 1);
-    seed_activity(&writer, SESSION_A, "pinned", 2);
-    seed_activity(&writer, SESSION_A, "recent", 3);
+    seed_message(&writer, SESSION_A, "eligible", 1);
+    seed_message(&writer, SESSION_A, "pinned", 2);
+    seed_message(&writer, SESSION_A, "recent", 3);
     writer
         .execute(
             "UPDATE agenturm_observations SET observed_at_unix_ns=1000
@@ -995,7 +1289,7 @@ fn v2_d04_protected_pins_inflight_recent_grants_and_snapshot_are_not_moved() {
 }
 
 #[test]
-fn v2_d04_superseded_running_lifecycle_does_not_block_cold_activity() {
+fn v2_d04_superseded_running_lifecycle_does_not_block_cold_message() {
     let scratch = Scratch::new("lifecycle-correction");
     let db = scratch.db();
     let mut writer = open_fixture(&db);
@@ -1017,12 +1311,12 @@ fn v2_d04_superseded_running_lifecycle_does_not_block_cold_activity() {
         2,
         "completed",
     );
-    seed_activity(&writer, SESSION_A, "activity-after-completion", 3);
+    seed_message(&writer, SESSION_A, "activity-after-completion", 3);
 
     let result = compact_one_batch(&mut writer, &grant(SESSION_A), 100, None, &[])
         .expect("compact after the lifecycle completion correction");
-    assert_eq!(result.selected_records, 2);
-    assert_eq!(result.archived_records, 2);
+    assert_eq!(result.selected_records, 1);
+    assert_eq!(result.archived_records, 1);
     assert!(result.committed);
     assert_eq!(
         visible_copy_count(&writer, "activity-after-completion", 0),
@@ -1030,10 +1324,10 @@ fn v2_d04_superseded_running_lifecycle_does_not_block_cold_activity() {
     );
     assert_eq!(visible_copy_count(&writer, "lifecycle-corrected", 0), 1);
     assert_eq!(visible_copy_count(&writer, "lifecycle-corrected", 1), 1);
-    assert_eq!(counts(&writer), (1, 2, 1));
-    assert_eq!(locator_counts(&writer), (3, 1, 2));
-    // The superseded running revision stays the untouched hot copy; the
-    // completed revision is the one this batch archived.
+    assert_eq!(counts(&writer), (2, 1, 1));
+    assert_eq!(locator_counts(&writer), (3, 2, 1));
+    // Both lifecycle revisions stay hot because this grant only covers user
+    // messages; the eligible message is archived without disturbing them.
     assert_eq!(
         locator_state(&writer, "lifecycle-corrected", 0),
         "hot",
@@ -1042,30 +1336,22 @@ fn v2_d04_superseded_running_lifecycle_does_not_block_cold_activity() {
     assert_precommit_locator_exact(&writer, "lifecycle-corrected", 0);
     assert_eq!(
         locator_state(&writer, "lifecycle-corrected", 1),
-        "archive",
-        "the completed revision is archived"
+        "hot",
+        "the completed revision stays hot under a user-text grant"
     );
     assert_archived_payload(
         &writer,
         &grant(SESSION_A),
         "activity-after-completion",
         0,
-        r#"{"kind":"activity","category":"fixture"}"#,
-    );
-    assert_archived_payload(
-        &writer,
-        &grant(SESSION_A),
-        "lifecycle-corrected",
-        1,
-        r#"{"kind":"lifecycle","state":"completed"}"#,
+        r#"{"kind":"message","role":"user"}"#,
     );
 
-    // A later cold admission must still commit even though this session holds
-    // an archived higher revision and an old running row that selection and
-    // revalidation both keep out of the batch.
-    seed_activity(&writer, SESSION_A, "activity-after-archive", 4);
+    // A later cold message still commits while lifecycle rows remain outside
+    // the grant's observation-kind scope.
+    seed_message(&writer, SESSION_A, "activity-after-archive", 4);
     let second = compact_one_batch(&mut writer, &grant(SESSION_A), 100, None, &[])
-        .expect("compact a later cold activity despite the archived correction");
+        .expect("compact a later cold message under the same grant");
     assert_eq!(second.selected_records, 1);
     assert_eq!(second.archived_records, 1);
     assert!(second.committed);
@@ -1078,7 +1364,7 @@ fn v2_d04_superseded_running_lifecycle_does_not_block_cold_activity() {
         &grant(SESSION_A),
         "activity-after-archive",
         0,
-        r#"{"kind":"activity","category":"fixture"}"#,
+        r#"{"kind":"message","role":"user"}"#,
     );
     assert_eq!(
         locator_state(&writer, "lifecycle-corrected", 0),
@@ -1088,18 +1374,11 @@ fn v2_d04_superseded_running_lifecycle_does_not_block_cold_activity() {
     assert_precommit_locator_exact(&writer, "lifecycle-corrected", 0);
     assert_eq!(
         locator_state(&writer, "lifecycle-corrected", 1),
-        "archive",
-        "the archived correction keeps its assignment"
+        "hot",
+        "the lifecycle correction is outside the user-text grant"
     );
-    assert_archived_payload(
-        &writer,
-        &grant(SESSION_A),
-        "lifecycle-corrected",
-        1,
-        r#"{"kind":"lifecycle","state":"completed"}"#,
-    );
-    assert_eq!(counts(&writer), (1, 3, 2));
-    assert_eq!(locator_counts(&writer), (4, 1, 3));
+    assert_eq!(counts(&writer), (2, 2, 2));
+    assert_eq!(locator_counts(&writer), (4, 2, 2));
     assert_eq!(
         visible_copy_count(&writer, "activity-after-completion", 0),
         1
@@ -1124,7 +1403,7 @@ fn v2_d04_latest_running_or_paused_lifecycle_protects_session() {
             state_code,
             state,
         );
-        seed_activity(&writer, SESSION_A, "activity-protected", 2);
+        seed_message(&writer, SESSION_A, "activity-protected", 2);
 
         let result = compact_one_batch(&mut writer, &grant(SESSION_A), 100, None, &[])
             .expect("latest active lifecycle protects its session");
@@ -1141,32 +1420,32 @@ fn v2_d04_latest_running_or_paused_lifecycle_protects_session() {
 }
 
 #[test]
-fn v2_d04_lifecycle_admitted_during_encoding_rejects_selected_cold_activity() {
+fn v2_d04_lifecycle_admitted_during_encoding_rejects_selected_cold_message() {
     // A latest running or paused lifecycle event admitted after selection but
     // before the `BEGIN IMMEDIATE` revalidation makes the session ineligible.
-    // The selected cold activity must be discarded with no block, locator, or
+    // The selected cold message must be discarded with no block, locator, or
     // hot-row mutation escaping, including for the row that caused the fence.
     for (tag, state_code, state) in [("running", 1, "running"), ("paused", 5, "paused")] {
-        let activity_payload = r#"{"kind":"activity","category":"fixture"}"#.to_owned();
+        let activity_payload = r#"{"kind":"message","role":"user"}"#.to_owned();
         let activity_id = format!("activity-race-{tag}");
         let lifecycle_id = format!("lifecycle-race-{tag}");
         let lifecycle_payload = format!(r#"{{"kind":"lifecycle","state":"{state}"}}"#);
 
-        // Control: without the concurrent admission this exact cold activity is
+        // Control: without the concurrent admission this exact cold message is
         // selected and archived, so the race below cannot pass vacuously.
         let control_scratch = Scratch::new(&format!("lifecycle-race-control-{tag}"));
         let control_db = control_scratch.db();
         let mut control = open_fixture(&control_db);
-        seed_activity(&control, SESSION_A, &activity_id, 1);
+        seed_message(&control, SESSION_A, &activity_id, 1);
         let eligible = compact_one_batch(&mut control, &grant(SESSION_A), 100, None, &[])
-            .expect("compact eligible control activity");
+            .expect("compact eligible control message");
         assert_eq!(eligible.selected_records, 1, "control {tag} selection");
         assert_eq!(eligible.archived_records, 1, "control {tag} archive");
 
         let scratch = Scratch::new(&format!("lifecycle-race-{tag}"));
         let db = scratch.db();
         let mut writer = open_fixture(&db);
-        seed_activity(&writer, SESSION_A, &activity_id, 1);
+        seed_message(&writer, SESSION_A, &activity_id, 1);
         let racer = Connection::open(&db).expect("open synthetic lifecycle racer");
         let mut inserted = false;
         let result =
@@ -1213,7 +1492,7 @@ fn v2_d04_batch_is_bounded_by_aggregate_envelope_bytes() {
     let db = scratch.db();
     let mut writer = open_fixture(&db);
     let large_payload = format!(
-        r#"{{"kind":"activity","category":"{}"}}"#,
+        r#"{{"kind":"message","role":"user","text":"{}"}}"#,
         "x".repeat(180_000)
     );
     seed_row(
@@ -1223,7 +1502,7 @@ fn v2_d04_batch_is_bounded_by_aggregate_envelope_bytes() {
         0,
         1,
         10,
-        1,
+        11,
         None,
         &large_payload,
     );
@@ -1234,7 +1513,7 @@ fn v2_d04_batch_is_bounded_by_aggregate_envelope_bytes() {
         0,
         2,
         10,
-        1,
+        11,
         None,
         &large_payload,
     );
@@ -1245,7 +1524,7 @@ fn v2_d04_batch_is_bounded_by_aggregate_envelope_bytes() {
         0,
         3,
         10,
-        1,
+        11,
         None,
         &large_payload,
     );
