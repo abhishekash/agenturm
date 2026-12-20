@@ -11,8 +11,8 @@ use super::{CandidateError, InitializationStage, SyntheticCandidateFixture};
 use crate::v2_indexes;
 use crate::v2_receipts::AdmissionOutcome;
 use crate::{
-    CommitOutcome, ObservationBatch, ObservationIdentity, ObservationKind, SessionQuery, Store,
-    StoredObservation, StoredScope,
+    CommitOutcome, CompactCapability, CompactStore, ObservationBatch, ObservationIdentity,
+    ObservationKind, SessionQuery, Store, StoreError, StoredObservation, StoredScope,
 };
 use agenturm_kernel::retained_history::UsageHistoryQuery;
 use agenturm_kernel::{ObservationPage, ObservationQuery};
@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -355,9 +355,12 @@ fn qualify_profile(
         .expect("read V1 automatic checkpoint setting");
     assert_eq!(checkpoint, 0);
 
-    let mut compact =
+    let created_compact =
         SyntheticCandidateFixture::create_new_disk_with_page_size(&compact_path, page_size)
             .expect("create disk compact candidate with matched page size");
+    drop(created_compact);
+    let mut compact = SyntheticCandidateFixture::open_existing_disk(&compact_path)
+        .expect("reopen exact compact candidate through its validated lifecycle");
     match session_index_path {
         SessionIndexPath::FullOrder => {}
         SessionIndexPath::HybridPromoted => compact
@@ -374,7 +377,7 @@ fn qualify_profile(
         }
         SessionIndexPath::NarrowTimeOnly => None,
     };
-    let compact_page_size: i64 = pragma(&compact.connection, "page_size");
+    let compact_page_size: i64 = pragma(compact.diagnostic_connection(), "page_size");
     assert_eq!(
         compact_page_size,
         i64::from(page_size),
@@ -468,7 +471,7 @@ fn qualify_profile(
         end_unix_ns,
     };
     let v1_inventory = database_inventory(&v1.connection);
-    let compact_inventory = database_inventory(&compact.connection);
+    let compact_inventory = database_inventory(compact.diagnostic_connection());
     for (name, inventory) in [("V1", &v1_inventory), ("compact", &compact_inventory)] {
         if inventory["retention_state"] != json!([[1, 0, 0, 0]]) {
             blockers.push(format!(
@@ -527,6 +530,7 @@ fn qualify_profile(
         && std::env::var_os("AGENTURM_C10_STANDARD_USAGE_DIAGNOSTIC").as_deref()
             == Some(std::ffi::OsStr::new("1")))
     .then(|| measure_standard_usage(&v1, &compact, &usage_query));
+    blockers.push("C10 repeated default-profile performance runs are pending".to_owned());
     append_check_blockers("C07 history", &history, &mut blockers);
     append_check_blockers(
         "C07 session-scoped history",
@@ -536,7 +540,7 @@ fn qualify_profile(
     append_check_blockers("C08 roster", &sessions, &mut blockers);
     append_check_blockers("C09 usage", &usage, &mut blockers);
     let session_index_accounting =
-        session_index_accounting(&compact.connection, session_index_path);
+        session_index_accounting(compact.diagnostic_connection(), session_index_path);
 
     // Close the live stores before checking that each sealed DB/WAL/SHM set can
     // independently answer a real query. These are byte copies of the live
@@ -677,6 +681,21 @@ fn qualify_profile(
             "session_index_accounting": session_index_accounting,
         },
         "qualified": qualified,
+        "qualification_gates": {
+            "standard_production_default_usage_complete": if profile.name == "standard" {
+                json!(usage["complete"] == true)
+            } else {
+                Value::Null
+            },
+            "standard_unbounded_usage_diagnostic_is_test_only": if usage_diagnostic.is_some() {
+                json!(true)
+            } else {
+                Value::Null
+            },
+            "unbounded_diagnostic_clears_production_default_gate": false,
+            "repeated_default_profile_performance_runs": "pending",
+            "qualification_complete": false,
+        },
         "blockers": blockers,
         "expected_projection": expected_projection,
         "v1_inventory": v1_inventory,
@@ -1347,7 +1366,7 @@ fn measure_standard_usage(
         )
         .expect("read V1 standard usage diagnostic");
     let (candidate, compact_work) = crate::v2_projections::query_usage_history_diagnostic_for_test(
-        &compact.connection,
+        compact.diagnostic_connection(),
         query,
         BUDGET,
         PAGE_ROWS,
@@ -1371,7 +1390,7 @@ fn measure_standard_usage(
         )
         .expect("read budget-limited V1 standard usage diagnostic");
     let (boundary_candidate, _) = crate::v2_projections::query_usage_history_diagnostic_for_test(
-        &compact.connection,
+        compact.diagnostic_connection(),
         query,
         BOUNDARY_BUDGET,
         PAGE_ROWS,
@@ -1815,6 +1834,448 @@ fn c10_disk_constructor_refuses_existing_database_and_sidecars() {
     fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn c10_failed_lease_cleanup_only_removes_the_reserved_inode() {
+    let root = temp_directory();
+
+    let owned_path = root.join("owned.sqlite");
+    let owned_reservation =
+        super::reserve_new_candidate_file(&owned_path).expect("reserve owned database inode");
+    super::cleanup_after_lease_acquisition_failure(
+        &owned_path,
+        &owned_reservation,
+        &std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected lease failure",
+        ),
+    );
+    assert!(
+        !owned_path.exists(),
+        "failed lease acquisition should remove the still-owned reservation",
+    );
+
+    let contested_path = root.join("contested.sqlite");
+    let contested_reservation =
+        super::reserve_new_candidate_file(&contested_path).expect("reserve contested database");
+    super::cleanup_after_lease_acquisition_failure(
+        &contested_path,
+        &contested_reservation,
+        &std::io::Error::new(std::io::ErrorKind::WouldBlock, "injected lease contention"),
+    );
+    assert!(
+        contested_path.exists(),
+        "lease contention must not unlink a path another writer may own",
+    );
+    drop(contested_reservation);
+
+    let replaced_path = root.join("replaced.sqlite");
+    let moved_reservation = root.join("moved-reservation.sqlite");
+    let replaced_reservation =
+        super::reserve_new_candidate_file(&replaced_path).expect("reserve replaceable database");
+    fs::rename(&replaced_path, &moved_reservation).expect("move reserved inode aside");
+    fs::write(&replaced_path, b"preserve replacement").expect("install replacement path");
+    super::cleanup_after_lease_acquisition_failure(
+        &replaced_path,
+        &replaced_reservation,
+        &std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected lease failure",
+        ),
+    );
+    assert_eq!(
+        fs::read(&replaced_path).expect("replacement remains untouched"),
+        b"preserve replacement",
+    );
+    drop(replaced_reservation);
+
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn c10_fresh_creation_rejects_replaced_reservation_before_initialization() {
+    use agenturm_storage_lease::WriterLease;
+
+    let root = temp_directory();
+    let database = root.join("bound.sqlite");
+    let moved = root.join("moved.sqlite");
+    let reservation =
+        super::reserve_new_candidate_file(&database).expect("reserve compact database");
+    let lease = WriterLease::acquire(&database).expect("bind lease to reserved database");
+    assert!(
+        super::verify_reserved_identity(&database, &reservation, &lease).is_ok(),
+        "lease must bind to the exact reserved inode",
+    );
+
+    fs::rename(&database, &moved).expect("move originally reserved inode");
+    fs::write(&database, b"replacement must survive cleanup").expect("install replacement");
+    assert!(
+        super::verify_fresh_reservation(&database, &reservation, &lease).is_err(),
+        "replacement between reservation and SQLite initialization must fail closed",
+    );
+    assert_eq!(
+        fs::read(&database).expect("replacement path remains"),
+        b"replacement must survive cleanup",
+    );
+    drop(lease);
+    drop(reservation);
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn c10_failed_post_lease_identity_check_cleans_the_matching_reservation() {
+    use agenturm_storage_lease::WriterLease;
+
+    let root = temp_directory();
+    let database = root.join("lease-identity.sqlite");
+    let reservation =
+        super::reserve_new_candidate_file(&database).expect("reserve compact database");
+    let lease = WriterLease::acquire(&database).expect("acquire compact writer lease");
+
+    // Break only the lease lock path after acquisition. The database path
+    // still names the original reservation, so guarded cleanup should remove
+    // the unusable empty file and leave the replacement lock untouched.
+    let lock_path = root.join(".lease-identity.sqlite.agenturm-writer.lock");
+    let displaced_lock = root.join("displaced-writer-lock");
+    fs::rename(&lock_path, &displaced_lock).expect("displace acquired lock pathname");
+    fs::write(&lock_path, b"replacement lock file").expect("install replacement lock file");
+    assert!(
+        lease.verify_admission().is_err(),
+        "lease identity is broken"
+    );
+
+    assert!(
+        super::verify_fresh_reservation(&database, &reservation, &lease).is_err(),
+        "post-lease identity check must fail",
+    );
+    assert!(
+        !database.exists(),
+        "failed post-lease check must remove the still-matching reservation",
+    );
+    assert_eq!(
+        fs::read(&lock_path).expect("replacement lock file remains untouched"),
+        b"replacement lock file",
+    );
+    drop(lease);
+    drop(reservation);
+    fs::remove_file(&lock_path).expect("remove only the test-created lock replacement");
+    drop(
+        CompactStore::create_fresh(&database)
+            .expect("retry succeeds after failed reservation cleanup"),
+    );
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn compact_disk_entrypoints_fail_closed_without_a_writer_lease() {
+    let root = temp_directory();
+    let database = root.join("unsupported-platform.sqlite");
+    let create_error = match CompactStore::create_fresh(&database) {
+        Err(error) => error,
+        Ok(_) => panic!("creation must fail without a lease"),
+    };
+    let open_error = match CompactStore::open_existing(&database) {
+        Err(error) => error,
+        Ok(_) => panic!("open must fail without a lease"),
+    };
+    assert!(create_error.to_string().contains("writer lease"));
+    assert!(open_error.to_string().contains("writer lease"));
+    assert!(
+        !database.exists(),
+        "unsupported-platform create must not leave a writable database",
+    );
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn compact_store_public_entrypoint_is_explicit_and_never_uses_legacy_dispatch() {
+    let root = temp_directory();
+    let database = root.join("explicit-compact.sqlite");
+    let mut compact =
+        CompactStore::create_fresh(&database).expect("explicitly create compact schema 36");
+
+    let schema_version: i64 = Connection::open_with_flags(
+        &database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .expect("open compact file read-only for version assertion")
+    .pragma_query_value(None, "user_version", |row| row.get(0))
+    .expect("read compact schema version");
+    assert_eq!(schema_version, 36);
+    assert_eq!(
+        CompactStore::supported_capabilities(),
+        &[
+            CompactCapability::BatchAdmission,
+            CompactCapability::ObservationHistory,
+            CompactCapability::TurnHistory,
+            CompactCapability::WorkerHistory,
+            CompactCapability::SessionRoster,
+            CompactCapability::UsageProjection,
+        ]
+    );
+    for capability in [
+        CompactCapability::BatchAdmission,
+        CompactCapability::ObservationHistory,
+        CompactCapability::TurnHistory,
+        CompactCapability::WorkerHistory,
+        CompactCapability::SessionRoster,
+        CompactCapability::UsageProjection,
+    ] {
+        compact
+            .require_capability(capability)
+            .expect("supported compact API capability");
+    }
+    for (capability, label) in [
+        (CompactCapability::TelemetryAdmission, "telemetry admission"),
+        (
+            CompactCapability::TelemetryPayloads,
+            "telemetry payload bindings",
+        ),
+        (CompactCapability::PushExport, "push export admission"),
+        (CompactCapability::ContentGrants, "content grants"),
+        (
+            CompactCapability::Attention,
+            "attention and request resolution",
+        ),
+        (CompactCapability::Maintenance, "maintenance operations"),
+        (CompactCapability::Retention, "retention"),
+        (CompactCapability::BackupRestore, "backup/restore"),
+        (CompactCapability::Migration, "migration"),
+    ] {
+        assert!(matches!(
+            compact.require_capability(capability),
+            Err(StoreError::UnsupportedCompactCapability(message)) if message == label
+        ));
+    }
+
+    let observed_at = 7 * USAGE_DAY_NS + 80;
+    let batch = ObservationBatch::new_deterministic(
+        "fixture.explicit-compact",
+        None,
+        "explicit-cursor-1",
+        vec![StoredObservation {
+            event_id: "explicit-usage".to_owned(),
+            revision: 0,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some("session-explicit".to_owned()),
+                worker_id: Some("worker-explicit".to_owned()),
+                turn_id: Some("turn-explicit".to_owned()),
+                operation_id: None,
+            },
+            observed_at_unix_ns: observed_at,
+            kind: ObservationKind::Usage {
+                input_tokens: Some(11),
+                output_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                total_tokens: Some(11),
+            },
+        }],
+    )
+    .expect("build deterministic production compact batch");
+    compact
+        .admit_batch(&batch)
+        .expect("compact batch admission");
+    assert_eq!(
+        compact
+            .source_cursor("fixture.explicit-compact")
+            .expect("compact source cursor")
+            .as_deref(),
+        Some("explicit-cursor-1")
+    );
+    let page = compact
+        .query_observations(&ObservationQuery::latest(10))
+        .expect("compact C07 history");
+    assert_eq!(page.observations.len(), 1);
+    let allowed_sources = std::collections::BTreeSet::from([agenturm_kernel::ExtensionId::parse(
+        "fixture.explicit-compact",
+    )
+    .unwrap()]);
+    assert_eq!(
+        compact
+            .query_observations_from_sources(&ObservationQuery::latest(10), &allowed_sources)
+            .expect("source-authorized compact C07 page")
+            .observations
+            .len(),
+        1
+    );
+    let scoped_query = ObservationQuery {
+        harness_id: Some("fixture.explicit-compact".to_owned()),
+        session_id: Some("session-explicit".to_owned()),
+        ..ObservationQuery::latest(10)
+    };
+    assert_eq!(
+        compact
+            .query_turn_observations(&scoped_query, "turn-explicit")
+            .expect("compact C07 turn page")
+            .observations
+            .len(),
+        1
+    );
+    assert_eq!(
+        compact
+            .query_worker_turn_observations(
+                &scoped_query,
+                "turn-explicit",
+                Some("worker-explicit"),
+            )
+            .expect("compact C07 worker-turn page")
+            .observations
+            .len(),
+        1
+    );
+    assert_eq!(
+        compact
+            .query_worker_observations(&scoped_query, Some("worker-explicit"))
+            .expect("compact C07 worker page")
+            .observations
+            .len(),
+        1
+    );
+    let host_source = agenturm_kernel::ExtensionId::parse("host.fixture").unwrap();
+    let host_batch = ObservationBatch::new_deterministic(
+        host_source.as_str(),
+        None,
+        "host-cursor-1",
+        vec![StoredObservation {
+            event_id: "explicit-host-diagnostic".to_owned(),
+            revision: 0,
+            identity: ObservationIdentity {
+                scope: StoredScope::Source,
+                session_id: None,
+                worker_id: None,
+                turn_id: None,
+                operation_id: None,
+            },
+            observed_at_unix_ns: observed_at + 1,
+            kind: ObservationKind::HostSample(agenturm_kernel::HostSample {
+                boot_id: "13572468-1234-1234-1234-123456789abc".to_owned(),
+                hostname: Some("explicit-host".to_owned()),
+                platform: Some(agenturm_kernel::HostPlatform::Linux),
+                clock_ticks_per_second: None,
+                cpu: None,
+                load_1m_milli: None,
+                load_5m_milli: None,
+                load_15m_milli: None,
+                memory_total_bytes: None,
+                memory_available_bytes: None,
+                processes: Vec::new(),
+                processes_partial: false,
+            }),
+        }],
+    )
+    .expect("build source-scoped host diagnostic batch");
+    compact
+        .admit_batch(&host_batch)
+        .expect("admit compact host diagnostic");
+    assert_eq!(
+        compact
+            .query_host_history(&ObservationQuery::latest(10), None)
+            .expect("compact C07 host page")
+            .observations
+            .len(),
+        1
+    );
+    let roster = compact
+        .query_sessions(&SessionQuery::latest(10))
+        .expect("compact C08 roster");
+    assert_eq!(roster.sessions.len(), 1);
+    assert_eq!(roster.sessions[0].session_id, "session-explicit");
+    assert_eq!(
+        compact
+            .query_sessions_from_sources(&SessionQuery::latest(10), &allowed_sources)
+            .expect("source-authorized compact C08 roster")
+            .sessions
+            .len(),
+        1
+    );
+    assert_eq!(
+        compact
+            .query_roster_sessions(&SessionQuery::latest(10))
+            .expect("compact C08 roster index")
+            .sessions
+            .len(),
+        1
+    );
+    assert_eq!(
+        compact
+            .session_roster_preview(10)
+            .expect("compact C08 first-screen roster")
+            .sessions
+            .len(),
+        1
+    );
+    let usage = compact
+        .query_usage_history(
+            &UsageHistoryQuery {
+                source_id: None,
+                session_id: None,
+                snapshot_id: None,
+                end_unix_ns: observed_at + 1,
+            },
+            None,
+        )
+        .expect("compact C09 usage projection");
+    assert_eq!(usage.days[6].native.reports, 1);
+    drop(compact);
+
+    let reopened =
+        CompactStore::open_existing(&database).expect("explicitly reopen compact schema 36");
+    assert_eq!(
+        reopened
+            .query_observations(&ObservationQuery::latest(10))
+            .expect("history after compact reopen")
+            .observations
+            .len(),
+        1
+    );
+    drop(reopened);
+
+    assert!(matches!(
+        Store::open(&database),
+        Err(StoreError::UnsupportedSchema(36))
+    ));
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn compact_entrypoint_refuses_legacy_schema35_without_mutation_or_migration() {
+    let root = temp_directory();
+    let database = root.join("legacy-v1.sqlite");
+    drop(Store::open(&database).expect("initialize legacy schema-35 store"));
+
+    let before: i64 = Connection::open_with_flags(
+        &database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .expect("open legacy file read-only")
+    .pragma_query_value(None, "user_version", |row| row.get(0))
+    .expect("read legacy version before compact attempts");
+    assert_eq!(before, crate::SCHEMA_VERSION);
+    assert!(CompactStore::create_fresh(&database).is_err());
+    assert!(CompactStore::open_existing(&database).is_err());
+
+    let after: i64 = Connection::open_with_flags(
+        &database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .expect("reopen legacy file read-only")
+    .pragma_query_value(None, "user_version", |row| row.get(0))
+    .expect("read legacy version after compact attempts");
+    assert_eq!(
+        after, before,
+        "compact entrypoints never migrate legacy files"
+    );
+    Store::open_read_only(&database).expect("legacy read-only path remains usable");
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
 #[test]
 fn c10_storage_reduction_target_uses_exact_integer_boundary() {
     assert!(allocated_reduction_exceeds_40_percent(100, 59));
@@ -1858,18 +2319,115 @@ fn c10_fresh_disk_candidate_creation_is_atomic_and_reopens_as_compact() {
     }
 
     let database = root.join("fresh-compact.sqlite");
-    let mut candidate = SyntheticCandidateFixture::create_new_disk(&database)
+    let created = SyntheticCandidateFixture::create_new_disk(&database)
         .expect("create a fresh compact schema-36 candidate");
-    let identity = candidate
+    let identity = created
         .history_identity()
         .expect("fresh compact history identity");
+    drop(created);
+
+    let mut candidate = SyntheticCandidateFixture::open_existing_disk(&database)
+        .expect("reopen exact compact schema through validated lifecycle");
+    assert_eq!(
+        candidate.history_identity().expect("reopened identity"),
+        identity,
+        "history identity is stable across a close/reopen",
+    );
+    let end = 7 * USAGE_DAY_NS + 100;
+    let observed_at = end - 20;
     let batch = ObservationBatch {
         request_id: "c10-disk-reopen-request".to_owned(),
         source_id: "fixture.c10-reopen".to_owned(),
         expected_cursor: None,
         next_cursor: "c10-disk-reopen-cursor".to_owned(),
+        observations: vec![
+            StoredObservation {
+                event_id: "c10-disk-reopen-activity".to_owned(),
+                revision: 0,
+                identity: ObservationIdentity {
+                    scope: StoredScope::Session,
+                    session_id: Some("session-c10-reopen".to_owned()),
+                    worker_id: None,
+                    turn_id: None,
+                    operation_id: None,
+                },
+                observed_at_unix_ns: observed_at,
+                kind: ObservationKind::Activity {
+                    category: "reopen fixture".to_owned(),
+                },
+            },
+            StoredObservation {
+                event_id: "c10-disk-reopen-usage".to_owned(),
+                revision: 0,
+                identity: ObservationIdentity {
+                    scope: StoredScope::Session,
+                    session_id: Some("session-c10-reopen".to_owned()),
+                    worker_id: None,
+                    turn_id: None,
+                    operation_id: None,
+                },
+                observed_at_unix_ns: observed_at,
+                kind: ObservationKind::Usage {
+                    input_tokens: Some(3),
+                    output_tokens: None,
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
+                    total_tokens: Some(3),
+                },
+            },
+        ],
+    };
+    candidate
+        .admit_batch(&batch)
+        .expect("write compact synthetic batch");
+    let initial_history = candidate
+        .query_observations(&ObservationQuery::latest(10))
+        .expect("read compact synthetic history after reopen");
+    assert_eq!(initial_history.observations.len(), 2);
+    assert_eq!(
+        initial_history
+            .observations
+            .iter()
+            .map(|row| row.event_id.as_str())
+            .collect::<Vec<_>>(),
+        ["c10-disk-reopen-activity", "c10-disk-reopen-usage"]
+    );
+    assert!(
+        initial_history
+            .observations
+            .iter()
+            .all(|row| row.harness_id.as_str() == "fixture.c10-reopen")
+    );
+    let initial_snapshot = initial_history.snapshot_id;
+    let initial_roster = candidate
+        .query_sessions(&SessionQuery::latest(10))
+        .expect("read compact roster on reopened connection");
+    assert_eq!(initial_roster.snapshot_id, initial_snapshot);
+    assert_eq!(initial_roster.sessions.len(), 1);
+    assert_eq!(initial_roster.sessions[0].session_id, "session-c10-reopen");
+    let usage_query = UsageHistoryQuery {
+        source_id: None,
+        session_id: None,
+        snapshot_id: None,
+        end_unix_ns: end,
+    };
+    let initial_usage = candidate
+        .query_usage_history(&usage_query, None)
+        .expect("read compact usage on reopened connection");
+    assert_eq!(initial_usage.snapshot_id, initial_snapshot);
+    assert_eq!(initial_usage.days[6].native.reports, 1);
+    assert_eq!(
+        initial_usage.days[6].native.input_tokens.as_deref(),
+        Some("3")
+    );
+
+    let second = ObservationBatch {
+        request_id: "c10-disk-reopen-request-2".to_owned(),
+        source_id: "fixture.c10-reopen".to_owned(),
+        expected_cursor: Some("c10-disk-reopen-cursor".to_owned()),
+        next_cursor: "c10-disk-reopen-cursor-2".to_owned(),
         observations: vec![StoredObservation {
-            event_id: "c10-disk-reopen-event".to_owned(),
+            event_id: "c10-disk-reopen-usage-2".to_owned(),
             revision: 0,
             identity: ObservationIdentity {
                 scope: StoredScope::Session,
@@ -1878,33 +2436,204 @@ fn c10_fresh_disk_candidate_creation_is_atomic_and_reopens_as_compact() {
                 turn_id: None,
                 operation_id: None,
             },
-            observed_at_unix_ns: 7 * USAGE_DAY_NS,
-            kind: ObservationKind::Activity {
-                category: "reopen fixture".to_owned(),
+            observed_at_unix_ns: observed_at + 1,
+            kind: ObservationKind::Usage {
+                input_tokens: Some(7),
+                output_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                total_tokens: Some(7),
             },
         }],
     };
     candidate
-        .admit_batch(&batch)
-        .expect("write compact synthetic batch");
-    drop(candidate);
+        .admit_batch(&second)
+        .expect("write after validated reopen");
+    let pinned_history = candidate
+        .query_observations(&ObservationQuery {
+            snapshot_id: Some(initial_snapshot),
+            ..ObservationQuery::latest(10)
+        })
+        .expect("read pinned history on the same connection");
+    let current_history = candidate
+        .query_observations(&ObservationQuery::latest(10))
+        .expect("read current history on the same connection");
+    assert_eq!(pinned_history.observations.len(), 2);
+    assert_eq!(current_history.observations.len(), 3);
+    assert_eq!(
+        current_history.observations[2].event_id,
+        "c10-disk-reopen-usage-2"
+    );
 
-    let reopened = Connection::open(&database).expect("reopen synthetic candidate");
-    super::validate_candidate_shape(&reopened).expect("reopened compact schema-36 shape");
+    let pinned_roster = candidate
+        .query_sessions(&SessionQuery {
+            snapshot_id: Some(initial_snapshot),
+            ..SessionQuery::latest(10)
+        })
+        .expect("read pinned roster on the same connection");
+    let current_roster = candidate
+        .query_sessions(&SessionQuery::latest(10))
+        .expect("read current roster on the same connection");
+    assert_eq!(pinned_roster.snapshot_id, initial_snapshot);
+    assert_eq!(current_roster.snapshot_id, current_history.snapshot_id);
+
+    let pinned_usage = candidate
+        .query_usage_history(
+            &UsageHistoryQuery {
+                snapshot_id: Some(initial_snapshot),
+                ..usage_query.clone()
+            },
+            None,
+        )
+        .expect("read pinned usage on the same connection");
+    let current_usage = candidate
+        .query_usage_history(&usage_query, None)
+        .expect("read current usage on the same connection");
+    assert_eq!(pinned_usage.snapshot_id, initial_snapshot);
+    assert_eq!(pinned_usage.days[6].native.reports, 1);
+    assert_eq!(current_usage.days[6].native.reports, 2);
     assert_eq!(
-        crate::read_history_identity(&reopened).expect("reopened history identity"),
-        identity,
-        "history identity is stable across a close/reopen",
+        current_usage.days[6].native.input_tokens.as_deref(),
+        Some("10")
     );
-    let page = crate::v2_history::query_observations(&reopened, &ObservationQuery::latest(10))
-        .expect("read compact synthetic history after reopen");
-    assert_eq!(page.observations.len(), 1);
-    assert_eq!(page.observations[0].event_id, "c10-disk-reopen-event");
+    candidate.validate_shape().expect("candidate remains exact");
+    drop(candidate);
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[test]
+fn c10_validated_reopen_rejects_wrong_format_without_database_mutation() {
+    let root = temp_directory();
+    let database = root.join("wrong-format.sqlite");
+    {
+        let connection = Connection::open(&database).expect("create wrong-format database");
+        connection
+            .execute_batch(
+                "CREATE TABLE sentinel (value TEXT NOT NULL);
+                 INSERT INTO sentinel(value) VALUES ('preserve me');
+                 PRAGMA user_version = 35;",
+            )
+            .expect("write wrong-format sentinel");
+    }
+    let before = fs::read(&database).expect("read wrong-format baseline");
+
+    assert!(matches!(
+        SyntheticCandidateFixture::open_existing_disk(&database),
+        Err(CandidateError::SchemaMismatch(_))
+    ));
     assert_eq!(
-        page.observations[0].harness_id.as_str(),
-        "fixture.c10-reopen"
+        fs::read(&database).expect("read wrong-format database after rejection"),
+        before,
+        "validated reopen must not rewrite an unrecognized input",
     );
-    drop(reopened);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        assert!(
+            !PathBuf::from(format!("{}{suffix}", database.display())).exists(),
+            "read-only rejection must not leave sidecar {suffix}",
+        );
+    }
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CANDIDATE_LEASE_HOLDER_ENV: &str = "AGENTURM_C10_CANDIDATE_LEASE_HOLDER";
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn c10_candidate_lease_holder_child() {
+    let Ok(path) = std::env::var(CANDIDATE_LEASE_HOLDER_ENV) else {
+        return;
+    };
+    let candidate = SyntheticCandidateFixture::open_existing_disk(Path::new(&path))
+        .expect("child acquires validated compact candidate");
+    println!("ready");
+    std::io::stdout().flush().expect("flush child readiness");
+    let mut input = std::io::stdin().lock();
+    let mut byte = [0];
+    let _ = input.read(&mut byte).expect("wait for parent release");
+    drop(candidate);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn c10_candidate_lease_conflict_release_and_reclaim_survive_reopen() {
+    let root = temp_directory();
+    let database = root.join("leased-compact.sqlite");
+    drop(
+        SyntheticCandidateFixture::create_new_disk(&database)
+            .expect("create disk compact candidate"),
+    );
+
+    let mut child = Command::new(std::env::current_exe().expect("test executable"))
+        .arg("--exact")
+        .arg("v2_candidate::c10_disk::c10_candidate_lease_holder_child")
+        .arg("--nocapture")
+        .env(CANDIDATE_LEASE_HOLDER_ENV, &database)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn independent candidate lease holder");
+    let mut child_stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut readiness = String::new();
+    loop {
+        readiness.clear();
+        let bytes = child_stdout
+            .read_line(&mut readiness)
+            .expect("read child readiness");
+        if bytes == 0 || readiness.trim() == "ready" {
+            break;
+        }
+    }
+    assert_eq!(
+        readiness.trim(),
+        "ready",
+        "child failed to retain candidate lease"
+    );
+
+    assert!(matches!(
+        SyntheticCandidateFixture::open_existing_disk(&database),
+        Err(CandidateError::WriterLease(_))
+    ));
+    drop(child.stdin.take());
+    assert!(child.wait().expect("wait for lease holder").success());
+    drop(child_stdout);
+
+    let mut reclaimed = SyntheticCandidateFixture::open_existing_disk(&database)
+        .expect("reclaim released candidate lease");
+    let request = ObservationBatch {
+        request_id: "c10-lease-reclaim-request".to_owned(),
+        source_id: "fixture.c10-lease-reclaim".to_owned(),
+        expected_cursor: None,
+        next_cursor: "c10-lease-reclaim-cursor".to_owned(),
+        observations: vec![StoredObservation {
+            event_id: "c10-lease-reclaim-event".to_owned(),
+            revision: 0,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some("session-c10-lease-reclaim".to_owned()),
+                worker_id: None,
+                turn_id: None,
+                operation_id: None,
+            },
+            observed_at_unix_ns: 7 * USAGE_DAY_NS,
+            kind: ObservationKind::Activity {
+                category: "lease reclaim".to_owned(),
+            },
+        }],
+    };
+    reclaimed
+        .admit_batch(&request)
+        .expect("write after lease reclaim");
+    assert_eq!(
+        reclaimed
+            .query_observations(&ObservationQuery::latest(10))
+            .expect("read after lease reclaim")
+            .observations
+            .len(),
+        1
+    );
+    drop(reclaimed);
     fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
 }
 
