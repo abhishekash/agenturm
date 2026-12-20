@@ -59,6 +59,14 @@ inventories:
   fragments are D02, D06, E05, and the two E06 reducer fragments. Never derive
   the v2 expected inventory from the v3 schema.
 
+The replay lookup budget is normative: exact overflow lookup is one primary-key
+probe; compressed lookup uses the `(source_id,last_event_id)` primary-key range,
+inspects no more than two candidate headers, and decodes no more than one
+128-KiB frame (at most 256 records and 128 KiB raw payload). More than one
+matching range or any overlap/overflow ambiguity returns corruption, not
+absence. Batch emptiness uses an indexed `EXISTS` probe, never `COUNT(*)`.
+No replay call performs a full-table row scan or decodes unbounded data.
+
 The C24 `supported_capabilities()` method and
 `SUPPORTED_COMPACT_CAPABILITIES` remain the exact six-item v1 list. The
 instance-level `available_capabilities(&self)` sets are:
@@ -151,6 +159,9 @@ evidence; the D02 helper itself is not authorization. E06 uses a pinned
 `ReadSnapshot` when supplied. If a bucket cannot prove coverage at that
 watermark, it returns explicit partial/unavailable coverage, never current
 totals masquerading as historical values.
+Any helper error after writes begin aborts the entire outer transaction. The
+facade must never commit a partially applied archive, replay, summary or
+rollup operation.
 
 For private evidence, the D02 facade receives both the expected
 `ContentGrantScope` and caller's `ContentGrant`. It checks that the grant's

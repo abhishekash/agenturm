@@ -36,7 +36,7 @@ table{width:100%;border-collapse:collapse;display:block;overflow-x:auto}th,td{te
 </section>
 <section>
 <h2>Frozen schema and capability contract</h2>
-<p>The marker remains <code>agenturm.storage-v2.schema-36.compact</code>; shape selection also checks <code>storage_schema_version=36</code> and the exact <code>storage_format_version</code>. Validation uses a separate canonical inventory for each format: v1 is the exact C24 inventory, v2 is the exact C25 inventory, and v3 is the exact v2 inventory plus six exact tables and four indexes. The five fragments are D02, D06, E05, and the two E06 reducer fragments. Never derive the expected v2 shape from v3.</p>
+<p>The marker remains <code>agenturm.storage-v2.schema-36.compact</code>; shape selection also checks <code>storage_schema_version=36</code> and the exact <code>storage_format_version</code>. Validation uses a separate canonical inventory for each format: v1 is the exact C24 inventory, v2 is the exact C25 inventory, and v3 is the exact v2 inventory plus six exact tables and four indexes. The five fragments are D02, D06, E05, and the two E06 reducer fragments. Never derive the expected v2 shape from v3. Replay lookups use indexed bounded probes: at most two range headers and one 128 KiB frame/256 records; ambiguous overlap fails closed, and no full-table count is allowed.</p>
 <p>The C24 zero-argument <code>supported_capabilities()</code> and <code>SUPPORTED_COMPACT_CAPABILITIES</code> remain the exact six-item v1 list. Per-file <code>available_capabilities()</code> is:</p>
 <table>
 <thead><tr><th>Version</th><th>Exact set</th></tr></thead>
@@ -51,6 +51,7 @@ table{width:100%;border-collapse:collapse;display:block;overflow-x:auto}th,td{te
 <section>
 <h2>Frozen module and authorization boundaries</h2>
 <p>Module helpers accept an already-open <code>rusqlite::Transaction</code>, not a path or raw connection. Mutators never begin or commit transactions; the orchestrator facade owns atomic boundaries. Module schema fragments remain local until composed once by the v3 schema owner.</p>
+<p>Any helper error after writes begin aborts the entire outer transaction. The facade must not commit a partially applied archive, replay, summary or rollup operation.</p>
 <ul>
 <li>D02: <code>archive_evidence_records_in(tx, records, archived_at) -&gt; EvidenceArchiveReport</code>; <code>read_evidence_blocks_in(tx, exact_owner, limit) -&gt; Vec&lt;StoredEvidenceBlock&gt;</code>.</li>
 <li>D06: <code>prior_event_digest_in(tx, source, event, revision)</code>; <code>record_retired_event_in(tx, source, event, revision, full_digest)</code>.</li>
