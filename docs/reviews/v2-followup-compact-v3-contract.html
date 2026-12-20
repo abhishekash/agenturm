@@ -46,6 +46,7 @@ table{width:100%;border-collapse:collapse;display:block;overflow-x:auto}th,td{te
 <tr><td>v3</td><td>v2 plus EvidenceBlocks, ReplayIndex, WorkSummaries, UsageRollups and HostRollups</td></tr>
 </tbody></table>
 <p>Add those five variants without changing existing semantics. Advertise a capability only after its API and hooks are integrated. Every v3-only operation calls <code>require_capability</code> before SQL; v1/v2 return <code>UnsupportedCompactCapability</code> without writes. These sets are exact, not unions.</p>
+<p>There is no compact-aware backup/restore API today. The existing backup path is legacy schema 35 and must not receive format-v3 files. <code>BackupRestore</code> stays unavailable until D07 adds a compact-aware path that validates v3 payloads and disables grants in the restored copy while preserving the source.</p>
 </section>
 <section>
 <h2>Frozen module and authorization boundaries</h2>
@@ -87,8 +88,8 @@ table{width:100%;border-collapse:collapse;display:block;overflow-x:auto}th,td{te
 <li>Implement each module in disjoint files against the frozen transaction-level contracts.</li>
 <li>Integrate v3 DDL, exact validator, explicit constructor and version-specific capabilities.</li>
 <li>Wire transactionally: admission/correction; retention and maintenance; snapshot/access-fenced reads. Do not remove hot evidence until later D03/D04/D05 unified-reader work.</li>
-<li>Extend backup/restore and integrity checks for every v3 object while preserving v1/v2.</li>
-<li>Test synthetic v1/v2/v3, byte stability, typed unsupported behavior, rollback, permissions/lease, exact replay, correction/retention races, DST, summary snapshot fences, authorization and backup/restore. Run focused tests, full store/workspace suites, Clippy, formatting and diff checks.</li>
+<li>Integrate v3 schema/payload integrity checks. D07 owns the future compact-aware backup/restore path; legacy schema-35 backup stays unchanged and must reject compact files.</li>
+<li>Test synthetic v1/v2/v3, byte stability, typed unsupported behavior, rollback, permissions/lease, exact replay, correction/retention races, DST, summary snapshot fences, authorization and integrity. D07 later tests backup/restore, BLOB/rollup corruption and grant-disable-on-restore. Run focused tests, full store/workspace suites, Clippy, formatting and diff checks.</li>
 </ol>
 <p>App startup and collectors stay on legacy storage. No C10 technical qualification is claimed.</p>
 </section>

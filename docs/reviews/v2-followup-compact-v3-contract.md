@@ -29,6 +29,13 @@ The existing C24 zero-argument `CompactStore::supported_capabilities()` API is
 preserved. `available_capabilities(&self)` reports the opened file's actual
 version-specific capabilities.
 
+There is currently no compact-aware backup/restore API: the existing backup
+surface is the legacy schema-35 `Store` path. Do not send format-v3 files
+through it. `BackupRestore` is not in the v3 capability set; backup/restore
+remains unavailable for explicit compact files until D07 adds a compact-aware
+path, per the Beads dependency graph. D07 must validate all v3 objects and
+payloads, and disable grants in the restored copy without changing the source.
+
 ## Frozen schema, capabilities, and module interfaces
 
 The family marker remains `agenturm.storage-v2.schema-36.compact`; shape
@@ -192,7 +199,7 @@ for these capabilities:
    Existing request receipts and history-batch identity remain authoritative.
    No TTL-only deletion, truncated hash or probabilistic-only membership check.
 3. **E05 — work summaries:** typed provider-neutral summaries keyed by exact
-   source/session/worker scope, with schema version, contributing history
+   source/session/worker/turn scope, with schema version, contributing history
    watermark, coverage and exact evidence references. Persisted summaries
    contain no prompt, command, private payload or provider-specific inference.
    Corrections update all affected scopes atomically; reads cannot substitute a
@@ -218,7 +225,7 @@ coordinates all fragments before v3 is exposed.
 
 | Work | Worker-owned paths | Orchestrator-owned integration |
 |---|---|---|
-| D02 | `evidence_blocks.rs`, D02 synthetic tests | v3 DDL/shape validation; `CompactStore` API and capability; backup/restore validation |
+| D02 | `evidence_blocks.rs`, D02 synthetic tests | v3 DDL/shape validation; `CompactStore` API and capability |
 | D06 | `replay_index.rs`, D06 synthetic tests | v3 DDL/shape validation; exact admission/replay and retention hooks; any affected compact projections |
 | E05 | `work_summary.rs` and E05 synthetic tests | v3 DDL/shape validation; admission/correction, prune, maintenance/backfill and snapshot-fenced read hooks |
 | E06 | `usage_rollup.rs`, `host_rollup.rs`, bucket helper and E06 tests | v3 DDL/shape validation; transactional admission/correction/retention and bounded authorized reads |
@@ -243,14 +250,18 @@ serialized by the orchestrator.
    correction, retention/maintenance, and snapshot/access-fenced reads.
    Archive blocks are not used to remove hot evidence until D03/D04/D05 provide
    exact locators, atomic compaction and unified readers.
-5. Extend backup/restore and integrity validation to cover every v3 object and
-   BLOB, without changing valid v1/v2 backups or adding grants on restore.
+5. Add compact v3 corruption checks to schema/store integrity validation. Do
+   not claim backup/restore support here: D07 owns the new compact-aware
+   backup/restore path and grant-disable-on-restore behavior; the legacy
+   schema-35 backup path remains unchanged and rejects compact files.
 6. Verify with synthetic v1, v2 and v3 files: exact inventories, v1/v2 byte
    stability, typed unsupported operations, v3 create/reopen, rollback,
    writer-lease/private-mode failure, request/event replay conflicts,
    correction/retention races, timezone/DST, summary snapshot fences,
-   authorization and backup/restore. Run focused tests, the full store suite,
-   workspace tests, Clippy, formatting and diff checks before merge.
+   authorization and schema integrity. D07 later adds versioned v3
+   backup/restore, BLOB/rollup corruption and grant-disable-on-restore tests.
+   Run focused tests, the full store suite, workspace tests, Clippy, formatting
+   and diff checks before merge.
 
 No technical C10 qualification is implied. The accepted iterative result is
 allocated-file savings only; raw-byte reduction and the waived broader campaign
