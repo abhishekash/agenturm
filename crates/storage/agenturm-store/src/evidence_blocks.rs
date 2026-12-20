@@ -6,7 +6,7 @@
 //! access checks; this module never opens a path or creates a sidecar.
 
 use crate::evidence_codec::{self, CodecError, DecodedBlock, HEADER_BYTES, MAX_BLOCK_FRAME_BYTES};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
 
@@ -238,14 +238,11 @@ struct PendingBlock {
     last_observed_at_unix_ns: u64,
 }
 
-/// Encodes and atomically stores records, keeping every block within one exact
-/// `(source_id, session_id, access_domain)` ownership group.
-///
-/// This API uses only the supplied SQLite connection. Callers must pass the
-/// validated private store's existing connection after its normal permission
-/// checks; no filesystem path is opened here.
-pub(crate) fn archive_evidence_records(
-    connection: &mut Connection,
+/// Encodes and stores records within the caller's transaction, keeping every
+/// block within one exact `(source_id, session_id, access_domain)` owner group.
+/// The validated private-store facade owns transaction creation and commit.
+pub(crate) fn archive_evidence_records_in(
+    transaction: &Transaction<'_>,
     records: &[EvidenceRecord],
     archived_at_unix_ns: u64,
 ) -> Result<EvidenceArchiveReport, EvidenceBlockError> {
@@ -270,8 +267,9 @@ pub(crate) fn archive_evidence_records(
             .push((input_index, record));
     }
 
-    // Validate and encode every group before opening the write transaction.
-    // This prevents a codec/input error from leaving a partial archive.
+    // Validate and encode every group before writing to the caller's
+    // transaction. This prevents a codec/input error from leaving partial rows
+    // in the transaction.
     let mut pending = Vec::new();
     let mut oversized = Vec::new();
     let mut archived_records = 0usize;
@@ -360,7 +358,6 @@ pub(crate) fn archive_evidence_records(
         }
     }
 
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     {
         let mut insert = transaction.prepare_cached(
             "INSERT INTO agenturm_evidence_blocks
@@ -391,7 +388,6 @@ pub(crate) fn archive_evidence_records(
             ])?;
         }
     }
-    transaction.commit()?;
 
     Ok(EvidenceArchiveReport {
         stored_blocks: pending.len(),
@@ -418,8 +414,8 @@ struct StoredHeader {
 /// Reads at most eight newest blocks for one exact owner. The metadata scan
 /// checks `length(frame)` before loading any BLOB, bounding the subsequent
 /// allocation to the codec's complete-frame limit.
-pub(crate) fn read_evidence_blocks(
-    connection: &mut Connection,
+pub(crate) fn read_evidence_blocks_in(
+    transaction: &Transaction<'_>,
     owner: &EvidenceOwner,
     limit: usize,
 ) -> Result<Vec<StoredEvidenceBlock>, EvidenceBlockError> {
@@ -430,7 +426,6 @@ pub(crate) fn read_evidence_blocks(
             max: MAX_LOOKUP_BLOCKS,
         });
     }
-    let transaction = connection.transaction()?;
     let headers = {
         let mut statement = transaction.prepare(
             "SELECT block_id, source_id, session_id, access_domain,
@@ -522,7 +517,6 @@ pub(crate) fn read_evidence_blocks(
             records: decoded.records,
         });
     }
-    transaction.commit()?;
     blocks.reverse();
     Ok(blocks)
 }

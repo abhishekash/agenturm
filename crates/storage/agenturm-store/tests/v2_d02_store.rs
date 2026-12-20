@@ -7,7 +7,8 @@ mod evidence_codec;
 
 use evidence_blocks::{
     EvidenceArchiveReport, EvidenceBlockError, EvidenceOwner, EvidenceRecord, MAX_LOOKUP_BLOCKS,
-    SCHEMA_FRAGMENT, archive_evidence_records, evidence_size_accounting, read_evidence_blocks,
+    SCHEMA_FRAGMENT, archive_evidence_records_in, evidence_size_accounting,
+    read_evidence_blocks_in,
 };
 use evidence_codec::MAX_RECORD_BYTES;
 use rusqlite::Connection;
@@ -29,7 +30,30 @@ fn record(owner: &EvidenceOwner, observed_at: u64, bytes: &[u8]) -> EvidenceReco
 }
 
 fn archive(connection: &mut Connection, records: &[EvidenceRecord]) -> EvidenceArchiveReport {
-    archive_evidence_records(connection, records, 900).expect("archive synthetic evidence")
+    let transaction = connection
+        .transaction()
+        .expect("begin synthetic archive transaction");
+    let report = archive_evidence_records_in(&transaction, records, 900)
+        .expect("archive synthetic evidence");
+    transaction
+        .commit()
+        .expect("commit synthetic archive transaction");
+    report
+}
+
+fn read_blocks(
+    connection: &mut Connection,
+    owner: &EvidenceOwner,
+    limit: usize,
+) -> Result<Vec<evidence_blocks::StoredEvidenceBlock>, EvidenceBlockError> {
+    let transaction = connection
+        .transaction()
+        .expect("begin synthetic read transaction");
+    let result = read_evidence_blocks_in(&transaction, owner, limit);
+    transaction
+        .commit()
+        .expect("commit synthetic read transaction");
+    result
 }
 
 #[test]
@@ -54,36 +78,34 @@ fn v2_d02_isolation_and_bounded_lookup() {
     assert_eq!(report.archived_records, 5);
     assert!(report.oversized.is_empty());
 
-    let a_one = read_evidence_blocks(&mut connection, &source_a_session_one, 8)
-        .expect("read exact source/session");
+    let a_one =
+        read_blocks(&mut connection, &source_a_session_one, 8).expect("read exact source/session");
     assert_eq!(a_one.len(), 1);
     assert_eq!(
         a_one[0].records,
         vec![b"a-one-first".to_vec(), b"a-one-second".to_vec()]
     );
     assert!(
-        read_evidence_blocks(&mut connection, &source_a_session_two, 8)
+        read_blocks(&mut connection, &source_a_session_two, 8)
             .expect("read sibling session")
             .iter()
             .flat_map(|block| &block.records)
             .all(|record| record == b"a-two")
     );
     assert_eq!(
-        read_evidence_blocks(&mut connection, &source_b_session_one, 8)
-            .expect("read sibling source")[0]
+        read_blocks(&mut connection, &source_b_session_one, 8).expect("read sibling source")[0]
             .records,
         vec![b"b-one".to_vec()]
     );
     assert_eq!(
-        read_evidence_blocks(&mut connection, &source_a_source_scope, 8)
-            .expect("read source-only scope")[0]
+        read_blocks(&mut connection, &source_a_source_scope, 8).expect("read source-only scope")[0]
             .records,
         vec![b"a-source-only".to_vec()]
     );
 
     let absent = owner("synthetic.absent", Some("session-1"), "review.private");
     assert!(
-        read_evidence_blocks(&mut connection, &absent, 8)
+        read_blocks(&mut connection, &absent, 8)
             .expect("read absent owner")
             .is_empty()
     );
@@ -98,17 +120,17 @@ fn v2_d02_isolation_and_bounded_lookup() {
     let report = archive(&mut connection, &dense_records);
     assert_eq!(report.stored_blocks, MAX_LOOKUP_BLOCKS + 2);
     assert_eq!(
-        read_evidence_blocks(&mut connection, &dense, 2)
+        read_blocks(&mut connection, &dense, 2)
             .expect("bounded read")
             .len(),
         2
     );
     assert!(matches!(
-        read_evidence_blocks(&mut connection, &dense, MAX_LOOKUP_BLOCKS + 1),
+        read_blocks(&mut connection, &dense, MAX_LOOKUP_BLOCKS + 1),
         Err(EvidenceBlockError::InvalidLookupLimit { .. })
     ));
     assert!(matches!(
-        read_evidence_blocks(&mut connection, &dense, 0),
+        read_blocks(&mut connection, &dense, 0),
         Err(EvidenceBlockError::InvalidLookupLimit { .. })
     ));
 }
@@ -140,8 +162,8 @@ fn v2_d02_permission_is_scoped_to_exact_access_domain() {
         ],
     );
 
-    let authorized = read_evidence_blocks(&mut connection, &granted, 8)
-        .expect("read caller's exact access domain");
+    let authorized =
+        read_blocks(&mut connection, &granted, 8).expect("read caller's exact access domain");
     assert_eq!(authorized.len(), 1);
     assert_eq!(
         authorized[0].records,
@@ -152,15 +174,12 @@ fn v2_d02_permission_is_scoped_to_exact_access_domain() {
     // Knowing a source and session does not make rows from another grant
     // domain visible in this exact-scope read.
     assert_eq!(
-        read_evidence_blocks(&mut connection, &other_domain, 8).expect("read other exact domain")
-            [0]
-        .records,
+        read_blocks(&mut connection, &other_domain, 8).expect("read other exact domain")[0].records,
         vec![b"other-domain-record".to_vec()]
     );
     assert_eq!(
-        read_evidence_blocks(&mut connection, &other_session, 8).expect("read other exact session")
-            [0]
-        .records,
+        read_blocks(&mut connection, &other_session, 8).expect("read other exact session")[0]
+            .records,
         vec![b"other-session-record".to_vec()]
     );
     let no_matching_grant = owner(
@@ -169,7 +188,7 @@ fn v2_d02_permission_is_scoped_to_exact_access_domain() {
         "grant:revoked",
     );
     assert!(
-        read_evidence_blocks(&mut connection, &no_matching_grant, 8)
+        read_blocks(&mut connection, &no_matching_grant, 8)
             .expect("revoked/unmatched access domain")
             .is_empty()
     );
@@ -191,8 +210,8 @@ fn v2_d02_headers_match_verified_frame_and_reject_tampering() {
         ],
     );
 
-    let blocks = read_evidence_blocks(&mut connection, &scoped_owner, 1)
-        .expect("read and verify block header");
+    let blocks =
+        read_blocks(&mut connection, &scoped_owner, 1).expect("read and verify block header");
     let block = &blocks[0];
     let frame = evidence_codec::encode_block(&[b"header-one".as_slice(), b"header-two".as_slice()])
         .expect("expected deterministic frame");
@@ -221,7 +240,7 @@ fn v2_d02_headers_match_verified_frame_and_reject_tampering() {
         )
         .expect("tamper duplicated header checksum");
     assert!(matches!(
-        read_evidence_blocks(&mut connection, &scoped_owner, 1),
+        read_blocks(&mut connection, &scoped_owner, 1),
         Err(EvidenceBlockError::CorruptStoredBlock(
             "SQLite header does not match verified frame"
         ))
@@ -244,8 +263,11 @@ fn v2_d02_transaction_rolls_back_all_owner_groups_on_write_failure() {
         )
         .expect("install synthetic failure trigger");
 
-    let result = archive_evidence_records(
-        &mut connection,
+    let transaction = connection
+        .transaction()
+        .expect("begin synthetic archive transaction");
+    let result = archive_evidence_records_in(
+        &transaction,
         &[
             record(&first, 1, b"first owner would be inserted"),
             record(&rejected, 2, b"second owner triggers rollback"),
@@ -253,6 +275,9 @@ fn v2_d02_transaction_rolls_back_all_owner_groups_on_write_failure() {
         3,
     );
     assert!(matches!(result, Err(EvidenceBlockError::Sqlite(_))));
+    transaction
+        .rollback()
+        .expect("roll back failed synthetic archive transaction");
     let count: i64 = connection
         .query_row("SELECT COUNT(*) FROM agenturm_evidence_blocks", [], |row| {
             row.get(0)
@@ -298,8 +323,7 @@ fn v2_d02_size_accounting_uses_actual_stored_blob_lengths() {
     assert_eq!(accounting.actual_stored_bytes, actual_blob_bytes as u64);
     assert!(accounting.actual_stored_bytes > 0);
 
-    let blocks =
-        read_evidence_blocks(&mut connection, &scoped_owner, 8).expect("read size test block");
+    let blocks = read_blocks(&mut connection, &scoped_owner, 8).expect("read size test block");
     assert_eq!(blocks.len(), 1);
     assert_eq!(
         blocks[0].stored_frame_bytes as u64,
@@ -334,8 +358,7 @@ fn v2_d02_mixed_oversized_records_stay_on_hot_path_and_are_reported() {
     assert_eq!(report.oversized[0].owner, scoped_owner);
     assert_eq!(report.oversized[0].bytes, MAX_RECORD_BYTES + 1);
 
-    let blocks =
-        read_evidence_blocks(&mut connection, &scoped_owner, 8).expect("read eligible records");
+    let blocks = read_blocks(&mut connection, &scoped_owner, 8).expect("read eligible records");
     assert_eq!(blocks.len(), 1);
     assert_eq!(
         blocks[0].records,
@@ -391,7 +414,7 @@ fn v2_d02_all_oversized_records_are_reported_without_storage() {
     );
 
     assert!(
-        read_evidence_blocks(&mut connection, &scoped_owner, 8)
+        read_blocks(&mut connection, &scoped_owner, 8)
             .expect("read empty archived scope")
             .is_empty()
     );
