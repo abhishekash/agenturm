@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -355,9 +355,12 @@ fn qualify_profile(
         .expect("read V1 automatic checkpoint setting");
     assert_eq!(checkpoint, 0);
 
-    let mut compact =
+    let created_compact =
         SyntheticCandidateFixture::create_new_disk_with_page_size(&compact_path, page_size)
             .expect("create disk compact candidate with matched page size");
+    drop(created_compact);
+    let mut compact = SyntheticCandidateFixture::open_existing_disk(&compact_path)
+        .expect("reopen exact compact candidate through its validated lifecycle");
     match session_index_path {
         SessionIndexPath::FullOrder => {}
         SessionIndexPath::HybridPromoted => compact
@@ -374,7 +377,7 @@ fn qualify_profile(
         }
         SessionIndexPath::NarrowTimeOnly => None,
     };
-    let compact_page_size: i64 = pragma(&compact.connection, "page_size");
+    let compact_page_size: i64 = pragma(compact.diagnostic_connection(), "page_size");
     assert_eq!(
         compact_page_size,
         i64::from(page_size),
@@ -468,7 +471,7 @@ fn qualify_profile(
         end_unix_ns,
     };
     let v1_inventory = database_inventory(&v1.connection);
-    let compact_inventory = database_inventory(&compact.connection);
+    let compact_inventory = database_inventory(compact.diagnostic_connection());
     for (name, inventory) in [("V1", &v1_inventory), ("compact", &compact_inventory)] {
         if inventory["retention_state"] != json!([[1, 0, 0, 0]]) {
             blockers.push(format!(
@@ -527,6 +530,7 @@ fn qualify_profile(
         && std::env::var_os("AGENTURM_C10_STANDARD_USAGE_DIAGNOSTIC").as_deref()
             == Some(std::ffi::OsStr::new("1")))
     .then(|| measure_standard_usage(&v1, &compact, &usage_query));
+    blockers.push("C10 repeated default-profile performance runs are pending".to_owned());
     append_check_blockers("C07 history", &history, &mut blockers);
     append_check_blockers(
         "C07 session-scoped history",
@@ -536,7 +540,7 @@ fn qualify_profile(
     append_check_blockers("C08 roster", &sessions, &mut blockers);
     append_check_blockers("C09 usage", &usage, &mut blockers);
     let session_index_accounting =
-        session_index_accounting(&compact.connection, session_index_path);
+        session_index_accounting(compact.diagnostic_connection(), session_index_path);
 
     // Close the live stores before checking that each sealed DB/WAL/SHM set can
     // independently answer a real query. These are byte copies of the live
@@ -674,6 +678,21 @@ fn qualify_profile(
             "session_index_accounting": session_index_accounting,
         },
         "qualified": qualified,
+        "qualification_gates": {
+            "standard_production_default_usage_complete": if profile.name == "standard" {
+                json!(usage["complete"] == true)
+            } else {
+                Value::Null
+            },
+            "standard_unbounded_usage_diagnostic_is_test_only": if usage_diagnostic.is_some() {
+                json!(true)
+            } else {
+                Value::Null
+            },
+            "unbounded_diagnostic_clears_production_default_gate": false,
+            "repeated_default_profile_performance_runs": "pending",
+            "qualification_complete": false,
+        },
         "blockers": blockers,
         "expected_projection": expected_projection,
         "v1_inventory": v1_inventory,
@@ -1344,7 +1363,7 @@ fn measure_standard_usage(
         )
         .expect("read V1 standard usage diagnostic");
     let (candidate, compact_work) = crate::v2_projections::query_usage_history_diagnostic_for_test(
-        &compact.connection,
+        compact.diagnostic_connection(),
         query,
         BUDGET,
         PAGE_ROWS,
@@ -1368,7 +1387,7 @@ fn measure_standard_usage(
         )
         .expect("read budget-limited V1 standard usage diagnostic");
     let (boundary_candidate, _) = crate::v2_projections::query_usage_history_diagnostic_for_test(
-        &compact.connection,
+        compact.diagnostic_connection(),
         query,
         BOUNDARY_BUDGET,
         PAGE_ROWS,
@@ -1827,18 +1846,115 @@ fn c10_fresh_disk_candidate_creation_is_atomic_and_reopens_as_compact() {
     }
 
     let database = root.join("fresh-compact.sqlite");
-    let mut candidate = SyntheticCandidateFixture::create_new_disk(&database)
+    let created = SyntheticCandidateFixture::create_new_disk(&database)
         .expect("create a fresh compact schema-36 candidate");
-    let identity = candidate
+    let identity = created
         .history_identity()
         .expect("fresh compact history identity");
+    drop(created);
+
+    let mut candidate = SyntheticCandidateFixture::open_existing_disk(&database)
+        .expect("reopen exact compact schema through validated lifecycle");
+    assert_eq!(
+        candidate.history_identity().expect("reopened identity"),
+        identity,
+        "history identity is stable across a close/reopen",
+    );
+    let end = 7 * USAGE_DAY_NS + 100;
+    let observed_at = end - 20;
     let batch = ObservationBatch {
         request_id: "c10-disk-reopen-request".to_owned(),
         source_id: "fixture.c10-reopen".to_owned(),
         expected_cursor: None,
         next_cursor: "c10-disk-reopen-cursor".to_owned(),
+        observations: vec![
+            StoredObservation {
+                event_id: "c10-disk-reopen-activity".to_owned(),
+                revision: 0,
+                identity: ObservationIdentity {
+                    scope: StoredScope::Session,
+                    session_id: Some("session-c10-reopen".to_owned()),
+                    worker_id: None,
+                    turn_id: None,
+                    operation_id: None,
+                },
+                observed_at_unix_ns: observed_at,
+                kind: ObservationKind::Activity {
+                    category: "reopen fixture".to_owned(),
+                },
+            },
+            StoredObservation {
+                event_id: "c10-disk-reopen-usage".to_owned(),
+                revision: 0,
+                identity: ObservationIdentity {
+                    scope: StoredScope::Session,
+                    session_id: Some("session-c10-reopen".to_owned()),
+                    worker_id: None,
+                    turn_id: None,
+                    operation_id: None,
+                },
+                observed_at_unix_ns: observed_at,
+                kind: ObservationKind::Usage {
+                    input_tokens: Some(3),
+                    output_tokens: None,
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
+                    total_tokens: Some(3),
+                },
+            },
+        ],
+    };
+    candidate
+        .admit_batch(&batch)
+        .expect("write compact synthetic batch");
+    let initial_history = candidate
+        .query_observations(&ObservationQuery::latest(10))
+        .expect("read compact synthetic history after reopen");
+    assert_eq!(initial_history.observations.len(), 2);
+    assert_eq!(
+        initial_history
+            .observations
+            .iter()
+            .map(|row| row.event_id.as_str())
+            .collect::<Vec<_>>(),
+        ["c10-disk-reopen-activity", "c10-disk-reopen-usage"]
+    );
+    assert!(
+        initial_history
+            .observations
+            .iter()
+            .all(|row| row.harness_id.as_str() == "fixture.c10-reopen")
+    );
+    let initial_snapshot = initial_history.snapshot_id;
+    let initial_roster = candidate
+        .query_sessions(&SessionQuery::latest(10))
+        .expect("read compact roster on reopened connection");
+    assert_eq!(initial_roster.snapshot_id, initial_snapshot);
+    assert_eq!(initial_roster.sessions.len(), 1);
+    assert_eq!(initial_roster.sessions[0].session_id, "session-c10-reopen");
+    let usage_query = UsageHistoryQuery {
+        source_id: None,
+        session_id: None,
+        snapshot_id: None,
+        end_unix_ns: end,
+    };
+    let initial_usage = candidate
+        .query_usage_history(&usage_query, None)
+        .expect("read compact usage on reopened connection");
+    assert_eq!(initial_usage.snapshot_id, initial_snapshot);
+    assert_eq!(initial_usage.days[6].native.reports, 1);
+    assert_eq!(
+        initial_usage.days[6].native.input_tokens.as_deref(),
+        Some("3")
+    );
+
+    let second = ObservationBatch {
+        request_id: "c10-disk-reopen-request-2".to_owned(),
+        source_id: "fixture.c10-reopen".to_owned(),
+        expected_cursor: Some("c10-disk-reopen-cursor".to_owned()),
+        next_cursor: "c10-disk-reopen-cursor-2".to_owned(),
         observations: vec![StoredObservation {
-            event_id: "c10-disk-reopen-event".to_owned(),
+            event_id: "c10-disk-reopen-usage-2".to_owned(),
             revision: 0,
             identity: ObservationIdentity {
                 scope: StoredScope::Session,
@@ -1847,33 +1963,204 @@ fn c10_fresh_disk_candidate_creation_is_atomic_and_reopens_as_compact() {
                 turn_id: None,
                 operation_id: None,
             },
-            observed_at_unix_ns: 7 * USAGE_DAY_NS,
-            kind: ObservationKind::Activity {
-                category: "reopen fixture".to_owned(),
+            observed_at_unix_ns: observed_at + 1,
+            kind: ObservationKind::Usage {
+                input_tokens: Some(7),
+                output_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                total_tokens: Some(7),
             },
         }],
     };
     candidate
-        .admit_batch(&batch)
-        .expect("write compact synthetic batch");
-    drop(candidate);
+        .admit_batch(&second)
+        .expect("write after validated reopen");
+    let pinned_history = candidate
+        .query_observations(&ObservationQuery {
+            snapshot_id: Some(initial_snapshot),
+            ..ObservationQuery::latest(10)
+        })
+        .expect("read pinned history on the same connection");
+    let current_history = candidate
+        .query_observations(&ObservationQuery::latest(10))
+        .expect("read current history on the same connection");
+    assert_eq!(pinned_history.observations.len(), 2);
+    assert_eq!(current_history.observations.len(), 3);
+    assert_eq!(
+        current_history.observations[2].event_id,
+        "c10-disk-reopen-usage-2"
+    );
 
-    let reopened = Connection::open(&database).expect("reopen synthetic candidate");
-    super::validate_candidate_shape(&reopened).expect("reopened compact schema-36 shape");
+    let pinned_roster = candidate
+        .query_sessions(&SessionQuery {
+            snapshot_id: Some(initial_snapshot),
+            ..SessionQuery::latest(10)
+        })
+        .expect("read pinned roster on the same connection");
+    let current_roster = candidate
+        .query_sessions(&SessionQuery::latest(10))
+        .expect("read current roster on the same connection");
+    assert_eq!(pinned_roster.snapshot_id, initial_snapshot);
+    assert_eq!(current_roster.snapshot_id, current_history.snapshot_id);
+
+    let pinned_usage = candidate
+        .query_usage_history(
+            &UsageHistoryQuery {
+                snapshot_id: Some(initial_snapshot),
+                ..usage_query.clone()
+            },
+            None,
+        )
+        .expect("read pinned usage on the same connection");
+    let current_usage = candidate
+        .query_usage_history(&usage_query, None)
+        .expect("read current usage on the same connection");
+    assert_eq!(pinned_usage.snapshot_id, initial_snapshot);
+    assert_eq!(pinned_usage.days[6].native.reports, 1);
+    assert_eq!(current_usage.days[6].native.reports, 2);
     assert_eq!(
-        crate::read_history_identity(&reopened).expect("reopened history identity"),
-        identity,
-        "history identity is stable across a close/reopen",
+        current_usage.days[6].native.input_tokens.as_deref(),
+        Some("10")
     );
-    let page = crate::v2_history::query_observations(&reopened, &ObservationQuery::latest(10))
-        .expect("read compact synthetic history after reopen");
-    assert_eq!(page.observations.len(), 1);
-    assert_eq!(page.observations[0].event_id, "c10-disk-reopen-event");
+    candidate.validate_shape().expect("candidate remains exact");
+    drop(candidate);
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[test]
+fn c10_validated_reopen_rejects_wrong_format_without_database_mutation() {
+    let root = temp_directory();
+    let database = root.join("wrong-format.sqlite");
+    {
+        let connection = Connection::open(&database).expect("create wrong-format database");
+        connection
+            .execute_batch(
+                "CREATE TABLE sentinel (value TEXT NOT NULL);
+                 INSERT INTO sentinel(value) VALUES ('preserve me');
+                 PRAGMA user_version = 35;",
+            )
+            .expect("write wrong-format sentinel");
+    }
+    let before = fs::read(&database).expect("read wrong-format baseline");
+
+    assert!(matches!(
+        SyntheticCandidateFixture::open_existing_disk(&database),
+        Err(CandidateError::SchemaMismatch(_))
+    ));
     assert_eq!(
-        page.observations[0].harness_id.as_str(),
-        "fixture.c10-reopen"
+        fs::read(&database).expect("read wrong-format database after rejection"),
+        before,
+        "validated reopen must not rewrite an unrecognized input",
     );
-    drop(reopened);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        assert!(
+            !PathBuf::from(format!("{}{suffix}", database.display())).exists(),
+            "read-only rejection must not leave sidecar {suffix}",
+        );
+    }
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CANDIDATE_LEASE_HOLDER_ENV: &str = "AGENTURM_C10_CANDIDATE_LEASE_HOLDER";
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn c10_candidate_lease_holder_child() {
+    let Ok(path) = std::env::var(CANDIDATE_LEASE_HOLDER_ENV) else {
+        return;
+    };
+    let candidate = SyntheticCandidateFixture::open_existing_disk(Path::new(&path))
+        .expect("child acquires validated compact candidate");
+    println!("ready");
+    std::io::stdout().flush().expect("flush child readiness");
+    let mut input = std::io::stdin().lock();
+    let mut byte = [0];
+    let _ = input.read(&mut byte).expect("wait for parent release");
+    drop(candidate);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn c10_candidate_lease_conflict_release_and_reclaim_survive_reopen() {
+    let root = temp_directory();
+    let database = root.join("leased-compact.sqlite");
+    drop(
+        SyntheticCandidateFixture::create_new_disk(&database)
+            .expect("create disk compact candidate"),
+    );
+
+    let mut child = Command::new(std::env::current_exe().expect("test executable"))
+        .arg("--exact")
+        .arg("v2_candidate::c10_disk::c10_candidate_lease_holder_child")
+        .arg("--nocapture")
+        .env(CANDIDATE_LEASE_HOLDER_ENV, &database)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn independent candidate lease holder");
+    let mut child_stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut readiness = String::new();
+    loop {
+        readiness.clear();
+        let bytes = child_stdout
+            .read_line(&mut readiness)
+            .expect("read child readiness");
+        if bytes == 0 || readiness.trim() == "ready" {
+            break;
+        }
+    }
+    assert_eq!(
+        readiness.trim(),
+        "ready",
+        "child failed to retain candidate lease"
+    );
+
+    assert!(matches!(
+        SyntheticCandidateFixture::open_existing_disk(&database),
+        Err(CandidateError::WriterLease(_))
+    ));
+    drop(child.stdin.take());
+    assert!(child.wait().expect("wait for lease holder").success());
+    drop(child_stdout);
+
+    let mut reclaimed = SyntheticCandidateFixture::open_existing_disk(&database)
+        .expect("reclaim released candidate lease");
+    let request = ObservationBatch {
+        request_id: "c10-lease-reclaim-request".to_owned(),
+        source_id: "fixture.c10-lease-reclaim".to_owned(),
+        expected_cursor: None,
+        next_cursor: "c10-lease-reclaim-cursor".to_owned(),
+        observations: vec![StoredObservation {
+            event_id: "c10-lease-reclaim-event".to_owned(),
+            revision: 0,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some("session-c10-lease-reclaim".to_owned()),
+                worker_id: None,
+                turn_id: None,
+                operation_id: None,
+            },
+            observed_at_unix_ns: 7 * USAGE_DAY_NS,
+            kind: ObservationKind::Activity {
+                category: "lease reclaim".to_owned(),
+            },
+        }],
+    };
+    reclaimed
+        .admit_batch(&request)
+        .expect("write after lease reclaim");
+    assert_eq!(
+        reclaimed
+            .query_observations(&ObservationQuery::latest(10))
+            .expect("read after lease reclaim")
+            .observations
+            .len(),
+        1
+    );
+    drop(reclaimed);
     fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
 }
 

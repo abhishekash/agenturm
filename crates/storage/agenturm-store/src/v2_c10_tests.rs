@@ -1,7 +1,8 @@
 //! Synthetic end-to-end entrypoint and initialization controls for C10.
 
 use super::{
-    COMPACT_SCHEMA36_CONTRACT, CandidateError, InitializationStage, SyntheticCandidateFixture,
+    COMPACT_SCHEMA36_CONTRACT, CandidateCapability, CandidateError, InitializationStage,
+    SUPPORTED_CANDIDATE_CAPABILITIES, SyntheticCandidateFixture,
 };
 use crate::v2_admission;
 use crate::v2_receipts::AdmissionOutcome;
@@ -16,6 +17,19 @@ use rusqlite::{Connection, params};
 const DAY_NS: u64 = 86_400_000_000_000;
 const SOURCE: &str = "fixture.c10-source";
 const SESSION: &str = "session-c10";
+
+#[test]
+fn c10_supported_candidate_surface_is_explicit_and_narrow() {
+    assert_eq!(
+        SUPPORTED_CANDIDATE_CAPABILITIES,
+        &[
+            CandidateCapability::BatchAdmission,
+            CandidateCapability::ObservationHistory,
+            CandidateCapability::SessionRoster,
+            CandidateCapability::UsageProjection,
+        ]
+    );
+}
 
 fn observation(event_id: &str, observed_at: u64, kind: ObservationKind) -> StoredObservation {
     StoredObservation {
