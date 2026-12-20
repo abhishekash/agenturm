@@ -96,12 +96,20 @@
 <body>
 <main>
   <h1>C10 compact-store qualification gate</h1>
-  <p class="status"><strong>Status: blocked; compact storage is not
-    qualified.</strong> Compact-specific A03/A04 tests and an opt-in CI
-    artifact producer are present, but no fresh candidate-bound artifact run or
-    candidate size/million-row performance measurements are attached here. The
-    gate is evidence tooling, not a compact-store implementation or a benchmark
-    runner.</p>
+  <p class="status"><strong>Owner decision: accepted for iterative development
+    under an explicit C10 qualification waiver.</strong> The storage-reduction
+    minimum was revised from 50% to <strong>strictly more than 40%</strong>, and
+    the owner waived the broader C10 qualification campaign for iteration. The
+    existing combined test-only diagnostic reports 53.54% and 56.21% savings on
+    Standard and Tool-heavy, with matching C07/C08 reads, and a separate
+    opt-in usage diagnostic with 19,924 exact standard reports. The normal
+    Standard C09 query remains partial at 16,384 reports; the opt-in result
+    does not change the default reader. These results are diagnostic evidence, not a
+    technical qualification of an integrated production store; C10 is not
+    technically qualified. The explicit
+    fresh-store production activation is tracked separately; it has not yet
+    been activated. The evidence gate below remains available for later full
+    qualification.</p>
 
   <h2>What the gate accepts</h2>
   <p><code>scripts/storage_v2_compact_gate.py</code> consumes one explicit JSON
@@ -142,7 +150,7 @@
       other pages. It is logical page accounting, not physical bytes added a
       second time. Missing sidecars, forged page counts, sparse-allocation
       mismatches, duplicate files, and unaccounted allocation fail.</li>
-    <li>At least <strong>50% reduction in both raw and filesystem-allocated
+    <li><strong>Strictly more than 40% reduction in both raw and filesystem-allocated
       bytes</strong> for <code>standard</code> and <code>tool-heavy</code>
       independently.</li>
     <li>Candidate-scoped A03 parity and A04 fault results from the exact compact
@@ -158,7 +166,8 @@
     <li>Explicit integration evidence for schema 36, migration, Store dispatch,
       admission, C08/C09 readers, maintenance, and receipt helpers.</li>
   </ul>
-  <p>The gate compares integer byte totals at the exact 0.50 boundary; it will
+  <p>The gate compares integer byte totals and requires a reduction strictly
+    greater than 40% (compact bytes strictly below 60% of reference); it will
     not accept missing metadata, unequal retention, or an omitted
     WAL/index/auxiliary/replay allocation as a storage win. Ratios are computed
     from the independently scanned artifact files.</p>

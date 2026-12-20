@@ -39,6 +39,9 @@ PERFORMANCE_SCHEMA = "agenturm-storage-v2-compact-performance/1"
 DEFAULT_SEED = baseline.DEFAULT_SEED
 REQUIRED_FIXTURES = tuple(baseline.FAMILY_ORDER)
 REQUIRED_SIZE_FIXTURES = ("standard", "tool-heavy")
+# The storage objective was revised from a 50% minimum to strictly more than
+# 40%. Use integer arithmetic so the exact boundary is stable across platforms.
+MINIMUM_STORAGE_REDUCTION_BASIS_POINTS = 4_000
 REQUIRED_A03_TESTS = (
     "v2_compact_qualification::v2_a03_compact_observation_snapshots_match_v1",
 )
@@ -730,7 +733,7 @@ def _validate_fixtures(evidence, artifact_root, missing, reasons):
         for field in ("raw_bytes", "allocated_bytes"):
             ref_bytes = ref_totals[field]
             compact_bytes = compact_totals[field]
-            passed = ref_bytes > 0 and compact_bytes * 2 <= ref_bytes
+            passed = _exceeds_storage_reduction_target(ref_bytes, compact_bytes)
             family_result[field] = {
                 "reference_bytes": ref_bytes,
                 "compact_bytes": compact_bytes,
@@ -740,10 +743,24 @@ def _validate_fixtures(evidence, artifact_root, missing, reasons):
             if not passed:
                 _add_reason(
                     reasons,
-                    f"{family} compact {field} is not at least 50% smaller",
+                    f"{family} compact {field} does not exceed 40% smaller",
                 )
         reduction[family] = family_result
     return reduction, fixture_valid
+
+
+def _exceeds_storage_reduction_target(reference_bytes, compact_bytes):
+    """Require a reduction strictly greater than 40%, without float rounding."""
+    return (
+        isinstance(reference_bytes, int)
+        and not isinstance(reference_bytes, bool)
+        and isinstance(compact_bytes, int)
+        and not isinstance(compact_bytes, bool)
+        and reference_bytes > 0
+        and compact_bytes >= 0
+        and compact_bytes * 10_000
+        < reference_bytes * (10_000 - MINIMUM_STORAGE_REDUCTION_BASIS_POINTS)
+    )
 
 
 class GitHubArtifactVerifier:
@@ -1305,7 +1322,7 @@ def evaluate_evidence(evidence, *, artifact_root=None, ci_verifier=None):
 
     requirements = {
         "all_full_a01_fixtures_matched_and_unpruned": fixtures_valid,
-        "standard_and_tool_heavy_reduction_at_least_50_percent": (
+        "standard_and_tool_heavy_reduction_strictly_over_40_percent": (
             set(reduction) == set(REQUIRED_SIZE_FIXTURES)
             and all(
                 all(measurement["passed"] for measurement in family.values())

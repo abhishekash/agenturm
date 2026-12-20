@@ -38,13 +38,16 @@ class _BalanceParser(HTMLParser):
 
 
 class CompactDocumentTests(unittest.TestCase):
-    def test_v2_c10_docs_are_self_contained_and_blocked(self):
+    def test_v2_c10_docs_record_waiver_without_claiming_activation(self):
         markdown = MARKDOWN.read_text(encoding="utf-8")
         html = HTML.read_text(encoding="utf-8")
         lower = re.sub(r"\s+", " ", html.lower())
         for term in (
             "blocked",
-            "not qualified",
+            "not technically qualified",
+            "owner decision",
+            "qualification waiver",
+            "not yet been activated",
             "A01",
             "A03",
             "A04",
@@ -56,7 +59,7 @@ class CompactDocumentTests(unittest.TestCase):
             "auxiliary",
             "receipts",
             "replay",
-            "50%",
+            "strictly more than 40%",
             "schema 36",
             "Store::open",
             "TraceScopeTooLarge",
