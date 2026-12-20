@@ -1,0 +1,816 @@
+//! Storage-level coverage for compact-v4 backup integrity and restore.
+//!
+//! The backup calls below assume explicit `CompactStore` bundle entry points.
+//! Tier compaction remains deliberately unwired: these tests include the
+//! dormant primitive just as the D04 integration test does.
+
+#![allow(dead_code)]
+
+#[path = "../src/evidence_blocks.rs"]
+mod evidence_blocks;
+#[path = "../src/evidence_codec.rs"]
+mod evidence_codec;
+#[path = "../src/evidence_envelope.rs"]
+mod evidence_envelope;
+#[path = "../src/history_compactor.rs"]
+mod history_compactor;
+#[path = "../src/v2_kind.rs"]
+mod v2_kind;
+
+use agenturm_kernel::ExtensionId;
+use agenturm_store::{
+    CompactContentGrant, CompactStore, ContentGrantScope, ContentKind, EvidenceOwner,
+    ObservationBatch, ObservationIdentity, ObservationKind, Store, StoredObservation, StoredScope,
+};
+use history_compactor::{
+    FaultPoint, HistoryCompactionGrant, compact_one_batch_with_hook, test_faults,
+};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OpenFlags, params};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const SOURCE: &str = "fixture.d07";
+const SESSION: &str = "session-d07";
+const KIND: &str = "codex.user_text";
+const FINGERPRINT: [u8; 32] = [0x57; 32];
+const INCARNATION: &str = "0123456789abcdef0123456789abcdef";
+const HISTORY: &str = "history.sqlite";
+const CHILD_PHASE_ENV: &str = "AGENTURM_V2_D07_PAUSE_POINT";
+const CHILD_DB_ENV: &str = "AGENTURM_V2_D07_PAUSE_DB";
+const CHILD_BARRIER_ENV: &str = "AGENTURM_V2_D07_PAUSE_BARRIER";
+const CHILD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Keep compact bundle entry-point names in one place. Both take
+/// path-in/path-out and return `Result<(), BackupError>`.
+mod backup_api {
+    use super::*;
+
+    pub(super) fn backup(source: &Path, destination: &Path) -> Result<(), String> {
+        CompactStore::backup_workspace_bundle_v4(source, destination)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(super) fn restore(archive: &Path, destination: &Path) -> Result<(), String> {
+        CompactStore::restore_workspace_bundle_v4(archive, destination)
+            .map_err(|error| error.to_string())
+    }
+}
+
+static UNIQUE: AtomicU64 = AtomicU64::new(0);
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        let root = PathBuf::from("/tmp/opencode");
+        fs::create_dir_all(&root).expect("create approved synthetic test root");
+        let path = root.join(format!(
+            "agenturm-v2-d07-{tag}-{}-{}",
+            std::process::id(),
+            UNIQUE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).expect("create synthetic test directory");
+        Self(path)
+    }
+
+    fn db(&self) -> PathBuf {
+        self.0.join(HISTORY)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct V4Fixture {
+    scratch: Scratch,
+    database: PathBuf,
+    scope: ContentGrantScope,
+    active_grant: CompactContentGrant,
+    compaction_grant: HistoryCompactionGrant,
+}
+
+fn scope() -> ContentGrantScope {
+    ContentGrantScope::new(
+        ExtensionId::parse(SOURCE).expect("valid synthetic source"),
+        ContentKind::CodexUserText,
+        FINGERPRINT,
+    )
+}
+
+fn admitted_batch(
+    event_id: &str,
+    expected_cursor: Option<&str>,
+    next_cursor: &str,
+    observed_at_unix_ns: u64,
+) -> ObservationBatch {
+    ObservationBatch::new_deterministic(
+        SOURCE,
+        expected_cursor.map(str::to_owned),
+        next_cursor,
+        vec![StoredObservation {
+            event_id: event_id.to_owned(),
+            revision: 0,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some(SESSION.to_owned()),
+                worker_id: Some("worker-d07".to_owned()),
+                turn_id: Some(format!("turn-{event_id}")),
+                operation_id: None,
+            },
+            observed_at_unix_ns,
+            kind: ObservationKind::Message {
+                role: "user".to_owned(),
+            },
+        }],
+    )
+    .expect("build deterministic v4 admission batch")
+}
+
+/// Creates a real v4 store with `cold_records` eligible messages and
+/// `hot_records` newer messages, then archives the cold records with the D04
+/// primitive. `compact=false` leaves its single cold row available for the
+/// interrupted-phase child test.
+fn create_fixture(tag: &str, cold_records: usize, hot_records: usize, compact: bool) -> V4Fixture {
+    assert!(
+        cold_records + hot_records <= 8,
+        "synthetic D07 fixture is deliberately bounded"
+    );
+    let scratch = Scratch::new(tag);
+    let database = scratch.db();
+    let mut store =
+        CompactStore::create_fresh_v4(&database).expect("create real compact-v4 schema");
+
+    let content_scope = scope();
+    let active_grant = store
+        .grant_evidence_content(&content_scope)
+        .expect("grant exact synthetic private-content scope");
+    let mut previous_cursor = None;
+    for (index, observed_at) in (0..cold_records)
+        .map(|_| 10_u64)
+        .chain((0..hot_records).map(|_| 1_000_u64))
+        .enumerate()
+    {
+        let cursor = format!("cursor-d07-{index}");
+        let batch = admitted_batch(
+            &format!("event-d07-{index}"),
+            previous_cursor.as_deref(),
+            &cursor,
+            observed_at,
+        );
+        store.admit_batch(&batch).expect("admit v4 observation");
+        previous_cursor = Some(cursor);
+    }
+    drop(store);
+
+    let compaction_grant = read_compaction_grant(&database);
+    if compact {
+        let mut writer = open_compaction_connection(&database);
+        let outcome =
+            compact_one_batch_with_hook(&mut writer, &compaction_grant, 100, None, &[], |_| {})
+                .expect("compact eligible v4 rows");
+        assert_eq!(outcome.selected_records, cold_records);
+        assert_eq!(outcome.archived_records, cold_records);
+        assert_eq!(outcome.committed, cold_records != 0);
+    }
+
+    let mode_connection = Connection::open(&database).expect("check real-v4 fixture journal mode");
+    let journal_mode: String = mode_connection
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .expect("read real-v4 fixture journal mode");
+    assert_eq!(
+        journal_mode.to_ascii_lowercase(),
+        "wal",
+        "real compact-v4 fixture must preserve its required WAL mode"
+    );
+
+    V4Fixture {
+        scratch,
+        database,
+        scope: content_scope,
+        active_grant,
+        compaction_grant,
+    }
+}
+
+fn open_compaction_connection(database: &Path) -> Connection {
+    let connection = Connection::open(database).expect("open second v4 compaction connection");
+    connection
+        .execute_batch("PRAGMA foreign_keys=ON;")
+        .expect("enable v4 foreign-key enforcement on compactor connection");
+    connection
+        .execute(
+            "INSERT INTO agenturm_store_meta(key, value)
+             VALUES ('read_incarnation', ?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [INCARNATION],
+        )
+        .expect("seed dormant compactor snapshot fence metadata");
+    connection
+}
+
+fn read_compaction_grant(database: &Path) -> HistoryCompactionGrant {
+    let connection = open_compaction_connection(database);
+    let (epoch, nonce): (i64, Vec<u8>) = connection
+        .query_row(
+            "SELECT epoch, nonce FROM agenturm_content_grants
+             WHERE source_id=?1 AND kind=?2 AND source_fingerprint=?3 AND enabled=1",
+            params![SOURCE, KIND, FINGERPRINT.as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read exact enabled content grant");
+    HistoryCompactionGrant {
+        source_id: SOURCE.to_owned(),
+        session_id: Some(SESSION.to_owned()),
+        kind: KIND.to_owned(),
+        observation_kind_code: v2_kind::kind_code_for_name("message")
+            .expect("message is a stable observation kind"),
+        source_fingerprint: FINGERPRINT,
+        epoch,
+        nonce: nonce.try_into().expect("grant nonce has exact length"),
+    }
+}
+
+fn evidence_owner(grant: &HistoryCompactionGrant) -> EvidenceOwner {
+    let mut hash = Sha256::new();
+    hash.update(b"agenturm-content-approval/1");
+    hash.update(grant.source_fingerprint);
+    hash.update(grant.epoch.to_be_bytes());
+    hash.update(grant.nonce);
+    let access_domain = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    EvidenceOwner::new(
+        grant.source_id.clone(),
+        grant.session_id.clone(),
+        access_domain,
+    )
+    .expect("valid synthetic evidence owner")
+}
+
+fn assert_no_staging_directories(parent: &Path) {
+    let leftovers: Vec<_> = fs::read_dir(parent)
+        .expect("read synthetic destination parent")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name())
+        .filter(|name| name.to_string_lossy().starts_with(".agenturm-backup-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "backup/restore staging directories remain: {leftovers:?}"
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Corruption {
+    MissingBlock,
+    WrongRecordDigest,
+    WrongSlotOrdinal,
+}
+
+impl Corruption {
+    fn all() -> [Self; 3] {
+        [
+            Self::MissingBlock,
+            Self::WrongRecordDigest,
+            Self::WrongSlotOrdinal,
+        ]
+    }
+}
+
+fn corrupt_archive(database: &Path, corruption: Corruption) {
+    let connection = Connection::open(database).expect("open synthetic corruptible database");
+    connection
+        .execute_batch("PRAGMA foreign_keys=OFF;")
+        .expect("allow intentional test-only dangling block reference");
+    let (block_id, ordinal): (i64, i64) = connection
+        .query_row(
+            "SELECT block_id, record_ordinal
+             FROM agenturm_v4_observation_locators
+             WHERE state='archive'
+             ORDER BY event_id, revision
+             LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read one archived locator for corruption");
+    match corruption {
+        Corruption::MissingBlock => {
+            assert_eq!(
+                connection
+                    .execute(
+                        "DELETE FROM agenturm_evidence_blocks WHERE block_id=?1",
+                        [block_id],
+                    )
+                    .expect("delete referenced evidence block"),
+                1
+            );
+        }
+        Corruption::WrongRecordDigest => {
+            connection
+                .execute(
+                    "UPDATE agenturm_v4_observation_locators
+                     SET record_digest=zeroblob(32)
+                     WHERE state='archive' AND block_id=?1 AND record_ordinal=?2",
+                    params![block_id, ordinal],
+                )
+                .expect("replace locator's exact record digest");
+        }
+        Corruption::WrongSlotOrdinal => {
+            connection
+                .execute(
+                    "UPDATE agenturm_v4_observation_locators
+                     SET record_ordinal=127
+                     WHERE state='archive' AND block_id=?1 AND record_ordinal=?2",
+                    params![block_id, ordinal],
+                )
+                .expect("set an in-range but nonexistent block slot");
+        }
+    }
+    drop(connection);
+}
+
+#[test]
+fn v2_d07_corrupt() {
+    for corruption in Corruption::all() {
+        let fixture = create_fixture(&format!("corrupt-backup-{corruption:?}"), 2, 0, true);
+        corrupt_archive(&fixture.database, corruption);
+        let destination = fixture.scratch.0.join("rejected-backup");
+        assert!(
+            backup_api::backup(&fixture.database, &destination).is_err(),
+            "{corruption:?} must fail compact-v4 integrity before backup publication"
+        );
+        assert!(!destination.exists(), "failed backup left a destination");
+        assert_no_staging_directories(&fixture.scratch.0);
+    }
+
+    for corruption in Corruption::all() {
+        let fixture = create_fixture(&format!("corrupt-restore-{corruption:?}"), 2, 0, true);
+        let archive = fixture.scratch.0.join("valid-bundle");
+        backup_api::backup(&fixture.database, &archive).expect("publish valid v4 bundle");
+        corrupt_archive(&archive.join(HISTORY), corruption);
+
+        let destination = fixture.scratch.0.join("rejected-restore");
+        assert!(
+            backup_api::restore(&archive, &destination).is_err(),
+            "{corruption:?} must fail compact-v4 integrity before restore cutover"
+        );
+        assert!(
+            !destination.exists(),
+            "failed restore left a destination directory or file"
+        );
+        assert_no_staging_directories(&fixture.scratch.0);
+    }
+}
+
+#[test]
+fn v2_d07_access() {
+    let fixture = create_fixture("access", 1, 1, true);
+    let archive = fixture.scratch.0.join("bundle");
+    let restored_directory = fixture.scratch.0.join("restored");
+    backup_api::backup(&fixture.database, &archive).expect("back up compact-v4 history");
+    backup_api::restore(&archive, &restored_directory).expect("restore compact-v4 history");
+
+    let restored_path = restored_directory.join(HISTORY);
+    let mut restored =
+        CompactStore::open_existing(&restored_path).expect("open restored compact-v4 store");
+    restored
+        .check_integrity()
+        .expect("restored compact-v4 store passes integrity");
+    let owner = evidence_owner(&fixture.compaction_grant);
+    let authorized_sessions = BTreeSet::from([SESSION.to_owned()]);
+
+    assert!(
+        restored
+            .read_evidence_blocks(
+                &fixture.scope,
+                &fixture.active_grant,
+                &owner,
+                &authorized_sessions,
+                8,
+                None,
+            )
+            .is_err(),
+        "the pre-backup grant must not authorize restored private evidence"
+    );
+
+    let fresh_grant = restored
+        .grant_evidence_content(&fixture.scope)
+        .expect("reauthorize the exact restored scope");
+    let expected_cursor = restored
+        .source_cursor(SOURCE)
+        .expect("read restored source cursor")
+        .expect("fixture admitted a source cursor");
+    let next = admitted_batch(
+        "event-after-restore",
+        Some(&expected_cursor),
+        "cursor-after-restore",
+        10,
+    );
+    restored
+        .admit_batch(&next)
+        .expect("admit private evidence after reauthorization");
+
+    // The old archived block remains bound to its old approval domain. Prove
+    // the fresh grant can authorize a subsequent exact archive, without
+    // claiming that reauthorization discloses old-domain blocks.
+    let fresh_compaction_grant = read_compaction_grant(&restored_path);
+    let mut compactor = open_compaction_connection(&restored_path);
+    let outcome = compact_one_batch_with_hook(
+        &mut compactor,
+        &fresh_compaction_grant,
+        100,
+        None,
+        &[],
+        |_| {},
+    )
+    .expect("compact newly admitted evidence under fresh authorization");
+    assert_eq!(outcome.archived_records, 1);
+    drop(compactor);
+    let fresh_owner = evidence_owner(&fresh_compaction_grant);
+    let blocks = restored
+        .read_evidence_blocks(
+            &fixture.scope,
+            &fresh_grant,
+            &fresh_owner,
+            &authorized_sessions,
+            8,
+            None,
+        )
+        .expect("fresh authorization permits the newly archived evidence read");
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].record_count, 1);
+    assert_no_staging_directories(&fixture.scratch.0);
+}
+
+#[test]
+fn v2_d07_mixed() {
+    let fixture = create_fixture("mixed", 2, 1, true);
+    let archive = fixture.scratch.0.join("bundle");
+    let restored_directory = fixture.scratch.0.join("restored");
+    backup_api::backup(&fixture.database, &archive).expect("back up mixed v4 history");
+    backup_api::restore(&archive, &restored_directory).expect("restore mixed v4 history");
+    let restored_path = restored_directory.join(HISTORY);
+
+    let source_store =
+        CompactStore::open_existing(&fixture.database).expect("reopen source compact-v4 store");
+    let restored_store =
+        CompactStore::open_existing(&restored_path).expect("open restored compact-v4 store");
+    source_store
+        .check_integrity()
+        .expect("source compact-v4 integrity");
+    restored_store
+        .check_integrity()
+        .expect("restored compact-v4 integrity");
+    assert_eq!(
+        source_store.source_cursor(SOURCE).expect("source cursor"),
+        restored_store
+            .source_cursor(SOURCE)
+            .expect("restored cursor")
+    );
+    drop(source_store);
+    drop(restored_store);
+
+    let source = Connection::open_with_flags(
+        &fixture.database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .expect("open source rows read-only");
+    let restored = Connection::open_with_flags(
+        &restored_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .expect("open restored rows read-only");
+    for (table, order) in [
+        ("agenturm_observations", "source_key, event_id, revision"),
+        (
+            "agenturm_v4_observation_locators",
+            "source_key, event_id, revision",
+        ),
+        ("agenturm_v4_locator_manifest", "source_key"),
+        ("agenturm_evidence_blocks", "block_id"),
+        ("agenturm_ingest_receipts", "request_id"),
+        ("agenturm_history_batches", "sequence"),
+        ("agenturm_source_state", "source_id"),
+        ("agenturm_content_cursor_proofs", "request_id"),
+    ] {
+        assert_eq!(
+            table_rows(&source, table, order),
+            table_rows(&restored, table, order),
+            "restored {table} rows must match source row by row"
+        );
+    }
+    assert_eq!(tier_counts(&source), (1, 2, 1));
+    assert_eq!(tier_counts(&restored), (1, 2, 1));
+    assert_no_staging_directories(&fixture.scratch.0);
+}
+
+fn table_rows(connection: &Connection, table: &str, order: &str) -> Vec<Vec<Value>> {
+    let sql = format!("SELECT * FROM {table} ORDER BY {order} LIMIT 32");
+    let mut statement = connection
+        .prepare(&sql)
+        .expect("prepare bounded synthetic row comparison");
+    let column_count = statement.column_count();
+    statement
+        .query_map([], |row| {
+            (0..column_count)
+                .map(|column| row.get::<_, Value>(column))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .expect("query bounded synthetic table rows")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("read bounded synthetic table rows")
+}
+
+fn tier_counts(connection: &Connection) -> (i64, i64, i64) {
+    connection
+        .query_row(
+            "SELECT
+                 (SELECT COUNT(*) FROM agenturm_observations),
+                 (SELECT COUNT(*) FROM agenturm_v4_observation_locators WHERE state='archive'),
+                 (SELECT COUNT(*) FROM agenturm_evidence_blocks)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("count compact-v4 hot, archived and evidence rows")
+}
+
+#[test]
+fn v2_d07_interrupted() {
+    let points = [
+        ("selection", FaultPoint::AfterSelection),
+        ("encoding", FaultPoint::AfterEncoding),
+        ("block-insert", FaultPoint::AfterBlockInsert),
+        ("locator-update", FaultPoint::AfterLocatorUpdate),
+        ("hot-delete", FaultPoint::AfterHotDelete),
+        ("postcommit", FaultPoint::AfterCommit),
+    ];
+
+    if let Ok(child_phase) = std::env::var(CHILD_PHASE_ENV) {
+        let point = points
+            .iter()
+            .find_map(|(name, point)| (*name == child_phase).then_some(*point))
+            .expect("known D07 compaction pause phase");
+        let database =
+            PathBuf::from(std::env::var_os(CHILD_DB_ENV).expect("D07 child database path"));
+        let barrier = std::env::var(CHILD_BARRIER_ENV).expect("D07 child barrier address");
+        let mut writer = open_compaction_connection(&database);
+        let _pause = test_faults::pause_at(point, barrier);
+        let result = compact_one_batch_with_hook(
+            &mut writer,
+            &read_compaction_grant(&database),
+            100,
+            None,
+            &[],
+            |_| {},
+        );
+        panic!("D07 child passed its {child_phase} pause checkpoint: {result:?}");
+    }
+
+    for (phase, _) in points {
+        let fixture = create_fixture(&format!("interrupted-{phase}"), 1, 0, false);
+        let barrier = PauseBarrier::new();
+        let mut child = PauseChild::spawn(phase, &fixture.database, &barrier.address());
+        let (stream, observed_phase) = barrier.accept_phase(&mut child);
+        assert_eq!(observed_phase, phase, "child reached requested phase");
+
+        let archive = fixture.scratch.0.join("paused-bundle");
+        backup_api::backup(&fixture.database, &archive)
+            .expect("take compact-v4 backup while compaction is paused");
+        assert_atomic_tier_snapshot(&archive.join(HISTORY), phase, phase == "postcommit");
+        assert_no_staging_directories(&fixture.scratch.0);
+
+        let status = child.kill_and_wait();
+        drop(stream);
+        assert_child_terminated(phase, &status);
+
+        let reopened =
+            CompactStore::open_existing(&fixture.database).expect("reopen after paused compaction");
+        reopened
+            .check_integrity()
+            .expect("one canonical hot-or-archived row after reopen");
+        drop(reopened);
+        let connection = Connection::open_with_flags(
+            &fixture.database,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .expect("read reopened compact-v4 row counts");
+        assert_eq!(
+            visible_copy_count(&connection, "event-d07-0"),
+            1,
+            "{phase} leaves one canonical event after reopen"
+        );
+        assert_atomic_tier_snapshot(&fixture.database, phase, phase == "postcommit");
+    }
+}
+
+fn assert_atomic_tier_snapshot(database: &Path, phase: &str, should_be_archived: bool) {
+    let connection = Connection::open_with_flags(
+        database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .expect("open atomic v4 snapshot read-only");
+    let counts = tier_counts(&connection);
+    let expected = if should_be_archived {
+        (0, 1, 1)
+    } else {
+        (1, 0, 0)
+    };
+    assert_eq!(
+        counts, expected,
+        "{phase} snapshot/reopen must show its complete committed tier state"
+    );
+    assert_eq!(
+        visible_copy_count(&connection, "event-d07-0"),
+        1,
+        "{phase} snapshot contains exactly one canonical event copy"
+    );
+}
+
+fn visible_copy_count(connection: &Connection, event_id: &str) -> i64 {
+    connection
+        .query_row(
+            "SELECT
+                 (SELECT COUNT(*) FROM agenturm_observations
+                  WHERE source_key=1 AND event_id=?1 COLLATE BINARY AND revision=0)
+               + (SELECT COUNT(*) FROM agenturm_v4_observation_locators
+                  WHERE source_key=1 AND event_id=?1 COLLATE BINARY AND revision=0
+                    AND state='archive')",
+            [event_id],
+            |row| row.get(0),
+        )
+        .expect("count exact hot-or-archived event revision")
+}
+
+struct PauseBarrier {
+    listener: TcpListener,
+}
+
+impl PauseBarrier {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind D07 pause barrier");
+        listener
+            .set_nonblocking(true)
+            .expect("make D07 pause barrier nonblocking");
+        Self { listener }
+    }
+
+    fn address(&self) -> String {
+        self.listener
+            .local_addr()
+            .expect("read D07 pause barrier address")
+            .to_string()
+    }
+
+    fn accept_phase(&self, child: &mut PauseChild) -> (TcpStream, String) {
+        let deadline = Instant::now() + CHILD_TIMEOUT;
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(CHILD_TIMEOUT))
+                        .expect("set D07 phase read timeout");
+                    let mut line = String::new();
+                    BufReader::new(&stream)
+                        .read_line(&mut line)
+                        .expect("read D07 child pause phase");
+                    return (stream, line.trim().to_owned());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Some(status) = child.child.try_wait().expect("check D07 child") {
+                        child.reaped = true;
+                        panic!("D07 child exited before pause checkpoint: {status}");
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for D07 child pause checkpoint"
+                    );
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("accept D07 child pause checkpoint: {error}"),
+            }
+        }
+    }
+}
+
+struct PauseChild {
+    child: Child,
+    reaped: bool,
+}
+
+impl PauseChild {
+    fn spawn(phase: &str, database: &Path, barrier: &str) -> Self {
+        let child = Command::new(std::env::current_exe().expect("locate D07 test executable"))
+            .args(["--exact", "v2_d07_interrupted", "--nocapture"])
+            .env(CHILD_PHASE_ENV, phase)
+            .env(CHILD_DB_ENV, database)
+            .env(CHILD_BARRIER_ENV, barrier)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn D07 paused compaction child");
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    fn kill_and_wait(&mut self) -> std::process::ExitStatus {
+        let _ = self.child.kill();
+        let status = self.child.wait().expect("reap D07 paused child");
+        self.reaped = true;
+        status
+    }
+}
+
+impl Drop for PauseChild {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn assert_child_terminated(phase: &str, status: &std::process::ExitStatus) {
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(
+        status.signal(),
+        Some(9),
+        "D07 paused child must be terminated with SIGKILL at {phase}, got {status:?}"
+    );
+}
+
+#[cfg(not(unix))]
+fn assert_child_terminated(phase: &str, status: &std::process::ExitStatus) {
+    assert!(
+        !status.success(),
+        "D07 paused child must be terminated at {phase}, got {status}"
+    );
+}
+
+#[test]
+fn v2_d07_legacy() {
+    let scratch = Scratch::new("legacy");
+    let database = scratch.db();
+    let mut store = Store::open_collector(&database).expect("create existing legacy history");
+    let batch = ObservationBatch::new_deterministic(
+        "harness.legacy",
+        None,
+        "legacy-cursor",
+        vec![StoredObservation {
+            event_id: "legacy-event".to_owned(),
+            revision: 0,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some("legacy-session".to_owned()),
+                worker_id: None,
+                turn_id: None,
+                operation_id: None,
+            },
+            observed_at_unix_ns: 7,
+            kind: ObservationKind::SessionStarted,
+        }],
+    )
+    .expect("build legacy history batch");
+    store
+        .commit_batch(&batch)
+        .expect("admit legacy observation");
+    let expected_observations = store.observations().expect("read legacy source rows");
+    let archive = scratch.0.join("legacy-bundle");
+    Store::backup_workspace_bundle(&database, &archive)
+        .expect("existing legacy bundle backup remains supported");
+    let restored_directory = scratch.0.join("legacy-restored");
+    Store::restore_workspace_bundle(&archive, &restored_directory)
+        .expect("existing legacy bundle restore remains supported");
+    let restored_path = restored_directory.join(HISTORY);
+    let restored = Store::open_read_only(&restored_path).expect("open restored legacy history");
+    restored
+        .check_history_integrity()
+        .expect("restored legacy history passes its existing integrity check");
+    assert_eq!(
+        restored.observations().expect("read restored legacy rows"),
+        expected_observations
+    );
+    assert_eq!(
+        restored
+            .source_cursor("harness.legacy")
+            .expect("read restored legacy cursor")
+            .as_deref(),
+        Some("legacy-cursor")
+    );
+    assert_no_staging_directories(&scratch.0);
+}
