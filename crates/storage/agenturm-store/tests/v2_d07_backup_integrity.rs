@@ -375,6 +375,196 @@ fn v2_d07_corrupt() {
     }
 }
 
+const LEASE_HOLDER_DB_ENV: &str = "AGENTURM_V2_D07_LEASE_DB";
+const LEASE_HOLDER_BARRIER_ENV: &str = "AGENTURM_V2_D07_LEASE_BARRIER";
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn v2_d07_backup_takes_no_writer_lease_on_the_source() {
+    // A backup source is only read. If backup opened it through the compact
+    // writer path it would try to take the same writer lease a live
+    // collector holds and fail with a lease conflict. A child process holds
+    // the lease on the source for the whole backup, and backup must
+    // succeed anyway.
+    //
+    // The holder has to be a separate process: the lease is an flock on an
+    // open descriptor, so a second acquire in the same process succeeds and
+    // would prove nothing.
+    if std::env::var_os(LEASE_HOLDER_DB_ENV).is_some() {
+        v2_d07_lease_holder_child();
+        return;
+    }
+
+    let fixture = create_fixture("no-writer-lease", 2, 1, true);
+    let source_dir = fixture.scratch.0.clone();
+    let barrier = PauseBarrier::new();
+    let mut holder = LeaseHolder::spawn(&fixture.database, &barrier.address());
+    let (mut release, report) = barrier.accept_phase(&mut holder.child);
+    assert_eq!(
+        report, "holding",
+        "lease holder must report it holds the lease"
+    );
+
+    // The lease is held by the child, so this process must be refused a
+    // writer open on the same source.
+    assert!(
+        CompactStore::open_existing(&fixture.database).is_err(),
+        "the child must hold the writer lease across processes"
+    );
+
+    let destination = source_dir.parent().expect("parent of source").join(format!(
+        "agenturm-v2-d07-no-lease-backup-{}-{}",
+        std::process::id(),
+        UNIQUE.fetch_add(1, Ordering::Relaxed)
+    ));
+    backup_api::backup(&fixture.database, &destination)
+        .expect("backup must not need the writer lease held by another process");
+
+    // Tell the holder to exit and release the lease, then wait for a clean
+    // exit rather than killing it, so the lease is released the normal way.
+    std::io::Write::write_all(&mut release, b"done\n").expect("tell the lease holder to exit");
+    let status = holder.child.wait_for_exit();
+    assert!(
+        status.success(),
+        "lease holder must exit cleanly after backup: {status:?}"
+    );
+    fs::remove_dir_all(&destination).expect("clean up published backup");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v2_d07_lease_holder_child() {
+    let database = PathBuf::from(std::env::var_os(LEASE_HOLDER_DB_ENV).expect("lease database"));
+    let address = std::env::var(LEASE_HOLDER_BARRIER_ENV).expect("lease barrier");
+    let _lease = CompactStore::open_existing(&database).expect("child takes the writer lease");
+    let mut stream = TcpStream::connect(address).expect("connect D07 lease barrier");
+    std::io::Write::write_all(&mut stream, b"holding\n").expect("report the lease is held");
+    // Wait for the parent to finish its backup, then exit and release.
+    let mut line = String::new();
+    let _ = BufReader::new(stream).read_line(&mut line);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct LeaseHolder {
+    child: PauseChild,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl LeaseHolder {
+    fn spawn(database: &Path, barrier: &str) -> Self {
+        let child = Command::new(std::env::current_exe().expect("locate D07 test executable"))
+            .args([
+                "--exact",
+                "v2_d07_backup_takes_no_writer_lease_on_the_source",
+                "--nocapture",
+            ])
+            .env(LEASE_HOLDER_DB_ENV, database)
+            .env(LEASE_HOLDER_BARRIER_ENV, barrier)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn D07 lease holder child");
+        Self {
+            child: PauseChild {
+                child,
+                reaped: false,
+            },
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl PauseChild {
+    fn wait_for_exit(&mut self) -> std::process::ExitStatus {
+        let status = self.child.wait().expect("reap D07 lease holder child");
+        self.reaped = true;
+        status
+    }
+}
+
+#[test]
+fn v2_d07_backup_rejects_invalid_grant_source_before_publication() {
+    // A grant table can hold a source ID that is not a valid extension ID.
+    // Backup must refuse it before publishing anything: a grant that cannot
+    // be named cannot be revoked, and would otherwise survive into the
+    // restored copy as an active approval.
+    //
+    // This asserts the outcome only. Backup also checks the ID's byte length
+    // in SQLite before loading it, so an oversized value is never read into
+    // memory in full, but a test cannot observe that from the result: an
+    // unbounded scan reaches the same refusal by parsing and rejecting the
+    // value after loading it.
+    for (label, source_id) in [
+        ("empty", String::new()),
+        ("97 bytes", "x".repeat(97)),
+        ("very large", "x".repeat(1 << 20)),
+        ("leading uppercase", "Fixture.source".to_owned()),
+        ("embedded space", "fixture source".to_owned()),
+    ] {
+        let fixture = create_fixture(&format!("invalid-grant-source-{label}"), 2, 0, true);
+        let connection = Connection::open(&fixture.database).expect("open synthetic store");
+        let changed = connection
+            .execute(
+                "UPDATE agenturm_content_grants SET source_id = ?1 WHERE enabled = 1",
+                params![source_id],
+            )
+            .expect("plant an invalid enabled grant source");
+        assert!(changed > 0, "fixture must hold an enabled grant to corrupt");
+        drop(connection);
+
+        let destination = fixture.scratch.0.join("rejected-invalid-grant");
+        match backup_api::backup(&fixture.database, &destination) {
+            Err(error) => assert!(
+                error.contains("invalid grant source"),
+                "unexpected error for the {label} grant source: {error}"
+            ),
+            Ok(()) => panic!("backup succeeded for the {label} grant source; it must fail"),
+        }
+        assert!(
+            !destination.exists(),
+            "failed backup for {label} left a destination"
+        );
+        assert_no_staging_directories(&fixture.scratch.0);
+    }
+}
+
+#[test]
+fn v2_d07_backup_accepts_valid_unusual_grant_source() {
+    // Control for the test above: '.', '-', '_' and '/' are allowed in an
+    // extension ID, so a source using them is a valid grant that backup
+    // must revoke and publish normally.
+    let fixture = create_fixture("valid-grant-source", 2, 0, true);
+    let connection = Connection::open(&fixture.database).expect("open synthetic store");
+    let changed = connection
+        .execute(
+            "UPDATE agenturm_content_grants SET source_id = ?1 WHERE enabled = 1",
+            params!["fixture.valid-source_1/with.dots"],
+        )
+        .expect("plant a valid unusual grant source");
+    assert!(changed > 0, "fixture must hold an enabled grant");
+    drop(connection);
+
+    let destination = fixture.scratch.0.join("accepted-valid-grant");
+    backup_api::backup(&fixture.database, &destination)
+        .expect("a valid unusual grant source must not block backup");
+    let restored = destination.join(HISTORY);
+    let restored_connection = Connection::open_with_flags(
+        &restored,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .expect("open published backup");
+    let enabled: i64 = restored_connection
+        .query_row(
+            "SELECT COUNT(*) FROM agenturm_content_grants WHERE enabled = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count enabled grants in the published backup");
+    assert_eq!(
+        enabled, 0,
+        "published backup must not contain an enabled grant"
+    );
+}
+
 #[test]
 fn v2_d07_access() {
     let fixture = create_fixture("access", 1, 1, true);
