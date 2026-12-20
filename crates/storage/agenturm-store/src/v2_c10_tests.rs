@@ -1,7 +1,8 @@
 //! Synthetic end-to-end entrypoint and initialization controls for C10.
 
 use super::{
-    COMPACT_SCHEMA36_CONTRACT, CandidateError, InitializationStage, SyntheticCandidateFixture,
+    COMPACT_SCHEMA36_CONTRACT, CandidateCapability, CandidateError, InitializationStage,
+    SUPPORTED_CANDIDATE_CAPABILITIES, SyntheticCandidateFixture,
 };
 use crate::v2_admission;
 use crate::v2_receipts::AdmissionOutcome;
@@ -16,6 +17,21 @@ use rusqlite::{Connection, params};
 const DAY_NS: u64 = 86_400_000_000_000;
 const SOURCE: &str = "fixture.c10-source";
 const SESSION: &str = "session-c10";
+
+#[test]
+fn c10_supported_candidate_surface_is_explicit_and_narrow() {
+    assert_eq!(
+        SUPPORTED_CANDIDATE_CAPABILITIES,
+        &[
+            CandidateCapability::BatchAdmission,
+            CandidateCapability::ObservationHistory,
+            CandidateCapability::TurnHistory,
+            CandidateCapability::WorkerHistory,
+            CandidateCapability::SessionRoster,
+            CandidateCapability::UsageProjection,
+        ]
+    );
+}
 
 fn observation(event_id: &str, observed_at: u64, kind: ObservationKind) -> StoredObservation {
     StoredObservation {
@@ -196,7 +212,7 @@ fn c10_entrypoint_composes_c05_admission_and_c07_c09_snapshot_reads() {
     );
 
     assert_eq!(COMPACT_SCHEMA36_CONTRACT.target_schema_version, 36);
-    assert_eq!(COMPACT_SCHEMA36_CONTRACT.synthetic_contract_version, 1);
+    assert_eq!(COMPACT_SCHEMA36_CONTRACT.format_contract_version, 1);
 }
 
 #[test]
@@ -221,7 +237,7 @@ fn c10_failed_admission_rolls_back_through_the_composed_entrypoint() {
     );
     let result = fixture.admit_batch(&request);
     drop(fault);
-    assert!(matches!(result, Err(CandidateError::Admission(_))));
+    assert!(matches!(result, Err(crate::StoreError::InjectedFailure)));
 
     let receipt_count: i64 = fixture
         .connection
@@ -278,7 +294,7 @@ fn c10_shape_validation_rejects_candidate_version_index_and_auxiliary_drift() {
     wrong_version
         .connection
         .execute(
-            "UPDATE agenturm_store_meta SET value = '2' WHERE key = 'storage_candidate_schema_version'",
+            "UPDATE agenturm_store_meta SET value = '2' WHERE key = 'storage_format_version'",
             [],
         )
         .expect("tamper only synthetic candidate version");
@@ -292,7 +308,7 @@ fn c10_shape_validation_rejects_candidate_version_index_and_auxiliary_drift() {
         .connection
         .execute(
             "UPDATE agenturm_store_meta SET value = '35'
-             WHERE key = 'storage_candidate_target_schema_version'",
+             WHERE key = 'storage_schema_version'",
             [],
         )
         .expect("tamper compact target schema version");
@@ -415,7 +431,7 @@ fn c10_schema36_contract_rejects_schema35_and_c01_wide_schema36_without_relabeli
         connection
             .execute(
                 "INSERT INTO agenturm_store_meta(key, value)
-                 VALUES ('storage_candidate_format', ?1)",
+                 VALUES ('storage_format', ?1)",
                 [marker],
             )
             .expect("write baseline marker");
@@ -433,7 +449,7 @@ fn c10_schema36_contract_rejects_schema35_and_c01_wide_schema36_without_relabeli
         let retained_marker: String = connection
             .query_row(
                 "SELECT value FROM agenturm_store_meta
-                 WHERE key = 'storage_candidate_format'",
+                 WHERE key = 'storage_format'",
                 [],
                 |row| row.get(0),
             )
@@ -447,7 +463,7 @@ fn c10_schema36_contract_rejects_schema35_and_c01_wide_schema36_without_relabeli
         .connection
         .execute(
             "UPDATE agenturm_store_meta SET value = 'agenturm.unknown'
-             WHERE key = 'storage_candidate_format'",
+             WHERE key = 'storage_format'",
             [],
         )
         .expect("replace candidate marker");
@@ -524,7 +540,7 @@ fn c10_schema36_retention_and_observation_write_constraints_fail_closed() {
 }
 
 #[test]
-fn c10_candidate_keeps_production_sqlite_versions_unclaimed() {
+fn c10_compact_store_claims_schema36_with_distinct_format_marker() {
     let fixture = SyntheticCandidateFixture::create().expect("candidate");
     let user_version = fixture
         .connection
@@ -534,14 +550,17 @@ fn c10_candidate_keeps_production_sqlite_versions_unclaimed() {
         .connection
         .pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0))
         .expect("candidate SQLite application_id");
-    assert_eq!(user_version, 0);
+    assert_eq!(
+        user_version,
+        COMPACT_SCHEMA36_CONTRACT.target_schema_version
+    );
     assert_eq!(application_id, 0);
 
     let marker: String = fixture
         .connection
         .query_row(
             "SELECT value FROM agenturm_store_meta WHERE key = ?1",
-            params!["storage_candidate_format"],
+            params!["storage_format"],
             |row| row.get(0),
         )
         .expect("candidate-specific format marker");
@@ -550,7 +569,7 @@ fn c10_candidate_keeps_production_sqlite_versions_unclaimed() {
         .connection
         .query_row(
             "SELECT value FROM agenturm_store_meta
-             WHERE key = 'storage_candidate_target_schema_version'",
+             WHERE key = 'storage_schema_version'",
             [],
             |row| row.get(0),
         )

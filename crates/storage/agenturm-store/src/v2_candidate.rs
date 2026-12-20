@@ -1,59 +1,128 @@
-//! Explicit, synthetic-only entrypoint for qualifying the compact Storage V2
-//! candidate (C10).
+//! Explicit opt-in production entrypoint for the compact Storage V2 store.
 //!
-//! This fixture composes the real C05 admission schema, C06 indexes, C09
+//! This backend composes the real C05 admission schema, C06 indexes, C09
 //! auxiliary projections, and C02 history identity with the C07 history, C08
-//! roster, and C09 usage readers. It is not a `Store`, cannot be opened from a
-//! caller-provided path, and has no route to production `Store` dispatch.
-//! The normal composition fixture uses a fresh in-memory SQLite database. The
-//! ignored disk qualifier can instead reserve a new synthetic file and returns
-//! the handle only after every schema/version contract validates. A failed
-//! initialization drops the private connection; no partial candidate is
-//! published.
+//! roster, and C09 usage readers. `CompactStore` is a distinct typed API and
+//! is never selected by legacy `Store::open`; existing schema-35 histories
+//! remain on that legacy path. The fresh-create entrypoint reserves a new file
+//! and returns a handle only after every schema/version contract validates;
+//! later opens are explicit and validate the exact compact format without
+//! initializing or migrating the file.
+//! The public compact surface is limited to C05 batch admission, C07 paged
+//! observation reads, C08 session/roster reads, C09 usage reads, and source /
+//! history identity inspection. It is not a full replacement for `Store`.
 //!
-//! The candidate deliberately leaves SQLite `user_version` at zero and stores
-//! its own format/version marker in the synthetic database. It does not label
-//! the C01 schema-36 wide clone as compact, change schema-35 behavior, activate
-//! V2, or fall back to V1 to claim parity.
+//! The compact file uses SQLite `user_version` 36 and a distinct format marker.
+//! It does not relabel or convert a schema-35 database, switch the legacy
+//! default, or fall back to V1 for unsupported compact capabilities.
 //!
-//! This module is registered only for store tests. It exercises the compact
-//! components together without changing production dispatch or migration.
+//! C10's alternate hybrid-index and unbounded-usage probes remain
+//! `cfg(test)` diagnostics and are not part of this production contract.
 
 #![allow(dead_code)]
 
-use crate::v2_admission;
+use crate::v2_admission::{self, AdmissionError};
 use crate::v2_history;
 use crate::v2_indexes;
 use crate::v2_projections;
 use crate::v2_receipts::AdmissionOutcome;
 use crate::v2_roster;
-use crate::{ObservationBatch, SessionPage, SessionQuery};
+use crate::{ObservationBatch, Result, SessionPage, SessionQuery, StoreError};
 use agenturm_kernel::retained_history::{UsageHistoryPage, UsageHistoryQuery};
 use agenturm_kernel::{ExtensionId, ObservationPage, ObservationQuery};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::fmt::{self, Display, Formatter};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::path::Path;
 
-/// The compact target is schema 36, but this test-only candidate never claims
-/// that production SQLite version. Its private metadata records both the
-/// intended target and an independent synthetic-contract version.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use agenturm_storage_lease::WriterLease;
+
+/// The compact target is schema 36. Private format metadata distinguishes the
+/// compact layout from the legacy schema-36 wide layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CompactSchema36Contract {
     pub(crate) target_schema_version: i64,
-    pub(crate) synthetic_contract_version: i64,
+    pub(crate) format_contract_version: i64,
     pub(crate) format_marker: &'static str,
 }
 
 pub(crate) const COMPACT_SCHEMA36_CONTRACT: CompactSchema36Contract = CompactSchema36Contract {
     target_schema_version: 36,
-    synthetic_contract_version: 1,
-    format_marker: "agenturm.storage-v2.schema-36.synthetic-compact",
+    format_contract_version: 1,
+    format_marker: "agenturm.storage-v2.schema-36.compact",
 };
 
-const FORMAT_KEY: &str = "storage_candidate_format";
-const VERSION_KEY: &str = "storage_candidate_schema_version";
-const TARGET_VERSION_KEY: &str = "storage_candidate_target_schema_version";
+/// Capabilities exposed by the explicit compact-store API. The unsupported
+/// variants let callers fail closed when a runtime requires a wider `Store`
+/// surface.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompactCapability {
+    BatchAdmission,
+    ObservationHistory,
+    SessionRoster,
+    UsageProjection,
+    TurnHistory,
+    WorkerHistory,
+    TelemetryAdmission,
+    TelemetryPayloads,
+    PushExport,
+    ContentGrants,
+    Attention,
+    Maintenance,
+    Retention,
+    BackupRestore,
+    Migration,
+    LinkedTraceProjection,
+    MetricHistory,
+    Evaluation,
+    HostInventory,
+}
+
+impl CompactCapability {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::BatchAdmission => "batch admission",
+            Self::ObservationHistory => "observation history",
+            Self::SessionRoster => "session roster",
+            Self::UsageProjection => "usage projection",
+            Self::TurnHistory => "turn history",
+            Self::WorkerHistory => "worker history",
+            Self::TelemetryAdmission => "telemetry admission",
+            Self::TelemetryPayloads => "telemetry payload bindings",
+            Self::PushExport => "push export admission",
+            Self::ContentGrants => "content grants",
+            Self::Attention => "attention and request resolution",
+            Self::Maintenance => "maintenance operations",
+            Self::Retention => "retention",
+            Self::BackupRestore => "backup/restore",
+            Self::Migration => "migration",
+            Self::LinkedTraceProjection => "linked trace projections",
+            Self::MetricHistory => "metric history",
+            Self::Evaluation => "evaluation",
+            Self::HostInventory => "host inventory",
+        }
+    }
+}
+
+pub const SUPPORTED_COMPACT_CAPABILITIES: &[CompactCapability] = &[
+    CompactCapability::BatchAdmission,
+    CompactCapability::ObservationHistory,
+    CompactCapability::TurnHistory,
+    CompactCapability::WorkerHistory,
+    CompactCapability::SessionRoster,
+    CompactCapability::UsageProjection,
+];
+
+#[cfg(test)]
+pub(crate) type CandidateCapability = CompactCapability;
+#[cfg(test)]
+pub(crate) const SUPPORTED_CANDIDATE_CAPABILITIES: &[CandidateCapability] =
+    SUPPORTED_COMPACT_CAPABILITIES;
+
+const FORMAT_KEY: &str = "storage_format";
+const VERSION_KEY: &str = "storage_format_version";
+const TARGET_VERSION_KEY: &str = "storage_schema_version";
 const AUXILIARY_TABLES: &[&str] = &[
     "agenturm_content_grants",
     "agenturm_eval_outcomes",
@@ -73,9 +142,8 @@ enum InitializationStage {
 pub(crate) enum CandidateError {
     Initialization { stage: &'static str, detail: String },
     InjectedInitializationFailure(&'static str),
+    WriterLease(String),
     SchemaMismatch(&'static str),
-    Admission(String),
-    Read(String),
 }
 
 impl Display for CandidateError {
@@ -93,33 +161,77 @@ impl Display for CandidateError {
                     "injected candidate initialization failure after {stage}"
                 )
             }
-            Self::SchemaMismatch(detail) => {
-                write!(
-                    formatter,
-                    "synthetic compact candidate schema mismatch: {detail}"
-                )
+            Self::WriterLease(detail) => {
+                write!(formatter, "candidate writer lease failed: {detail}")
             }
-            Self::Admission(detail) => write!(formatter, "compact admission failed: {detail}"),
-            Self::Read(detail) => write!(formatter, "compact candidate read failed: {detail}"),
+            Self::SchemaMismatch(detail) => {
+                write!(formatter, "compact store schema mismatch: {detail}")
+            }
         }
     }
 }
 
 impl std::error::Error for CandidateError {}
 
-/// An owned compact fixture that can only be created as a new in-memory
-/// synthetic database. The connection is intentionally private so callers
-/// cannot substitute an operator database or bypass the fixture's schema.
-pub(crate) struct SyntheticCandidateFixture {
+/// An owned explicit compact store with one SQLite connection. Disk-backed
+/// instances retain a writer lease for the connection's entire lifetime.
+///
+/// Use [`CompactStore::create_fresh`] for a new file and
+/// [`CompactStore::open_existing`] only for an already-initialized compact
+/// file. Neither operation participates in legacy `Store::open` dispatch.
+pub struct CompactStore {
     connection: Connection,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    writer_lease: Option<WriterLease>,
 }
 
-impl SyntheticCandidateFixture {
-    /// Builds the composed compact schema in a new private in-memory database.
+#[cfg(test)]
+pub(crate) type SyntheticCandidateFixture = CompactStore;
+
+impl CompactStore {
+    /// Creates a new compact schema-36 database at a path that does not exist.
+    /// Existing files, including schema-35 Agenturm stores, are never opened
+    /// for writing or converted by this operation.
+    pub fn create_fresh(path: impl AsRef<Path>) -> Result<Self> {
+        Self::create_new_disk_inner(path.as_ref(), None, None).map_err(map_candidate_error)
+    }
+
+    /// Opens an existing compact schema-36 database after read-only preflight
+    /// and exact-shape validation. This is not a migration or format detector
+    /// for legacy `Store::open`.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_existing_inner(path.as_ref()).map_err(map_candidate_error)
+    }
+
+    /// Returns the compact API's supported capability surface.
+    pub fn supported_capabilities() -> &'static [CompactCapability] {
+        SUPPORTED_COMPACT_CAPABILITIES
+    }
+
+    /// Checks a capability before runtime composition. Unsupported paths are
+    /// reported explicitly rather than routed through the legacy V1 store.
+    pub fn require_capability(&self, capability: CompactCapability) -> Result<()> {
+        if SUPPORTED_COMPACT_CAPABILITIES.contains(&capability) {
+            Ok(())
+        } else {
+            Err(StoreError::UnsupportedCompactCapability(capability.label()))
+        }
+    }
+
+    /// Reads the newest bounded durable observation page in chronological
+    /// order.
+    pub fn observation_page(&self, limit: usize) -> Result<ObservationPage> {
+        self.query_observations(&ObservationQuery::latest(limit))
+    }
+
+    /// In-memory composition is test-only; production callers must opt in to
+    /// the durable fresh-file lifecycle.
+    #[cfg(test)]
     pub(crate) fn create() -> std::result::Result<Self, CandidateError> {
         Self::create_inner(None)
     }
 
+    #[cfg(test)]
     fn create_inner(
         fail_after: Option<InitializationStage>,
     ) -> std::result::Result<Self, CandidateError> {
@@ -132,6 +244,7 @@ impl SyntheticCandidateFixture {
     /// Opens only a newly reserved file. The disk qualification runner passes a
     /// path inside its newly-created synthetic output directory; an existing
     /// file, symlink, database, or operator archive is refused by `create_new`.
+    #[cfg(test)]
     pub(crate) fn create_new_disk(path: &Path) -> std::result::Result<Self, CandidateError> {
         Self::create_new_disk_inner(path, None, None)
     }
@@ -139,6 +252,7 @@ impl SyntheticCandidateFixture {
     /// Creates a fresh candidate with a diagnostic page size before WAL or
     /// schema initialization. Only the C10 test runner uses this sensitivity
     /// hook.
+    #[cfg(test)]
     pub(crate) fn create_new_disk_with_page_size(
         path: &Path,
         page_size: u32,
@@ -159,21 +273,143 @@ impl SyntheticCandidateFixture {
         page_size: Option<u32>,
         fail_after: Option<InitializationStage>,
     ) -> std::result::Result<Self, CandidateError> {
-        reject_existing_database_sidecars(path)?;
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|error| initialization_error("reserve new compact database", error))?;
-
-        let initialized = match Connection::open(path) {
-            Ok(connection) => Self::initialize_connection(connection, fail_after, true, page_size),
-            Err(error) => Err(initialization_error("open new compact database", error)),
-        };
-        if initialized.is_err() {
-            remove_owned_database_files(path);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (path, page_size, fail_after);
+            return Err(CandidateError::Initialization {
+                stage: "compact writer lease",
+                detail: "disk compact stores require the supported Linux/macOS writer lease"
+                    .to_owned(),
+            });
         }
-        initialized
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let path = absolute_database_path(path)?;
+            reject_existing_database_sidecars(&path)?;
+            // Keep the reservation FD open across lease acquisition and SQLite
+            // open. It is the identity anchor if another process replaces the
+            // pathname in either gap.
+            let reservation = reserve_new_candidate_file(&path)?;
+
+            let mut writer_lease = match WriterLease::acquire(&path) {
+                Ok(lease) => Some(lease),
+                Err(error) => {
+                    // A contending writer may already own the reserved inode.
+                    // Never unlink it in that case; other failures clean up only
+                    // when the pathname still names our held reservation.
+                    cleanup_after_lease_acquisition_failure(&path, &reservation, &error);
+                    return Err(CandidateError::WriterLease(error.to_string()));
+                }
+            };
+
+            if let Err(error) = verify_fresh_reservation(
+                &path,
+                &reservation,
+                writer_lease.as_ref().expect("new candidate lease"),
+            ) {
+                drop(writer_lease);
+                return Err(error);
+            }
+            let opened = open_new_candidate_connection(
+                &path,
+                &reservation,
+                writer_lease.as_ref().expect("new candidate lease"),
+            );
+
+            let initialized = opened.and_then(|connection| {
+                verify_reserved_identity(
+                    &path,
+                    &reservation,
+                    writer_lease.as_ref().expect("new candidate lease"),
+                )?;
+                Self::initialize_connection(connection, fail_after, true, page_size)
+            });
+            match initialized {
+                Ok(mut candidate) => {
+                    if let Err(error) = verify_reserved_identity(
+                        &path,
+                        &reservation,
+                        writer_lease.as_ref().expect("new candidate lease"),
+                    ) {
+                        drop(candidate);
+                        cleanup_failed_creation(
+                            &path,
+                            &reservation,
+                            writer_lease.as_ref().expect("new candidate lease"),
+                        );
+                        drop(writer_lease);
+                        return Err(error);
+                    }
+                    candidate.writer_lease = writer_lease.take();
+                    Ok(candidate)
+                }
+                Err(error) => {
+                    cleanup_failed_creation(
+                        &path,
+                        &reservation,
+                        writer_lease.as_ref().expect("new candidate lease"),
+                    );
+                    drop(writer_lease);
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// Opens an existing disk candidate only after read-only preflight and
+    /// exact compact-shape validation. This operation never initializes or
+    /// migrates an input database. Disk access fails closed on platforms
+    /// without the writer-lease implementation.
+    fn open_existing_inner(path: &Path) -> std::result::Result<Self, CandidateError> {
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = path;
+            return Err(CandidateError::Initialization {
+                stage: "compact writer lease",
+                detail: "disk compact stores require the supported Linux/macOS writer lease"
+                    .to_owned(),
+            });
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let path = absolute_database_path(path)?;
+            preflight_existing_candidate(&path)?;
+
+            let writer_lease = WriterLease::acquire(&path)
+                .map_err(|error| CandidateError::WriterLease(error.to_string()))?;
+            writer_lease
+                .verify_admission()
+                .map_err(|error| CandidateError::WriterLease(error.to_string()))?;
+
+            let connection = open_leased_candidate_connection(&writer_lease)?;
+
+            {
+                let transaction = connection.unchecked_transaction().map_err(|error| {
+                    initialization_error("validate reopened compact candidate", error)
+                })?;
+                validate_candidate_shape(&transaction)?;
+                transaction.commit().map_err(|error| {
+                    initialization_error("finish compact candidate validation", error)
+                })?;
+            }
+            configure_reopened_candidate_connection(&connection)?;
+
+            writer_lease
+                .verify_admission()
+                .map_err(|error| CandidateError::WriterLease(error.to_string()))?;
+
+            Ok(Self {
+                connection,
+                writer_lease: Some(writer_lease),
+            })
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_existing_disk(path: &Path) -> std::result::Result<Self, CandidateError> {
+        Self::open_existing_inner(path)
     }
 
     fn initialize_connection(
@@ -185,13 +421,13 @@ impl SyntheticCandidateFixture {
         if let Some(page_size) = page_size {
             connection
                 .pragma_update(None, "page_size", i64::from(page_size))
-                .map_err(|error| initialization_error("configure synthetic page size", error))?;
+                .map_err(|error| initialization_error("configure compact page size", error))?;
             let actual: i64 = connection
                 .pragma_query_value(None, "page_size", |row| row.get(0))
-                .map_err(|error| initialization_error("read synthetic page size", error))?;
+                .map_err(|error| initialization_error("read compact page size", error))?;
             if actual != i64::from(page_size) {
                 return Err(CandidateError::Initialization {
-                    stage: "configure synthetic page size",
+                    stage: "configure compact page size",
                     detail: format!("SQLite selected page size {actual}, expected {page_size}"),
                 });
             }
@@ -201,15 +437,17 @@ impl SyntheticCandidateFixture {
         }
         connection
             .pragma_update(None, "foreign_keys", "ON")
-            .map_err(|error| initialization_error("configure synthetic database", error))?;
-        // Zero is intentional. The C10 candidate marker below is independent
-        // of production schema versions 35 and 36.
+            .map_err(|error| initialization_error("configure compact database", error))?;
         connection
-            .pragma_update(None, "user_version", 0)
-            .map_err(|error| initialization_error("configure synthetic version", error))?;
+            .pragma_update(
+                None,
+                "user_version",
+                COMPACT_SCHEMA36_CONTRACT.target_schema_version,
+            )
+            .map_err(|error| initialization_error("configure compact schema version", error))?;
         connection
             .pragma_update(None, "application_id", 0)
-            .map_err(|error| initialization_error("configure synthetic identity", error))?;
+            .map_err(|error| initialization_error("configure compact identity", error))?;
 
         v2_admission::create_schema(&connection)
             .map_err(|error| initialization_error("C05 schema", error))?;
@@ -227,24 +465,24 @@ impl SyntheticCandidateFixture {
 
         let transaction = connection
             .unchecked_transaction()
-            .map_err(|error| initialization_error("candidate marker transaction", error))?;
+            .map_err(|error| initialization_error("compact format marker transaction", error))?;
         transaction
             .execute(
                 "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)",
                 params![FORMAT_KEY, COMPACT_SCHEMA36_CONTRACT.format_marker],
             )
-            .map_err(|error| initialization_error("candidate format marker", error))?;
+            .map_err(|error| initialization_error("compact format marker", error))?;
         transaction
             .execute(
                 "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)",
                 params![
                     VERSION_KEY,
                     COMPACT_SCHEMA36_CONTRACT
-                        .synthetic_contract_version
+                        .format_contract_version
                         .to_string()
                 ],
             )
-            .map_err(|error| initialization_error("candidate version marker", error))?;
+            .map_err(|error| initialization_error("compact format version marker", error))?;
         transaction
             .execute(
                 "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)",
@@ -253,23 +491,24 @@ impl SyntheticCandidateFixture {
                     COMPACT_SCHEMA36_CONTRACT.target_schema_version.to_string()
                 ],
             )
-            .map_err(|error| initialization_error("candidate target schema marker", error))?;
+            .map_err(|error| initialization_error("compact schema marker", error))?;
         transaction
             .commit()
-            .map_err(|error| initialization_error("candidate marker commit", error))?;
+            .map_err(|error| initialization_error("compact format marker commit", error))?;
         fail_after_if_requested(fail_after, InitializationStage::CandidateIdentity)?;
 
         validate_candidate_shape(&connection)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            writer_lease: None,
+        })
     }
 
     /// Admits through the real C05 transaction boundary; no V1 mirror is used.
-    pub(crate) fn admit_batch(
-        &mut self,
-        batch: &ObservationBatch,
-    ) -> std::result::Result<AdmissionOutcome, CandidateError> {
-        v2_admission::admit_compact_batch(&mut self.connection, batch)
-            .map_err(|error| CandidateError::Admission(error.to_string()))
+    pub fn admit_batch(&mut self, batch: &ObservationBatch) -> Result<AdmissionOutcome> {
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        v2_admission::admit_compact_batch(&mut self.connection, batch).map_err(map_admission_error)
     }
 
     /// Replaces the default session index with the C10-only hybrid diagnostic.
@@ -280,6 +519,7 @@ impl SyntheticCandidateFixture {
     pub(crate) fn configure_hybrid_session_index_for_test(
         &mut self,
     ) -> std::result::Result<(), CandidateError> {
+        self.verify_write_admission()?;
         configure_hybrid_session_index_for_test(&self.connection)
     }
 
@@ -287,9 +527,10 @@ impl SyntheticCandidateFixture {
     pub(crate) fn admit_batch_session_locality(
         &mut self,
         batch: &ObservationBatch,
-    ) -> std::result::Result<AdmissionOutcome, CandidateError> {
+    ) -> Result<AdmissionOutcome> {
+        self.verify_write_admission().map_err(map_candidate_error)?;
         v2_admission::admit_compact_batch_session_locality(&mut self.connection, batch)
-            .map_err(|error| CandidateError::Admission(error.to_string()))
+            .map_err(map_admission_error)
     }
 
     /// Replaces the full C07 session ordering index with a diagnostic-only
@@ -299,6 +540,7 @@ impl SyntheticCandidateFixture {
     pub(crate) fn configure_narrow_session_index_for_test(
         &mut self,
     ) -> std::result::Result<(), CandidateError> {
+        self.verify_write_admission()?;
         self.connection
             .execute_batch(
                 "DROP INDEX agenturm_observations_by_session;
@@ -309,37 +551,123 @@ impl SyntheticCandidateFixture {
     }
 
     /// Reads the C07 compact observation page.
-    pub(crate) fn query_observations(
-        &self,
-        query: &ObservationQuery,
-    ) -> std::result::Result<ObservationPage, CandidateError> {
+    pub fn query_observations(&self, query: &ObservationQuery) -> Result<ObservationPage> {
         v2_history::query_observations(&self.connection, query)
-            .map_err(|error| CandidateError::Read(error.to_string()))
     }
 
     /// Reads the C08 compact current or snapshot-pinned session roster.
-    pub(crate) fn query_sessions(
+    pub fn query_observations_from_sources(
+        &self,
+        query: &ObservationQuery,
+        allowed_sources: &std::collections::BTreeSet<ExtensionId>,
+    ) -> Result<ObservationPage> {
+        v2_history::query_observations_from_sources(&self.connection, query, allowed_sources)
+    }
+
+    /// Reads host-sample history with the C07 page and source-allowlist rules.
+    pub fn query_host_history(
+        &self,
+        query: &ObservationQuery,
+        allowed_sources: Option<&std::collections::BTreeSet<ExtensionId>>,
+    ) -> Result<ObservationPage> {
+        v2_history::query_host_history(&self.connection, query, allowed_sources)
+    }
+
+    /// Reads a bounded history page for one exact native turn.
+    pub fn query_turn_observations(
+        &self,
+        query: &ObservationQuery,
+        turn_id: &str,
+    ) -> Result<ObservationPage> {
+        v2_history::query_turn_observations(&self.connection, query, turn_id)
+    }
+
+    /// Reads one exact worker anchor inside one turn. `None` selects rows with
+    /// no native worker identity.
+    pub fn query_worker_turn_observations(
+        &self,
+        query: &ObservationQuery,
+        turn_id: &str,
+        worker_id: Option<&str>,
+    ) -> Result<ObservationPage> {
+        v2_history::query_worker_turn_observations(&self.connection, query, turn_id, worker_id)
+    }
+
+    /// Reads one exact worker across turns in a native source/session scope.
+    pub fn query_worker_observations(
+        &self,
+        query: &ObservationQuery,
+        worker_id: Option<&str>,
+    ) -> Result<ObservationPage> {
+        v2_history::query_worker_observations(&self.connection, query, worker_id)
+    }
+
+    /// Reads the C08 compact current or snapshot-pinned session roster.
+    pub fn query_sessions(&self, query: &SessionQuery) -> Result<SessionPage> {
+        v2_roster::query_sessions(&self.connection, query)
+    }
+
+    /// Reads the compact roster after applying the source allowlist before
+    /// paging.
+    pub fn query_sessions_from_sources(
         &self,
         query: &SessionQuery,
-    ) -> std::result::Result<SessionPage, CandidateError> {
-        v2_roster::query_sessions(&self.connection, query)
-            .map_err(|error| CandidateError::Read(error.to_string()))
+        allowed_sources: &std::collections::BTreeSet<ExtensionId>,
+    ) -> Result<SessionPage> {
+        v2_roster::query_sessions_from_sources(&self.connection, query, allowed_sources)
+    }
+
+    /// Returns `None`: compact session summaries are transactionally current
+    /// and do not have a legacy catalog-build state.
+    pub fn recent_sessions_during_catalog_build(&self) -> Result<Option<SessionPage>> {
+        v2_roster::recent_sessions_during_catalog_build(&self.connection)
+    }
+
+    /// Reads the compact current or snapshot-pinned session roster.
+    pub fn query_roster_sessions(&self, query: &SessionQuery) -> Result<SessionPage> {
+        v2_roster::query_roster_sessions(&self.connection, query)
+    }
+
+    /// Reads the compact first-screen session roster preview.
+    pub fn session_roster_preview(&self, limit: usize) -> Result<SessionPage> {
+        v2_roster::session_roster_preview(&self.connection, limit)
     }
 
     /// Reads the C09 compact usage projection.
-    pub(crate) fn query_usage_history(
+    pub fn query_usage_history(
         &self,
         query: &UsageHistoryQuery,
         allowed_sources: Option<&std::collections::BTreeSet<ExtensionId>>,
-    ) -> std::result::Result<UsageHistoryPage, CandidateError> {
+    ) -> Result<UsageHistoryPage> {
         v2_projections::query_usage_history(&self.connection, query, allowed_sources)
-            .map_err(|error| CandidateError::Read(error.to_string()))
     }
 
-    /// Returns the synthetic history identity bound into compact snapshots.
-    pub(crate) fn history_identity(&self) -> std::result::Result<String, CandidateError> {
+    /// Returns the history identity bound into compact snapshots.
+    pub fn history_identity(&self) -> Result<String> {
         crate::read_history_identity(&self.connection)
-            .map_err(|_| CandidateError::SchemaMismatch("history identity is unavailable"))
+    }
+
+    /// Reads a source's opaque cursor through the compact admission schema.
+    pub fn source_cursor(&self, source_id: &str) -> Result<Option<String>> {
+        v2_admission::compact_source_cursor(&self.connection, source_id)
+            .map_err(|error| StoreError::CompactStore(error.to_string()))
+    }
+
+    fn verify_write_admission(&self) -> std::result::Result<(), CandidateError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(lease) = &self.writer_lease {
+            lease
+                .verify_admission()
+                .map_err(|error| CandidateError::WriterLease(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Returns the same SQLite connection used by the typed admission and
+    /// reader methods. Only C10's raw inventory/profiling diagnostics use it.
+    #[cfg(test)]
+    pub(crate) fn diagnostic_connection(&self) -> &Connection {
+        &self.connection
     }
 
     fn validate_shape(&self) -> std::result::Result<(), CandidateError> {
@@ -354,10 +682,255 @@ impl SyntheticCandidateFixture {
     }
 }
 
+fn absolute_database_path(path: &Path) -> std::result::Result<std::path::PathBuf, CandidateError> {
+    let absolute = std::path::absolute(path)
+        .map_err(|error| initialization_error("resolve compact database path", error))?;
+    let basename = absolute.file_name().ok_or(CandidateError::SchemaMismatch(
+        "compact database path has no filename",
+    ))?;
+    let parent = absolute.parent().ok_or(CandidateError::SchemaMismatch(
+        "compact database path has no parent",
+    ))?;
+    let parent = fs::canonicalize(parent)
+        .map_err(|error| initialization_error("resolve compact database directory", error))?;
+    Ok(parent.join(basename))
+}
+
+fn reserve_new_candidate_file(path: &Path) -> std::result::Result<File, CandidateError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|error| initialization_error("reserve new compact database", error))
+    }
+    #[cfg(not(unix))]
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| initialization_error("reserve new compact database", error))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reserved_file_matches_path(path: &Path, reservation: &File) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let reserved = reservation.metadata()?;
+    let named = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(reserved.is_file()
+        && named.is_file()
+        && reserved.nlink() == 1
+        && named.nlink() == 1
+        && reserved.dev() == named.dev()
+        && reserved.ino() == named.ino())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn verify_reserved_identity(
+    path: &Path,
+    reservation: &File,
+    lease: &WriterLease,
+) -> std::result::Result<(), CandidateError> {
+    use std::os::unix::fs::MetadataExt;
+    lease
+        .verify_admission()
+        .map_err(|error| CandidateError::WriterLease(error.to_string()))?;
+    let reserved = reservation
+        .metadata()
+        .map_err(|error| initialization_error("inspect reserved compact database", error))?;
+    let lease_target = fs::symlink_metadata(lease.database_path())
+        .map_err(|error| initialization_error("inspect leased compact database", error))?;
+    let lexical_target = fs::canonicalize(path)
+        .map_err(|error| initialization_error("resolve leased compact database", error))?;
+    if !reserved_file_matches_path(path, reservation)
+        .map_err(|error| initialization_error("verify reserved compact database", error))?
+        || !lease_target.is_file()
+        || lease_target.nlink() != 1
+        || reserved.dev() != lease_target.dev()
+        || reserved.ino() != lease_target.ino()
+        || lexical_target != lease.database_path()
+    {
+        return Err(CandidateError::WriterLease(
+            "reserved compact database identity changed before SQLite open".to_owned(),
+        ));
+    }
+    lease
+        .verify_admission()
+        .map_err(|error| CandidateError::WriterLease(error.to_string()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remove_reserved_database_file(path: &Path, reservation: &File) {
+    if reserved_file_matches_path(path, reservation).unwrap_or(false) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cleanup_after_lease_acquisition_failure(
+    path: &Path,
+    reservation: &File,
+    error: &std::io::Error,
+) {
+    if error.kind() != std::io::ErrorKind::WouldBlock {
+        remove_reserved_database_file(path, reservation);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remove_owned_database_files(path: &Path, reservation: &File, lease: &WriterLease) {
+    if lease.verify_admission().is_err()
+        || !reserved_file_matches_path(path, reservation).unwrap_or(false)
+    {
+        return;
+    }
+    // The failed SQLite connection has already been dropped by the caller.
+    // SQLite removes its own transient sidecars on final close; avoid unlinking
+    // any pathname that was not itself identity-bound to our reservation.
+    if lease.verify_admission().is_ok()
+        && reserved_file_matches_path(path, reservation).unwrap_or(false)
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cleanup_failed_creation(path: &Path, reservation: &File, lease: &WriterLease) {
+    if lease.verify_admission().is_ok() {
+        remove_owned_database_files(path, reservation, lease);
+    } else {
+        // A broken lease identity must not strand our unchanged empty reserve.
+        // The reservation FD still lets us remove only that inode; if the path
+        // was replaced, this check leaves the replacement untouched.
+        remove_reserved_database_file(path, reservation);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn verify_fresh_reservation(
+    path: &Path,
+    reservation: &File,
+    lease: &WriterLease,
+) -> std::result::Result<(), CandidateError> {
+    match verify_reserved_identity(path, reservation, lease) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            cleanup_failed_creation(path, reservation, lease);
+            Err(error)
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_new_candidate_connection(
+    path: &Path,
+    reservation: &File,
+    lease: &WriterLease,
+) -> std::result::Result<Connection, CandidateError> {
+    verify_reserved_identity(path, reservation, lease)?;
+    let connection = Connection::open_with_flags(
+        lease.database_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| initialization_error("open new compact database", error))?;
+    verify_reserved_identity(path, reservation, lease)?;
+    Ok(connection)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_leased_candidate_connection(
+    lease: &WriterLease,
+) -> std::result::Result<Connection, CandidateError> {
+    lease
+        .verify_admission()
+        .map_err(|error| CandidateError::WriterLease(error.to_string()))?;
+    let connection = Connection::open_with_flags(
+        lease.database_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| initialization_error("open existing compact candidate", error))?;
+    lease
+        .verify_admission()
+        .map_err(|error| CandidateError::WriterLease(error.to_string()))?;
+    Ok(connection)
+}
+
+fn preflight_existing_candidate(path: &Path) -> std::result::Result<(), CandidateError> {
+    let connection = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| initialization_error("preflight compact candidate", error))?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| initialization_error("preflight compact candidate", error))?;
+    validate_candidate_shape(&transaction)?;
+    transaction
+        .commit()
+        .map_err(|error| initialization_error("finish compact candidate preflight", error))
+}
+
+fn configure_reopened_candidate_connection(
+    connection: &Connection,
+) -> std::result::Result<(), CandidateError> {
+    let journal_mode: String = connection
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(|error| initialization_error("read compact journal mode", error))?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(CandidateError::SchemaMismatch(
+            "disk compact candidate must retain WAL journal mode",
+        ));
+    }
+    for (name, value, stage) in [
+        ("synchronous", "FULL", "configure full synchronization"),
+        ("foreign_keys", "ON", "configure foreign keys"),
+        ("secure_delete", "ON", "configure secure deletion"),
+        ("wal_autocheckpoint", "0", "preserve WAL frames"),
+    ] {
+        connection
+            .pragma_update(None, name, value)
+            .map_err(|error| initialization_error(stage, error))?;
+    }
+    Ok(())
+}
+
 fn initialization_error(stage: &'static str, error: impl Display) -> CandidateError {
     CandidateError::Initialization {
         stage,
         detail: error.to_string(),
+    }
+}
+
+fn map_candidate_error(error: CandidateError) -> StoreError {
+    StoreError::CompactStore(error.to_string())
+}
+
+fn map_admission_error(error: AdmissionError) -> StoreError {
+    match error {
+        AdmissionError::Invalid(message) => StoreError::Invalid(message),
+        AdmissionError::RequestConflict => StoreError::RequestConflict,
+        AdmissionError::StaleCursor => StoreError::StaleCursor,
+        AdmissionError::EventConflict { event_id } => StoreError::EventConflict { event_id },
+        AdmissionError::CorruptState(message) => StoreError::Invalid(message),
+        AdmissionError::InjectedFailure => StoreError::InjectedFailure,
+        AdmissionError::ExpiredHistorySnapshot {
+            minimum_snapshot_id,
+        } => StoreError::ExpiredHistorySnapshot {
+            minimum_snapshot_id,
+        },
+        AdmissionError::SnapshotReplaced => StoreError::SnapshotReplaced,
+        AdmissionError::Sqlite(error) => StoreError::Sqlite(error),
+        AdmissionError::Serialization(error) => StoreError::Serialization(error),
+        other => StoreError::CompactStore(other.to_string()),
     }
 }
 
@@ -490,18 +1063,6 @@ pub(crate) fn configure_retention_neutral_journal(
             .map_err(|error| initialization_error(stage, error))?;
     }
     Ok(())
-}
-
-fn remove_owned_database_files(path: &Path) {
-    let mut owned = vec![path.to_owned()];
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut sidecar = path.as_os_str().to_owned();
-        sidecar.push(suffix);
-        owned.push(sidecar.into());
-    }
-    for file in owned {
-        let _ = fs::remove_file(file);
-    }
 }
 
 fn reject_existing_database_sidecars(path: &Path) -> std::result::Result<(), CandidateError> {
@@ -648,18 +1209,17 @@ fn validate_auxiliary_schema(connection: &Connection) -> std::result::Result<(),
     Ok(())
 }
 
-/// Validates the explicit schema-36 compact target marker, independent
-/// synthetic contract version, complete C02/C03/C05/C06/C09 object inventory,
-/// initialization constraints and history identity. This accepts only the
-/// fresh synthetic candidate; it does not open or relabel a schema-35 source or
-/// C01's schema-36 wide clone.
+/// Validates the explicit schema-36 compact format marker, independent format
+/// contract version, complete C02/C03/C05/C06/C09 object inventory,
+/// initialization constraints and history identity. It does not open or
+/// relabel a schema-35 source or C01's schema-36 wide clone.
 fn validate_candidate_shape(connection: &Connection) -> std::result::Result<(), CandidateError> {
     let user_version = connection
         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
         .map_err(|_| CandidateError::SchemaMismatch("SQLite user_version is unreadable"))?;
-    if user_version != 0 {
+    if user_version != COMPACT_SCHEMA36_CONTRACT.target_schema_version {
         return Err(CandidateError::SchemaMismatch(
-            "synthetic candidates must keep SQLite user_version at zero",
+            "compact stores must use SQLite user_version 36",
         ));
     }
 
@@ -668,20 +1228,20 @@ fn validate_candidate_shape(connection: &Connection) -> std::result::Result<(), 
         .map_err(|_| CandidateError::SchemaMismatch("SQLite application_id is unreadable"))?;
     if application_id != 0 {
         return Err(CandidateError::SchemaMismatch(
-            "synthetic candidates must not claim a production application ID",
+            "compact stores must not claim a legacy application ID",
         ));
     }
 
     if metadata_value(connection, FORMAT_KEY)?.as_deref()
         != Some(COMPACT_SCHEMA36_CONTRACT.format_marker)
         || metadata_value(connection, VERSION_KEY)?.and_then(|value| value.parse::<i64>().ok())
-            != Some(COMPACT_SCHEMA36_CONTRACT.synthetic_contract_version)
+            != Some(COMPACT_SCHEMA36_CONTRACT.format_contract_version)
         || metadata_value(connection, TARGET_VERSION_KEY)?
             .and_then(|value| value.parse::<i64>().ok())
             != Some(COMPACT_SCHEMA36_CONTRACT.target_schema_version)
     {
         return Err(CandidateError::SchemaMismatch(
-            "synthetic compact schema-36 contract marker is invalid",
+            "compact schema-36 format contract marker is invalid",
         ));
     }
 
