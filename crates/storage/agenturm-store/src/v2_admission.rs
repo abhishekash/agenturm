@@ -1014,6 +1014,7 @@ fn prior_event_digest(
     event_id: &str,
     revision: u32,
     use_replay_index: bool,
+    use_locator_ledger: bool,
 ) -> Result<Option<Sha256Digest>, AdmissionError> {
     if let Some(source_key) = source_key {
         let compact: Option<Sha256Digest> = connection
@@ -1027,6 +1028,44 @@ fn prior_event_digest(
         if compact.is_some() {
             return Ok(compact);
         }
+        if use_locator_ledger {
+            let locator_session_id: Option<Option<String>> = connection
+                .query_row(
+                    "SELECT session_id FROM agenturm_v4_observation_locators
+                     WHERE source_key = ?1 AND event_id = ?2 COLLATE BINARY AND revision = ?3
+                     LIMIT 1",
+                    params![source_key.sql_value(), event_id, i64::from(revision)],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(locator_session_id) = locator_session_id {
+                let locator = evidence_locator::lookup_locator_in(
+                    connection,
+                    source_key.sql_value(),
+                    locator_session_id.as_deref(),
+                    event_id,
+                    revision,
+                    None,
+                    None,
+                    None,
+                )?
+                .ok_or(AdmissionError::CorruptState(
+                    "exact v4 observation locator disappeared during replay lookup",
+                ))?;
+                match locator.state {
+                    LocatorState::Archive { .. } => {
+                        return Ok(Some(Sha256Digest::from_array(locator.event_digest)));
+                    }
+                    LocatorState::Hot => {
+                        return Err(EvidenceLocatorError::CorruptState(
+                            "hot locator has no retained observation row",
+                        )
+                        .into());
+                    }
+                    LocatorState::Retired => {}
+                }
+            }
+        }
     }
     let retired: Option<Sha256Digest> = connection
         .query_row(
@@ -1036,12 +1075,14 @@ fn prior_event_digest(
             |row| row.get(0),
         )
         .optional()?;
-    if retired.is_none() && use_replay_index {
-        return replay_index::prior_event_digest_in(connection, source_id, event_id, revision)
+    let prior = if retired.is_none() && use_replay_index {
+        replay_index::prior_event_digest_in(connection, source_id, event_id, revision)
             .map(|digest| digest.map(Sha256Digest::from_array))
-            .map_err(AdmissionError::from);
-    }
-    Ok(retired)
+            .map_err(AdmissionError::from)?
+    } else {
+        retired
+    };
+    Ok(prior)
 }
 
 fn needs_content_proof(observation: &StoredObservation) -> bool {
@@ -1711,6 +1752,7 @@ fn admit_compact_batch_in_with_policy(
             &observation.event_id,
             observation.revision,
             features.replay_index,
+            features.locator_ledger,
         )? {
             Some(prior) => {
                 if prior == event_digest {
@@ -2611,3 +2653,7 @@ mod c05_tests;
 #[cfg(test)]
 #[path = "v2_admission_telemetry_tests.rs"]
 mod telemetry_tests;
+
+#[cfg(test)]
+#[path = "v2_d05_replay_archive.rs"]
+mod d05_replay_archive_tests;
