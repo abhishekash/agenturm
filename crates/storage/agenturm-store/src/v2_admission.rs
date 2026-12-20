@@ -2,21 +2,21 @@
 //!
 //! # Candidate-only status and integration obligations
 //!
-//! This module is a crate-private candidate implementation. It is intentionally
-//! not wired into `Store::open`, `Store::commit_batch`, schema-36 candidate
-//! validation, production admission dispatch or automatic V2 enablement.
-//! `Store` dispatch must retain its writer-lease and private-storage checks
-//! before calling these crate-private functions, and no dual write to another
-//! engine is permitted. External callers cannot reach these raw `Connection`
-//! APIs because both the module and every entry point are crate-private.
+//! This module is a crate-private candidate implementation used by the explicit
+//! `CompactStore` API. It is not wired into legacy `Store::open`,
+//! `Store::commit_batch`, app startup or automatic V2 enablement. The typed
+//! wrapper retains the writer-lease and private-storage checks before calling
+//! these crate-private functions, and no dual write to another engine is
+//! permitted. External callers cannot reach these raw `Connection` APIs
+//! because both the module and every entry point are crate-private.
 //!
 //! One Immediate writer transaction performs all validation, identity
 //! interning (`v2_identity`), receipt/history batch allocation and digest
 //! checks (`v2_receipts`), typed kind/state encoding (`v2_kind`), compact
 //! observation writes, affected projections, private content receipt proofs,
-//! retired checkpoint metadata, source cursor updates and snapshot watermark
-//! checks. Any validation, conflict, retention or injected failure rolls back
-//! the complete transaction.
+//! compact telemetry payloads/tombstones, retired checkpoint metadata, source
+//! cursor updates and snapshot watermark checks. Any validation, conflict,
+//! retention or injected failure rolls back the complete transaction.
 //!
 //! # Schema composition and C01/C03 integration
 //!
@@ -33,11 +33,10 @@
 //! history and retired table SQL contracts, and the exact SQL of every compact
 //! observation/projection/state table and index.
 //!
-//! C01 schema-36 currently copies the baseline schema-35 wide layout. The
-//! orchestrator must replace schema-36 candidate shape creation/validation
-//! with this compact composition and update schema-36 shape expectations before
-//! enabling it; do not leave C03's wide `agenturm_observations` layout
-//! installed. C03 `v2_receipts::observation_reference` and
+//! Compact format v1 retains the exact C24 schema-36 object inventory. Format
+//! v2 adds `agenturm_telemetry_payloads`; explicit open validates each version
+//! against its own exact shape and never migrates a v1 file. C03
+//! `v2_receipts::observation_reference` and
 //! `v2_receipts::observation_digest` still query the legacy wide
 //! `source_id`/`session_id` observation columns and are not compatible with
 //! the compact observation table; C05 exposes
@@ -46,12 +45,18 @@
 //!
 //! # Candidate limitations
 //!
-//! This path implements standard observation batch admission only. Push-export
-//! cursor-retention semantics (`commit_push_export`), telemetry span/log private
-//! payload bindings, content grants and retention pruning maintenance remain
-//! unported candidate prerequisites. Bounded snapshot reads here use the
-//! explicit compact read boundary; C07 owns the full production newest-page
-//! cursor reader migration.
+//! Compact span/log payload admission and push-export duplicate cursor
+//! semantics are available only on format-v2 `CompactStore` instances, which
+//! enforce the writer-lease and private-storage checks. Format-v1 instances
+//! retain the prior C07/C08/C09 behavior and explicitly reject these newer
+//! admission capabilities. Production activation remains separate. Compact
+//! payload disclosure remains unported here: callers
+//! must not read `agenturm_telemetry_payloads` without the existing
+//! current-grant, history-identity, and snapshot fence. Admission nulls expired
+//! payload JSON while preserving digests; no scheduled compact retention worker
+//! is wired here.
+//! Bounded observation snapshot reads here use the explicit compact read
+//! boundary; C07 owns the full production newest-page cursor reader migration.
 
 #![allow(dead_code)]
 
@@ -62,8 +67,10 @@ use super::v2_receipts::{
     RecordOutcome, Sha256Digest,
 };
 use super::{
+    MAX_OTLP_BATCH_SPANS, MAX_TELEMETRY_PAYLOAD_BATCH_BYTES, MAX_TELEMETRY_PAYLOAD_TEXT_BYTES,
     ObservationBatch, ObservationIdentity, ObservationKind, StoreError, StoredObservation,
-    StoredScope,
+    StoredScope, TelemetryBinding, TelemetryLogText, TelemetryLogTextBinding,
+    TelemetryPayloadRecord, bounded_text_preview,
 };
 use agenturm_kernel::{
     ExtensionId, Observation as KernelObservation,
@@ -71,6 +78,8 @@ use agenturm_kernel::{
     ObservationScope as KernelObservationScope, ReadIncarnation, ReadSnapshot,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -133,6 +142,25 @@ define_schema_objects!(
     FOREIGN KEY (history_sequence) REFERENCES agenturm_history_batches(sequence)
         DEFERRABLE INITIALLY DEFERRED
 )"#
+    ),
+    (
+        "table",
+        "agenturm_telemetry_payloads",
+        r#"CREATE TABLE agenturm_telemetry_payloads (
+    source_key INTEGER NOT NULL
+        REFERENCES agenturm_v2_source_keys(source_key),
+    event_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision = 0),
+    history_sequence INTEGER NOT NULL
+        CHECK (typeof(history_sequence) = 'integer' AND history_sequence > 0),
+    payload_digest BLOB NOT NULL
+        CHECK (typeof(payload_digest) = 'blob' AND length(payload_digest) = 32),
+    payload_json TEXT
+        CHECK (payload_json IS NULL OR length(CAST(payload_json AS BLOB)) <= 24576),
+    PRIMARY KEY (source_key, event_id, revision),
+    FOREIGN KEY (history_sequence) REFERENCES agenturm_history_batches(sequence)
+        DEFERRABLE INITIALLY DEFERRED
+) WITHOUT ROWID"#
     ),
     (
         "index",
@@ -455,8 +483,21 @@ pub(crate) fn create_schema(connection: &Connection) -> Result<(), AdmissionErro
 /// required initialization rows. Any altered column, type, nullability,
 /// default, check, foreign key or index definition is rejected.
 pub(crate) fn validate_schema(connection: &Connection) -> Result<(), AdmissionError> {
+    validate_schema_for_format(connection, true)
+}
+
+pub(crate) fn validate_schema_for_format(
+    connection: &Connection,
+    has_telemetry_payload_table: bool,
+) -> Result<(), AdmissionError> {
     v2_identity::validate_schema(connection).map_err(map_identity)?;
-    for (kind, name, expected) in SCHEMA_OBJECTS.iter().chain(C03_RECEIPT_SCHEMA_OBJECTS) {
+    for (kind, name, expected) in SCHEMA_OBJECTS
+        .iter()
+        .chain(C03_RECEIPT_SCHEMA_OBJECTS)
+        .filter(|(_, name, _)| {
+            has_telemetry_payload_table || *name != "agenturm_telemetry_payloads"
+        })
+    {
         let sql: Option<String> = connection
             .query_row(
                 "SELECT sql FROM sqlite_schema WHERE type = ?1 AND name = ?2",
@@ -515,6 +556,228 @@ fn observation_age_time(
     } else {
         observed_at
     }
+}
+
+/// Private telemetry admitted with a compact batch. The caller must pass the
+/// same binding and records that the legacy Store telemetry API validates.
+#[derive(Clone, Copy)]
+pub(crate) enum CompactTelemetryAdmission<'a> {
+    Spans(&'a TelemetryBinding, &'a [TelemetryPayloadRecord]),
+    Logs(&'a TelemetryLogTextBinding, &'a [TelemetryPayloadRecord]),
+}
+
+struct CompactEncodedPayload {
+    digest: Sha256Digest,
+    json: String,
+}
+
+impl CompactEncodedPayload {
+    fn new(domain: &[u8], payload: &impl Serialize) -> Result<Self, AdmissionError> {
+        let json = serde_json::to_string(payload)?;
+        let mut hash = Sha256::new();
+        hash.update(domain);
+        hash.update(json.as_bytes());
+        Ok(Self {
+            digest: Sha256Digest::from_array(hash.finalize().into()),
+            json,
+        })
+    }
+
+    fn verify_replay(
+        &self,
+        connection: &Connection,
+        source_key: Option<SourceKey>,
+        event_id: &str,
+    ) -> Result<(), AdmissionError> {
+        let Some(source_key) = source_key else {
+            return Err(AdmissionError::RequestConflict);
+        };
+        let matches: bool = connection.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM agenturm_telemetry_payloads
+                 WHERE source_key = ?1 AND event_id = ?2 AND revision = 0
+                   AND payload_digest = ?3
+             )",
+            params![source_key.sql_value(), event_id, self.digest],
+            |row| row.get(0),
+        )?;
+        if matches {
+            Ok(())
+        } else {
+            Err(AdmissionError::RequestConflict)
+        }
+    }
+
+    fn insert(
+        &self,
+        connection: &Connection,
+        source_key: SourceKey,
+        sequence: HistorySequence,
+        event_id: &str,
+        retained: bool,
+    ) -> Result<(), AdmissionError> {
+        connection.execute(
+            "INSERT INTO agenturm_telemetry_payloads
+                (source_key, event_id, revision, history_sequence, payload_digest, payload_json)
+             VALUES (?1, ?2, 0, ?3, ?4, ?5)",
+            params![
+                source_key.sql_value(),
+                event_id,
+                sequence.get(),
+                self.digest,
+                retained.then_some(&self.json)
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+fn compact_payload_text_bytes(text: &str) -> Result<usize, AdmissionError> {
+    if text.len() > MAX_TELEMETRY_PAYLOAD_TEXT_BYTES
+        || !bounded_text_preview(text.to_owned(), MAX_TELEMETRY_PAYLOAD_TEXT_BYTES)
+            .is_ok_and(|clean| clean == text)
+    {
+        return Err(AdmissionError::Invalid(
+            "telemetry payload text was withheld",
+        ));
+    }
+    Ok(text.len())
+}
+
+fn valid_compact_log_event(event_id: &str) -> bool {
+    event_id
+        .strip_prefix("otlp-error-log:")
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+fn prepare_compact_payloads(
+    batch: &ObservationBatch,
+    admission: Option<CompactTelemetryAdmission<'_>>,
+) -> Result<BTreeMap<String, CompactEncodedPayload>, AdmissionError> {
+    let Some(admission) = admission else {
+        return Ok(BTreeMap::new());
+    };
+    let mut payloads = BTreeMap::new();
+    match admission {
+        CompactTelemetryAdmission::Spans(binding, records) => {
+            binding.grant_scope().map_err(map_batch_error)?;
+            if binding.source_id.as_str() != batch.source_id
+                || records.len() > batch.observations.len()
+            {
+                return Err(AdmissionError::Invalid(
+                    "telemetry payload admission has an invalid source or count",
+                ));
+            }
+            let spans = batch
+                .observations
+                .iter()
+                .filter_map(|row| match &row.kind {
+                    ObservationKind::TraceSpan(span)
+                        if row.revision == 0
+                            && row.identity.operation_id.is_none()
+                            && row.event_id
+                                == format!("otlp:{}:{}", span.trace_id, span.span_id)
+                            && span.target_source_id.as_deref()
+                                == binding.native_source_id.as_ref().map(ExtensionId::as_str) =>
+                    {
+                        Some(row.event_id.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            let mut bytes = 0usize;
+            for record in records {
+                bytes = bytes
+                    .checked_add(record.payload.validate().map_err(map_batch_error)?)
+                    .ok_or(AdmissionError::Invalid(
+                        "telemetry payload batch size overflowed",
+                    ))?;
+                if bytes > MAX_TELEMETRY_PAYLOAD_BATCH_BYTES
+                    || !spans.contains(record.event_id.as_str())
+                {
+                    return Err(AdmissionError::Invalid(
+                        "telemetry payload exceeds the batch scope or size",
+                    ));
+                }
+                let encoded =
+                    CompactEncodedPayload::new(b"agenturm-telemetry-payload/1\0", &record.payload)?;
+                if payloads.insert(record.event_id.clone(), encoded).is_some() {
+                    return Err(AdmissionError::Invalid(
+                        "telemetry payload span occurs more than once",
+                    ));
+                }
+            }
+        }
+        CompactTelemetryAdmission::Logs(binding, records) => {
+            binding.grant_scope().map_err(map_batch_error)?;
+            if binding.source_id.as_str() != batch.source_id
+                || records.len() > batch.observations.len().min(MAX_OTLP_BATCH_SPANS)
+                || batch.observations.iter().any(|row| {
+                    !matches!(
+                        row.kind,
+                        ObservationKind::OtlpErrorLog(_) | ObservationKind::OtlpActivityLog(_)
+                    )
+                })
+            {
+                return Err(AdmissionError::Invalid(
+                    "telemetry log admission has an invalid source, count, or evidence kind",
+                ));
+            }
+            let events = batch
+                .observations
+                .iter()
+                .filter_map(|row| {
+                    if row.revision != 0 || row.identity.operation_id.is_some() {
+                        return None;
+                    }
+                    let target = match &row.kind {
+                        ObservationKind::OtlpErrorLog(log)
+                            if log.is_valid_at(row.observed_at_unix_ns)
+                                && log.matches_event(&row.event_id) =>
+                        {
+                            log.target_source_id.as_deref()
+                        }
+                        _ => return None,
+                    };
+                    (target == binding.native_source()).then_some(row.event_id.as_str())
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            let mut bytes = 0usize;
+            for record in records {
+                let (Some(text), None) = (&record.payload.input, &record.payload.output) else {
+                    return Err(AdmissionError::Invalid(
+                        "telemetry log needs scalar input text",
+                    ));
+                };
+                bytes = bytes.checked_add(compact_payload_text_bytes(text)?).ok_or(
+                    AdmissionError::Invalid("telemetry log text batch size overflowed"),
+                )?;
+                if !(1..=MAX_TELEMETRY_PAYLOAD_TEXT_BYTES).contains(&text.len())
+                    || !valid_compact_log_event(&record.event_id)
+                    || bytes > MAX_TELEMETRY_PAYLOAD_BATCH_BYTES
+                    || !events.contains(record.event_id.as_str())
+                {
+                    return Err(AdmissionError::Invalid(
+                        "telemetry log text exceeds the batch scope or size",
+                    ));
+                }
+                let payload = TelemetryLogText { text: text.clone() };
+                let encoded =
+                    CompactEncodedPayload::new(b"agenturm-telemetry-log-text/1\0", &payload)?;
+                if payloads.insert(record.event_id.clone(), encoded).is_some() {
+                    return Err(AdmissionError::Invalid(
+                        "telemetry log text occurs more than once",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(payloads)
 }
 
 fn receipt_head(connection: &Connection) -> Result<i64, AdmissionError> {
@@ -593,6 +856,25 @@ fn read_retention_state(connection: &Connection) -> Result<RetentionState, Admis
         .ok_or(AdmissionError::CorruptState(
             "retention state is not initialized",
         ))
+}
+
+fn purge_expired_compact_telemetry_text(
+    connection: &Connection,
+    cutoff_unix_ns: i64,
+) -> Result<(), AdmissionError> {
+    connection.execute(
+        "UPDATE agenturm_telemetry_payloads AS payload SET payload_json = NULL
+         WHERE payload.payload_json IS NOT NULL
+           AND EXISTS (
+               SELECT 1 FROM agenturm_observations AS observation
+               WHERE observation.source_key = payload.source_key
+                 AND observation.event_id = payload.event_id
+                 AND observation.revision = payload.revision
+                 AND observation.observed_at_unix_ns < ?1
+           )",
+        [cutoff_unix_ns],
+    )?;
+    Ok(())
 }
 
 fn read_incarnation(connection: &Connection) -> Result<Option<ReadIncarnation>, AdmissionError> {
@@ -1186,6 +1468,39 @@ enum ObservationWriteOrder {
     SessionIndexLocality,
 }
 
+enum CompactCommitOutcome {
+    Committed {
+        sequence: HistorySequence,
+        inserted: usize,
+    },
+    Replay {
+        sequence: Option<HistorySequence>,
+    },
+}
+
+impl CompactCommitOutcome {
+    fn into_admission(self) -> Result<AdmissionOutcome, AdmissionError> {
+        match self {
+            Self::Committed { sequence, inserted } => {
+                Ok(AdmissionOutcome::Committed { sequence, inserted })
+            }
+            Self::Replay {
+                sequence: Some(sequence),
+            } => Ok(AdmissionOutcome::Replay { sequence }),
+            Self::Replay { sequence: None } => Err(AdmissionError::CorruptState(
+                "cursor replay has no batch receipt sequence",
+            )),
+        }
+    }
+
+    fn into_commit(self) -> crate::CommitOutcome {
+        match self {
+            Self::Committed { inserted, .. } => crate::CommitOutcome::Committed { inserted },
+            Self::Replay { .. } => crate::CommitOutcome::Replay,
+        }
+    }
+}
+
 /// Atomically admits one validated observation batch inside a caller-owned
 /// Immediate write transaction. On any error the caller must roll back (or
 /// drop) the transaction; the top-level `admit_compact_batch` does so.
@@ -1213,6 +1528,36 @@ fn admit_compact_batch_in_with_order(
     batch: &ObservationBatch,
     write_order: ObservationWriteOrder,
 ) -> Result<AdmissionOutcome, AdmissionError> {
+    admit_compact_batch_in_with_order_and_format(transaction, batch, write_order, true)
+}
+
+fn admit_compact_batch_in_with_order_and_format(
+    transaction: &Transaction<'_>,
+    batch: &ObservationBatch,
+    write_order: ObservationWriteOrder,
+    has_telemetry_payload_table: bool,
+) -> Result<AdmissionOutcome, AdmissionError> {
+    admit_compact_batch_in_with_policy(
+        transaction,
+        batch,
+        &BTreeMap::new(),
+        false,
+        false,
+        write_order,
+        has_telemetry_payload_table,
+    )?
+    .into_admission()
+}
+
+fn admit_compact_batch_in_with_policy(
+    transaction: &Transaction<'_>,
+    batch: &ObservationBatch,
+    payloads: &BTreeMap<String, CompactEncodedPayload>,
+    telemetry_admission: bool,
+    push_export: bool,
+    write_order: ObservationWriteOrder,
+    has_telemetry_payload_table: bool,
+) -> Result<CompactCommitOutcome, AdmissionError> {
     let validated = ObservationBatch::new_deterministic(
         batch.source_id.clone(),
         batch.expected_cursor.clone(),
@@ -1233,12 +1578,23 @@ fn admit_compact_batch_in_with_order(
             "canonical batch digest contract mismatch",
         ));
     }
+    let existing_source_key =
+        v2_identity::lookup_source(transaction, &batch.source_id).map_err(map_identity)?;
+    let retention = read_retention_state(transaction)?;
+    if has_telemetry_payload_table {
+        purge_expired_compact_telemetry_text(transaction, retention.cutoff_unix_ns)?;
+    }
     if let Some(existing) = v2_receipts::receipt_for_request(transaction, &batch.request_id)? {
         if existing.source_id == batch.source_id && existing.batch_digest == digest {
             let sequence =
                 v2_receipts::history_sequence_for_request(transaction, &batch.request_id)?
                     .ok_or(AdmissionError::CorruptState("receipt has no history batch"))?;
-            return Ok(AdmissionOutcome::Replay { sequence });
+            for event_id in payloads.keys() {
+                payloads[event_id].verify_replay(transaction, existing_source_key, event_id)?;
+            }
+            return Ok(CompactCommitOutcome::Replay {
+                sequence: Some(sequence),
+            });
         }
         return Err(AdmissionError::RequestConflict);
     }
@@ -1257,10 +1613,7 @@ fn admit_compact_batch_in_with_order(
     if current_cursor != batch.expected_cursor {
         return Err(AdmissionError::StaleCursor);
     }
-    let retention = read_retention_state(transaction)?;
     let admitted_at = batch_admission_time();
-    let existing_source_key =
-        v2_identity::lookup_source(transaction, &batch.source_id).map_err(map_identity)?;
     let mut prepared = Vec::with_capacity(batch.observations.len());
     for observation in &batch.observations {
         let event_digest = v2_receipts::event_digest(&batch.source_id, observation)?;
@@ -1291,6 +1644,9 @@ fn admit_compact_batch_in_with_order(
             }
             None => false,
         };
+        if duplicate && let Some(payload) = payloads.get(&observation.event_id) {
+            payload.verify_replay(transaction, existing_source_key, &observation.event_id)?;
+        }
         let retained = !duplicate
             && observation_age_time(observation, timestamp, admitted_at)
                 >= retention.cutoff_unix_ns;
@@ -1306,6 +1662,22 @@ fn admit_compact_batch_in_with_order(
         });
     }
 
+    let has_new_event = prepared.iter().any(|item| !item.duplicate);
+    if telemetry_admission
+        && !payloads.is_empty()
+        && current_cursor.as_deref() == Some(batch.next_cursor.as_str())
+        && has_new_event
+    {
+        return Err(AdmissionError::RequestConflict);
+    }
+    if (telemetry_admission
+        && !payloads.is_empty()
+        && current_cursor.as_deref() == Some(batch.next_cursor.as_str()))
+        || (push_export && !has_new_event)
+    {
+        return Ok(CompactCommitOutcome::Replay { sequence: None });
+    }
+
     let event_count = i64::try_from(batch.observations.len())
         .map_err(|_| AdmissionError::Invalid("event count exceeds SQLite INTEGER"))?;
     let receipt = ReceiptRecord::new(
@@ -1317,7 +1689,9 @@ fn admit_compact_batch_in_with_order(
     if v2_receipts::record_receipt(transaction, &receipt)? == RecordOutcome::Replay {
         let sequence = v2_receipts::history_sequence_for_request(transaction, &batch.request_id)?
             .ok_or(AdmissionError::CorruptState("receipt has no history batch"))?;
-        return Ok(AdmissionOutcome::Replay { sequence });
+        return Ok(CompactCommitOutcome::Replay {
+            sequence: Some(sequence),
+        });
     }
     let sequence = allocate_history_sequence(transaction)?;
     v2_receipts::record_history_batch_with_sequence(
@@ -1397,6 +1771,21 @@ fn admit_compact_batch_in_with_order(
         let observation = prepared_observation.observation;
         if needs_request_index(observation) {
             request_events.push(observation.event_id.clone());
+        }
+        if let Some(payload) = payloads.get(&observation.event_id) {
+            if source_key.is_none() {
+                source_key = Some(
+                    v2_identity::intern_source(transaction, &batch.source_id)
+                        .map_err(map_identity)?,
+                );
+            }
+            payload.insert(
+                transaction,
+                source_key.expect("payload source key was interned"),
+                sequence,
+                &observation.event_id,
+                prepared_observation.retained,
+            )?;
         }
         if !prepared_observation.retained {
             v2_receipts::record_retired_observation(
@@ -1526,7 +1915,7 @@ fn admit_compact_batch_in_with_order(
          ON CONFLICT(source_id) DO UPDATE SET cursor = excluded.cursor",
         params![batch.source_id, batch.next_cursor],
     )?;
-    Ok(AdmissionOutcome::Committed { sequence, inserted })
+    Ok(CompactCommitOutcome::Committed { sequence, inserted })
 }
 
 #[cfg(test)]
@@ -1625,6 +2014,24 @@ pub(crate) fn admit_compact_batch(
     admit_compact_batch_with_order(connection, batch, ObservationWriteOrder::Batch)
 }
 
+/// Admits C05 evidence without consulting C10-only tables when reopening a
+/// format-v1 compact history. Format v2 includes telemetry payload retention.
+pub(crate) fn admit_compact_batch_for_format(
+    connection: &mut Connection,
+    batch: &ObservationBatch,
+    has_telemetry_payload_table: bool,
+) -> Result<AdmissionOutcome, AdmissionError> {
+    admit_compact_collection_with_format(
+        connection,
+        batch,
+        None,
+        false,
+        ObservationWriteOrder::Batch,
+        has_telemetry_payload_table,
+    )
+    .and_then(CompactCommitOutcome::into_admission)
+}
+
 #[cfg(test)]
 pub(crate) fn admit_compact_batch_session_locality(
     connection: &mut Connection,
@@ -1642,8 +2049,71 @@ fn admit_compact_batch_with_order(
     batch: &ObservationBatch,
     write_order: ObservationWriteOrder,
 ) -> Result<AdmissionOutcome, AdmissionError> {
+    admit_compact_collection_with_order(connection, batch, None, false, write_order)?
+        .into_admission()
+}
+
+/// Compact collection primitive for the typed `CompactStore` wrapper.
+///
+/// The caller must enforce `CompactStore`'s writer lease, and private storage
+/// boundary when `telemetry` is present. Any text disclosure must separately
+/// stay inside the current content-grant, history-identity, and compact-snapshot
+/// fence. This function performs no V1 writes or fallback.
+pub(crate) fn admit_compact_collection_batch(
+    connection: &mut Connection,
+    batch: &ObservationBatch,
+    telemetry: Option<CompactTelemetryAdmission<'_>>,
+    push_export: bool,
+) -> Result<crate::CommitOutcome, AdmissionError> {
+    admit_compact_collection_with_order(
+        connection,
+        batch,
+        telemetry,
+        push_export,
+        ObservationWriteOrder::Batch,
+    )
+    .map(CompactCommitOutcome::into_commit)
+}
+
+fn admit_compact_collection_with_order(
+    connection: &mut Connection,
+    batch: &ObservationBatch,
+    telemetry: Option<CompactTelemetryAdmission<'_>>,
+    push_export: bool,
+    write_order: ObservationWriteOrder,
+) -> Result<CompactCommitOutcome, AdmissionError> {
+    admit_compact_collection_with_format(
+        connection,
+        batch,
+        telemetry,
+        push_export,
+        write_order,
+        true,
+    )
+}
+
+fn admit_compact_collection_with_format(
+    connection: &mut Connection,
+    batch: &ObservationBatch,
+    telemetry: Option<CompactTelemetryAdmission<'_>>,
+    push_export: bool,
+    write_order: ObservationWriteOrder,
+    has_telemetry_payload_table: bool,
+) -> Result<CompactCommitOutcome, AdmissionError> {
+    // Validate and encode private text before opening the writer transaction.
+    // Its rows are still inserted only after the receipt/history allocation
+    // and inside the same transaction as observations, projections, and cursor.
+    let payloads = prepare_compact_payloads(batch, telemetry)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let outcome = admit_compact_batch_in_with_order(&transaction, batch, write_order)?;
+    let outcome = admit_compact_batch_in_with_policy(
+        &transaction,
+        batch,
+        &payloads,
+        telemetry.is_some(),
+        push_export,
+        write_order,
+        has_telemetry_payload_table,
+    )?;
     #[cfg(test)]
     {
         test_faults::before_commit()?;
@@ -1924,3 +2394,7 @@ pub(crate) fn compact_source_cursor(
 #[cfg(test)]
 #[path = "v2_c05_tests.rs"]
 mod c05_tests;
+
+#[cfg(test)]
+#[path = "v2_admission_telemetry_tests.rs"]
+mod telemetry_tests;

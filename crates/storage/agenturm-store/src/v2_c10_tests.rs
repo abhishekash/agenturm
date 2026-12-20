@@ -1,14 +1,14 @@
 //! Synthetic end-to-end entrypoint and initialization controls for C10.
 
 use super::{
-    COMPACT_SCHEMA36_CONTRACT, CandidateCapability, CandidateError, InitializationStage,
-    SUPPORTED_CANDIDATE_CAPABILITIES, SyntheticCandidateFixture,
+    COMPACT_SCHEMA36_CONTRACT, COMPACT_SCHEMA36_V1_CONTRACT, CandidateError, InitializationStage,
+    SyntheticCandidateFixture,
 };
 use crate::v2_admission;
 use crate::v2_receipts::AdmissionOutcome;
 use crate::{
-    ObservationBatch, ObservationIdentity, ObservationKind, SessionQuery, StoredObservation,
-    StoredScope,
+    CompactCapability, ObservationBatch, ObservationIdentity, ObservationKind, SessionQuery,
+    StoredObservation, StoredScope,
 };
 use agenturm_kernel::retained_history::UsageHistoryQuery;
 use agenturm_kernel::{ObservationQuery, ReadSnapshot};
@@ -20,15 +20,18 @@ const SESSION: &str = "session-c10";
 
 #[test]
 fn c10_supported_candidate_surface_is_explicit_and_narrow() {
+    let candidate = SyntheticCandidateFixture::create().expect("create synthetic candidate");
     assert_eq!(
-        SUPPORTED_CANDIDATE_CAPABILITIES,
+        candidate.available_capabilities(),
         &[
-            CandidateCapability::BatchAdmission,
-            CandidateCapability::ObservationHistory,
-            CandidateCapability::TurnHistory,
-            CandidateCapability::WorkerHistory,
-            CandidateCapability::SessionRoster,
-            CandidateCapability::UsageProjection,
+            CompactCapability::BatchAdmission,
+            CompactCapability::ObservationHistory,
+            CompactCapability::TurnHistory,
+            CompactCapability::WorkerHistory,
+            CompactCapability::SessionRoster,
+            CompactCapability::UsageProjection,
+            CompactCapability::TelemetryAdmission,
+            CompactCapability::PushExport,
         ]
     );
 }
@@ -212,7 +215,8 @@ fn c10_entrypoint_composes_c05_admission_and_c07_c09_snapshot_reads() {
     );
 
     assert_eq!(COMPACT_SCHEMA36_CONTRACT.target_schema_version, 36);
-    assert_eq!(COMPACT_SCHEMA36_CONTRACT.format_contract_version, 1);
+    assert_eq!(COMPACT_SCHEMA36_V1_CONTRACT.format_contract_version, 1);
+    assert_eq!(COMPACT_SCHEMA36_CONTRACT.format_contract_version, 2);
 }
 
 #[test]
@@ -294,7 +298,7 @@ fn c10_shape_validation_rejects_candidate_version_index_and_auxiliary_drift() {
     wrong_version
         .connection
         .execute(
-            "UPDATE agenturm_store_meta SET value = '2' WHERE key = 'storage_format_version'",
+            "UPDATE agenturm_store_meta SET value = '3' WHERE key = 'storage_format_version'",
             [],
         )
         .expect("tamper only synthetic candidate version");
@@ -334,6 +338,31 @@ fn c10_shape_validation_rejects_candidate_version_index_and_auxiliary_drift() {
         .expect("remove one synthetic C09 auxiliary table");
     assert!(matches!(
         wrong_auxiliary.validate_shape(),
+        Err(CandidateError::SchemaMismatch(_))
+    ));
+
+    let v1_with_telemetry_table = SyntheticCandidateFixture::create().expect("format-v2 candidate");
+    v1_with_telemetry_table
+        .connection
+        .execute(
+            "UPDATE agenturm_store_meta SET value = '1'
+             WHERE key = 'storage_format_version'",
+            [],
+        )
+        .expect("mark v2 shape as v1 without changing its objects");
+    assert!(matches!(
+        v1_with_telemetry_table.validate_shape(),
+        Err(CandidateError::SchemaMismatch(_))
+    ));
+
+    let v2_without_telemetry_table =
+        SyntheticCandidateFixture::create().expect("format-v2 candidate");
+    v2_without_telemetry_table
+        .connection
+        .execute_batch("DROP TABLE agenturm_telemetry_payloads")
+        .expect("remove the v2 telemetry object");
+    assert!(matches!(
+        v2_without_telemetry_table.validate_shape(),
         Err(CandidateError::SchemaMismatch(_))
     ));
 }
@@ -565,6 +594,21 @@ fn c10_compact_store_claims_schema36_with_distinct_format_marker() {
         )
         .expect("candidate-specific format marker");
     assert_eq!(marker, COMPACT_SCHEMA36_CONTRACT.format_marker);
+    let format_version: String = fixture
+        .connection
+        .query_row(
+            "SELECT value FROM agenturm_store_meta
+             WHERE key = 'storage_format_version'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("explicit compact format contract version");
+    assert_eq!(
+        format_version,
+        COMPACT_SCHEMA36_CONTRACT
+            .format_contract_version
+            .to_string()
+    );
     let target_schema_version: String = fixture
         .connection
         .query_row(
