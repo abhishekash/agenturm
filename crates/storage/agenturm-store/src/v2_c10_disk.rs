@@ -8,12 +8,14 @@
 //! that the compact candidate does not yet support.
 
 use super::{CandidateError, InitializationStage, SyntheticCandidateFixture};
+use crate::replay_index;
 use crate::v2_indexes;
 use crate::v2_receipts::AdmissionOutcome;
 use crate::{
-    CommitOutcome, CompactCapability, CompactStore, ObservationBatch, ObservationIdentity,
-    ObservationKind, SessionQuery, Store, StoreError, StoredObservation, StoredScope,
-    TelemetryBinding, TelemetryLogTextBinding, TelemetryPayload, TelemetryPayloadRecord,
+    CommitOutcome, CompactCapability, CompactStore, EvidenceOwner, EvidenceRecord,
+    ObservationBatch, ObservationIdentity, ObservationKind, SessionQuery, Store, StoreError,
+    StoredObservation, StoredScope, TelemetryBinding, TelemetryLogTextBinding, TelemetryPayload,
+    TelemetryPayloadRecord,
 };
 use agenturm_kernel::ExtensionId;
 use agenturm_kernel::retained_history::UsageHistoryQuery;
@@ -2070,6 +2072,11 @@ fn compact_store_public_entrypoint_is_explicit_and_never_uses_legacy_dispatch() 
             CompactCapability::TelemetryPayloads,
             "telemetry payload bindings",
         ),
+        (CompactCapability::EvidenceBlocks, "evidence blocks"),
+        (CompactCapability::WorkSummaries, "work summaries"),
+        (CompactCapability::ReplayIndex, "replay index"),
+        (CompactCapability::UsageRollups, "usage rollups"),
+        (CompactCapability::HostRollups, "host rollups"),
         (CompactCapability::ContentGrants, "content grants"),
         (
             CompactCapability::Attention,
@@ -2877,4 +2884,1147 @@ fn temp_directory() -> PathBuf {
     ));
     create_private_dir(&path);
     path
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn compact_store_fresh_v3_has_exact_inventory_and_logical_integrity_path() {
+    let root = temp_directory();
+    let database = root.join("explicit-compact-v3.sqlite");
+    let compact = CompactStore::create_fresh_v3(&database)
+        .expect("explicitly create fresh compact format v3");
+
+    assert_eq!(compact.format_contract_version, 3);
+    compact
+        .require_capability(CompactCapability::EvidenceBlocks)
+        .expect("D02 has an authorized CompactStore facade");
+    for capability in [
+        CompactCapability::ReplayIndex,
+        CompactCapability::WorkSummaries,
+        CompactCapability::UsageRollups,
+        CompactCapability::HostRollups,
+    ] {
+        assert!(matches!(
+            compact.require_capability(capability),
+            Err(StoreError::UnsupportedCompactCapability(_))
+        ));
+    }
+    compact
+        .check_integrity()
+        .expect("fresh v3 passes schema, structural and logical integrity");
+
+    let tables: i64 = compact
+        .connection
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema
+          WHERE type = 'table' AND name IN (
+            'agenturm_evidence_blocks',
+            'agenturm_v3_replay_blocks',
+            'agenturm_v3_replay_overflow',
+            'agenturm_v3_replay_manifest',
+            'agenturm_work_summaries',
+            'agenturm_e06_usage_rollups',
+            'agenturm_e06_host_rollups'
+          )",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count v3-only tables");
+    assert_eq!(tables, 7);
+    drop(compact);
+
+    let reopened = CompactStore::open_existing(&database).expect("reopen exact v3 file");
+    reopened
+        .check_integrity()
+        .expect("reopened v3 keeps logical integrity validation");
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn compact_v3_d02_facade_binds_archive_and_read_to_current_grant() {
+    let root = temp_directory();
+    let database = root.join("compact-v3-evidence.sqlite");
+    let mut compact = CompactStore::create_fresh_v3(&database).expect("create fresh compact v3");
+    let scope = crate::ContentGrantScope::new(
+        ExtensionId::parse("fixture.d02").expect("valid synthetic source"),
+        crate::ContentKind::CodexUserText,
+        [0x5a; 32],
+    );
+    let grant = compact
+        .grant_evidence_content(&scope)
+        .expect("grant exact D02 source content");
+    assert!(
+        format!("{grant:?}").contains("[REDACTED]"),
+        "compact grant Debug never exposes its nonce"
+    );
+    let mut access_domain = String::new();
+    for byte in grant.binding_fingerprint() {
+        access_domain.push_str(&format!("{byte:02x}"));
+    }
+    let owner = EvidenceOwner::new("fixture.d02", Some("session-d02".to_owned()), access_domain)
+        .expect("valid exact D02 owner");
+    let sibling_owner = EvidenceOwner::new(
+        "fixture.d02",
+        Some("session-d02-sibling".to_owned()),
+        owner.access_domain().to_owned(),
+    )
+    .expect("valid admitted sibling owner");
+    let (before_owner_snapshot, _) =
+        crate::v2_projections::resolve_snapshot(&compact.connection, None)
+            .expect("resolve snapshot before either owner is admitted");
+    let admitted = ObservationBatch::new_deterministic(
+        "fixture.d02",
+        None,
+        "cursor-d02",
+        vec![
+            StoredObservation {
+                event_id: "event-d02".to_owned(),
+                revision: 0,
+                identity: ObservationIdentity {
+                    scope: StoredScope::Session,
+                    session_id: Some("session-d02".to_owned()),
+                    worker_id: None,
+                    turn_id: None,
+                    operation_id: None,
+                },
+                observed_at_unix_ns: 42,
+                kind: ObservationKind::Activity {
+                    category: "synthetic".to_owned(),
+                },
+            },
+            StoredObservation {
+                event_id: "event-d02-sibling".to_owned(),
+                revision: 0,
+                identity: ObservationIdentity {
+                    scope: StoredScope::Session,
+                    session_id: Some("session-d02-sibling".to_owned()),
+                    worker_id: None,
+                    turn_id: None,
+                    operation_id: None,
+                },
+                observed_at_unix_ns: 43,
+                kind: ObservationKind::Activity {
+                    category: "synthetic".to_owned(),
+                },
+            },
+        ],
+    )
+    .expect("construct synthetic admitted owner history");
+    compact
+        .admit_batch(&admitted)
+        .expect("admit exact source/session owner");
+    let (owner_snapshot, _) = crate::v2_projections::resolve_snapshot(&compact.connection, None)
+        .expect("resolve snapshot after exact owner admission");
+    let record = EvidenceRecord::new(owner.clone(), 42, b"synthetic authorized evidence".to_vec());
+    let report = compact
+        .archive_evidence_records(
+            &scope,
+            &grant,
+            &[
+                record,
+                EvidenceRecord::new(
+                    sibling_owner.clone(),
+                    43,
+                    b"synthetic sibling evidence".to_vec(),
+                ),
+            ],
+            99,
+        )
+        .expect("archive evidence under current grant");
+    assert_eq!(report.archived_records, 2);
+    assert_eq!(report.stored_blocks, 2);
+
+    let blocks = compact
+        .read_evidence_blocks(
+            &scope,
+            &grant,
+            &owner,
+            &std::collections::BTreeSet::from(["session-d02".to_owned()]),
+            1,
+            Some(owner_snapshot),
+        )
+        .expect("read under the same current grant and a stable snapshot fence");
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(
+        blocks[0].records,
+        vec![b"synthetic authorized evidence".to_vec()]
+    );
+    let accounting = compact
+        .evidence_size_accounting(
+            &scope,
+            &grant,
+            &owner,
+            &std::collections::BTreeSet::from(["session-d02".to_owned()]),
+        )
+        .expect("report exact-owner evidence storage accounting");
+    assert_eq!(accounting.block_count, 1);
+    assert_eq!(accounting.record_count, 1);
+    assert_eq!(
+        accounting.actual_stored_bytes, blocks[0].stored_frame_bytes as u64,
+        "status uses actual SQLite BLOB length"
+    );
+    assert!(
+        matches!(
+            compact.read_evidence_blocks(
+                &scope,
+                &grant,
+                &sibling_owner,
+                &std::collections::BTreeSet::from(["session-d02".to_owned()]),
+                1,
+                None,
+            ),
+            Err(StoreError::Invalid(_))
+        ),
+        "an admitted sibling session remains outside the authorized query"
+    );
+    assert!(
+        matches!(
+            compact.read_evidence_blocks(
+                &scope,
+                &grant,
+                &owner,
+                &std::collections::BTreeSet::from(["session-d02".to_owned()]),
+                1,
+                Some(before_owner_snapshot),
+            ),
+            Err(StoreError::Invalid(_))
+        ),
+        "a valid older snapshot cannot authorize an owner admitted afterward"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let wal_path = PathBuf::from(format!("{}-wal", database.display()));
+        assert!(wal_path.exists(), "private evidence remains in the WAL");
+        fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o644))
+            .expect("make only the synthetic WAL permissive");
+        assert!(
+            compact
+                .read_evidence_blocks(
+                    &scope,
+                    &grant,
+                    &owner,
+                    &std::collections::BTreeSet::from(["session-d02".to_owned()]),
+                    1,
+                    None,
+                )
+                .is_err(),
+            "permissive WAL sidecar blocks private evidence reads"
+        );
+        fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o600))
+            .expect("restore the synthetic WAL's private mode");
+    }
+
+    let other_source = EvidenceOwner::new(
+        "fixture.other",
+        Some("session-d02".to_owned()),
+        owner.access_domain().to_owned(),
+    )
+    .expect("valid foreign synthetic owner");
+    assert!(matches!(
+        compact.archive_evidence_records(
+            &scope,
+            &grant,
+            &[EvidenceRecord::new(
+                other_source.clone(),
+                43,
+                b"denied".to_vec()
+            )],
+            100,
+        ),
+        Err(StoreError::Invalid(_))
+    ));
+    let unadmitted_session = EvidenceOwner::new(
+        "fixture.d02",
+        Some("never-admitted-session".to_owned()),
+        owner.access_domain().to_owned(),
+    )
+    .expect("valid but unadmitted synthetic owner");
+    assert!(matches!(
+        compact.archive_evidence_records(
+            &scope,
+            &grant,
+            &[EvidenceRecord::new(
+                unadmitted_session,
+                44,
+                b"denied".to_vec()
+            )],
+            101,
+        ),
+        Err(StoreError::Invalid(_))
+    ));
+
+    let wrong_scope =
+        crate::ContentGrantScope::new(scope.source_id().clone(), scope.kind(), [0x6b; 32]);
+    assert!(
+        compact
+            .read_evidence_blocks(
+                &wrong_scope,
+                &grant,
+                &owner,
+                &std::collections::BTreeSet::from(["session-d02".to_owned()]),
+                1,
+                None,
+            )
+            .is_err()
+    );
+
+    compact
+        .revoke_evidence_content(&scope)
+        .expect("revoke exact D02 grant");
+    assert!(
+        compact
+            .read_evidence_blocks(
+                &scope,
+                &grant,
+                &owner,
+                &std::collections::BTreeSet::from(["session-d02".to_owned()]),
+                1,
+                None,
+            )
+            .is_err()
+    );
+    let renewed_grant = compact
+        .grant_evidence_content(&scope)
+        .expect("regrant exact D02 scope");
+    assert!(
+        compact
+            .read_evidence_blocks(
+                &scope,
+                &grant,
+                &owner,
+                &std::collections::BTreeSet::from(["session-d02".to_owned()]),
+                1,
+                None,
+            )
+            .is_err()
+    );
+    assert!(
+        compact
+            .read_evidence_blocks(
+                &scope,
+                &renewed_grant,
+                &owner,
+                &std::collections::BTreeSet::from(["session-d02".to_owned()]),
+                1,
+                None,
+            )
+            .is_err(),
+        "a fresh grant binding does not silently rebind an old evidence block"
+    );
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn compact_v3_work_summary_query_requires_authorized_exact_snapshot() {
+    let root = temp_directory();
+    let database = root.join("compact-v3-work-summary.sqlite");
+    let compact = CompactStore::create_fresh_v3(&database).expect("create fresh compact v3");
+    let source = ExtensionId::parse("fixture.e05").expect("valid synthetic source");
+    let query = crate::WorkSummaryQuery {
+        source_id: source.clone(),
+        session_id: "session-e05".to_owned(),
+        worker_id: None,
+        turn_id: None,
+    };
+    let (snapshot, _) = crate::v2_projections::resolve_snapshot(&compact.connection, None)
+        .expect("resolve current synthetic snapshot");
+    let allowed_sources = std::collections::BTreeSet::from([source.clone()]);
+    let page = compact
+        .query_work_summaries(&query, &allowed_sources, snapshot)
+        .expect("query exact allowed source at pinned snapshot");
+    assert!(page.summaries.is_empty());
+    assert_eq!(page.snapshot, snapshot);
+
+    assert!(matches!(
+        compact.query_work_summaries(&query, &std::collections::BTreeSet::new(), snapshot),
+        Err(StoreError::Invalid(_))
+    ));
+
+    drop(compact);
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn compact_v3_work_summary_updates_validate_provenance_and_rollback_as_a_batch() {
+    use agenturm_kernel::work_summary::{
+        ActionResult, ActionSummary, CoverageState, EvidenceCoverage, FactRef, SourceSessionKey,
+        SourceSessionSummary, SummaryValue, WORK_SUMMARY_CONTRACT_VERSION, WorkActionKind,
+        WorkSummary, WorkSummaryScope,
+    };
+
+    let root = temp_directory();
+    let database = root.join("compact-v3-work-summary-write.sqlite");
+    let mut compact = CompactStore::create_fresh_v3(&database).expect("create fresh compact v3");
+    let source = ExtensionId::parse("fixture.e05").expect("valid synthetic source");
+    let session_id = "session-e05";
+    let batch = ObservationBatch::new_deterministic(
+        source.as_str(),
+        None,
+        "cursor-e05",
+        vec![StoredObservation {
+            event_id: "event-e05".to_owned(),
+            revision: 0,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some(session_id.to_owned()),
+                worker_id: None,
+                turn_id: None,
+                operation_id: None,
+            },
+            observed_at_unix_ns: 55,
+            kind: ObservationKind::Activity {
+                category: "synthetic".to_owned(),
+            },
+        }],
+    )
+    .expect("construct synthetic admitted fact");
+    compact.admit_batch(&batch).expect("admit synthetic fact");
+    let (snapshot, watermark) = crate::v2_projections::resolve_snapshot(&compact.connection, None)
+        .expect("resolve exact summary snapshot");
+    let fact = FactRef {
+        source_id: source.clone(),
+        session_id: Some(session_id.to_owned()),
+        worker_id: None,
+        turn_id: None,
+        operation_id: None,
+        event_id: "event-e05".to_owned(),
+        revision: 0,
+        observed_at_unix_ns: Some(55),
+        snapshot_id: Some(snapshot),
+    };
+    let summary = WorkSummary {
+        contract_version: WORK_SUMMARY_CONTRACT_VERSION,
+        scope: WorkSummaryScope {
+            source_session: SourceSessionKey {
+                source_id: source.clone(),
+                session_id: session_id.to_owned(),
+            },
+            turn_worker: None,
+            snapshot_id: Some(snapshot),
+        },
+        task: SummaryValue::Unknown,
+        source_session: SourceSessionSummary {
+            recorded_state: SummaryValue::Unknown,
+            relationship: SummaryValue::Unknown,
+            updated_at_unix_ns: None,
+        },
+        turn_worker: SummaryValue::Unknown,
+        latest_action: SummaryValue::Known(ActionSummary {
+            kind: WorkActionKind::Command,
+            result: ActionResult::Recorded,
+            label: "synthetic action".to_owned(),
+            fact: fact.clone(),
+        }),
+        pending_request: SummaryValue::Unknown,
+        reported_changes: SummaryValue::Unknown,
+        verification: SummaryValue::Unknown,
+        outcome: SummaryValue::Unknown,
+        usage: SummaryValue::Unknown,
+        evidence_refs: vec![fact],
+        evidence_coverage: EvidenceCoverage {
+            state: CoverageState::Complete,
+            page_truncated: false,
+            collection_truncated: false,
+            retained_observations: Some(1),
+            receipt_sequence: Some(u64::try_from(watermark).expect("nonnegative watermark")),
+            snapshot_id: Some(snapshot),
+            reasons: Vec::new(),
+        },
+    };
+    let mut invalid_summary = summary.clone();
+    if let SummaryValue::Known(action) = &mut invalid_summary.latest_action {
+        action.fact.revision = 1;
+    }
+    invalid_summary.evidence_refs[0].revision = 1;
+    let updates = [
+        crate::WorkSummaryUpdate::Upsert(summary.clone()),
+        crate::WorkSummaryUpdate::Upsert(invalid_summary),
+    ];
+    assert!(compact.apply_work_summary_updates(&updates).is_err());
+    let query = crate::WorkSummaryQuery {
+        source_id: source.clone(),
+        session_id: session_id.to_owned(),
+        worker_id: None,
+        turn_id: None,
+    };
+    let allowed_sources = std::collections::BTreeSet::from([source]);
+    let page = compact
+        .query_work_summaries(&query, &allowed_sources, snapshot)
+        .expect("query after rejected batch");
+    assert!(
+        page.summaries.is_empty(),
+        "the valid first update rolled back with the invalid second update"
+    );
+
+    compact
+        .apply_work_summary_updates(&[crate::WorkSummaryUpdate::Upsert(summary)])
+        .expect("store provenance-verified summary");
+    let page = compact
+        .query_work_summaries(&query, &allowed_sources, snapshot)
+        .expect("read exact pinned summary");
+    assert_eq!(page.summaries.len(), 1);
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn compact_v3_retired_correction_hides_older_retained_observation() {
+    let root = temp_directory();
+    let database = root.join("compact-v3-retired-correction.sqlite");
+    let mut compact = CompactStore::create_fresh_v3(&database).expect("create fresh compact v3");
+    let make_batch = |expected: Option<&str>, next: &str, revision: u32| {
+        ObservationBatch::new_deterministic(
+            "fixture.v3-correction",
+            expected.map(str::to_owned),
+            next,
+            vec![StoredObservation {
+                event_id: "corrected-event".to_owned(),
+                revision,
+                identity: ObservationIdentity {
+                    scope: StoredScope::Session,
+                    session_id: Some("session-v3-correction".to_owned()),
+                    worker_id: None,
+                    turn_id: None,
+                    operation_id: None,
+                },
+                observed_at_unix_ns: 1,
+                kind: ObservationKind::Activity {
+                    category: format!("revision-{revision}"),
+                },
+            }],
+        )
+        .expect("construct deterministic correction batch")
+    };
+
+    compact
+        .admit_batch(&make_batch(None, "cursor-v1", 0))
+        .expect("admit retained original revision");
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_retention_state SET cutoff_unix_ns = 2 WHERE singleton = 1",
+            [],
+        )
+        .expect("set synthetic cutoff to retire the correction");
+    compact
+        .admit_batch(&make_batch(Some("cursor-v1"), "cursor-v2", 1))
+        .expect("admit newer retired correction through D06");
+
+    let visible_old_revision: i64 = compact
+        .connection
+        .query_row(
+            "SELECT count(*)
+               FROM agenturm_observations AS observation
+              WHERE observation.event_id = 'corrected-event'
+                AND observation.revision = 0
+                AND NOT EXISTS (
+                    SELECT 1 FROM agenturm_retired_observations AS retired
+                     WHERE retired.source_id = 'fixture.v3-correction'
+                       AND retired.event_id = observation.event_id
+                       AND retired.revision > observation.revision
+                )",
+            [],
+            |row| row.get(0),
+        )
+        .expect("query the correction predicate used by compact readers");
+    assert_eq!(
+        visible_old_revision, 0,
+        "retired revision 1 suppresses retained revision 0"
+    );
+    let projected_revision: i64 = compact
+        .connection
+        .query_row(
+            "SELECT revision FROM agenturm_retired_observations
+              WHERE source_id = 'fixture.v3-correction'
+                AND event_id = 'corrected-event'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read SQL-visible latest-retired projection");
+    assert_eq!(projected_revision, 1);
+    compact
+        .check_integrity()
+        .expect("D06 replay integrity remains valid");
+
+    drop(compact);
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn compact_v3_admission_uses_replay_manifest_atomically_for_retired_rows() {
+    let root = temp_directory();
+    let database = root.join("compact-v3-replay.sqlite");
+    let mut compact = CompactStore::create_fresh_v3(&database).expect("create fresh compact v3");
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_retention_state SET cutoff_unix_ns = 2 WHERE singleton = 1",
+            [],
+        )
+        .expect("set synthetic cutoff to retire timestamp-one records");
+
+    let make_batch = |expected: Option<&str>, next: &str, revision: u32, kind: ObservationKind| {
+        ObservationBatch::new_deterministic(
+            "fixture.v3-replay",
+            expected.map(str::to_owned),
+            next,
+            vec![StoredObservation {
+                event_id: "retired-event".to_owned(),
+                revision,
+                identity: ObservationIdentity {
+                    scope: StoredScope::Session,
+                    session_id: Some("session-v3-replay".to_owned()),
+                    worker_id: None,
+                    turn_id: None,
+                    operation_id: None,
+                },
+                observed_at_unix_ns: 1,
+                kind,
+            }],
+        )
+        .expect("construct deterministic retired batch")
+    };
+
+    let retired = make_batch(
+        None,
+        "cursor-v1",
+        2,
+        ObservationKind::Activity {
+            category: "synthetic".to_owned(),
+        },
+    );
+    compact
+        .admit_batch(&retired)
+        .expect("admit retired revision through D06");
+    let manifest_count: i64 = compact
+        .connection
+        .query_row(
+            "SELECT retired_revision_count FROM agenturm_v3_replay_manifest
+          WHERE source_id = 'fixture.v3-replay'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read D06 manifest count");
+    assert_eq!(manifest_count, 1);
+    let legacy_retired_rows: i64 = compact
+        .connection
+        .query_row(
+            "SELECT count(*) FROM agenturm_retired_observations
+          WHERE source_id = 'fixture.v3-replay'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("verify v3 does not use legacy retired table");
+    assert_eq!(
+        legacy_retired_rows, 1,
+        "the SQL correction projection stores only the latest retired revision"
+    );
+
+    let replay = make_batch(
+        Some("cursor-v1"),
+        "cursor-v2",
+        2,
+        ObservationKind::Activity {
+            category: "synthetic".to_owned(),
+        },
+    );
+    compact
+        .admit_batch(&replay)
+        .expect("exact retired replay remains idempotent");
+    let manifest_after_replay: i64 = compact
+        .connection
+        .query_row(
+            "SELECT retired_revision_count FROM agenturm_v3_replay_manifest
+          WHERE source_id = 'fixture.v3-replay'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read manifest after replay");
+    assert_eq!(
+        manifest_after_replay, 1,
+        "exact replay does not increment count"
+    );
+
+    let older = make_batch(
+        Some("cursor-v2"),
+        "cursor-v3",
+        1,
+        ObservationKind::Activity {
+            category: "synthetic".to_owned(),
+        },
+    );
+    assert!(matches!(
+        compact.admit_batch(&older),
+        Err(StoreError::EventConflict { .. })
+    ));
+    compact
+        .check_integrity()
+        .expect("retired revision manifest remains logically valid");
+    compact
+        .connection
+        .execute(
+            "DELETE FROM agenturm_retired_observations
+              WHERE source_id = 'fixture.v3-replay'",
+            [],
+        )
+        .expect("simulate missing SQL correction projection");
+    assert!(
+        compact.check_integrity().is_err(),
+        "D06 integrity rejects a missing latest-revision projection"
+    );
+    compact
+        .connection
+        .execute(
+            "DELETE FROM agenturm_v3_replay_blocks WHERE source_id = 'fixture.v3-replay'",
+            [],
+        )
+        .expect("simulate unilateral whole-frame deletion");
+    assert!(
+        compact.check_integrity().is_err(),
+        "integrated D06 validator rejects a deleted whole replay frame"
+    );
+
+    drop(compact);
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn compact_v3_admission_batches_multiple_retired_events_into_replay_index() {
+    let root = temp_directory();
+    let database = root.join("compact-v3-replay-batch.sqlite");
+    let mut compact = CompactStore::create_fresh_v3(&database).expect("create fresh compact v3");
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_retention_state SET cutoff_unix_ns = 2 WHERE singleton = 1",
+            [],
+        )
+        .expect("retire timestamp-one observations");
+    let make_batch = |expected: Option<&str>, next: &str| {
+        ObservationBatch::new_deterministic(
+            "fixture.v3-replay-batch",
+            expected.map(str::to_owned),
+            next,
+            ["retired-batch-a", "retired-batch-b"]
+                .into_iter()
+                .map(|event_id| StoredObservation {
+                    event_id: event_id.to_owned(),
+                    revision: 0,
+                    identity: ObservationIdentity {
+                        scope: StoredScope::Session,
+                        session_id: Some("session-v3-replay-batch".to_owned()),
+                        worker_id: None,
+                        turn_id: None,
+                        operation_id: None,
+                    },
+                    observed_at_unix_ns: 1,
+                    kind: ObservationKind::Activity {
+                        category: format!("content-{event_id}"),
+                    },
+                })
+                .collect(),
+        )
+        .expect("construct two-event retired batch")
+    };
+
+    compact
+        .admit_batch(&make_batch(None, "cursor-batch-1"))
+        .expect("admit multiple retired events through the production batch path");
+    let manifest_count: i64 = compact
+        .connection
+        .query_row(
+            "SELECT retired_revision_count FROM agenturm_v3_replay_manifest
+             WHERE source_id = 'fixture.v3-replay-batch'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read batch manifest count");
+    assert_eq!(manifest_count, 2);
+    let transaction = compact
+        .connection
+        .unchecked_transaction()
+        .expect("begin exact batch digest lookup");
+    for event_id in ["retired-batch-a", "retired-batch-b"] {
+        assert!(
+            replay_index::prior_event_digest_in(
+                &transaction,
+                "fixture.v3-replay-batch",
+                event_id,
+                0,
+            )
+            .expect("read exact admitted event digest")
+            .is_some(),
+            "batch admission persists an exact digest for {event_id}"
+        );
+    }
+    transaction
+        .commit()
+        .expect("close exact batch digest lookup");
+
+    compact
+        .admit_batch(&make_batch(Some("cursor-batch-1"), "cursor-batch-2"))
+        .expect("admit exact batch replay");
+    let manifest_after_replay: i64 = compact
+        .connection
+        .query_row(
+            "SELECT retired_revision_count FROM agenturm_v3_replay_manifest
+             WHERE source_id = 'fixture.v3-replay-batch'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read manifest after exact batch replay");
+    assert_eq!(
+        manifest_after_replay, 2,
+        "replay does not increment the manifest"
+    );
+    compact
+        .check_integrity()
+        .expect("batched admission preserves replay and projection integrity");
+
+    drop(compact);
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn compact_v3_retired_projection_replacement_is_atomic_and_revision_exact() {
+    let root = temp_directory();
+    let database = root.join("compact-v3-replay-projection-correction.sqlite");
+    let mut compact = CompactStore::create_fresh_v3(&database).expect("create fresh compact v3");
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_retention_state SET cutoff_unix_ns = 2 WHERE singleton = 1",
+            [],
+        )
+        .expect("retire timestamp-one revisions");
+    let make_batch = |expected: Option<&str>, next: &str, revision: u32| {
+        ObservationBatch::new_deterministic(
+            "fixture.v3-projection-correction",
+            expected.map(str::to_owned),
+            next,
+            vec![StoredObservation {
+                event_id: "same-event".to_owned(),
+                revision,
+                identity: ObservationIdentity {
+                    scope: StoredScope::Session,
+                    session_id: Some("session-projection-correction".to_owned()),
+                    worker_id: None,
+                    turn_id: None,
+                    operation_id: None,
+                },
+                observed_at_unix_ns: 1,
+                kind: ObservationKind::Activity {
+                    category: format!("revision-{revision}"),
+                },
+            }],
+        )
+        .expect("construct exact retired revision")
+    };
+    compact
+        .admit_batch(&make_batch(None, "cursor-v1", 1))
+        .expect("admit initial retired revision");
+    let original_projection_digest: Vec<u8> = compact
+        .connection
+        .query_row(
+            "SELECT event_digest FROM agenturm_retired_observations
+              WHERE source_id = 'fixture.v3-projection-correction'
+                AND event_id = 'same-event'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read original projection digest");
+    compact
+        .connection
+        .execute_batch(
+            "CREATE TRIGGER fixture_abort_v3_projection_replacement
+             BEFORE UPDATE ON agenturm_source_state
+             WHEN NEW.source_id = 'fixture.v3-projection-correction'
+             BEGIN
+                 SELECT RAISE(ABORT, 'synthetic replacement failure');
+             END;",
+        )
+        .expect("install synthetic failure after replay/projection writes");
+    let correction = make_batch(Some("cursor-v1"), "cursor-v2", 2);
+    assert!(compact.admit_batch(&correction).is_err());
+    let projected_after_abort: i64 = compact
+        .connection
+        .query_row(
+            "SELECT revision FROM agenturm_retired_observations
+              WHERE source_id = 'fixture.v3-projection-correction'
+                AND event_id = 'same-event'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read projection after aborted correction");
+    let manifest_after_abort: i64 = compact
+        .connection
+        .query_row(
+            "SELECT retired_revision_count FROM agenturm_v3_replay_manifest
+              WHERE source_id = 'fixture.v3-projection-correction'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read replay manifest after aborted correction");
+    let digest_after_abort: Vec<u8> = compact
+        .connection
+        .query_row(
+            "SELECT event_digest FROM agenturm_retired_observations
+              WHERE source_id = 'fixture.v3-projection-correction'
+                AND event_id = 'same-event'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read projection digest after aborted correction");
+    assert_eq!(projected_after_abort, 1);
+    assert_eq!(manifest_after_abort, 1);
+    assert_eq!(
+        digest_after_abort, original_projection_digest,
+        "failed replacement restores the complete prior projection row"
+    );
+    compact
+        .connection
+        .execute_batch("DROP TRIGGER fixture_abort_v3_projection_replacement;")
+        .expect("remove only synthetic failure trigger");
+    compact
+        .check_integrity()
+        .expect("aborted replacement leaves replay and projection consistent");
+    compact
+        .admit_batch(&correction)
+        .expect("admit exact correction after rollback");
+    let revisions: i64 = compact
+        .connection
+        .query_row(
+            "SELECT retired_revision_count FROM agenturm_v3_replay_manifest
+              WHERE source_id = 'fixture.v3-projection-correction'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read exact retained replay revisions");
+    let projected_after_commit: i64 = compact
+        .connection
+        .query_row(
+            "SELECT revision FROM agenturm_retired_observations
+              WHERE source_id = 'fixture.v3-projection-correction'
+                AND event_id = 'same-event'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read latest committed projection");
+    assert_eq!(revisions, 2, "both exact revisions remain replayable");
+    assert_eq!(
+        projected_after_commit, 2,
+        "only newest revision is projected"
+    );
+    compact
+        .check_integrity()
+        .expect("replacement projection agrees with exact replay revisions");
+    drop(compact);
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn compact_v3_integrity_rejects_projection_digest_revision_and_extra_rows() {
+    let root = temp_directory();
+    let database = root.join("compact-v3-replay-projection-integrity.sqlite");
+    let mut compact = CompactStore::create_fresh_v3(&database).expect("create fresh compact v3");
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_retention_state SET cutoff_unix_ns = 2 WHERE singleton = 1",
+            [],
+        )
+        .expect("retire synthetic projection event");
+    let batch = ObservationBatch::new_deterministic(
+        "fixture.v3-projection-integrity",
+        None,
+        "cursor-v1",
+        vec![StoredObservation {
+            event_id: "integrity-event".to_owned(),
+            revision: 3,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some("session-projection-integrity".to_owned()),
+                worker_id: None,
+                turn_id: None,
+                operation_id: None,
+            },
+            observed_at_unix_ns: 1,
+            kind: ObservationKind::Activity {
+                category: "synthetic".to_owned(),
+            },
+        }],
+    )
+    .expect("construct retired event");
+    compact
+        .admit_batch(&batch)
+        .expect("admit retired event and projection");
+    let correct_digest: Vec<u8> = compact
+        .connection
+        .query_row(
+            "SELECT event_digest FROM agenturm_retired_observations
+              WHERE source_id = 'fixture.v3-projection-integrity'
+                AND event_id = 'integrity-event'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read original projection digest");
+    compact
+        .check_integrity()
+        .expect("untampered replay and projection fixture starts valid");
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_retired_observations SET event_digest = zeroblob(32)
+              WHERE source_id = 'fixture.v3-projection-integrity'",
+            [],
+        )
+        .expect("tamper projection digest");
+    assert!(
+        compact.check_integrity().is_err(),
+        "digest mismatch is rejected"
+    );
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_retired_observations SET event_digest = ?1
+              WHERE source_id = 'fixture.v3-projection-integrity'",
+            [correct_digest],
+        )
+        .expect("restore original projection digest");
+    compact
+        .check_integrity()
+        .expect("restored original digest returns fixture to valid state");
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_retired_observations SET revision = 2
+              WHERE source_id = 'fixture.v3-projection-integrity'",
+            [],
+        )
+        .expect("tamper projected latest revision");
+    assert!(
+        compact.check_integrity().is_err(),
+        "stale revision is rejected"
+    );
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_retired_observations SET revision = 3
+              WHERE source_id = 'fixture.v3-projection-integrity'",
+            [],
+        )
+        .expect("restore exact latest revision");
+    compact
+        .check_integrity()
+        .expect("restored latest revision returns fixture to valid state");
+    compact
+        .connection
+        .execute(
+            "INSERT INTO agenturm_retired_observations
+                (source_id, event_id, revision, event_digest)
+             VALUES ('fixture.v3-projection-integrity', 'ghost-event', 0, zeroblob(32))",
+            [],
+        )
+        .expect("install extra SQL projection row absent from replay index");
+    assert!(
+        compact.check_integrity().is_err(),
+        "extra projection row is rejected"
+    );
+    drop(compact);
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn compact_v3_retired_replay_projection_rolls_back_with_failed_admission() {
+    let root = temp_directory();
+    let database = root.join("compact-v3-replay-rollback.sqlite");
+    let mut compact = CompactStore::create_fresh_v3(&database).expect("create fresh compact v3");
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_retention_state SET cutoff_unix_ns = 2 WHERE singleton = 1",
+            [],
+        )
+        .expect("retire timestamp-one observations");
+    compact
+        .connection
+        .execute(
+            "INSERT INTO agenturm_source_state(source_id, cursor)
+             VALUES ('fixture.v3-rollback', 'cursor-before')",
+            [],
+        )
+        .expect("seed exact synthetic source cursor");
+    compact
+        .connection
+        .execute_batch(
+            "CREATE TRIGGER fixture_abort_v3_cursor_update
+             BEFORE UPDATE ON agenturm_source_state
+             BEGIN
+                 SELECT RAISE(ABORT, 'synthetic late admission failure');
+             END;",
+        )
+        .expect("install a late synthetic abort trigger");
+    let batch = ObservationBatch::new_deterministic(
+        "fixture.v3-rollback",
+        Some("cursor-before".to_owned()),
+        "cursor-after",
+        ["retired-event-a", "retired-event-b"]
+            .into_iter()
+            .map(|event_id| StoredObservation {
+                event_id: event_id.to_owned(),
+                revision: 1,
+                identity: ObservationIdentity {
+                    scope: StoredScope::Session,
+                    session_id: Some("session-rollback".to_owned()),
+                    worker_id: None,
+                    turn_id: None,
+                    operation_id: None,
+                },
+                observed_at_unix_ns: 1,
+                kind: ObservationKind::Activity {
+                    category: format!("synthetic-{event_id}"),
+                },
+            })
+            .collect(),
+    )
+    .expect("construct synthetic retired event");
+    assert!(compact.admit_batch(&batch).is_err());
+    for table in [
+        "agenturm_v3_replay_manifest",
+        "agenturm_v3_replay_blocks",
+        "agenturm_v3_replay_overflow",
+        "agenturm_retired_observations",
+        "agenturm_ingest_receipts",
+        "agenturm_history_batches",
+    ] {
+        let count: i64 = compact
+            .connection
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .expect("count rolled-back rows");
+        assert_eq!(count, 0, "{table} rolls back with failed admission");
+    }
+    let cursor: String = compact
+        .connection
+        .query_row(
+            "SELECT cursor FROM agenturm_source_state
+              WHERE source_id = 'fixture.v3-rollback'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read unchanged source cursor");
+    assert_eq!(cursor, "cursor-before");
+    drop(compact);
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
 }

@@ -67,14 +67,11 @@ const MAX_EVENT_ID_BYTES: usize = 256;
 /// Limits decompression, records per frame, and worst-case encoded frame size.
 pub const MAX_BLOCK_RECORDS: usize = 256;
 pub const MAX_FRAME_BYTES: usize = 128 * 1024;
-const MAX_BATCH_RECORDS: usize = 4096;
+const MAX_BATCH_RECORDS: usize = 2048;
 const FRAME_MAGIC: &[u8; 4] = b"ARIX";
 const FRAME_VERSION: u8 = 1;
 const FRAME_HEADER_BYTES: usize = 7;
 const MAX_ZSTD_WINDOW_LOG: u32 = 17;
-/// Capability name the orchestrator must expose only for compact format v3.
-pub(crate) const V3_CAPABILITY_NAME: &str = "ReplayIndex";
-
 const BLOCK_COLUMNS: &str = "CASE WHEN typeof(source_id) = 'text'
                                          AND length(CAST(source_id AS BLOB)) BETWEEN 1 AND 96
                                     THEN source_id ELSE '' END,
@@ -681,6 +678,8 @@ pub(crate) fn prior_event_digest_in(
 /// Identical `(source,event,revision,digest)` retries are no-ops; a changed
 /// full 32-byte digest returns `EventConflict`. Request receipts and history
 /// batch identity remain authoritative and are not modified here.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn record_retired_event_in(
     tx: &Transaction<'_>,
     source_id: &str,
@@ -693,24 +692,31 @@ pub(crate) fn record_retired_event_in(
         .map(|_| ())
 }
 
-/// Records a bounded prune/admission batch, packing new event identities into
-/// frames in one pass instead of repeatedly rewriting an expanding frame.
+/// Records retired observations in bounded batches.
 ///
-/// Existing keys are checked byte-for-byte before any update. When the index
-/// already contains data, this falls back to the exact single-record path so
-/// existing locators and correction history are preserved.
+/// New, single-revision event identities that append after a source's last
+/// block are packed together so admission rewrites the tail frame at most once
+/// per batch. Existing identities, corrections, overflow events, and
+/// non-tail insertions retain the exact single-record path.
 pub(crate) fn record_retired_events_in(
     tx: &Transaction<'_>,
     records: &[RetiredEvent],
 ) -> Result<(), ReplayIndexError> {
+    if records.is_empty() {
+        return Ok(());
+    }
     if records.len() > MAX_BATCH_RECORDS {
         return Err(ReplayIndexError::InvalidInput(
             "retired-event batch exceeds its bound",
         ));
     }
-    if records.is_empty() {
-        return Ok(());
-    }
+    record_retired_event_batch_in(tx, records)
+}
+
+fn record_retired_event_batch_in(
+    tx: &Transaction<'_>,
+    records: &[RetiredEvent],
+) -> Result<(), ReplayIndexError> {
     let index = ReplayIndex { connection: tx };
     let mut grouped = BTreeMap::<(String, String), BTreeMap<u32, [u8; 32]>>::new();
     for record in records {
@@ -727,48 +733,126 @@ pub(crate) fn record_retired_events_in(
         }
     }
 
-    let has_existing_rows: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agenturm_v3_replay_blocks LIMIT 1)
-             OR EXISTS(SELECT 1 FROM agenturm_v3_replay_overflow LIMIT 1)
-             OR EXISTS(SELECT 1 FROM agenturm_v3_replay_manifest LIMIT 1)",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_existing_rows {
-        for ((source_id, event_id), revisions) in grouped {
-            for (revision, event_digest) in revisions {
-                index.record(&source_id, &event_id, revision, event_digest)?;
-            }
+    let mut existing = Vec::new();
+    let mut append_candidates = BTreeMap::<String, Vec<EventGroup>>::new();
+    for ((source_id, event_id), revisions) in grouped {
+        let overflow_has_event = index.overflow_has_event(&source_id, &event_id)?;
+        let block = index.checked_next_block(&source_id, &event_id)?;
+        let block_group = block.as_ref().and_then(|(block, groups)| {
+            (block.first_event_id.as_str() <= event_id.as_str()
+                && event_id.as_str() <= block.last_event_id.as_str())
+            .then(|| find_group(groups, &event_id))
+            .flatten()
+        });
+        if overflow_has_event && block_group.is_some() {
+            return Err(ReplayIndexError::CorruptState(
+                "event revisions are split between replay storage tiers",
+            ));
         }
-        return Ok(());
+
+        if overflow_has_event || block_group.is_some() {
+            let mut needs_write = false;
+            for (revision, event_digest) in &revisions {
+                let stored = if overflow_has_event {
+                    index.overflow_digest(&source_id, &event_id, *revision)?
+                } else {
+                    block_group.and_then(|group| {
+                        group
+                            .revisions
+                            .iter()
+                            .find(|(stored_revision, _)| stored_revision == revision)
+                            .map(|(_, stored_digest)| *stored_digest)
+                    })
+                };
+                if let Some(stored) = stored {
+                    if stored != *event_digest {
+                        return Err(ReplayIndexError::EventConflict {
+                            event_id: event_id.clone(),
+                        });
+                    }
+                } else {
+                    needs_write = true;
+                }
+            }
+            if needs_write {
+                existing.extend(revisions.into_iter().map(|(revision, event_digest)| {
+                    RetiredEvent {
+                        source_id: source_id.clone(),
+                        event_id: event_id.clone(),
+                        revision,
+                        event_digest,
+                    }
+                }));
+            }
+            continue;
+        }
+
+        if revisions.len() == 1 {
+            append_candidates
+                .entry(source_id)
+                .or_default()
+                .push(EventGroup {
+                    event_id,
+                    revisions: revisions.into_iter().collect(),
+                });
+        } else {
+            existing.extend(
+                revisions
+                    .into_iter()
+                    .map(|(revision, event_digest)| RetiredEvent {
+                        source_id: source_id.clone(),
+                        event_id: event_id.clone(),
+                        revision,
+                        event_digest,
+                    }),
+            );
+        }
     }
 
-    let mut source_groups = BTreeMap::<String, Vec<EventGroup>>::new();
-    let mut source_counts = BTreeMap::<String, i64>::new();
-    for ((source_id, event_id), revisions) in grouped {
-        let revision_count = i64::try_from(revisions.len()).map_err(|_| {
+    // Keep correction and non-tail behavior on the established exact path.
+    // The append path below only sees new event IDs after this write completes.
+    for record in existing {
+        index.record(
+            &record.source_id,
+            &record.event_id,
+            record.revision,
+            record.event_digest,
+        )?;
+    }
+
+    for (source_id, groups) in append_candidates {
+        let last = index.last_block(&source_id)?;
+        if last.as_ref().is_some_and(|block| {
+            groups
+                .iter()
+                .any(|group| group.event_id <= block.last_event_id)
+        }) {
+            for group in groups {
+                for (revision, event_digest) in group.revisions {
+                    index.record(&source_id, &group.event_id, revision, event_digest)?;
+                }
+            }
+            continue;
+        }
+
+        let inserted_revisions = i64::try_from(groups.len()).map_err(|_| {
             ReplayIndexError::CorruptState("retired revision count is out of range")
         })?;
-        let source_count = source_counts.entry(source_id.clone()).or_default();
-        *source_count =
-            source_count
-                .checked_add(revision_count)
-                .ok_or(ReplayIndexError::CorruptState(
-                    "retired revision count overflowed",
-                ))?;
-        source_groups
-            .entry(source_id)
-            .or_default()
-            .push(EventGroup {
-                event_id,
-                revisions: revisions.into_iter().collect(),
-            });
-    }
-    for (source_id, groups) in source_groups {
+        let mut all_groups = if let Some(last) = last {
+            let groups = decode_block(&last)?;
+            index.delete_block(&last)?;
+            groups
+        } else {
+            Vec::new()
+        };
+        all_groups.extend(groups);
+        all_groups.sort_by(|left, right| left.event_id.cmp(&right.event_id));
+
         let mut block = Vec::new();
         let mut block_records = 0usize;
-        for group in groups {
-            if group.revisions.len() > MAX_BLOCK_RECORDS {
+        for group in all_groups {
+            let group_records = group.revisions.len();
+            if group_records > MAX_BLOCK_RECORDS {
                 if !block.is_empty() {
                     index.insert_block(&source_id, &block)?;
                     block.clear();
@@ -779,20 +863,22 @@ pub(crate) fn record_retired_events_in(
                 }
                 continue;
             }
-            if block_records + group.revisions.len() > MAX_BLOCK_RECORDS {
+            if block_records + group_records > MAX_BLOCK_RECORDS {
                 index.insert_block(&source_id, &block)?;
                 block.clear();
                 block_records = 0;
             }
-            block_records += group.revisions.len();
+            block_records += group_records;
             block.push(group);
         }
         if !block.is_empty() {
             index.insert_block(&source_id, &block)?;
         }
-    }
-    for (source_id, count) in source_counts {
-        index.increment_manifest(&source_id, count)?;
+        // The preflight above permits only a single revision per unseen event
+        // on this path, so every appended group contributes exactly one row.
+        if inserted_revisions > 0 {
+            index.increment_manifest(&source_id, inserted_revisions)?;
+        }
     }
     Ok(())
 }
@@ -960,6 +1046,50 @@ fn add_integrity_count(current: i64, increment: usize) -> Result<i64, ReplayInde
         .ok_or(ReplayIndexError::CorruptState(
             "replay revision count overflowed",
         ))
+}
+
+/// Counts unique event IDs without retaining a source's full inventory. Used
+/// by the v3 facade to validate its SQL-visible latest-revision projection.
+#[allow(dead_code)]
+pub(crate) fn unique_retired_event_count_in(
+    tx: &Transaction<'_>,
+    source_id: &str,
+) -> Result<i64, ReplayIndexError> {
+    let mut count = 0i64;
+    let mut statement = tx.prepare(&format!(
+        "SELECT {BLOCK_COLUMNS} FROM agenturm_v3_replay_blocks
+          WHERE source_id = ?1
+          ORDER BY last_event_id COLLATE BINARY"
+    ))?;
+    let mut rows = statement.query([source_id])?;
+    while let Some(row) = rows.next()? {
+        let block = stored_block_from_raw((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+        ))?;
+        count = add_integrity_count(count, decode_block(&block)?.len())?;
+    }
+
+    let mut previous_overflow_event: Option<String> = None;
+    let mut statement = tx.prepare(
+        "SELECT event_id FROM agenturm_v3_replay_overflow
+          WHERE source_id = ?1
+          ORDER BY event_id COLLATE BINARY, revision",
+    )?;
+    let mut rows = statement.query([source_id])?;
+    while let Some(row) = rows.next()? {
+        let event_id: String = row.get(0)?;
+        if previous_overflow_event.as_deref() != Some(event_id.as_str()) {
+            count = add_integrity_count(count, 1)?;
+        }
+        previous_overflow_event = Some(event_id);
+    }
+    Ok(count)
 }
 
 /// Returns the latest exact retired revision for correction-aware callers.

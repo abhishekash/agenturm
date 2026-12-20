@@ -60,6 +60,7 @@
 
 #![allow(dead_code)]
 
+use super::replay_index::{self, ReplayIndexError, RetiredEvent};
 use super::v2_identity::{self, IdentityError, SourceKey};
 use super::v2_kind::{self, KindCodeError};
 use super::v2_receipts::{
@@ -316,6 +317,13 @@ pub(crate) enum AdmissionError {
     Kind(KindCodeError),
     Sqlite(rusqlite::Error),
     Serialization(serde_json::Error),
+    ReplayIndex(ReplayIndexError),
+}
+
+#[derive(Clone, Copy)]
+struct CompactAdmissionFeatures {
+    telemetry_payload_table: bool,
+    replay_index: bool,
 }
 
 impl Display for AdmissionError {
@@ -346,6 +354,7 @@ impl Display for AdmissionError {
             Self::Kind(error) => Display::fmt(error, formatter),
             Self::Sqlite(error) => Display::fmt(error, formatter),
             Self::Serialization(error) => Display::fmt(error, formatter),
+            Self::ReplayIndex(error) => Display::fmt(error, formatter),
         }
     }
 }
@@ -357,6 +366,7 @@ impl std::error::Error for AdmissionError {
             Self::Kind(error) => Some(error),
             Self::Sqlite(error) => Some(error),
             Self::Serialization(error) => Some(error),
+            Self::ReplayIndex(error) => Some(error),
             _ => None,
         }
     }
@@ -392,6 +402,15 @@ impl From<ReceiptError> for AdmissionError {
             ReceiptError::InvalidTimestamp(_) => Self::Invalid("timestamp is invalid or negative"),
             ReceiptError::InvalidEventCount(_) => Self::Invalid("event count is invalid"),
             other => Self::Receipt(other),
+        }
+    }
+}
+
+impl From<ReplayIndexError> for AdmissionError {
+    fn from(error: ReplayIndexError) -> Self {
+        match error {
+            ReplayIndexError::EventConflict { event_id } => Self::EventConflict { event_id },
+            other => Self::ReplayIndex(other),
         }
     }
 }
@@ -952,11 +971,12 @@ pub(crate) fn resolve_compact_snapshot(
 }
 
 fn prior_event_digest(
-    connection: &Connection,
+    connection: &Transaction<'_>,
     source_key: Option<SourceKey>,
     source_id: &str,
     event_id: &str,
     revision: u32,
+    use_replay_index: bool,
 ) -> Result<Option<Sha256Digest>, AdmissionError> {
     if let Some(source_key) = source_key {
         let compact: Option<Sha256Digest> = connection
@@ -979,6 +999,11 @@ fn prior_event_digest(
             |row| row.get(0),
         )
         .optional()?;
+    if retired.is_none() && use_replay_index {
+        return replay_index::prior_event_digest_in(connection, source_id, event_id, revision)
+            .map(|digest| digest.map(Sha256Digest::from_array))
+            .map_err(AdmissionError::from);
+    }
     Ok(retired)
 }
 
@@ -1544,7 +1569,10 @@ fn admit_compact_batch_in_with_order_and_format(
         false,
         false,
         write_order,
-        has_telemetry_payload_table,
+        CompactAdmissionFeatures {
+            telemetry_payload_table: has_telemetry_payload_table,
+            replay_index: false,
+        },
     )?
     .into_admission()
 }
@@ -1556,7 +1584,7 @@ fn admit_compact_batch_in_with_policy(
     telemetry_admission: bool,
     push_export: bool,
     write_order: ObservationWriteOrder,
-    has_telemetry_payload_table: bool,
+    features: CompactAdmissionFeatures,
 ) -> Result<CompactCommitOutcome, AdmissionError> {
     let validated = ObservationBatch::new_deterministic(
         batch.source_id.clone(),
@@ -1581,7 +1609,7 @@ fn admit_compact_batch_in_with_policy(
     let existing_source_key =
         v2_identity::lookup_source(transaction, &batch.source_id).map_err(map_identity)?;
     let retention = read_retention_state(transaction)?;
-    if has_telemetry_payload_table {
+    if features.telemetry_payload_table {
         purge_expired_compact_telemetry_text(transaction, retention.cutoff_unix_ns)?;
     }
     if let Some(existing) = v2_receipts::receipt_for_request(transaction, &batch.request_id)? {
@@ -1626,12 +1654,25 @@ fn admit_compact_batch_in_with_policy(
         }
         let timestamp = i64::try_from(observation.observed_at_unix_ns)
             .map_err(|_| AdmissionError::Invalid("timestamp exceeds SQLite INTEGER"))?;
+        if features.replay_index
+            && replay_index::has_newer_retired_revision_in(
+                transaction,
+                &batch.source_id,
+                &observation.event_id,
+                observation.revision,
+            )?
+        {
+            return Err(AdmissionError::EventConflict {
+                event_id: observation.event_id.clone(),
+            });
+        }
         let duplicate = match prior_event_digest(
             transaction,
             existing_source_key,
             &batch.source_id,
             &observation.event_id,
             observation.revision,
+            features.replay_index,
         )? {
             Some(prior) => {
                 if prior == event_digest {
@@ -1763,6 +1804,7 @@ fn admit_compact_batch_in_with_policy(
     let mut inserted = 0usize;
     let mut deltas = BTreeMap::<String, SessionDelta>::new();
     let mut request_events = Vec::new();
+    let mut retired_events = Vec::new();
     for prepared_index in prepared_order {
         let prepared_observation = &prepared[prepared_index];
         if prepared_observation.duplicate {
@@ -1788,13 +1830,29 @@ fn admit_compact_batch_in_with_policy(
             )?;
         }
         if !prepared_observation.retained {
-            v2_receipts::record_retired_observation(
-                transaction,
-                &batch.source_id,
-                &observation.event_id,
-                observation.revision,
-                prepared_observation.event_digest,
-            )?;
+            if features.replay_index {
+                retired_events.push(RetiredEvent {
+                    source_id: batch.source_id.clone(),
+                    event_id: observation.event_id.clone(),
+                    revision: observation.revision,
+                    event_digest: *prepared_observation.event_digest.as_bytes(),
+                });
+                project_latest_retired_revision(
+                    transaction,
+                    &batch.source_id,
+                    &observation.event_id,
+                    observation.revision,
+                    *prepared_observation.event_digest.as_bytes(),
+                )?;
+            } else {
+                v2_receipts::record_retired_observation(
+                    transaction,
+                    &batch.source_id,
+                    &observation.event_id,
+                    observation.revision,
+                    prepared_observation.event_digest,
+                )?;
+            }
             continue;
         }
         if source_key.is_none() {
@@ -1854,6 +1912,10 @@ fn admit_compact_batch_in_with_policy(
             delta.timestamp = delta.timestamp.max(prepared_observation.timestamp);
         }
         inserted += 1;
+    }
+
+    if features.replay_index && !retired_events.is_empty() {
+        replay_index::record_retired_events_in(transaction, &retired_events)?;
     }
 
     if batch.observations.iter().any(needs_content_proof) {
@@ -2002,6 +2064,58 @@ pub(crate) mod test_faults {
     }
 }
 
+/// Keeps the legacy SQL-visible correction watermark at one latest retired
+/// revision per source/event. D06 remains authoritative for exact replay of all
+/// revisions; this bounded projection lets existing correction-aware readers
+/// suppress older retained observations without decoding replay frames in
+/// every query.
+fn project_latest_retired_revision(
+    transaction: &Transaction<'_>,
+    source_id: &str,
+    event_id: &str,
+    revision: u32,
+    digest: [u8; 32],
+) -> Result<(), AdmissionError> {
+    let revision_sql = i64::from(revision);
+    let current: Option<(i64, Vec<u8>)> = transaction
+        .query_row(
+            "SELECT revision, event_digest
+               FROM agenturm_retired_observations
+              WHERE source_id = ?1 AND event_id = ?2
+              ORDER BY revision DESC
+              LIMIT 1",
+            params![source_id, event_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((current_revision, current_digest)) = current {
+        if revision_sql < current_revision {
+            return Ok(());
+        }
+        if revision_sql == current_revision {
+            if current_digest.as_slice() != digest {
+                return Err(AdmissionError::CorruptState(
+                    "retired revision projection disagrees with replay index",
+                ));
+            }
+            return Ok(());
+        }
+        transaction.execute(
+            "DELETE FROM agenturm_retired_observations
+              WHERE source_id = ?1 AND event_id = ?2 AND revision < ?3",
+            params![source_id, event_id, revision_sql],
+        )?;
+    }
+    transaction.execute(
+        "INSERT INTO agenturm_retired_observations
+             (source_id, event_id, revision, event_digest)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(source_id, event_id, revision) DO NOTHING",
+        params![source_id, event_id, revision_sql, digest.as_slice()],
+    )?;
+    Ok(())
+}
+
 /// Atomically admits one compact batch in an Immediate writer transaction.
 ///
 /// Under unit-test builds compact-specific barriers bracket the commit, and
@@ -2020,6 +2134,7 @@ pub(crate) fn admit_compact_batch_for_format(
     connection: &mut Connection,
     batch: &ObservationBatch,
     has_telemetry_payload_table: bool,
+    use_replay_index: bool,
 ) -> Result<AdmissionOutcome, AdmissionError> {
     admit_compact_collection_with_format(
         connection,
@@ -2027,7 +2142,10 @@ pub(crate) fn admit_compact_batch_for_format(
         None,
         false,
         ObservationWriteOrder::Batch,
-        has_telemetry_payload_table,
+        CompactAdmissionFeatures {
+            telemetry_payload_table: has_telemetry_payload_table,
+            replay_index: use_replay_index,
+        },
     )
     .and_then(CompactCommitOutcome::into_admission)
 }
@@ -2065,12 +2183,34 @@ pub(crate) fn admit_compact_collection_batch(
     telemetry: Option<CompactTelemetryAdmission<'_>>,
     push_export: bool,
 ) -> Result<crate::CommitOutcome, AdmissionError> {
-    admit_compact_collection_with_order(
+    admit_compact_collection_batch_for_format(
+        connection,
+        batch,
+        telemetry,
+        push_export,
+        true,
+        false,
+    )
+}
+
+pub(crate) fn admit_compact_collection_batch_for_format(
+    connection: &mut Connection,
+    batch: &ObservationBatch,
+    telemetry: Option<CompactTelemetryAdmission<'_>>,
+    push_export: bool,
+    has_telemetry_payload_table: bool,
+    use_replay_index: bool,
+) -> Result<crate::CommitOutcome, AdmissionError> {
+    admit_compact_collection_with_format(
         connection,
         batch,
         telemetry,
         push_export,
         ObservationWriteOrder::Batch,
+        CompactAdmissionFeatures {
+            telemetry_payload_table: has_telemetry_payload_table,
+            replay_index: use_replay_index,
+        },
     )
     .map(CompactCommitOutcome::into_commit)
 }
@@ -2088,7 +2228,10 @@ fn admit_compact_collection_with_order(
         telemetry,
         push_export,
         write_order,
-        true,
+        CompactAdmissionFeatures {
+            telemetry_payload_table: true,
+            replay_index: false,
+        },
     )
 }
 
@@ -2098,7 +2241,7 @@ fn admit_compact_collection_with_format(
     telemetry: Option<CompactTelemetryAdmission<'_>>,
     push_export: bool,
     write_order: ObservationWriteOrder,
-    has_telemetry_payload_table: bool,
+    features: CompactAdmissionFeatures,
 ) -> Result<CompactCommitOutcome, AdmissionError> {
     // Validate and encode private text before opening the writer transaction.
     // Its rows are still inserted only after the receipt/history allocation
@@ -2112,7 +2255,7 @@ fn admit_compact_collection_with_format(
         telemetry.is_some(),
         push_export,
         write_order,
-        has_telemetry_payload_table,
+        features,
     )?;
     #[cfg(test)]
     {

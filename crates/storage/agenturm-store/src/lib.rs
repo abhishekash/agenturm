@@ -21,10 +21,12 @@ mod content_grant;
 mod eval_detail;
 mod eval_inventory;
 mod eval_outcome;
+mod evidence_blocks;
 pub mod evidence_codec;
 mod history_projection;
 mod history_read;
 mod host_inventory;
+mod host_rollup;
 mod linked_trace;
 mod maintenance;
 pub mod metric_history;
@@ -34,17 +36,20 @@ mod native_codex_metadata;
 pub mod native_outbox;
 pub mod physical_compaction;
 mod private_text;
+mod replay_index;
 mod request_index;
 pub mod request_index_page;
 pub mod request_projection;
 mod retention;
 mod review_ledger;
+mod rollup_bucket;
 mod session_catalog;
 pub mod storage_profile;
 pub mod storage_status;
 mod telemetry_log_text;
 mod telemetry_payload;
 pub mod usage_history;
+mod usage_rollup;
 pub(crate) mod v2_admission;
 pub(crate) mod v2_attention;
 mod v2_candidate;
@@ -60,6 +65,8 @@ pub mod v2_migration;
 pub(crate) mod v2_projections;
 pub mod v2_receipts;
 pub(crate) mod v2_roster;
+mod v3_integrity;
+mod work_summary;
 mod workspace_ledger;
 
 pub use automatic_retention::{
@@ -81,6 +88,10 @@ pub use eval_inventory::{
 pub use eval_outcome::{
     EvalImportReport, EvalOutcome, EvalPage, EvalQuery, EvalScore, MAX_EVAL_OUTCOMES,
     RetainedEvalOutcome, SelectedEvalPage, SelectedEvalQuery, deserialize_eval_batch,
+};
+pub use evidence_blocks::{
+    EvidenceArchiveReport, EvidenceBlockError, EvidenceOwner, EvidenceRecord,
+    EvidenceSizeAccounting, OversizedEvidenceRecord, StoredEvidenceBlock,
 };
 use linked_trace::TraceLink;
 pub use linked_trace::{
@@ -115,6 +126,9 @@ pub use telemetry_payload::{
     TelemetryPayload, TelemetryPayloadRecord, TelemetryPayloadSelection,
 };
 pub use v2_candidate::{CompactCapability, CompactStore};
+pub use v2_projections::ProjectionContentGrant as CompactContentGrant;
+#[cfg(test)]
+pub(crate) use work_summary::{WorkSummaryPage, WorkSummaryQuery, WorkSummaryUpdate};
 pub use workspace_ledger::{
     ApprovedTaskDraft, ApprovedTaskSource, DesktopAttentionRequest, LegacyActivityId,
     LegacyDesktopAttentionRequest, LegacyTaskOccurrence, LegacyTaskOccurrenceAuthority,

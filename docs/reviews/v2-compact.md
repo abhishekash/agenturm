@@ -9,10 +9,13 @@ matching C07/C08 reads, and a separate opt-in usage diagnostic with 19,924
 exact standard reports. The normal Standard C09 query remains partial at
 16,384 reports; the opt-in result does not change the default reader. These
 results are diagnostic evidence, not a technical qualification of an
-integrated production store; C10 is not technically qualified. The explicit
-fresh-store production activation is tracked separately;
-it has not yet been activated. The evidence gate below remains available for
-later full qualification.
+integrated production store; C10 is not technically qualified. An explicit
+production-code `CompactStore` API for fresh compact stores is available, and
+C25 adds compact telemetry/push-export admission. This is a library opt-in
+only: legacy `Store` open paths, application startup and collectors remain on
+legacy storage. C10's iterative disposition accepts allocated-file savings
+only; raw-byte savings remain unproven. The evidence gate below remains
+available for later full qualification.
 
 ## What the gate accepts
 
@@ -79,19 +82,21 @@ independently scanned artifact files.
 
 ## Current blockers
 
-Schema 36 is reserved by `crates/storage/agenturm-store/src/v2_migration.rs`,
-but the C01 schema-36 candidate still has the baseline-wide shape. The
-orchestrator must make schema creation and validation use the compact dictionary
-and index composition, then wire the schema-35 migration into that shape.
+The explicit fresh compact-library API and compact schema composition are not
+dispatched by legacy `Store` open paths. No automatic migration or startup /
+collector switch is enabled; older histories remain on the legacy path.
 
-The compact admission code is not dispatched by `Store::open`,
-`Store::open_collector`, or `Store::open_read_only`. Integration must route
-standard and push-export admission; C08/C09 reads; retention, grants and
-payload handling; and receipt reference/digest helpers through compatible
-compact paths. In particular, C03 receipt helpers currently expect wide
+Compact standard and push-export admission is available through the explicit
+`CompactStore` API, including C25's telemetry path, but it does not dispatch
+from `Store::open`, `Store::open_collector`, or `Store::open_read_only`.
+The C08/C09 APIs are exposed through `CompactStore`; production `Store`
+dispatch and end-to-end C10 integration/qualification remain incomplete.
+Remaining qualification work includes compact retention, grants, payload
+handling, and receipt reference/digest helpers. C03 receipt helpers expect wide
 observation columns; use the compact observation reference/digest path instead.
 Preserve writer leases and private-storage checks, bounded/resumable migration,
-atomic admission, and recovery behavior. Do not dual-write.
+atomic admission, and recovery behavior. No compact-aware backup/restore API is
+available yet; D07 owns that work. Do not dual-write.
 
 The prior A03 trace-overflow mismatch is now covered by
 `v2_a03_compact_trace_overflow_matches_v1_partial_coverage` in

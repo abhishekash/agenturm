@@ -8,10 +8,13 @@
 //! and returns a handle only after every schema/version contract validates;
 //! later opens are explicit and validate the exact compact format without
 //! initializing or migrating the file.
-//! The public compact surface is limited to C05 batch admission, C07 paged
+//! The public compact surface includes C05 batch admission, C07 paged
 //! observation reads, C08 session/roster reads, C09 usage reads, C10 telemetry
-//! and push-export admission, and source/history identity inspection. It is not
-//! a full replacement for `Store`.
+//! and push-export admission, source/history identity inspection, plus a fresh-
+//! only v3 D02 evidence-block facade. E05 summary hooks remain test-only, and
+//! D03 exact locator resolution plus complete admission-derived E05/E06
+//! lifecycle integration are not implied. It is not a full replacement for
+//! `Store`.
 //!
 //! The compact file uses SQLite `user_version` 36 and a distinct format marker.
 //! It does not relabel or convert a schema-35 database, switch the legacy
@@ -22,22 +25,33 @@
 
 #![allow(dead_code)]
 
+use crate::content_grant::ContentGrantScope;
+use crate::evidence_blocks;
+use crate::evidence_blocks::{
+    EvidenceArchiveReport, EvidenceBlockError, EvidenceOwner, EvidenceRecord, StoredEvidenceBlock,
+};
+use crate::host_rollup;
+use crate::replay_index;
+use crate::usage_rollup;
 use crate::v2_admission::{self, AdmissionError};
 use crate::v2_history;
 use crate::v2_indexes;
 use crate::v2_projections;
 use crate::v2_receipts::AdmissionOutcome;
 use crate::v2_roster;
+use crate::v3_integrity;
+use crate::work_summary;
 use crate::{
     CommitOutcome, ObservationBatch, Result, SessionPage, SessionQuery, StoreError,
     TelemetryBinding, TelemetryLogTextBinding, TelemetryPayloadRecord,
 };
+use agenturm_kernel::ReadSnapshot;
 use agenturm_kernel::retained_history::{UsageHistoryPage, UsageHistoryQuery};
 use agenturm_kernel::{ExtensionId, ObservationPage, ObservationQuery};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::fmt::{self, Display, Formatter};
 use std::fs::{self, File, OpenOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use agenturm_storage_lease::WriterLease;
@@ -77,6 +91,11 @@ pub enum CompactCapability {
     TelemetryAdmission,
     TelemetryPayloads,
     PushExport,
+    EvidenceBlocks,
+    ReplayIndex,
+    WorkSummaries,
+    UsageRollups,
+    HostRollups,
     ContentGrants,
     Attention,
     Maintenance,
@@ -101,6 +120,11 @@ impl CompactCapability {
             Self::TelemetryAdmission => "telemetry admission",
             Self::TelemetryPayloads => "telemetry payload bindings",
             Self::PushExport => "push export admission",
+            Self::EvidenceBlocks => "evidence blocks",
+            Self::ReplayIndex => "replay index",
+            Self::WorkSummaries => "work summaries",
+            Self::UsageRollups => "usage rollups",
+            Self::HostRollups => "host rollups",
             Self::ContentGrants => "content grants",
             Self::Attention => "attention and request resolution",
             Self::Maintenance => "maintenance operations",
@@ -136,6 +160,20 @@ const V2_COMPACT_CAPABILITIES: &[CompactCapability] = &[
     CompactCapability::TelemetryAdmission,
     CompactCapability::PushExport,
 ];
+
+const V3_COMPACT_CAPABILITIES: &[CompactCapability] = &[
+    CompactCapability::BatchAdmission,
+    CompactCapability::ObservationHistory,
+    CompactCapability::TurnHistory,
+    CompactCapability::WorkerHistory,
+    CompactCapability::SessionRoster,
+    CompactCapability::UsageProjection,
+    CompactCapability::TelemetryAdmission,
+    CompactCapability::PushExport,
+    CompactCapability::EvidenceBlocks,
+];
+
+const FORMAT_V3: i64 = 3;
 
 const FORMAT_KEY: &str = "storage_format";
 const VERSION_KEY: &str = "storage_format_version";
@@ -211,7 +249,21 @@ impl CompactStore {
     /// Existing files, including schema-35 Agenturm stores, are never opened
     /// for writing or converted by this operation.
     pub fn create_fresh(path: impl AsRef<Path>) -> Result<Self> {
-        Self::create_new_disk_inner(path.as_ref(), None, None).map_err(map_candidate_error)
+        Self::create_new_disk_inner(
+            path.as_ref(),
+            None,
+            None,
+            COMPACT_SCHEMA36_CONTRACT.format_contract_version,
+        )
+        .map_err(map_candidate_error)
+    }
+
+    /// Creates a new schema-36 compact file with the exact fresh-only format-v3
+    /// inventory. This does not change `create_fresh`'s existing format-v2
+    /// behavior or participate in legacy `Store::open`.
+    pub fn create_fresh_v3(path: impl AsRef<Path>) -> Result<Self> {
+        Self::create_new_disk_inner(path.as_ref(), None, None, FORMAT_V3)
+            .map_err(map_candidate_error)
     }
 
     /// Opens an existing compact schema-36 database after read-only preflight
@@ -233,10 +285,12 @@ impl CompactStore {
     /// Returns the capabilities admitted by this file's exact compact format
     /// version.
     pub fn available_capabilities(&self) -> &'static [CompactCapability] {
-        if self.format_contract_version == COMPACT_SCHEMA36_CONTRACT.format_contract_version {
-            V2_COMPACT_CAPABILITIES
-        } else {
-            V1_COMPACT_CAPABILITIES
+        match self.format_contract_version {
+            FORMAT_V3 => V3_COMPACT_CAPABILITIES,
+            version if version == COMPACT_SCHEMA36_CONTRACT.format_contract_version => {
+                V2_COMPACT_CAPABILITIES
+            }
+            _ => V1_COMPACT_CAPABILITIES,
         }
     }
 
@@ -248,6 +302,234 @@ impl CompactStore {
         } else {
             Err(StoreError::UnsupportedCompactCapability(capability.label()))
         }
+    }
+
+    /// Creates or renews the exact source-content grant used by the D02
+    /// evidence-block facade. The grant remains bound to its fingerprint and
+    /// is not a general Store grant token.
+    pub fn grant_evidence_content(
+        &mut self,
+        scope: &ContentGrantScope,
+    ) -> Result<crate::CompactContentGrant> {
+        self.require_capability(CompactCapability::EvidenceBlocks)?;
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        self.verify_private_telemetry_storage()?;
+        v2_projections::grant_content(&self.connection, scope)
+    }
+
+    /// Revokes the grant for exactly this source-content scope. Other
+    /// providers, content kinds, and source fingerprints are unaffected.
+    pub fn revoke_evidence_content(&mut self, scope: &ContentGrantScope) -> Result<bool> {
+        self.require_capability(CompactCapability::EvidenceBlocks)?;
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        self.verify_private_telemetry_storage()?;
+        v2_projections::revoke_bound_content(&self.connection, scope)
+    }
+
+    /// Archives bounded evidence records after checking the exact current
+    /// grant in the same writer transaction as the D02 insert. Every record
+    /// must match the granted source and grant-derived access domain.
+    pub fn archive_evidence_records(
+        &mut self,
+        scope: &ContentGrantScope,
+        grant: &crate::CompactContentGrant,
+        records: &[EvidenceRecord],
+        archived_at_unix_ns: u64,
+    ) -> Result<EvidenceArchiveReport> {
+        self.require_capability(CompactCapability::EvidenceBlocks)?;
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        self.verify_private_telemetry_storage()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        v2_projections::verify_content_grant(&transaction, scope, grant)?;
+        let (_, watermark) = v2_projections::resolve_snapshot(&transaction, None)?;
+        let watermark = u64::try_from(watermark)
+            .map_err(|_| StoreError::Invalid("evidence snapshot watermark is out of range"))?;
+        for record in records {
+            validate_evidence_owner_for_grant(scope, grant, &record.owner)?;
+            validate_evidence_owner_in_history(&transaction, &record.owner, watermark)?;
+        }
+        let report = evidence_blocks::archive_evidence_records_in(
+            &transaction,
+            records,
+            archived_at_unix_ns,
+        )
+        .map_err(map_evidence_error)?;
+        transaction.commit()?;
+        Ok(report)
+    }
+
+    /// Reads exact-owner evidence only after validating the current grant,
+    /// requested snapshot, and caller-authorized session set in one stable read
+    /// transaction. The set must come from the host's authorized query, not
+    /// adapter input. D02 blocks do not carry a history watermark, so this is a
+    /// disclosure fence rather than an as-of-snapshot archive query.
+    pub fn read_evidence_blocks(
+        &self,
+        scope: &ContentGrantScope,
+        grant: &crate::CompactContentGrant,
+        owner: &EvidenceOwner,
+        authorized_sessions: &std::collections::BTreeSet<String>,
+        limit: usize,
+        snapshot: Option<ReadSnapshot>,
+    ) -> Result<Vec<StoredEvidenceBlock>> {
+        self.require_capability(CompactCapability::EvidenceBlocks)?;
+        self.verify_private_telemetry_storage()?;
+        validate_evidence_owner_for_grant(scope, grant, owner)?;
+
+        // Serialize disclosure against revocation/rebinding on SQLite's
+        // writer lock. A deferred read could keep seeing its old WAL snapshot
+        // while a revocation committed on another connection.
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(StoreError::Sqlite)?;
+        let (resolved_snapshot, _) = v2_projections::resolve_snapshot(&transaction, snapshot)?;
+        v2_projections::verify_content_grant(&transaction, scope, grant)?;
+        if owner
+            .session_id()
+            .is_some_and(|session_id| !authorized_sessions.contains(session_id))
+        {
+            return Err(StoreError::Invalid(
+                "evidence owner session is outside the authorized query",
+            ));
+        }
+        validate_evidence_owner_in_history(&transaction, owner, resolved_snapshot.watermark())?;
+        let blocks = evidence_blocks::read_evidence_blocks_in(&transaction, owner, limit)
+            .map_err(map_evidence_error)?;
+        // Keep the grant check immediately adjacent to the disclosure boundary.
+        v2_projections::verify_content_grant(&transaction, scope, grant)?;
+        transaction.commit()?;
+        Ok(blocks)
+    }
+
+    /// Reports bounded accounting for one exact authorized evidence owner.
+    /// Stored-byte totals come from SQLite's BLOB lengths without reading
+    /// private payloads into memory.
+    pub fn evidence_size_accounting(
+        &self,
+        scope: &ContentGrantScope,
+        grant: &crate::CompactContentGrant,
+        owner: &EvidenceOwner,
+        authorized_sessions: &std::collections::BTreeSet<String>,
+    ) -> Result<crate::EvidenceSizeAccounting> {
+        self.require_capability(CompactCapability::EvidenceBlocks)?;
+        self.verify_private_telemetry_storage()?;
+        validate_evidence_owner_for_grant(scope, grant, owner)?;
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(StoreError::Sqlite)?;
+        v2_projections::verify_content_grant(&transaction, scope, grant)?;
+        if owner
+            .session_id()
+            .is_some_and(|session_id| !authorized_sessions.contains(session_id))
+        {
+            return Err(StoreError::Invalid(
+                "evidence owner session is outside the authorized query",
+            ));
+        }
+        let (snapshot, _) = v2_projections::resolve_snapshot(&transaction, None)?;
+        validate_evidence_owner_in_history(&transaction, owner, snapshot.watermark())?;
+        let accounting = evidence_blocks::evidence_size_accounting(&transaction, owner)
+            .map_err(map_evidence_error)?;
+        v2_projections::verify_content_grant(&transaction, scope, grant)?;
+        transaction.commit()?;
+        Ok(accounting)
+    }
+
+    /// Atomically applies a batch of trusted, typed work-summary updates.
+    /// Every cited fact is checked against admitted source/session/event
+    /// identity and history at the update's pinned snapshot before storage.
+    #[cfg(test)]
+    pub fn apply_work_summary_updates(
+        &mut self,
+        updates: &[crate::WorkSummaryUpdate],
+    ) -> Result<()> {
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        self.verify_private_telemetry_storage()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for update in updates {
+            if let crate::WorkSummaryUpdate::Upsert(summary) = update {
+                let Some(snapshot) = summary.scope.snapshot_id else {
+                    return Err(StoreError::Invalid(
+                        "compact work summaries require a pinned snapshot",
+                    ));
+                };
+                let (_, watermark) =
+                    v2_projections::resolve_snapshot(&transaction, Some(snapshot))?;
+                work_summary::validate_summary_fact_refs_in(&transaction, summary, watermark)
+                    .map_err(map_work_summary_error)?;
+            }
+            work_summary::apply_summary_update_in(&transaction, update)
+                .map_err(map_work_summary_error)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Reads only the exact pinned work-summary scope after checking the
+    /// caller's source allowlist and resolving the snapshot inside one stable
+    /// read transaction. No current/newer summary substitutes for a miss.
+    #[cfg(test)]
+    pub fn query_work_summaries(
+        &self,
+        query: &crate::WorkSummaryQuery,
+        allowed_sources: &std::collections::BTreeSet<ExtensionId>,
+        snapshot: ReadSnapshot,
+    ) -> Result<crate::WorkSummaryPage> {
+        if !allowed_sources.contains(&query.source_id) {
+            return Err(StoreError::Invalid(
+                "work-summary source is outside the authorized query",
+            ));
+        }
+        self.verify_private_telemetry_storage()?;
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .map_err(StoreError::Sqlite)?;
+        let (snapshot, _) = v2_projections::resolve_snapshot(&transaction, Some(snapshot))?;
+        let page = work_summary::query_work_summaries_in(&transaction, query, snapshot)
+            .map_err(map_work_summary_error)?;
+        transaction.commit()?;
+        Ok(page)
+    }
+
+    /// Validates the exact compact schema and SQLite structure. Format v3 also
+    /// scans D06 replay frames and their SQL-visible latest-revision projection
+    /// in a stable read transaction. This is not a whole-store logical check:
+    /// D02 blocks and E05/E06 payloads are not covered. Ordinary open and replay
+    /// lookups do not run the source-wide scan.
+    pub fn check_integrity(&self) -> Result<()> {
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .map_err(StoreError::Sqlite)?;
+        // Start the read transaction before shape validation so the inventory,
+        // structural check and logical replay scan share one SQLite snapshot.
+        self.validate_shape().map_err(map_candidate_error)?;
+        let structural = {
+            let mut statement = transaction.prepare("PRAGMA integrity_check")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if structural.as_slice() != ["ok"] {
+            return Err(StoreError::CompactStore(format!(
+                "SQLite integrity check failed: {}",
+                structural.join("; ")
+            )));
+        }
+        if self.format_contract_version == FORMAT_V3 {
+            v3_integrity::validate_replay_index_in(&transaction)
+                .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Reads the newest bounded durable observation page in chronological
@@ -270,7 +552,13 @@ impl CompactStore {
         let connection = Connection::open_in_memory()
             .map_err(|error| initialization_error("open synthetic database", error))?;
 
-        Self::initialize_connection(connection, fail_after, false, None)
+        Self::initialize_connection(
+            connection,
+            fail_after,
+            false,
+            None,
+            COMPACT_SCHEMA36_CONTRACT.format_contract_version,
+        )
     }
 
     /// Opens only a newly reserved file. The disk qualification runner passes a
@@ -278,7 +566,12 @@ impl CompactStore {
     /// file, symlink, database, or operator archive is refused by `create_new`.
     #[cfg(test)]
     pub(crate) fn create_new_disk(path: &Path) -> std::result::Result<Self, CandidateError> {
-        Self::create_new_disk_inner(path, None, None)
+        Self::create_new_disk_inner(
+            path,
+            None,
+            None,
+            COMPACT_SCHEMA36_CONTRACT.format_contract_version,
+        )
     }
 
     /// Creates a fresh candidate with a diagnostic page size before WAL or
@@ -289,7 +582,12 @@ impl CompactStore {
         path: &Path,
         page_size: u32,
     ) -> std::result::Result<Self, CandidateError> {
-        Self::create_new_disk_inner(path, Some(page_size), None)
+        Self::create_new_disk_inner(
+            path,
+            Some(page_size),
+            None,
+            COMPACT_SCHEMA36_CONTRACT.format_contract_version,
+        )
     }
 
     #[cfg(test)]
@@ -297,17 +595,23 @@ impl CompactStore {
         path: &Path,
         stage: InitializationStage,
     ) -> std::result::Result<Self, CandidateError> {
-        Self::create_new_disk_inner(path, None, Some(stage))
+        Self::create_new_disk_inner(
+            path,
+            None,
+            Some(stage),
+            COMPACT_SCHEMA36_CONTRACT.format_contract_version,
+        )
     }
 
     fn create_new_disk_inner(
         path: &Path,
         page_size: Option<u32>,
         fail_after: Option<InitializationStage>,
+        format_contract_version: i64,
     ) -> std::result::Result<Self, CandidateError> {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (path, page_size, fail_after);
+            let _ = (path, page_size, fail_after, format_contract_version);
             return Err(CandidateError::Initialization {
                 stage: "compact writer lease",
                 detail: "disk compact stores require the supported Linux/macOS writer lease"
@@ -355,7 +659,13 @@ impl CompactStore {
                     &reservation,
                     writer_lease.as_ref().expect("new candidate lease"),
                 )?;
-                Self::initialize_connection(connection, fail_after, true, page_size)
+                Self::initialize_connection(
+                    connection,
+                    fail_after,
+                    true,
+                    page_size,
+                    format_contract_version,
+                )
             });
             match initialized {
                 Ok(mut candidate) => {
@@ -451,6 +761,7 @@ impl CompactStore {
         fail_after: Option<InitializationStage>,
         disk_backed: bool,
         page_size: Option<u32>,
+        format_contract_version: i64,
     ) -> std::result::Result<Self, CandidateError> {
         if let Some(page_size) = page_size {
             connection
@@ -493,6 +804,13 @@ impl CompactStore {
 
         v2_projections::install_projection_schema(&connection)
             .map_err(|error| initialization_error("C09 auxiliary schema", error))?;
+        if format_contract_version == FORMAT_V3 {
+            for fragment in format_v3_schema_fragments() {
+                connection
+                    .execute_batch(fragment)
+                    .map_err(|error| initialization_error("compact format-v3 schema", error))?;
+            }
+        }
         crate::initialize_history_identity(&connection)
             .map_err(|error| initialization_error("history identity", error))?;
         fail_after_if_requested(fail_after, InitializationStage::C09AuxiliarySchema)?;
@@ -509,12 +827,7 @@ impl CompactStore {
         transaction
             .execute(
                 "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)",
-                params![
-                    VERSION_KEY,
-                    COMPACT_SCHEMA36_CONTRACT
-                        .format_contract_version
-                        .to_string()
-                ],
+                params![VERSION_KEY, format_contract_version.to_string()],
             )
             .map_err(|error| initialization_error("compact format version marker", error))?;
         transaction
@@ -534,7 +847,7 @@ impl CompactStore {
         validate_candidate_shape(&connection)?;
         Ok(Self {
             connection,
-            format_contract_version: COMPACT_SCHEMA36_CONTRACT.format_contract_version,
+            format_contract_version,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             writer_lease: None,
         })
@@ -546,7 +859,8 @@ impl CompactStore {
         v2_admission::admit_compact_batch_for_format(
             &mut self.connection,
             batch,
-            self.format_contract_version == COMPACT_SCHEMA36_CONTRACT.format_contract_version,
+            self.format_contract_version >= COMPACT_SCHEMA36_CONTRACT.format_contract_version,
+            self.format_contract_version == FORMAT_V3,
         )
         .map_err(map_admission_error)
     }
@@ -562,13 +876,15 @@ impl CompactStore {
     ) -> Result<CommitOutcome> {
         self.require_capability(CompactCapability::TelemetryAdmission)?;
         self.verify_private_telemetry_storage()?;
-        v2_admission::admit_compact_collection_batch(
+        v2_admission::admit_compact_collection_batch_for_format(
             &mut self.connection,
             batch,
             Some(v2_admission::CompactTelemetryAdmission::Spans(
                 binding, payloads,
             )),
             false,
+            true,
+            self.format_contract_version == FORMAT_V3,
         )
         .map_err(map_admission_error)
     }
@@ -583,13 +899,15 @@ impl CompactStore {
     ) -> Result<CommitOutcome> {
         self.require_capability(CompactCapability::TelemetryAdmission)?;
         self.verify_private_telemetry_storage()?;
-        v2_admission::admit_compact_collection_batch(
+        v2_admission::admit_compact_collection_batch_for_format(
             &mut self.connection,
             batch,
             Some(v2_admission::CompactTelemetryAdmission::Logs(
                 binding, records,
             )),
             false,
+            true,
+            self.format_contract_version == FORMAT_V3,
         )
         .map_err(map_admission_error)
     }
@@ -599,8 +917,15 @@ impl CompactStore {
     pub fn commit_push_export(&mut self, batch: &ObservationBatch) -> Result<CommitOutcome> {
         self.require_capability(CompactCapability::PushExport)?;
         self.verify_write_admission().map_err(map_candidate_error)?;
-        v2_admission::admit_compact_collection_batch(&mut self.connection, batch, None, true)
-            .map_err(map_admission_error)
+        v2_admission::admit_compact_collection_batch_for_format(
+            &mut self.connection,
+            batch,
+            None,
+            true,
+            true,
+            self.format_contract_version == FORMAT_V3,
+        )
+        .map_err(map_admission_error)
     }
 
     /// Replaces the default session index with the C10-only hybrid diagnostic.
@@ -780,6 +1105,21 @@ impl CompactStore {
                 || database.uid() != lock.uid()
             {
                 return Err(StoreError::Invalid(REQUIRED));
+            }
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar_path = lease.database_path().as_os_str().to_os_string();
+                sidecar_path.push(suffix);
+                let sidecar_path = PathBuf::from(sidecar_path);
+                match fs::symlink_metadata(&sidecar_path) {
+                    Ok(sidecar)
+                        if sidecar.is_file()
+                            && sidecar.mode() & 0o7777 == 0o600
+                            && sidecar.nlink() == 1
+                            && sidecar.uid() == database.uid() => {}
+                    Ok(_) => return Err(StoreError::Invalid(REQUIRED)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(StoreError::WriterLease(error)),
+                }
             }
             lease.verify_admission().map_err(StoreError::WriterLease)?;
             Ok(())
@@ -1062,6 +1402,100 @@ fn map_admission_error(error: AdmissionError) -> StoreError {
     }
 }
 
+fn validate_evidence_owner_for_grant(
+    scope: &ContentGrantScope,
+    grant: &crate::CompactContentGrant,
+    owner: &EvidenceOwner,
+) -> Result<()> {
+    if grant.scope() != scope || owner.source_id() != scope.source_id().as_str() {
+        return Err(StoreError::Invalid(
+            "evidence owner does not match the authorized source",
+        ));
+    }
+
+    let mut expected_domain = String::with_capacity(64);
+    for byte in grant.binding_fingerprint() {
+        use std::fmt::Write as _;
+        write!(&mut expected_domain, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    if owner.access_domain() != expected_domain {
+        return Err(StoreError::Invalid(
+            "evidence owner does not match the current grant binding",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_evidence_owner_in_history(
+    transaction: &rusqlite::Transaction<'_>,
+    owner: &EvidenceOwner,
+    watermark: u64,
+) -> Result<()> {
+    let source_key: Option<i64> = transaction
+        .query_row(
+            "SELECT source_key FROM agenturm_v2_source_keys WHERE source_id = ?1",
+            [owner.source_id().as_bytes()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(source_key) = source_key else {
+        return Err(StoreError::Invalid(
+            "evidence owner source is not present in admitted history",
+        ));
+    };
+    let watermark = i64::try_from(watermark)
+        .map_err(|_| StoreError::Invalid("evidence snapshot watermark is out of range"))?;
+    let has_admitted_scope: bool = match owner.session_id() {
+        Some(session_id) => {
+            let session_key: Option<i64> = transaction
+                .query_row(
+                    "SELECT session_key FROM agenturm_v2_session_keys
+                      WHERE source_key = ?1 AND session_id = ?2",
+                    params![source_key, session_id.as_bytes()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(session_key) = session_key {
+                transaction.query_row(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM agenturm_observations
+                          WHERE source_key = ?1 AND session_key = ?2
+                            AND scope = 'session' AND history_sequence <= ?3
+                     )",
+                    params![source_key, session_key, watermark],
+                    |row| row.get(0),
+                )?
+            } else {
+                false
+            }
+        }
+        None => transaction.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM agenturm_observations
+                  WHERE source_key = ?1 AND session_key IS NULL
+                    AND scope = 'source' AND history_sequence <= ?2
+             )",
+            params![source_key, watermark],
+            |row| row.get(0),
+        )?,
+    };
+    if !has_admitted_scope {
+        return Err(StoreError::Invalid(
+            "evidence owner session is outside admitted history at this snapshot",
+        ));
+    }
+    Ok(())
+}
+
+fn map_evidence_error(error: EvidenceBlockError) -> StoreError {
+    StoreError::CompactStore(error.to_string())
+}
+
+#[cfg(test)]
+fn map_work_summary_error(error: work_summary::WorkSummaryError) -> StoreError {
+    StoreError::CompactStore(error.to_string())
+}
+
 /// Installs a test-only hybrid session index and transactionally classifies
 /// already-admitted dense `(session, timestamp)` groups.
 ///
@@ -1300,6 +1734,16 @@ fn expected_schema_object_inventory() -> std::result::Result<SchemaObjectInvento
     expected_schema_object_inventory_for_format(COMPACT_SCHEMA36_CONTRACT.format_contract_version)
 }
 
+fn format_v3_schema_fragments() -> [&'static str; 5] {
+    [
+        evidence_blocks::SCHEMA_FRAGMENT,
+        replay_index::SCHEMA_FRAGMENT,
+        work_summary::SCHEMA_FRAGMENT,
+        usage_rollup::USAGE_ROLLUP_SCHEMA_FRAGMENT,
+        host_rollup::HOST_ROLLUP_SCHEMA_FRAGMENT,
+    ]
+}
+
 fn expected_schema_object_inventory_for_format(
     format_contract_version: i64,
 ) -> std::result::Result<SchemaObjectInventory, CandidateError> {
@@ -1318,6 +1762,12 @@ fn expected_schema_object_inventory_for_format(
         expected
             .execute_batch("DROP TABLE agenturm_telemetry_payloads;")
             .map_err(|_| CandidateError::SchemaMismatch("cannot build compact schema reference"))?;
+    } else if format_contract_version == FORMAT_V3 {
+        for fragment in format_v3_schema_fragments() {
+            expected.execute_batch(fragment).map_err(|_| {
+                CandidateError::SchemaMismatch("cannot build compact schema reference")
+            })?;
+        }
     }
     schema_object_inventory(&expected)
 }
@@ -1348,10 +1798,10 @@ fn validate_auxiliary_schema(connection: &Connection) -> std::result::Result<(),
     Ok(())
 }
 
-/// Validates the explicit schema-36 compact marker and the exact object
-/// inventory for format v1 or v2. Format v1 retains the C24 shape without C10
-/// telemetry payloads; format v2 adds that table. Neither version migrates or
-/// relabels a schema-35 source or C01's schema-36 wide clone.
+/// Validates the explicit schema-36 compact marker and one exact object
+/// inventory. Format v1 retains the C24 shape; v2 adds telemetry admission;
+/// v3 adds the D/E schema fragments to the exact v2 shape. No version migrates
+/// or relabels a schema-35 source or C01's schema-36 wide clone.
 fn validate_candidate_shape(connection: &Connection) -> std::result::Result<i64, CandidateError> {
     let user_version = connection
         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
@@ -1383,6 +1833,7 @@ fn validate_candidate_shape(connection: &Connection) -> std::result::Result<i64,
         || ![
             COMPACT_SCHEMA36_V1_CONTRACT.format_contract_version,
             COMPACT_SCHEMA36_CONTRACT.format_contract_version,
+            FORMAT_V3,
         ]
         .contains(&format_contract_version)
         || target_schema_version != Some(COMPACT_SCHEMA36_CONTRACT.target_schema_version)
@@ -1392,13 +1843,17 @@ fn validate_candidate_shape(connection: &Connection) -> std::result::Result<i64,
         ));
     }
     let has_telemetry_payload_table =
-        format_contract_version == COMPACT_SCHEMA36_CONTRACT.format_contract_version;
+        format_contract_version >= COMPACT_SCHEMA36_CONTRACT.format_contract_version;
 
     v2_admission::validate_schema_for_format(connection, has_telemetry_payload_table)
         .map_err(|_| CandidateError::SchemaMismatch("C05 compact schema is invalid"))?;
     v2_indexes::validate_indexes(connection)
         .map_err(|_| CandidateError::SchemaMismatch("C06 compact indexes are invalid"))?;
     validate_auxiliary_schema(connection)?;
+    if format_contract_version == FORMAT_V3 {
+        replay_index::validate_schema(connection)
+            .map_err(|_| CandidateError::SchemaMismatch("D06 replay schema is invalid"))?;
+    }
     if schema_object_inventory(connection)?
         != expected_schema_object_inventory_for_format(format_contract_version)?
     {

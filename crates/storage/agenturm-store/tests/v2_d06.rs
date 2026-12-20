@@ -8,10 +8,9 @@
 mod replay_index;
 
 use replay_index::{
-    ReplayIndexError, RetiredEvent, SCHEMA_FRAGMENT, V3_CAPABILITY_NAME,
-    has_newer_retired_revision_in, latest_retired_revision_in, prior_event_digest_in,
-    record_retired_event_in, record_retired_events_in, validate_schema,
-    validate_source_integrity_in,
+    ReplayIndexError, RetiredEvent, SCHEMA_FRAGMENT, has_newer_retired_revision_in,
+    latest_retired_revision_in, prior_event_digest_in, record_retired_event_in,
+    record_retired_events_in, validate_schema, validate_source_integrity_in,
 };
 use rusqlite::{Connection, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -138,7 +137,6 @@ fn assert_receipt_unchanged(connection: &Connection, request_id: &str, expected:
 
 #[test]
 fn v2_d06_exact_old_identical_replay_is_zero_write_and_receipts_remain_authoritative() {
-    assert_eq!(V3_CAPABILITY_NAME, "ReplayIndex");
     let mut connection = database();
     create_receipt_fixture(&connection);
     let request_digest = digest("request-batch");
@@ -676,6 +674,132 @@ fn v2_d06_batch_append_uses_exact_existing_overflow_rows() {
 }
 
 #[test]
+fn v2_d06_batch_tail_append_preflights_conflicts_and_counts_only_new_revisions() {
+    let mut connection = database();
+    let first_digest = digest("batch-first");
+    let second_digest = digest("batch-second");
+    write_retired(&mut connection, SOURCE, "event-a", 0, first_digest)
+        .expect("seed existing tail event");
+
+    let records = [
+        RetiredEvent {
+            source_id: SOURCE.to_owned(),
+            event_id: "event-a".to_owned(),
+            revision: 0,
+            event_digest: first_digest,
+        },
+        RetiredEvent {
+            source_id: SOURCE.to_owned(),
+            event_id: "event-b".to_owned(),
+            revision: 0,
+            event_digest: second_digest,
+        },
+        RetiredEvent {
+            source_id: SOURCE.to_owned(),
+            event_id: "event-c".to_owned(),
+            revision: 0,
+            event_digest: digest("batch-third"),
+        },
+    ];
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin tail batch");
+    record_retired_events_in(&transaction, &records).expect("append exact batch");
+    assert_eq!(
+        prior_event_digest_in(&transaction, SOURCE, "event-b", 0).expect("read appended event"),
+        Some(second_digest)
+    );
+    let manifest_count: i64 = transaction
+        .query_row(
+            "SELECT retired_revision_count FROM agenturm_v3_replay_manifest
+             WHERE source_id = ?1",
+            [SOURCE],
+            |row| row.get(0),
+        )
+        .expect("read exact manifest count");
+    assert_eq!(
+        manifest_count, 3,
+        "identical replay must not increment count"
+    );
+
+    let conflicting = [
+        RetiredEvent {
+            source_id: SOURCE.to_owned(),
+            event_id: "event-0".to_owned(),
+            revision: 0,
+            event_digest: digest("valid-earlier-sorted-candidate"),
+        },
+        RetiredEvent {
+            source_id: SOURCE.to_owned(),
+            event_id: "event-b".to_owned(),
+            revision: 0,
+            event_digest: digest("changed-batch-second"),
+        },
+        RetiredEvent {
+            source_id: SOURCE.to_owned(),
+            event_id: "event-z".to_owned(),
+            revision: 0,
+            event_digest: digest("must-not-be-written"),
+        },
+    ];
+    assert!(matches!(
+        record_retired_events_in(&transaction, &conflicting),
+        Err(ReplayIndexError::EventConflict { .. })
+    ));
+    assert_eq!(
+        prior_event_digest_in(&transaction, SOURCE, "event-0", 0)
+            .expect("check conflict preflight did not append"),
+        None
+    );
+    let unchanged_manifest_count: i64 = transaction
+        .query_row(
+            "SELECT retired_revision_count FROM agenturm_v3_replay_manifest
+             WHERE source_id = ?1",
+            [SOURCE],
+            |row| row.get(0),
+        )
+        .expect("re-read exact manifest count");
+    assert_eq!(unchanged_manifest_count, manifest_count);
+    transaction.commit().expect("commit verified tail batch");
+}
+
+#[test]
+fn v2_d06_oversized_batch_is_rejected_before_any_write() {
+    let mut connection = database();
+    let records = (0..=2048)
+        .map(|index| RetiredEvent {
+            source_id: SOURCE.to_owned(),
+            event_id: format!("event-batch-{index:04}"),
+            revision: 0,
+            event_digest: digest(&format!("batch-{index}")),
+        })
+        .collect::<Vec<_>>();
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin oversized batch");
+    assert!(matches!(
+        record_retired_events_in(&transaction, &records),
+        Err(ReplayIndexError::InvalidInput(
+            "retired-event batch exceeds its bound"
+        ))
+    ));
+    assert_eq!(
+        prior_event_digest_in(&transaction, SOURCE, &records[0].event_id, 0)
+            .expect("check oversized batch write"),
+        None
+    );
+    let manifest_count: i64 = transaction
+        .query_row(
+            "SELECT count(*) FROM agenturm_v3_replay_manifest WHERE source_id = ?1",
+            [SOURCE],
+            |row| row.get(0),
+        )
+        .expect("check oversized batch manifest");
+    assert_eq!(manifest_count, 0);
+    transaction.commit().expect("commit oversized no-op check");
+}
+
+#[test]
 fn v2_d06_integrity_tampered_compressed_frame_fails_closed() {
     let mut connection = database();
     write_retired(
@@ -981,65 +1105,102 @@ fn v2_d06_integrity_manifest_detects_missing_and_mismatched_counts() {
 
 #[test]
 fn v2_d06_growth_reports_exact_retired_and_mandatory_receipt_bytes() {
-    const ROWS: usize = 1024;
+    const EVENTS_PER_DAY: usize = 256;
+    const HORIZONS_DAYS: [usize; 4] = [1, 7, 30, 90];
     let mut measurements = Vec::new();
     for (profile, source, long_events, long_requests) in [
         ("short", "s".to_owned(), false, false),
         ("long", "s".repeat(96), true, true),
     ] {
         let legacy = growth_database(false);
-        let compact = growth_database(true);
-        seed_growth_rows(&legacy, &source, long_events, long_requests, ROWS, false);
-        seed_growth_rows(&compact, &source, long_events, long_requests, ROWS, true);
+        let mut compact = growth_database(true);
+        for day in 1..=HORIZONS_DAYS[HORIZONS_DAYS.len() - 1] {
+            let first_event = (day - 1) * EVENTS_PER_DAY;
+            seed_growth_rows(
+                &legacy,
+                &source,
+                long_events,
+                long_requests,
+                first_event,
+                EVENTS_PER_DAY,
+                false,
+            );
+            seed_growth_rows(
+                &compact,
+                &source,
+                long_events,
+                long_requests,
+                first_event,
+                EVENTS_PER_DAY,
+                true,
+            );
 
-        let legacy_retired = dbstat_bytes(
-            &legacy,
-            &[
-                "agenturm_retired_observations",
-                "sqlite_autoindex_agenturm_retired_observations_1",
-            ],
-        );
-        let compact_retired = dbstat_bytes(
-            &compact,
-            &[
-                "agenturm_v3_replay_blocks",
-                "agenturm_v3_replay_overflow",
-                "agenturm_v3_replay_manifest",
-            ],
-        );
-        let receipt_names = [
-            "agenturm_ingest_receipts",
-            "sqlite_autoindex_agenturm_ingest_receipts_1",
-            "agenturm_history_batches",
-            "sqlite_autoindex_agenturm_history_batches_1",
-        ];
-        let legacy_receipt_history = dbstat_bytes(&legacy, &receipt_names);
-        let compact_receipt_history = dbstat_bytes(&compact, &receipt_names);
-        assert_eq!(
-            legacy_receipt_history, compact_receipt_history,
-            "D06 must not rewrite or compact authoritative receipts/history identities"
-        );
-        assert!(
-            compact_retired < legacy_retired,
-            "{profile} replay metadata did not shrink: legacy={legacy_retired}, compact={compact_retired}"
-        );
-        measurements.push((
-            profile,
-            legacy_retired,
-            compact_retired,
-            compact_receipt_history,
-        ));
+            if !HORIZONS_DAYS.contains(&day) {
+                continue;
+            }
+
+            let events = day * EVENTS_PER_DAY;
+            let legacy_retired = dbstat_bytes(
+                &legacy,
+                &[
+                    "agenturm_retired_observations",
+                    "sqlite_autoindex_agenturm_retired_observations_1",
+                ],
+            );
+            let compact_replay = dbstat_bytes(
+                &compact,
+                &[
+                    "agenturm_v3_replay_blocks",
+                    "agenturm_v3_replay_overflow",
+                    "agenturm_v3_replay_manifest",
+                ],
+            );
+            let receipt_names = [
+                "agenturm_ingest_receipts",
+                "sqlite_autoindex_agenturm_ingest_receipts_1",
+                "agenturm_history_batches",
+                "sqlite_autoindex_agenturm_history_batches_1",
+            ];
+            let legacy_receipt_history = dbstat_bytes(&legacy, &receipt_names);
+            let compact_receipt_history = dbstat_bytes(&compact, &receipt_names);
+            assert_eq!(
+                legacy_receipt_history, compact_receipt_history,
+                "D06 must not rewrite or compact authoritative receipts/history identities"
+            );
+            if day == HORIZONS_DAYS[HORIZONS_DAYS.len() - 1] {
+                assert!(
+                    compact_replay < legacy_retired,
+                    "{profile} replay metadata did not shrink: legacy={legacy_retired}, compact={compact_replay}"
+                );
+            }
+            measurements.push((
+                profile,
+                day,
+                events,
+                legacy_retired,
+                compact_replay,
+                compact_receipt_history,
+            ));
+        }
+        let transaction = compact
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .expect("begin final growth integrity check");
+        validate_source_integrity_in(&transaction, &source)
+            .expect("bounded batch append preserves complete replay coverage");
+        transaction
+            .commit()
+            .expect("close final growth integrity check");
     }
 
-    for (profile, legacy, compact, mandatory) in measurements {
+    for (profile, days, events, legacy, replay, mandatory) in measurements {
         eprintln!(
-            "v2_d06_growth profile={profile} retired_legacy_bytes={legacy} \
-             retired_index_bytes={compact} retired_legacy_bytes_per_event={:.2} \
-             retired_index_bytes_per_event={:.2} mandatory_receipt_history_bytes={mandatory} \
-             mandatory_bytes_per_request={:.2}",
-            legacy as f64 / ROWS as f64,
-            compact as f64 / ROWS as f64,
-            mandatory as f64 / ROWS as f64,
+            "v2_d06_growth profile={profile} days={days} events={events} \
+             retired_legacy_bytes={legacy} replay_allocation_bytes={replay} \
+             retired_legacy_bytes_per_event={:.2} replay_bytes_per_event={:.2} \
+             mandatory_receipt_history_bytes={mandatory} mandatory_bytes_per_request={:.2}",
+            legacy as f64 / events as f64,
+            replay as f64 / events as f64,
+            mandatory as f64 / events as f64,
         );
     }
 }
@@ -1089,6 +1250,7 @@ fn seed_growth_rows(
     source: &str,
     long_events: bool,
     long_requests: bool,
+    first_event: usize,
     rows: usize,
     use_replay_index: bool,
 ) {
@@ -1122,7 +1284,7 @@ fn seed_growth_rows(
         )
     };
     let mut retired_records = Vec::new();
-    for index in 0..rows {
+    for index in first_event..first_event + rows {
         let event_id = if long_events {
             format!("event/{:04}/{}/{index:04}", index / 16, "x".repeat(200))
         } else {
