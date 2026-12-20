@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>D08 archive footprint and integrity gate</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f7fb;
+      --surface: #fff;
+      --text: #172033;
+      --muted: #526078;
+      --border: #d7deea;
+      --accent: #2056a8;
+      --warn-bg: #fff1d6;
+      --warn-text: #673d00;
+      --code-bg: #edf1f7;
+      font: 16px/1.65 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+        sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #10141d;
+        --surface: #191f2b;
+        --text: #e8edf6;
+        --muted: #b0bbcd;
+        --border: #354052;
+        --accent: #8db9ff;
+        --warn-bg: #3a2a12;
+        --warn-text: #ffe0a6;
+        --code-bg: #242d3b;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: clamp(1rem, 4vw, 3rem);
+      background: var(--bg);
+      color: var(--text);
+    }
+    main {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: clamp(1.25rem, 4vw, 3rem);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 1rem;
+      box-shadow: 0 1rem 3rem rgb(20 35 60 / 8%);
+    }
+    h1, h2 { line-height: 1.2; }
+    h1 { font-size: clamp(1.8rem, 5vw, 2.6rem); }
+    h2 {
+      margin-top: 2rem;
+      padding-bottom: .45rem;
+      border-bottom: 1px solid var(--border);
+      font-size: 1.35rem;
+    }
+    p, li { max-width: 76ch; }
+    li + li { margin-top: .45rem; }
+    code, pre, table {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+    code {
+      padding: .08rem .28rem;
+      overflow-wrap: anywhere;
+      background: var(--code-bg);
+      border-radius: .25rem;
+    }
+    pre {
+      padding: 1rem;
+      overflow-x: auto;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: .6rem;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    table {
+      display: block;
+      max-width: 100%;
+      overflow-x: auto;
+      border-collapse: collapse;
+      font-size: .88rem;
+    }
+    th, td {
+      padding: .45rem .6rem;
+      border: 1px solid var(--border);
+      text-align: left;
+      vertical-align: top;
+    }
+    th { color: var(--accent); }
+    .status {
+      padding: 1rem 1.1rem;
+      color: var(--warn-text);
+      background: var(--warn-bg);
+      border-left: .3rem solid #d88a16;
+      border-radius: .4rem;
+      font-weight: 650;
+    }
+    .muted { color: var(--muted); }
+    @media (max-width: 520px) {
+      body { padding: .5rem; }
+      main { padding: 1rem; border-radius: .6rem; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <h1>D08 archive footprint and integrity gate</h1>
+  <p class="status"><strong>Current result: BLOCKED.</strong> The gate and
+    synthetic controls are implemented, but this worktree has no agreed A06 V1
+    baseline copies or D08 compacted V2 archive fixture copies. It therefore
+    has no actual archive ratios. Safety also lacks candidate-bound Rust test
+    results, and decode lacks Rust-side memory/page-read instrumentation and
+    approved numeric limits. Missing evidence is BLOCKED, never zero or PASS.</p>
+
+  <h2>Method</h2>
+  <p>Run <code>scripts/storage_v2_archive_gate.py</code> with an explicit
+    <code>agenturm-storage-v2-archive-evidence/1</code> bundle and an artifact
+    root containing disposable copies:</p>
+  <pre>python3 scripts/storage_v2_archive_gate.py \
+  --evidence /path/to/d08-evidence.json \
+  --artifact-root /path/to/d08-artifacts</pre>
+  <p>The required set is the seven full A01 families: tiny, standard, large,
+    tool-heavy, telemetry-heavy, payload-heavy, and long-id. Every family needs
+    a V1 baseline and a compressed V2 archive layout. The gate reuses
+    <code>storage_v2_compare.inventory_layout</code> and the compact gate's
+    bounded preflight. It inventories all regular files recursively, including
+    the main database, WAL, SHM, journal, companion sidecar databases, indexes,
+    blocks, and other files, and rejects links and hard-link aliases.</p>
+  <p>The gate measure is <strong>filesystem-allocated bytes
+    (<code>st_blocks * 512</code>)</strong>, not apparent file size. Missing
+    allocation data is BLOCKED. Logical SQLite page/component attribution is
+    not added a second time to physical file totals. The compact gate's helper
+    uses a different 40% threshold, so D08 follows its integer
+    cross-multiplication discipline with the D08 ceiling:</p>
+  <pre>archive_allocated_bytes * 100 &lt;= baseline_allocated_bytes * 30</pre>
+  <p>Each agreed fixture must meet ratio <code>0.30</code> independently.</p>
+
+  <h2>Equivalent quiescence</h2>
+  <p>Before measurement, stop the producer, close every SQLite connection, and
+    complete a truncating WAL checkpoint. Both arms require
+    <code>quiescence.store_stopped</code>,
+    <code>quiescence.connections_closed</code>, and
+    <code>quiescence.checkpointed</code> to be explicitly true. Missing claims
+    block; false claims fail. The gate independently reads the WAL header and
+    file length and fails on any remaining or partial frame. A non-empty
+    rollback journal fails too. Any zero-frame WAL/sidecar remains included in
+    the inventory.</p>
+
+  <h2>Named checks</h2>
+  <ul>
+    <li><code>v2_d08_size</code>: allocated-byte ratio no greater than 0.30 for
+      each of the seven full fixtures.</li>
+    <li><code>v2_d08_overhead</code>: archive total reconciles with the
+      independent inventory and locator, replay, and BLOB attribution is
+      reported against the inventoried main-database digest. All three must be
+      marked included in the total. These logical attributions describe bytes
+      already in the database, so they are not added twice. Omitted locator or
+      replay bytes fail; payload-heavy requires nonzero BLOB bytes.</li>
+    <li><code>v2_d08_safety</code>: uses existing Rust checks, not new Python
+      substitutes: privacy (<code>v2_d07_access</code>), backup/restore parity
+      (<code>v2_d07_mixed</code>), and corrupt archive rejection
+      (<code>v2_d07_corrupt</code>). Any failed result fails the check; missing
+      candidate-bound outcomes block it.</li>
+    <li><code>v2_d08_decode</code>: requires sparse and continuous workload
+      peak decode memory, page reads, approved ceilings, and approval
+      references. Exceeding a ceiling fails. Missing Rust instrumentation or
+      approved limits blocks it; bounds are never inferred from timing.</li>
+  </ul>
+  <p>The summary prints all per-fixture ratios and check statuses. Overall
+    status is FAIL if any check fails; otherwise BLOCKED if any is blocked; only
+    all-green checks can produce PASS. Exit codes are 0, 1, and 2 for PASS,
+    FAIL, and BLOCKED respectively.</p>
+
+  <h2>Results obtained</h2>
+  <p>No D08 evidence bundle or fixture layout paths were present, so no actual
+    V1/V2 allocated-byte ratio was measured. The exact size inputs are the
+    <code>fixtures.&lt;family&gt;.baseline.{layout,database,quiescence}</code>
+    and <code>fixtures.&lt;family&gt;.archive.{layout,database,quiescence}</code>
+    values for every required family:</p>
+  <table>
+    <thead><tr><th>Fixture</th><th>Baseline layout</th><th>Archive layout</th><th>Result</th></tr></thead>
+    <tbody>
+      <tr><td>tiny</td><td>missing</td><td>missing</td><td>BLOCKED</td></tr>
+      <tr><td>standard</td><td>missing</td><td>missing</td><td>BLOCKED</td></tr>
+      <tr><td>large</td><td>missing</td><td>missing</td><td>BLOCKED</td></tr>
+      <tr><td>tool-heavy</td><td>missing</td><td>missing</td><td>BLOCKED</td></tr>
+      <tr><td>telemetry-heavy</td><td>missing</td><td>missing</td><td>BLOCKED</td></tr>
+      <tr><td>payload-heavy</td><td>missing</td><td>missing</td><td>BLOCKED</td></tr>
+      <tr><td>long-id</td><td>missing</td><td>missing</td><td>BLOCKED</td></tr>
+    </tbody>
+  </table>
+  <table>
+    <thead><tr><th>Check</th><th>Result</th><th>Exact blocker</th></tr></thead>
+    <tbody>
+      <tr><td>v2_d08_size</td><td>BLOCKED</td><td>No layout, database path, quiescence record, or allocated-byte measurement for any agreed full fixture.</td></tr>
+      <tr><td>v2_d08_overhead</td><td>BLOCKED</td><td>No per-fixture V2 total or locator/replay/BLOB attribution, inclusion record, and main-database digest.</td></tr>
+      <tr><td>v2_d08_safety</td><td>BLOCKED</td><td>No candidate SHA or Rust outcomes for v2_d07_access, v2_d07_mixed, and v2_d07_corrupt.</td></tr>
+      <tr><td>v2_d08_decode</td><td>BLOCKED</td><td>No Rust instrumentation for peak memory/page reads on sparse and continuous workloads; no approved numeric limits or approval reference.</td></tr>
+    </tbody>
+  </table>
+  <p>Synthetic test layouts exercise gate behavior only. They are not A06 or
+    D08 fixture measurements and are not archive-savings claims. Tests include
+    a synthetic 0.25 size control, a failing 0.50 control, and deliberate
+    locator/replay omission controls.</p>
+
+  <h2>Validation</h2>
+  <pre>python3 -m unittest discover -s scripts -p "test_v2_d08_*.py" -v
+python3 -m unittest discover -s scripts -p "test_benchmark_macos_cockpit.py" -v
+git diff --check</pre>
+  <p>The existing Rust integrity checks and any decode instrumentation must be
+    run against the exact candidate and supplied as evidence before this review
+    can move beyond BLOCKED. No operator data, provider histories, or production
+    homes are needed or accepted by this gate.</p>
+</main>
+</body>
+</html>
