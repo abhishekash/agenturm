@@ -47,7 +47,6 @@ mod telemetry_payload;
 pub mod usage_history;
 pub(crate) mod v2_admission;
 pub(crate) mod v2_attention;
-#[cfg(test)]
 mod v2_candidate;
 #[cfg(test)]
 mod v2_compact_qualification;
@@ -115,6 +114,7 @@ pub use telemetry_payload::{
     MAX_TELEMETRY_PAYLOAD_BATCH_BYTES, MAX_TELEMETRY_PAYLOAD_TEXT_BYTES, TelemetryBinding,
     TelemetryPayload, TelemetryPayloadRecord, TelemetryPayloadSelection,
 };
+pub use v2_candidate::{CompactCapability, CompactStore};
 pub use workspace_ledger::{
     ApprovedTaskDraft, ApprovedTaskSource, DesktopAttentionRequest, LegacyActivityId,
     LegacyDesktopAttentionRequest, LegacyTaskOccurrence, LegacyTaskOccurrenceAuthority,
@@ -533,6 +533,8 @@ pub enum StoreError {
     },
     UnrecognizedDatabase,
     UnsupportedSchema(i64),
+    CompactStore(String),
+    UnsupportedCompactCapability(&'static str),
     Sqlite(rusqlite::Error),
     Serialization(serde_json::Error),
     InjectedFailure,
@@ -579,6 +581,10 @@ impl Display for StoreError {
             }
             Self::UnsupportedSchema(version) => {
                 write!(f, "unsupported Agenturm store schema version: {version}")
+            }
+            Self::CompactStore(detail) => write!(f, "compact store error: {detail}"),
+            Self::UnsupportedCompactCapability(capability) => {
+                write!(f, "compact store does not support {capability}")
             }
             Self::Sqlite(error) => Display::fmt(error, f),
             Self::Serialization(error) => Display::fmt(error, f),
