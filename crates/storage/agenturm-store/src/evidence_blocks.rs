@@ -491,13 +491,9 @@ pub(crate) fn read_evidence_blocks_in(
                 "row escaped exact ownership query",
             ));
         }
-        if header.frame_len < HEADER_BYTES as i64
-            || header.frame_len as usize > MAX_BLOCK_FRAME_BYTES
-        {
-            return Err(EvidenceBlockError::CorruptStoredBlock(
-                "frame BLOB length exceeds codec bounds",
-            ));
-        }
+        let frame_len = admitted_frame_len(header.frame_len).ok_or(
+            EvidenceBlockError::CorruptStoredBlock("frame BLOB length exceeds codec bounds"),
+        )?;
         let frame: Vec<u8> = transaction
             .query_row(
                 "SELECT frame FROM agenturm_evidence_blocks WHERE block_id = ?1",
@@ -508,7 +504,7 @@ pub(crate) fn read_evidence_blocks_in(
             .ok_or(EvidenceBlockError::CorruptStoredBlock(
                 "selected block disappeared",
             ))?;
-        if frame.len() != header.frame_len as usize {
+        if frame.len() != frame_len {
             return Err(EvidenceBlockError::CorruptStoredBlock(
                 "frame length changed during lookup",
             ));
@@ -533,6 +529,13 @@ pub(crate) fn read_evidence_blocks_in(
     }
     blocks.reverse();
     Ok(blocks)
+}
+
+fn admitted_frame_len(frame_len: i64) -> Option<usize> {
+    if !(HEADER_BYTES as i64..=MAX_BLOCK_FRAME_BYTES as i64).contains(&frame_len) {
+        return None;
+    }
+    usize::try_from(frame_len).ok()
 }
 
 fn validate_header(
@@ -640,4 +643,22 @@ fn sqlite_time(value: u64) -> Result<i64, EvidenceBlockError> {
 
 fn nonnegative_time(value: i64) -> Result<u64, EvidenceBlockError> {
     u64::try_from(value).map_err(|_| EvidenceBlockError::CorruptStoredBlock("negative timestamp"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_d02_frame_length_admission_rejects_values_that_wrap_on_32_bit() {
+        let wrapping_length = i64::from(u32::MAX) + HEADER_BYTES as i64 + 1;
+
+        assert_eq!(wrapping_length as u32 as usize, HEADER_BYTES);
+        assert_eq!(admitted_frame_len(wrapping_length), None);
+        assert_eq!(admitted_frame_len(HEADER_BYTES as i64), Some(HEADER_BYTES));
+        assert_eq!(
+            admitted_frame_len(MAX_BLOCK_FRAME_BYTES as i64),
+            Some(MAX_BLOCK_FRAME_BYTES)
+        );
+    }
 }
