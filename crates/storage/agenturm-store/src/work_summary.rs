@@ -448,10 +448,12 @@ fn validate_summary_contents(
                 .worker_id
                 .as_deref()
                 .is_some_and(|worker| turn_worker.worker_id.as_deref() != Some(worker))
+                || scope.worker_id.is_none() && turn_worker.worker_id.is_some()
                 || scope
                     .turn_id
                     .as_deref()
                     .is_some_and(|turn| turn_worker.turn_id.as_deref() != Some(turn))
+                || scope.turn_id.is_none() && turn_worker.turn_id.is_some()
             {
                 return Err(WorkSummaryError::ScopeMismatch);
             }
@@ -501,10 +503,12 @@ fn validate_summary_contents(
             .worker_id
             .as_deref()
             .is_some_and(|worker| turn_worker.worker_id.as_deref() != Some(worker))
+            || scope.worker_id.is_none() && turn_worker.worker_id.is_some()
             || scope
                 .turn_id
                 .as_deref()
                 .is_some_and(|turn| turn_worker.turn_id.as_deref() != Some(turn))
+            || scope.turn_id.is_none() && turn_worker.turn_id.is_some()
         {
             return Err(WorkSummaryError::ScopeMismatch);
         }
@@ -572,14 +576,8 @@ fn validate_fact(
     if fact.source_id != scope.source_id
         || fact.session_id.as_deref() != Some(scope.session_id.as_str())
         || fact.snapshot_id != snapshot_id
-        || scope
-            .worker_id
-            .as_deref()
-            .is_some_and(|worker| fact.worker_id.as_deref() != Some(worker))
-        || scope
-            .turn_id
-            .as_deref()
-            .is_some_and(|turn| fact.turn_id.as_deref() != Some(turn))
+        || fact.worker_id.as_deref() != scope.worker_id.as_deref()
+        || fact.turn_id.as_deref() != scope.turn_id.as_deref()
     {
         return Err(WorkSummaryError::ScopeMismatch);
     }

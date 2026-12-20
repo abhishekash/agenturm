@@ -142,6 +142,26 @@ fn read(
     page
 }
 
+fn assert_scope_mismatch(summary: WorkSummary) {
+    let mut connection = open_schema();
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .expect("begin invalid scope test");
+    assert!(matches!(
+        apply_summary_update_in(&tx, &WorkSummaryUpdate::Upsert(summary)),
+        Err(WorkSummaryError::ScopeMismatch)
+    ));
+    drop(tx);
+    assert_eq!(
+        connection
+            .query_row("SELECT COUNT(*) FROM agenturm_work_summaries", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("invalid scope was not persisted"),
+        0
+    );
+}
+
 #[test]
 fn v2_e05_schema_fragment_is_module_local_and_has_the_expected_inventory() {
     let connection = open_schema();
@@ -176,42 +196,8 @@ fn v2_e05_schema_fragment_is_module_local_and_has_the_expected_inventory() {
 }
 
 #[test]
-fn v2_e05_summary_is_typed_scoped_and_contains_no_private_payload_fields() {
+fn v2_e05_summary_roundtrips_typed_storage_shape() {
     let mut connection = open_schema();
-    let mut rejected = summary(
-        "harness.synthetic-e05",
-        "same-session",
-        Some("worker-a"),
-        Some("turn-a"),
-        Some(ReadSnapshot::from(7)),
-        7,
-        "private command sentinel",
-    );
-    rejected.task = SummaryValue::Known(WorkTask {
-        title: Some("private prompt sentinel".to_owned()),
-        origin: TaskOrigin::OperatorTask,
-        reference: None,
-        completed: None,
-        archived: None,
-    });
-    rejected.evidence_refs[0].source_id = source("harness.other-e05");
-    let tx = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .expect("begin rejected private-text test");
-    assert!(matches!(
-        apply_summary_update_in(&tx, &WorkSummaryUpdate::Upsert(rejected)),
-        Err(WorkSummaryError::ScopeMismatch)
-    ));
-    drop(tx);
-    assert_eq!(
-        connection
-            .query_row("SELECT COUNT(*) FROM agenturm_work_summaries", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .expect("rejected private-text input was not persisted"),
-        0
-    );
-
     let stored = summary(
         "harness.synthetic-e05",
         "same-session",
@@ -246,10 +232,128 @@ fn v2_e05_summary_is_typed_scoped_and_contains_no_private_payload_fields() {
             |row| row.get(0),
         )
         .expect("read serialized typed summary");
-    assert!(!json.contains("private prompt sentinel"));
-    assert!(!json.contains("private command sentinel"));
-    assert!(!json.contains("payload_json"));
-    assert!(json.contains("\"evidence_refs\""));
+    let decoded: WorkSummary = serde_json::from_str(&json).expect("decode typed summary JSON");
+    assert_eq!(decoded, stored);
+    let value: serde_json::Value =
+        serde_json::from_str(&json).expect("parse typed summary JSON shape");
+    assert_eq!(value["contract_version"], WORK_SUMMARY_CONTRACT_VERSION);
+    assert_eq!(value["latest_action"]["state"], "known");
+    assert_eq!(value["latest_action"]["value"]["kind"], "command");
+    assert_eq!(value["latest_action"]["value"]["result"], "recorded");
+    assert_eq!(value["latest_action"]["value"]["label"], "Command");
+    assert!(value["evidence_refs"].is_array());
+    assert!(value.get("payload_json").is_none());
+}
+
+#[test]
+fn v2_e05_workerless_scope_rejects_concrete_fact_worker_and_turn_ids() {
+    let mut worker_fact = summary(
+        "harness.synthetic-e05",
+        "session-a",
+        None,
+        None,
+        Some(ReadSnapshot::from(5)),
+        5,
+        "Workerless action",
+    );
+    worker_fact.evidence_refs[0].worker_id = Some("worker-a".to_owned());
+    assert_scope_mismatch(worker_fact);
+
+    let mut turn_fact = summary(
+        "harness.synthetic-e05",
+        "session-a",
+        None,
+        None,
+        Some(ReadSnapshot::from(5)),
+        5,
+        "Workerless action",
+    );
+    turn_fact.latest_action = match turn_fact.latest_action {
+        SummaryValue::Known(mut action) => {
+            action.fact.turn_id = Some("turn-a".to_owned());
+            SummaryValue::Known(action)
+        }
+        _ => unreachable!("summary helper provides a known action"),
+    };
+    assert_scope_mismatch(turn_fact);
+}
+
+#[test]
+fn v2_e05_workerless_scope_rejects_concrete_task_anchor_ids() {
+    for (worker_id, turn_id) in [(Some("worker-a"), None), (None, Some("turn-a"))] {
+        let mut anchored = summary(
+            "harness.synthetic-e05",
+            "session-a",
+            None,
+            None,
+            Some(ReadSnapshot::from(5)),
+            5,
+            "Workerless action",
+        );
+        anchored.task = SummaryValue::Known(WorkTask {
+            title: None,
+            origin: TaskOrigin::OperatorTask,
+            reference: Some(agenturm_kernel::work_summary::WorkTaskReference {
+                task_id: 1,
+                revision: 1,
+                updated_at_unix_ns: None,
+                anchor: Some(agenturm_kernel::work_summary::SummaryAnchor {
+                    source_session: SourceSessionKey {
+                        source_id: source("harness.synthetic-e05"),
+                        session_id: "session-a".to_owned(),
+                    },
+                    turn_worker: Some(TurnWorkerKey {
+                        worker_id: worker_id.map(str::to_owned),
+                        turn_id: turn_id.map(str::to_owned),
+                    }),
+                }),
+            }),
+            completed: None,
+            archived: None,
+        });
+        assert_scope_mismatch(anchored);
+    }
+}
+
+#[test]
+fn v2_e05_workerless_scope_rejects_concrete_turn_worker_summary_ids() {
+    let mut worker_summary = summary(
+        "harness.synthetic-e05",
+        "session-a",
+        None,
+        None,
+        Some(ReadSnapshot::from(5)),
+        5,
+        "Workerless action",
+    );
+    worker_summary.turn_worker =
+        SummaryValue::Known(agenturm_kernel::work_summary::TurnWorkerSummary {
+            worker_id: Some("worker-a".to_owned()),
+            turn_id: None,
+            recorded_turns: SummaryValue::Known(1),
+            state: SummaryValue::Unknown,
+            latest_evidence: SummaryValue::Unknown,
+        });
+    assert_scope_mismatch(worker_summary);
+
+    let mut turn_summary = summary(
+        "harness.synthetic-e05",
+        "session-a",
+        None,
+        None,
+        Some(ReadSnapshot::from(5)),
+        5,
+        "Workerless action",
+    );
+    turn_summary.turn_worker =
+        SummaryValue::Known(agenturm_kernel::work_summary::TurnWorkerSummary {
+            worker_id: None,
+            turn_id: Some("turn-a".to_owned()),
+            recorded_turns: SummaryValue::Known(1),
+            state: SummaryValue::Unknown,
+            latest_evidence: SummaryValue::Unknown,
+        });
+    assert_scope_mismatch(turn_summary);
 }
 
 #[test]
@@ -505,6 +609,21 @@ fn v2_e05_failed_correction_leaves_all_scopes_unchanged_when_facade_rolls_back()
         .summaries,
         [old_b]
     );
+    for session_id in ["session-a", "session-b"] {
+        let page_at_five = read(
+            &mut connection,
+            &query("harness.synthetic-e05", session_id, None, None),
+            ReadSnapshot::from(5),
+        );
+        assert!(
+            page_at_five.summaries.is_empty(),
+            "aborted correction for {session_id} must not leave a snapshot-5 row"
+        );
+        assert_eq!(
+            page_at_five.history_watermark, None,
+            "aborted correction for {session_id} must not leave a snapshot-5 watermark"
+        );
+    }
 }
 
 #[test]
