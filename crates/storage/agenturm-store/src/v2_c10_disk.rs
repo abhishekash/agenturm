@@ -13,10 +13,12 @@ use crate::v2_receipts::AdmissionOutcome;
 use crate::{
     CommitOutcome, CompactCapability, CompactStore, ObservationBatch, ObservationIdentity,
     ObservationKind, SessionQuery, Store, StoreError, StoredObservation, StoredScope,
+    TelemetryBinding, TelemetryLogTextBinding, TelemetryPayload, TelemetryPayloadRecord,
 };
+use agenturm_kernel::ExtensionId;
 use agenturm_kernel::retained_history::UsageHistoryQuery;
 use agenturm_kernel::{ObservationPage, ObservationQuery};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -1997,6 +1999,24 @@ fn compact_store_public_entrypoint_is_explicit_and_never_uses_legacy_dispatch() 
     let database = root.join("explicit-compact.sqlite");
     let mut compact =
         CompactStore::create_fresh(&database).expect("explicitly create compact schema 36");
+    assert_eq!(
+        compact.format_contract_version,
+        super::COMPACT_SCHEMA36_CONTRACT.format_contract_version
+    );
+    let telemetry_payload_table: Option<String> = compact
+        .connection
+        .query_row(
+            "SELECT sql FROM sqlite_schema
+             WHERE type = 'table' AND name = 'agenturm_telemetry_payloads'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .expect("inspect fresh v2 telemetry table");
+    assert!(
+        telemetry_payload_table.is_some(),
+        "fresh format-v2 compact histories include the telemetry table"
+    );
 
     let schema_version: i64 = Connection::open_with_flags(
         &database,
@@ -2007,7 +2027,7 @@ fn compact_store_public_entrypoint_is_explicit_and_never_uses_legacy_dispatch() 
     .expect("read compact schema version");
     assert_eq!(schema_version, 36);
     assert_eq!(
-        CompactStore::supported_capabilities(),
+        compact.supported_capabilities(),
         &[
             CompactCapability::BatchAdmission,
             CompactCapability::ObservationHistory,
@@ -2242,6 +2262,201 @@ fn compact_store_public_entrypoint_is_explicit_and_never_uses_legacy_dispatch() 
         Store::open(&database),
         Err(StoreError::UnsupportedSchema(36))
     ));
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn compact_store_opens_c24_format_v1_unchanged_with_only_its_original_capabilities() {
+    let root = temp_directory();
+    let database = root.join("c24-format-v1.sqlite");
+    let mut created =
+        CompactStore::create_fresh(&database).expect("create a format-v2 compact fixture");
+    let usage_batch = ObservationBatch::new_deterministic(
+        "fixture.c24-source",
+        None,
+        "c24-cursor-1",
+        vec![StoredObservation {
+            event_id: "c24-usage-event".to_owned(),
+            revision: 0,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some("session-c24".to_owned()),
+                worker_id: None,
+                turn_id: None,
+                operation_id: None,
+            },
+            observed_at_unix_ns: 7 * USAGE_DAY_NS + 80,
+            kind: ObservationKind::Usage {
+                input_tokens: Some(17),
+                output_tokens: Some(5),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                total_tokens: Some(22),
+            },
+        }],
+    )
+    .expect("construct exact C24 fixture batch");
+    created
+        .admit_batch(&usage_batch)
+        .expect("seed existing C07/C08/C09 data");
+
+    created
+        .connection
+        .execute_batch(
+            "DROP TABLE agenturm_telemetry_payloads;
+             UPDATE agenturm_store_meta
+             SET value = '1'
+             WHERE key = 'storage_format_version';",
+        )
+        .expect("restore the exact C24 format-v1 object inventory");
+    assert_eq!(
+        super::schema_object_inventory(&created.connection).expect("v1 fixture inventory"),
+        super::expected_schema_object_inventory_for_format(
+            super::COMPACT_SCHEMA36_V1_CONTRACT.format_contract_version,
+        )
+        .expect("C24 format-v1 reference inventory")
+    );
+    let checkpoint: (i64, i64, i64) = created
+        .connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .expect("checkpoint the v1 fixture");
+    assert_eq!(checkpoint.0, 0, "the v1 fixture checkpoint must complete");
+    drop(created);
+
+    let before_open = fs::read(&database).expect("read exact C24 fixture bytes");
+    let mut reopened =
+        CompactStore::open_existing(&database).expect("open exact C24 format-v1 history");
+    assert_eq!(
+        reopened.format_contract_version,
+        super::COMPACT_SCHEMA36_V1_CONTRACT.format_contract_version
+    );
+    assert_eq!(
+        reopened.supported_capabilities(),
+        &[
+            CompactCapability::BatchAdmission,
+            CompactCapability::ObservationHistory,
+            CompactCapability::TurnHistory,
+            CompactCapability::WorkerHistory,
+            CompactCapability::SessionRoster,
+            CompactCapability::UsageProjection,
+        ]
+    );
+
+    let observations = reopened
+        .query_observations(&ObservationQuery::latest(10))
+        .expect("C07 remains readable")
+        .observations;
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].event_id, "c24-usage-event");
+
+    let sessions = reopened
+        .query_sessions(&SessionQuery::latest(10))
+        .expect("C08 remains readable")
+        .sessions;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].session_id, "session-c24");
+
+    let usage = reopened
+        .query_usage_history(
+            &UsageHistoryQuery {
+                source_id: None,
+                session_id: None,
+                snapshot_id: None,
+                end_unix_ns: 7 * USAGE_DAY_NS + 100,
+            },
+            None,
+        )
+        .expect("C09 remains readable");
+    assert_eq!(usage.days[6].native.reports, 1);
+    assert_eq!(usage.days[6].native.input_tokens.as_deref(), Some("17"));
+
+    let telemetry_binding = TelemetryBinding {
+        source_id: ExtensionId::parse("otlp.c24").expect("valid telemetry source"),
+        native_source_id: None,
+    };
+    let payload = TelemetryPayloadRecord {
+        event_id: "c24-telemetry-event".to_owned(),
+        payload: TelemetryPayload {
+            input: Some("private text".to_owned()),
+            output: None,
+        },
+    };
+    assert!(matches!(
+        reopened.commit_telemetry_batch(
+            &usage_batch,
+            &telemetry_binding,
+            std::slice::from_ref(&payload),
+        ),
+        Err(StoreError::UnsupportedCompactCapability(
+            "telemetry admission"
+        ))
+    ));
+    let log_binding = TelemetryLogTextBinding::from(&telemetry_binding);
+    assert!(matches!(
+        reopened.commit_telemetry_log_batch(
+            &usage_batch,
+            &log_binding,
+            std::slice::from_ref(&payload),
+        ),
+        Err(StoreError::UnsupportedCompactCapability(
+            "telemetry admission"
+        ))
+    ));
+    assert!(matches!(
+        reopened.commit_push_export(&usage_batch),
+        Err(StoreError::UnsupportedCompactCapability(
+            "push export admission"
+        ))
+    ));
+    drop(reopened);
+
+    assert_eq!(
+        fs::read(&database).expect("read C24 fixture after reopen"),
+        before_open,
+        "opening and reading format v1 must not migrate or rewrite it"
+    );
+
+    let writable_copy = root.join("c24-format-v1-admission-copy.sqlite");
+    fs::copy(&database, &writable_copy).expect("copy the exact v1 fixture");
+    let mut v1_writer =
+        CompactStore::open_existing(&writable_copy).expect("open v1 admission copy");
+    let next_batch = ObservationBatch::new_deterministic(
+        "fixture.c24-source",
+        Some("c24-cursor-1".to_owned()),
+        "c24-cursor-2",
+        vec![StoredObservation {
+            event_id: "c24-second-usage-event".to_owned(),
+            revision: 0,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some("session-c24".to_owned()),
+                worker_id: None,
+                turn_id: None,
+                operation_id: None,
+            },
+            observed_at_unix_ns: 7 * USAGE_DAY_NS + 81,
+            kind: ObservationKind::Usage {
+                input_tokens: Some(3),
+                output_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                total_tokens: Some(3),
+            },
+        }],
+    )
+    .expect("construct second C24 batch");
+    v1_writer
+        .admit_batch(&next_batch)
+        .expect("C05 admission on v1 must not query the absent C10 table");
+    assert!(matches!(
+        v1_writer.admit_batch(&next_batch),
+        Ok(AdmissionOutcome::Replay { .. })
+    ));
+    drop(v1_writer);
+
     fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
 }
 

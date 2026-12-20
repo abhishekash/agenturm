@@ -53,8 +53,14 @@ pub(crate) struct CompactSchema36Contract {
 
 pub(crate) const COMPACT_SCHEMA36_CONTRACT: CompactSchema36Contract = CompactSchema36Contract {
     target_schema_version: 36,
-    format_contract_version: 1,
+    format_contract_version: 2,
     format_marker: "agenturm.storage-v2.schema-36.compact",
+};
+
+pub(crate) const COMPACT_SCHEMA36_V1_CONTRACT: CompactSchema36Contract = CompactSchema36Contract {
+    target_schema_version: COMPACT_SCHEMA36_CONTRACT.target_schema_version,
+    format_contract_version: 1,
+    format_marker: COMPACT_SCHEMA36_CONTRACT.format_marker,
 };
 
 /// Capabilities exposed by the explicit compact-store API. The unsupported
@@ -108,6 +114,15 @@ impl CompactCapability {
         }
     }
 }
+
+const V1_COMPACT_CAPABILITIES: &[CompactCapability] = &[
+    CompactCapability::BatchAdmission,
+    CompactCapability::ObservationHistory,
+    CompactCapability::TurnHistory,
+    CompactCapability::WorkerHistory,
+    CompactCapability::SessionRoster,
+    CompactCapability::UsageProjection,
+];
 
 pub const SUPPORTED_COMPACT_CAPABILITIES: &[CompactCapability] = &[
     CompactCapability::BatchAdmission,
@@ -187,6 +202,7 @@ impl std::error::Error for CandidateError {}
 /// file. Neither operation participates in legacy `Store::open` dispatch.
 pub struct CompactStore {
     connection: Connection,
+    format_contract_version: i64,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     writer_lease: Option<WriterLease>,
 }
@@ -209,15 +225,20 @@ impl CompactStore {
         Self::open_existing_inner(path.as_ref()).map_err(map_candidate_error)
     }
 
-    /// Returns the compact API's supported capability surface.
-    pub fn supported_capabilities() -> &'static [CompactCapability] {
-        SUPPORTED_COMPACT_CAPABILITIES
+    /// Returns the capability surface admitted by this file's exact compact
+    /// format version.
+    pub fn supported_capabilities(&self) -> &'static [CompactCapability] {
+        if self.format_contract_version == COMPACT_SCHEMA36_CONTRACT.format_contract_version {
+            SUPPORTED_COMPACT_CAPABILITIES
+        } else {
+            V1_COMPACT_CAPABILITIES
+        }
     }
 
     /// Checks a capability before runtime composition. Unsupported paths are
     /// reported explicitly rather than routed through the legacy V1 store.
     pub fn require_capability(&self, capability: CompactCapability) -> Result<()> {
-        if SUPPORTED_COMPACT_CAPABILITIES.contains(&capability) {
+        if self.supported_capabilities().contains(&capability) {
             Ok(())
         } else {
             Err(StoreError::UnsupportedCompactCapability(capability.label()))
@@ -391,15 +412,16 @@ impl CompactStore {
 
             let connection = open_leased_candidate_connection(&writer_lease)?;
 
-            {
+            let format_contract_version = {
                 let transaction = connection.unchecked_transaction().map_err(|error| {
                     initialization_error("validate reopened compact candidate", error)
                 })?;
-                validate_candidate_shape(&transaction)?;
+                let format_contract_version = validate_candidate_shape(&transaction)?;
                 transaction.commit().map_err(|error| {
                     initialization_error("finish compact candidate validation", error)
                 })?;
-            }
+                format_contract_version
+            };
             configure_reopened_candidate_connection(&connection)?;
 
             writer_lease
@@ -408,6 +430,7 @@ impl CompactStore {
 
             Ok(Self {
                 connection,
+                format_contract_version,
                 writer_lease: Some(writer_lease),
             })
         }
@@ -506,6 +529,7 @@ impl CompactStore {
         validate_candidate_shape(&connection)?;
         Ok(Self {
             connection,
+            format_contract_version: COMPACT_SCHEMA36_CONTRACT.format_contract_version,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             writer_lease: None,
         })
@@ -514,7 +538,12 @@ impl CompactStore {
     /// Admits through the real C05 transaction boundary; no V1 mirror is used.
     pub fn admit_batch(&mut self, batch: &ObservationBatch) -> Result<AdmissionOutcome> {
         self.verify_write_admission().map_err(map_candidate_error)?;
-        v2_admission::admit_compact_batch(&mut self.connection, batch).map_err(map_admission_error)
+        v2_admission::admit_compact_batch_for_format(
+            &mut self.connection,
+            batch,
+            self.format_contract_version == COMPACT_SCHEMA36_CONTRACT.format_contract_version,
+        )
+        .map_err(map_admission_error)
     }
 
     /// Commits private input/output text bound to exact compact span
@@ -526,6 +555,7 @@ impl CompactStore {
         binding: &TelemetryBinding,
         payloads: &[TelemetryPayloadRecord],
     ) -> Result<CommitOutcome> {
+        self.require_capability(CompactCapability::TelemetryAdmission)?;
         self.verify_private_telemetry_storage()?;
         v2_admission::admit_compact_collection_batch(
             &mut self.connection,
@@ -546,6 +576,7 @@ impl CompactStore {
         binding: &TelemetryLogTextBinding,
         records: &[TelemetryPayloadRecord],
     ) -> Result<CommitOutcome> {
+        self.require_capability(CompactCapability::TelemetryAdmission)?;
         self.verify_private_telemetry_storage()?;
         v2_admission::admit_compact_collection_batch(
             &mut self.connection,
@@ -561,6 +592,7 @@ impl CompactStore {
     /// Commits one push export. Re-exporting events already admitted leaves the
     /// latest source cursor, receipt set, and history sequence unchanged.
     pub fn commit_push_export(&mut self, batch: &ObservationBatch) -> Result<CommitOutcome> {
+        self.require_capability(CompactCapability::PushExport)?;
         self.verify_write_admission().map_err(map_candidate_error)?;
         v2_admission::admit_compact_collection_batch(&mut self.connection, batch, None, true)
             .map_err(map_admission_error)
@@ -762,7 +794,7 @@ impl CompactStore {
     }
 
     fn validate_shape(&self) -> std::result::Result<(), CandidateError> {
-        validate_candidate_shape(&self.connection)
+        validate_candidate_shape(&self.connection).map(|_| ())
     }
 
     #[cfg(test)]
@@ -1260,6 +1292,12 @@ fn schema_object_inventory(
 
 fn expected_schema_object_inventory() -> std::result::Result<SchemaObjectInventory, CandidateError>
 {
+    expected_schema_object_inventory_for_format(COMPACT_SCHEMA36_CONTRACT.format_contract_version)
+}
+
+fn expected_schema_object_inventory_for_format(
+    format_contract_version: i64,
+) -> std::result::Result<SchemaObjectInventory, CandidateError> {
     let expected = Connection::open_in_memory()
         .map_err(|_| CandidateError::SchemaMismatch("cannot build compact schema reference"))?;
     expected
@@ -1271,6 +1309,11 @@ fn expected_schema_object_inventory() -> std::result::Result<SchemaObjectInvento
         .map_err(|_| CandidateError::SchemaMismatch("cannot build compact schema reference"))?;
     v2_projections::install_projection_schema(&expected)
         .map_err(|_| CandidateError::SchemaMismatch("cannot build compact schema reference"))?;
+    if format_contract_version == COMPACT_SCHEMA36_V1_CONTRACT.format_contract_version {
+        expected
+            .execute_batch("DROP TABLE agenturm_telemetry_payloads;")
+            .map_err(|_| CandidateError::SchemaMismatch("cannot build compact schema reference"))?;
+    }
     schema_object_inventory(&expected)
 }
 
@@ -1300,11 +1343,11 @@ fn validate_auxiliary_schema(connection: &Connection) -> std::result::Result<(),
     Ok(())
 }
 
-/// Validates the explicit schema-36 compact format marker, independent format
-/// contract version, complete C02/C03/C05/C06/C09 object inventory,
-/// initialization constraints and history identity. It does not open or
-/// relabel a schema-35 source or C01's schema-36 wide clone.
-fn validate_candidate_shape(connection: &Connection) -> std::result::Result<(), CandidateError> {
+/// Validates the explicit schema-36 compact marker and the exact object
+/// inventory for format v1 or v2. Format v1 retains the C24 shape without C10
+/// telemetry payloads; format v2 adds that table. Neither version migrates or
+/// relabels a schema-35 source or C01's schema-36 wide clone.
+fn validate_candidate_shape(connection: &Connection) -> std::result::Result<i64, CandidateError> {
     let user_version = connection
         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
         .map_err(|_| CandidateError::SchemaMismatch("SQLite user_version is unreadable"))?;
@@ -1323,32 +1366,44 @@ fn validate_candidate_shape(connection: &Connection) -> std::result::Result<(), 
         ));
     }
 
-    if metadata_value(connection, FORMAT_KEY)?.as_deref()
-        != Some(COMPACT_SCHEMA36_CONTRACT.format_marker)
-        || metadata_value(connection, VERSION_KEY)?.and_then(|value| value.parse::<i64>().ok())
-            != Some(COMPACT_SCHEMA36_CONTRACT.format_contract_version)
-        || metadata_value(connection, TARGET_VERSION_KEY)?
-            .and_then(|value| value.parse::<i64>().ok())
-            != Some(COMPACT_SCHEMA36_CONTRACT.target_schema_version)
+    let format_marker = metadata_value(connection, FORMAT_KEY)?;
+    let format_contract_version = metadata_value(connection, VERSION_KEY)?
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or(CandidateError::SchemaMismatch(
+            "compact schema-36 format contract marker is invalid",
+        ))?;
+    let target_schema_version =
+        metadata_value(connection, TARGET_VERSION_KEY)?.and_then(|value| value.parse::<i64>().ok());
+    if format_marker.as_deref() != Some(COMPACT_SCHEMA36_CONTRACT.format_marker)
+        || ![
+            COMPACT_SCHEMA36_V1_CONTRACT.format_contract_version,
+            COMPACT_SCHEMA36_CONTRACT.format_contract_version,
+        ]
+        .contains(&format_contract_version)
+        || target_schema_version != Some(COMPACT_SCHEMA36_CONTRACT.target_schema_version)
     {
         return Err(CandidateError::SchemaMismatch(
             "compact schema-36 format contract marker is invalid",
         ));
     }
+    let has_telemetry_payload_table =
+        format_contract_version == COMPACT_SCHEMA36_CONTRACT.format_contract_version;
 
-    v2_admission::validate_schema(connection)
+    v2_admission::validate_schema_for_format(connection, has_telemetry_payload_table)
         .map_err(|_| CandidateError::SchemaMismatch("C05 compact schema is invalid"))?;
     v2_indexes::validate_indexes(connection)
         .map_err(|_| CandidateError::SchemaMismatch("C06 compact indexes are invalid"))?;
     validate_auxiliary_schema(connection)?;
-    if schema_object_inventory(connection)? != expected_schema_object_inventory()? {
+    if schema_object_inventory(connection)?
+        != expected_schema_object_inventory_for_format(format_contract_version)?
+    {
         return Err(CandidateError::SchemaMismatch(
             "compact schema object inventory is missing, unexpected, or drifted",
         ));
     }
     crate::read_history_identity(connection)
         .map_err(|_| CandidateError::SchemaMismatch("history identity is unavailable"))?;
-    Ok(())
+    Ok(format_contract_version)
 }
 
 #[cfg(test)]

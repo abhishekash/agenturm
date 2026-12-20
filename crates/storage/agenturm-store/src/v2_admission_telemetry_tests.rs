@@ -719,7 +719,7 @@ fn compact_store_file_handle_admits_span_log_and_push_exports() {
     let fixture = CompactFileFixture::new();
     let mut store =
         CompactStore::create_fresh(&fixture.database).expect("create file-backed CompactStore");
-    let supported = CompactStore::supported_capabilities();
+    let supported = store.supported_capabilities();
     assert!(supported.contains(&crate::CompactCapability::TelemetryAdmission));
     assert!(supported.contains(&crate::CompactCapability::PushExport));
     assert!(!supported.contains(&crate::CompactCapability::TelemetryPayloads));

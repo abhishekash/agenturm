@@ -2,13 +2,13 @@
 //!
 //! # Candidate-only status and integration obligations
 //!
-//! This module is a crate-private candidate implementation. It is intentionally
-//! not wired into `Store::open`, `Store::commit_batch`, schema-36 candidate
-//! validation, production admission dispatch or automatic V2 enablement.
-//! `Store` dispatch must retain its writer-lease and private-storage checks
-//! before calling these crate-private functions, and no dual write to another
-//! engine is permitted. External callers cannot reach these raw `Connection`
-//! APIs because both the module and every entry point are crate-private.
+//! This module is a crate-private candidate implementation used by the explicit
+//! `CompactStore` API. It is not wired into legacy `Store::open`,
+//! `Store::commit_batch`, app startup or automatic V2 enablement. The typed
+//! wrapper retains the writer-lease and private-storage checks before calling
+//! these crate-private functions, and no dual write to another engine is
+//! permitted. External callers cannot reach these raw `Connection` APIs
+//! because both the module and every entry point are crate-private.
 //!
 //! One Immediate writer transaction performs all validation, identity
 //! interning (`v2_identity`), receipt/history batch allocation and digest
@@ -33,11 +33,10 @@
 //! history and retired table SQL contracts, and the exact SQL of every compact
 //! observation/projection/state table and index.
 //!
-//! C01 schema-36 currently copies the baseline schema-35 wide layout. The
-//! orchestrator must replace schema-36 candidate shape creation/validation
-//! with this compact composition and update schema-36 shape expectations before
-//! enabling it; do not leave C03's wide `agenturm_observations` layout
-//! installed. C03 `v2_receipts::observation_reference` and
+//! Compact format v1 retains the exact C24 schema-36 object inventory. Format
+//! v2 adds `agenturm_telemetry_payloads`; explicit open validates each version
+//! against its own exact shape and never migrates a v1 file. C03
+//! `v2_receipts::observation_reference` and
 //! `v2_receipts::observation_digest` still query the legacy wide
 //! `source_id`/`session_id` observation columns and are not compatible with
 //! the compact observation table; C05 exposes
@@ -47,9 +46,11 @@
 //! # Candidate limitations
 //!
 //! Compact span/log payload admission and push-export duplicate cursor
-//! semantics are available only through the typed CompactStore wrapper, which
-//! enforces the writer-lease and private-storage checks. Production activation
-//! remains separate. Compact payload disclosure remains unported here: callers
+//! semantics are available only on format-v2 `CompactStore` instances, which
+//! enforce the writer-lease and private-storage checks. Format-v1 instances
+//! retain the prior C07/C08/C09 behavior and explicitly reject these newer
+//! admission capabilities. Production activation remains separate. Compact
+//! payload disclosure remains unported here: callers
 //! must not read `agenturm_telemetry_payloads` without the existing
 //! current-grant, history-identity, and snapshot fence. Admission nulls expired
 //! payload JSON while preserving digests; no scheduled compact retention worker
@@ -482,8 +483,21 @@ pub(crate) fn create_schema(connection: &Connection) -> Result<(), AdmissionErro
 /// required initialization rows. Any altered column, type, nullability,
 /// default, check, foreign key or index definition is rejected.
 pub(crate) fn validate_schema(connection: &Connection) -> Result<(), AdmissionError> {
+    validate_schema_for_format(connection, true)
+}
+
+pub(crate) fn validate_schema_for_format(
+    connection: &Connection,
+    has_telemetry_payload_table: bool,
+) -> Result<(), AdmissionError> {
     v2_identity::validate_schema(connection).map_err(map_identity)?;
-    for (kind, name, expected) in SCHEMA_OBJECTS.iter().chain(C03_RECEIPT_SCHEMA_OBJECTS) {
+    for (kind, name, expected) in SCHEMA_OBJECTS
+        .iter()
+        .chain(C03_RECEIPT_SCHEMA_OBJECTS)
+        .filter(|(_, name, _)| {
+            has_telemetry_payload_table || *name != "agenturm_telemetry_payloads"
+        })
+    {
         let sql: Option<String> = connection
             .query_row(
                 "SELECT sql FROM sqlite_schema WHERE type = ?1 AND name = ?2",
@@ -1514,6 +1528,15 @@ fn admit_compact_batch_in_with_order(
     batch: &ObservationBatch,
     write_order: ObservationWriteOrder,
 ) -> Result<AdmissionOutcome, AdmissionError> {
+    admit_compact_batch_in_with_order_and_format(transaction, batch, write_order, true)
+}
+
+fn admit_compact_batch_in_with_order_and_format(
+    transaction: &Transaction<'_>,
+    batch: &ObservationBatch,
+    write_order: ObservationWriteOrder,
+    has_telemetry_payload_table: bool,
+) -> Result<AdmissionOutcome, AdmissionError> {
     admit_compact_batch_in_with_policy(
         transaction,
         batch,
@@ -1521,6 +1544,7 @@ fn admit_compact_batch_in_with_order(
         false,
         false,
         write_order,
+        has_telemetry_payload_table,
     )?
     .into_admission()
 }
@@ -1532,6 +1556,7 @@ fn admit_compact_batch_in_with_policy(
     telemetry_admission: bool,
     push_export: bool,
     write_order: ObservationWriteOrder,
+    has_telemetry_payload_table: bool,
 ) -> Result<CompactCommitOutcome, AdmissionError> {
     let validated = ObservationBatch::new_deterministic(
         batch.source_id.clone(),
@@ -1556,7 +1581,9 @@ fn admit_compact_batch_in_with_policy(
     let existing_source_key =
         v2_identity::lookup_source(transaction, &batch.source_id).map_err(map_identity)?;
     let retention = read_retention_state(transaction)?;
-    purge_expired_compact_telemetry_text(transaction, retention.cutoff_unix_ns)?;
+    if has_telemetry_payload_table {
+        purge_expired_compact_telemetry_text(transaction, retention.cutoff_unix_ns)?;
+    }
     if let Some(existing) = v2_receipts::receipt_for_request(transaction, &batch.request_id)? {
         if existing.source_id == batch.source_id && existing.batch_digest == digest {
             let sequence =
@@ -1987,6 +2014,24 @@ pub(crate) fn admit_compact_batch(
     admit_compact_batch_with_order(connection, batch, ObservationWriteOrder::Batch)
 }
 
+/// Admits C05 evidence without consulting C10-only tables when reopening a
+/// format-v1 compact history. Format v2 includes telemetry payload retention.
+pub(crate) fn admit_compact_batch_for_format(
+    connection: &mut Connection,
+    batch: &ObservationBatch,
+    has_telemetry_payload_table: bool,
+) -> Result<AdmissionOutcome, AdmissionError> {
+    admit_compact_collection_with_format(
+        connection,
+        batch,
+        None,
+        false,
+        ObservationWriteOrder::Batch,
+        has_telemetry_payload_table,
+    )
+    .and_then(CompactCommitOutcome::into_admission)
+}
+
 #[cfg(test)]
 pub(crate) fn admit_compact_batch_session_locality(
     connection: &mut Connection,
@@ -2037,6 +2082,24 @@ fn admit_compact_collection_with_order(
     push_export: bool,
     write_order: ObservationWriteOrder,
 ) -> Result<CompactCommitOutcome, AdmissionError> {
+    admit_compact_collection_with_format(
+        connection,
+        batch,
+        telemetry,
+        push_export,
+        write_order,
+        true,
+    )
+}
+
+fn admit_compact_collection_with_format(
+    connection: &mut Connection,
+    batch: &ObservationBatch,
+    telemetry: Option<CompactTelemetryAdmission<'_>>,
+    push_export: bool,
+    write_order: ObservationWriteOrder,
+    has_telemetry_payload_table: bool,
+) -> Result<CompactCommitOutcome, AdmissionError> {
     // Validate and encode private text before opening the writer transaction.
     // Its rows are still inserted only after the receipt/history allocation
     // and inside the same transaction as observations, projections, and cursor.
@@ -2049,6 +2112,7 @@ fn admit_compact_collection_with_order(
         telemetry.is_some(),
         push_export,
         write_order,
+        has_telemetry_payload_table,
     )?;
     #[cfg(test)]
     {
