@@ -124,7 +124,9 @@ const V1_COMPACT_CAPABILITIES: &[CompactCapability] = &[
     CompactCapability::UsageProjection,
 ];
 
-pub const SUPPORTED_COMPACT_CAPABILITIES: &[CompactCapability] = &[
+pub const SUPPORTED_COMPACT_CAPABILITIES: &[CompactCapability] = V1_COMPACT_CAPABILITIES;
+
+const V2_COMPACT_CAPABILITIES: &[CompactCapability] = &[
     CompactCapability::BatchAdmission,
     CompactCapability::ObservationHistory,
     CompactCapability::TurnHistory,
@@ -134,12 +136,6 @@ pub const SUPPORTED_COMPACT_CAPABILITIES: &[CompactCapability] = &[
     CompactCapability::TelemetryAdmission,
     CompactCapability::PushExport,
 ];
-
-#[cfg(test)]
-pub(crate) type CandidateCapability = CompactCapability;
-#[cfg(test)]
-pub(crate) const SUPPORTED_CANDIDATE_CAPABILITIES: &[CandidateCapability] =
-    SUPPORTED_COMPACT_CAPABILITIES;
 
 const FORMAT_KEY: &str = "storage_format";
 const VERSION_KEY: &str = "storage_format_version";
@@ -225,11 +221,20 @@ impl CompactStore {
         Self::open_existing_inner(path.as_ref()).map_err(map_candidate_error)
     }
 
-    /// Returns the capability surface admitted by this file's exact compact
-    /// format version.
-    pub fn supported_capabilities(&self) -> &'static [CompactCapability] {
+    /// Returns the compact API's supported capability surface.
+    ///
+    /// This associated function retains the C24 source-compatible signature
+    /// and format-v1 capability semantics. Use [`Self::available_capabilities`]
+    /// to inspect the capabilities available to a particular opened file.
+    pub fn supported_capabilities() -> &'static [CompactCapability] {
+        SUPPORTED_COMPACT_CAPABILITIES
+    }
+
+    /// Returns the capabilities admitted by this file's exact compact format
+    /// version.
+    pub fn available_capabilities(&self) -> &'static [CompactCapability] {
         if self.format_contract_version == COMPACT_SCHEMA36_CONTRACT.format_contract_version {
-            SUPPORTED_COMPACT_CAPABILITIES
+            V2_COMPACT_CAPABILITIES
         } else {
             V1_COMPACT_CAPABILITIES
         }
@@ -238,7 +243,7 @@ impl CompactStore {
     /// Checks a capability before runtime composition. Unsupported paths are
     /// reported explicitly rather than routed through the legacy V1 store.
     pub fn require_capability(&self, capability: CompactCapability) -> Result<()> {
-        if self.supported_capabilities().contains(&capability) {
+        if self.available_capabilities().contains(&capability) {
             Ok(())
         } else {
             Err(StoreError::UnsupportedCompactCapability(capability.label()))

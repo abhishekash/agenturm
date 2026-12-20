@@ -1,14 +1,14 @@
 //! Synthetic end-to-end entrypoint and initialization controls for C10.
 
 use super::{
-    COMPACT_SCHEMA36_CONTRACT, COMPACT_SCHEMA36_V1_CONTRACT, CandidateCapability, CandidateError,
-    InitializationStage, SUPPORTED_CANDIDATE_CAPABILITIES, SyntheticCandidateFixture,
+    COMPACT_SCHEMA36_CONTRACT, COMPACT_SCHEMA36_V1_CONTRACT, CandidateError, InitializationStage,
+    SyntheticCandidateFixture,
 };
 use crate::v2_admission;
 use crate::v2_receipts::AdmissionOutcome;
 use crate::{
-    ObservationBatch, ObservationIdentity, ObservationKind, SessionQuery, StoredObservation,
-    StoredScope,
+    CompactCapability, ObservationBatch, ObservationIdentity, ObservationKind, SessionQuery,
+    StoredObservation, StoredScope,
 };
 use agenturm_kernel::retained_history::UsageHistoryQuery;
 use agenturm_kernel::{ObservationQuery, ReadSnapshot};
@@ -20,17 +20,18 @@ const SESSION: &str = "session-c10";
 
 #[test]
 fn c10_supported_candidate_surface_is_explicit_and_narrow() {
+    let candidate = SyntheticCandidateFixture::create().expect("create synthetic candidate");
     assert_eq!(
-        SUPPORTED_CANDIDATE_CAPABILITIES,
+        candidate.available_capabilities(),
         &[
-            CandidateCapability::BatchAdmission,
-            CandidateCapability::ObservationHistory,
-            CandidateCapability::TurnHistory,
-            CandidateCapability::WorkerHistory,
-            CandidateCapability::SessionRoster,
-            CandidateCapability::UsageProjection,
-            CandidateCapability::TelemetryAdmission,
-            CandidateCapability::PushExport,
+            CompactCapability::BatchAdmission,
+            CompactCapability::ObservationHistory,
+            CompactCapability::TurnHistory,
+            CompactCapability::WorkerHistory,
+            CompactCapability::SessionRoster,
+            CompactCapability::UsageProjection,
+            CompactCapability::TelemetryAdmission,
+            CompactCapability::PushExport,
         ]
     );
 }

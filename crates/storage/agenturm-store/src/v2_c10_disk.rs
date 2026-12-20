@@ -2027,7 +2027,19 @@ fn compact_store_public_entrypoint_is_explicit_and_never_uses_legacy_dispatch() 
     .expect("read compact schema version");
     assert_eq!(schema_version, 36);
     assert_eq!(
-        compact.supported_capabilities(),
+        CompactStore::supported_capabilities(),
+        &[
+            CompactCapability::BatchAdmission,
+            CompactCapability::ObservationHistory,
+            CompactCapability::TurnHistory,
+            CompactCapability::WorkerHistory,
+            CompactCapability::SessionRoster,
+            CompactCapability::UsageProjection,
+        ],
+        "the C24 associated function keeps its original capability list",
+    );
+    assert_eq!(
+        compact.available_capabilities(),
         &[
             CompactCapability::BatchAdmission,
             CompactCapability::ObservationHistory,
@@ -2334,7 +2346,7 @@ fn compact_store_opens_c24_format_v1_unchanged_with_only_its_original_capabiliti
         super::COMPACT_SCHEMA36_V1_CONTRACT.format_contract_version
     );
     assert_eq!(
-        reopened.supported_capabilities(),
+        reopened.available_capabilities(),
         &[
             CompactCapability::BatchAdmission,
             CompactCapability::ObservationHistory,
