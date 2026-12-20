@@ -3009,6 +3009,19 @@ fn v2_d03_fresh_v4_admission_archive_exact_read_and_integrity() {
         access_domain,
     )
     .expect("construct exact v4 evidence owner");
+    let oversized_archive = std::iter::repeat_with(|| super::EvidenceArchiveInputV4 {
+        owner: owner.clone(),
+        locator: current.clone(),
+        payload: Vec::new(),
+    })
+    .take(crate::evidence_blocks::MAX_ARCHIVE_INPUT_RECORDS + 1)
+    .collect::<Vec<_>>();
+    let oversized_result =
+        compact.archive_v4_evidence_records(&scope, &grant, &oversized_archive, 29);
+    assert!(
+        matches!(oversized_result, Err(StoreError::CompactStore(message)) if message.contains("limit is 4096")),
+        "v4 archive facade enforces D02's bound before processing inputs"
+    );
     let duplicate_archive = compact.archive_v4_evidence_records(
         &scope,
         &grant,
@@ -3051,15 +3064,22 @@ fn v2_d03_fresh_v4_admission_archive_exact_read_and_integrity() {
         .archive_v4_evidence_records(
             &scope,
             &grant,
-            &[super::EvidenceArchiveInputV4 {
-                owner: owner.clone(),
-                locator: current,
-                payload: b"exact v4 evidence payload".to_vec(),
-            }],
+            &[
+                super::EvidenceArchiveInputV4 {
+                    owner: owner.clone(),
+                    locator: prior,
+                    payload: b"prior exact v4 evidence payload".to_vec(),
+                },
+                super::EvidenceArchiveInputV4 {
+                    owner: owner.clone(),
+                    locator: current,
+                    payload: b"exact v4 evidence payload".to_vec(),
+                },
+            ],
             30,
         )
         .expect("archive v4 payload and update its exact locator");
-    assert_eq!(archived.archived_records, 1);
+    assert_eq!(archived.archived_records, 2);
     let authorized_sessions = ["fixture.session".to_owned()].into_iter().collect();
     let exact_block: (i64, Vec<u8>) = compact
         .connection
@@ -3098,6 +3118,27 @@ fn v2_d03_fresh_v4_admission_archive_exact_read_and_integrity() {
             rusqlite::params![exact_block.1, exact_block.0],
         )
         .expect("restore the exact frame after pre-decode authorization check");
+    let prior_read = compact
+        .read_archived_evidence_revision_v4(
+            &scope,
+            &grant,
+            &owner,
+            &authorized_sessions,
+            "fixture.event",
+            Some("fixture.worker"),
+            Some("fixture.turn"),
+            Some(agenturm_kernel::ReadSnapshot::from(first_sequence)),
+        )
+        .expect("read exact archived v4 revision at prior receipt");
+    match prior_read {
+        super::ExactEvidenceReadV4::Archived(envelope) => {
+            assert_eq!(envelope.revision, 1);
+            assert_eq!(envelope.payload, b"prior exact v4 evidence payload");
+        }
+        super::ExactEvidenceReadV4::Unavailable | super::ExactEvidenceReadV4::Stale => {
+            panic!("prior receipt watermark must resolve archived revision one")
+        }
+    }
     let read = compact
         .read_archived_evidence_revision_v4(
             &scope,
@@ -3107,7 +3148,7 @@ fn v2_d03_fresh_v4_admission_archive_exact_read_and_integrity() {
             "fixture.event",
             Some("fixture.worker"),
             Some("fixture.turn"),
-            None,
+            Some(agenturm_kernel::ReadSnapshot::from(correction_sequence)),
         )
         .expect("read exact archived v4 revision");
     match read {

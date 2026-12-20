@@ -418,6 +418,14 @@ impl CompactStore {
                 "v4 exact evidence archival",
             ));
         }
+        if inputs.len() > evidence_blocks::MAX_ARCHIVE_INPUT_RECORDS {
+            return Err(map_evidence_error(
+                EvidenceBlockError::TooManyInputRecords {
+                    count: inputs.len(),
+                    limit: evidence_blocks::MAX_ARCHIVE_INPUT_RECORDS,
+                },
+            ));
+        }
         self.verify_write_admission().map_err(map_candidate_error)?;
         self.verify_private_telemetry_storage()?;
         let transaction = self

@@ -939,7 +939,7 @@ pub(crate) fn validate_integrity(
                 *block_id,
                 *record_ordinal,
             )?,
-            LocatorState::Retired => {}
+            LocatorState::Retired => validate_retired_observation(connection, &locator)?,
         }
     }
     validate_archive_slot_coverage(connection)
@@ -1403,11 +1403,6 @@ fn validate_manifest_before_insert(
     transaction: &Transaction<'_>,
     source_key: i64,
 ) -> Result<(), EvidenceLocatorError> {
-    let actual_count: i64 = transaction.query_row(
-        "SELECT COUNT(*) FROM agenturm_v4_observation_locators WHERE source_key = ?1",
-        [source_key],
-        |row| row.get(0),
-    )?;
     let manifest_count: Option<i64> = transaction
         .query_row(
             "SELECT CASE WHEN typeof(locator_count) = 'integer' AND locator_count > 0
@@ -1418,13 +1413,29 @@ fn validate_manifest_before_insert(
             |row| row.get(0),
         )
         .optional()?;
-    match (actual_count, manifest_count) {
-        (0, None) => Ok(()),
-        (actual, Some(manifest)) if actual > 0 && manifest == actual => Ok(()),
-        _ => Err(EvidenceLocatorError::CorruptState(
-            "source locator manifest count does not match before insert",
-        )),
+    match manifest_count {
+        Some(count) if count > 0 => return Ok(()),
+        Some(_) => {
+            return Err(EvidenceLocatorError::CorruptState(
+                "source locator manifest count is invalid before insert",
+            ));
+        }
+        None => {}
     }
+    let has_existing_locators: bool = transaction.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM agenturm_v4_observation_locators
+             WHERE source_key = ?1
+         )",
+        [source_key],
+        |row| row.get(0),
+    )?;
+    if has_existing_locators {
+        return Err(EvidenceLocatorError::CorruptState(
+            "source locator manifest is missing before insert",
+        ));
+    }
+    Ok(())
 }
 
 fn increment_manifest_in(
@@ -1571,15 +1582,51 @@ fn validate_source_and_sequence(
              WHERE source_key = ?1 AND typeof(source_id) = 'blob'
                AND length(source_id) BETWEEN 1 AND 96
          ) AND EXISTS(
-             SELECT 1 FROM agenturm_history_batches
-             WHERE sequence = ?2 AND typeof(sequence) = 'integer' AND sequence > 0
-         )",
+             SELECT 1
+             FROM agenturm_v2_source_keys AS source
+             JOIN agenturm_history_batches AS batch
+               ON batch.sequence = ?2
+             JOIN agenturm_ingest_receipts AS receipt
+               ON receipt.request_id = batch.request_id
+             WHERE source.source_key = ?1
+               AND typeof(batch.sequence) = 'integer' AND batch.sequence > 0
+               AND CAST(source.source_id AS TEXT) = receipt.source_id COLLATE BINARY
+          )",
         params![source_key, history_sequence],
         |row| row.get(0),
     )?;
     if !valid {
         return Err(EvidenceLocatorError::CorruptState(
             "locator source or history batch is missing",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_retired_observation(
+    connection: &rusqlite::Connection,
+    locator: &ObservationLocator,
+) -> Result<(), EvidenceLocatorError> {
+    let retired_digest: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT retired.event_digest
+             FROM agenturm_v2_source_keys AS source
+             JOIN agenturm_retired_observations AS retired
+               ON retired.source_id = CAST(source.source_id AS TEXT) COLLATE BINARY
+             WHERE source.source_key = ?1
+               AND retired.event_id = ?2 COLLATE BINARY
+               AND retired.revision = ?3",
+            params![
+                locator.source_key,
+                locator.event_id,
+                i64::from(locator.revision)
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if retired_digest.as_deref() != Some(locator.event_digest.as_slice()) {
+        return Err(EvidenceLocatorError::CorruptState(
+            "retired locator differs from its retired observation digest",
         ));
     }
     Ok(())
@@ -1938,13 +1985,25 @@ mod tests {
         connection
             .execute_batch(
                 "PRAGMA foreign_keys = ON;
-                 CREATE TABLE agenturm_v2_source_keys (
-                     source_key INTEGER PRIMARY KEY NOT NULL CHECK(source_key > 0),
-                     source_id BLOB NOT NULL
-                 );
-                  CREATE TABLE agenturm_history_batches (
-                      sequence INTEGER PRIMARY KEY NOT NULL CHECK(sequence > 0)
+                  CREATE TABLE agenturm_v2_source_keys (
+                      source_key INTEGER PRIMARY KEY NOT NULL CHECK(source_key > 0),
+                      source_id BLOB NOT NULL
                   );
+                  CREATE TABLE agenturm_ingest_receipts (
+                      request_id TEXT PRIMARY KEY NOT NULL,
+                      source_id TEXT NOT NULL
+                  );
+                  CREATE TABLE agenturm_history_batches (
+                       sequence INTEGER PRIMARY KEY NOT NULL CHECK(sequence > 0),
+                       request_id TEXT NOT NULL
+                   );
+                  CREATE TABLE agenturm_retired_observations (
+                      source_id TEXT NOT NULL,
+                      event_id TEXT NOT NULL,
+                      revision INTEGER NOT NULL,
+                      event_digest BLOB NOT NULL,
+                      PRIMARY KEY(source_id, event_id, revision)
+                   );
                   CREATE TABLE agenturm_v2_session_keys (
                       source_key INTEGER NOT NULL,
                       session_key INTEGER NOT NULL,
@@ -1973,7 +2032,10 @@ mod tests {
                  );
                  INSERT INTO agenturm_v2_source_keys(source_key, source_id)
                      VALUES (1, X'736f757263652e61');
-                 INSERT INTO agenturm_history_batches(sequence) VALUES (10), (11);
+                  INSERT INTO agenturm_ingest_receipts(request_id, source_id)
+                      VALUES ('request.a', 'source.a');
+                  INSERT INTO agenturm_history_batches(sequence, request_id)
+                      VALUES (10, 'request.a'), (11, 'request.a');
                  INSERT INTO agenturm_evidence_blocks
                      (block_id, source_id, session_id, access_domain, record_count)
                      VALUES (7, 'source.a', NULL, 'private', 1);",
@@ -2227,6 +2289,14 @@ mod tests {
             )
             .expect("read logical-row manifest count");
         assert_eq!(count, 1, "state changes do not change logical row count");
+        transaction
+            .execute(
+                "INSERT INTO agenturm_retired_observations
+                     (source_id, event_id, revision, event_digest)
+                 VALUES ('source.a', 'event/one', 0, ?1)",
+                [[0x5a; 32].as_slice()],
+            )
+            .expect("record matching retired observation");
         validate_integrity(&transaction).expect("validate retired locator and manifest");
         transaction.commit().expect("commit locator state fixture");
     }
@@ -2463,6 +2533,35 @@ mod tests {
     }
 
     #[test]
+    fn v2_d03_sequence_must_belong_to_locator_source_receipt() {
+        let mut connection = database();
+        connection
+            .execute_batch(
+                "INSERT INTO agenturm_v2_source_keys(source_key, source_id)
+                     VALUES (2, X'736f757263652e62');
+                 INSERT INTO agenturm_ingest_receipts(request_id, source_id)
+                     VALUES ('request.b', 'source.b');
+                 INSERT INTO agenturm_history_batches(sequence, request_id)
+                     VALUES (12, 'request.b');",
+            )
+            .expect("install second source receipt");
+        let transaction = connection
+            .transaction()
+            .expect("begin cross-source sequence fixture");
+        let mut mismatched = locator(LocatorState::Hot);
+        mismatched.history_sequence = 12;
+        assert!(matches!(
+            insert_locator_in(&transaction, &mismatched),
+            Err(EvidenceLocatorError::InvalidInput(
+                "source key or history sequence"
+            ))
+        ));
+        transaction
+            .rollback()
+            .expect("discard cross-source sequence fixture");
+    }
+
+    #[test]
     fn v2_d03_slot_archive_locators_cover_block_ordinals_one_to_one() {
         let mut connection = database();
         let archive = locator(LocatorState::Hot);
@@ -2559,6 +2658,14 @@ mod tests {
                 [lower_revision.event_digest.as_slice()],
             )
             .expect("insert retained observation for hot locator");
+        transaction
+            .execute(
+                "INSERT INTO agenturm_retired_observations
+                     (source_id, event_id, revision, event_digest)
+                 VALUES ('source.a', 'event/one', 2, ?1)",
+                [higher_revision.event_digest.as_slice()],
+            )
+            .expect("insert matching retired winner");
         assert_eq!(
             latest_locator_in(&transaction, 1, None, "event/one", 9, None, None)
                 .expect("no revision is eligible"),
@@ -2575,6 +2682,19 @@ mod tests {
             Some(higher_revision)
         );
         validate_integrity(&transaction).expect("validate both logical revisions");
+        transaction
+            .execute(
+                "UPDATE agenturm_retired_observations SET event_digest = ?1
+                 WHERE source_id = 'source.a' AND event_id = 'event/one' AND revision = 2",
+                [[0x33; 32].as_slice()],
+            )
+            .expect("tamper retired observation digest");
+        assert!(matches!(
+            validate_integrity(&transaction),
+            Err(EvidenceLocatorError::CorruptState(
+                "retired locator differs from its retired observation digest"
+            ))
+        ));
         transaction.commit().expect("commit exact winner fixture");
     }
 
