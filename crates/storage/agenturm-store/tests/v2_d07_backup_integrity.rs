@@ -232,9 +232,7 @@ fn read_compaction_grant(database: &Path) -> HistoryCompactionGrant {
     HistoryCompactionGrant {
         source_id: SOURCE.to_owned(),
         session_id: Some(SESSION.to_owned()),
-        kind: KIND.to_owned(),
-        observation_kind_code: v2_kind::kind_code_for_name("message")
-            .expect("message is a stable observation kind"),
+        kind: ContentKind::CodexUserText,
         source_fingerprint: FINGERPRINT,
         epoch,
         nonce: nonce.try_into().expect("grant nonce has exact length"),

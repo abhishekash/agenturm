@@ -45,10 +45,19 @@ pub enum ContentKind {
     EvalResultDetail,
     #[serde(rename = "telemetry.log_text")]
     TelemetryLogText,
+    #[serde(rename = "usage")]
+    Usage,
+    #[serde(rename = "trace_span")]
+    TraceSpan,
+    #[serde(rename = "metric_point")]
+    MetricPoint,
+    #[serde(rename = "trace_span_summary")]
+    TraceSpanSummary,
 }
 
 impl ContentKind {
-    fn as_str(self) -> &'static str {
+    /// Returns the stable string stored for this exact content grant kind.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::PiUserText => "pi.user_text",
             Self::PiEditDetail => "pi.edit_detail",
@@ -66,6 +75,10 @@ impl ContentKind {
             Self::TelemetrySpanPayload => "telemetry.span_payload",
             Self::EvalResultDetail => "eval.result_detail",
             Self::TelemetryLogText => "telemetry.log_text",
+            Self::Usage => "usage",
+            Self::TraceSpan => "trace_span",
+            Self::MetricPoint => "metric_point",
+            Self::TraceSpanSummary => "trace_span_summary",
         }
     }
 
@@ -84,7 +97,72 @@ impl ContentKind {
             Self::CodexEditDetail | Self::ClaudeEditDetail => Some("file_edit"),
             Self::PiEditDetail | Self::OpenCodeEditDetail => Some("file_change"),
             Self::PiMcpDetail | Self::CodexCommandDetail => Some("tool"),
+            Self::TelemetrySpanPayload
+            | Self::EvalResultDetail
+            | Self::TelemetryLogText
+            | Self::Usage
+            | Self::TraceSpan
+            | Self::MetricPoint
+            | Self::TraceSpanSummary => None,
+        }
+    }
+
+    /// Resolves an exact metadata archive target without accepting a separate
+    /// caller-supplied kind string or observation discriminator.
+    pub(crate) const fn archive_target(self) -> Option<ArchiveTarget> {
+        match self {
+            Self::PiUserText
+            | Self::CodexUserText
+            | Self::ClaudeUserText
+            | Self::KiroUserText
+            | Self::OpenCodeUserText => Some(ArchiveTarget::Message),
+            Self::CodexMcpPayload | Self::ClaudeMcpPayload => Some(ArchiveTarget::McpCall),
+            Self::CodexEditDetail | Self::ClaudeEditDetail => Some(ArchiveTarget::FileEdit),
+            Self::PiEditDetail | Self::OpenCodeEditDetail => Some(ArchiveTarget::FileChange),
+            Self::PiMcpDetail | Self::CodexCommandDetail => Some(ArchiveTarget::Tool),
+            Self::Usage => Some(ArchiveTarget::Usage),
+            Self::TraceSpan => Some(ArchiveTarget::TraceSpan),
+            Self::MetricPoint => Some(ArchiveTarget::MetricPoint),
+            Self::TraceSpanSummary => Some(ArchiveTarget::TraceSpanSummary),
             Self::TelemetrySpanPayload | Self::EvalResultDetail | Self::TelemetryLogText => None,
+        }
+    }
+
+    /// Returns the stable observation discriminator for an approved archive
+    /// target. The target selection itself remains the typed mapping above.
+    pub fn archive_target_code(self) -> Option<i64> {
+        self.archive_target().map(ArchiveTarget::kind_code)
+    }
+}
+
+/// Typed target for one exact archived observation kind. Keeping this enum
+/// separate from the durable grant string prevents a caller from pairing one
+/// content grant with an unrelated stable kind code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ArchiveTarget {
+    Message,
+    McpCall,
+    FileEdit,
+    FileChange,
+    Tool,
+    Usage,
+    TraceSpan,
+    MetricPoint,
+    TraceSpanSummary,
+}
+
+impl ArchiveTarget {
+    pub(crate) const fn kind_code(self) -> i64 {
+        match self {
+            Self::Message => crate::v2_kind::KIND_CODE_MESSAGE,
+            Self::McpCall => crate::v2_kind::KIND_CODE_MCP_CALL,
+            Self::FileEdit => crate::v2_kind::KIND_CODE_FILE_EDIT,
+            Self::FileChange => crate::v2_kind::KIND_CODE_FILE_CHANGE,
+            Self::Tool => crate::v2_kind::KIND_CODE_TOOL,
+            Self::Usage => crate::v2_kind::KIND_CODE_USAGE,
+            Self::TraceSpan => crate::v2_kind::KIND_CODE_TRACE_SPAN,
+            Self::MetricPoint => crate::v2_kind::KIND_CODE_METRIC_POINT,
+            Self::TraceSpanSummary => crate::v2_kind::KIND_CODE_TRACE_SPAN_SUMMARY,
         }
     }
 }
@@ -197,6 +275,31 @@ pub struct CodexOperationEvidence {
 }
 
 pub(super) fn create_schema(connection: &Connection, version: i64) -> Result<()> {
+    create_schema_with_archive_grants(connection, version, false)
+}
+
+/// Replaces the empty grant table created by the shared C09 installer with
+/// the fresh-only format-v5 contract. Existing rows are refused so this helper
+/// cannot silently migrate or relabel a v4 history.
+pub(super) fn create_fresh_v5_schema(connection: &Connection) -> Result<()> {
+    let rows: i64 =
+        connection.query_row("SELECT COUNT(*) FROM agenturm_content_grants", [], |row| {
+            row.get(0)
+        })?;
+    if rows != 0 {
+        return Err(StoreError::Invalid(
+            "format-v5 content grants require a fresh empty grant table",
+        ));
+    }
+    connection.execute_batch("DROP TABLE agenturm_content_grants;")?;
+    create_schema_with_archive_grants(connection, SCHEMA_VERSION, true)
+}
+
+fn create_schema_with_archive_grants(
+    connection: &Connection,
+    version: i64,
+    include_archive_grants: bool,
+) -> Result<()> {
     let rule = match version {
         9 => "kind = 'pi.user_text'",
         11 => {
@@ -231,6 +334,9 @@ pub(super) fn create_schema(connection: &Connection, version: i64) -> Result<()>
         }
         26 => {
             "kind IN ('pi.user_text', 'pi.edit_detail', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text')"
+        }
+        27..=SCHEMA_VERSION if include_archive_grants => {
+            "kind IN ('pi.user_text', 'pi.edit_detail', 'pi.mcp_payload', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text', 'usage', 'trace_span', 'metric_point', 'trace_span_summary')"
         }
         27..=SCHEMA_VERSION => {
             "kind IN ('pi.user_text', 'pi.edit_detail', 'pi.mcp_payload', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text')"
@@ -767,6 +873,130 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn archive_targets_are_typed_exact_and_leave_private_text_unmapped() {
+        let mappings = [
+            (
+                ContentKind::Usage,
+                "usage",
+                ArchiveTarget::Usage,
+                crate::v2_kind::KIND_CODE_USAGE,
+            ),
+            (
+                ContentKind::TraceSpan,
+                "trace_span",
+                ArchiveTarget::TraceSpan,
+                crate::v2_kind::KIND_CODE_TRACE_SPAN,
+            ),
+            (
+                ContentKind::MetricPoint,
+                "metric_point",
+                ArchiveTarget::MetricPoint,
+                crate::v2_kind::KIND_CODE_METRIC_POINT,
+            ),
+            (
+                ContentKind::TraceSpanSummary,
+                "trace_span_summary",
+                ArchiveTarget::TraceSpanSummary,
+                crate::v2_kind::KIND_CODE_TRACE_SPAN_SUMMARY,
+            ),
+        ];
+        for (kind, stored_name, target, code) in mappings {
+            assert_eq!(kind.as_str(), stored_name);
+            assert_eq!(
+                serde_json::to_value(kind).expect("serialize grant kind"),
+                serde_json::Value::String(stored_name.to_owned())
+            );
+            assert_eq!(kind.archive_target(), Some(target));
+            assert_eq!(target.kind_code(), code);
+            assert_eq!(kind.archive_target_code(), Some(code));
+            assert_eq!(
+                crate::v2_kind::kind_spec(code)
+                    .expect("known archive target")
+                    .name,
+                stored_name
+            );
+        }
+
+        assert_eq!(
+            ContentKind::TelemetrySpanPayload.archive_target(),
+            None,
+            "attached telemetry input/output is a private-text grant, not an archive target"
+        );
+        assert_eq!(ContentKind::EvalResultDetail.archive_target(), None);
+        assert_eq!(ContentKind::TelemetryLogText.archive_target(), None);
+
+        // Existing operation mappings stay identical.
+        assert_eq!(
+            ContentKind::CodexMcpPayload.archive_target(),
+            Some(ArchiveTarget::McpCall)
+        );
+        assert_eq!(
+            ContentKind::ClaudeEditDetail.archive_target(),
+            Some(ArchiveTarget::FileEdit)
+        );
+        assert_eq!(
+            ContentKind::PiEditDetail.archive_target(),
+            Some(ArchiveTarget::FileChange)
+        );
+        assert_eq!(
+            ContentKind::PiMcpDetail.archive_target(),
+            Some(ArchiveTarget::Tool)
+        );
+        assert_eq!(
+            ContentKind::CodexCommandDetail.archive_target(),
+            Some(ArchiveTarget::Tool)
+        );
+    }
+
+    #[test]
+    fn fresh_v5_grant_schema_alone_accepts_the_four_metadata_kinds() {
+        let make_connection = || {
+            let connection = Connection::open_in_memory().unwrap();
+            connection.execute_batch("PRAGMA user_version=36;").unwrap();
+            connection
+        };
+        let insert_grant = |connection: &Connection, kind: &str| {
+            connection.execute(
+                "INSERT INTO agenturm_content_grants
+                 (source_id, kind, source_fingerprint, epoch, nonce, enabled)
+                 VALUES ('fixture.source', ?1, zeroblob(32), 1, zeroblob(16), 1)",
+                [kind],
+            )
+        };
+
+        let legacy = make_connection();
+        create_schema(&legacy, SCHEMA_VERSION).unwrap();
+        for kind in ["usage", "trace_span", "metric_point", "trace_span_summary"] {
+            assert!(
+                insert_grant(&legacy, kind).is_err(),
+                "legacy/v4 grant schema must not accept {kind}"
+            );
+        }
+        assert!(insert_grant(&legacy, "codex.user_text").is_ok());
+        assert!(create_fresh_v5_schema(&legacy).is_err());
+        assert!(
+            insert_grant(&legacy, "trace_span").is_err(),
+            "a populated v4 grant table must not be widened in place"
+        );
+
+        let fresh_v5 = make_connection();
+        create_schema(&fresh_v5, SCHEMA_VERSION).unwrap();
+        create_fresh_v5_schema(&fresh_v5).unwrap();
+        for kind in ["usage", "trace_span", "metric_point", "trace_span_summary"] {
+            assert!(
+                insert_grant(&fresh_v5, kind).is_ok(),
+                "fresh-v5 grant schema must accept {kind}"
+            );
+        }
+        for unsupported in ["credit_usage", "reported_cost", "span_token_usage"] {
+            assert!(
+                insert_grant(&fresh_v5, unsupported).is_err(),
+                "fresh-v5 must not grant {unsupported}"
+            );
+        }
+    }
 
     fn scratch(case: &str) -> PathBuf {
         use std::io::ErrorKind;

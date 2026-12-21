@@ -11,9 +11,17 @@
 //! revalidates the exact candidate fingerprints, grant, retention barrier,
 //! snapshot/incarnation and correction status. Block insertion, locator
 //! transitions and hot-row deletion then share one atomic transaction.
+//!
+//! Compaction stores only the admitted observation's `kind_json` metadata.
+//! Attached telemetry input/output text in `agenturm_telemetry_payloads` is
+//! intentionally outside this format and is never selected or archived here.
 
+#[cfg(not(test))]
+use crate::ContentKind;
 use crate::evidence_blocks::{self, EvidenceArchiveAssignment, EvidenceOwner, EvidenceRecord};
 use crate::evidence_envelope::EvidenceEnvelopeV4;
+#[cfg(test)]
+use agenturm_store::ContentKind;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::fmt::{self, Display, Formatter};
@@ -31,12 +39,9 @@ const MAX_COMPACTION_PAYLOAD_BYTES: usize = crate::evidence_envelope::MAX_PAYLOA
 pub(crate) struct HistoryCompactionGrant {
     pub(crate) source_id: String,
     pub(crate) session_id: Option<String>,
-    pub(crate) kind: String,
-    /// The stored observation kind that `kind` authorizes, resolved from the
-    /// content-grant contract by the caller. Callers derive it with
-    /// `ContentKind::observation_kind_name` and `v2_kind::kind_code_for_name`
-    /// so the mapping has one owner and this module carries no provider names.
-    pub(crate) observation_kind_code: i64,
+    /// The exact content-grant kind. Its archive target is resolved centrally;
+    /// callers cannot pair a grant string with a separate observation code.
+    pub(crate) kind: ContentKind,
     pub(crate) source_fingerprint: [u8; 32],
     pub(crate) epoch: i64,
     pub(crate) nonce: [u8; 16],
@@ -633,7 +638,7 @@ fn verify_grant(
             "SELECT source_fingerprint, epoch, nonce, enabled
              FROM agenturm_content_grants
              WHERE source_id=?1 AND kind=?2",
-            params![grant.source_id, grant.kind],
+            params![grant.source_id, grant.kind.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
@@ -768,15 +773,20 @@ impl SnapshotFence {
     }
 }
 
-/// Accepts only an observation kind code that the stable kind contract
-/// defines. The caller resolves the content grant kind to this code through
-/// the content-grant contract; a grant without an exact observation-kind
-/// mapping must not reach compaction.
+/// Resolves only a centrally typed content-grant target. A grant without an
+/// exact mapping must not reach compaction.
 fn observation_kind_for_grant(
     grant: &HistoryCompactionGrant,
 ) -> Result<i64, HistoryCompactionError> {
-    crate::v2_kind::kind_spec(grant.observation_kind_code)
-        .map(|_| grant.observation_kind_code)
+    let kind_code =
+        grant
+            .kind
+            .archive_target_code()
+            .ok_or(HistoryCompactionError::InvalidRequest(
+                "content grant kind has no exact observation-kind mapping",
+            ))?;
+    crate::v2_kind::kind_spec(kind_code)
+        .map(|_| kind_code)
         .map_err(|_| {
             HistoryCompactionError::InvalidRequest(
                 "content grant kind has no exact observation-kind mapping",

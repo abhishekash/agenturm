@@ -54,24 +54,7 @@ fn table_exists(connection: &Connection, name: &str) -> Result<bool> {
 type RawCodexEvidenceRow = (String, String, String, i64, Option<String>, Option<i64>);
 
 fn kind_str(kind: ContentKind) -> &'static str {
-    match kind {
-        ContentKind::PiUserText => "pi.user_text",
-        ContentKind::PiEditDetail => "pi.edit_detail",
-        ContentKind::PiMcpDetail => "pi.mcp_payload",
-        ContentKind::ClaudeMcpPayload => "claude.mcp_payload",
-        ContentKind::CodexUserText => "codex.user_text",
-        ContentKind::ClaudeUserText => "claude.user_text",
-        ContentKind::KiroUserText => "kiro.user_text",
-        ContentKind::OpenCodeUserText => "opencode.user_text",
-        ContentKind::CodexMcpPayload => "codex.mcp_payload",
-        ContentKind::CodexEditDetail => "codex.edit_detail",
-        ContentKind::ClaudeEditDetail => "claude.edit_detail",
-        ContentKind::OpenCodeEditDetail => "opencode.edit_detail",
-        ContentKind::CodexCommandDetail => "codex.command_detail",
-        ContentKind::TelemetrySpanPayload => "telemetry.span_payload",
-        ContentKind::EvalResultDetail => "eval.result_detail",
-        ContentKind::TelemetryLogText => "telemetry.log_text",
-    }
+    kind.as_str()
 }
 
 pub(super) fn install_projection_schema(connection: &Connection) -> Result<()> {
