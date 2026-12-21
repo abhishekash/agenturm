@@ -290,6 +290,52 @@ pub(crate) fn validate_schema(
     Ok(())
 }
 
+/// Validates the exact V4 locator objects plus the V5 owner-time index. The
+/// V4 validator above intentionally remains strict and rejects this extension.
+pub(crate) fn validate_schema_v5(
+    connection: &rusqlite::Connection,
+) -> Result<(), EvidenceLocatorError> {
+    let mut statement = connection.prepare(
+        "SELECT type, name, sql FROM sqlite_schema
+         WHERE name NOT LIKE 'sqlite_%'
+           AND (name IN (?1, ?2, ?3, ?4)
+                OR tbl_name IN (?1, ?2, ?3, ?4))
+         ORDER BY type, name
+         LIMIT 5",
+    )?;
+    let objects = statement
+        .query_map(
+            params![
+                LOCATOR_TABLE,
+                SEQUENCE_INDEX,
+                MANIFEST_TABLE,
+                crate::v5_locator_index::INDEX_NAME
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut expected = SCHEMA_OBJECTS
+        .iter()
+        .map(|(kind, name, sql)| ((*kind).to_owned(), (*name).to_owned(), (*sql).to_owned()))
+        .collect::<Vec<_>>();
+    expected.push((
+        "index".to_owned(),
+        crate::v5_locator_index::INDEX_NAME.to_owned(),
+        crate::v5_locator_index::INDEX_SQL.to_owned(),
+    ));
+    expected.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+    if objects != expected {
+        return Err(EvidenceLocatorError::SchemaMismatch);
+    }
+    Ok(())
+}
+
 /// Inserts a hot or retired logical revision in the caller's transaction. Use
 /// [`insert_archived_locator_in`] when an exact encoded envelope is available.
 /// An identical retry is a no-op; an existing key with different immutable
@@ -560,7 +606,58 @@ pub(crate) fn lookup_locator_in(
     requested_worker_id: Option<&str>,
     requested_turn_id: Option<&str>,
 ) -> Result<Option<ObservationLocator>, EvidenceLocatorError> {
-    validate_schema(transaction)?;
+    lookup_locator_with_schema(
+        transaction,
+        source_key,
+        requested_session_id,
+        event_id,
+        revision,
+        snapshot_sequence,
+        requested_worker_id,
+        requested_turn_id,
+        validate_schema,
+    )
+}
+
+/// Exact lookup for the composed V5 contract. It differs only in permitting
+/// the V5 owner-time index beside the otherwise byte-identical V4 locator set.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lookup_locator_v5_in(
+    transaction: &Transaction<'_>,
+    source_key: i64,
+    requested_session_id: Option<&str>,
+    event_id: &str,
+    revision: u32,
+    snapshot_sequence: Option<u64>,
+    requested_worker_id: Option<&str>,
+    requested_turn_id: Option<&str>,
+) -> Result<Option<ObservationLocator>, EvidenceLocatorError> {
+    lookup_locator_with_schema(
+        transaction,
+        source_key,
+        requested_session_id,
+        event_id,
+        revision,
+        snapshot_sequence,
+        requested_worker_id,
+        requested_turn_id,
+        validate_schema_v5,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lookup_locator_with_schema(
+    transaction: &Transaction<'_>,
+    source_key: i64,
+    requested_session_id: Option<&str>,
+    event_id: &str,
+    revision: u32,
+    snapshot_sequence: Option<u64>,
+    requested_worker_id: Option<&str>,
+    requested_turn_id: Option<&str>,
+    validate: fn(&rusqlite::Connection) -> Result<(), EvidenceLocatorError>,
+) -> Result<Option<ObservationLocator>, EvidenceLocatorError> {
+    validate(transaction)?;
     validate_identity(source_key, event_id)?;
     validate_requested_scope(requested_session_id, requested_worker_id, requested_turn_id)?;
     let snapshot_sequence = snapshot_sequence
@@ -874,7 +971,20 @@ fn ensure_no_duplicate_eligible_revisions(
 pub(crate) fn validate_integrity(
     connection: &rusqlite::Connection,
 ) -> Result<(), EvidenceLocatorError> {
-    validate_schema(connection)?;
+    validate_integrity_with_schema(connection, validate_schema)
+}
+
+pub(crate) fn validate_integrity_v5(
+    connection: &rusqlite::Connection,
+) -> Result<(), EvidenceLocatorError> {
+    validate_integrity_with_schema(connection, validate_schema_v5)
+}
+
+fn validate_integrity_with_schema(
+    connection: &rusqlite::Connection,
+    validate: fn(&rusqlite::Connection) -> Result<(), EvidenceLocatorError>,
+) -> Result<(), EvidenceLocatorError> {
+    validate(connection)?;
     validate_manifest_counts(connection)?;
 
     let mut statement = connection.prepare(
@@ -1012,6 +1122,12 @@ pub(crate) fn validate_source_integrity_in(
     transaction: &Transaction<'_>,
 ) -> Result<(), EvidenceLocatorError> {
     validate_integrity(transaction)
+}
+
+pub(crate) fn validate_source_integrity_v5_in(
+    transaction: &Transaction<'_>,
+) -> Result<(), EvidenceLocatorError> {
+    validate_integrity_v5(transaction)
 }
 
 struct RawLocator {
@@ -1730,7 +1846,42 @@ pub(crate) fn validate_archive_scope_in(
     expected_session_id: Option<&str>,
     expected_access_domain: &str,
 ) -> Result<(), EvidenceLocatorError> {
-    validate_schema(transaction)?;
+    validate_archive_scope_with_schema(
+        transaction,
+        locator,
+        expected_source_id,
+        expected_session_id,
+        expected_access_domain,
+        validate_schema,
+    )
+}
+
+pub(crate) fn validate_archive_scope_v5_in(
+    transaction: &Transaction<'_>,
+    locator: &ObservationLocator,
+    expected_source_id: &str,
+    expected_session_id: Option<&str>,
+    expected_access_domain: &str,
+) -> Result<(), EvidenceLocatorError> {
+    validate_archive_scope_with_schema(
+        transaction,
+        locator,
+        expected_source_id,
+        expected_session_id,
+        expected_access_domain,
+        validate_schema_v5,
+    )
+}
+
+fn validate_archive_scope_with_schema(
+    transaction: &Transaction<'_>,
+    locator: &ObservationLocator,
+    expected_source_id: &str,
+    expected_session_id: Option<&str>,
+    expected_access_domain: &str,
+    validate: fn(&rusqlite::Connection) -> Result<(), EvidenceLocatorError>,
+) -> Result<(), EvidenceLocatorError> {
+    validate(transaction)?;
     validate_expected_block_scope(
         expected_source_id,
         expected_session_id,

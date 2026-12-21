@@ -307,6 +307,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "agenturm-sqlite-metrics"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+]
+
+[[package]]
 name = "agenturm-storage-admission"
 version = "0.1.0"
 dependencies = [
@@ -366,6 +373,7 @@ name = "agenturm-store"
 version = "0.1.0"
 dependencies = [
  "agenturm-kernel",
+ "agenturm-sqlite-metrics",
  "agenturm-storage-lease",
  "rusqlite",
  "rustix",

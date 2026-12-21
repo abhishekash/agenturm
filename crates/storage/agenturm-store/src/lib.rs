@@ -68,6 +68,7 @@ pub(crate) mod v2_projections;
 pub mod v2_receipts;
 pub(crate) mod v2_roster;
 mod v3_integrity;
+mod v5_locator_index;
 mod work_summary;
 mod workspace_ledger;
 

@@ -25,7 +25,7 @@ import storage_v2_compact_gate as compact  # noqa: E402
 import storage_v2_compare as compare  # noqa: E402
 
 
-SCHEMA = "agenturm-storage-v2-archive-evidence/1"
+SCHEMA = "agenturm-storage-v2-archive-evidence/2"
 REQUIRED_FIXTURES = tuple(baseline.FAMILY_ORDER)
 SIZE_RATIO_NUMERATOR = 30
 SIZE_RATIO_DENOMINATOR = 100
@@ -466,8 +466,8 @@ def _validate_decode(evidence, missing, failures):
     if not isinstance(item, dict):
         _add_once(
             missing,
-            "decode Rust instrumentation: peak decode memory, page-read count, "
-            "and approved ceilings for sparse and continuous history",
+            "decode Rust instrumentation: locator work, SQLite VM steps, "
+            "pager page acquisitions, and approved ceilings for sparse and continuous history",
         )
         return {"status": "BLOCKED", "missing": list(missing), "failures": []}
     candidate_sha = item.get("candidate_sha")
@@ -483,13 +483,18 @@ def _validate_decode(evidence, missing, failures):
         result = measurements.get(workload)
         label = f"decode.workloads.{workload}"
         if not isinstance(result, dict):
-            _add_once(missing, f"{label} peak-memory and page-read measurements")
+            _add_once(missing, f"{label} bounded-work measurements")
             continue
         for field in (
-            "peak_memory_bytes",
-            "page_reads",
-            "max_peak_memory_bytes",
-            "max_page_reads",
+            "locator_work_units",
+            "max_locator_work_units",
+            "sqlite_vm_steps",
+            "max_sqlite_vm_steps",
+            "pager_page_acquisitions",
+            "pager_cache_misses",
+            "max_pager_page_acquisitions",
+            "decoded_uncompressed_bytes",
+            "max_decoded_uncompressed_bytes",
         ):
             value = result.get(field)
             if value is None:
@@ -499,8 +504,10 @@ def _validate_decode(evidence, missing, failures):
         if not isinstance(result.get("approval_ref"), str) or not result["approval_ref"].strip():
             _add_once(missing, f"{label}.approval_ref (approved numeric bounds)")
         metrics = (
-            ("peak_memory_bytes", "max_peak_memory_bytes"),
-            ("page_reads", "max_page_reads"),
+            ("locator_work_units", "max_locator_work_units"),
+            ("sqlite_vm_steps", "max_sqlite_vm_steps"),
+            ("pager_page_acquisitions", "max_pager_page_acquisitions"),
+            ("decoded_uncompressed_bytes", "max_decoded_uncompressed_bytes"),
         )
         for measured_field, bound_field in metrics:
             measured_value = result.get(measured_field)
@@ -514,6 +521,17 @@ def _validate_decode(evidence, missing, failures):
                     failures,
                     f"{label}.{measured_field} exceeds its approved bound",
                 )
+        acquisitions = result.get("pager_page_acquisitions")
+        misses = result.get("pager_cache_misses")
+        if (
+            compact._nonnegative_integer(acquisitions)
+            and compact._nonnegative_integer(misses)
+            and misses > acquisitions
+        ):
+            _add_once(
+                failures,
+                f"{label}.pager_cache_misses exceeds total pager page acquisitions",
+            )
     return {
         "status": _status(failures, missing),
         "missing": list(missing),

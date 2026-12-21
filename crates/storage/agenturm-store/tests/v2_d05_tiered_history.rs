@@ -16,6 +16,8 @@ mod replay_index;
 mod tiered_history;
 #[path = "../src/v2_kind.rs"]
 mod v2_kind;
+#[path = "../src/v5_locator_index.rs"]
+mod v5_locator_index;
 
 use agenturm_kernel::{
     ExtensionId, Observation, ObservationIdentity, ObservationKind, ObservationPosition,
@@ -31,7 +33,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tiered_history::{
-    Coverage, ReadBudgets, ResolvedCompactSnapshot, TieredHistoryQuery, query_in,
+    Coverage, ReadBudgets, ResolvedCompactSnapshot, TieredHistoryQuery, query_in, query_v5_in,
 };
 
 const DOMAIN: &str = "d05-test-domain";
@@ -424,6 +426,38 @@ where
     result
 }
 
+fn page_v5<F>(
+    connection: &Connection,
+    query: &TieredHistoryQuery<'_>,
+    project: F,
+) -> tiered_history::TieredHistoryResult
+where
+    F: Fn(&Observation) -> bool,
+{
+    page_v5_at(connection, query, SNAPSHOT as i64, project)
+}
+
+fn page_v5_at<F>(
+    connection: &Connection,
+    query: &TieredHistoryQuery<'_>,
+    watermark: i64,
+    project: F,
+) -> tiered_history::TieredHistoryResult
+where
+    F: Fn(&Observation) -> bool,
+{
+    let transaction = connection
+        .unchecked_transaction()
+        .expect("begin one synthetic V5 compact snapshot");
+    let resolved = ResolvedCompactSnapshot {
+        snapshot_id: ReadSnapshot::new(u64::try_from(watermark).expect("positive snapshot"), None),
+        history_watermark: watermark,
+    };
+    let result = query_v5_in(&transaction, query, resolved, project).expect("read V5 tiered page");
+    transaction.commit().expect("finish V5 compact read");
+    result
+}
+
 fn ids(result: &tiered_history::TieredHistoryResult) -> Vec<(String, String, u32)> {
     result
         .page
@@ -778,6 +812,9 @@ fn v2_d05_bounded() {
         max_decoded_bytes: 4096,
         max_block_reads: 2,
         max_candidate_keys: 100,
+        max_locator_work_units: None,
+        max_vm_steps: None,
+        max_pager_page_acquisitions: None,
     };
     let result = page(&connection, &bounded, |_| true);
     assert!(result.work.decoded_records <= 2);
@@ -792,6 +829,9 @@ fn v2_d05_bounded() {
         max_decoded_bytes: 0,
         max_block_reads: 0,
         max_candidate_keys: 100,
+        max_locator_work_units: None,
+        max_vm_steps: None,
+        max_pager_page_acquisitions: None,
     };
     let incomplete = page(&connection, &no_row_budget, |_| true);
     assert!(incomplete.page.observations.is_empty());
@@ -804,6 +844,375 @@ fn v2_d05_bounded() {
         } if snapshot_id == ReadSnapshot::new(SNAPSHOT, None)
     ));
     assert_eq!(incomplete.work.block_reads, 0);
+}
+
+#[test]
+fn v2_d05_v5_indexed_stream_preserves_order_and_reports_bounded_work() {
+    let connection = database();
+    add_source(&connection, 2, "harness.beta", 2, "session-b");
+    for (source_key, source, session_key, session, event, time, sequence, worker) in [
+        (
+            1,
+            "harness.alpha",
+            1,
+            "session-a",
+            "alpha-old",
+            10,
+            1,
+            WORKER_A,
+        ),
+        (
+            1,
+            "harness.alpha",
+            1,
+            "session-a",
+            "alpha-new",
+            20,
+            2,
+            WORKER_A,
+        ),
+        (
+            2,
+            "harness.beta",
+            2,
+            "session-b",
+            "beta-old",
+            10,
+            3,
+            WORKER_B,
+        ),
+        (
+            2,
+            "harness.beta",
+            2,
+            "session-b",
+            "beta-new",
+            20,
+            4,
+            WORKER_A,
+        ),
+    ] {
+        seed(
+            &connection,
+            source_key,
+            source,
+            session_key,
+            session,
+            event,
+            0,
+            sequence,
+            time,
+            Some(worker),
+            Some(TURN_A),
+            event,
+        );
+    }
+    seed(
+        &connection,
+        1,
+        "harness.alpha",
+        1,
+        "session-a",
+        "alpha-revision",
+        0,
+        5,
+        12,
+        Some(WORKER_A),
+        Some(TURN_A),
+        "alpha-revision-old",
+    );
+    seed(
+        &connection,
+        1,
+        "harness.alpha",
+        1,
+        "session-a",
+        "alpha-revision",
+        1,
+        6,
+        13,
+        Some(WORKER_A),
+        Some(TURN_A),
+        "alpha-revision-new",
+    );
+    seed(
+        &connection,
+        1,
+        "harness.alpha",
+        1,
+        "session-a",
+        "alpha-archived",
+        0,
+        7,
+        15,
+        Some(WORKER_B),
+        Some(TURN_A),
+        "alpha-archived",
+    );
+    seed(
+        &connection,
+        1,
+        "harness.alpha",
+        1,
+        "session-a",
+        "alpha-after-snapshot",
+        0,
+        21,
+        100,
+        Some(WORKER_A),
+        Some(TURN_A),
+        "alpha-after-snapshot",
+    );
+    archive(&connection, &[("alpha-archived", 0)]);
+    let owners = [
+        owner("harness.alpha", "session-a"),
+        owner("harness.beta", "session-b"),
+    ];
+    let mut query = request(&owners, 10, None);
+    query.budgets.max_locator_work_units = Some(10_000);
+    query.budgets.max_vm_steps = Some(100_000);
+    query.budgets.max_pager_page_acquisitions = Some(100_000);
+    let v4 = page(&connection, &query, |_| true);
+
+    let cursor_observation = &v4.page.observations[3];
+    let cursor = ObservationPosition {
+        observed_at_unix_ns: cursor_observation.observed_at_unix_ns,
+        harness_id: cursor_observation.harness_id.as_str().to_owned(),
+        event_id: cursor_observation.event_id.clone(),
+        revision: cursor_observation.revision,
+        snapshot_id: v4.page.snapshot_id,
+    };
+    let cursor_query = request(&owners, 10, Some(&cursor));
+    let v4_cursor = page(&connection, &cursor_query, |_| true);
+
+    let mut latest_query = request(&owners, 10, None);
+    latest_query.latest_revision_only = true;
+    let v4_latest = page(&connection, &latest_query, |_| true);
+
+    let mut filtered_query = request(&owners, 10, None);
+    filtered_query.worker_filter = Some(Some(WORKER_B));
+    filtered_query.turn_id = Some(TURN_A);
+    let v4_filtered = page(&connection, &filtered_query, |_| true);
+
+    let wrong_domain_owner = [EvidenceOwner::new(
+        "harness.alpha",
+        Some("session-a".to_owned()),
+        "other-domain",
+    )
+    .expect("valid non-authorizing owner")];
+    let mut private_query = request(&wrong_domain_owner, 10, None);
+    private_query.worker_filter = Some(Some(WORKER_B));
+    let v4_private = page(&connection, &private_query, |_| true);
+
+    v5_locator_index::install_fresh_schema(&connection).expect("install V5 stream index");
+    assert!(
+        evidence_locator::validate_schema(&connection).is_err(),
+        "the exact V4 validator must reject V5's composed index contract"
+    );
+    let v5 = page_v5(&connection, &query, |_| true);
+    assert_eq!(ids(&v4), ids(&v5));
+    assert!(
+        !ids(&v5)
+            .iter()
+            .any(|(_, event_id, _)| event_id == "alpha-after-snapshot"),
+        "V5 streams must honor the resolved history watermark"
+    );
+    assert_eq!(
+        v5.work.locator_work_units,
+        v5.work.locator_visits + v5.work.latest_revision_probes + v5.work.revalidation_probes
+    );
+    assert!(matches!(v5.coverage, Coverage::Complete));
+
+    let mut cursor_query_v5 = request(&owners, 10, Some(&cursor));
+    cursor_query_v5.budgets.max_locator_work_units = Some(10_000);
+    cursor_query_v5.budgets.max_vm_steps = Some(100_000);
+    cursor_query_v5.budgets.max_pager_page_acquisitions = Some(100_000);
+    let v5_cursor = page_v5(&connection, &cursor_query_v5, |_| true);
+    assert_eq!(ids(&v4_cursor), ids(&v5_cursor), "exclusive cursor parity");
+
+    let mut latest_query_v5 = request(&owners, 10, None);
+    latest_query_v5.latest_revision_only = true;
+    latest_query_v5.budgets.max_locator_work_units = Some(10_000);
+    latest_query_v5.budgets.max_vm_steps = Some(100_000);
+    latest_query_v5.budgets.max_pager_page_acquisitions = Some(100_000);
+    let v5_latest = page_v5(&connection, &latest_query_v5, |_| true);
+    assert_eq!(ids(&v4_latest), ids(&v5_latest), "latest-revision parity");
+    assert!(
+        ids(&v5_latest)
+            .iter()
+            .any(|(_, event_id, revision)| event_id == "alpha-revision" && *revision == 1)
+    );
+    assert!(
+        !ids(&v5_latest)
+            .iter()
+            .any(|(_, event_id, revision)| event_id == "alpha-revision" && *revision == 0)
+    );
+
+    let mut filtered_query_v5 = request(&owners, 10, None);
+    filtered_query_v5.worker_filter = Some(Some(WORKER_B));
+    filtered_query_v5.turn_id = Some(TURN_A);
+    filtered_query_v5.budgets.max_locator_work_units = Some(10_000);
+    filtered_query_v5.budgets.max_vm_steps = Some(100_000);
+    filtered_query_v5.budgets.max_pager_page_acquisitions = Some(100_000);
+    let v5_filtered = page_v5(&connection, &filtered_query_v5, |_| true);
+    assert_eq!(
+        ids(&v4_filtered),
+        ids(&v5_filtered),
+        "worker/turn filter parity"
+    );
+
+    let mut private_query_v5 = request(&wrong_domain_owner, 10, None);
+    private_query_v5.worker_filter = Some(Some(WORKER_B));
+    private_query_v5.budgets.max_locator_work_units = Some(10_000);
+    private_query_v5.budgets.max_vm_steps = Some(100_000);
+    private_query_v5.budgets.max_pager_page_acquisitions = Some(100_000);
+    let v5_private = page_v5(&connection, &private_query_v5, |_| true);
+    assert!(v4_private.page.observations.is_empty());
+    assert!(v5_private.page.observations.is_empty());
+    assert_eq!(v4_private.work.block_reads, 0);
+    assert_eq!(v5_private.work.block_reads, 0);
+
+    let mut bounded = request(&owners, 10, None);
+    bounded.budgets.max_locator_work_units = Some(2);
+    bounded.budgets.max_vm_steps = Some(100_000);
+    bounded.budgets.max_pager_page_acquisitions = Some(100_000);
+    let incomplete = page_v5(&connection, &bounded, |_| true);
+    assert!(incomplete.work.locator_work_units <= 2);
+    assert!(incomplete.page.has_more);
+    assert!(matches!(incomplete.coverage, Coverage::Incomplete { .. }));
+
+    let mut vm_bounded = request(&owners, 10, None);
+    vm_bounded.budgets.max_locator_work_units = Some(10_000);
+    vm_bounded.budgets.max_vm_steps = Some(1);
+    vm_bounded.budgets.max_pager_page_acquisitions = Some(100_000);
+    let vm_incomplete = page_v5(&connection, &vm_bounded, |_| true);
+    assert!(vm_incomplete.work.sqlite_vm_steps <= 1);
+    assert!(matches!(
+        vm_incomplete.coverage,
+        Coverage::Incomplete { .. }
+    ));
+
+    let mut page_bounded = request(&owners, 10, None);
+    page_bounded.budgets.max_locator_work_units = Some(10_000);
+    page_bounded.budgets.max_vm_steps = Some(100_000);
+    page_bounded.budgets.max_pager_page_acquisitions = Some(1);
+    let page_incomplete = page_v5(&connection, &page_bounded, |_| true);
+    assert!(page_incomplete.work.pager_page_acquisitions <= 1);
+    assert!(matches!(
+        page_incomplete.coverage,
+        Coverage::Incomplete { .. }
+    ));
+
+    let plan = connection
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT locator.event_id, source.source_id
+             FROM agenturm_v4_observation_locators AS locator
+             JOIN agenturm_v2_source_keys AS source
+               ON source.source_key=locator.source_key
+             WHERE locator.source_key=1
+               AND locator.session_id IS 'session-a'
+               AND locator.state IN ('hot', 'archive')
+             ORDER BY locator.observed_at_unix_ns DESC,
+                      locator.event_id COLLATE BINARY DESC,
+                      locator.revision DESC
+             LIMIT 1",
+        )
+        .expect("prepare V5 owner stream plan")
+        .query_map([], |row| row.get::<_, String>(3))
+        .expect("explain V5 owner stream")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("collect V5 plan");
+    let details = plan.join("\n").to_ascii_uppercase();
+    assert!(
+        details.contains("AGENTURM_V5_ACTIVE_LOCATORS_BY_OWNER_TIME"),
+        "{details}"
+    );
+    assert!(!details.contains("TEMP B-TREE"), "{details}");
+}
+
+#[test]
+fn v2_d08_decode_bounds() {
+    let scratch = Scratch::new();
+    let connection = database_at(scratch.path());
+    let mut event_ids = Vec::new();
+    for index in 0_i64..256 {
+        let event_id = format!("archive-event-{index:04}");
+        let worker = if index % 64 == 0 { WORKER_B } else { WORKER_A };
+        seed(
+            &connection,
+            1,
+            "harness.alpha",
+            1,
+            "session-a",
+            &event_id,
+            0,
+            index + 1,
+            u64::try_from(index + 1).expect("positive fixture timestamp"),
+            Some(worker),
+            Some(TURN_A),
+            &event_id,
+        );
+        event_ids.push(event_id);
+    }
+    for group in event_ids.chunks(128) {
+        let archive_input = group
+            .iter()
+            .map(|event_id| (event_id.as_str(), 0))
+            .collect::<Vec<_>>();
+        archive(&connection, &archive_input);
+    }
+    v5_locator_index::install_fresh_schema(&connection).expect("install V5 stream index");
+    drop(connection);
+
+    let owners = [owner("harness.alpha", "session-a")];
+    let mut outcomes = Vec::new();
+    for (name, worker_filter, limit) in [
+        ("sparse", Some(Some(WORKER_B)), 16),
+        ("continuous", None, 16),
+    ] {
+        let connection = Connection::open(scratch.path()).expect("open cold D08 workload database");
+        connection
+            .execute_batch("PRAGMA shrink_memory;")
+            .expect("clear D08 pager cache before each workload");
+        let mut query = request(&owners, limit, None);
+        query.worker_filter = worker_filter;
+        query.latest_revision_only = true;
+        query.budgets.max_decoded_records = 512;
+        query.budgets.max_decoded_bytes = 4 * 1024 * 1024;
+        query.budgets.max_block_reads = 8;
+        query.budgets.max_candidate_keys = 512;
+        query.budgets.max_locator_work_units = Some(10_000);
+        query.budgets.max_vm_steps = Some(1_000_000);
+        query.budgets.max_pager_page_acquisitions = Some(1_000_000);
+        let result = page_v5_at(&connection, &query, 512, |_| true);
+        assert!(result.work.sqlite_vm_steps > 0);
+        assert!(result.work.pager_page_acquisitions > 0);
+        assert_eq!(
+            result.work.locator_work_units,
+            result.work.locator_visits
+                + result.work.latest_revision_probes
+                + result.work.revalidation_probes
+        );
+        assert!(matches!(result.coverage, Coverage::Complete));
+        println!(
+            "D08_METRIC workload={name} locator_work_units={} locator_visits={} latest_revision_probes={} revalidation_probes={} sqlite_vm_steps={} pager_page_acquisitions={} pager_cache_misses={} decoded_uncompressed_bytes={} decoded_records={} block_reads={}",
+            result.work.locator_work_units,
+            result.work.locator_visits,
+            result.work.latest_revision_probes,
+            result.work.revalidation_probes,
+            result.work.sqlite_vm_steps,
+            result.work.pager_page_acquisitions,
+            result.work.pager_cache_misses,
+            result.work.decoded_bytes,
+            result.work.decoded_records,
+            result.work.block_reads,
+        );
+        outcomes.push((name, result.work));
+        drop(connection);
+    }
+    assert!(outcomes[0].1.locator_work_units > outcomes[1].1.locator_work_units);
+    assert!(outcomes[0].1.decoded_bytes > outcomes[1].1.decoded_bytes);
 }
 
 #[test]

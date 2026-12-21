@@ -41,6 +41,26 @@ fn v5_widens_only_fresh_metadata_grants_and_v4_keeps_its_exact_shape() {
     assert_eq!(v4.available_capabilities(), v5.available_capabilities());
     assert_eq!(validate_candidate_shape(&v4.connection), Ok(FORMAT_V4));
     assert_eq!(validate_candidate_shape(&v5.connection), Ok(FORMAT_V5));
+    let v4_index_count: i64 = v4
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema
+             WHERE type='index' AND name='agenturm_v5_active_locators_by_owner_time'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count V4-only schema objects");
+    let v5_index_count: i64 = v5
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema
+             WHERE type='index' AND name='agenturm_v5_active_locators_by_owner_time'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count V5 ordered locator index");
+    assert_eq!(v4_index_count, 0, "V4 DDL must remain unchanged");
+    assert_eq!(v5_index_count, 1, "fresh V5 must include its ordered index");
 
     for (index, kind) in ARCHIVE_GRANT_KINDS.into_iter().enumerate() {
         assert!(
@@ -74,6 +94,17 @@ fn v5_widens_only_fresh_metadata_grants_and_v4_keeps_its_exact_shape() {
     v4.check_integrity()
         .expect("unchanged v4 shape remains valid");
     v5.check_integrity().expect("fresh v5 shape remains valid");
+    v5.connection
+        .execute_batch(
+            "DROP INDEX agenturm_v5_active_locators_by_owner_time;
+             CREATE INDEX agenturm_v5_active_locators_by_owner_time
+                 ON agenturm_v4_observation_locators(source_key, session_id);",
+        )
+        .expect("inject V5 index drift");
+    assert!(
+        validate_candidate_shape(&v5.connection).is_err(),
+        "V5 inventory must reject a drifted ordered locator index"
+    );
 }
 
 #[test]

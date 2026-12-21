@@ -848,8 +848,13 @@ impl CompactStore {
                 .map_err(|error| StoreError::CompactStore(error.to_string()))?;
         }
         if self.format_contract_version >= FORMAT_V4 {
-            evidence_locator::validate_source_integrity_in(&transaction)
-                .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+            if self.format_contract_version >= FORMAT_V5 {
+                evidence_locator::validate_source_integrity_v5_in(&transaction)
+                    .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+            } else {
+                evidence_locator::validate_source_integrity_in(&transaction)
+                    .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+            }
             Self::validate_v4_archived_envelopes_in(&transaction)?;
         }
         transaction.commit()?;
@@ -1248,6 +1253,8 @@ impl CompactStore {
         if format_contract_version >= FORMAT_V5 {
             content_grant::create_fresh_v5_schema(&connection)
                 .map_err(|error| initialization_error("compact format-v5 grant schema", error))?;
+            crate::v5_locator_index::install_fresh_schema(&connection)
+                .map_err(|error| initialization_error("compact format-v5 locator index", error))?;
         }
         crate::initialize_history_identity(&connection)
             .map_err(|error| initialization_error("history identity", error))?;
@@ -2251,6 +2258,9 @@ fn expected_schema_object_inventory_for_format(
             content_grant::create_fresh_v5_schema(&expected).map_err(|_| {
                 CandidateError::SchemaMismatch("cannot build compact schema reference")
             })?;
+            crate::v5_locator_index::install_fresh_schema(&expected).map_err(|_| {
+                CandidateError::SchemaMismatch("cannot build compact schema reference")
+            })?;
         }
     }
     schema_object_inventory(&expected)
@@ -2292,8 +2302,9 @@ fn validate_auxiliary_schema(
 /// Validates the explicit schema-36 compact marker and one exact object
 /// inventory. Format v1 retains the C24 shape; v2 adds telemetry admission;
 /// v3 adds the D/E schema fragments; v4 adds only the D03 locator ledger; v5
-/// widens only the fresh content-grant CHECK for approved metadata. No version
-/// migrates or relabels a schema-35 source or C01's schema-36 wide clone.
+/// composes the approved metadata-grant CHECK with the ordered active-locator
+/// index. No version migrates or relabels a schema-35 source or C01's
+/// schema-36 wide clone.
 fn validate_candidate_shape(connection: &Connection) -> std::result::Result<i64, CandidateError> {
     let user_version = connection
         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
@@ -2349,8 +2360,17 @@ fn validate_candidate_shape(connection: &Connection) -> std::result::Result<i64,
             .map_err(|_| CandidateError::SchemaMismatch("D06 replay schema is invalid"))?;
     }
     if format_contract_version >= FORMAT_V4 {
-        evidence_locator::validate_schema(connection)
-            .map_err(|_| CandidateError::SchemaMismatch("D03 locator schema is invalid"))?;
+        if format_contract_version >= FORMAT_V5 {
+            evidence_locator::validate_schema_v5(connection)
+                .map_err(|_| CandidateError::SchemaMismatch("D03 V5 locator schema is invalid"))?;
+        } else {
+            evidence_locator::validate_schema(connection)
+                .map_err(|_| CandidateError::SchemaMismatch("D03 locator schema is invalid"))?;
+        }
+    }
+    if format_contract_version >= FORMAT_V5 {
+        crate::v5_locator_index::validate_schema(connection)
+            .map_err(|_| CandidateError::SchemaMismatch("V5 ordered locator index is invalid"))?;
     }
     if schema_object_inventory(connection)?
         != expected_schema_object_inventory_for_format(format_contract_version)?

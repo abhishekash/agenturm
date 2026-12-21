@@ -105,10 +105,15 @@ class ArchiveGateTests(unittest.TestCase):
                 "test": gate.DECODE_TEST,
                 "workloads": {
                     workload: {
-                        "peak_memory_bytes": 8 * 1024 * 1024,
-                        "page_reads": 12,
-                        "max_peak_memory_bytes": 16 * 1024 * 1024,
-                        "max_page_reads": 32,
+                        "locator_work_units": 12,
+                        "max_locator_work_units": 32,
+                        "sqlite_vm_steps": 12_000,
+                        "max_sqlite_vm_steps": 32_000,
+                        "pager_page_acquisitions": 12,
+                        "pager_cache_misses": 2,
+                        "max_pager_page_acquisitions": 32,
+                        "decoded_uncompressed_bytes": 8 * 1024 * 1024,
+                        "max_decoded_uncompressed_bytes": 16 * 1024 * 1024,
                         "approval_ref": "synthetic-control-only",
                     }
                     for workload in ("sparse", "continuous")
@@ -226,7 +231,7 @@ class ArchiveGateTests(unittest.TestCase):
         )
 
     def test_decode_bound_overrun_fails_and_missing_instrumentation_blocks(self):
-        self.evidence["decode"]["workloads"]["sparse"]["page_reads"] = 33
+        self.evidence["decode"]["workloads"]["sparse"]["pager_page_acquisitions"] = 33
         report = self._evaluate()
         self.assertEqual(report["checks"]["v2_d08_decode"]["status"], "FAIL")
         self.assertEqual(report["status"], "FAIL")
@@ -239,6 +244,18 @@ class ArchiveGateTests(unittest.TestCase):
         self.assertTrue(
             any("Rust instrumentation" in item for item in report["checks"]["v2_d08_decode"]["missing"])
         )
+
+    def test_decode_requires_owner_approval_and_consistent_pager_counters(self):
+        evidence = copy.deepcopy(self.evidence)
+        evidence["decode"]["workloads"]["sparse"].pop("approval_ref")
+        self.assertEqual(
+            self._evaluate(evidence)["checks"]["v2_d08_decode"]["status"],
+            "BLOCKED",
+        )
+        evidence = copy.deepcopy(self.evidence)
+        evidence["decode"]["workloads"]["continuous"]["pager_cache_misses"] = 13
+        report = self._evaluate(evidence)
+        self.assertEqual(report["checks"]["v2_d08_decode"]["status"], "FAIL")
 
     def test_live_or_uncheckpointed_store_fails_quiescence(self):
         archive = self.evidence["fixtures"]["standard"]["archive"]

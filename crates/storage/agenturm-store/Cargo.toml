@@ -14,6 +14,9 @@ serde_json = "1.0"
 sha2 = "0.10"
 zstd = { version = "0.14", default-features = false }
 
+[dev-dependencies]
+agenturm-sqlite-metrics = { path = "../agenturm-sqlite-metrics" }
+
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 agenturm-storage-lease = { path = "../agenturm-storage-lease" }
 rustix = { version = "1.1", features = ["fs"] }

@@ -114,12 +114,13 @@
     synthetic controls are implemented, but this worktree has no agreed A06 V1
     baseline copies or D08 compacted V2 archive fixture copies. It therefore
     has no actual archive ratios. Safety also lacks candidate-bound Rust test
-    results, and decode lacks Rust-side memory/page-read instrumentation and
-    approved numeric limits. Missing evidence is BLOCKED, never zero or PASS.</p>
+    results. Test-only sparse and continuous V5 measurements are available, but
+    numeric ceilings still need owner approval and candidate-bound evidence
+    packaging. Missing evidence is BLOCKED, never zero or PASS.</p>
 
   <h2>Method</h2>
   <p>Run <code>scripts/storage_v2_archive_gate.py</code> with an explicit
-    <code>agenturm-storage-v2-archive-evidence/1</code> bundle and an artifact
+    <code>agenturm-storage-v2-archive-evidence/2</code> bundle and an artifact
     root containing disposable copies:</p>
   <pre>python3 scripts/storage_v2_archive_gate.py \
   --evidence /path/to/d08-evidence.json \
@@ -167,9 +168,16 @@
       (<code>v2_d07_corrupt</code>). Any failed result fails the check; missing
       candidate-bound outcomes block it.</li>
     <li><code>v2_d08_decode</code>: requires sparse and continuous workload
-      peak decode memory, page reads, approved ceilings, and approval
-      references. Exceeding a ceiling fails. Missing Rust instrumentation or
-      approved limits blocks it; bounds are never inferred from timing.</li>
+      locator work units, SQLite VM steps, pager page acquisitions, separately
+      reported pager-cache misses, retained decoded uncompressed bytes, numeric
+      ceilings, and approval references. Locator work units sum raw locator
+      visits, latest-revision probes, and revalidation probes. Pager page
+      acquisitions are <code>SQLITE_DBSTATUS_CACHE_HIT</code> plus
+      <code>SQLITE_DBSTATUS_CACHE_MISS</code> deltas aggregated across pagers
+      attached to the connection; misses are not physical disk I/O. Decoded
+      uncompressed bytes count payload retained in the bounded block cache, not
+      process RSS or allocator overhead. Exceeding a ceiling fails; missing
+      instrumentation or owner approval blocks it.</li>
   </ul>
   <p>The summary prints all per-fixture ratios and check statuses. Overall
     status is FAIL if any check fails; otherwise BLOCKED if any is blocked; only
@@ -200,9 +208,28 @@
       <tr><td>v2_d08_size</td><td>BLOCKED</td><td>No layout, database path, quiescence record, or allocated-byte measurement for any agreed full fixture.</td></tr>
       <tr><td>v2_d08_overhead</td><td>BLOCKED</td><td>No per-fixture V2 total or locator/replay/BLOB attribution, inclusion record, and main-database digest.</td></tr>
       <tr><td>v2_d08_safety</td><td>BLOCKED</td><td>No candidate SHA or Rust outcomes for v2_d07_access, v2_d07_mixed, and v2_d07_corrupt.</td></tr>
-      <tr><td>v2_d08_decode</td><td>BLOCKED</td><td>No Rust instrumentation for peak memory/page reads on sparse and continuous workloads; no approved numeric limits or approval reference.</td></tr>
+      <tr><td>v2_d08_decode</td><td>BLOCKED</td><td>Sparse and continuous Rust work measurements exist, but owner-approved numeric ceilings and an approval reference are pending. Measurements are test-only, not candidate-bound release evidence.</td></tr>
     </tbody>
   </table>
+  <h3>Test-only V5 bounded-read measurements</h3>
+  <p><code>cargo test -p agenturm-store --test v2_d05_tiered_history
+    v2_d08_decode_bounds -- --nocapture</code> runs against an independent
+    file-backed synthetic archive. Sparse returns four matching records while
+    scanning 256 locators; continuous returns 16 rows plus one look-ahead row.
+    Each workload starts from a fresh connection. These are SQLite pager-cache
+    counts, not device I/O.</p>
+  <table>
+    <thead><tr><th>Workload</th><th>Locator visits</th><th>Latest-revision probes</th><th>Revalidation probes</th><th>Total locator work</th><th>VM steps</th><th>Pager acquisitions (hits + misses)</th><th>Cache misses</th><th>Decoded bytes</th><th>Proposed locator ceiling</th><th>Proposed VM ceiling</th><th>Proposed pager ceiling</th><th>Proposed decoded-byte ceiling</th></tr></thead>
+    <tbody>
+      <tr><td>Sparse</td><td>260</td><td>4</td><td>4</td><td>268</td><td>29,279</td><td>1,696</td><td>32</td><td>41,472</td><td>536</td><td>65,536</td><td>4,096</td><td>98,304</td></tr>
+      <tr><td>Continuous</td><td>34</td><td>17</td><td>17</td><td>68</td><td>27,995</td><td>877</td><td>19</td><td>20,736</td><td>136</td><td>65,536</td><td>2,048</td><td>49,152</td></tr>
+    </tbody>
+  </table>
+  <p>Proposals apply a 2× margin to locator work and decoded bytes and round VM
+    and pager ceilings to convenient powers of two. They are not approved; do
+    not include an <code>approval_ref</code> until the owner approves. Synthetic
+    measurements establish neither production-device I/O nor process peak
+    memory.</p>
   <p>Synthetic test layouts exercise gate behavior only. They are not A06 or
     D08 fixture measurements and are not archive-savings claims. Tests include
     a synthetic 0.25 size control, a failing 0.50 control, and deliberate
@@ -212,7 +239,7 @@
   <pre>python3 -m unittest discover -s scripts -p "test_v2_d08_*.py" -v
 python3 -m unittest discover -s scripts -p "test_benchmark_macos_cockpit.py" -v
 git diff --check</pre>
-  <p>The existing Rust integrity checks and any decode instrumentation must be
+  <p>The existing Rust integrity checks and bounded-read instrumentation must be
     run against the exact candidate and supplied as evidence before this review
     can move beyond BLOCKED. No operator data, provider histories, or production
     homes are needed or accepted by this gate.</p>
