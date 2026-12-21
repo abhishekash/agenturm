@@ -1,4 +1,5 @@
 use super::*;
+use agenturm_kernel::ExtensionId;
 
 const ARCHIVE_GRANT_KINDS: [&str; 4] =
     ["usage", "trace_span", "metric_point", "trace_span_summary"];
@@ -20,6 +21,14 @@ fn insert_grant(candidate: &CompactStore, source_id: &str, kind: &str) -> rusqli
          (source_id, kind, source_fingerprint, epoch, nonce, enabled)
          VALUES (?1, ?2, zeroblob(32), 1, zeroblob(16), 1)",
         params![source_id, kind],
+    )
+}
+
+fn metadata_scope(kind: crate::MetadataGrantKind) -> crate::MetadataGrantScope {
+    crate::MetadataGrantScope::new(
+        ExtensionId::parse("fixture.metadata").expect("valid metadata fixture source"),
+        kind,
+        [0x53; 32],
     )
 }
 
@@ -65,6 +74,72 @@ fn v5_widens_only_fresh_metadata_grants_and_v4_keeps_its_exact_shape() {
     v4.check_integrity()
         .expect("unchanged v4 shape remains valid");
     v5.check_integrity().expect("fresh v5 shape remains valid");
+}
+
+#[test]
+fn additive_metadata_grant_api_refuses_v4_and_grants_revokes_v5_scopes() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let root = PathBuf::from("/tmp/opencode").join(format!(
+        "agenturm-v2-d08g-api-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&root).expect("create metadata grant API test directory");
+    let mut v4 =
+        CompactStore::create_fresh_v4(root.join("v4.sqlite")).expect("create compact V4 fixture");
+    let mut v5 =
+        CompactStore::create_fresh_v5(root.join("v5.sqlite")).expect("create compact V5 fixture");
+    let metadata_kinds = [
+        crate::MetadataGrantKind::Usage,
+        crate::MetadataGrantKind::TraceSpan,
+        crate::MetadataGrantKind::MetricPoint,
+        crate::MetadataGrantKind::TraceSpanSummary,
+    ];
+
+    for kind in metadata_kinds {
+        let scope = metadata_scope(kind);
+        assert!(
+            v4.grant_evidence_metadata(&scope).is_err(),
+            "V4 must refuse the additive metadata grant API for {kind:?}"
+        );
+        assert!(
+            v4.revoke_evidence_metadata(&scope).is_err(),
+            "V4 must refuse the additive metadata revoke API for {kind:?}"
+        );
+
+        let first = v5
+            .grant_evidence_metadata(&scope)
+            .expect("V5 accepts typed metadata grant");
+        assert_eq!(first.scope(), &scope);
+        assert_eq!(first.epoch(), 1);
+        assert_eq!(
+            v5.grant_evidence_metadata(&scope)
+                .expect("repeated active grant is idempotent"),
+            first
+        );
+        assert!(
+            v5.revoke_evidence_metadata(&scope)
+                .expect("V5 revokes exact metadata grant")
+        );
+        assert!(
+            !v5.revoke_evidence_metadata(&scope)
+                .expect("repeated V5 revoke is a no-op")
+        );
+        assert_eq!(
+            v5.grant_evidence_metadata(&scope)
+                .expect("reapproval creates a new grant epoch")
+                .epoch(),
+            2
+        );
+    }
+
+    assert_eq!(validate_candidate_shape(&v4.connection), Ok(FORMAT_V4));
+    assert_eq!(validate_candidate_shape(&v5.connection), Ok(FORMAT_V5));
+    drop(v4);
+    drop(v5);
+    fs::remove_dir_all(root).expect("remove metadata grant API test directory");
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

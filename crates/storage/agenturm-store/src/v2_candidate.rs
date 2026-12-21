@@ -25,7 +25,7 @@
 
 #![allow(dead_code)]
 
-use crate::content_grant::{self, ContentGrantScope};
+use crate::content_grant::{self, ContentGrantScope, MetadataGrant, MetadataGrantScope};
 use crate::evidence_blocks;
 use crate::evidence_blocks::{
     EvidenceArchiveReport, EvidenceBlockError, EvidenceOwner, EvidenceRecord, StoredEvidenceBlock,
@@ -371,6 +371,34 @@ impl CompactStore {
         self.verify_write_admission().map_err(map_candidate_error)?;
         self.verify_private_telemetry_storage()?;
         v2_projections::revoke_bound_content(&self.connection, scope)
+    }
+
+    /// Creates or renews an exact metadata-only archive grant. This additive
+    /// API is available only on a fresh compact-V5 candidate; V4 and earlier
+    /// formats keep their exact original grant contract.
+    pub fn grant_evidence_metadata(&mut self, scope: &MetadataGrantScope) -> Result<MetadataGrant> {
+        self.require_metadata_grant_format()?;
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        self.verify_private_telemetry_storage()?;
+        v2_projections::grant_metadata(&self.connection, scope)
+    }
+
+    /// Revokes exactly the named compact-V5 metadata grant binding.
+    pub fn revoke_evidence_metadata(&mut self, scope: &MetadataGrantScope) -> Result<bool> {
+        self.require_metadata_grant_format()?;
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        self.verify_private_telemetry_storage()?;
+        v2_projections::revoke_bound_metadata(&self.connection, scope)
+    }
+
+    fn require_metadata_grant_format(&self) -> Result<()> {
+        if self.format_contract_version == FORMAT_V5 {
+            Ok(())
+        } else {
+            Err(StoreError::UnsupportedCompactCapability(
+                "metadata grants require compact format v5",
+            ))
+        }
     }
 
     /// Archives bounded evidence records after checking the exact current

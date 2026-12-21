@@ -23,7 +23,8 @@ use agenturm_store::{
     ObservationBatch, ObservationIdentity, ObservationKind, Store, StoredObservation, StoredScope,
 };
 use history_compactor::{
-    FaultPoint, HistoryCompactionGrant, compact_one_batch_with_hook, test_faults,
+    ArchiveGrantTarget, FaultPoint, HistoryCompactionGrant, compact_one_batch_with_hook,
+    test_faults,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, params};
@@ -232,7 +233,8 @@ fn read_compaction_grant(database: &Path) -> HistoryCompactionGrant {
     HistoryCompactionGrant {
         source_id: SOURCE.to_owned(),
         session_id: Some(SESSION.to_owned()),
-        kind: ContentKind::CodexUserText,
+        target: ArchiveGrantTarget::from_content(ContentKind::CodexUserText)
+            .expect("user text has an exact archive target"),
         source_fingerprint: FINGERPRINT,
         epoch,
         nonce: nonce.try_into().expect("grant nonce has exact length"),

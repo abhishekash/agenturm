@@ -29,8 +29,8 @@ mod v2_projection_metric;
 mod v2_projection_usage;
 
 use crate::content_grant::{
-    CodexOperationEvidence, CodexOperationSelection, ContentGrantScope, ContentKind,
-    UserTextEvidence,
+    CodexOperationEvidence, CodexOperationSelection, ContentGrantScope, ContentKind, MetadataGrant,
+    MetadataGrantScope, UserTextEvidence,
 };
 use crate::eval_detail::{
     EvalDetailRecord, EvalDetailSelection, EvalFindingSelection, EvalResultDetail,
@@ -2297,12 +2297,26 @@ pub(crate) fn grant_content(
     v2_projection_eval::grant_content(connection, scope)
 }
 
+pub(crate) fn grant_metadata(
+    connection: &Connection,
+    scope: &MetadataGrantScope,
+) -> Result<MetadataGrant> {
+    v2_projection_eval::grant_metadata(connection, scope)
+}
+
 pub(crate) fn revoke_content(
     connection: &Connection,
     source_id: &ExtensionId,
     kind: ContentKind,
 ) -> Result<bool> {
     v2_projection_eval::revoke_content(connection, source_id, kind)
+}
+
+pub(crate) fn revoke_bound_metadata(
+    connection: &Connection,
+    scope: &MetadataGrantScope,
+) -> Result<bool> {
+    v2_projection_eval::revoke_bound_metadata(connection, scope)
 }
 
 pub(crate) fn revoke_bound_content(
