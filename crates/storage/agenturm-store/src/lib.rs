@@ -68,6 +68,7 @@ pub(crate) mod v2_projections;
 pub mod v2_receipts;
 pub(crate) mod v2_roster;
 mod v3_integrity;
+mod v5_locator_index;
 mod work_summary;
 mod workspace_ledger;
 
@@ -1299,18 +1300,12 @@ impl Store {
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         read: impl FnOnce(&Self) -> T,
     ) -> T {
-        struct ClearProgress<'a>(&'a Connection);
-        impl Drop for ClearProgress<'_> {
-            fn drop(&mut self) {
-                self.0.progress_handler(0, None::<fn() -> bool>);
-            }
-        }
-
-        self.connection.progress_handler(
+        let _progress = agenturm_sqlite_metrics::ProgressHandlerGuard::install(
+            &self.connection,
             1024,
-            Some(move || cancel.load(std::sync::atomic::Ordering::Acquire)),
-        );
-        let _clear = ClearProgress(&self.connection);
+            move || cancel.load(std::sync::atomic::Ordering::Acquire),
+        )
+        .expect("store read cancellation must not be nested");
         read(self)
     }
 
@@ -5617,6 +5612,15 @@ mod tests {
                 |row| row.get(0),
             )
         };
+        let refused_metrics_guard =
+            store.with_read_cancellation(Arc::new(AtomicBool::new(false)), |store| {
+                agenturm_sqlite_metrics::PagerProgressGuard::install(&store.connection, 100)
+                    .is_err()
+            });
+        assert!(
+            refused_metrics_guard,
+            "metrics must not replace the managed cancellation callback"
+        );
         assert!(matches!(
             store.with_read_cancellation(Arc::new(AtomicBool::new(true)), count),
             Err(rusqlite::Error::SqliteFailure(error, _))

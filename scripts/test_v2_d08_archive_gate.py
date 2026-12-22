@@ -100,16 +100,27 @@ class ArchiveGateTests(unittest.TestCase):
                     for key, test in gate.SAFETY_TESTS.items()
                 },
             },
-            "decode": {
+            "read_bounds": {
                 "candidate_sha": SOURCE_SHA,
-                "test": gate.DECODE_TEST,
+                "test": gate.READ_BOUNDS_TEST,
+                "owner_cap_test": gate.OWNER_CAP_TEST,
+                "max_authorized_owners": gate.MAX_AUTHORIZED_OWNERS,
+                "owner_cap_outcome": "passed",
                 "workloads": {
                     workload: {
-                        "peak_memory_bytes": 8 * 1024 * 1024,
-                        "page_reads": 12,
-                        "max_peak_memory_bytes": 16 * 1024 * 1024,
-                        "max_page_reads": 32,
-                        "approval_ref": "synthetic-control-only",
+                        "locator_work_units": 12,
+                        "max_locator_work_units": 32,
+                        "sqlite_vm_steps": 12_000,
+                        "max_sqlite_vm_steps": 32_000,
+                        "completed_sql_statements": 7,
+                        "progress_callbacks": 12_001,
+                        "pager_page_acquisitions": 12,
+                        "pager_cache_misses": 2,
+                        "max_pager_page_acquisitions": 32,
+                        "pager_page_acquisition_overshoot": 0,
+                        "coverage": "complete",
+                        "decoded_uncompressed_bytes": 8 * 1024 * 1024,
+                        "approval_ref": gate.OWNER_APPROVAL_REF,
                     }
                     for workload in ("sparse", "continuous")
                 },
@@ -128,17 +139,31 @@ class ArchiveGateTests(unittest.TestCase):
         database.write_bytes(b"z" * size)
         self._account(archive, database)
 
-    def test_gate_valid_synthetic_control_can_pass_all_four_checks(self):
+    def test_synthetic_archive_and_read_controls_pass_but_activation_gates_block(self):
         report = self._evaluate()
-        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["status"], "BLOCKED")
         self.assertEqual(
             {name: result["status"] for name, result in report["checks"].items()},
             {
                 "v2_d08_size": "PASS",
                 "v2_d08_overhead": "PASS",
                 "v2_d08_safety": "PASS",
-                "v2_d08_decode": "PASS",
+                "v2_d08_read_bounds": "PASS",
+                "v2_d08_pager_hard_bound": "BLOCKED",
+                "v2_d08_grant_authority": "BLOCKED",
             },
+        )
+        self.assertTrue(
+            any(
+                "candidate-bound proof" in item
+                for item in report["checks"]["v2_d08_pager_hard_bound"]["missing"]
+            )
+        )
+        self.assertTrue(
+            any(
+                "candidate-bound proof" in item
+                for item in report["checks"]["v2_d08_grant_authority"]["missing"]
+            )
         )
         self.assertLessEqual(
             report["fixtures"]["standard"]["ratio"],
@@ -225,19 +250,70 @@ class ArchiveGateTests(unittest.TestCase):
             any("v2_d07_access" in item for item in report["checks"]["v2_d08_safety"]["missing"])
         )
 
-    def test_decode_bound_overrun_fails_and_missing_instrumentation_blocks(self):
-        self.evidence["decode"]["workloads"]["sparse"]["page_reads"] = 33
+    def test_read_bound_overrun_fails_and_missing_instrumentation_blocks(self):
+        self.evidence["read_bounds"]["workloads"]["sparse"]["pager_page_acquisitions"] = 33
+        self.evidence["read_bounds"]["workloads"]["sparse"][
+            "pager_page_acquisition_overshoot"
+        ] = 1
         report = self._evaluate()
-        self.assertEqual(report["checks"]["v2_d08_decode"]["status"], "FAIL")
+        self.assertEqual(report["checks"]["v2_d08_read_bounds"]["status"], "FAIL")
         self.assertEqual(report["status"], "FAIL")
 
         evidence = copy.deepcopy(self.evidence)
-        evidence.pop("decode")
+        evidence.pop("read_bounds")
         report = self._evaluate(evidence)
-        self.assertEqual(report["checks"]["v2_d08_decode"]["status"], "BLOCKED")
+        self.assertEqual(report["checks"]["v2_d08_read_bounds"]["status"], "BLOCKED")
         self.assertNotEqual(report["status"], "PASS")
         self.assertTrue(
-            any("Rust instrumentation" in item for item in report["checks"]["v2_d08_decode"]["missing"])
+            any(
+                "Rust instrumentation" in item
+                for item in report["checks"]["v2_d08_read_bounds"]["missing"]
+            )
+        )
+
+    def test_read_bounds_require_exact_approval_and_consistent_counters(self):
+        evidence = copy.deepcopy(self.evidence)
+        evidence["read_bounds"]["workloads"]["sparse"]["approval_ref"] = "pending"
+        self.assertEqual(
+            self._evaluate(evidence)["checks"]["v2_d08_read_bounds"]["status"],
+            "FAIL",
+        )
+        evidence = copy.deepcopy(self.evidence)
+        evidence["read_bounds"]["workloads"]["continuous"]["pager_cache_misses"] = 13
+        report = self._evaluate(evidence)
+        self.assertEqual(report["checks"]["v2_d08_read_bounds"]["status"], "FAIL")
+        evidence = copy.deepcopy(self.evidence)
+        evidence["read_bounds"]["workloads"]["continuous"][
+            "pager_page_acquisition_overshoot"
+        ] = 1
+        self.assertEqual(
+            self._evaluate(evidence)["checks"]["v2_d08_read_bounds"]["status"],
+            "FAIL",
+        )
+
+    def test_progress_callbacks_and_decoded_bytes_are_not_approved_budgets(self):
+        evidence = copy.deepcopy(self.evidence)
+        workload = evidence["read_bounds"]["workloads"]["sparse"]
+        workload["progress_callbacks"] = 1_000_000
+        workload["decoded_uncompressed_bytes"] = 10**12
+        self.assertEqual(
+            self._evaluate(evidence)["checks"]["v2_d08_read_bounds"]["status"],
+            "PASS",
+            "callbacks are approximate and decoded-byte limits remain separately pending",
+        )
+
+    def test_owner_cap_requires_256_limit_and_candidate_test_outcome(self):
+        evidence = copy.deepcopy(self.evidence)
+        evidence["read_bounds"]["max_authorized_owners"] = 257
+        self.assertEqual(
+            self._evaluate(evidence)["checks"]["v2_d08_read_bounds"]["status"],
+            "FAIL",
+        )
+        evidence = copy.deepcopy(self.evidence)
+        evidence["read_bounds"].pop("owner_cap_test")
+        self.assertEqual(
+            self._evaluate(evidence)["checks"]["v2_d08_read_bounds"]["status"],
+            "BLOCKED",
         )
 
     def test_live_or_uncheckpointed_store_fails_quiescence(self):
@@ -279,7 +355,7 @@ class ArchiveGateTests(unittest.TestCase):
 
     def test_overall_status_precedence_never_turns_blocked_into_pass(self):
         evidence = copy.deepcopy(self.evidence)
-        del evidence["decode"]
+        del evidence["read_bounds"]
         report = self._evaluate(evidence)
         self.assertEqual(report["status"], "BLOCKED")
         rendered = gate.render_summary(report)
