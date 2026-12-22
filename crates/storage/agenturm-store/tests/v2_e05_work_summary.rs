@@ -16,6 +16,17 @@ use work_summary::{
     WorkSummaryUpdate, apply_summary_update_in, query_work_summaries_in,
 };
 
+#[test]
+fn v2_e05_public_facade_types_are_reexported() {
+    fn assert_public_type<T>() {}
+    assert_public_type::<agenturm_store::WorkSummaryUpdate>();
+    assert_public_type::<agenturm_store::WorkSummaryScopeKey>();
+    assert_public_type::<agenturm_store::WorkSummaryQuery>();
+    assert_public_type::<agenturm_store::WorkSummaryPage>();
+    assert_public_type::<agenturm_store::WorkSummaryBackfillProgress>();
+    assert_public_type::<agenturm_store::WorkSummaryRecheckProgress>();
+}
+
 fn source(value: &str) -> ExtensionId {
     ExtensionId::parse(value).expect("synthetic source ID")
 }

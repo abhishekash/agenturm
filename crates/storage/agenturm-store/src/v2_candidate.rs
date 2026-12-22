@@ -11,10 +11,10 @@
 //! The public compact surface includes C05 batch admission, C07 paged
 //! observation reads, C08 session/roster reads, C09 usage reads, C10 telemetry
 //! and push-export admission, source/history identity inspection, plus a fresh-
-//! only v3 D02 evidence-block facade. E05 summary hooks remain test-only, and
-//! D03 exact locator resolution plus complete admission-derived E05/E06
-//! lifecycle integration are not implied. It is not a full replacement for
-//! `Store`.
+//! only v3 D02 evidence-block facade and integrated E05 work-summary lifecycle
+//! on format v3+. D03 exact locator resolution, other v3 target capabilities,
+//! and complete admission-derived E06 lifecycle integration are not implied.
+//! It is not a full replacement for `Store`.
 //!
 //! The compact file uses SQLite `user_version` 36 and a distinct format marker.
 //! It does not relabel or convert a schema-35 database, switch the legacy
@@ -175,6 +175,7 @@ const V3_COMPACT_CAPABILITIES: &[CompactCapability] = &[
     CompactCapability::TelemetryAdmission,
     CompactCapability::PushExport,
     CompactCapability::EvidenceBlocks,
+    CompactCapability::WorkSummaries,
 ];
 
 const V4_COMPACT_CAPABILITIES: &[CompactCapability] = &[
@@ -187,6 +188,7 @@ const V4_COMPACT_CAPABILITIES: &[CompactCapability] = &[
     CompactCapability::TelemetryAdmission,
     CompactCapability::PushExport,
     CompactCapability::EvidenceBlocks,
+    CompactCapability::WorkSummaries,
     CompactCapability::ExactEvidenceLocators,
 ];
 
@@ -767,6 +769,7 @@ impl CompactStore {
         &mut self,
         updates: &[crate::WorkSummaryUpdate],
     ) -> Result<()> {
+        self.require_capability(CompactCapability::WorkSummaries)?;
         self.verify_write_admission().map_err(map_candidate_error)?;
         self.verify_private_telemetry_storage()?;
         let transaction = self
@@ -798,13 +801,9 @@ impl CompactStore {
         &mut self,
         scope_budget: usize,
     ) -> Result<crate::WorkSummaryBackfillProgress> {
+        self.require_capability(CompactCapability::WorkSummaries)?;
         self.verify_write_admission().map_err(map_candidate_error)?;
         self.verify_private_telemetry_storage()?;
-        if self.format_contract_version < FORMAT_V3 {
-            return Err(StoreError::Invalid(
-                "work-summary backfill requires compact format v3",
-            ));
-        }
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -814,23 +813,26 @@ impl CompactStore {
         Ok(progress)
     }
 
-    /// Re-evaluates every current work summary inside one writer transaction
-    /// against retention and surviving admitted facts. Expired or superseded
-    /// facts cannot survive a recheck even when no new history arrived.
-    pub fn recheck_work_summaries(&mut self) -> Result<usize> {
+    /// Re-evaluates one bounded, restartable page of current work summaries
+    /// inside one writer transaction against retention and surviving admitted
+    /// facts. Expired or superseded facts cannot survive a recheck even when no
+    /// new history arrived.
+    pub fn recheck_work_summaries(
+        &mut self,
+        scope_budget: usize,
+    ) -> Result<crate::WorkSummaryRecheckProgress> {
+        self.require_capability(CompactCapability::WorkSummaries)?;
         self.verify_write_admission().map_err(map_candidate_error)?;
         self.verify_private_telemetry_storage()?;
-        if self.format_contract_version < FORMAT_V3 {
-            return Ok(0);
-        }
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (_, history_watermark) = v2_projections::resolve_snapshot(&transaction, None)?;
-        let rechecked = work_summary::recheck_work_summaries_in(&transaction, history_watermark)
-            .map_err(map_work_summary_error)?;
+        let progress =
+            work_summary::recheck_work_summaries_in(&transaction, history_watermark, scope_budget)
+                .map_err(map_work_summary_error)?;
         transaction.commit()?;
-        Ok(rechecked)
+        Ok(progress)
     }
 
     /// Reads one pinned work-summary scope after checking the caller's source
@@ -845,6 +847,7 @@ impl CompactStore {
         allowed_sources: &std::collections::BTreeSet<ExtensionId>,
         snapshot: ReadSnapshot,
     ) -> Result<crate::WorkSummaryPage> {
+        self.require_capability(CompactCapability::WorkSummaries)?;
         if !allowed_sources.contains(&query.source_id) {
             return Err(StoreError::Invalid(
                 "work-summary source is outside the authorized query",
@@ -903,6 +906,7 @@ impl CompactStore {
         query: &crate::WorkSummaryQuery,
         allowed_sources: &std::collections::BTreeSet<ExtensionId>,
     ) -> Result<crate::WorkSummaryPage> {
+        self.require_capability(CompactCapability::WorkSummaries)?;
         if !allowed_sources.contains(&query.source_id) {
             return Err(StoreError::Invalid(
                 "work-summary source is outside the authorized query",

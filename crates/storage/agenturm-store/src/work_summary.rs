@@ -331,33 +331,38 @@ pub(crate) fn query_work_summaries_at_or_before_in(
     };
     validate_scope(&scope)?;
 
-    let stored_rows = match stored_pinned_summaries(tx, &scope) {
-        Ok(rows) => rows,
+    let Ok(requested_watermark) = i64::try_from(requested_snapshot.watermark()) else {
+        return Ok(unknown_page(requested_snapshot));
+    };
+    let requested_text = requested_snapshot.to_string();
+    let digit_count = requested_text
+        .as_bytes()
+        .iter()
+        .rev()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let snapshot_prefix = &requested_text[..requested_text.len() - digit_count];
+    let candidate = match stored_pinned_summary_at_or_before(
+        tx,
+        &scope,
+        snapshot_prefix,
+        requested_watermark,
+    ) {
+        Ok(row) => row,
         Err(WorkSummaryError::Sqlite(_)) => return Ok(unknown_page(requested_snapshot)),
         Err(error) => return Err(error),
     };
-    let mut candidate = None;
-    for (snapshot_text, stored) in stored_rows {
-        let Ok(snapshot) = snapshot_text.parse::<ReadSnapshot>() else {
-            return Ok(unknown_page(requested_snapshot));
-        };
-        if snapshot.incarnation() != requested_snapshot.incarnation()
-            || snapshot.watermark() > requested_snapshot.watermark()
-        {
-            continue;
-        }
-        if candidate
-            .as_ref()
-            .is_none_or(|(latest, _): &(ReadSnapshot, StoredSummary)| {
-                snapshot.watermark() > latest.watermark()
-            })
-        {
-            candidate = Some((snapshot, stored));
-        }
-    }
-    let Some((summary_snapshot, stored)) = candidate else {
+    let Some((snapshot_text, stored)) = candidate else {
         return Ok(unknown_page(requested_snapshot));
     };
+    let Ok(summary_snapshot) = snapshot_text.parse::<ReadSnapshot>() else {
+        return Ok(unknown_page(requested_snapshot));
+    };
+    if summary_snapshot.incarnation() != requested_snapshot.incarnation()
+        || summary_snapshot.watermark() > requested_snapshot.watermark()
+    {
+        return Ok(unknown_page(requested_snapshot));
+    }
 
     let validity = scope_validity_in(tx, &scope, summary_snapshot, requested_snapshot)?;
     let ScopeValidity::Unchanged(proof) = validity else {
@@ -658,38 +663,49 @@ fn scope_changed_in_hot_observations(
     )?)
 }
 
-fn stored_pinned_summaries(
+fn stored_pinned_summary_at_or_before(
     tx: &Transaction<'_>,
     scope: &WorkSummaryScopeKey,
-) -> Result<Vec<(String, StoredSummary)>, WorkSummaryError> {
+    snapshot_prefix: &str,
+    requested_watermark: i64,
+) -> Result<Option<(String, StoredSummary)>, WorkSummaryError> {
     let mut statement = tx.prepare(
         "SELECT snapshot_id, history_watermark, summary_json, coverage_json,
                 summary_digest, contract_version
          FROM agenturm_work_summaries
          WHERE source_id = ?1 AND session_id = ?2 AND worker_id = ?3
-           AND turn_id = ?4 AND snapshot_id <> ''",
+           AND turn_id = ?4 AND snapshot_id <> ''
+           AND ((?5 = '' AND instr(snapshot_id, ':') = 0)
+                OR (?5 <> '' AND substr(snapshot_id, 1, length(?5)) = ?5))
+           AND CAST(substr(snapshot_id, length(?5) + 1) AS INTEGER) <= ?6
+         ORDER BY CAST(substr(snapshot_id, length(?5) + 1) AS INTEGER) DESC,
+                  snapshot_id DESC
+         LIMIT 1",
     )?;
-    let rows = statement.query_map(
-        params![
-            scope.source_id.as_str(),
-            scope.session_id,
-            scope.worker_id.as_deref().unwrap_or(""),
-            scope.turn_id.as_deref().unwrap_or("")
-        ],
-        |row| {
-            Ok((
-                row.get(0)?,
-                StoredSummary {
-                    watermark: row.get(1)?,
-                    summary_json: row.get(2)?,
-                    coverage_json: row.get(3)?,
-                    summary_digest: row.get(4)?,
-                    contract_version: row.get(5)?,
-                },
-            ))
-        },
-    )?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    Ok(statement
+        .query_row(
+            params![
+                scope.source_id.as_str(),
+                scope.session_id,
+                scope.worker_id.as_deref().unwrap_or(""),
+                scope.turn_id.as_deref().unwrap_or(""),
+                snapshot_prefix,
+                requested_watermark
+            ],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    StoredSummary {
+                        watermark: row.get(1)?,
+                        summary_json: row.get(2)?,
+                        coverage_json: row.get(3)?,
+                        summary_digest: row.get(4)?,
+                        contract_version: row.get(5)?,
+                    },
+                ))
+            },
+        )
+        .optional()?)
 }
 
 fn decode_pinned_summary(
@@ -1329,7 +1345,9 @@ fn nonnegative_i64(value: u64) -> Result<i64, WorkSummaryError> {
 }
 
 const WORK_SUMMARY_BACKFILL_KEY: &str = "work_summary_backfill_v1";
+const WORK_SUMMARY_RECHECK_KEY: &str = "work_summary_recheck_v1";
 const MAX_BACKFILL_SCOPES: usize = 1024;
+const MAX_RECHECK_SCOPES: usize = 1024;
 const MAX_IN_SCOPE_EVIDENCE: usize = 512;
 const MAX_PROJECTED_FACTS: usize = 32;
 
@@ -1353,6 +1371,25 @@ pub struct WorkSummaryBackfillProgress {
     pub projected_scopes: usize,
     pub complete: bool,
     pub end_sequence: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct WorkSummaryRecheckState {
+    cursor: Option<WorkSummaryRecheckCursor>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct WorkSummaryRecheckCursor {
+    source_id: String,
+    session_id: String,
+    worker_id: String,
+    turn_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkSummaryRecheckProgress {
+    pub rechecked_scopes: usize,
+    pub complete: bool,
 }
 
 struct LoadedObservation {
@@ -1406,6 +1443,37 @@ fn write_backfill_state_in(
         "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![WORK_SUMMARY_BACKFILL_KEY, value],
+    )?;
+    Ok(())
+}
+
+fn recheck_state_in(
+    tx: &Transaction<'_>,
+) -> Result<Option<WorkSummaryRecheckState>, WorkSummaryError> {
+    let value: Option<String> = tx
+        .query_row(
+            "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+            [WORK_SUMMARY_RECHECK_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    value
+        .map(|json| {
+            serde_json::from_str(&json)
+                .map_err(|_| WorkSummaryError::Invalid("stored work-summary recheck state"))
+        })
+        .transpose()
+}
+
+fn write_recheck_state_in(
+    tx: &Transaction<'_>,
+    state: &WorkSummaryRecheckState,
+) -> Result<(), WorkSummaryError> {
+    let value = serde_json::to_string(state)?;
+    tx.execute(
+        "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![WORK_SUMMARY_RECHECK_KEY, value],
     )?;
     Ok(())
 }
@@ -2232,44 +2300,91 @@ pub(crate) fn refresh_work_summaries_for_events_in(
 pub(crate) fn recheck_work_summaries_in(
     tx: &Transaction<'_>,
     history_watermark: i64,
-) -> Result<usize, WorkSummaryError> {
+    scope_budget: usize,
+) -> Result<WorkSummaryRecheckProgress, WorkSummaryError> {
+    if !(1..=MAX_RECHECK_SCOPES).contains(&scope_budget) {
+        return Err(WorkSummaryError::Invalid("recheck scope budget"));
+    }
     if !work_summary_schema_present_in(tx)? {
-        return Ok(0);
+        return Ok(WorkSummaryRecheckProgress {
+            rechecked_scopes: 0,
+            complete: true,
+        });
     }
     let cutoff = read_retention_cutoff_in(tx)?;
-    let mut statement = tx.prepare(
-        "SELECT source_id, session_id, worker_id, turn_id
-         FROM agenturm_work_summaries
-         WHERE snapshot_id = ''",
-    )?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut count = 0usize;
-    for (source_id, session_id, worker_id, turn_id) in rows {
-        let Ok(source_id) = ExtensionId::parse(&source_id) else {
+    let mut state = recheck_state_in(tx)?.unwrap_or(WorkSummaryRecheckState { cursor: None });
+    let cursor = state.cursor.as_ref();
+    let fetch_limit = i64::try_from(scope_budget + 1)
+        .map_err(|_| WorkSummaryError::Invalid("recheck scope budget"))?;
+    let rows = {
+        let mut statement = tx.prepare(
+            "SELECT source_id, session_id, worker_id, turn_id
+             FROM agenturm_work_summaries
+             WHERE snapshot_id = ''
+               AND summary_json IS NOT NULL
+               AND (?1 IS NULL OR
+                    source_id > ?1 OR
+                    (source_id = ?1 AND
+                     (session_id > ?2 OR
+                      (session_id = ?2 AND
+                       (worker_id > ?3 OR
+                        (worker_id = ?3 AND turn_id > ?4))))))
+             ORDER BY source_id, session_id, worker_id, turn_id
+             LIMIT ?5",
+        )?;
+        statement
+            .query_map(
+                params![
+                    cursor.map(|cursor| cursor.source_id.as_str()),
+                    cursor.map(|cursor| cursor.session_id.as_str()),
+                    cursor.map(|cursor| cursor.worker_id.as_str()),
+                    cursor.map(|cursor| cursor.turn_id.as_str()),
+                    fetch_limit
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let has_more = rows.len() > scope_budget;
+    let page = &rows[..rows.len().min(scope_budget)];
+    let mut last_cursor = None;
+    for (source_text, session_id, worker_id, turn_id) in page {
+        last_cursor = Some(WorkSummaryRecheckCursor {
+            source_id: source_text.clone(),
+            session_id: session_id.clone(),
+            worker_id: worker_id.clone(),
+            turn_id: turn_id.clone(),
+        });
+        let Ok(source_id) = ExtensionId::parse(source_text) else {
             continue;
         };
         let scope = WorkSummaryScopeKey {
             source_id,
-            session_id,
-            worker_id: (!worker_id.is_empty()).then_some(worker_id),
-            turn_id: (!turn_id.is_empty()).then_some(turn_id),
+            session_id: session_id.clone(),
+            worker_id: (!worker_id.is_empty()).then(|| worker_id.clone()),
+            turn_id: (!turn_id.is_empty()).then(|| turn_id.clone()),
         };
-        if validate_scope(&scope).is_ok()
-            && refresh_scope_in(tx, &scope, history_watermark, cutoff)?
-        {
-            count += 1;
+        if validate_scope(&scope).is_ok() {
+            refresh_scope_in(tx, &scope, history_watermark, cutoff)?;
         }
     }
-    Ok(count)
+    if has_more && last_cursor.is_some() {
+        state.cursor = last_cursor;
+    } else {
+        state.cursor = None;
+    }
+    write_recheck_state_in(tx, &state)?;
+    Ok(WorkSummaryRecheckProgress {
+        rechecked_scopes: page.len(),
+        complete: state.cursor.is_none(),
+    })
 }
 
 pub(crate) fn backfill_work_summaries_in(

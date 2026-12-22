@@ -131,8 +131,10 @@ pub use telemetry_payload::{
 };
 pub use v2_candidate::{CompactCapability, CompactStore};
 pub use v2_projections::ProjectionContentGrant as CompactContentGrant;
-pub use work_summary::WorkSummaryBackfillProgress;
-pub(crate) use work_summary::{WorkSummaryPage, WorkSummaryQuery, WorkSummaryUpdate};
+pub use work_summary::{
+    WorkSummaryBackfillProgress, WorkSummaryPage, WorkSummaryQuery, WorkSummaryRecheckProgress,
+    WorkSummaryScopeKey, WorkSummaryUpdate,
+};
 pub use workspace_ledger::{
     ApprovedTaskDraft, ApprovedTaskSource, DesktopAttentionRequest, LegacyActivityId,
     LegacyDesktopAttentionRequest, LegacyTaskOccurrence, LegacyTaskOccurrenceAuthority,
