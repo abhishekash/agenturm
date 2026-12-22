@@ -561,6 +561,7 @@ class D14ArchiveGateTests(unittest.TestCase):
                         "rows_before_drop": 0,
                         "included_in_historical_size_gate": False,
                         "bytes_in_historical_size_gate": 0,
+                        "schema_restored_before_integrity": True,
                     },
                     "size_gate": {
                         "baseline_allocated_bytes": baseline_layout["allocated_bytes"],

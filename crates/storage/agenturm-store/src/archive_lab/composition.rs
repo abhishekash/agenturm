@@ -216,10 +216,11 @@ fn exclude_work_summary_memory(archive: &CompactStore) -> Result<Value, String> 
     connection
         .execute_batch(
             "DROP INDEX agenturm_work_summaries_by_snapshot;
-             DROP TABLE agenturm_work_summaries;
-             DELETE FROM agenturm_store_meta WHERE key IN ('work_summary_backfill_v1','work_summary_recheck_v1');",
+             DROP TABLE agenturm_work_summaries;",
         )
-        .map_err(|e| format!("exclude work-summary memory from synthetic historical fixture: {e}"))?;
+        .map_err(|e| {
+            format!("exclude work-summary memory from synthetic historical fixture: {e}")
+        })?;
     let remaining: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('agenturm_work_summaries','agenturm_work_summaries_by_snapshot')",
@@ -236,8 +237,43 @@ fn exclude_work_summary_memory(archive: &CompactStore) -> Result<Value, String> 
         "rows_before_drop": rows_before_drop,
         "included_in_historical_size_gate": false,
         "bytes_in_historical_size_gate": 0,
+        "schema_restored_before_integrity": false,
         "basis": "D14 measures historical archive storage per workload; durable work summaries are separate synthesized work memory and were disabled in the isolated synthetic candidate fixture before any admission"
     }))
+}
+
+fn restore_empty_work_summary_schema(
+    archive: &CompactStore,
+    separation: &mut Value,
+) -> Result<(), String> {
+    let connection = archive.diagnostic_connection();
+    connection
+        .execute_batch(crate::work_summary::SCHEMA_FRAGMENT)
+        .map_err(|e| format!("restore empty work-summary schema before integrity check: {e}"))?;
+    let objects: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('agenturm_work_summaries','agenturm_work_summaries_by_snapshot')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("verify restored work-summary schema: {e}"))?;
+    if objects != 2 {
+        return Err(format!(
+            "restored work-summary schema expected two objects, found {objects}"
+        ));
+    }
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM agenturm_work_summaries", [], |row| {
+            row.get(0)
+        })
+        .map_err(|e| format!("verify empty restored work-summary table: {e}"))?;
+    if rows != 0 {
+        return Err(format!(
+            "restored work-summary table must remain empty, found {rows} rows"
+        ));
+    }
+    separation["schema_restored_before_integrity"] = json!(true);
+    Ok(())
 }
 
 fn qualify_workload(work_root: &Path, name: &str, candidate_sha: &str) -> Result<Value, String> {
@@ -251,7 +287,7 @@ fn qualify_workload(work_root: &Path, name: &str, candidate_sha: &str) -> Result
         .map_err(|e| format!("open V1 fixture: {e:?}"))?;
     let mut archive = CompactStore::create_fresh_v5(&archive_db)
         .map_err(|e| format!("create V5 fixture: {e:?}"))?;
-    let work_summary_separation = exclude_work_summary_memory(&archive)?;
+    let mut work_summary_separation = exclude_work_summary_memory(&archive)?;
     archive
         .diagnostic_connection()
         .execute(
@@ -360,6 +396,7 @@ fn qualify_workload(work_root: &Path, name: &str, candidate_sha: &str) -> Result
     }
     drop(writer);
 
+    restore_empty_work_summary_schema(&archive, &mut work_summary_separation)?;
     archive
         .check_integrity()
         .map_err(|e| format!("D07 archive integrity: {e:?}"))?;
@@ -3025,6 +3062,10 @@ pub(crate) fn validate_d14_evidence_structure(evidence: &Value) -> Result<(), St
                 .and_then(Value::as_bool)
                 != Some(false)
             || require_u64(work_summary, "bytes_in_historical_size_gate", &context)? != 0
+            || work_summary
+                .get("schema_restored_before_integrity")
+                .and_then(Value::as_bool)
+                != Some(true)
         {
             return Err(format!(
                 "{context}: work-summary memory separation evidence incomplete"
@@ -3420,7 +3461,8 @@ fn d14_synthetic_evidence(payload_failure: bool) -> Value {
                 "schema_objects_removed": 2,
                 "rows_before_drop": 0,
                 "included_in_historical_size_gate": false,
-                "bytes_in_historical_size_gate": 0
+                "bytes_in_historical_size_gate": 0,
+                "schema_restored_before_integrity": true
             },
             "size_gate": {
                 "baseline_allocated_bytes": baseline,

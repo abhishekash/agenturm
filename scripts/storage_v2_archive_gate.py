@@ -1253,6 +1253,7 @@ def evaluate_d14_evidence(evidence, artifact_root=None):
             or separation.get("rows_before_drop") != 0
             or separation.get("included_in_historical_size_gate") is not False
             or separation.get("bytes_in_historical_size_gate") != 0
+            or separation.get("schema_restored_before_integrity") is not True
         ):
             _d14_fail(failures, f"{label}: work-summary memory separation evidence missing or invalid")
         gate = workload.get("size_gate")

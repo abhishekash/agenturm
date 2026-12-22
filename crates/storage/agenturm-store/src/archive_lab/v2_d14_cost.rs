@@ -272,6 +272,12 @@ fn v2_d14_cost_compaction_query_work_stays_linear_in_owner_rows() {
         "D04 compaction exceeded the linear-work ceiling: {ticks} progress ticks"
     );
     drop(writer);
+    let mut separation = json!({"schema_restored_before_integrity": false});
+    restore_empty_work_summary_schema(&archive, &mut separation)
+        .expect("restore work summary schema");
+    archive
+        .check_integrity()
+        .expect("archive integrity after compaction");
     drop(archive);
     drop(baseline);
     let _ = fs::remove_dir_all(&root);
