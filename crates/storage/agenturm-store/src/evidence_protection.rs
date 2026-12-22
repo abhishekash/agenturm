@@ -14,6 +14,13 @@
 //! as a whole; explicit pins are bound to `history_identity`, which is stable
 //! across compact archive backups, while task rows continue to use the
 //! workspace ledger's own rebind flow.
+//!
+//! Legacy Python continuity proofs carry no proven compact event identity and
+//! cannot be mapped to a bounded protection target. Rather than guessing or
+//! ignoring a saved-work reference, protection resolution treats a legacy
+//! continuity reference as unresolved and fails closed for the whole workspace
+//! before deleting any compact evidence; tests assert the fail-closed contract
+//! preserves existing evidence.
 
 #![allow(dead_code)]
 
@@ -264,7 +271,8 @@ struct ProtectionInputs {
 
 impl ProtectionInputs {
     fn reference_count(&self) -> usize {
-        self.pins.len() + self.scope_references.len() + self.exact_references.len()
+        // Every pin is represented once in exact_references by load_protection_inputs.
+        self.scope_references.len() + self.exact_references.len()
     }
 }
 
@@ -817,6 +825,18 @@ fn verify_active_locator_target(
     Ok(())
 }
 
+fn locator_target_available(
+    transaction: &Transaction<'_>,
+    locator: &ObservationLocator,
+    source_id: &str,
+) -> Result<bool, ProtectionError> {
+    match locator.state {
+        LocatorState::Hot => active_hot_observation_exists(transaction, locator),
+        LocatorState::Archive { .. } => archive_block_exists(transaction, locator, source_id),
+        LocatorState::Retired => Ok(false),
+    }
+}
+
 fn register_locator(
     transaction: &Transaction<'_>,
     index: &mut ProtectionIndex,
@@ -918,6 +938,63 @@ fn resolve_exact_reference(
     register_locator(transaction, index, &locator, source_id)
 }
 
+fn stored_scope_locator(
+    session_id: &str,
+    row: (i64, String, i64, i64, Vec<u8>, String, Option<i64>),
+) -> Result<ObservationLocator, ProtectionError> {
+    let (source_key, event_id, revision, history_sequence, digest, state, block_id) = row;
+    let revision = u32::try_from(revision).map_err(|_| {
+        ProtectionError::UnresolvedProtection("evidence locator revision is invalid")
+    })?;
+    let history_sequence = u64::try_from(history_sequence)
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or(ProtectionError::UnresolvedProtection(
+            "evidence locator sequence is invalid",
+        ))?;
+    let event_digest: [u8; 32] = digest
+        .as_slice()
+        .try_into()
+        .map_err(|_| ProtectionError::UnresolvedProtection("evidence locator digest is invalid"))?;
+    Ok(ObservationLocator {
+        source_key,
+        session_id: Some(session_id.to_owned()),
+        event_id,
+        revision,
+        history_sequence,
+        event_digest,
+        operation_id: None,
+        observed_at_unix_ns: 0,
+        worker_id: None,
+        turn_id: None,
+        state: match state.as_str() {
+            "hot" => {
+                if block_id.is_some() {
+                    return Err(ProtectionError::UnresolvedProtection(
+                        "hot locator unexpectedly names an archive block",
+                    ));
+                }
+                LocatorState::Hot
+            }
+            "archive" => {
+                let block_id = block_id.ok_or(ProtectionError::UnresolvedProtection(
+                    "archive locator is missing its archive block",
+                ))?;
+                LocatorState::Archive {
+                    block_id,
+                    record_ordinal: 0,
+                    record_digest: [0; 32],
+                }
+            }
+            _ => {
+                return Err(ProtectionError::UnresolvedProtection(
+                    "active evidence locator has an unexpected state",
+                ));
+            }
+        },
+    })
+}
+
 fn resolve_scope_reference(
     transaction: &Transaction<'_>,
     index: &mut ProtectionIndex,
@@ -971,56 +1048,7 @@ fn resolve_scope_reference(
         if rows_read > MAX_PROTECTION_SCAN_RECORDS {
             return Err(ProtectionError::ReferenceLimitExceeded);
         }
-        let (row_source_key, event_id, revision, history_sequence, digest, state, block_id) = row?;
-        let revision = u32::try_from(revision).map_err(|_| {
-            ProtectionError::UnresolvedProtection("evidence locator revision is invalid")
-        })?;
-        let history_sequence = u64::try_from(history_sequence)
-            .ok()
-            .filter(|value| *value > 0)
-            .ok_or(ProtectionError::UnresolvedProtection(
-                "evidence locator sequence is invalid",
-            ))?;
-        let event_digest: [u8; 32] = digest.as_slice().try_into().map_err(|_| {
-            ProtectionError::UnresolvedProtection("evidence locator digest is invalid")
-        })?;
-        let locator = ObservationLocator {
-            source_key: row_source_key,
-            session_id: Some(anchor.session_id.clone()),
-            event_id,
-            revision,
-            history_sequence,
-            event_digest,
-            operation_id: None,
-            observed_at_unix_ns: 0,
-            worker_id: None,
-            turn_id: None,
-            state: match state.as_str() {
-                "hot" => {
-                    if block_id.is_some() {
-                        return Err(ProtectionError::UnresolvedProtection(
-                            "hot locator unexpectedly names an archive block",
-                        ));
-                    }
-                    LocatorState::Hot
-                }
-                "archive" => {
-                    let block_id = block_id.ok_or(ProtectionError::UnresolvedProtection(
-                        "archive locator is missing its archive block",
-                    ))?;
-                    LocatorState::Archive {
-                        block_id,
-                        record_ordinal: 0,
-                        record_digest: [0; 32],
-                    }
-                }
-                _ => {
-                    return Err(ProtectionError::UnresolvedProtection(
-                        "active evidence locator has an unexpected state",
-                    ));
-                }
-            },
-        };
+        let locator = stored_scope_locator(&anchor.session_id, row?)?;
         register_locator(transaction, index, &locator, anchor.harness_id.as_str())?;
         found_active = true;
     }
@@ -1404,7 +1432,9 @@ fn scope_availability(
         return Ok(inactive_availability());
     };
     let mut statement = transaction.prepare(
-        "SELECT state FROM agenturm_v4_observation_locators
+        "SELECT source_key, event_id, revision, history_sequence, event_digest,
+                state, block_id
+         FROM agenturm_v4_observation_locators
          WHERE source_key = ?1 AND session_id = ?2
            AND (?3 IS NULL OR (turn_id = ?3 AND worker_id IS ?4))
            AND state IN ('hot', 'archive')
@@ -1419,7 +1449,17 @@ fn scope_availability(
             anchor.worker_id,
             limit as i64,
         ],
-        |row| row.get::<_, String>(0),
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+            ))
+        },
     )?;
     let mut hot = false;
     let mut archive = false;
@@ -1429,10 +1469,14 @@ fn scope_availability(
         if count > MAX_PROTECTION_SCAN_RECORDS {
             return Err(ProtectionError::ReferenceLimitExceeded);
         }
-        match row?.as_str() {
-            "hot" => hot = true,
-            "archive" => archive = true,
-            _ => {}
+        let locator = stored_scope_locator(&anchor.session_id, row?)?;
+        if !locator_target_available(transaction, &locator, anchor.harness_id.as_str())? {
+            continue;
+        }
+        match locator.state {
+            LocatorState::Hot => hot = true,
+            LocatorState::Archive { .. } => archive = true,
+            LocatorState::Retired => {}
         }
     }
     Ok(match (hot, archive) {
@@ -1467,6 +1511,9 @@ fn exact_availability(
                 "saved reference scope does not match its evidence locator",
             ));
         }
+        Err(evidence_locator::EvidenceLocatorError::CorruptState(_)) => {
+            return Ok(EvidenceAvailability::Unavailable);
+        }
         Err(error) => return Err(error.into()),
     };
     let Some(locator) = locator else {
@@ -1481,6 +1528,9 @@ fn exact_availability(
         return Err(ProtectionError::UnresolvedProtection(
             "saved exact reference timestamp does not match its evidence locator",
         ));
+    }
+    if !locator_target_available(transaction, &locator, reference.anchor.harness_id.as_str())? {
+        return Ok(EvidenceAvailability::Unavailable);
     }
     Ok(match locator.state {
         LocatorState::Hot => EvidenceAvailability::Hot,
@@ -2160,7 +2210,9 @@ mod tests {
     use super::*;
     use crate::evidence_blocks::EvidenceOwner;
     use crate::workspace_ledger::{
-        SavedTaskDecision, TaskDecisionInput, TaskDecisionKind, WorkspaceHistory,
+        ApprovedTaskSource, LegacyTaskOccurrence, LegacyTaskScope, LegacyTaskSourceProof,
+        SavedTaskDecision, TaskDecisionInput, TaskDecisionKind, TaskDraftApproval,
+        WorkspaceHistory,
     };
     use crate::{
         ObservationBatch, ObservationIdentity, ObservationKind, StoredObservation, StoredScope,
@@ -2577,6 +2629,15 @@ mod tests {
             .1
     }
 
+    fn initialize_protection_sidecar(fixture: &Fixture, anchor: &WorkspaceAnchor, event_id: &str) {
+        pin_evidence(&fixture.ledger, &fixture.connection, anchor, event_id, 0)
+            .expect("initialize protection metadata");
+        assert!(
+            unpin_evidence(&fixture.ledger, &fixture.connection, anchor, event_id, 0)
+                .expect("remove bootstrap pin")
+        );
+    }
+
     #[test]
     fn v2_e07_pin_protected_evidence_survives_expiration_across_both_tiers() {
         let mut fixture = fixture();
@@ -2699,6 +2760,342 @@ mod tests {
             serde_json::to_string(&maintenance).expect("serialize maintenance report");
         assert!(!serialized_maintenance.contains(HIDDEN_TITLE));
         assert!(!serialized_maintenance.contains(HIDDEN_DECISION));
+    }
+
+    #[test]
+    fn v2_e07_pin_reference_boundary_allows_max_pins_with_task_reference() {
+        let mut fixture = fixture();
+        fixture.admit_event("boundary-pin-0000", 42);
+        let anchor = event_anchor();
+        pin_evidence(
+            &fixture.ledger,
+            &fixture.connection,
+            &anchor,
+            "boundary-pin-0000",
+            0,
+        )
+        .expect("pin first boundary reference");
+        let mut sidecar = fixture.sidecar_connection();
+        let history_identity: String = sidecar
+            .query_row(
+                "SELECT history_identity FROM agenturm_e07_protection_meta WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read protection history identity");
+        {
+            let transaction = sidecar.transaction().expect("begin boundary pin insert");
+            let mut insert = transaction
+                .prepare(
+                    "INSERT INTO agenturm_e07_evidence_pins
+                     (history_identity, source_id, session_id, worker_key, turn_key,
+                      event_id, revision, history_sequence, event_digest, created_at_unix_ns)
+                     VALUES (?1, ?2, ?3, '', ?4, ?5, 0, 1, ?6, 1)",
+                )
+                .expect("prepare boundary pin insert");
+            for index in 1..MAX_PROTECTION_PINS {
+                let event_id = format!("boundary-pin-{index:04}");
+                insert
+                    .execute(params![
+                        history_identity,
+                        SOURCE,
+                        SESSION,
+                        TURN,
+                        event_id,
+                        vec![0u8; 32],
+                    ])
+                    .expect("insert boundary pin");
+            }
+            drop(insert);
+            transaction.commit().expect("commit boundary pins");
+        }
+        fixture
+            .ledger
+            .create_task(Some(&anchor), "task at pin boundary", "")
+            .expect("create task linked to evidence scope");
+
+        let transaction = sidecar.transaction().expect("begin protection input read");
+        let inputs = load_protection_inputs(
+            &transaction,
+            &fixture.ledger.protection_binding(),
+            &history_identity,
+        )
+        .expect("max pins plus one task reference is within the bounds");
+        assert_eq!(inputs.pins.len(), MAX_PROTECTION_PINS);
+        assert_eq!(inputs.scope_references.len(), 1);
+        assert_eq!(inputs.exact_references.len(), MAX_PROTECTION_PINS);
+        assert_eq!(inputs.reference_count(), MAX_PROTECTION_PINS + 1);
+    }
+
+    #[test]
+    fn v2_e07_inspect_reports_missing_active_targets_as_dangling() {
+        let mut fixture = fixture();
+        fixture.admit_event("stale-hot-event", 42);
+        fixture.admit_event("stale-archive-event", 43);
+        let archive_block = fixture.archive_event("stale-archive-event", 43);
+        let anchor = event_anchor();
+        let task = fixture
+            .ledger
+            .create_task(Some(&anchor), "task with stale evidence targets", "")
+            .expect("create task linked to evidence scope");
+        let hot_proof = fixture_proof(SOURCE, SESSION, TURN, "stale-hot-event", 42);
+        let archive_proof = fixture_proof(SOURCE, SESSION, TURN, "stale-archive-event", 43);
+        add_decision_with_proof(&fixture.ledger, task.id, task.revision, Some(&hot_proof));
+        let task = fixture
+            .ledger
+            .task(task.id)
+            .expect("read updated task")
+            .expect("task exists");
+        add_decision_with_proof(
+            &fixture.ledger,
+            task.id,
+            task.revision,
+            Some(&archive_proof),
+        );
+
+        let before = inspect_saved_task_evidence(&fixture.ledger, &fixture.connection, task.id)
+            .expect("inspect live task evidence")
+            .expect("task exists");
+        assert_eq!(before.references.len(), 3);
+        assert_eq!(before.dangling_reference_count, 0);
+        let scope = before
+            .references
+            .iter()
+            .find(|reference| matches!(reference.origin, ReferenceOrigin::TaskAnchor { .. }))
+            .expect("scope reference is reported");
+        assert_eq!(scope.availability, EvidenceAvailability::HotAndArchive);
+        let hot = before
+            .references
+            .iter()
+            .find(|reference| reference.event_id.as_deref() == Some("stale-hot-event"))
+            .expect("hot decision reference is reported");
+        assert_eq!(hot.availability, EvidenceAvailability::Hot);
+        let archive = before
+            .references
+            .iter()
+            .find(|reference| reference.event_id.as_deref() == Some("stale-archive-event"))
+            .expect("archive decision reference is reported");
+        assert_eq!(archive.availability, EvidenceAvailability::Archive);
+
+        assert_eq!(
+            fixture
+                .connection
+                .execute(
+                    "DELETE FROM agenturm_observations WHERE event_id = ?1 AND revision = 0",
+                    ["stale-hot-event"],
+                )
+                .expect("delete retained hot observation behind active locator"),
+            1
+        );
+        fixture
+            .connection
+            .execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("allow simulated missing archive block behind active locator");
+        assert_eq!(
+            fixture
+                .connection
+                .execute(
+                    "DELETE FROM agenturm_evidence_blocks WHERE block_id = ?1",
+                    [archive_block],
+                )
+                .expect("delete archive block behind active locator"),
+            1
+        );
+        fixture
+            .connection
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("restore fixture foreign keys");
+
+        let after = inspect_saved_task_evidence(&fixture.ledger, &fixture.connection, task.id)
+            .expect("inspect task with stale active locators")
+            .expect("task exists");
+        assert_eq!(after.references.len(), 3);
+        assert_eq!(after.dangling_reference_count, 3);
+        assert!(after.references.iter().all(|reference| {
+            reference.availability == EvidenceAvailability::Unavailable && reference.dangling
+        }));
+    }
+
+    #[test]
+    fn v2_e07_decision_proofs_protect_hot_and_archived_evidence() {
+        let mut fixture = fixture();
+        fixture.admit_event("decision-proof-hot", 42);
+        fixture.admit_event("decision-proof-archive", 43);
+        let archive_block = fixture.archive_event("decision-proof-archive", 43);
+        let anchor = event_anchor();
+        initialize_protection_sidecar(&fixture, &anchor, "decision-proof-hot");
+        let task = fixture
+            .ledger
+            .create_task(None, "task with decision evidence proofs", "")
+            .expect("create task");
+        let hot_proof = fixture_proof(SOURCE, SESSION, TURN, "decision-proof-hot", 42);
+        let archive_proof = fixture_proof(SOURCE, SESSION, TURN, "decision-proof-archive", 43);
+        add_decision_with_proof(&fixture.ledger, task.id, task.revision, Some(&hot_proof));
+        let task = fixture
+            .ledger
+            .task(task.id)
+            .expect("read updated task")
+            .expect("task exists");
+        add_decision_with_proof(
+            &fixture.ledger,
+            task.id,
+            task.revision,
+            Some(&archive_proof),
+        );
+
+        let report = run_protection_maintenance(&fixture.ledger, &mut fixture.connection, 1000)
+            .expect("maintenance with valid decision proofs");
+        assert_eq!(report.removed_hot_records, 0);
+        assert_eq!(report.removed_archive_blocks, 0);
+        assert_eq!(report.deferred_protected_hot_records, 1);
+        assert_eq!(report.deferred_protected_archive_blocks, 1);
+        assert_eq!(report.accounting.hot_records, 1);
+        assert_eq!(report.accounting.archive_blocks, 1);
+        assert!(report.dangling_references.is_empty());
+        assert_eq!(fixture.observation_count("decision-proof-hot"), 1);
+        assert!(fixture.block_exists(archive_block));
+    }
+
+    #[test]
+    fn v2_e07_native_continuity_proofs_protect_hot_and_archived_evidence() {
+        let mut fixture = fixture();
+        fixture.admit_event("native-continuity-hot", 42);
+        fixture.admit_event("native-continuity-archive", 43);
+        let archive_block = fixture.archive_event("native-continuity-archive", 43);
+        let anchor = event_anchor();
+        initialize_protection_sidecar(&fixture, &anchor, "native-continuity-hot");
+        let task = fixture
+            .ledger
+            .create_task(None, "task with native continuity proofs", "")
+            .expect("create task");
+        let hot_approval = TaskDraftApproval {
+            draft_sha256: "a".repeat(64),
+            source: ApprovedTaskSource::Native(fixture_proof(
+                SOURCE,
+                SESSION,
+                TURN,
+                "native-continuity-hot",
+                42,
+            )),
+            continuation: "continue approved hot work".to_owned(),
+        };
+        let (task, _) = fixture
+            .ledger
+            .approve_draft_for_existing_task(task.id, task.revision, &hot_approval)
+            .expect("approve native hot continuity")
+            .expect("task exists");
+        let archive_approval = TaskDraftApproval {
+            draft_sha256: "b".repeat(64),
+            source: ApprovedTaskSource::Native(fixture_proof(
+                SOURCE,
+                SESSION,
+                TURN,
+                "native-continuity-archive",
+                43,
+            )),
+            continuation: "continue approved archived work".to_owned(),
+        };
+        let (task, _) = fixture
+            .ledger
+            .approve_draft_for_existing_task(task.id, task.revision, &archive_approval)
+            .expect("approve native archive continuity")
+            .expect("task exists");
+        assert!(
+            fixture
+                .ledger
+                .unlink_task(task.id, &anchor)
+                .expect("unlink task scope so continuity proofs protect alone")
+        );
+
+        let inspected = inspect_saved_task_evidence(&fixture.ledger, &fixture.connection, task.id)
+            .expect("inspect native continuity references")
+            .expect("task exists");
+        assert_eq!(inspected.references.len(), 2);
+        assert_eq!(inspected.dangling_reference_count, 0);
+        assert!(inspected.references.iter().all(|reference| {
+            matches!(reference.origin, ReferenceOrigin::TaskContinuity { .. })
+        }));
+
+        let report = run_protection_maintenance(&fixture.ledger, &mut fixture.connection, 1000)
+            .expect("maintenance with valid native continuity proofs");
+        assert_eq!(report.removed_hot_records, 0);
+        assert_eq!(report.removed_archive_blocks, 0);
+        assert_eq!(report.deferred_protected_hot_records, 1);
+        assert_eq!(report.deferred_protected_archive_blocks, 1);
+        assert_eq!(report.accounting.hot_records, 1);
+        assert_eq!(report.accounting.archive_blocks, 1);
+        assert!(report.dangling_references.is_empty());
+        assert_eq!(fixture.observation_count("native-continuity-hot"), 1);
+        assert!(fixture.block_exists(archive_block));
+    }
+
+    #[test]
+    fn v2_e07_legacy_continuity_fails_closed_without_losing_evidence() {
+        let mut fixture = fixture();
+        fixture.admit_event("legacy-protected-event", 42);
+        fixture.admit_event("legacy-archive-event", 43);
+        let archive_block = fixture.archive_event("legacy-archive-event", 43);
+        fixture.admit_event("legacy-unrelated-event", 44);
+        let anchor = event_anchor();
+        initialize_protection_sidecar(&fixture, &anchor, "legacy-protected-event");
+        let task = fixture
+            .ledger
+            .create_task(None, "task with legacy continuity proof", "")
+            .expect("create task");
+        let run_id = "b".repeat(32);
+        let legacy_proof = LegacyTaskSourceProof {
+            endpoint: "127.0.0.1:1".parse().expect("legacy endpoint"),
+            scope: LegacyTaskScope {
+                receiver: "a".repeat(32),
+                producer: "legacy".to_owned(),
+                agent_id: String::new(),
+                session_id: "legacy-session".to_owned(),
+                run_id: run_id.clone(),
+                turn_id: String::new(),
+            },
+            occurrence: LegacyTaskOccurrence {
+                id: None,
+                source_id: "legacy-source".to_owned(),
+                trace_id: Some(run_id),
+                span_id: None,
+                turn_id: None,
+                time_unix_nano: 1,
+                authority: Default::default(),
+            },
+            capture_sha256: "c".repeat(64),
+            event_sha256: "d".repeat(64),
+            excerpt_sha256: "e".repeat(64),
+        };
+        let approval = TaskDraftApproval {
+            draft_sha256: "f".repeat(64),
+            source: ApprovedTaskSource::Python(Box::new(legacy_proof)),
+            continuation: "continue legacy approved work".to_owned(),
+        };
+        fixture
+            .ledger
+            .approve_draft_for_existing_task(task.id, task.revision, &approval)
+            .expect("approve legacy continuity")
+            .expect("task exists");
+
+        let error = run_protection_maintenance(&fixture.ledger, &mut fixture.connection, 1000)
+            .expect_err("legacy continuity must fail closed for the whole workspace");
+        assert!(matches!(
+            error,
+            ProtectionError::UnresolvedProtection(message)
+                if message.contains("legacy task continuity")
+        ));
+        assert_eq!(fixture.observation_count("legacy-protected-event"), 1);
+        assert_eq!(fixture.observation_count("legacy-unrelated-event"), 1);
+        assert!(fixture.block_exists(archive_block));
+
+        let inspect_error =
+            inspect_saved_task_evidence(&fixture.ledger, &fixture.connection, task.id)
+                .expect_err("legacy continuity report must fail closed");
+        assert!(matches!(
+            inspect_error,
+            ProtectionError::UnresolvedProtection(message)
+                if message.contains("legacy task continuity")
+        ));
     }
 
     #[test]
