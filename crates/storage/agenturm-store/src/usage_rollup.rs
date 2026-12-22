@@ -319,13 +319,20 @@ impl UsageAccumulator {
 
     fn result(&self, window: &TimeBucket, coverage: RollupCoverage) -> UsageBucketRollup {
         let mut combined = self.span.clone();
-        let mut excluded_native_reports = 0usize;
+        let mut possibly_overlapping_native_reports = 0usize;
         for (session, counters) in &self.native_by_session {
             if self.linked_span_sessions.contains(session) {
-                excluded_native_reports = excluded_native_reports.saturating_add(counters.reports);
-            } else {
-                combined.absorb(counters);
+                // Attribution establishes a possible overlap, not exact
+                // provenance identity. Keep both contributions and report the
+                // ambiguity rather than dropping native evidence by session.
+                possibly_overlapping_native_reports =
+                    possibly_overlapping_native_reports.saturating_add(counters.reports);
             }
+            combined.absorb(counters);
+        }
+        let mut coverage = coverage;
+        if possibly_overlapping_native_reports > 0 {
+            coverage.mark_partial(CoverageReason::AmbiguousUsageOverlap);
         }
         UsageBucketRollup {
             bucket: window.clone(),
@@ -333,7 +340,7 @@ impl UsageAccumulator {
             span: self.span.clone(),
             combined,
             costs: self.costs.public(),
-            excluded_native_reports,
+            possibly_overlapping_native_reports,
             coverage,
         }
     }
@@ -346,7 +353,9 @@ pub struct UsageBucketRollup {
     pub span: UsageCounters,
     pub combined: UsageCounters,
     pub costs: Vec<UsageCostTotal>,
-    pub excluded_native_reports: usize,
+    /// Native reports sharing only an attributed session with span usage.
+    /// They remain in `combined`; this count is not a deduplicated/excluded set.
+    pub possibly_overlapping_native_reports: usize,
     pub coverage: RollupCoverage,
 }
 
@@ -554,6 +563,7 @@ impl UsageRollup {
         let detail = accumulate_records(self.details.values(), &self.scope);
         combined.absorb(&detail);
         let mut coverage = self.coverage.clone();
+        clear_derived_overlap(&mut coverage);
         coverage.details_retained = self.details.len();
         coverage.details_expired = coverage
             .details_expired
@@ -584,6 +594,16 @@ impl UsageRollup {
         } else {
             self.tombstone_index_complete = false;
         }
+    }
+}
+
+fn clear_derived_overlap(coverage: &mut RollupCoverage) {
+    if coverage
+        .partial_reasons
+        .remove(&CoverageReason::AmbiguousUsageOverlap)
+        && coverage.partial_reasons.is_empty()
+    {
+        coverage.complete = true;
     }
 }
 
@@ -851,10 +871,10 @@ fn load_latest_usage_state(
             params![
                 scope.source_id,
                 scope.session_id.as_deref().unwrap_or(""),
-                bucket.timezone_id,
-                bucket.local_label,
-                bucket.start_unix_ns as i64,
-                bucket.end_unix_ns as i64,
+                bucket.timezone_id(),
+                bucket.local_label(),
+                bucket.start_unix_ns() as i64,
+                bucket.end_unix_ns() as i64,
                 at_or_before,
             ],
             |row| {
@@ -890,12 +910,17 @@ fn store_usage_state(
     state: &UsageRollup,
     history_sequence: i64,
 ) -> Result<(), RollupError> {
-    let state_json =
-        serde_json::to_string(state).map_err(|_| "usage rollup serialization failed".to_owned())?;
+    // Persist contribution-derived coverage, but not ambiguous-overlap
+    // coverage: that reason is recomputed from current contributions on read.
+    let public = state.query();
+    let mut stored_state = state.clone();
+    stored_state.coverage = public.coverage.clone();
+    clear_derived_overlap(&mut stored_state.coverage);
+    let state_json = serde_json::to_string(&stored_state)
+        .map_err(|_| "usage rollup serialization failed".to_owned())?;
     if state_json.len() > MAX_ROLLUP_STATE_BYTES {
         return Err("usage rollup exceeds its byte limit".into());
     }
-    let public = state.query();
     connection
         .execute(
             "INSERT INTO agenturm_e06_usage_rollups
@@ -912,14 +937,14 @@ fn store_usage_state(
             params![
                 state.scope.source_id,
                 state.scope.session_id.as_deref().unwrap_or(""),
-                state.bucket.timezone_id,
-                state.bucket.local_label,
-                state.bucket.start_unix_ns as i64,
-                state.bucket.end_unix_ns as i64,
+                state.bucket.timezone_id(),
+                state.bucket.local_label(),
+                state.bucket.start_unix_ns() as i64,
+                state.bucket.end_unix_ns() as i64,
                 history_sequence,
                 USAGE_ROLLUP_SCHEMA_VERSION,
-                i64::from(public.coverage.complete),
-                public.coverage.details_expired as i64,
+                i64::from(stored_state.coverage.complete),
+                stored_state.coverage.details_expired as i64,
                 state_json,
             ],
         )
