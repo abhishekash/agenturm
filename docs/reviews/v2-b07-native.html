@@ -70,118 +70,133 @@ footer{margin-top:30px;padding-top:16px;border-top:1px solid var(--line);color:v
 </head>
 <body>
 <main>
-<p class="meta">22 December 2026 · branch <code>v2/b07native</code> · base <code>2a9af1cabb5fd524985c44841bca1ebf5b55a439</code> · workflow/script commit <code>36683f07f4ed55d2adb6af9fc2e6fdfdbfb3bf21</code> (tree <code>6de2f43b93d74a4d78bcdb0fbe3c87ecc533d773</code>) · PR <a href="https://github.com/abhishekash/agenturm/pull/654">#654</a> · synthetic isolated temporary homes only</p>
-<h1>Native macOS Apple Silicon B07 PTY and terminal-restoration qualification</h1>
+<p class="meta">22 December 2026 · branch <code>v2/b07native-followup</code> · follow-up base <code>7b8931cab5915949841d656962b8d2c618980d3d</code> · original base <code>2a9af1cabb5fd524985c44841bca1ebf5b55a439</code> · workflow/script commit <code>36683f07f4ed55d2adb6af9fc2e6fdfdbfb3bf21</code> · fixture fixes <code>1189a44973240444d5c8a4bc3e1c9737e59a8e9e</code> (<a href="https://github.com/abhishekash/agenturm/pull/654">PR #654</a>, merged as <code>eb0980094cba95516718dde6782b7576a280510f</code>) · cleanup fix <code>03ba9b1ad63f82de0286269e4780bec1c3bdebca</code> (<a href="https://github.com/abhishekash/agenturm/pull/661">PR #661</a>, open) · synthetic isolated temporary homes only</p>
+<h1>Native macOS Apple Silicon B07 PTY and terminal-restoration qualification (BLOCKED)</h1>
 <p class="meta">Markdown source: <a href="v2-b07-native.md">v2-b07-native.md</a> · Workflow: <code>.github/workflows/native-macos-b07.yml</code> · Script: <code>scripts/qualify-native-macos.sh</code> · Tests: <code>crates/applications/agenturm-app/tests/storage_v2_immediate.rs</code>, <code>crates/applications/agenturm-app/tests/macos_terminal_workflows.rs</code></p>
 
-<p class="callout warn"><strong>Native macOS evidence: BLOCKED.</strong> No Darwin/arm64 execution or native evidence was obtained. The new qualification workflow was triggered by PR #654 on a GitHub-hosted <code>macos-15</code> Apple Silicon runner; the job never acquired a runner, remained queued for 15 minutes, and was cancelled after multiple acquisition attempts. It recorded zero steps, zero test counts, no logs, and no artifact. Linux local validation of workflow/script syntax is not native evidence and is not a B07 pass.</p>
+<p class="callout warn"><strong>Native qualification status: BLOCKED.</strong> A native run executed and failed, and no post-fix native pass exists. The run <code>51145180111</code> captured real Darwin/arm64 evidence: <code>storage_v2_immediate v2_b07_</code> observed 3 passed / 1 failed / 0 ignored, and <code>macos_terminal_workflows</code> observed 7 passed / 2 failed / 1 ignored. Root causes were fixed in PR #654 (terminal fixtures) and PR #661 (cleanup snapshot symlink rejection in production code). Subsequent native attempts <code>51153334786</code> and <code>51159058015</code> never acquired a hosted <code>macos-15</code> runner and were cancelled with zero steps. No native run after the fixes has produced the required 4/0/0 and 9/0/1 pass counts. Linux results, including passing local tests after the fixes, are not native macOS qualification.</p>
 
 <h2>Gap reproduced at base</h2>
 <ul>
-<li><code>git grep -nE 'macos_terminal_workflows|storage_v2_immediate|v2_b07_' 2a9af1cabb5fd524985c44841bca1ebf5b55a439 -- .github/workflows</code> returned no matches. No workflow at base built or ran these tests natively on Apple Silicon.</li>
-<li><code>docs/reviews/v2-immediate.md</code> records its B07 results as Linux x86_64 only and explicitly defers native macOS execution. Linux results cannot substitute for native macOS qualification.</li>
-<li>The repository has no registered self-hosted Actions runners: <code>gh api repos/abhishekash/agenturm/actions/runners</code> returned <code>{"runners":[],"total_count":0}</code> on 22 December 2026 at 19:07Z.</li>
+<li><code>git grep -nE 'macos_terminal_workflows|storage_v2_immediate|v2_b07_' 2a9af1cabb5fd524985c44841bca1ebf5b55a439 -- .github/workflows</code> returned no matches. At the frozen base, no CI workflow built or ran these B07 tests natively on Apple Silicon.</li>
+<li><code>docs/reviews/v2-immediate.md</code> records its B07 results as Linux x86_64 only and explicitly defers native macOS execution. Linux cannot substitute for native macOS qualification.</li>
+<li>The repository has no registered self-hosted Actions runners: <code>gh api repos/abhishekash/agenturm/actions/runners</code> returned <code>{"runners":[],"total_count":0}</code> on 22 December 2026 at 21:30Z.</li>
 </ul>
 
-<h2>Implemented qualification assets</h2>
-<p>No production code, manifests, lockfile, plugin, or store contract was changed.</p>
+<h2>Qualification assets</h2>
 <div class="table-wrap">
 <table>
-<thead><tr><th>Path</th><th>Change</th></tr></thead>
+<thead><tr><th>Path</th><th>Purpose</th></tr></thead>
 <tbody>
-<tr><td><code>.github/workflows/native-macos-b07.yml</code></td><td>New workflow <code>Native macOS B07 qualification</code>; job <code>native-macos-b07</code>, name <code>Qualify B07 storage and PTY terminal workflows on Apple Silicon</code>, <code>runs-on: macos-15</code>, 45-minute timeout. Triggers on <code>pull_request</code>, path-filtered <code>push</code> to <code>main</code>, and <code>workflow_dispatch</code>; cancels superseded PR runs; read-only contents permission; pinned checkout/upload actions. Installs Rust 1.100.0 (minimal) and <code>tmux</code> via Homebrew if missing, asserts Darwin/arm64, runs the script, writes the job summary, and uploads <code>$RUNNER_TEMP/agenturm-b07-native/</code> as artifact <code>agenturm-b07-native-macos</code> with <code>if: always()</code> and <code>if-no-files-found: error</code>.</td></tr>
-<tr><td><code>scripts/qualify-native-macos.sh</code></td><td>Reproducible driver. Rejects anything except Darwin/arm64; requires a clean worktree and a new/empty output directory outside the repository; asserts <code>rustc</code>/<code>cargo</code> 1.100.0; requires cargo, rustc, tmux, shasum, lipo, tee, awk, grep; builds the runtime binaries; verifies arm64 slices; exports absolute runtime binary paths; runs the exact B07 and macOS PTY/terminal tests with <code>--nocapture</code>; parses pass/fail/ignored counts; fails on test-skip sentinels; hashes binaries and test executables; records OS, architecture, compiler, tool versions, commits, environment, and clean-after state.</td></tr>
-<tr><td><code>docs/reviews/v2-b07-native.md</code>, <code>docs/reviews/v2-b07-native.html</code></td><td>This evidence/blocker record in Markdown and self-contained HTML.</td></tr>
+<tr><td><code>.github/workflows/native-macos-b07.yml</code></td><td>Workflow <code>Native macOS B07 qualification</code>; job <code>native-macos-b07</code>, name <code>Qualify B07 storage and PTY terminal workflows on Apple Silicon</code>, <code>runs-on: macos-15</code>, 45-minute timeout. Triggers on <code>pull_request</code>, path-filtered <code>push</code> to <code>main</code>, and <code>workflow_dispatch</code>; cancels superseded PR runs; read-only contents permission; pinned checkout/upload actions. Installs Rust 1.100.0 (minimal) and <code>tmux</code> via Homebrew if missing, asserts Darwin/arm64, runs the script, records a job summary, and uploads <code>$RUNNER_TEMP/agenturm-b07-native/</code> as artifact <code>agenturm-b07-native-macos</code> with <code>if: always()</code> and <code>if-no-files-found: error</code>.</td></tr>
+<tr><td><code>scripts/qualify-native-macos.sh</code></td><td>Reproducible driver. Rejects anything except Darwin/arm64; requires a clean worktree and a new/empty output directory outside the repository; asserts <code>rustc</code>/<code>cargo</code> 1.100.0; uses isolated temporary homes; builds <code>agenturm</code>, <code>agenturm-plugin-host</code>, and <code>agenturm-pi-harness</code>; verifies arm64 slices with <code>lipo</code>; exports absolute runtime binary paths; runs the exact B07 and macOS PTY/terminal tests with <code>--nocapture</code>; parses pass/fail/ignored counts; fails on skip sentinels; records OS, architecture, compiler, tool versions, commit SHAs, environment, binary hashes, and clean worktree state.</td></tr>
+<tr><td><code>docs/reviews/v2-b07-native.md</code>, <code>docs/reviews/v2-b07-native.html</code></td><td>This evidence and blocker record in Markdown and self-contained HTML.</td></tr>
 </tbody>
 </table>
 </div>
 
-<p>When a native runner is available, the workflow invokes:</p>
-<pre><code>bash scripts/qualify-native-macos.sh "$RUNNER_TEMP/agenturm-b07-native"</code></pre>
-<p>with <code>AGENTURM_B07_NATIVE_TARGET_DIR="$RUNNER_TEMP/agenturm-b07-native-target"</code>, <code>AGENTURM_B07_SOURCE_COMMIT</code> set to the PR head SHA, and <code>AGENTURM_B07_BASE_COMMIT</code> set to the PR base SHA. The script runs these commands (configured, not executed natively because no runner was acquired):</p>
-<pre><code>cargo build --locked --target-dir "$target_dir" \
-  --bin agenturm --bin agenturm-plugin-host --bin agenturm-pi-harness
-
-cargo test --locked --target-dir "$target_dir" \
-  -p agenturm-app --test storage_v2_immediate v2_b07_ -- --nocapture
-
-cargo test --locked --target-dir "$target_dir" \
-  -p agenturm-app --test macos_terminal_workflows -- --nocapture</code></pre>
-<p>Runtime environment exported to the tests:</p>
-<pre><code>AGENTURM_RUNTIME_PLUGIN_HOST="$target_dir/debug/agenturm-plugin-host"
-AGENTURM_RUNTIME_PI_ADAPTER="$target_dir/debug/agenturm-pi-harness"
-TMPDIR="$work_dir/tmp"
-CARGO_INCREMENTAL=0
-CARGO_BUILD_JOBS=4</code></pre>
-<p><strong>Isolation and provenance:</strong> the script creates its own temporary root with <code>mktemp -d</code>, keeps the Cargo target directory outside the checkout, exports a synthetic isolated <code>TMPDIR</code>, removes its work directory with a trap, and uses only synthetic test fixtures. It checks <code>lipo -archs</code> for <code>arm64</code>, records binary and test-executable SHA-256 hashes, and verifies the worktree remains clean. When the job runs, artifact <code>agenturm-b07-native-macos</code> is expected to contain <code>qualification.txt</code>, <code>environment.txt</code>, <code>os.txt</code>, <code>rustc-version.txt</code>, <code>cargo-version.txt</code>, <code>compiler-version.txt</code>, <code>xcode-version.txt</code>, <code>tmux.txt</code>, <code>build.log</code>, <code>b07-tests.log</code>, <code>macos-terminal-workflows.log</code>, and <code>binary-sha256.txt</code>.</p>
-
-<h2>Native run attempt and exact blocker</h2>
+<h2>Native execution and observed failure (run 51145180111)</h2>
+<p>This run did acquire a GitHub-hosted Apple Silicon runner and executed the qualification commands. It failed on the actual B07 tests.</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Field</th><th>Observed value</th></tr></thead>
 <tbody>
-<tr><td>Evidence status</td><td><strong>BLOCKED</strong> — no native execution or evidence</td></tr>
-<tr><td>Run</td><td><code>51141330161</code>, <code>Native macOS B07 qualification</code>, event <code>pull_request</code>, head SHA <code>36683f07f4ed55d2adb6af9fc2e6fdfdbfb3bf21</code>, <a href="https://github.com/abhishekash/agenturm/actions/runs/51141330161">run URL</a></td></tr>
-<tr><td>Run conclusion</td><td><code>failure</code>, updated <code>2026-12-22T19:06:59Z</code></td></tr>
-<tr><td>Job</td><td><code>157937542942</code>, <code>Qualify B07 storage and PTY terminal workflows on Apple Silicon</code>, <a href="https://api.github.com/repos/abhishekash/agenturm/actions/jobs/157937542942">job API URL</a></td></tr>
-<tr><td>Requested runner label</td><td><code>macos-15</code> (GitHub-hosted Apple Silicon)</td></tr>
-<tr><td>Created / queued (<code>started_at</code>)</td><td><code>2026-12-22T18:51:57Z</code></td></tr>
-<tr><td>Assigned runner</td><td>None (<code>runner_name</code> empty)</td></tr>
-<tr><td>Steps executed</td><td>None (<code>steps: []</code>)</td></tr>
-<tr><td>Completion</td><td><code>2026-12-22T19:06:58Z</code>, conclusion <code>cancelled</code> after 15 minutes 1 second</td></tr>
-<tr><td>Failure annotation</td><td><code>The job was not acquired by Runner of type hosted even after multiple attempts</code></td></tr>
-<tr><td>Notice annotation</td><td><code>Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.</code></td></tr>
-<tr><td>Artifacts / logs / native counts</td><td>None uploaded; <strong>0 observed steps, 0 observed test counts</strong></td></tr>
-<tr><td>Self-hosted fallback</td><td>None registered (<code>actions/runners</code>: <code>total_count: 0</code>, empty <code>runners</code>)</td></tr>
-<tr><td>Corroborating capacity event</td><td>Prior <code>main</code> run <code>51138268855</code>, job <code>157929246525</code> (<code>Build native Apple Silicon candidate</code>), also cancelled around <code>2026-12-22T18:55:51Z</code> with the same runner-acquisition failure and capacity notice; a sibling PR bundle job was queued at the same time.</td></tr>
+<tr><td>Workflow run</td><td><code>51145180111</code>, event <code>pull_request</code>, head SHA <code>cf7b98958b7cf43ea7faf34582ce51825f80eaac</code>, <a href="https://github.com/abhishekash/agenturm/actions/runs/51145180111">run URL</a></td></tr>
+<tr><td>Job</td><td><code>157950919540</code>, runner <code>GitHub Actions 1000018838</code>, labels <code>macos-15</code>, executed <code>2026-12-22T19:09:44Z</code>–<code>19:12:18Z</code></td></tr>
+<tr><td>Tested checkout</td><td>commit <code>d7ece57fb047f4c3fcf79131774c642ef2a52e29</code>, tree <code>de0e2dfa473da12b8f62bdbf9f97ceebd6324d4c</code> (PR merge ref)</td></tr>
+<tr><td>OS / architecture</td><td>macOS <code>15.8.3</code> build <code>24H241</code>; <code>uname -s</code> <code>Darwin</code>; <code>uname -m</code> <code>arm64</code>; kernel <code>24.6.0</code>; CPU <code>Apple M1 (Virtual)</code></td></tr>
+<tr><td>Compiler / toolchain</td><td><code>rustc 1.100.0 (0ef1bc386 2026-11-09)</code> <code>aarch64-apple-darwin</code>; <code>cargo 1.100.0 (3acc79c0c 2026-11-05)</code>; Apple clang <code>17.0.0</code>; Xcode <code>16.4</code> build <code>16F6</code>; <code>tmux 3.8a</code> at <code>/opt/homebrew/bin/tmux</code></td></tr>
+<tr><td>Runtime environment</td><td><code>AGENTURM_RUNTIME_PLUGIN_HOST</code> and <code>AGENTURM_RUNTIME_PI_ADAPTER</code> set to absolute built binaries; synthetic isolated <code>TMPDIR</code> <code>/var/folders/q5/xlpmsm3s0x30clpb_kxky0lr0000gn/T//agenturm-b07-native.3bslJssT/tmp</code>; worktree clean after <code>yes</code></td></tr>
+<tr><td><code>storage_v2_immediate</code> (<code>v2_b07_</code>)</td><td><strong>FAILED: 3 passed, 1 failed, 0 ignored</strong>, exit 101. <code>v2_b07_policy</code>, <code>v2_b07_compact</code>, <code>v2_b07_compatibility</code> passed; <code>v2_b07_preview</code> failed at <code>storage_v2_immediate.rs:336</code> with <code>left: 0</code>, <code>right: 6</code> (<code>operations.eligible_records</code>). Compact metrics matched Linux expectations: <code>removed_observations=1200 maintenance_batches=3 before_main_bytes=884736 after_main_bytes=417792 reclaimed_bytes=466944 before_total_bytes=1003520 after_total_bytes=536576 free_pages_before=112 free_pages_after=0 retained_observations=11</code>.</td></tr>
+<tr><td><code>macos_terminal_workflows</code></td><td><strong>FAILED: 7 passed, 2 failed, 1 ignored</strong>, exit 101, no skip sentinels. Failures: <code>tmux_new_window_opens_exactly_one_named_cockpit_window</code> (<code>macos_terminal_workflows.rs:986</code>, <code>tmux start failed: error connecting to /private/var/folders/.../agenturm-d028-terminal-.../tmux.sock (File name too long)</code>) and <code>pty_named_session_prompt_focus_copy_attention_resize_and_cleanup</code> (timed out after 30s waiting for <code>COPY_MARKER_028</code>; 60×18 screen intentionally clipped the title to <code>COPY_MARKER…</code>). The ignored test was the pre-existing manual GUI fixture <code>write_manual_native_gui_fixture</code>.</td></tr>
+<tr><td>Binary SHA-256 (all <code>arch=arm64</code>)</td><td><code>agenturm</code> <code>fa362d9c544449d428c55cf251c1a9f3476b954b5d326539edf48839d091631e</code>; <code>agenturm-plugin-host</code> <code>c75743b993634bac5de0162ab58dca8f5b42545bf91a7b4cbad51527bcb952be</code>; <code>agenturm-pi-harness</code> <code>4e4c43237c20525f6afac2af2b4fdb75bebea4b3fedc434bf7223c8cd9d045dc</code></td></tr>
+<tr><td>Artifact</td><td>Uploaded as <code>agenturm-b07-native-macos</code> with <code>qualification.txt</code>, <code>environment.txt</code>, <code>os.txt</code>, <code>rustc-version.txt</code>, <code>cargo-version.txt</code>, <code>compiler-version.txt</code>, <code>xcode-version.txt</code>, <code>tmux.txt</code>, <code>build.log</code>, <code>storage_v2_immediate.log</code>, <code>macos_terminal_workflows.log</code>, and <code>binary-sha256.txt</code>.</td></tr>
 </tbody>
 </table>
 </div>
-<p>The failure is a GitHub-hosted runner acquisition failure and cancellation, not a test failure or code verdict. No native artifact, OS version, compiler version, binary hash, or test count was captured.</p>
+<p>Earlier PR #654 run <code>51141330161</code> (head <code>36683f07f4ed55d2adb6af9fc2e6fdfdbfb3bf21</code>, job <code>157937542942</code>) never acquired a runner, remained queued from <code>18:51:57Z</code> to <code>19:06:58Z</code>, and was cancelled with zero steps; it produced no test evidence.</p>
 
-<h2>Expected test inventory and assertions (not observed results)</h2>
-<p>These counts and skip guards are encoded in the qualification script from the current test declarations. They are <strong>expected assertions if a native run starts</strong>, not observed native evidence; they must be confirmed by an actual Darwin/arm64 artifact before changing this record from BLOCKED.</p>
+<h2>Root causes and fixes</h2>
 <div class="table-wrap">
 <table>
-<thead><tr><th>Target</th><th>Expected counts when run</th><th>Tests / notes</th></tr></thead>
+<thead><tr><th>Failure</th><th>Root cause</th><th>Fix</th><th>Verification state</th></tr></thead>
 <tbody>
-<tr><td><code>storage_v2_immediate</code> with filter <code>v2_b07_</code></td><td>4 passed, 0 failed, 0 ignored</td><td><code>v2_b07_policy</code>, <code>v2_b07_preview</code>, <code>v2_b07_compact</code>, <code>v2_b07_compatibility</code> (existing tests are cfg-gated to Linux/macOS; compaction stdout metrics are captured).</td></tr>
-<tr><td><code>macos_terminal_workflows</code></td><td>9 passed, 0 failed, 1 ignored</td><td>Active: <code>pty_named_session_prompt_focus_copy_attention_resize_and_cleanup</code>, <code>pty_prompt_list_open_dismiss_unicode_multiline_copy_and_resize_navigation</code>, <code>attention_desktop_delivers_once_and_reports_degraded_permission_without_leaks</code>, <code>headless_new_window_reports_recoverable_unavailable_without_private_content</code>, <code>tmux_new_window_opens_exactly_one_named_cockpit_window</code>, <code>pty_interrupt_during_launch_restores_terminal_and_reaps_child</code>, <code>external_signal_during_cockpit_restores_terminal_and_reaps_child</code>, <code>mac_launcher_handoff_reopens_exact_named_session_in_pty</code>, <code>mac_iterm_fallback_preserves_named_session_handoff</code>. Ignored: <code>write_manual_native_gui_fixture</code> (existing manual GUI fixture).</td></tr>
+<tr><td><code>tmux_new_window_opens_exactly_one_named_cockpit_window</code> Unix socket path too long</td><td>The fixture root under macOS <code>/private/var/folders/.../T/...</code> made <code>tmux.sock</code> exceed the macOS <code>sockaddr_un</code> limit.</td><td>PR #654 changed the tmux test fixture to create a private mode-0700 short socket directory under <code>/tmp</code> (<code>ShortTmuxSocket</code>) and pass that socket to every tmux invocation.</td><td>Local Linux filtered terminal test passed (1/0/0); not yet verified by a native pass.</td></tr>
+<tr><td><code>pty_named_session_prompt_focus_copy_attention_resize_and_cleanup</code> timeout waiting for <code>COPY_MARKER_028</code></td><td>On the minimum 60×18 terminal the command center intentionally clips the long title to <code>COPY_MARKER…</code>; the test waited for the unclipped marker on that narrow frame.</td><td>In PR #654 the narrow-size assertion expects the clipped <code>COPY_MARKER…</code> plus <code>Approval</code>/<code>Needs you</code>; later wide-size assertions still require the full marker and attention controls.</td><td>Local Linux filtered terminal test passed (1/0/0); not yet verified by a native pass.</td></tr>
+<tr><td><code>v2_b07_preview</code> eligible records 0 instead of 6</td><td><code>PrivateSnapshotDir::create</code> used <code>std::env::temp_dir()</code> without canonicalization. macOS <code>TMPDIR</code> is under <code>/var/folders/...</code> (a symlink to <code>/private/var</code>). <code>read_workspace_snapshot</code> opens SQLite with <code>SQLITE_OPEN_NOFOLLOW</code>, and SQLite path resolution returns <code>SQLITE_OK_SYMLINK</code>/<code>SQLITE_CANTOPEN_SYMLINK</code> when <strong>any</strong> path component is a symlink. Saved-task protection therefore degraded to Unknown and all 12 scanned candidates were excluded (<code>eligible_records = 0</code>).</td><td>PR #661 canonicalizes the temp base with <code>fs::canonicalize</code> before creating private mode-0700 snapshot directories in <code>crates/storage/agenturm-store/src/cleanup_preview.rs</code>. PR #654 also retained a diagnostic assertion message that prints the cleanup preview report on failure.</td><td>Local Linux <code>v2_b07_preview</code> passed 1/0/0; <strong>not yet verified natively</strong> because the PR #661 native job was not acquired.</td></tr>
 </tbody>
 </table>
 </div>
-<p>The script fails closed if the <code>storage_v2_immediate</code> result is not exactly 4 passed / 0 failed / 0 ignored, if the <code>macos_terminal_workflows</code> result is not exactly 9 passed / 0 failed / 1 ignored, or if either skip sentinel appears: <code>skipping prompt-list PTY workflow: set AGENTURM_RUNTIME_PLUGIN_HOST and AGENTURM_RUNTIME_PI_ADAPTER to absolute built binaries</code> or <code>skipping tmux window workflow: tmux is not installed</code>.</p>
+<p>PR #654 (<code>1189a449</code>) was admin-merged at <code>2026-12-22T20:00:08Z</code> before its rerun <code>51153334786</code> completed. PR #661 (<code>03ba9b1a</code>, base <code>7b8931ca</code>) contains the production cleanup fix and remains open; it must not be treated as native-qualified until a native pass is captured.</p>
+
+<h2>Native reruns and exact blocker</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Run</th><th>PR/head</th><th>Job and timing</th><th>Outcome</th><th>Observed native counts / artifact</th></tr></thead>
+<tbody>
+<tr><td><code>51145180111</code></td><td>#654 <code>cf7b9895</code></td><td><code>157950919540</code>; acquired <code>GitHub Actions 1000018838</code>; 19:09:44Z–19:12:18Z</td><td><code>failure</code> — tests executed</td><td>3/1/0 storage; 7/2/1 terminal; artifact downloaded</td></tr>
+<tr><td><code>51153334786</code></td><td>#654 <code>1189a449</code></td><td><code>157979343566</code>; queued 19:47:53Z–20:02:54Z</td><td><code>failure</code> — job <code>cancelled</code>, runner never acquired</td><td>0 steps, 0 counts, no artifact</td></tr>
+<tr><td><code>51159058015</code></td><td>#661 <code>03ba9b1a</code></td><td><code>157999195074</code>; queued 20:14:46Z–20:29:46Z</td><td><code>failure</code> — job <code>cancelled</code>, runner never acquired</td><td>0 steps, 0 counts, no artifact</td></tr>
+</tbody>
+</table>
+</div>
+<p>For both cancelled reruns, the check-run annotations were:</p>
+<ul>
+<li>Failure annotation: <code>The job was not acquired by Runner of type hosted even after multiple attempts</code></li>
+<li>Notice annotation: <code>Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.</code></li>
+</ul>
+<p>Run <code>157999195074</code> job API URL: <code>https://api.github.com/repos/abhishekash/agenturm/actions/jobs/157999195074</code>; run URL: <a href="https://github.com/abhishekash/agenturm/actions/runs/51159058015">https://github.com/abhishekash/agenturm/actions/runs/51159058015</a>. A <code>workflow_dispatch</code> run <code>51156712056</code> on <code>main</code> remained pending behind queued jobs and was cancelled as superseded after the root cause was identified; it had no job or execution.</p>
+<p>The post-fix blocker is external GitHub-hosted macOS arm64 capacity. There is still no self-hosted runner. The fix for the observed <code>v2_b07_preview</code> failure has not executed on a native runner.</p>
+
+<h2>Expected counts and fail-closed gates</h2>
+<p>These are assertions encoded in <code>scripts/qualify-native-macos.sh</code>, not a native pass:</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Target</th><th>Required native pass counts</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td><code>storage_v2_immediate</code> with filter <code>v2_b07_</code></td><td>4 passed, 0 failed, 0 ignored</td><td><code>v2_b07_policy</code>, <code>v2_b07_preview</code>, <code>v2_b07_compact</code>, <code>v2_b07_compatibility</code>.</td></tr>
+<tr><td><code>macos_terminal_workflows</code></td><td>9 passed, 0 failed, 1 ignored</td><td>9 active tests; ignored pre-existing manual GUI fixture <code>write_manual_native_gui_fixture</code>.</td></tr>
+</tbody>
+</table>
+</div>
+<p>The script fails closed if those exact counts are not met or if either skip sentinel appears: <code>skipping prompt-list PTY workflow: set AGENTURM_RUNTIME_PLUGIN_HOST and AGENTURM_RUNTIME_PI_ADAPTER to absolute built binaries</code> or <code>skipping tmux window workflow: tmux is not installed</code>.</p>
 
 <h2>Validation actually run</h2>
 <div class="table-wrap">
 <table>
-<thead><tr><th>Command</th><th>Result</th></tr></thead>
+<thead><tr><th>Command / check</th><th>Result</th></tr></thead>
 <tbody>
 <tr><td><code>bash -n scripts/qualify-native-macos.sh</code></td><td>Passed (exit 0).</td></tr>
-<tr><td><code>python3 -c 'import pathlib, yaml; workflow = yaml.safe_load(pathlib.Path(".github/workflows/native-macos-b07.yml").read_text()); print(workflow["name"]); print(workflow["jobs"]["native-macos-b07"]["runs-on"])'</code></td><td>YAML parsed; printed <code>Native macOS B07 qualification</code> and <code>macos-15</code>.</td></tr>
-<tr><td><code>bash scripts/qualify-native-macos.sh &lt;new-absent-output-dir&gt;</code> on Linux</td><td>Exited 2 at the Darwin/arm64 host guard; no output directory created (host guard only; not a test run).</td></tr>
-<tr><td><code>git diff --check</code></td><td>Passed (exit 0).</td></tr>
-<tr><td><code>command -v shellcheck</code></td><td><code>shellcheck</code> unavailable in the environment; not run.</td></tr>
-<tr><td>GitHub Actions run <code>51141330161</code></td><td>Attempted; job queued 18:51:57Z–19:06:58Z and cancelled by GitHub without acquiring a runner. No native run.</td></tr>
+<tr><td>Workflow YAML parse with PyYAML</td><td>Parsed; name <code>Native macOS B07 qualification</code>, <code>runs-on: macos-15</code>.</td></tr>
+<tr><td><code>bash scripts/qualify-native-macos.sh &lt;absent-dir&gt;</code> on Linux</td><td>Exited 2 at the Darwin/arm64 guard without creating the directory (host guard only, not a test run).</td></tr>
+<tr><td><code>cargo fmt --check</code></td><td>Passed.</td></tr>
+<tr><td><code>git diff --check</code></td><td>Passed.</td></tr>
+<tr><td>Local Linux <code>cargo test --locked -p agenturm-app --test storage_v2_immediate v2_b07_preview -- --nocapture</code> after PR #661</td><td>Passed 1/0/0 (Linux only, not native).</td></tr>
+<tr><td>Local Linux filtered terminal tests for the two PR #654 fixture fixes</td><td>Passed 1/0/0 each (Linux only, not native).</td></tr>
+<tr><td><code>command -v shellcheck</code></td><td>Unavailable; not run.</td></tr>
+<tr><td>Native run <code>51145180111</code></td><td>Executed on macOS 15.8.3 arm64; failed with observed counts 3/1/0 and 7/2/1; artifact downloaded.</td></tr>
+<tr><td>Native reruns <code>51153334786</code>, <code>51159058015</code></td><td>Cancelled by GitHub without acquiring a runner; zero steps/counts/artifacts.</td></tr>
 </tbody>
 </table>
 </div>
-<p>No Linux B07 or PTY test run is presented here as native qualification. No <code>cargo test</code> pass/fail counts are claimed for the new native run because no step ever started.</p>
+<p>No Linux run is presented as native qualification. No native pass counts are claimed after the fixes because no post-fix run executed.</p>
 
 <h2>Limitations and unresolved risks</h2>
 <ul>
-<li><strong>Native evidence remains BLOCKED.</strong> No Darwin/arm64 OS capture, compiler capture, binary SHA-256, test count, or test log exists from a native runner. PR #654 must not be treated as native-qualified or merged as if it were a native pass.</li>
-<li><strong>GitHub-hosted capacity is external.</strong> The observed cancellation was runner acquisition failure after multiple attempts with an explicit macOS arm64 capacity-constraint notice. No self-hosted runner exists in the repository. Retrying later or provisioning a trusted self-hosted Apple Silicon runner is required; provisioning infrastructure is a separate decision outside this ticket.</li>
-<li><strong>Script runtime behavior is statically validated, not executed on macOS.</strong> Bash syntax, YAML parsing, the host guard, and diff hygiene passed locally; macOS-specific execution (<code>lipo</code>, <code>shasum</code>, Homebrew <code>tmux</code> availability, isolated temp behavior on Darwin, and actual test counts) remains unverified until a runner starts.</li>
-<li><strong>Workflow toolchain/image drift.</strong> <code>runs-on: macos-15</code> is a GitHub-hosted rolling image, and <code>tmux</code> is installed with Homebrew only when absent. The artifact records OS/Xcode/tmux versions when it runs; those are required for acceptance.</li>
-<li><strong>Intentional coverage limits.</strong> The pre-existing ignored manual GUI test <code>write_manual_native_gui_fixture</code> is not run by this automated job. Tests use synthetic isolated temporary homes, not live operator/provider histories. Compaction is not secure erasure.</li>
-<li><strong>Fail-closed inventory coupling.</strong> The script asserts exact test counts and skip sentinels for the current inventory; future test additions or removals deliberately break qualification until the expected counts or checks are updated.</li>
+<li><strong>Native qualification remains BLOCKED.</strong> No post-fix native run executed. The production cleanup fix in PR #661 is verified only by Linux tests and code inspection; the native <code>v2_b07_preview</code> path must still be exercised on Darwin/arm64. PR #661 must not be merged or described as native-qualified without that evidence.</li>
+<li><strong>Hosted macOS arm64 capacity is external.</strong> Both post-fix runs were cancelled after 15 minutes without runner acquisition, with explicit macOS arm64 capacity notices. No self-hosted runner exists. Retrying later or provisioning a trusted self-hosted Apple Silicon runner is required; provisioning infrastructure is outside this ticket.</li>
+<li><strong>Script pass path is not natively verified.</strong> The native failed run exercised build, arm64 slice checks, binary hashing, isolated temp homes, test execution, artifact upload, and failure parsing. The success path (all gates passing and qualification status <code>PASS</code>) has not been observed natively.</li>
+<li><strong>Root cause coverage.</strong> The <code>PrivateSnapshotDir</code> canonicalization addresses the observed snapshot open failure caused by <code>/var -&gt; /private/var</code>. If another temp path is itself symlinked, canonicalization resolves it; other code paths that use <code>SQLITE_OPEN_NOFOLLOW</code> on user-supplied non-canonical paths were not changed and remain out of scope.</li>
+<li><strong>Runner image drift.</strong> <code>macos-15</code> is a rolling hosted image and <code>tmux</code> is installed through Homebrew only when absent. Each artifact records OS, Xcode, compiler, and tmux versions; acceptance should compare those captured versions.</li>
+<li><strong>Intentional coverage limits.</strong> The pre-existing ignored manual GUI fixture is not run. Tests use synthetic isolated temporary homes, not live Agenturm or provider histories. Compaction is not secure erasure.</li>
+<li><strong>Fail-closed inventory coupling.</strong> Exact test counts and skip sentinels are asserted; future test changes intentionally require updating the expected counts and gate checks.</li>
+<li><strong>Merged history caveat.</strong> PR #654 was merged before its post-fixture-fix rerun finished, so <code>origin/main</code> contains fixture fixes whose native qualification is still unconfirmed. PR #661 adds the production cleanup fix and remains open.</li>
 </ul>
 
 <h2>Next action to unblock</h2>
-<p>When a hosted <code>macos-15</code> Apple Silicon runner is available (or an approved self-hosted Darwin/arm64 runner is configured), rerun workflow <code>Native macOS B07 qualification</code> for PR #654 (<code>workflow_dispatch</code> or a new PR event) and download artifact <code>agenturm-b07-native-macos</code>. Verify the artifact records Darwin/arm64, Rust/cargo 1.100.0, commit SHAs, binary hashes, 4/0/0 B07 results, 9/0/1 terminal-workflow results, no skip sentinels, and a clean worktree; then replace this BLOCKED record with the observed native evidence, counts, and runner identity before claiming native qualification.</p>
+<p>When a hosted <code>macos-15</code> Apple Silicon runner is available (or an approved self-hosted Darwin/arm64 runner is configured), rerun workflow <code>Native macOS B07 qualification</code> for PR #661 (<code>03ba9b1a</code>, or the follow-up PR event/<code>workflow_dispatch</code>), download artifact <code>agenturm-b07-native-macos</code>, and verify: Darwin/arm64, macOS/Xcode/compiler/tmux versions, source and tested checkout/tree SHAs, arm64 binary SHA-256 hashes, <code>storage_v2_immediate</code> 4/0/0, <code>macos_terminal_workflows</code> 9/0/1, no skip sentinels, and clean worktree after. Only then replace this BLOCKED record with observed native pass evidence and complete qualification.</p>
 
-<footer>B07 follow-up native macOS qualification · Branch v2/b07native · Base 2a9af1cabb5fd524985c44841bca1ebf5b55a439 · Implementation commit 36683f07f4ed55d2adb6af9fc2e6fdfdbfb3bf21 · Native evidence BLOCKED (hosted macOS arm64 runner not acquired) · Synthetic temporary homes only.</footer>
+<footer>B07 follow-up native macOS qualification · Branch v2/b07native-followup · Follow-up base 7b8931cab5915949841d656962b8d2c618980d3d · Original base 2a9af1cabb5fd524985c44841bca1ebf5b55a439 · Fixture fixes 1189a449 (PR #654) · Cleanup fix 03ba9b1a (PR #661) · Native qualification BLOCKED (no post-fix host runner acquired) · Synthetic temporary homes only.</footer>
 </main>
 </body>
 </html>
