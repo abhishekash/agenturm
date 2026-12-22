@@ -200,7 +200,7 @@ set -e
 
 b07_result_line=$(grep -E '^test result: (ok|FAILED)\.' "$b07_log" | tail -n 1 || true)
 if [[ -n $b07_result_line ]]; then
-    b07_result=$(printf '%s\n' "$b07_result_line" | awk '{print $3}')
+    b07_result=$(printf '%s\n' "$b07_result_line" | awk '{print $3}' | tr -d '.')
     b07_passed=$(printf '%s\n' "$b07_result_line" | awk '{print $4}')
     b07_failed=$(printf '%s\n' "$b07_result_line" | awk '{print $6}')
     b07_ignored=$(printf '%s\n' "$b07_result_line" | awk '{print $8}')
@@ -224,7 +224,7 @@ set -e
 
 wf_result_line=$(grep -E '^test result: (ok|FAILED)\.' "$wf_log" | tail -n 1 || true)
 if [[ -n $wf_result_line ]]; then
-    wf_result=$(printf '%s\n' "$wf_result_line" | awk '{print $3}')
+    wf_result=$(printf '%s\n' "$wf_result_line" | awk '{print $3}' | tr -d '.')
     wf_passed=$(printf '%s\n' "$wf_result_line" | awk '{print $4}')
     wf_failed=$(printf '%s\n' "$wf_result_line" | awk '{print $6}')
     wf_ignored=$(printf '%s\n' "$wf_result_line" | awk '{print $8}')
