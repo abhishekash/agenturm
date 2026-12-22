@@ -82,9 +82,8 @@ native sessions Agenturm reads for new evidence.
 
 For the process-launcher workflow, see the [usage guide](usage.md).
 
-`cockpit --once` waits up to 15 seconds for initial discovery/index readiness.
-Exit 0 means a ready snapshot, including a known empty store; 2 means an
-input/read failure; 3 means the readiness deadline expired; 130 means
-interruption. Non-ready output does not print false zero totals. A large first
-upgrade can take longer than this deadline; the receiver reports progress and
-resumes interrupted work.
+`cockpit --once` prints a retained-session summary and exits. On a first launch
+or old schema without saved history, startup waits up to 10 seconds for live
+history readiness; if it is still unavailable, the command reports an error and
+exits 1. Summary errors exit 1, and command-line parse errors exit 2. A large
+first upgrade can take longer than the 10-second startup wait and resume later.
