@@ -619,6 +619,110 @@ fn v2_d05_ties() {
 }
 
 #[test]
+fn v2_d05_v5_tie_order_uses_source_id_bytes_not_source_keys() {
+    let connection = Connection::open_in_memory().expect("open reversed-key synthetic database");
+    install_schema(&connection);
+    add_source(&connection, 2, "harness.alpha", 1, "session-a");
+    add_source(&connection, 1, "harness.beta", 2, "session-b");
+    let alpha_key: i64 = connection
+        .query_row(
+            "SELECT source_key FROM agenturm_v2_source_keys WHERE source_id=?1",
+            [b"harness.alpha".as_slice()],
+            |row| row.get(0),
+        )
+        .expect("read alpha source key");
+    let beta_key: i64 = connection
+        .query_row(
+            "SELECT source_key FROM agenturm_v2_source_keys WHERE source_id=?1",
+            [b"harness.beta".as_slice()],
+            |row| row.get(0),
+        )
+        .expect("read beta source key");
+    assert_eq!((alpha_key, beta_key), (2, 1));
+    for (source_key, source, session_key, session, event, sequence) in [
+        (2, "harness.alpha", 1, "session-a", "aaa", 1),
+        (2, "harness.alpha", 1, "session-a", "zzz", 2),
+        (1, "harness.beta", 2, "session-b", "aaa", 3),
+        (1, "harness.beta", 2, "session-b", "zzz", 4),
+    ] {
+        seed(
+            &connection,
+            source_key,
+            source,
+            session_key,
+            session,
+            event,
+            0,
+            sequence,
+            100,
+            Some(WORKER_A),
+            Some(TURN_A),
+            event,
+        );
+    }
+    v5_locator_index::install_fresh_schema(&connection).expect("install V5 stream index");
+    let owners = [
+        owner("harness.beta", "session-b"),
+        owner("harness.alpha", "session-a"),
+    ];
+    let mut query = request(&owners, 10, None);
+    query.budgets.max_locator_work_units = Some(10_000);
+    query.budgets.max_vm_steps = Some(100_000);
+    query.budgets.max_pager_page_acquisitions = Some(100_000);
+    let all = page_v5(&connection, &query, |_| true);
+    assert!(matches!(all.coverage, Coverage::Complete));
+    let expected = vec![
+        ("harness.alpha".into(), "aaa".into(), 0),
+        ("harness.alpha".into(), "zzz".into(), 0),
+        ("harness.beta".into(), "aaa".into(), 0),
+        ("harness.beta".into(), "zzz".into(), 0),
+    ];
+    assert_eq!(
+        ids(&all),
+        expected,
+        "equal timestamps order by source-ID bytes, then event-ID bytes, not source-key or owner order"
+    );
+    for pair in all.page.observations.windows(2) {
+        assert!(
+            pair[0].harness_id.as_str().as_bytes() <= pair[1].harness_id.as_str().as_bytes(),
+            "source-ID byte order must be ascending across the tie"
+        );
+    }
+
+    let mut cursor: Option<ObservationPosition> = None;
+    let mut page_order = Vec::new();
+    for page_index in 0..4 {
+        let mut page_query = request(&owners, 1, cursor.as_ref());
+        page_query.budgets.max_locator_work_units = Some(10_000);
+        page_query.budgets.max_vm_steps = Some(100_000);
+        page_query.budgets.max_pager_page_acquisitions = Some(100_000);
+        let page = page_v5(&connection, &page_query, |_| true);
+        assert!(matches!(page.coverage, Coverage::Complete));
+        assert_eq!(page.page.snapshot_id, ReadSnapshot::new(SNAPSHOT, None));
+        assert_eq!(page.page.observations.len(), 1);
+        let observation = &page.page.observations[0];
+        page_order.push((
+            observation.harness_id.as_str().to_owned(),
+            observation.event_id.clone(),
+            observation.revision,
+        ));
+        if page.page.has_more {
+            let next = page.page.older_position().expect("bounded page cursor");
+            assert_eq!(next.snapshot_id, page.page.snapshot_id);
+            cursor = Some(next);
+        } else {
+            assert_eq!(page_index, 3, "the tie must resume across all four keys");
+            assert!(cursor.is_some());
+        }
+    }
+    page_order.reverse();
+    assert_eq!(
+        page_order, expected,
+        "cursor pagination across the source-ID tie has no duplicates or omissions"
+    );
+}
+
+#[test]
 fn v2_d05_worker() {
     let connection = database();
     add_source(&connection, 2, "harness.denied", 2, "session-a");
@@ -1089,7 +1193,7 @@ fn v2_d05_v5_indexed_stream_preserves_order_and_reports_bounded_work() {
     let vm_incomplete = page_v5(&connection, &vm_bounded, |_| true);
     assert!(
         vm_incomplete.work.sqlite_vm_steps > 1,
-        "exact completed-statement VM work is measured after this approximate interruption boundary"
+        "the first completed statement itself crosses the requested VM-step ceiling"
     );
     assert!(vm_incomplete.work.progress_callbacks > 0);
     assert!(matches!(
@@ -1337,6 +1441,362 @@ fn v2_d08_incomplete_page_resumes_without_duplicates_or_omissions() {
     assert_eq!(
         combined, expected,
         "resume has neither duplicates nor omissions"
+    );
+}
+
+#[test]
+fn v2_d08_vm_budget_stops_at_first_crossing_statement_and_resumes() {
+    let connection = database();
+    const CANDIDATES: i64 = 40;
+    const WATERMARK: u64 = CANDIDATES as u64;
+    for index in 0_i64..CANDIDATES {
+        let event_id = format!("vm-resume-{index:02}");
+        seed(
+            &connection,
+            1,
+            "harness.alpha",
+            1,
+            "session-a",
+            &event_id,
+            0,
+            index + 1,
+            u64::try_from(index + 1).expect("positive fixture timestamp"),
+            Some(WORKER_A),
+            Some(TURN_A),
+            &event_id,
+        );
+    }
+    v5_locator_index::install_fresh_schema(&connection).expect("install V5 stream index");
+    let owners = [owner("harness.alpha", "session-a")];
+    let snapshot = ReadSnapshot::new(WATERMARK, None);
+    let mut budget = 1_u64;
+    let mut previous_completed = 0_u64;
+    let mut partial = None;
+    for step in 0..128 {
+        let mut query = request(&owners, usize::try_from(CANDIDATES).unwrap(), None);
+        query.budgets.max_locator_work_units = Some(100_000);
+        query.budgets.max_vm_steps = Some(budget);
+        query.budgets.max_pager_page_acquisitions = Some(1_000_000);
+        let result = page_v5_at(
+            &connection,
+            &query,
+            i64::try_from(WATERMARK).unwrap(),
+            |_| true,
+        );
+        assert!(matches!(
+            result.coverage,
+            Coverage::Incomplete { snapshot_id, .. } if snapshot_id == snapshot
+        ));
+        assert!(result.work.sqlite_vm_steps > budget, "step={step}");
+        assert!(result.work.completed_sql_statements > previous_completed);
+        if previous_completed > 0 {
+            assert_eq!(
+                result.work.completed_sql_statements,
+                previous_completed + 1,
+                "budget equals the previous completed-statement total, so exactly the first crossing statement runs (step={step})"
+            );
+        }
+        assert_eq!(
+            result.work.locator_work_units,
+            result.work.locator_visits
+                + result.work.latest_revision_probes
+                + result.work.revalidation_probes
+        );
+        assert!(result.page.has_more);
+        if !result.page.observations.is_empty()
+            && result.page.observations.len() < usize::try_from(CANDIDATES).unwrap()
+        {
+            partial = Some(result);
+            break;
+        }
+        assert!(
+            result.page.observations.len() < usize::try_from(CANDIDATES).unwrap(),
+            "the low budget must stop before the whole candidate set (step={step})"
+        );
+        previous_completed = result.work.completed_sql_statements;
+        budget = result.work.sqlite_vm_steps;
+    }
+    let first = partial.expect("low VM budget must produce a nonempty partial page");
+    let cursor = match &first.coverage {
+        Coverage::Incomplete {
+            snapshot_id,
+            before: Some(cursor),
+        } => {
+            assert_eq!(*snapshot_id, snapshot);
+            assert_eq!(cursor.snapshot_id, snapshot);
+            cursor.clone()
+        }
+        coverage => panic!("partial VM page must expose a resumable cursor: {coverage:?}"),
+    };
+
+    let mut continuation = request(&owners, usize::try_from(CANDIDATES).unwrap(), Some(&cursor));
+    continuation.budgets.max_locator_work_units = Some(100_000);
+    continuation.budgets.max_vm_steps = Some(1_000_000);
+    continuation.budgets.max_pager_page_acquisitions = Some(1_000_000);
+    let second = page_v5_at(
+        &connection,
+        &continuation,
+        i64::try_from(WATERMARK).unwrap(),
+        |_| true,
+    );
+    assert!(matches!(second.coverage, Coverage::Complete));
+    assert_eq!(second.page.snapshot_id, snapshot);
+    assert!(!second.page.has_more);
+    let expected = (0_i64..CANDIDATES)
+        .map(|index| {
+            (
+                "harness.alpha".to_owned(),
+                format!("vm-resume-{index:02}"),
+                0,
+            )
+        })
+        .collect::<Vec<_>>();
+    let combined = ids(&second)
+        .into_iter()
+        .chain(ids(&first))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        combined, expected,
+        "resuming the VM-bounded page at the same snapshot has no duplicates or omissions"
+    );
+}
+
+#[test]
+fn v2_d08_v5_resume_across_archive_and_watermark_cutoff() {
+    let connection = database();
+    for index in 1_i64..=12 {
+        let event_id = format!("cutoff-{index:02}");
+        seed(
+            &connection,
+            1,
+            "harness.alpha",
+            1,
+            "session-a",
+            &event_id,
+            0,
+            index,
+            u64::try_from(index).expect("positive fixture timestamp"),
+            Some(WORKER_A),
+            Some(TURN_A),
+            &event_id,
+        );
+    }
+    archive(
+        &connection,
+        &[
+            ("cutoff-01", 0),
+            ("cutoff-02", 0),
+            ("cutoff-03", 0),
+            ("cutoff-04", 0),
+        ],
+    );
+    archive(
+        &connection,
+        &[
+            ("cutoff-05", 0),
+            ("cutoff-06", 0),
+            ("cutoff-07", 0),
+            ("cutoff-08", 0),
+        ],
+    );
+    v5_locator_index::install_fresh_schema(&connection).expect("install V5 stream index");
+    let owners = [owner("harness.alpha", "session-a")];
+    let snapshot = ReadSnapshot::new(10, None);
+    let expected_ids = |range: std::ops::RangeInclusive<i64>| {
+        range
+            .map(|index| ("harness.alpha".to_owned(), format!("cutoff-{index:02}"), 0))
+            .collect::<Vec<_>>()
+    };
+
+    let mut first_query = request(&owners, 20, None);
+    first_query.budgets.max_block_reads = 0;
+    first_query.budgets.max_locator_work_units = Some(10_000);
+    first_query.budgets.max_vm_steps = Some(1_000_000);
+    first_query.budgets.max_pager_page_acquisitions = Some(1_000_000);
+    let first = page_v5_at(&connection, &first_query, 10, |_| true);
+    assert_eq!(ids(&first), expected_ids(9..=10));
+    assert!(matches!(
+        first.coverage,
+        Coverage::Incomplete {
+            snapshot_id,
+            before: Some(_)
+        } if snapshot_id == snapshot
+    ));
+    assert_eq!(first.page.snapshot_id, snapshot);
+    assert_eq!(first.work.block_reads, 0);
+    let cursor_one = match &first.coverage {
+        Coverage::Incomplete {
+            before: Some(cursor),
+            ..
+        } => cursor.clone(),
+        coverage => panic!("hot-to-archive cutoff must expose a cursor: {coverage:?}"),
+    };
+    assert_eq!(cursor_one.event_id, "cutoff-09");
+
+    let mut second_query = request(&owners, 20, Some(&cursor_one));
+    second_query.budgets.max_block_reads = 1;
+    second_query.budgets.max_locator_work_units = Some(10_000);
+    second_query.budgets.max_vm_steps = Some(1_000_000);
+    second_query.budgets.max_pager_page_acquisitions = Some(1_000_000);
+    let second = page_v5_at(&connection, &second_query, 10, |_| true);
+    assert_eq!(ids(&second), expected_ids(5..=8));
+    assert!(matches!(
+        second.coverage,
+        Coverage::Incomplete {
+            snapshot_id,
+            before: Some(_)
+        } if snapshot_id == snapshot
+    ));
+    assert_eq!(second.page.snapshot_id, snapshot);
+    assert_eq!(second.work.block_reads, 1);
+    let cursor_two = match &second.coverage {
+        Coverage::Incomplete {
+            before: Some(cursor),
+            ..
+        } => cursor.clone(),
+        coverage => panic!("second archive block cutoff must expose a cursor: {coverage:?}"),
+    };
+    assert_eq!(cursor_two.event_id, "cutoff-05");
+
+    let mut third_query = request(&owners, 20, Some(&cursor_two));
+    third_query.budgets.max_block_reads = 8;
+    third_query.budgets.max_locator_work_units = Some(10_000);
+    third_query.budgets.max_vm_steps = Some(1_000_000);
+    third_query.budgets.max_pager_page_acquisitions = Some(1_000_000);
+    let third = page_v5_at(&connection, &third_query, 10, |_| true);
+    assert_eq!(ids(&third), expected_ids(1..=4));
+    assert!(matches!(third.coverage, Coverage::Complete));
+    assert_eq!(third.page.snapshot_id, snapshot);
+    assert!(!third.page.has_more);
+
+    let combined = ids(&third)
+        .into_iter()
+        .chain(ids(&second))
+        .chain(ids(&first))
+        .collect::<Vec<_>>();
+    assert_eq!(combined, expected_ids(1..=10));
+    assert!(
+        !combined
+            .iter()
+            .any(|(_, event_id, _)| event_id == "cutoff-11" || event_id == "cutoff-12"),
+        "records above the snapshot watermark remain outside every resumed page"
+    );
+}
+
+#[test]
+fn v2_d08_pager_interruption_resumes_at_same_snapshot() {
+    let connection = database();
+    const CANDIDATES: i64 = 64;
+    const WATERMARK: u64 = CANDIDATES as u64;
+    for index in 0_i64..CANDIDATES {
+        let event_id = format!("pager-resume-{index:02}");
+        seed(
+            &connection,
+            1,
+            "harness.alpha",
+            1,
+            "session-a",
+            &event_id,
+            0,
+            index + 1,
+            u64::try_from(index + 1).expect("positive fixture timestamp"),
+            Some(WORKER_A),
+            Some(TURN_A),
+            &event_id,
+        );
+    }
+    v5_locator_index::install_fresh_schema(&connection).expect("install V5 stream index");
+    let owners = [owner("harness.alpha", "session-a")];
+    let snapshot = ReadSnapshot::new(WATERMARK, None);
+    let mut full_query = request(&owners, usize::try_from(CANDIDATES).unwrap(), None);
+    full_query.budgets.max_locator_work_units = Some(100_000);
+    full_query.budgets.max_vm_steps = Some(10_000_000);
+    full_query.budgets.max_pager_page_acquisitions = Some(10_000_000);
+    let full = page_v5_at(
+        &connection,
+        &full_query,
+        i64::try_from(WATERMARK).unwrap(),
+        |_| true,
+    );
+    assert!(matches!(full.coverage, Coverage::Complete));
+    assert_eq!(
+        full.page.observations.len(),
+        usize::try_from(CANDIDATES).unwrap()
+    );
+    let measured = full.work.pager_page_acquisitions;
+    assert!(measured > 1);
+
+    let mut partial = None;
+    for divisor in [2_u64, 4, 8, 16, 32] {
+        let maximum = (measured / divisor).max(1);
+        let mut bounded = request(&owners, usize::try_from(CANDIDATES).unwrap(), None);
+        bounded.budgets.max_locator_work_units = Some(100_000);
+        bounded.budgets.max_vm_steps = Some(10_000_000);
+        bounded.budgets.max_pager_page_acquisitions = Some(maximum);
+        let result = page_v5_at(
+            &connection,
+            &bounded,
+            i64::try_from(WATERMARK).unwrap(),
+            |_| true,
+        );
+        assert!(result.work.progress_callbacks > 0);
+        assert!(result.work.pager_page_acquisitions >= maximum);
+        assert_eq!(
+            result.work.pager_page_acquisition_overshoot,
+            result.work.pager_page_acquisitions.saturating_sub(maximum),
+            "record observed overshoot; the sampled pager cutoff is not a runtime hard bound"
+        );
+        if matches!(result.coverage, Coverage::Incomplete { .. })
+            && !result.page.observations.is_empty()
+            && result.page.observations.len() < usize::try_from(CANDIDATES).unwrap()
+        {
+            partial = Some(result);
+            break;
+        }
+    }
+    let first = partial.expect("a pager-bounded read must stop at a partial page");
+    assert!(first.page.has_more);
+    let cursor = match &first.coverage {
+        Coverage::Incomplete {
+            snapshot_id,
+            before: Some(cursor),
+        } => {
+            assert_eq!(*snapshot_id, snapshot);
+            assert_eq!(cursor.snapshot_id, snapshot);
+            cursor.clone()
+        }
+        coverage => panic!("pager-bounded page must expose a resumable cursor: {coverage:?}"),
+    };
+
+    let mut continuation = request(&owners, usize::try_from(CANDIDATES).unwrap(), Some(&cursor));
+    continuation.budgets.max_locator_work_units = Some(100_000);
+    continuation.budgets.max_vm_steps = Some(10_000_000);
+    continuation.budgets.max_pager_page_acquisitions = Some(10_000_000);
+    let second = page_v5_at(
+        &connection,
+        &continuation,
+        i64::try_from(WATERMARK).unwrap(),
+        |_| true,
+    );
+    assert!(matches!(second.coverage, Coverage::Complete));
+    assert_eq!(second.page.snapshot_id, snapshot);
+    assert!(!second.page.has_more);
+    let expected = (0_i64..CANDIDATES)
+        .map(|index| {
+            (
+                "harness.alpha".to_owned(),
+                format!("pager-resume-{index:02}"),
+                0,
+            )
+        })
+        .collect::<Vec<_>>();
+    let combined = ids(&second)
+        .into_iter()
+        .chain(ids(&first))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        combined, expected,
+        "resuming the pager-bounded page at the same snapshot has no duplicates or omissions"
     );
 }
 

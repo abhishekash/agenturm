@@ -375,6 +375,32 @@ impl Drop for StatementVmScope<'_> {
     }
 }
 
+/// A cheap completed-statement VM ceiling check bound to a [`StatementVmScope`].
+///
+/// Callers check this immediately after each SQL statement finishes and stop
+/// before executing the next statement. The completed statement that crosses
+/// the ceiling is allowed to finish and may itself exceed the ceiling; no
+/// further statement runs in that read.
+#[derive(Clone, Copy)]
+pub struct StatementVmBudget<'scope, 'connection> {
+    scope: &'scope StatementVmScope<'connection>,
+    max_vm_steps: u64,
+}
+
+impl<'scope, 'connection> StatementVmBudget<'scope, 'connection> {
+    pub fn new(scope: &'scope StatementVmScope<'connection>, max_vm_steps: u64) -> Self {
+        Self {
+            scope,
+            max_vm_steps,
+        }
+    }
+
+    /// Returns true once completed-statement VM steps exceed the ceiling.
+    pub fn exceeded(&self) -> bool {
+        self.scope.state.vm_steps.load(Ordering::Relaxed) > self.max_vm_steps
+    }
+}
+
 unsafe extern "C" fn statement_trace_callback(
     event: u32,
     context: *mut std::ffi::c_void,

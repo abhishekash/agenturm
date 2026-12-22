@@ -13,6 +13,7 @@
 
 #![allow(dead_code)]
 
+use agenturm_sqlite_metrics::StatementVmBudget;
 use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::fmt::{self, Display, Formatter};
@@ -211,6 +212,7 @@ pub(crate) enum EvidenceLocatorError {
     InvalidTransition,
     ScopeMismatch,
     CorruptState(&'static str),
+    StatementBudgetExceeded,
     Sqlite(rusqlite::Error),
 }
 
@@ -235,6 +237,9 @@ impl Display for EvidenceLocatorError {
             Self::CorruptState(message) => {
                 write!(formatter, "corrupt v4 observation locator state: {message}")
             }
+            Self::StatementBudgetExceeded => {
+                formatter.write_str("observation locator read exceeded its statement VM budget")
+            }
             Self::Sqlite(error) => Display::fmt(error, formatter),
         }
     }
@@ -252,6 +257,16 @@ impl std::error::Error for EvidenceLocatorError {
 impl From<rusqlite::Error> for EvidenceLocatorError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Sqlite(error)
+    }
+}
+
+fn stop_if_statement_budget_exceeded(
+    budget: Option<StatementVmBudget<'_, '_>>,
+) -> Result<(), EvidenceLocatorError> {
+    if budget.is_some_and(|budget| budget.exceeded()) {
+        Err(EvidenceLocatorError::StatementBudgetExceeded)
+    } else {
+        Ok(())
     }
 }
 
@@ -408,6 +423,7 @@ fn insert_locator_record_in(
         locator.source_key,
         &locator.event_id,
         locator.revision,
+        None,
     )? {
         return if existing == *locator {
             Ok(LocatorWriteOutcome::Replay)
@@ -525,7 +541,8 @@ fn set_locator_state_record_in(
     if expected_history_sequence == 0 || i64::try_from(expected_history_sequence).is_err() {
         return Err(EvidenceLocatorError::InvalidInput("history sequence"));
     }
-    let Some(existing) = read_locator_exact_in(transaction, source_key, event_id, revision)? else {
+    let Some(existing) = read_locator_exact_in(transaction, source_key, event_id, revision, None)?
+    else {
         return Err(EvidenceLocatorError::MissingLocator);
     };
     if existing.history_sequence != expected_history_sequence
@@ -616,6 +633,7 @@ pub(crate) fn lookup_locator_in(
         requested_worker_id,
         requested_turn_id,
         validate_schema,
+        None,
     )
 }
 
@@ -631,6 +649,7 @@ pub(crate) fn lookup_locator_v5_in(
     snapshot_sequence: Option<u64>,
     requested_worker_id: Option<&str>,
     requested_turn_id: Option<&str>,
+    budget: StatementVmBudget<'_, '_>,
 ) -> Result<Option<ObservationLocator>, EvidenceLocatorError> {
     lookup_locator_with_schema(
         transaction,
@@ -642,6 +661,7 @@ pub(crate) fn lookup_locator_v5_in(
         requested_worker_id,
         requested_turn_id,
         validate_schema_v5,
+        Some(budget),
     )
 }
 
@@ -656,8 +676,10 @@ fn lookup_locator_with_schema(
     requested_worker_id: Option<&str>,
     requested_turn_id: Option<&str>,
     validate: fn(&rusqlite::Connection) -> Result<(), EvidenceLocatorError>,
+    budget: Option<StatementVmBudget<'_, '_>>,
 ) -> Result<Option<ObservationLocator>, EvidenceLocatorError> {
     validate(transaction)?;
+    stop_if_statement_budget_exceeded(budget)?;
     validate_identity(source_key, event_id)?;
     validate_requested_scope(requested_session_id, requested_worker_id, requested_turn_id)?;
     let snapshot_sequence = snapshot_sequence
@@ -674,6 +696,7 @@ fn lookup_locator_with_schema(
         revision,
         snapshot_sequence,
     )?;
+    stop_if_statement_budget_exceeded(budget)?;
     let row = transaction
         .query_row(
             "SELECT
@@ -727,8 +750,9 @@ fn lookup_locator_with_schema(
             raw_locator_from_row,
         )
         .optional()?;
+    stop_if_statement_budget_exceeded(budget)?;
     let locator = row
-        .map(|raw| decode_locator(transaction, raw))
+        .map(|raw| decode_locator(transaction, raw, budget))
         .transpose()?;
     if let Some(locator) = &locator {
         verify_requested_scope(
@@ -818,7 +842,7 @@ pub(crate) fn latest_locator_in(
         )
         .optional()?;
     let locator = row
-        .map(|raw| decode_locator(transaction, raw))
+        .map(|raw| decode_locator(transaction, raw, None))
         .transpose()?;
     if let Some(locator) = &locator {
         verify_requested_scope(
@@ -884,11 +908,10 @@ pub(crate) fn archived_locators_for_block_in(
     for (source_key, event_id, revision) in keys {
         let revision = u32::try_from(revision)
             .map_err(|_| EvidenceLocatorError::CorruptState("revision is out of range"))?;
-        let locator = read_locator_exact_in(transaction, source_key, &event_id, revision)?.ok_or(
-            EvidenceLocatorError::CorruptState(
+        let locator = read_locator_exact_in(transaction, source_key, &event_id, revision, None)?
+            .ok_or(EvidenceLocatorError::CorruptState(
                 "archive block locator disappeared during validation",
-            ),
-        )?;
+            ))?;
         if !matches!(
             &locator.state,
             LocatorState::Archive {
@@ -1035,7 +1058,7 @@ fn validate_integrity_with_schema(
     )?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let locator = decode_locator(connection, raw_locator_from_row(row)?)?;
+        let locator = decode_locator(connection, raw_locator_from_row(row)?, None)?;
         match &locator.state {
             LocatorState::Hot => validate_hot_observation(connection, &locator)?,
             LocatorState::Archive {
@@ -1183,6 +1206,7 @@ fn raw_locator_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawLocator>
 fn decode_locator(
     connection: &rusqlite::Connection,
     raw: RawLocator,
+    budget: Option<StatementVmBudget<'_, '_>>,
 ) -> Result<ObservationLocator, EvidenceLocatorError> {
     if raw.source_key <= 0
         || !valid_identifier(&raw.event_id, MAX_EVENT_ID_BYTES)
@@ -1207,6 +1231,7 @@ fn decode_locator(
     let history_sequence = u64::try_from(raw.history_sequence)
         .map_err(|_| EvidenceLocatorError::CorruptState("history sequence is out of range"))?;
     validate_source_and_sequence(connection, raw.source_key, raw.history_sequence)?;
+    stop_if_statement_budget_exceeded(budget)?;
     let state = match raw.state.as_str() {
         "hot" | "retired"
             if raw.block_id_is_null && raw.ordinal_is_null && raw.record_digest_is_null =>
@@ -1280,6 +1305,7 @@ fn decode_locator(
             *block_id,
             *record_ordinal,
         )?;
+        stop_if_statement_budget_exceeded(budget)?;
         validate_slot_owner(
             connection,
             *block_id,
@@ -1288,6 +1314,7 @@ fn decode_locator(
             &locator.event_id,
             locator.revision,
         )?;
+        stop_if_statement_budget_exceeded(budget)?;
     }
     Ok(locator)
 }
@@ -1853,6 +1880,7 @@ pub(crate) fn validate_archive_scope_in(
         expected_session_id,
         expected_access_domain,
         validate_schema,
+        None,
     )
 }
 
@@ -1862,6 +1890,7 @@ pub(crate) fn validate_archive_scope_v5_in(
     expected_source_id: &str,
     expected_session_id: Option<&str>,
     expected_access_domain: &str,
+    budget: StatementVmBudget<'_, '_>,
 ) -> Result<(), EvidenceLocatorError> {
     validate_archive_scope_with_schema(
         transaction,
@@ -1870,6 +1899,7 @@ pub(crate) fn validate_archive_scope_v5_in(
         expected_session_id,
         expected_access_domain,
         validate_schema_v5,
+        Some(budget),
     )
 }
 
@@ -1880,8 +1910,10 @@ fn validate_archive_scope_with_schema(
     expected_session_id: Option<&str>,
     expected_access_domain: &str,
     validate: fn(&rusqlite::Connection) -> Result<(), EvidenceLocatorError>,
+    budget: Option<StatementVmBudget<'_, '_>>,
 ) -> Result<(), EvidenceLocatorError> {
     validate(transaction)?;
+    stop_if_statement_budget_exceeded(budget)?;
     validate_expected_block_scope(
         expected_source_id,
         expected_session_id,
@@ -1905,6 +1937,7 @@ fn validate_archive_scope_with_schema(
         locator.source_key,
         &locator.event_id,
         locator.revision,
+        budget,
     )?
     .ok_or(EvidenceLocatorError::CorruptState(
         "archive scope locator is no longer stored",
@@ -1921,7 +1954,7 @@ fn validate_archive_scope_with_schema(
         *block_id,
         *record_ordinal,
     )?;
-
+    stop_if_statement_budget_exceeded(budget)?;
     let row: Option<(Vec<u8>, Option<String>, bool, String)> = transaction
         .query_row(
             "SELECT
@@ -1943,6 +1976,7 @@ fn validate_archive_scope_with_schema(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
+    stop_if_statement_budget_exceeded(budget)?;
     let Some((block_source_id, block_session_id, session_is_null, access_domain)) = row else {
         return Err(EvidenceLocatorError::CorruptState(
             "archived locator block disappeared during scope validation",
@@ -2076,6 +2110,7 @@ fn read_locator_exact_in(
     source_key: i64,
     event_id: &str,
     revision: u32,
+    budget: Option<StatementVmBudget<'_, '_>>,
 ) -> Result<Option<ObservationLocator>, EvidenceLocatorError> {
     let row = transaction
         .query_row(
@@ -2129,7 +2164,9 @@ fn read_locator_exact_in(
             raw_locator_from_row,
         )
         .optional()?;
-    row.map(|raw| decode_locator(transaction, raw)).transpose()
+    stop_if_statement_budget_exceeded(budget)?;
+    row.map(|raw| decode_locator(transaction, raw, budget))
+        .transpose()
 }
 
 #[cfg(test)]

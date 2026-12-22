@@ -16,6 +16,7 @@
 
 use crate::evidence_blocks::{
     EvidenceBlockError, EvidenceOwner, StoredEvidenceBlock, read_evidence_block_by_id_in,
+    read_evidence_block_by_id_v5_in,
 };
 use crate::evidence_envelope::EvidenceEnvelopeV4;
 use crate::evidence_locator::{self, EvidenceLocatorError, LocatorState, ObservationLocator};
@@ -23,6 +24,7 @@ use agenturm_kernel::{
     ExtensionId, MAX_DURABLE_SNAPSHOT_OBSERVATIONS, Observation, ObservationIdentity,
     ObservationKind, ObservationPage, ObservationPosition, ObservationScope, ReadSnapshot,
 };
+use agenturm_sqlite_metrics::StatementVmBudget;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 use std::cmp::Ordering;
@@ -61,9 +63,10 @@ pub(crate) struct ReadBudgets {
     /// candidate/archive locator revalidations. V5 callers must set this
     /// explicitly; there is no unapproved default.
     pub(crate) max_locator_work_units: Option<usize>,
-    /// Maximum exact SQLite VM opcodes for one V5 read. This is measured from
-    /// completed statement status, so an individual statement can exceed it
-    /// before the reader can return incomplete coverage.
+    /// Maximum exact SQLite VM opcodes for one V5 read across completed
+    /// statements. The reader stops after the first completed statement that
+    /// crosses this ceiling; that statement may itself exceed it, and no
+    /// further statement runs before returning incomplete coverage.
     pub(crate) max_vm_steps: Option<u64>,
     /// Maximum measured aggregate pager-cache hits plus misses for one V5
     /// read. Progress sampling is not a strict runtime ceiling and this is not
@@ -155,6 +158,7 @@ pub(crate) struct TieredHistoryResult {
 pub(crate) enum TieredHistoryError {
     Invalid(&'static str),
     Corrupt(&'static str),
+    StatementBudgetExceeded,
     Sqlite(rusqlite::Error),
     Evidence(String),
     Metrics(String),
@@ -166,6 +170,9 @@ impl Display for TieredHistoryError {
         match self {
             Self::Invalid(message) => write!(formatter, "invalid tiered history query: {message}"),
             Self::Corrupt(message) => write!(formatter, "corrupt tiered history: {message}"),
+            Self::StatementBudgetExceeded => {
+                formatter.write_str("tiered history read exceeded its statement VM budget")
+            }
             Self::Sqlite(error) => Display::fmt(error, formatter),
             Self::Evidence(message) => write!(formatter, "invalid archived evidence: {message}"),
             Self::Metrics(message) => write!(formatter, "SQLite pager metrics failed: {message}"),
@@ -190,13 +197,21 @@ impl From<serde_json::Error> for TieredHistoryError {
 
 impl From<EvidenceBlockError> for TieredHistoryError {
     fn from(error: EvidenceBlockError) -> Self {
-        Self::Evidence(error.to_string())
+        match error {
+            EvidenceBlockError::StatementBudgetExceeded => Self::StatementBudgetExceeded,
+            EvidenceBlockError::Sqlite(error) => Self::Sqlite(error),
+            error => Self::Evidence(error.to_string()),
+        }
     }
 }
 
 impl From<EvidenceLocatorError> for TieredHistoryError {
     fn from(error: EvidenceLocatorError) -> Self {
-        Self::Evidence(error.to_string())
+        match error {
+            EvidenceLocatorError::StatementBudgetExceeded => Self::StatementBudgetExceeded,
+            EvidenceLocatorError::Sqlite(error) => Self::Sqlite(error),
+            error => Self::Evidence(error.to_string()),
+        }
     }
 }
 
@@ -274,7 +289,7 @@ where
                     last_processed = Some(position_for(&candidate, snapshot.snapshot_id));
                     continue;
                 }
-                hydrate_hot(transaction, &candidate, &locator)?
+                hydrate_hot(transaction, &candidate, &locator, None)?
             }
             CandidateState::Archive => {
                 let block_id = candidate.block_id.ok_or(TieredHistoryError::Corrupt(
@@ -294,7 +309,7 @@ where
                     block_cache.entry(block_id)
                 {
                     let (record_count, uncompressed_len) =
-                        read_block_budget_metadata(transaction, block_id)?;
+                        read_block_budget_metadata(transaction, block_id, None)?;
                     if record_count
                         > query
                             .budgets
@@ -424,6 +439,7 @@ where
         .map_err(|error| TieredHistoryError::Metrics(error.to_string()))?;
     let vm_scope = agenturm_sqlite_metrics::StatementVmScope::start(connection)
         .map_err(|error| TieredHistoryError::Metrics(error.to_string()))?;
+    let budget = StatementVmBudget::new(&vm_scope, max_vm_steps);
     let progress_guard = agenturm_sqlite_metrics::PagerProgressGuard::install(
         connection,
         max_pager_page_acquisitions,
@@ -438,6 +454,7 @@ where
         max_locator_work_units,
         max_pager_page_acquisitions,
         &pager_scope,
+        budget,
         &mut state,
         project,
     );
@@ -523,6 +540,7 @@ fn run_v5_read<F>(
     max_locator_work_units: usize,
     max_pager_page_acquisitions: u64,
     pager_scope: &agenturm_sqlite_metrics::PagerPageScope<'_>,
+    budget: StatementVmBudget<'_, '_>,
     state: &mut V5ReadState,
     project: F,
 ) -> Result<(), TieredHistoryError>
@@ -536,8 +554,13 @@ where
         max_locator_work_units,
         max_pager_page_acquisitions,
         pager_scope,
+        budget,
         &mut state.work,
     )?;
+    if merge.stopped_budget {
+        state.budget_incomplete = true;
+        return Ok(());
+    }
     let mut latest_revisions = BTreeMap::<(i64, String), u32>::new();
     let mut block_cache = BTreeMap::<i64, DecodedArchive>::new();
 
@@ -546,11 +569,11 @@ where
             break;
         }
         if state.work.candidate_keys >= query.budgets.max_candidate_keys {
-            let extra = merge.next(&mut latest_revisions, &mut state.work)?;
+            let extra = merge.next(&mut latest_revisions, &mut state.work, budget)?;
             state.budget_incomplete = extra.is_some() || merge.stopped_budget;
             break;
         }
-        let Some(candidate) = merge.next(&mut latest_revisions, &mut state.work)? else {
+        let Some(candidate) = merge.next(&mut latest_revisions, &mut state.work, budget)? else {
             state.budget_incomplete |= merge.stopped_budget;
             break;
         };
@@ -563,111 +586,39 @@ where
             state.budget_incomplete = true;
             break;
         }
-        let locator =
-            resolve_candidate_locator_v5(transaction, &candidate, snapshot.history_watermark)?;
-        if pager_limit_reached(pager_scope, max_pager_page_acquisitions, &mut state.work)? {
-            state.budget_incomplete = true;
-            break;
-        }
-        let observation = match candidate.state {
-            CandidateState::Hot => {
-                if !hot_owner_is_authorized(&candidate, query) {
-                    state.last_processed = Some(position_for(&candidate, snapshot.snapshot_id));
-                    continue;
-                }
-                hydrate_hot(transaction, &candidate, &locator)?
+        let outcome = match resolve_v5_candidate(
+            transaction,
+            query,
+            snapshot,
+            &candidate,
+            max_locator_work_units,
+            max_pager_page_acquisitions,
+            pager_scope,
+            budget,
+            &mut state.work,
+            &mut block_cache,
+        ) {
+            Ok(outcome) => outcome,
+            Err(TieredHistoryError::StatementBudgetExceeded) => {
+                state.budget_incomplete = true;
+                break;
             }
-            CandidateState::Archive => {
-                let block_id = candidate.block_id.ok_or(TieredHistoryError::Corrupt(
-                    "archived candidate has no block ID",
-                ))?;
-                let ordinal = candidate.record_ordinal.ok_or(TieredHistoryError::Corrupt(
-                    "archived candidate has no record ordinal",
-                ))?;
-                let owner = match archive_owner_for_locator_v5(
-                    transaction,
-                    &locator,
-                    query,
-                    &mut state.work,
-                    max_locator_work_units,
-                    max_pager_page_acquisitions,
-                    pager_scope,
-                )? {
-                    ArchiveOwnerLookup::Authorized(owner) => owner,
-                    ArchiveOwnerLookup::Denied => {
-                        state.last_processed = Some(position_for(&candidate, snapshot.snapshot_id));
-                        continue;
-                    }
-                    ArchiveOwnerLookup::Budget => {
-                        state.budget_incomplete = true;
-                        break;
-                    }
-                };
-                if let std::collections::btree_map::Entry::Vacant(entry) =
-                    block_cache.entry(block_id)
-                {
-                    let (record_count, uncompressed_len) =
-                        read_block_budget_metadata(transaction, block_id)?;
-                    if record_count
-                        > query
-                            .budgets
-                            .max_decoded_records
-                            .saturating_sub(state.work.decoded_records)
-                        || uncompressed_len
-                            > query
-                                .budgets
-                                .max_decoded_bytes
-                                .saturating_sub(state.work.decoded_bytes)
-                        || state.work.block_reads >= query.budgets.max_block_reads
-                    {
-                        state.budget_incomplete = true;
-                        break;
-                    }
-                    state.work.block_reads += 1;
-                    let block = read_evidence_block_by_id_in(transaction, &owner, block_id)?;
-                    if block.record_count != record_count
-                        || block.uncompressed_len != uncompressed_len
-                        || block.records.len() != record_count
-                    {
-                        return Err(TieredHistoryError::Corrupt(
-                            "decoded block count or byte metadata changed",
-                        ));
-                    }
-                    state.work.decoded_records = state
-                        .work
-                        .decoded_records
-                        .checked_add(block.record_count)
-                        .ok_or(TieredHistoryError::Corrupt(
-                            "decoded record work counter overflow",
-                        ))?;
-                    state.work.decoded_bytes = state
-                        .work
-                        .decoded_bytes
-                        .checked_add(block.uncompressed_len)
-                        .ok_or(TieredHistoryError::Corrupt(
-                            "decoded byte work counter overflow",
-                        ))?;
-                    entry.insert(DecodedArchive {
-                        owner: owner.clone(),
-                        block,
-                    });
-                }
-                let decoded = block_cache
-                    .get(&block_id)
-                    .ok_or(TieredHistoryError::Corrupt(
-                        "decoded archive block is missing from the bounded cache",
-                    ))?;
-                if owner != decoded.owner {
-                    return Err(TieredHistoryError::Corrupt(
-                        "one archive block was selected through conflicting access domains",
-                    ));
-                }
-                hydrate_archive(&locator, decoded, ordinal)?
-            }
+            Err(error) => return Err(error),
         };
-        state.last_processed = Some(position_for(&candidate, snapshot.snapshot_id));
-        if project(&observation) {
-            state.observations.push(observation);
+        match outcome {
+            V5CandidateOutcome::Observation(observation) => {
+                state.last_processed = Some(position_for(&candidate, snapshot.snapshot_id));
+                if project(&observation) {
+                    state.observations.push(*observation);
+                }
+            }
+            V5CandidateOutcome::Filtered => {
+                state.last_processed = Some(position_for(&candidate, snapshot.snapshot_id));
+            }
+            V5CandidateOutcome::BudgetIncomplete => {
+                state.budget_incomplete = true;
+                break;
+            }
         }
         if pager_limit_reached(pager_scope, max_pager_page_acquisitions, &mut state.work)? {
             state.budget_incomplete = true;
@@ -675,6 +626,122 @@ where
         }
     }
     Ok(())
+}
+
+enum V5CandidateOutcome {
+    Observation(Box<Observation>),
+    Filtered,
+    BudgetIncomplete,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_v5_candidate(
+    transaction: &Transaction<'_>,
+    query: &TieredHistoryQuery<'_>,
+    snapshot: ResolvedCompactSnapshot,
+    candidate: &Candidate,
+    max_locator_work_units: usize,
+    max_pager_page_acquisitions: u64,
+    pager_scope: &agenturm_sqlite_metrics::PagerPageScope<'_>,
+    budget: StatementVmBudget<'_, '_>,
+    work: &mut ReadWork,
+    block_cache: &mut BTreeMap<i64, DecodedArchive>,
+) -> Result<V5CandidateOutcome, TieredHistoryError> {
+    let locator =
+        resolve_candidate_locator_v5(transaction, candidate, snapshot.history_watermark, budget)?;
+    if pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)? {
+        return Ok(V5CandidateOutcome::BudgetIncomplete);
+    }
+    let observation = match candidate.state {
+        CandidateState::Hot => {
+            if !hot_owner_is_authorized(candidate, query) {
+                return Ok(V5CandidateOutcome::Filtered);
+            }
+            hydrate_hot(transaction, candidate, &locator, Some(budget))?
+        }
+        CandidateState::Archive => {
+            let block_id = candidate.block_id.ok_or(TieredHistoryError::Corrupt(
+                "archived candidate has no block ID",
+            ))?;
+            let ordinal = candidate.record_ordinal.ok_or(TieredHistoryError::Corrupt(
+                "archived candidate has no record ordinal",
+            ))?;
+            let owner = match archive_owner_for_locator_v5(
+                transaction,
+                &locator,
+                query,
+                work,
+                max_locator_work_units,
+                max_pager_page_acquisitions,
+                pager_scope,
+                budget,
+            )? {
+                ArchiveOwnerLookup::Authorized(owner) => owner,
+                ArchiveOwnerLookup::Denied => return Ok(V5CandidateOutcome::Filtered),
+                ArchiveOwnerLookup::Budget => return Ok(V5CandidateOutcome::BudgetIncomplete),
+            };
+            if let std::collections::btree_map::Entry::Vacant(entry) = block_cache.entry(block_id) {
+                let (record_count, uncompressed_len) =
+                    read_block_budget_metadata(transaction, block_id, Some(budget))?;
+                if record_count
+                    > query
+                        .budgets
+                        .max_decoded_records
+                        .saturating_sub(work.decoded_records)
+                    || uncompressed_len
+                        > query
+                            .budgets
+                            .max_decoded_bytes
+                            .saturating_sub(work.decoded_bytes)
+                    || work.block_reads >= query.budgets.max_block_reads
+                {
+                    return Ok(V5CandidateOutcome::BudgetIncomplete);
+                }
+                work.block_reads += 1;
+                let block =
+                    match read_evidence_block_by_id_v5_in(transaction, &owner, block_id, budget) {
+                        Ok(block) => block,
+                        Err(EvidenceBlockError::StatementBudgetExceeded) => {
+                            return Ok(V5CandidateOutcome::BudgetIncomplete);
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                if block.record_count != record_count
+                    || block.uncompressed_len != uncompressed_len
+                    || block.records.len() != record_count
+                {
+                    return Err(TieredHistoryError::Corrupt(
+                        "decoded block count or byte metadata changed",
+                    ));
+                }
+                work.decoded_records = work.decoded_records.checked_add(block.record_count).ok_or(
+                    TieredHistoryError::Corrupt("decoded record work counter overflow"),
+                )?;
+                work.decoded_bytes = work
+                    .decoded_bytes
+                    .checked_add(block.uncompressed_len)
+                    .ok_or(TieredHistoryError::Corrupt(
+                        "decoded byte work counter overflow",
+                    ))?;
+                entry.insert(DecodedArchive {
+                    owner: owner.clone(),
+                    block,
+                });
+            }
+            let decoded = block_cache
+                .get(&block_id)
+                .ok_or(TieredHistoryError::Corrupt(
+                    "decoded archive block is missing from the bounded cache",
+                ))?;
+            if owner != decoded.owner {
+                return Err(TieredHistoryError::Corrupt(
+                    "one archive block was selected through conflicting access domains",
+                ));
+            }
+            hydrate_archive(&locator, decoded, ordinal)?
+        }
+    };
+    Ok(V5CandidateOutcome::Observation(Box::new(observation)))
 }
 
 #[derive(Clone)]
@@ -714,6 +781,7 @@ struct CandidateMerge<'a> {
 }
 
 impl<'a> CandidateMerge<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         transaction: &'a Transaction<'a>,
         query: &'a TieredHistoryQuery<'a>,
@@ -721,6 +789,7 @@ impl<'a> CandidateMerge<'a> {
         max_locator_work_units: usize,
         max_pager_page_acquisitions: u64,
         pager_scope: &'a agenturm_sqlite_metrics::PagerPageScope<'a>,
+        budget: StatementVmBudget<'_, '_>,
         work: &mut ReadWork,
     ) -> Result<Self, TieredHistoryError> {
         let mut streams = Vec::new();
@@ -762,6 +831,19 @@ impl<'a> CandidateMerge<'a> {
                     |row| row.get(0),
                 )
                 .optional()?;
+            if budget.exceeded() {
+                return Ok(Self {
+                    heads: (0..streams.len()).map(|_| None).collect(),
+                    streams,
+                    transaction,
+                    query,
+                    watermark: snapshot.history_watermark,
+                    max_locator_work_units,
+                    max_pager_page_acquisitions,
+                    pager_scope,
+                    stopped_budget: true,
+                });
+            }
             if pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)? {
                 return Ok(Self {
                     heads: (0..streams.len()).map(|_| None).collect(),
@@ -826,7 +908,11 @@ impl<'a> CandidateMerge<'a> {
         &mut self,
         latest_revisions: &mut BTreeMap<(i64, String), u32>,
         work: &mut ReadWork,
+        budget: StatementVmBudget<'_, '_>,
     ) -> Result<Option<Candidate>, TieredHistoryError> {
+        if self.stopped_budget {
+            return Ok(None);
+        }
         for index in 0..self.streams.len() {
             if self.heads[index].is_none() && !self.streams[index].exhausted {
                 let next = next_owner_candidate(
@@ -839,6 +925,7 @@ impl<'a> CandidateMerge<'a> {
                     self.max_locator_work_units,
                     self.max_pager_page_acquisitions,
                     self.pager_scope,
+                    budget,
                 )?;
                 match next {
                     Some(candidate) => self.heads[index] = Some(candidate),
@@ -877,6 +964,7 @@ fn next_owner_candidate(
     max_locator_work_units: usize,
     max_pager_page_acquisitions: u64,
     pager_scope: &agenturm_sqlite_metrics::PagerPageScope<'_>,
+    budget: StatementVmBudget<'_, '_>,
 ) -> Result<Option<Candidate>, TieredHistoryError> {
     loop {
         if work.locator_work_units >= max_locator_work_units
@@ -993,6 +1081,9 @@ fn next_owner_candidate(
                 })
             })
             .optional()?;
+        if budget.exceeded() {
+            return Ok(None);
+        }
         let Some(candidate) = raw else {
             stream.exhausted = true;
             return Ok(None);
@@ -1054,6 +1145,7 @@ fn next_owner_candidate(
                     max_locator_work_units,
                     max_pager_page_acquisitions,
                     pager_scope,
+                    budget,
                 )?;
                 let Some(latest) = latest else {
                     return Ok(None);
@@ -1079,42 +1171,52 @@ fn latest_revision_at_watermark(
     max_locator_work_units: usize,
     max_pager_page_acquisitions: u64,
     pager_scope: &agenturm_sqlite_metrics::PagerPageScope<'_>,
+    budget: StatementVmBudget<'_, '_>,
 ) -> Result<Option<u32>, TieredHistoryError> {
-    let mut statement = transaction.prepare(
-        "SELECT revision, history_sequence
-         FROM agenturm_v4_observation_locators
-         WHERE source_key=?1 AND event_id=?2 COLLATE BINARY
-         ORDER BY revision DESC",
-    )?;
-    let mut rows = statement.query(params![source_key, event_id])?;
-    loop {
-        if work.locator_work_units >= max_locator_work_units
-            || pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)?
-        {
-            return Ok(None);
+    let found = {
+        let mut statement = transaction.prepare(
+            "SELECT revision, history_sequence
+             FROM agenturm_v4_observation_locators
+             WHERE source_key=?1 AND event_id=?2 COLLATE BINARY
+             ORDER BY revision DESC",
+        )?;
+        let mut rows = statement.query(params![source_key, event_id])?;
+        let mut found = None;
+        loop {
+            if work.locator_work_units >= max_locator_work_units
+                || pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)?
+            {
+                return Ok(None);
+            }
+            if !charge_probe(work, max_locator_work_units, ProbeKind::LocatorVisit) {
+                return Ok(None);
+            }
+            let Some(row) = rows.next()? else {
+                break;
+            };
+            let revision = row.get::<_, i64>(0)?;
+            let sequence = row.get::<_, i64>(1)?;
+            if sequence <= 0 {
+                return Err(TieredHistoryError::Corrupt(
+                    "latest-revision probe found an invalid sequence",
+                ));
+            }
+            if pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)? {
+                return Ok(None);
+            }
+            if sequence <= watermark {
+                found = Some(u32::try_from(revision).map_err(|_| {
+                    TieredHistoryError::Corrupt("latest locator revision is invalid")
+                })?);
+                break;
+            }
         }
-        if !charge_probe(work, max_locator_work_units, ProbeKind::LocatorVisit) {
-            return Ok(None);
-        }
-        let Some(row) = rows.next()? else {
-            return Ok(None);
-        };
-        let revision = row.get::<_, i64>(0)?;
-        let sequence = row.get::<_, i64>(1)?;
-        if sequence <= 0 {
-            return Err(TieredHistoryError::Corrupt(
-                "latest-revision probe found an invalid sequence",
-            ));
-        }
-        if pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)? {
-            return Ok(None);
-        }
-        if sequence <= watermark {
-            return Ok(Some(u32::try_from(revision).map_err(|_| {
-                TieredHistoryError::Corrupt("latest locator revision is invalid")
-            })?));
-        }
+        found
+    };
+    if budget.exceeded() {
+        return Ok(None);
     }
+    Ok(found)
 }
 
 #[derive(Clone, Copy)]
@@ -1502,6 +1604,7 @@ fn resolve_candidate_locator_v5(
     transaction: &Transaction<'_>,
     candidate: &Candidate,
     watermark: i64,
+    budget: StatementVmBudget<'_, '_>,
 ) -> Result<ObservationLocator, TieredHistoryError> {
     let watermark = u64::try_from(watermark)
         .map_err(|_| TieredHistoryError::Corrupt("snapshot watermark is invalid"))?;
@@ -1514,6 +1617,7 @@ fn resolve_candidate_locator_v5(
         Some(watermark),
         candidate.worker_id.as_deref(),
         candidate.turn_id.as_deref(),
+        budget,
     )?
     .ok_or(TieredHistoryError::Corrupt(
         "selected V5 locator disappeared inside the read snapshot",
@@ -1556,6 +1660,7 @@ fn hydrate_hot(
     transaction: &Transaction<'_>,
     candidate: &Candidate,
     locator: &ObservationLocator,
+    budget: Option<StatementVmBudget<'_, '_>>,
 ) -> Result<Observation, TieredHistoryError> {
     let row: Option<HotRow> = transaction
         .query_row(
@@ -1599,6 +1704,9 @@ fn hydrate_hot(
             },
         )
         .optional()?;
+    if budget.is_some_and(|budget| budget.exceeded()) {
+        return Err(TieredHistoryError::StatementBudgetExceeded);
+    }
     let row = row.ok_or(TieredHistoryError::Corrupt(
         "selected hot locator has no retained observation row",
     ))?;
@@ -1701,7 +1809,7 @@ fn archive_owner_for_locator(
     locator: &ObservationLocator,
     query: &TieredHistoryQuery<'_>,
 ) -> Result<Option<EvidenceOwner>, TieredHistoryError> {
-    let source_id = locator_source_id(transaction, locator)?;
+    let source_id = locator_source_id(transaction, locator, None)?;
     let mut saw_scope_mismatch = false;
     for owner in query.authorized_owners.iter().filter(|owner| {
         owner.source_id() == source_id && owner.session_id() == locator.session_id.as_deref()
@@ -1732,6 +1840,7 @@ enum ArchiveOwnerLookup {
     Budget,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn archive_owner_for_locator_v5(
     transaction: &Transaction<'_>,
     locator: &ObservationLocator,
@@ -1740,8 +1849,9 @@ fn archive_owner_for_locator_v5(
     max_locator_work_units: usize,
     max_pager_page_acquisitions: u64,
     pager_scope: &agenturm_sqlite_metrics::PagerPageScope<'_>,
+    budget: StatementVmBudget<'_, '_>,
 ) -> Result<ArchiveOwnerLookup, TieredHistoryError> {
-    let source_id = locator_source_id(transaction, locator)?;
+    let source_id = locator_source_id(transaction, locator, Some(budget))?;
     let mut saw_scope_mismatch = false;
     for owner in query.authorized_owners.iter().filter(|owner| {
         owner.source_id() == source_id && owner.session_id() == locator.session_id.as_deref()
@@ -1758,6 +1868,7 @@ fn archive_owner_for_locator_v5(
             owner.source_id(),
             owner.session_id(),
             owner.access_domain(),
+            budget,
         ) {
             Ok(()) => return Ok(ArchiveOwnerLookup::Authorized(owner.clone())),
             Err(EvidenceLocatorError::ScopeMismatch) => saw_scope_mismatch = true,
@@ -1783,18 +1894,23 @@ fn hot_owner_is_authorized(candidate: &Candidate, query: &TieredHistoryQuery<'_>
 fn locator_source_id(
     transaction: &Transaction<'_>,
     locator: &ObservationLocator,
+    budget: Option<StatementVmBudget<'_, '_>>,
 ) -> Result<String, TieredHistoryError> {
     let bytes: Vec<u8> = transaction.query_row(
         "SELECT source_id FROM agenturm_v2_source_keys WHERE source_key=?1",
         [locator.source_key],
         |row| row.get(0),
     )?;
+    if budget.is_some_and(|budget| budget.exceeded()) {
+        return Err(TieredHistoryError::StatementBudgetExceeded);
+    }
     String::from_utf8(bytes).map_err(|_| TieredHistoryError::Corrupt("stored source ID is invalid"))
 }
 
 fn read_block_budget_metadata(
     transaction: &Transaction<'_>,
     block_id: i64,
+    budget: Option<StatementVmBudget<'_, '_>>,
 ) -> Result<(usize, usize), TieredHistoryError> {
     let row: Option<(i64, i64)> = transaction
         .query_row(
@@ -1804,6 +1920,9 @@ fn read_block_budget_metadata(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
+    if budget.is_some_and(|budget| budget.exceeded()) {
+        return Err(TieredHistoryError::StatementBudgetExceeded);
+    }
     let (records, bytes) = row.ok_or(TieredHistoryError::Corrupt(
         "archived locator references a missing block",
     ))?;

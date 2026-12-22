@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 use crate::evidence_codec::{self, CodecError, DecodedBlock, HEADER_BYTES, MAX_BLOCK_FRAME_BYTES};
+use agenturm_sqlite_metrics::StatementVmBudget;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -155,6 +156,7 @@ pub enum EvidenceBlockError {
     Codec(CodecError),
     Sqlite(rusqlite::Error),
     CorruptStoredBlock(&'static str),
+    StatementBudgetExceeded,
 }
 
 impl Display for EvidenceBlockError {
@@ -182,6 +184,9 @@ impl Display for EvidenceBlockError {
             Self::CorruptStoredBlock(reason) => {
                 write!(formatter, "stored evidence block is invalid: {reason}")
             }
+            Self::StatementBudgetExceeded => {
+                formatter.write_str("evidence block read exceeded its statement VM budget")
+            }
         }
     }
 }
@@ -197,6 +202,16 @@ impl From<CodecError> for EvidenceBlockError {
 impl From<rusqlite::Error> for EvidenceBlockError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Sqlite(error)
+    }
+}
+
+fn stop_if_statement_budget_exceeded(
+    budget: Option<StatementVmBudget<'_, '_>>,
+) -> Result<(), EvidenceBlockError> {
+    if budget.is_some_and(|budget| budget.exceeded()) {
+        Err(EvidenceBlockError::StatementBudgetExceeded)
+    } else {
+        Ok(())
     }
 }
 
@@ -678,6 +693,24 @@ pub(crate) fn read_evidence_block_by_id_in(
     expected_owner: &EvidenceOwner,
     block_id: i64,
 ) -> Result<StoredEvidenceBlock, EvidenceBlockError> {
+    read_evidence_block_by_id_with_budget_in(transaction, expected_owner, block_id, None)
+}
+
+pub(crate) fn read_evidence_block_by_id_v5_in(
+    transaction: &Transaction<'_>,
+    expected_owner: &EvidenceOwner,
+    block_id: i64,
+    budget: StatementVmBudget<'_, '_>,
+) -> Result<StoredEvidenceBlock, EvidenceBlockError> {
+    read_evidence_block_by_id_with_budget_in(transaction, expected_owner, block_id, Some(budget))
+}
+
+fn read_evidence_block_by_id_with_budget_in(
+    transaction: &Transaction<'_>,
+    expected_owner: &EvidenceOwner,
+    block_id: i64,
+    budget: Option<StatementVmBudget<'_, '_>>,
+) -> Result<StoredEvidenceBlock, EvidenceBlockError> {
     expected_owner.validate()?;
     if block_id <= 0 {
         return Err(EvidenceBlockError::CorruptStoredBlock(
@@ -721,10 +754,11 @@ pub(crate) fn read_evidence_block_by_id_in(
                 })
             },
         )
-        .optional()?
-        .ok_or(EvidenceBlockError::CorruptStoredBlock(
-            "referenced block is missing",
-        ))?;
+        .optional()?;
+    stop_if_statement_budget_exceeded(budget)?;
+    let header = header.ok_or(EvidenceBlockError::CorruptStoredBlock(
+        "referenced block is missing",
+    ))?;
     if header.owner != *expected_owner {
         return Err(EvidenceBlockError::CorruptStoredBlock(
             "referenced block owner does not match exact authorization scope",
@@ -738,6 +772,7 @@ pub(crate) fn read_evidence_block_by_id_in(
         [block_id],
         |row| row.get(0),
     )?;
+    stop_if_statement_budget_exceeded(budget)?;
     if frame.len() != frame_len {
         return Err(EvidenceBlockError::CorruptStoredBlock(
             "frame length changed during lookup",
