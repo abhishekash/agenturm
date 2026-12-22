@@ -2901,6 +2901,7 @@ fn v2_d03_fresh_v4_admission_archive_exact_read_and_integrity() {
         CompactCapability::TelemetryAdmission,
         CompactCapability::PushExport,
         CompactCapability::EvidenceBlocks,
+        CompactCapability::WorkSummaries,
         CompactCapability::ExactEvidenceLocators,
     ];
     let expected_locator_objects = [
@@ -3242,6 +3243,7 @@ fn compact_store_v1_v2_v3_inventories_stay_unchanged_and_reject_v4_objects() {
         CompactCapability::TelemetryAdmission,
         CompactCapability::PushExport,
         CompactCapability::EvidenceBlocks,
+        CompactCapability::WorkSummaries,
     ];
 
     let v1_path = root.join("compat-v1.sqlite");
@@ -3409,9 +3411,11 @@ fn compact_store_fresh_v3_has_exact_inventory_and_logical_integrity_path() {
     compact
         .require_capability(CompactCapability::EvidenceBlocks)
         .expect("D02 has an authorized CompactStore facade");
+    compact
+        .require_capability(CompactCapability::WorkSummaries)
+        .expect("integrated E05 work summaries are advertised on format v3");
     for capability in [
         CompactCapability::ReplayIndex,
-        CompactCapability::WorkSummaries,
         CompactCapability::UsageRollups,
         CompactCapability::HostRollups,
     ] {

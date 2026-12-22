@@ -111,18 +111,24 @@ semantics. A capability is advertised only when its API and required hooks are
 integrated. Every v3-only operation calls `require_capability` before SQL. On
 v1/v2 it returns `StoreError::UnsupportedCompactCapability` and performs no
 write. Capability lists are not unions across file versions. This rule applies
-to production-facing operations; `#[cfg(test)]` E05 facade helpers exist only
-to exercise transaction and snapshot behavior and are absent from production
-builds.
+to production-facing operations.
 
-**Integration status (2026-12-20):** the table above is the target contract,
-not a claim that every family is implemented. The current fresh-v3 facade
-advertises only `EvidenceBlocks`. D06 replay/index validation is wired into
-admission and integrity orchestration but is not advertised as a standalone
-capability. E05 summary facade hooks exist only in unit-test builds, and E05
-and E06 remain unadvertised until their complete admission, correction,
-retention, authorized-read and integrity lifecycles are integrated. The v1/v2
-inventories and `create_fresh` behavior remain unchanged.
+**Integration status (2026-12-22):** the table above is the target contract,
+not a claim that every family is implemented. Fresh v3/v4/v5 files advertise
+`EvidenceBlocks` and `WorkSummaries` (v4/v5 also advertise
+`ExactEvidenceLocators`); `ReplayIndex`, `UsageRollups` and `HostRollups` are
+not advertised on this base. E05 work-summary admission, correction, bounded
+backfill, recheck and authorized snapshot-fenced read lifecycle are integrated
+production APIs re-exported from `agenturm_store`; no `#[cfg(test)]` E05
+facade helpers remain. The production compact retention-prune hook is **not**
+integrated on this base: E05 provides `recheck_work_summaries_in` and
+`recheck_work_summaries`, and tests use a bounded test-only retention-state
+helper; no compact `Retention` capability is advertised. Deferred production
+prune integration is tracked under F01/F03/F05 and remains required before
+claiming a complete E05 retention lifecycle. D06 replay/index validation is
+wired into admission and integrity orchestration but is not advertised as a
+standalone capability. The v1/v2 inventories and `create_fresh` behavior
+remain unchanged.
 The current `check_integrity()` validates SQLite structure and D06 replay
 consistency, but does not scan D02 evidence BLOBs; D02 headers and frames are
 validated when blocks are read. Do not treat this as whole-store payload
