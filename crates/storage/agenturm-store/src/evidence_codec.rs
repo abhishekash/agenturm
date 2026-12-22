@@ -44,6 +44,9 @@ pub const ZSTD_WINDOW_LOG_MAX: u32 = 18;
 pub const MAX_ZSTD_WINDOW_BYTES: usize = 1 << ZSTD_WINDOW_LOG_MAX;
 /// Fixed frame header length in bytes.
 pub const HEADER_BYTES: usize = 56;
+/// Stack scratch buffer bytes used while streaming decompression into the
+/// bounded output buffer.
+pub const DECOMPRESS_STACK_SCRATCH_BYTES: usize = 16 * 1024;
 /// Bytes in each uncompressed record length prefix.
 pub const RECORD_LEN_BYTES: usize = 4;
 /// Maximum observations in one block.
@@ -498,7 +501,7 @@ fn decompress_bounded(compressed: &[u8], declared_len: usize) -> Result<Vec<u8>,
         .window_log_max(ZSTD_WINDOW_LOG_MAX)
         .map_err(|_| CodecError::CorruptPayload)?;
     let mut output = Vec::with_capacity(declared_len);
-    let mut chunk = [0u8; 16 * 1024];
+    let mut chunk = [0u8; DECOMPRESS_STACK_SCRATCH_BYTES];
     loop {
         match decoder.read(&mut chunk) {
             Ok(0) => break,

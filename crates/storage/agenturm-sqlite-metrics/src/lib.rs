@@ -534,6 +534,9 @@ fn read_counter(connection: &Connection, operation: i32) -> Result<u64, MetricsE
 }
 
 #[cfg(test)]
+mod v2_d13_harness;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::Connection;

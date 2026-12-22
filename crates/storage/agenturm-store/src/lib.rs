@@ -21,6 +21,9 @@ extern crate self as agenturm_store;
 #[path = "archive_lab/usage_fixtures.rs"]
 mod archive_lab_usage_fixtures;
 
+#[cfg(test)]
+#[path = "archive_lab/metadata.rs"]
+pub(crate) mod archive_lab;
 mod automatic_retention;
 mod backup;
 pub mod cleanup_preview;
@@ -32,6 +35,7 @@ mod evidence_blocks;
 pub mod evidence_codec;
 mod evidence_envelope;
 mod evidence_locator;
+mod evidence_protection;
 mod history_projection;
 mod history_read;
 mod host_inventory;
@@ -64,6 +68,8 @@ pub(crate) mod v2_attention;
 mod v2_candidate;
 #[cfg(test)]
 mod v2_compact_qualification;
+#[cfg(test)]
+mod v2_e05_lifecycle_tests;
 #[cfg(test)]
 mod v2_fault_tests;
 pub(crate) mod v2_history;
@@ -137,8 +143,10 @@ pub use telemetry_payload::{
 };
 pub use v2_candidate::{CompactCapability, CompactStore};
 pub use v2_projections::ProjectionContentGrant as CompactContentGrant;
-#[cfg(test)]
-pub(crate) use work_summary::{WorkSummaryPage, WorkSummaryQuery, WorkSummaryUpdate};
+pub use work_summary::{
+    WorkSummaryBackfillProgress, WorkSummaryPage, WorkSummaryQuery, WorkSummaryRecheckProgress,
+    WorkSummaryScopeKey, WorkSummaryUpdate,
+};
 pub use workspace_ledger::{
     ApprovedTaskDraft, ApprovedTaskSource, DesktopAttentionRequest, LegacyActivityId,
     LegacyDesktopAttentionRequest, LegacyTaskOccurrence, LegacyTaskOccurrenceAuthority,
@@ -7424,3 +7432,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "archive_lab/telemetry_fixtures.rs"]
+mod archive_lab_telemetry_fixtures;
