@@ -553,7 +553,9 @@ fn standalone_fingerprint(row: &Observation) -> Option<String> {
         ObservationKind::Activity { category } => Some(format!("activity:{category}")),
         ObservationKind::Message { role } if role == "user" => Some(format!("message:{role}")),
         ObservationKind::Message { .. } => None,
-        ObservationKind::PermissionDecision(decision) => Some(format!("permission:{decision:?}")),
+        ObservationKind::PermissionDecision(decision) => {
+            Some(super::permissions::presentation(row, decision).fingerprint())
+        }
         ObservationKind::NativeRequest(request) => Some(format!("native-request:{request:?}")),
         ObservationKind::WorkerSpawn(spawn) => {
             Some(format!("worker-spawn:{}", spawn.child_worker_id))
@@ -894,12 +896,7 @@ fn entry_from_segment(rows_in: &[&Observation], snapshot_id: ReadSnapshot) -> Op
                 } else {
                     WorkLogResult::Denied
                 };
-                label = format!(
-                    "Permission {} · {} · {}",
-                    if allowed { "allowed" } else { "denied" },
-                    decision.capability,
-                    decision.target
-                );
+                label = super::permissions::presentation(first, decision).work_log_label();
             }
             ObservationKind::NativeRequest(request) => {
                 use agenturm_kernel::native_review::NativeRequestState;
@@ -1214,6 +1211,40 @@ mod tests {
             turn,
             operation,
         )
+    }
+
+    #[test]
+    fn permission_fingerprint_and_label_redact_worker_capability_and_target() {
+        use agenturm_kernel::permission::{
+            PermissionDecision, PermissionDecisionKind, PermissionOrigin, PermissionScope,
+        };
+        const SECRET: &str = "private-worker-command-output";
+        let decision = ObservationKind::PermissionDecision(PermissionDecision {
+            request_id: None,
+            decision: PermissionDecisionKind::Allowed,
+            capability: SECRET.into(),
+            target: format!("./{SECRET}/"),
+            scope: PermissionScope::Once,
+            origin: PermissionOrigin::User,
+        });
+        let worker = row(1, decision.clone(), Some("worker-a"), Some("turn-1"), None);
+        let main = row(2, decision, None, Some("turn-1"), None);
+
+        let worker_key = standalone_fingerprint(&worker).unwrap();
+        assert_eq!(worker_key, "permission:allowed:once");
+        assert!(!worker_key.contains(SECRET));
+        let main_key = standalone_fingerprint(&main).unwrap();
+        assert!(main_key.contains(SECRET));
+        assert!(main_key.contains(&format!("./{SECRET}/")));
+
+        let worker_page = page(&[worker]);
+        assert_eq!(worker_page.entries[0].label, "Permission allowed · once");
+        assert!(!worker_page.entries[0].label.contains(SECRET));
+        let main_page = page(&[main]);
+        assert_eq!(
+            main_page.entries[0].label,
+            format!("Permission allowed · {SECRET} · ./{SECRET}/")
+        );
     }
 
     #[test]

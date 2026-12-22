@@ -69,7 +69,7 @@ pub(super) fn usage(evidence: &[&Observation]) -> EvidenceTable {
                     ObservationKind::ReportedCost(cost) => cost.currency.as_str(),
                     _ => return None,
                 };
-                let (instrument, value) = describe_observation(&row.kind);
+                let (instrument, value) = describe_observation(row);
                 let value = if value.is_empty() {
                     "Unavailable".into()
                 } else {

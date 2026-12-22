@@ -84,7 +84,7 @@ pub(super) fn operation_detail(row: &Observation) -> Option<OperationDetailEntry
         {
             (
                 OperationDetailKind::Mcp,
-                crate::session_evidence::describe_observation(&row.kind).1,
+                crate::session_evidence::describe_observation(row).1,
             )
         }
         ObservationKind::FileEdit(_)
@@ -92,7 +92,7 @@ pub(super) fn operation_detail(row: &Observation) -> Option<OperationDetailEntry
         {
             (
                 OperationDetailKind::Edit,
-                crate::session_evidence::describe_observation(&row.kind).1,
+                crate::session_evidence::describe_observation(row).1,
             )
         }
         ObservationKind::Tool { category, .. }
@@ -106,7 +106,7 @@ pub(super) fn operation_detail(row: &Observation) -> Option<OperationDetailEntry
             // carries no invocation and never selects detail.
             (
                 OperationDetailKind::Command,
-                crate::session_evidence::describe_observation(&row.kind).1,
+                crate::session_evidence::describe_observation(row).1,
             )
         }
         ObservationKind::FileChange(_)
@@ -114,7 +114,7 @@ pub(super) fn operation_detail(row: &Observation) -> Option<OperationDetailEntry
         {
             (
                 OperationDetailKind::Edit,
-                crate::session_evidence::describe_observation(&row.kind).1,
+                crate::session_evidence::describe_observation(row).1,
             )
         }
         _ => return None,
@@ -218,7 +218,7 @@ pub(super) fn turn_page(mut snapshot: Snapshot, turn: &RecordedTurn) -> HistoryP
         .into(),
     }];
     rows.extend(snapshot.observations.iter().rev().map(|row| {
-        let (label, value) = crate::session_evidence::describe_observation(&row.kind);
+        let (label, value) = crate::session_evidence::describe_observation(row);
         MetricRow {
             label: label.into(),
             value,
@@ -278,6 +278,75 @@ mod tests {
     };
     use agenturm_store::Store;
     use std::fs;
+
+    #[test]
+    fn turn_activity_hides_worker_permission_capability_and_target() {
+        use agenturm_kernel::permission::{
+            PermissionDecision, PermissionDecisionKind, PermissionOrigin, PermissionScope,
+        };
+        const SECRET: &str = "private-worker-command-output";
+        let permission = |sequence: u64, worker: Option<&str>| Observation {
+            harness_id: ExtensionId::parse("harness.codex").unwrap(),
+            event_id: format!("event-{sequence}"),
+            revision: 0,
+            identity: ObservationIdentity {
+                worker_id: worker.map(str::to_owned),
+                turn_id: Some("turn-1".into()),
+                ..ObservationIdentity::session("session-a")
+            },
+            observed_at_unix_ns: sequence * 1_000_000_000,
+            kind: ObservationKind::PermissionDecision(PermissionDecision {
+                request_id: None,
+                decision: PermissionDecisionKind::Allowed,
+                capability: SECRET.into(),
+                target: format!("./{SECRET}/"),
+                scope: PermissionScope::Once,
+                origin: PermissionOrigin::User,
+            }),
+        };
+        let turn = RecordedTurn {
+            harness_id: "harness.codex".into(),
+            session_id: "session-a".into(),
+            turn_id: "turn-1".into(),
+            worker_id: Some("worker-a".into()),
+            snapshot_id: Default::default(),
+            lifecycle: None,
+        };
+        let page = turn_page(
+            Snapshot {
+                observations: vec![permission(1, Some("worker-a")), permission(2, None)],
+                ..Default::default()
+            },
+            &turn,
+        );
+        let pane = &page.snapshot.panes[&ExtensionId::parse("app.turn-activity").unwrap()];
+        assert_eq!(
+            pane.rows[0],
+            MetricRow {
+                label: "Turn owner".into(),
+                value: "Worker".into(),
+            }
+        );
+        let rows: Vec<_> = pane
+            .rows
+            .iter()
+            .filter(|row| row.label == "Permission decision")
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| row.value == "allowed · once"));
+        assert!(
+            rows.iter()
+                .any(|row| row.value == format!("allowed {SECRET} · ./{SECRET}/ · once"))
+        );
+        assert!(
+            !rows
+                .iter()
+                .find(|row| row.value == "allowed · once")
+                .unwrap()
+                .value
+                .contains(SECRET)
+        );
+    }
 
     #[test]
     fn codex_shell_invocation_selects_command_detail_but_result_row_does_not() {

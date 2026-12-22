@@ -73,7 +73,7 @@ pub(crate) fn project(evidence: &[&Observation], partial: bool) -> Review {
             ObservationKind::Diagnostic { severity, .. } if severity == "error" => {}
             _ => continue,
         }
-        let (kind, label) = describe_observation(&row.kind);
+        let (kind, label) = describe_observation(row);
         entries.push(ReviewEntry {
             event_id: row.event_id.clone(),
             revision: row.revision,

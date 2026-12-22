@@ -1245,7 +1245,7 @@ fn review_rows(evidence: &[&Observation], turn_endings: &TurnEndings<'_>) -> Vec
             ObservationKind::Tool { .. } => (&mut tools, "Tool"),
             _ => continue,
         };
-        let (_, mut value) = describe_observation(&row.kind);
+        let (_, mut value) = describe_observation(row);
         if matches!(row.kind, ObservationKind::PullRequestRaised { .. }) {
             let outcome = turn_identity(row)
                 .and_then(|turn| turn_endings.get(&turn))
@@ -1552,7 +1552,7 @@ fn operation_rows(evidence: &[&Observation]) -> (Vec<MetricRow>, Vec<OperationRo
                 format!("Recorded operation {}", index + 1),
             ))
             .chain(rows.into_iter().map(|row| {
-                let (label, value) = describe_observation(&row.kind);
+                let (label, value) = describe_observation(row);
                 metric(label, with_time(row, value))
             }))
         })
@@ -1621,7 +1621,7 @@ fn operation_summary(
             }
             _ => {}
         }
-        let (label, description) = describe_observation(&observation.kind);
+        let (label, description) = describe_observation(observation);
         let entry = metric(label, with_time(observation, description));
         if matches!(
             &observation.kind,
@@ -1641,9 +1641,7 @@ fn operation_summary(
     }
     OperationRow {
         time: timestamp(row),
-        tool: name
-            .unwrap_or_else(|| describe_observation(&row.kind).0)
-            .into(),
+        tool: name.unwrap_or_else(|| describe_observation(row).0).into(),
         server: server.map(str::to_owned),
         result: result.map(str::to_owned),
         latency: duration,
@@ -1655,7 +1653,7 @@ fn operation_summary(
 }
 
 fn activity_row(row: &Observation, scope: ViewScope) -> MetricRow {
-    let (label, mut value) = describe_observation(&row.kind);
+    let (label, mut value) = describe_observation(row);
     if matches!(&row.kind, ObservationKind::ReportedCost(cost) if cost.native_origin.is_some()) {
         value.push_str(&format!(" · revision {}", row.revision));
     }
@@ -1758,8 +1756,8 @@ fn lifecycle(state: &str, reason: Option<&str>) -> String {
     reason.map_or_else(|| state.to_owned(), |reason| format!("{state} · {reason}"))
 }
 
-pub(super) fn describe_observation(kind: &ObservationKind) -> (&'static str, String) {
-    match kind {
+pub(super) fn describe_observation(row: &Observation) -> (&'static str, String) {
+    match &row.kind {
         ObservationKind::SessionStarted => ("Session", "started".into()),
         ObservationKind::SessionEnded => ("Session", "ended".into()),
         ObservationKind::HostSample(sample) => (
@@ -1878,16 +1876,7 @@ pub(super) fn describe_observation(kind: &ObservationKind) -> (&'static str, Str
         ),
         ObservationKind::PermissionDecision(decision) => (
             "Permission decision",
-            format!(
-                "{} {} · {} · {}",
-                match decision.decision {
-                    agenturm_kernel::permission::PermissionDecisionKind::Allowed => "allowed",
-                    agenturm_kernel::permission::PermissionDecisionKind::Denied => "denied",
-                },
-                decision.capability,
-                decision.target,
-                scope_label(decision.scope)
-            ),
+            permissions::presentation(row, decision).activity_value(),
         ),
         ObservationKind::TraceSpanSummary(summary) => (
             "Span classification",
@@ -2135,6 +2124,183 @@ mod tests {
             history_identity: None,
             pending_requests: Vec::new(),
         }
+    }
+
+    #[test]
+    fn worker_permission_presentation_hides_capability_and_target_in_work_log_and_operations() {
+        use agenturm_kernel::permission::{
+            PermissionDecision, PermissionDecisionKind, PermissionOrigin, PermissionScope,
+        };
+        const SECRET: &str = "private-worker-command-output";
+        const TARGET: &str = "./private-worker-command-output/";
+        let permission = |sequence, worker: Option<&str>, operation: &str| {
+            let mut row = observation(
+                sequence,
+                ObservationKind::PermissionDecision(PermissionDecision {
+                    request_id: None,
+                    decision: PermissionDecisionKind::Allowed,
+                    capability: SECRET.into(),
+                    target: TARGET.into(),
+                    scope: PermissionScope::Once,
+                    origin: PermissionOrigin::User,
+                }),
+                Some("turn-1"),
+            );
+            row.identity.worker_id = worker.map(str::to_owned);
+            row.identity.operation_id = Some(operation.into());
+            row
+        };
+        let worker = permission(1, Some("worker-a"), "call-worker");
+        let main = permission(2, None, "call-main");
+
+        assert_eq!(describe_observation(&worker).1, "allowed · once");
+        assert_eq!(
+            describe_observation(&main).1,
+            format!("allowed {SECRET} · {TARGET} · once")
+        );
+
+        let page = work_log::project_session(
+            &[&worker, &main],
+            agenturm_ui::WorkAgent::new("harness.codex", "session-a"),
+            Default::default(),
+            false,
+        );
+        assert_eq!(page.entries.len(), 2);
+        let worker_entry = page
+            .entries
+            .iter()
+            .find(|entry| entry.id.worker_id.is_some())
+            .unwrap();
+        assert_eq!(worker_entry.label, "Permission allowed · once");
+        assert!(!worker_entry.filter_text().contains(SECRET));
+        let main_entry = page
+            .entries
+            .iter()
+            .find(|entry| entry.id.worker_id.is_none())
+            .unwrap();
+        assert_eq!(
+            main_entry.label,
+            format!("Permission allowed · {SECRET} · {TARGET}")
+        );
+
+        let table = work_log::evidence_table(&page, true);
+        let worker_row = table
+            .rows
+            .iter()
+            .zip(&table.work_log)
+            .find(|(_, entry)| entry.id.worker_id.is_some())
+            .unwrap()
+            .0;
+        assert!(worker_row.cells.iter().all(|cell| !cell.contains(SECRET)));
+        assert!(
+            worker_row
+                .details
+                .iter()
+                .all(|row| !row.label.contains(SECRET) && !row.value.contains(SECRET))
+        );
+        let main_row = table
+            .rows
+            .iter()
+            .zip(&table.work_log)
+            .find(|(_, entry)| entry.id.worker_id.is_none())
+            .unwrap()
+            .0;
+        assert!(main_row.cells.iter().any(|cell| cell.contains(SECRET)));
+        assert!(
+            main_row
+                .details
+                .iter()
+                .any(|row| row.value.contains(SECRET))
+        );
+
+        let worker_activity = activity_row(&worker, ViewScope::Session);
+        assert_eq!(worker_activity.label, "Permission decision");
+        assert!(worker_activity.value.contains("allowed · once"));
+        assert!(!worker_activity.value.contains(SECRET));
+        assert!(worker_activity.value.ends_with(" · Worker"));
+        let main_activity = activity_row(&main, ViewScope::Workspace);
+        assert!(
+            main_activity
+                .value
+                .contains(&format!("allowed {SECRET} · {TARGET} · once"))
+        );
+
+        let (metrics, summaries) = operation_rows(&[&worker, &main]);
+        let permission_metrics: Vec<_> = metrics
+            .iter()
+            .filter(|row| row.label == "Permission decision")
+            .collect();
+        assert_eq!(permission_metrics.len(), 2);
+        assert!(
+            permission_metrics
+                .iter()
+                .any(|row| row.value.contains(SECRET))
+        );
+        assert!(
+            permission_metrics
+                .iter()
+                .any(|row| !row.value.contains(SECRET) && row.value.contains("allowed · once"))
+        );
+        let worker_summary = summaries
+            .iter()
+            .find(|row| {
+                row.identity
+                    .as_ref()
+                    .is_some_and(|id| id.worker_id.as_deref() == Some("worker-a"))
+            })
+            .unwrap();
+        assert_eq!(worker_summary.tool, "Permission decision");
+        assert!(
+            worker_summary
+                .evidence
+                .iter()
+                .all(|row| !row.label.contains(SECRET) && !row.value.contains(SECRET))
+        );
+        assert!(
+            worker_summary
+                .activity
+                .iter()
+                .all(|row| !row.label.contains(SECRET) && !row.value.contains(SECRET))
+        );
+        assert!(
+            worker_summary
+                .evidence
+                .iter()
+                .any(|row| row.value.contains("allowed · once"))
+        );
+        let main_summary = summaries
+            .iter()
+            .find(|row| {
+                row.identity
+                    .as_ref()
+                    .is_some_and(|id| id.worker_id.is_none())
+            })
+            .unwrap();
+        assert!(
+            main_summary
+                .evidence
+                .iter()
+                .any(|row| row.value.contains(SECRET))
+        );
+        assert!(main_summary.activity.is_empty());
+
+        let mut snapshot = Snapshot {
+            observations: vec![worker, main],
+            ..Snapshot::default()
+        };
+        let panes = add_workspace_panes(&mut snapshot);
+        let labels: Vec<_> = snapshot.panes[&panes.activity]
+            .rows
+            .iter()
+            .filter(|row| row.label.starts_with("Permission allowed"))
+            .map(|row| row.label.as_str())
+            .collect();
+        assert!(labels.contains(&"Permission allowed · once"));
+        assert!(
+            labels
+                .iter()
+                .any(|label| *label == format!("Permission allowed · {SECRET} · {TARGET}"))
+        );
     }
 
     #[test]
