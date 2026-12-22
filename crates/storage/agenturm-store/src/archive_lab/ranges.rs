@@ -225,7 +225,14 @@ CREATE TABLE d11_revisions (
 ) WITHOUT ROWID;
 
 CREATE TABLE d11_exact_replay (
+    grant_binding BLOB NOT NULL
+        CHECK (typeof(grant_binding) = 'blob' AND length(grant_binding) = 32),
     source_key INTEGER NOT NULL REFERENCES d11_sources(source_key),
+    source_id TEXT NOT NULL COLLATE BINARY,
+    session_id TEXT COLLATE BINARY
+        CHECK (session_id IS NULL OR length(CAST(session_id AS BLOB)) BETWEEN 1 AND 512),
+    access_domain TEXT NOT NULL COLLATE BINARY
+        CHECK (length(CAST(access_domain AS BLOB)) BETWEEN 1 AND 128),
     event_id TEXT NOT NULL COLLATE BINARY,
     revision INTEGER NOT NULL CHECK (revision BETWEEN 0 AND 4294967295),
     event_digest BLOB NOT NULL
@@ -237,8 +244,8 @@ CREATE TABLE d11_exact_replay (
     block_id INTEGER REFERENCES agenturm_evidence_blocks(block_id),
     record_ordinal INTEGER CHECK (record_ordinal IS NULL OR
                                   record_ordinal BETWEEN 0 AND 127),
-    PRIMARY KEY (source_key, event_id, revision),
-    UNIQUE (source_key, event_digest, revision),
+    PRIMARY KEY (grant_binding, event_id, revision),
+    UNIQUE (grant_binding, event_digest, revision),
     UNIQUE (block_id, record_ordinal),
     CHECK (
         (state = 'archive' AND block_id IS NOT NULL AND record_ordinal IS NOT NULL
@@ -1276,18 +1283,56 @@ pub(crate) fn write_hot_record(
     )?;
     transaction.execute(
         "INSERT INTO d11_exact_replay
-         (source_key, event_id, revision, event_digest, record_digest, state,
+         (grant_binding, source_key, source_id, session_id, access_domain,
+          event_id, revision, event_digest, record_digest, state,
           block_id, record_ordinal)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'hot', NULL, NULL)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'hot', NULL, NULL)",
         params![
+            auth.grant_binding.as_slice(),
             auth.source_key,
+            auth.source_id,
+            auth.session_id,
+            auth.access_domain,
             built.event_id,
             revision,
             built.event_digest.as_slice(),
             built.record_digest.as_slice(),
         ],
     )?;
+    advance_contiguous_coverage(&transaction)?;
     transaction.commit()?;
+    Ok(())
+}
+
+fn advance_contiguous_coverage(transaction: &Transaction<'_>) -> Result<(), D11Error> {
+    // Publish only the contiguous prefix of history sequences present in the
+    // indexed revisions table, so an out-of-order block or hot record cannot
+    // raise snapshot coverage past missing history.
+    let mut statement = transaction
+        .prepare("SELECT history_sequence FROM d11_revisions WHERE history_sequence > 0")?;
+    let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
+    let mut sequences = Vec::new();
+    for row in rows {
+        sequences.push(row?);
+    }
+    sequences.sort_unstable();
+    sequences.dedup();
+    let mut contiguous = 0i64;
+    for sequence in sequences {
+        if sequence == contiguous + 1 {
+            contiguous = sequence;
+        } else if sequence > contiguous + 1 {
+            break;
+        }
+    }
+    if contiguous > 0 {
+        transaction.execute(
+            "INSERT INTO d11_meta (singleton, coverage_watermark) VALUES (1, ?1)
+             ON CONFLICT(singleton) DO UPDATE SET
+                 coverage_watermark = MAX(coverage_watermark, excluded.coverage_watermark)",
+            [contiguous],
+        )?;
+    }
     Ok(())
 }
 
@@ -1428,11 +1473,16 @@ pub(crate) fn write_archive_block(
         )?;
         transaction.execute(
             "INSERT INTO d11_exact_replay
-             (source_key, event_id, revision, event_digest, record_digest, state,
+             (grant_binding, source_key, source_id, session_id, access_domain,
+              event_id, revision, event_digest, record_digest, state,
               block_id, record_ordinal)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'archive', ?6, ?7)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'archive', ?10, ?11)",
             params![
+                auth.grant_binding.as_slice(),
                 auth.source_key,
+                auth.source_id,
+                auth.session_id,
+                auth.access_domain,
                 record.event_id,
                 i64::from(record.revision),
                 record.event_digest.as_slice(),
@@ -1442,12 +1492,7 @@ pub(crate) fn write_archive_block(
             ],
         )?;
     }
-    transaction.execute(
-        "INSERT INTO d11_meta (singleton, coverage_watermark) VALUES (1, ?1)
-         ON CONFLICT(singleton) DO UPDATE SET
-             coverage_watermark = MAX(coverage_watermark, excluded.coverage_watermark)",
-        [snapshot_coverage_watermark as i64],
-    )?;
+    advance_contiguous_coverage(&transaction)?;
     transaction.commit()?;
     Ok(block_id)
 }
@@ -1469,21 +1514,54 @@ pub(crate) enum ExactReplayRecord {
     Retired,
 }
 
+/// Exact replay lookup resolves one owner-keyed row and, for archive rows,
+/// reads at most one bounded evidence block through the V5 statement-VM budget.
+/// It never scans historical directory pages.
 pub(crate) fn exact_replay_lookup(
     transaction: &Transaction<'_>,
     handle: &RangeGrantHandle,
     event_id: &str,
     revision: u32,
 ) -> Result<Option<ExactReplayRecord>, D11Error> {
+    exact_replay_lookup_with_vm_limit(
+        transaction,
+        handle,
+        event_id,
+        revision,
+        PINNED_SPARSE_VM_STEPS,
+    )
+}
+
+fn exact_replay_lookup_with_vm_limit(
+    transaction: &Transaction<'_>,
+    handle: &RangeGrantHandle,
+    event_id: &str,
+    revision: u32,
+    max_vm_steps: u64,
+) -> Result<Option<ExactReplayRecord>, D11Error> {
+    let connection: &Connection = transaction;
+    let vm_scope = StatementVmScope::start(connection)
+        .map_err(|error| D11Error::Metrics(error.to_string()))?;
+    let budget = StatementVmBudget::new(&vm_scope, max_vm_steps);
     let auth = authenticate_range_grant(transaction, handle)?;
+    check_vm(budget)?;
     validate_identifier("event_id", event_id, MAX_EVENT_ID_BYTES)?;
     type ExactRow = (Vec<u8>, Option<Vec<u8>>, String, Option<i64>, Option<i64>);
     let row: Option<ExactRow> = transaction
         .query_row(
             "SELECT event_digest, record_digest, state, block_id, record_ordinal
              FROM d11_exact_replay
-             WHERE source_key = ?1 AND event_id = ?2 AND revision = ?3",
-            params![auth.source_key, event_id, i64::from(revision)],
+             WHERE grant_binding = ?1 AND source_key = ?2
+               AND session_id IS ?3 AND access_domain = ?4
+               AND event_id = ?5 AND revision = ?6",
+            params![
+                auth.grant_binding.as_slice(),
+                auth.source_key,
+                auth.session_id,
+                auth.access_domain,
+                event_id,
+                i64::from(revision),
+            ],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -1495,6 +1573,7 @@ pub(crate) fn exact_replay_lookup(
             },
         )
         .optional()?;
+    check_vm(budget)?;
     let Some((event_digest, record_digest, state, block_id, ordinal)) = row else {
         return Ok(None);
     };
@@ -1530,6 +1609,7 @@ pub(crate) fn exact_replay_lookup(
                 event_digest,
                 record_digest,
             )?;
+            check_vm(budget)?;
             Ok(Some(if parsed.tombstone {
                 ExactReplayRecord::Tombstone
             } else {
@@ -1586,8 +1666,13 @@ pub(crate) fn exact_replay_lookup(
                     "exact replay block escaped authenticated exact owner",
                 ));
             }
-            let block =
-                evidence_blocks::read_evidence_block_by_id_in(transaction, &auth.owner, block_id)?;
+            let block = evidence_blocks::read_evidence_block_by_id_v5_in(
+                transaction,
+                &auth.owner,
+                block_id,
+                budget,
+            )?;
+            check_vm(budget)?;
             let slot = usize::try_from(ordinal).map_err(|_| D11Error::Corrupt("slot invalid"))?;
             let record_bytes = block
                 .records
@@ -2198,9 +2283,6 @@ impl<'a, 't> RangeEngine<'a, 't> {
             if self.observations.len() > query.limit {
                 break;
             }
-            if self.work.candidate_keys >= self.budgets.max_candidate_keys {
-                return Err(D11Error::BudgetIncomplete);
-            }
             for stream in &mut streams {
                 prepare_owner(self, stream, budget)?;
             }
@@ -2238,6 +2320,9 @@ impl<'a, 't> RangeEngine<'a, 't> {
             let Some(index) = best_index else {
                 break;
             };
+            if self.work.candidate_keys >= self.budgets.max_candidate_keys {
+                return Err(D11Error::BudgetIncomplete);
+            }
             let owner = streams[index].owner.clone();
             let candidate = take_pending(self, &mut streams[index])?;
             self.work.candidate_keys += 1;
@@ -2588,7 +2673,7 @@ fn prepare_owner(
         refresh_hot_head(engine, stream, budget)?;
         let mut index = 0;
         while index < stream.block_streams.len() {
-            let exhausted = peek_block_head(engine, stream, index, budget)?;
+            let exhausted = peek_block_head(engine, stream, index)?;
             if exhausted {
                 stream.block_streams.remove(index);
             } else {
@@ -3195,7 +3280,6 @@ fn peek_block_head(
     engine: &mut RangeEngine<'_, '_>,
     stream: &mut OwnerStream,
     block_index: usize,
-    budget: StatementVmBudget<'_, '_>,
 ) -> Result<bool, D11Error> {
     let block = &mut stream.block_streams[block_index];
     if block.head.is_some() {
@@ -3217,7 +3301,6 @@ fn peek_block_head(
             .records
             .pop_front()
             .ok_or(D11Error::Corrupt("block record disappeared"))?;
-        let _ = budget;
         if stream.bound.accepts(&key) {
             block.head = Some(record);
             return Ok(false);
@@ -5487,11 +5570,15 @@ mod tests {
         let exact_plan = explain_plan(
             &connection,
             "SELECT record_digest FROM d11_exact_replay
-             WHERE source_key = ? AND event_id = ? AND revision = ?",
+             WHERE grant_binding = ? AND event_id = ? AND revision = ?
+               AND source_key = ? AND session_id IS ? AND access_domain = ?",
             &[
-                Value::Integer(auth.source_key),
+                Value::Blob(auth.grant_binding.to_vec()),
                 Value::Text("plan-01".to_owned()),
                 Value::Integer(0),
+                Value::Integer(auth.source_key),
+                Value::Text(SESSION.to_owned()),
+                Value::Text(auth.access_domain.clone()),
             ],
         );
         assert_search_plan("exact_replay", &exact_plan, "d11_exact_replay", true);
@@ -5833,6 +5920,113 @@ mod tests {
     }
 
     #[test]
+    fn v2_d11_coverage_contiguous_and_archive_atomic() {
+        let connection = Connection::open_in_memory().expect("open D11 coverage fixture");
+        initialize_d11_schema(&connection).expect("install D11 schema");
+        let grant = test_grant(&connection, 1, "harness.alpha", Some(SESSION), 51);
+        let owner = owner_for(&connection, &grant);
+        let owners = [owner];
+        let record = |sequence: u64, event_id: &str, observed_at: u64| {
+            let observation = observation_for(
+                "harness.alpha",
+                Some(SESSION),
+                event_id,
+                0,
+                observed_at,
+                Some("w1"),
+                None,
+                event_id,
+            );
+            D11RecordInput::live(&observation, sequence)
+        };
+
+        // A later sequence written first cannot publish coverage past the gap.
+        write_archive_block(&connection, &grant, &[record(2, "cov-e2", 200)], 2, 1_000)
+            .expect("write out-of-order archive block");
+        let coverage: i64 = connection
+            .query_row(
+                "SELECT coverage_watermark FROM d11_meta WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read coverage watermark");
+        assert_eq!(coverage, 0);
+        let snapshot_two = snapshot(2);
+        let mut gap_query = base_query(&owners, 10, None, large_budgets());
+        gap_query.snapshot_id = Some(snapshot_two.snapshot_id);
+        assert!(matches!(
+            execute_page(&connection, &gap_query, &snapshot_two),
+            Err(D11Error::SnapshotNotCovered(_))
+        ));
+
+        // Filling the missing prefix publishes only the contiguous coverage.
+        write_archive_block(&connection, &grant, &[record(1, "cov-e1", 100)], 2, 1_001)
+            .expect("write earlier archive block");
+        let coverage: i64 = connection
+            .query_row(
+                "SELECT coverage_watermark FROM d11_meta WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read contiguous coverage watermark");
+        assert_eq!(coverage, 2);
+        let complete =
+            execute_page(&connection, &gap_query, &snapshot_two).expect("read contiguous snapshot");
+        assert!(matches!(complete.coverage, RangeCoverage::Complete));
+        assert!(!complete.page.has_more);
+        assert_eq!(complete.page.observations.len(), 2);
+
+        // A failed archive transaction rolls back its block, directory and
+        // exact rows without advancing coverage.
+        let failed = write_archive_block(
+            &connection,
+            &grant,
+            &[record(3, "cov-e3", 300), record(4, "cov-e1", 400)],
+            4,
+            1_002,
+        );
+        assert!(failed.is_err());
+        let coverage: i64 = connection
+            .query_row(
+                "SELECT coverage_watermark FROM d11_meta WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read coverage after failed write");
+        assert_eq!(coverage, 2);
+        for (table, expected) in [
+            ("d11_directory", 2i64),
+            ("d11_exact_replay", 2),
+            ("agenturm_evidence_blocks", 2),
+        ] {
+            let count: i64 = connection
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count rolled-back archive rows");
+            assert_eq!(count, expected, "{table} retained failed archive rows");
+        }
+
+        write_hot_record(&connection, &grant, &record(3, "cov-e3", 300))
+            .expect("write contiguous hot row");
+        let coverage: i64 = connection
+            .query_row(
+                "SELECT coverage_watermark FROM d11_meta WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read hot-advanced coverage watermark");
+        assert_eq!(coverage, 3);
+        let snapshot_three = snapshot(3);
+        let mut final_query = base_query(&owners, 10, None, large_budgets());
+        final_query.snapshot_id = Some(snapshot_three.snapshot_id);
+        let final_page = execute_page(&connection, &final_query, &snapshot_three)
+            .expect("read hot-advanced snapshot");
+        assert!(matches!(final_page.coverage, RangeCoverage::Complete));
+        assert_eq!(final_page.page.observations.len(), 3);
+    }
+
+    #[test]
     fn v2_d11_limits_and_controls() {
         // Pager acquisitions are measured with SQLite's progress callback,
         // whose sampling is approximate: a tight budget can overshoot. The
@@ -6001,9 +6195,57 @@ mod tests {
         println!("D11_CONTROLS corrupt_boundary={corrupt_result:?}");
         assert!(matches!(corrupt_result, Err(D11Error::Corrupt(_))));
 
+        // Exactly exhausting the candidate-key budget is complete; declaring
+        // incomplete requires one more candidate to exist beyond the budget.
+        let boundary = setup_resume_fixture();
+        let boundary_owners = [boundary.alpha_owner.clone()];
+        let boundary_snapshot = snapshot(11);
+        let mut boundary_budgets = large_budgets();
+        boundary_budgets.max_candidate_keys = 10;
+        let mut boundary_query = base_query(&boundary_owners, 10, None, boundary_budgets);
+        boundary_query.snapshot_id = Some(boundary_snapshot.snapshot_id);
+        let boundary_result =
+            execute_page(&boundary.connection, &boundary_query, &boundary_snapshot)
+                .expect("exact candidate-key exhaustion must complete");
+        assert!(matches!(boundary_result.coverage, RangeCoverage::Complete));
+        assert!(!boundary_result.page.has_more);
+        assert_eq!(boundary_result.page.observations.len(), 10);
+        assert_eq!(boundary_result.work.candidate_keys, 10);
+
+        let mut short_budgets = large_budgets();
+        short_budgets.max_candidate_keys = 9;
+        let mut short_query = base_query(&boundary_owners, 10, None, short_budgets);
+        short_query.snapshot_id = Some(boundary_snapshot.snapshot_id);
+        let short_result = execute_page(&boundary.connection, &short_query, &boundary_snapshot)
+            .expect("short candidate budget returns an incomplete page");
+        assert!(matches!(
+            short_result.coverage,
+            RangeCoverage::Incomplete { .. }
+        ));
+        assert!(short_result.page.has_more);
+        assert!(!short_result.page.observations.is_empty());
+        assert!(short_result.page.observations.len() < 10);
+
         // Exact replay lookup is keyed separately from historical time
         // navigation and can read a future correction or a hot tombstone.
         let exact = setup_resume_fixture();
+        let extra_grant = |session: Option<&str>, tag: u8| {
+            let scope = ContentGrantScope::new(
+                ExtensionId::parse("harness.alpha".to_owned()).expect("valid wrong-owner source"),
+                ContentKind::CodexEditDetail,
+                [tag; 32],
+            );
+            persist_range_grant(
+                &exact.connection,
+                &scope,
+                session.map(str::to_owned),
+                1,
+                [tag; 16],
+            )
+            .expect("persist wrong-owner range grant")
+        };
+        let wrong_session_grant = extra_grant(Some("session-b"), 11);
+        let wrong_domain_grant = extra_grant(Some(SESSION), 12);
         let transaction = exact
             .connection
             .unchecked_transaction()
@@ -6038,6 +6280,20 @@ mod tests {
                 .expect("missing exact replay lookup")
                 .is_none()
         );
+        assert!(matches!(
+            exact_replay_lookup_with_vm_limit(&transaction, &exact.alpha_grant, "e05", 0, 1),
+            Err(D11Error::BudgetIncomplete)
+        ));
+        for wrong_grant in [&wrong_session_grant, &wrong_domain_grant] {
+            for (event_id, revision) in [("e05", 0), ("e08", 0)] {
+                assert!(
+                    exact_replay_lookup(&transaction, wrong_grant, event_id, revision)
+                        .expect("wrong-owner exact lookup")
+                        .is_none(),
+                    "wrong-owner exact lookup leaked {event_id} revision {revision}"
+                );
+            }
+        }
         transaction.commit().expect("commit exact replay read");
         write_hot_record(
             &exact.connection,
@@ -6053,7 +6309,41 @@ mod tests {
             .expect("exact tombstone lookup")
             .expect("tombstone exists");
         assert!(matches!(tombstone, ExactReplayRecord::Tombstone));
+        for wrong_grant in [&wrong_session_grant, &wrong_domain_grant] {
+            assert!(
+                exact_replay_lookup(&transaction, wrong_grant, "e-tomb", 0)
+                    .expect("wrong-owner tombstone lookup")
+                    .is_none()
+            );
+        }
         transaction.commit().expect("commit exact tombstone read");
+        exact
+            .connection
+            .execute(
+                "UPDATE d11_exact_replay
+                 SET state = 'retired', block_id = NULL, record_ordinal = NULL,
+                     record_digest = NULL
+                 WHERE source_key = 2 AND event_id = 'e07' AND revision = 0",
+                [],
+            )
+            .expect("retire archived exact replay row");
+        let transaction = exact
+            .connection
+            .unchecked_transaction()
+            .expect("begin exact retired check");
+        let retired = exact_replay_lookup(&transaction, &exact.alpha_grant, "e07", 0)
+            .expect("exact retired replay lookup")
+            .expect("retired e07 exists");
+        assert!(matches!(retired, ExactReplayRecord::Retired));
+        for wrong_grant in [&wrong_session_grant, &wrong_domain_grant] {
+            assert!(
+                exact_replay_lookup(&transaction, wrong_grant, "e07", 0)
+                    .expect("wrong-owner retired lookup")
+                    .is_none(),
+                "wrong-owner exact lookup leaked retired state"
+            );
+        }
+        transaction.commit().expect("commit exact retired read");
         let replay_columns: Vec<String> = exact
             .connection
             .prepare("PRAGMA table_info(d11_exact_replay)")
@@ -6067,6 +6357,12 @@ mod tests {
                 .iter()
                 .any(|name| name.contains("observed_at"))
         );
+        for owner_column in ["session_id", "access_domain", "grant_binding"] {
+            assert!(
+                replay_columns.iter().any(|name| name == owner_column),
+                "d11_exact_replay is missing owner binding column {owner_column}"
+            );
+        }
 
         println!(
             "D11_CONTROLS expected_failures=overlap_fanout:1,corrupt_boundary:1,zero_budget:1,pager_unsafe:{pager_unsafe_denied},exact_replay:4 exact_replay_time_columns=0 passing_controls=3"
