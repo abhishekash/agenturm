@@ -48,6 +48,26 @@ V5 schema. Independent re-review approved the fix. These test results do not
 change the gate status below: candidate-bound archive, pager hard-bound and
 grant-authority evidence remain BLOCKED.
 
+## D13 runtime pager and decode-memory evidence (2026-12-22)
+
+Full D13 evidence and the explicit D08R/D14 handoff are recorded in
+`docs/reviews/v2-archive-d13.md` (HTML: `docs/reviews/v2-archive-d13.html`).
+Base `6eaa1505`; implementation head `4d80c6a5` (`v2/D13`, PR #649).
+
+| Outcome | Status | Exact evidence |
+|---|---|---|
+| Measured V5 sparse/continuous work inside `owner-approval-2026-12-22` | PASS (measured) | Sparse 273 locator units / 21,561 VM steps / 1,703 pager acquisitions against ceilings 536 / 65,536 / 4,096; continuous 85 / 26,847 / 893 against 136 / 65,536 / 2,048; zero overshoot, complete coverage; 256 owners accepted and 257 rejected. |
+| Strict runtime pager hard bound | BLOCKED | Prepared-statement and fresh-schema sampling observe up to 1–2 page overshoot beyond the ceiling; progress callbacks sample after acquisition and cannot cap a VM opcode. |
+| Exact SQL statement/runtime accounting at a boundary | BLOCKED | Fresh connection schema preparation acquires 2 pager pages with 0 completed statements and 0 VM steps; no exact in-engine cap or preflight bound exists. |
+| Decode-memory proof including scratch, metadata, native workspace, and process peak | BLOCKED | Exact Rust heap (max-block peak 526,848 B / retained 264,704 B), codec stack scratch (16,384 B), isolated child process peak (7,712 KiB in one run), pre-decode rejection of malformed/oversize frames; no independently reviewed numeric decode-memory ceiling exists (`DecodeMemoryApproval::Missing`). |
+
+Validation on `4d80c6a5`: `agenturm-sqlite-metrics` 6 passed; focused
+`agenturm-store v2_d13_` 10 passed / 1 ignored (child probe); full
+`agenturm-store` 709 passed / 5 ignored; fmt, strict Clippy and `git diff
+--check` passed. D08R (`agenturm-acy.4.9`) and D14 (`agenturm-acy.4.18`) must
+carry the measured PASS and the three BLOCKED outcomes separately; measured
+pager ceilings are not hard bounds.
+
 ## Method
 
 Run `scripts/storage_v2_archive_gate.py` with an explicit JSON evidence bundle

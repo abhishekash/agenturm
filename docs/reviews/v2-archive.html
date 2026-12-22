@@ -310,6 +310,47 @@
     approved the fix. The gate remains BLOCKED for candidate-bound archive,
     pager hard-bound and grant-authority evidence.</p>
 
+  <h2>D13 runtime pager and decode-memory evidence (2026-12-22)</h2>
+  <p>Full D13 evidence and the explicit D08R/D14 handoff are recorded in
+    <code>docs/reviews/v2-archive-d13.md</code> (HTML:
+    <code>docs/reviews/v2-archive-d13.html</code>). Base
+    <code>6eaa1505</code>; implementation head <code>4d80c6a5</code>
+    (<code>v2/D13</code>, PR #649).</p>
+  <table>
+    <thead><tr><th>Outcome</th><th>Status</th><th>Exact evidence</th></tr></thead>
+    <tbody>
+      <tr><td>Measured V5 sparse/continuous work inside
+        <code>owner-approval-2026-12-22</code></td><td>PASS (measured)</td>
+        <td>Sparse 273 locator units / 21,561 VM steps / 1,703 pager acquisitions
+          against ceilings 536 / 65,536 / 4,096; continuous 85 / 26,847 / 893
+          against 136 / 65,536 / 2,048; zero overshoot, complete coverage;
+          256 owners accepted and 257 rejected.</td></tr>
+      <tr><td>Strict runtime pager hard bound</td><td>BLOCKED</td>
+        <td>Prepared-statement and fresh-schema sampling observe up to 1–2 page
+          overshoot beyond the ceiling; progress callbacks sample after
+          acquisition and cannot cap a VM opcode.</td></tr>
+      <tr><td>Exact SQL statement/runtime accounting at a boundary</td>
+        <td>BLOCKED</td>
+        <td>Fresh connection schema preparation acquires 2 pager pages with
+          0 completed statements and 0 VM steps; no exact in-engine cap or
+          preflight bound exists.</td></tr>
+      <tr><td>Decode-memory proof including scratch, metadata, native workspace,
+        and process peak</td><td>BLOCKED</td>
+        <td>Exact Rust heap (max-block peak 526,848 B / retained 264,704 B), codec
+          stack scratch (16,384 B), isolated child process peak (7,712 KiB in one
+          run), pre-decode rejection of malformed/oversize frames; no
+          independently reviewed numeric decode-memory ceiling exists
+          (<code>DecodeMemoryApproval::Missing</code>).</td></tr>
+    </tbody>
+  </table>
+  <p>Validation on <code>4d80c6a5</code>: <code>agenturm-sqlite-metrics</code>
+    6 passed; focused <code>agenturm-store v2_d13_</code> 10 passed / 1 ignored
+    (child probe); full <code>agenturm-store</code> 709 passed / 5 ignored; fmt,
+    strict Clippy and <code>git diff --check</code> passed. D08R
+    (<code>agenturm-acy.4.9</code>) and D14 (<code>agenturm-acy.4.18</code>) must
+    carry the measured PASS and the three BLOCKED outcomes separately; measured
+    pager ceilings are not hard bounds.</p>
+
   <h2>Validation</h2>
   <pre>python3 -m unittest discover -s scripts -p "test_v2_d08_*.py" -v
 python3 -m unittest discover -s scripts -p "test_benchmark_macos_cockpit.py" -v
