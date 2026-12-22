@@ -473,8 +473,16 @@ fn pty_named_session_prompt_focus_copy_attention_resize_and_cleanup() {
     pty.wait(&["command center", COPY_MARKER, TITLE_B], &[]);
 
     // Narrow, unsupported, and large windows keep state and navigation usable.
+    // At the 60x18 minimum the command center intentionally clips the long
+    // task title, so wait for the redrawn narrow frame rather than the full
+    // wide title.
     pty.resize(60, 18);
-    pty.wait(&[COPY_MARKER], &[]);
+    let narrow = pty.wait(&["Named session"], &[COPY_MARKER, "Terminal too small"]);
+    assert!(
+        narrow.contains("COPY_MARKER…")
+            && (narrow.contains("Approval") || narrow.contains("Needs you")),
+        "{narrow}"
+    );
     pty.resize(42, 10);
     let tiny = pty.wait(&["Terminal too small"], &[]);
     assert!(tiny.contains("60×18"), "{tiny}");
@@ -965,10 +973,11 @@ fn tmux_new_window_opens_exactly_one_named_cockpit_window() {
     drop(seeder);
     let bin = history.bin_dir();
     std::os::unix::fs::symlink(&tmux, bin.join("tmux")).unwrap();
-    let socket = history.root.join("tmux.sock");
+    let tmux_socket = ShortTmuxSocket::new();
+    let socket = tmux_socket.socket.as_path();
     let start = tmux_command(
         &tmux,
-        &socket,
+        socket,
         &history.root,
         &[
             "-f",
@@ -990,13 +999,13 @@ fn tmux_new_window_opens_exactly_one_named_cockpit_window() {
     );
     let _server = TmuxServer {
         tmux: tmux.clone(),
-        socket: socket.clone(),
+        socket: socket.to_path_buf(),
         home: history.root.clone(),
     };
     assert!(
         tmux_command(
             &tmux,
-            &socket,
+            socket,
             &history.root,
             &["set-option", "-g", "remain-on-exit", "on",]
         )
@@ -1005,13 +1014,13 @@ fn tmux_new_window_opens_exactly_one_named_cockpit_window() {
     );
     let pid = tmux_text(
         &tmux,
-        &socket,
+        socket,
         &history.root,
         &["display-message", "-p", "-t", "agenturm", "#{pid}"],
     );
     let session = tmux_text(
         &tmux,
-        &socket,
+        socket,
         &history.root,
         &["display-message", "-p", "-t", "agenturm", "#{session_id}"],
     );
@@ -1043,14 +1052,14 @@ fn tmux_new_window_opens_exactly_one_named_cockpit_window() {
     let captured = loop {
         let listing = tmux_text(
             &tmux,
-            &socket,
+            socket,
             &history.root,
             &["list-windows", "-t", "agenturm", "-F", "#{window_name}"],
         );
         if listing.lines().filter(|line| *line == "Agenturm").count() == 1 {
             let pane = tmux_command(
                 &tmux,
-                &socket,
+                socket,
                 &history.root,
                 &["capture-pane", "-p", "-S", "-", "-t", "agenturm:Agenturm"],
             );
@@ -1072,7 +1081,7 @@ fn tmux_new_window_opens_exactly_one_named_cockpit_window() {
     );
     let listing = tmux_text(
         &tmux,
-        &socket,
+        socket,
         &history.root,
         &["list-windows", "-t", "agenturm", "-F", "#{window_name}"],
     );
@@ -1083,7 +1092,7 @@ fn tmux_new_window_opens_exactly_one_named_cockpit_window() {
     );
     tmux_command(
         &tmux,
-        &socket,
+        socket,
         &history.root,
         &["send-keys", "-t", "agenturm:Agenturm", "q"],
     );
@@ -1091,7 +1100,7 @@ fn tmux_new_window_opens_exactly_one_named_cockpit_window() {
     loop {
         let listing = tmux_text(
             &tmux,
-            &socket,
+            socket,
             &history.root,
             &[
                 "list-windows",
@@ -1112,7 +1121,7 @@ fn tmux_new_window_opens_exactly_one_named_cockpit_window() {
     }
     let pane = tmux_command(
         &tmux,
-        &socket,
+        socket,
         &history.root,
         &["capture-pane", "-p", "-S", "-", "-t", "agenturm:Agenturm"],
     );
@@ -1638,6 +1647,40 @@ fn tmux_text(tmux: &Path, socket: &Path, home: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
+}
+
+struct ShortTmuxSocket {
+    directory: PathBuf,
+    socket: PathBuf,
+}
+
+impl ShortTmuxSocket {
+    fn new() -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+
+        loop {
+            let sequence = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
+            let directory = PathBuf::from("/tmp").join(format!(
+                "agenturm-d028-s-{}-{}",
+                std::process::id(),
+                sequence
+            ));
+            match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
+                Ok(()) => {
+                    let socket = directory.join("tmux.sock");
+                    return Self { directory, socket };
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("create short tmux socket directory: {error}"),
+            }
+        }
+    }
+}
+
+impl Drop for ShortTmuxSocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
 }
 
 struct TmuxServer {
