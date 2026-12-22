@@ -1,38 +1,39 @@
 # Privacy and capture boundaries
 
-Agenturm is designed for local inspection. CLI receivers bind to loopback and authenticate by default. Telemetry uses an owner-only database in the common Agenturm state directory; explicit database paths remain supported. Local tokens are owner-only regular files and are published atomically. See [receiver setup and explicit migration](receiver.md).
+Agenturm is designed for local inspection. The Rust `serve-traces` receiver accepts loopback listen addresses only. Telemetry uses an owner-only database in the common Agenturm state directory; explicit database paths remain supported. Local tokens are owner-only regular files; `serve-traces` reads a token from `--token-file` when supplied and does not create token files. See [receiver setup](receiver.md).
 
 ## Native session discovery
 
 On loopback receivers, the local monitor reads recent Codex, Claude Code, Pi, and Kiro session files and OpenCode's local SQLite database. It tails session files and opens the OpenCode database read-only. Initial file reads are bounded to recent files and a limited portion of each file; OpenCode discovery is bounded to 50 recent sessions, 30 assistant messages per session, 200 tool parts per message, and 100 todo items per session. Captured activity can include messages, task checklist text, shell commands, file paths and diffs, browser activity, tool inputs/results, and MCP arguments/results. OpenCode reasoning parts are excluded. Metadata-only mode keeps checklist counts and status but drops their text.
 
-The local MCP inventory parses known Codex, Claude Code, Cursor, Gemini CLI, OpenCode, and VS Code configuration files. It supports OpenCode's `opencode.json` and `opencode.jsonc` MCP layouts, including the current nested `mcp.servers` format. For running same-user Gemini CLI, Cursor, and OpenCode processes, it checks the process working directory for the corresponding project config; that directory is used only for the lookup and is not returned. It retains and returns only server names, client names, and configuration scope; command, argument, URL, header, and environment values are discarded and never sent to the receiver API. It does not launch or contact configured servers. Discovery is bounded to known config locations and files up to 1 MiB.
+The local MCP inventory reads Codex `$CODEX_HOME/config.toml` and Claude `.claude.json` user-scope configuration by default. Other clients (Cursor, Gemini CLI, GitHub Copilot CLI, OpenCode, and VS Code) and other scopes are read only when the operator supplies an explicit `AGENTURM_MCP_CONFIG` manifest, which supports those clients and user, project, or system scopes. It does not inspect process working directories or contact running agents. It retains and returns only server names, client names, and configuration scope; command, argument, URL, header, and environment values are discarded and never sent to the receiver API. It does not launch or contact configured servers. Discovery is bounded: the manifest is at most 64 KiB with at most 16 sources, configuration files are at most 256 KiB, and the inventory keeps at most 256 names, with symlink and ownership checks on each file.
 
-On Linux, session health checks same-user known agent processes for an exact open
-session-file match. Only matching PIDs, process start identity, and CPU/I/O counters
-(including bounded child-process observations) are used for activity hints. This
-does not retain process arguments or inspect environments/session-file contents for matching. A bounded Codex command-mode probe retains only whether the process is a shared app-server/daemon. Shared processes never establish per-session progress or liveness, even if only one session is observed; matches are not inferred from a shared project directory. Process observations are
-in-memory health metadata, not additional stored telemetry.
+On Linux and macOS, host sampling records same-user host and process metadata as
+stored `HostSample` observations for a `host.<label>` source. A sample includes
+boot identity, hostname, platform, CPU, load and memory counters, and bounded rows
+for recognized same-user agent processes: PID, parent PID, start identity,
+runtime, state, resident memory, CPU ticks, and the basename of the process
+working directory for recognized agent runtimes. Process arguments and
+environments are not read, working-directory paths are discarded after taking
+the bounded basename, and processes belonging to other users are skipped. Host
+samples are retained evidence, not in-memory-only metadata. Host capture is
+enabled explicitly by `agenturm host record` or by managed collection
+configuration.
 
 Hierarchy capture stores only opaque canonical identities, native session/worker IDs, relationship kind/state, and bounded provenance (adapter and record reference). It does not store spawn arguments, environments, sidecar descriptions, or extra transcript content. Metadata-only mode retains structural relationships when a session header or sidecar supplies them; it still omits task text, prompts, arguments, and outputs. Hidden approval-review relationships are filtered out of visible cockpit rows, counts, and exports.
 
-Recognizable credentials and selected sensitive structured fields are redacted before storage on a best-effort basis. Private reasoning text, opaque encrypted reasoning, binary payloads, process environments, and credential files are excluded. Upstream schemas and truncation can leave gaps. Treat the local database as sensitive because normal agent activity may itself contain private project information.
+Credential-shaped private text previews are withheld rather than redacted: a preview containing possible credential material is rejected, and content admission rejects or omits such host or plugin content instead of storing it. Private reasoning text, opaque encrypted reasoning, binary payloads, process environments, and credential files are excluded. Local prompt history is not heuristically filtered for secrets; the reader bounds size and sanitizes terminal controls only. Upstream schemas and truncation can leave gaps. Treat the local database as sensitive because normal agent activity may itself contain private project information.
 
-Native activity content can be limited for new ingestion with:
-
-```bash
-agenturm serve --metadata-only
-```
-
-This does not erase content already stored. To stop native session discovery, use `--no-local-agents`.
+The Rust CLI has no metadata-only switch for native session discovery and no flag to disable local session discovery. To limit new collection, configure explicit sources; changing collection settings does not erase content already stored. Private payload and log capture are separately opt-in: `serve-traces` requires both `--payload-scope` and an owner-only `--token-file` to capture payloads or log text, and native attention requires a token.
 
 ## Native prompt history
 
-On Linux, opening Prompts reads user text from the existing native source when
-requested. It does not create an additional transcript copy or send prompt text
-off the machine. Prompt text may contain private project data or secrets; the
-reader enforces size limits and sanitizes terminal controls, but does not guess
-which text is sensitive.
+On Linux and macOS, opening Prompts reads user text from the existing native
+source when requested. It does not create an additional transcript copy or send
+prompt text off the machine. Prompt text may contain private project data or
+secrets; the reader enforces size limits and sanitizes terminal controls, but
+does not guess which text is sensitive. Native prompt reading is available on
+Linux and macOS.
 
 Prompt reading does not depend on content grants, including grants explicitly
 revoked earlier. `agenturm content revoke --db <history.sqlite> --source-id
@@ -40,7 +41,7 @@ revoked earlier. `agenturm content revoke --db <history.sqlite> --source-id
 tool payloads, but does not disable local prompt reading or erase native logs or
 stored history.
 
-The Agents roster is metadata-only by default. On Linux, an operator can opt in
+The Agents roster is metadata-only by default. On Linux and macOS, an operator can opt in
 to first-request labels for native sessions that record no explicit name by
 setting `AGENTURM_INFER_TASK_NAMES=1` before launching the cockpit. The first
 user request then supplies one bounded line (at most 80 characters) as the task
@@ -57,9 +58,10 @@ acknowledgement step. See the [full prompt access boundary](default-prompt-histo
 
 ## Local UI preferences and exports
 
-The cockpit saves only theme, active view, and non-sensitive filter flags in its
-local UI preferences. It does not save searches, session scope, credentials, or
-selected evidence there. Set `AGENTURM_UI_PREFERENCES=0` to disable persistence.
+The cockpit's local `ui.json` preferences file stores only the selected theme.
+Set `AGENTURM_UI_PREFERENCES=0` to disable persistence, including the separate
+review-visibility toggle. It does not save searches, session scope, active view,
+filter flags, credentials, or selected evidence.
 
 Pressing `x` opens an export privacy preview; no file is created until explicit
 confirmation. Exports can contain private recorded content and are not an
@@ -69,7 +71,7 @@ overwritten. You control whether and where they are shared.
 
 ## Network and retention
 
-The receiver binds to `127.0.0.1` by default. Do not expose it to a network without authentication and a protected TLS/reverse-proxy path. Managed collection retains evidence indefinitely and reads native sources without modifying them. Host/Origin validation applies even with explicit `--no-auth`. The local token is not a sandbox against other processes running as the same OS user. See [receiver setup](receiver.md).
+`serve-traces` accepts only loopback listen addresses. Each request must carry a Host header matching the bound address or `localhost:<port>`, and browser Origin headers are rejected. Bearer authentication is required only when a token file is supplied; without a token, generic OTLP is accepted without authentication, so keep the listener loopback-only. Private payload/log capture and native attention require a token. Managed collection retains evidence indefinitely and reads native sources without modifying them. The local token is not a sandbox against other processes running as the same OS user. See [receiver setup](receiver.md).
 
 Retention performs logical deletion, not guaranteed secure erasure. Deleted
 content may remain in SQLite free pages, journals, filesystem snapshots, or

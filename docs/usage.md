@@ -46,7 +46,7 @@ The log uses retained evidence only. Where metadata did not capture a path, comm
 
 ## Prompt history
 
-On Linux, press **P** from the agent list or choose **Prompts** in the inspector.
+Press **P** from the agent list or choose **Prompts** in the inspector.
 The latest request opens automatically; use **[** and **]** to move through the
 prompts. Local prompt text opens without an enable step, including after a prior
 content revocation. The reader stays open until closed or another prompt is
@@ -61,7 +61,7 @@ If you previously used `sources.json` there to select live sources, copy it to
 `AGENTURM_CONTENT_CONFIG`.
 
 See [local prompt history and privacy boundaries](default-prompt-history.html).
-Native prompt reading remains unavailable on macOS.
+Native prompt reading is available on Linux and macOS.
 
 ## Collect OpenTelemetry from a process
 

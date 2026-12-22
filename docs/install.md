@@ -39,9 +39,9 @@ Keep your coding agents open and run `agenturm` in another terminal. It
 discovers supported local Codex, Claude Code, OpenCode, Pi, and Kiro records.
 See the [usage guide](usage.md) or [privacy notes](privacy.md).
 
-## Prompt history on Linux
+## Prompt history
 
-Open an agent and choose Prompts (or press P from the agent list). The latest request opens automatically; use [ and ] to browse. Local prompt reading has no enable step, display timeout or acknowledgement, even if content access was revoked earlier. Tool payload permissions remain separate. See [local prompt history and privacy boundaries](default-prompt-history.html).
+On Linux and macOS, open an agent and choose Prompts (or press P from the agent list). The latest request opens automatically; use [ and ] to browse. Local prompt reading has no enable step, display timeout or acknowledgement, even if content access was revoked earlier. Tool payload permissions remain separate. See [local prompt history and privacy boundaries](default-prompt-history.html).
 
 ## Upgrading to 0.3.30
 
