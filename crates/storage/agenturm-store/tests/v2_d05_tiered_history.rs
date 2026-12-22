@@ -1114,6 +1114,20 @@ fn v2_d05_v5_indexed_stream_preserves_order_and_reports_bounded_work() {
         evidence_locator::validate_schema(&connection).is_err(),
         "the exact V4 validator must reject V5's composed index contract"
     );
+    let transaction = connection
+        .unchecked_transaction()
+        .expect("begin one synthetic V5 snapshot for the V4 reader guard");
+    let resolved = ResolvedCompactSnapshot {
+        snapshot_id: ReadSnapshot::new(SNAPSHOT, None),
+        history_watermark: i64::try_from(SNAPSHOT).expect("small snapshot"),
+    };
+    let error = query_in(&transaction, &query, resolved, |_| true)
+        .expect_err("the unbudgeted V4 reader must reject a V5 schema");
+    assert!(matches!(
+        error,
+        tiered_history::TieredHistoryError::Invalid(_)
+    ));
+    transaction.commit().expect("finish V5 reader guard read");
     let v5 = page_v5(&connection, &query, |_| true);
     assert_eq!(ids(&v4), ids(&v5));
     assert!(

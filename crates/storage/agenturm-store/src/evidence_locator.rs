@@ -306,9 +306,10 @@ pub(crate) fn validate_schema(
 }
 
 /// Validates the exact V4 locator objects or the exact V5 combined locator
-/// contract. Shared admission, archive and integrity helpers use this dispatch
-/// so both established formats remain operational without weakening either
-/// strict schema validator.
+/// contract. Shared admission, archive and shared archive-slot verification
+/// helpers use this dispatch so both established formats remain operational
+/// without weakening either strict schema validator. Format-specific integrity
+/// entrypoints remain strict.
 fn validate_schema_v4_or_v5(connection: &rusqlite::Connection) -> Result<(), EvidenceLocatorError> {
     match validate_schema_v5(connection) {
         Ok(()) => Ok(()),

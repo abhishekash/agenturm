@@ -36,9 +36,17 @@ per-event index or production wiring was added. Validation on candidate
 passed / 4 pre-existing ignored (plus its remaining test binaries all passed);
 `agenturm-sqlite-metrics` 4 passed; Python gate tests 15 passed; `cargo fmt --all
 -- --check` passed; strict Clippy for `agenturm-store` and
-`agenturm-sqlite-metrics` passed; `git diff --check` passed. These test results
-do not change the gate status below: candidate-bound archive, pager hard-bound
-and grant-authority evidence remain BLOCKED.
+`agenturm-sqlite-metrics` passed; `git diff --check` passed.
+
+Independent review required a follow-up fix (`c4db4cca`) so the combined V5
+locator schema is accepted by shared admission, archive and archive-slot
+verification helpers while the strict V4 and V5 validators stay strict. That
+commit adds the V5 admission/archive/exact-read/integrity round trip and
+archived-frame corruption test (4 `d08g_tests` passed; full `agenturm-store`
+suite passed), plus a guard keeping the unbudgeted V4 reader from accepting a
+V5 schema. Independent re-review approved the fix. These test results do not
+change the gate status below: candidate-bound archive, pager hard-bound and
+grant-authority evidence remain BLOCKED.
 
 ## Method
 

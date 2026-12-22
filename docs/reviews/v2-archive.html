@@ -300,8 +300,15 @@
     passed; <code>agenturm-store</code> full suite 438 passed / 4 pre-existing
     ignored (other test binaries passed); <code>agenturm-sqlite-metrics</code>
     4 passed; Python gate tests 15 passed; formatting, focused strict Clippy
-    and <code>git diff --check</code> passed. The gate remains BLOCKED for
-    candidate-bound archive, pager hard-bound and grant-authority evidence.</p>
+    and <code>git diff --check</code> passed.</p>
+  <p>Independent review required a follow-up fix (<code>c4db4cca</code>) so the
+    combined V5 locator schema is accepted by shared admission, archive and
+    archive-slot verification helpers while strict V4 and V5 validators stay
+    strict. That commit adds the V5 admission/archive/exact-read/integrity
+    round trip and archived-frame corruption test, plus a guard keeping the
+    unbudgeted V4 reader from accepting a V5 schema. Independent re-review
+    approved the fix. The gate remains BLOCKED for candidate-bound archive,
+    pager hard-bound and grant-authority evidence.</p>
 
   <h2>Validation</h2>
   <pre>python3 -m unittest discover -s scripts -p "test_v2_d08_*.py" -v

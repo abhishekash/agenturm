@@ -257,6 +257,11 @@ pub(crate) fn query_in<F>(
 where
     F: Fn(&Observation) -> bool,
 {
+    if evidence_locator::validate_schema_v5(transaction).is_ok() {
+        return Err(TieredHistoryError::Invalid(
+            "format v5 requires the budgeted V5 tiered-history reader",
+        ));
+    }
     validate_query(query, snapshot)?;
     if query.authorized_owners.is_empty() {
         return Ok(empty_result(snapshot.snapshot_id));
