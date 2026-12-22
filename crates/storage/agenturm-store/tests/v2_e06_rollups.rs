@@ -16,7 +16,7 @@ use host_rollup::{
     apply_host_rollup_in, expire_host_rollup_details_in, install_host_rollup_schema,
     query_host_rollups_in,
 };
-use rollup_bucket::{CoverageReason, TimeBucket, TimeBucketSeries};
+use rollup_bucket::{BucketZoneIdentity, CoverageReason, TimeBucket, TimeBucketSeries};
 use rusqlite::Connection;
 use usage_rollup::{
     UsageAttribution, UsageBucketAvailability, UsageEvidence, UsageRecord, UsageRollupQuery,
@@ -92,11 +92,50 @@ fn host_record(event: &str, revision: u32, at: u64, load: Option<u64>) -> HostSa
 }
 
 fn usage_query(scope: UsageScope, buckets: Vec<TimeBucket>) -> UsageRollupQuery {
-    UsageRollupQuery::new(scope, buckets[0].timezone_id.clone(), buckets).unwrap()
+    UsageRollupQuery::new(scope, buckets[0].timezone_id().to_owned(), buckets).unwrap()
 }
 
 fn host_query(buckets: Vec<TimeBucket>) -> HostRollupQuery {
-    HostRollupQuery::new("host.fixture", buckets[0].timezone_id.clone(), buckets).unwrap()
+    HostRollupQuery::new("host.fixture", buckets[0].timezone_id().to_owned(), buckets).unwrap()
+}
+
+#[test]
+fn v2_e06_bucket_identity_requires_explicit_zone_and_validated_utc_bounds() {
+    assert!(BucketZoneIdentity::new("").is_err());
+    assert!(BucketZoneIdentity::new("America//New_York").is_err());
+    assert!(BucketZoneIdentity::new("/America/New_York").is_err());
+    assert!(TimeBucket::new("UTC", "2030-01-01", 10, 10).is_err());
+    assert!(TimeBucket::new("UTC", "2030-01-01", 11, 10).is_err());
+    assert!(TimeBucket::new("UTC", "2030-01-01", 0, i64::MAX as u64 + 1).is_err());
+
+    let original = bucket("America/New_York", "2030-01-01", 10, 20);
+    let encoded = serde_json::to_value(&original).unwrap();
+    assert_eq!(encoded["timezone_id"], "America/New_York");
+    // Keep the existing flat serialized format so stored rollup states remain
+    // readable while the in-memory bucket uses validated bounds.
+    assert_eq!(encoded["start_unix_ns"], 10);
+    assert_eq!(encoded["end_unix_ns"], 20);
+    let decoded: TimeBucket = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, original);
+    let invalid_bounds: TimeBucket = serde_json::from_value(serde_json::json!({
+        "timezone_id": "UTC",
+        "local_label": "2030-01-01",
+        "start_unix_ns": 20,
+        "end_unix_ns": 10,
+    }))
+    .unwrap();
+    assert!(invalid_bounds.validate().is_err());
+
+    assert!(
+        TimeBucketSeries::new(
+            "America/New_York",
+            vec![
+                bucket("America/New_York", "first", 10, 20),
+                bucket("UTC", "second", 20, 30),
+            ],
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -121,7 +160,7 @@ fn v2_e06_boundary_midnight_and_dst_assign_each_record_once() {
         (DAY_NS + 23 * HOUR_NS, "2024-03-11"),
     ] {
         assert_eq!(
-            calendar.bucket_for(timestamp).unwrap().local_label,
+            calendar.bucket_for(timestamp).unwrap().local_label(),
             expected,
             "half-open boundary at {timestamp}"
         );
@@ -162,19 +201,19 @@ fn v2_e06_boundary_midnight_and_dst_assign_each_record_once() {
     assert_eq!(
         fall.bucket_for(repeated_start + HOUR_NS - 1)
             .unwrap()
-            .start_unix_ns,
+            .start_unix_ns(),
         repeated_start
     );
     assert_eq!(
         fall.bucket_for(repeated_start + HOUR_NS)
             .unwrap()
-            .start_unix_ns,
+            .start_unix_ns(),
         repeated_start + HOUR_NS
     );
     assert_eq!(
         fall.bucket_for(repeated_start + 2 * HOUR_NS)
             .unwrap()
-            .local_label,
+            .local_label(),
         "2024-11-03T02"
     );
 
@@ -191,7 +230,7 @@ fn v2_e06_boundary_midnight_and_dst_assign_each_record_once() {
                 record: host_record(
                     &format!("fold-{index}"),
                     0,
-                    window.start_unix_ns,
+                    window.start_unix_ns(),
                     Some(index as u64),
                 ),
             },
@@ -213,7 +252,7 @@ fn v2_e06_boundary_midnight_and_dst_assign_each_record_once() {
             .as_ref()
             .unwrap()
             .bucket
-            .start_unix_ns,
+            .start_unix_ns(),
         repeated_start
     );
     assert_eq!(
@@ -222,7 +261,7 @@ fn v2_e06_boundary_midnight_and_dst_assign_each_record_once() {
             .as_ref()
             .unwrap()
             .bucket
-            .start_unix_ns,
+            .start_unix_ns(),
         repeated_start + HOUR_NS
     );
     tx.commit().unwrap();
@@ -247,10 +286,10 @@ fn v2_e06_boundary_midnight_and_dst_assign_each_record_once() {
 }
 
 #[test]
-fn v2_e06_dedup_linked_spans_and_preserve_reported_costs() {
+fn v2_e06_ambiguous_linked_usage_keeps_contributions_and_preserves_costs() {
     let connection = setup();
     let window = bucket("UTC", "2030-01-02", DAY_NS, 2 * DAY_NS);
-    let scope = UsageScope::new("harness.fixture", Some("session-a".into())).unwrap();
+    let scope = UsageScope::new("harness.fixture", None).unwrap();
     let first_native = native(
         "harness.fixture",
         "native-a",
@@ -272,11 +311,18 @@ fn v2_e06_dedup_linked_spans_and_preserve_reported_costs() {
             "session-a",
             Some(20),
         ),
+        native(
+            "harness.fixture",
+            "native-unrelated-session",
+            DAY_NS + 3,
+            "session-b",
+            Some(7),
+        ),
         usage_record(
             "otlp.fixture",
             "span-a",
             0,
-            DAY_NS + 3,
+            DAY_NS + 4,
             Some("collector-session"),
             UsageEvidence::Span {
                 values: UsageValues::new([Some(50), Some(5), None, None, None, None]),
@@ -287,7 +333,7 @@ fn v2_e06_dedup_linked_spans_and_preserve_reported_costs() {
             "otlp.fixture",
             "reported-cost-a",
             0,
-            DAY_NS + 4,
+            DAY_NS + 5,
             Some("collector-session"),
             UsageEvidence::ReportedCost {
                 currency: "USD".into(),
@@ -299,7 +345,7 @@ fn v2_e06_dedup_linked_spans_and_preserve_reported_costs() {
             "otlp.fixture",
             "reported-cost-b",
             0,
-            DAY_NS + 5,
+            DAY_NS + 6,
             Some("collector-session"),
             UsageEvidence::ReportedCost {
                 currency: "USD".into(),
@@ -354,14 +400,25 @@ fn v2_e06_dedup_linked_spans_and_preserve_reported_costs() {
     )
     .unwrap();
     let totals = page.buckets[0].totals.as_ref().unwrap();
-    assert_eq!(totals.native.reports, 2);
-    assert_eq!(totals.native.sums[0], Some(30));
+    assert_eq!(
+        page.buckets[0].availability,
+        UsageBucketAvailability::Partial
+    );
+    assert_eq!(totals.native.reports, 3);
+    assert_eq!(totals.native.sums[0], Some(37));
     assert_eq!(totals.span.reports, 1);
     assert_eq!(totals.span.sums[0], Some(50));
-    assert_eq!(totals.combined.reports, 1);
-    assert_eq!(totals.combined.sums[0], Some(50));
+    assert_eq!(totals.combined.reports, 4);
+    assert_eq!(totals.combined.sums[0], Some(87));
     assert_eq!(totals.combined.sums[1], Some(5));
-    assert_eq!(totals.excluded_native_reports, 2);
+    assert_eq!(totals.possibly_overlapping_native_reports, 2);
+    assert!(
+        totals
+            .coverage
+            .partial_reasons
+            .contains(&CoverageReason::AmbiguousUsageOverlap)
+    );
+    assert!(!totals.coverage.complete);
     assert_eq!(totals.costs.len(), 1);
     assert_eq!(totals.costs[0].currency, "USD");
     assert_eq!(totals.costs[0].nanounits, "123");
