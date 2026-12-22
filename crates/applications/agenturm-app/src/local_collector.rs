@@ -4,8 +4,12 @@ use super::{
     CollectionReport, ConfiguredCollector, WatchReport, trace_receiver::CollectorExport,
     trace_receiver::CollectorReceiver,
 };
-use agenturm_kernel::ExtensionId;
+use agenturm_kernel::{ExtensionId, ObservationQuery};
 use agenturm_runtime::{ProcessConfig, ProcessSource};
+use agenturm_store::request_index_page::{RequestCursor, RequestQuery};
+use agenturm_store::{RetentionMaintenanceState, RetentionMaintenanceStep, Store, WorkspaceLedger};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -18,6 +22,330 @@ const LOOP_WAIT_CAP: Duration = Duration::from_millis(25);
 const WALL_RESUME_THRESHOLD: Duration = Duration::from_secs(1);
 const RECOVERY_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const RECOVERY_RETRY_MAX: Duration = Duration::from_secs(30);
+const PENDING_PROTECTION_PAGE_LIMIT: usize = 128;
+const PENDING_PROTECTION_MAX_PAGES: usize = 8;
+const MAX_EVIDENCE_PINS: i64 = 4096;
+
+pub(super) const BOUNDED_MAINTENANCE_OPT_IN_ENV: &str = "AGENTURM_BOUNDED_RETENTION_MAINTENANCE";
+
+#[derive(Debug)]
+pub(super) enum BoundedMaintenanceOutcome {
+    Idle,
+    Protected,
+    Advanced(RetentionMaintenanceStep),
+}
+
+enum ProtectionGate {
+    Clear,
+    Protected,
+    Unresolved(String),
+}
+
+pub(super) fn advance_collector_bounded_maintenance(
+    store: &mut Store,
+    database: &Path,
+) -> Result<(), String> {
+    if std::env::var_os(BOUNDED_MAINTENANCE_OPT_IN_ENV).as_deref()
+        != Some(std::ffi::OsStr::new("1"))
+    {
+        return Ok(());
+    }
+    advance_bounded_retention_maintenance(store, database).map(|_| ())
+}
+
+/// Advances at most one bounded maintenance batch after verifying that saved
+/// tasks, pending requests, and pinned evidence are clear. Protected evidence
+/// is preserved; unresolved protection fails closed.
+pub(super) fn advance_bounded_retention_maintenance(
+    store: &mut Store,
+    database: &Path,
+) -> Result<BoundedMaintenanceOutcome, String> {
+    let automatic = store
+        .automatic_retention_status()
+        .map_err(|error| format!("Automatic retention status could not be read: {error}"))?;
+    let active_job = store
+        .retention_maintenance_status()
+        .map_err(|error| format!("Retention maintenance status could not be read: {error}"))?
+        .is_some_and(|status| status.state == RetentionMaintenanceState::Active);
+    if automatic
+        .policy
+        .and_then(|policy| policy.max_age_ns)
+        .is_none()
+        && !active_job
+    {
+        return Ok(BoundedMaintenanceOutcome::Idle);
+    }
+    match protection_gate(store, database) {
+        ProtectionGate::Protected => return Ok(BoundedMaintenanceOutcome::Protected),
+        ProtectionGate::Unresolved(reason) => {
+            return Err(format!(
+                "Bounded retention maintenance stopped: protection state is unresolved: {reason}"
+            ));
+        }
+        ProtectionGate::Clear => {}
+    }
+    let step = store
+        .advance_current_retention_maintenance()
+        .map_err(|error| format!("Bounded retention maintenance step failed: {error}"))?;
+    if step.processed_batch {
+        Ok(BoundedMaintenanceOutcome::Advanced(step))
+    } else {
+        Ok(BoundedMaintenanceOutcome::Idle)
+    }
+}
+
+fn protection_gate(store: &Store, database: &Path) -> ProtectionGate {
+    match saved_task_protection(database) {
+        ProtectionGate::Clear => {}
+        other => return other,
+    }
+    match pending_request_protection(store) {
+        ProtectionGate::Clear => {}
+        other => return other,
+    }
+    pinned_evidence_protection(store, database)
+}
+
+fn saved_task_protection(database: &Path) -> ProtectionGate {
+    let ledger = match WorkspaceLedger::open(database) {
+        Ok(ledger) => ledger,
+        Err(error) => {
+            return ProtectionGate::Unresolved(format!(
+                "saved-task ledger could not be opened: {error}"
+            ));
+        }
+    };
+    match ledger.list_tasks_including_archived(1, None, true) {
+        Ok(page) if page.items.is_empty() => ProtectionGate::Clear,
+        Ok(_) => ProtectionGate::Protected,
+        Err(error) => {
+            ProtectionGate::Unresolved(format!("saved-task ledger could not be verified: {error}"))
+        }
+    }
+}
+
+fn pending_request_protection(store: &Store) -> ProtectionGate {
+    let snapshot = match store.query_observations(&ObservationQuery::latest(1)) {
+        Ok(page) => page.snapshot_id,
+        Err(error) => {
+            return ProtectionGate::Unresolved(format!(
+                "pending-request snapshot is unavailable: {error}"
+            ));
+        }
+    };
+    let mut after = None::<RequestCursor>;
+    for _ in 0..PENDING_PROTECTION_MAX_PAGES {
+        let request = RequestQuery {
+            source_id: None,
+            session_id: None,
+            snapshot_id: Some(snapshot),
+            after: after.clone(),
+            limit: PENDING_PROTECTION_PAGE_LIMIT,
+        };
+        let page = match store.query_pending_requests(&request, None) {
+            Ok(Some(page)) => page,
+            Ok(None) => {
+                return ProtectionGate::Unresolved(
+                    "pending-request index is not ready for this snapshot".into(),
+                );
+            }
+            Err(error) => {
+                return ProtectionGate::Unresolved(format!(
+                    "pending-request protection could not be read: {error}"
+                ));
+            }
+        };
+        if page.snapshot_id != snapshot {
+            return ProtectionGate::Unresolved(
+                "pending-request snapshot changed during verification".into(),
+            );
+        }
+        if !page.pending.is_empty() {
+            return ProtectionGate::Protected;
+        }
+        if page.partial {
+            return ProtectionGate::Unresolved("pending-request protection is partial".into());
+        }
+        match page.next {
+            Some(next) => {
+                if after.as_ref() == Some(&next) {
+                    return ProtectionGate::Unresolved(
+                        "pending-request pagination did not advance".into(),
+                    );
+                }
+                after = Some(next);
+            }
+            None => return ProtectionGate::Clear,
+        }
+    }
+    ProtectionGate::Unresolved("pending-request protection exceeded its page budget".into())
+}
+
+fn pinned_evidence_protection(store: &Store, database: &Path) -> ProtectionGate {
+    let canonical = match fs::canonicalize(database) {
+        Ok(path) => path,
+        Err(error) => {
+            return ProtectionGate::Unresolved(format!(
+                "history path could not be resolved for pinned-evidence verification: {error}"
+            ));
+        }
+    };
+    let mut sidecar = canonical.into_os_string();
+    sidecar.push(".workspace.sqlite");
+    let sidecar = PathBuf::from(sidecar);
+    let metadata = match fs::symlink_metadata(&sidecar) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ProtectionGate::Clear;
+        }
+        Err(error) => {
+            return ProtectionGate::Unresolved(format!(
+                "pinned-evidence sidecar metadata is unavailable: {error}"
+            ));
+        }
+    };
+    if !metadata.file_type().is_file() {
+        return ProtectionGate::Unresolved("pinned-evidence sidecar is not a regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
+            return ProtectionGate::Unresolved(
+                "pinned-evidence sidecar does not have a private file mode".into(),
+            );
+        }
+    }
+    let connection = match rusqlite::Connection::open_with_flags(
+        &sidecar,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    ) {
+        Ok(connection) => connection,
+        Err(error) => {
+            return ProtectionGate::Unresolved(format!(
+                "pinned-evidence sidecar could not be opened: {error}"
+            ));
+        }
+    };
+    let _ = connection.busy_timeout(Duration::from_millis(500));
+    let tables = match protection_table_names(&connection) {
+        Ok(tables) => tables,
+        Err(error) => {
+            return ProtectionGate::Unresolved(format!(
+                "pinned-evidence sidecar could not be read: {error}"
+            ));
+        }
+    };
+    if tables.is_empty() {
+        return ProtectionGate::Clear;
+    }
+    let mut expected_tables = vec![
+        "agenturm_e07_evidence_pins".to_owned(),
+        "agenturm_e07_protection_meta".to_owned(),
+    ];
+    expected_tables.sort();
+    let index_count: Result<i64, rusqlite::Error> = connection.query_row(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+        ["agenturm_e07_evidence_pins_by_scope"],
+        |row| row.get(0),
+    );
+    let tables_recognized = tables == expected_tables && matches!(index_count, Ok(1));
+    if !tables_recognized {
+        return ProtectionGate::Unresolved(
+            "evidence protection tables are missing or unrecognized".into(),
+        );
+    }
+    let expected_identity = match store.history_identity() {
+        Ok(identity) => identity,
+        Err(error) => {
+            return ProtectionGate::Unresolved(format!(
+                "history identity is unavailable for pinned-evidence verification: {error}"
+            ));
+        }
+    };
+    let meta: Result<Option<(String, i64)>, rusqlite::Error> = connection
+        .query_row(
+            "SELECT history_identity, schema_version
+             FROM agenturm_e07_protection_meta WHERE singleton = 1",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .map(Some)
+        .or_else(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        });
+    let (history_identity, schema_version) = match meta {
+        Ok(Some(meta)) => meta,
+        Ok(None) => {
+            return ProtectionGate::Unresolved("evidence protection metadata is missing".into());
+        }
+        Err(error) => {
+            return ProtectionGate::Unresolved(format!(
+                "evidence protection metadata could not be read: {error}"
+            ));
+        }
+    };
+    if schema_version != 1
+        || !valid_history_identity(&history_identity)
+        || history_identity != expected_identity
+    {
+        return ProtectionGate::Unresolved(
+            "evidence protection metadata does not match this archive".into(),
+        );
+    }
+    let foreign_pins: Result<i64, rusqlite::Error> = connection.query_row(
+        "SELECT COUNT(*) FROM agenturm_e07_evidence_pins WHERE history_identity <> ?1",
+        [&history_identity],
+        |row| row.get(0),
+    );
+    match foreign_pins {
+        Ok(0) => {}
+        Ok(_) => {
+            return ProtectionGate::Unresolved(
+                "evidence protection ledger contains foreign pins".into(),
+            );
+        }
+        Err(error) => {
+            return ProtectionGate::Unresolved(format!(
+                "evidence protection ledger could not be verified: {error}"
+            ));
+        }
+    }
+    let pins: Result<i64, rusqlite::Error> = connection.query_row(
+        "SELECT COUNT(*) FROM agenturm_e07_evidence_pins WHERE history_identity = ?1",
+        [&history_identity],
+        |row| row.get(0),
+    );
+    match pins {
+        Ok(0) => ProtectionGate::Clear,
+        Ok(count) if count <= MAX_EVIDENCE_PINS => ProtectionGate::Protected,
+        Ok(_) => ProtectionGate::Unresolved("evidence protection pin limit exceeded".into()),
+        Err(error) => ProtectionGate::Unresolved(format!(
+            "evidence protection pins could not be verified: {error}"
+        )),
+    }
+}
+
+fn protection_table_names(
+    connection: &rusqlite::Connection,
+) -> Result<Vec<String>, rusqlite::Error> {
+    let mut statement = connection.prepare(
+        "SELECT name FROM sqlite_schema
+         WHERE type = 'table' AND name LIKE 'agenturm_e07_%'
+         ORDER BY name",
+    )?;
+    statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+}
+
+fn valid_history_identity(identity: &str) -> bool {
+    identity.len() == 32
+        && identity
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 /// Time source for collector lifecycle decisions. Monotonic time schedules
 /// work and never moves backward; wall time is tracked separately only to spot
@@ -456,8 +784,9 @@ fn launch_pending_sources(
 mod tests {
     use super::*;
     use crate::local_collector_watch::{CollectorWatch, FakeWatchHandle, WatchConfig};
-    use crate::{ConfiguredCollector, load_collection_config};
-    use agenturm_store::Store;
+    use crate::{ConfiguredCollector, ValidatedCollectionConfig, load_collection_config};
+    use agenturm_kernel::{Observation, ObservationIdentity, ObservationKind, ObservationStore};
+    use agenturm_store::{AutomaticRetentionPolicy, Store, WorkspaceAnchor};
     use serde_json::json;
     use sha2::{Digest, Sha256};
     use std::fs;
@@ -1215,5 +1544,483 @@ while True:
         events.send(ManualEvent::Stop).unwrap();
         let watch_report = worker.join().unwrap().unwrap();
         assert_eq!(watch_report.cycles, 2);
+    }
+
+    const B05_DAY_NS: u64 = 86_400 * 1_000_000_000;
+    static B05_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct B05EnvGuard {
+        previous: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl B05EnvGuard {
+        fn set(enabled: bool) -> Self {
+            let lock = B05_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let previous = std::env::var_os(BOUNDED_MAINTENANCE_OPT_IN_ENV);
+            if enabled {
+                unsafe { std::env::set_var(BOUNDED_MAINTENANCE_OPT_IN_ENV, "1") };
+            } else {
+                unsafe { std::env::remove_var(BOUNDED_MAINTENANCE_OPT_IN_ENV) };
+            }
+            Self {
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for B05EnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => unsafe {
+                    std::env::set_var(BOUNDED_MAINTENANCE_OPT_IN_ENV, value);
+                },
+                None => unsafe { std::env::remove_var(BOUNDED_MAINTENANCE_OPT_IN_ENV) },
+            }
+        }
+    }
+
+    fn b05_now_ns() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+    }
+
+    fn b05_empty_config(root: &Path) -> ValidatedCollectionConfig {
+        ValidatedCollectionConfig {
+            provider_display_names: std::collections::BTreeMap::new(),
+            roster_formats: std::collections::BTreeMap::new(),
+            plugin_host: root.join("plugin-host"),
+            sources: Vec::new(),
+            follow: None,
+            native_scope: None,
+            host_capture: None,
+        }
+    }
+
+    fn b05_open_collector(db: &Path, root: &Path, stop: &Arc<AtomicBool>) -> ConfiguredCollector {
+        let store = Store::open_collector(db).unwrap();
+        ConfiguredCollector::with_local_store(
+            b05_empty_config(root),
+            db.to_path_buf(),
+            store,
+            Some(stop),
+        )
+        .unwrap()
+    }
+
+    fn b05_seed_observations(store: &mut Store, count: usize, session: &str, observed_at: u64) {
+        let mut start = 0;
+        let mut chunk = 0;
+        while start < count {
+            let end = (start + 400).min(count);
+            let rows: Vec<Observation> = (start..end)
+                .map(|index| Observation {
+                    harness_id: ExtensionId::parse("harness.fixture").unwrap(),
+                    event_id: format!("{session}-event-{index}"),
+                    revision: 0,
+                    identity: ObservationIdentity::session(session),
+                    observed_at_unix_ns: observed_at + index as u64,
+                    kind: ObservationKind::SessionStarted,
+                })
+                .collect();
+            let expected = store.source_cursor("harness.fixture").unwrap();
+            let next = format!("{session}-cursor-{chunk}");
+            store
+                .commit("harness.fixture", expected.as_deref(), &next, &rows)
+                .unwrap();
+            start = end;
+            chunk += 1;
+        }
+    }
+
+    fn b05_prepare_policy_store(db: &Path, old_count: usize, session: &str, now: u64) -> String {
+        let mut store = Store::open_collector(db).unwrap();
+        let history_identity = store.history_identity().unwrap();
+        b05_seed_observations(&mut store, old_count, session, now - 60 * B05_DAY_NS);
+        store
+            .set_automatic_retention(AutomaticRetentionPolicy {
+                max_age_ns: Some(30 * B05_DAY_NS),
+            })
+            .unwrap();
+        history_identity
+    }
+
+    #[test]
+    fn v2_b05_collector_tick_is_disabled_without_opt_in() {
+        let _env = B05EnvGuard::set(false);
+        let scratch = Scratch::new("b05-disabled");
+        let db = scratch.path().join("history.sqlite");
+        let now = b05_now_ns();
+        b05_prepare_policy_store(&db, 1201, "disabled-session", now);
+        let mut sidecar = db.as_os_str().to_os_string();
+        sidecar.push(".workspace.sqlite");
+        let sidecar = PathBuf::from(sidecar);
+        fs::write(&sidecar, b"not a sqlite workspace sidecar").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut collector = b05_open_collector(&db, scratch.path(), &stop);
+        let report = collector.refresh();
+        assert!(!report.has_failures(), "{}", report.summary);
+        assert_eq!(observation_count(&collector), 1201);
+        assert!(
+            collector
+                .store
+                .retention_maintenance_status()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            collector
+                .store
+                .automatic_retention_status()
+                .unwrap()
+                .cutoff_unix_ns,
+            0
+        );
+    }
+
+    #[test]
+    fn v2_b05_collector_tick_advances_one_bounded_batch_per_opportunity() {
+        let _env = B05EnvGuard::set(true);
+        let scratch = Scratch::new("b05-batch");
+        let db = scratch.path().join("history.sqlite");
+        let now = b05_now_ns();
+        b05_prepare_policy_store(&db, 1201, "batch-session", now);
+        {
+            let mut store = Store::open_collector(&db).unwrap();
+            b05_seed_observations(&mut store, 1, "recent-session", now - 3_600_000_000_000);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut collector = b05_open_collector(&db, scratch.path(), &stop);
+
+        let first = collector.refresh();
+        assert!(!first.has_failures(), "{}", first.summary);
+        assert_eq!(observation_count(&collector), 702);
+        let status = collector
+            .store
+            .retention_maintenance_status()
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, RetentionMaintenanceState::Active);
+        assert_eq!(status.batches_committed, 1);
+        assert_eq!(status.removed_observations, 500);
+        assert!(status.cursor.is_some());
+
+        let second = collector.refresh();
+        assert!(!second.has_failures(), "{}", second.summary);
+        assert_eq!(observation_count(&collector), 202);
+        let status = collector
+            .store
+            .retention_maintenance_status()
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, RetentionMaintenanceState::Active);
+        assert_eq!(status.batches_committed, 2);
+        assert_eq!(status.removed_observations, 1000);
+
+        let third = collector.refresh();
+        assert!(!third.has_failures(), "{}", third.summary);
+        assert_eq!(observation_count(&collector), 1);
+        let status = collector
+            .store
+            .retention_maintenance_status()
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, RetentionMaintenanceState::Completed);
+        assert_eq!(status.batches_committed, 3);
+        assert_eq!(status.removed_observations, 1201);
+        assert!(
+            collector
+                .store
+                .automatic_retention_status()
+                .unwrap()
+                .cutoff_unix_ns
+                > 0
+        );
+        let remaining = collector.store.observations().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].1.event_id, "recent-session-event-0");
+    }
+
+    #[test]
+    fn v2_b05_collector_tick_skips_under_failure_pressure() {
+        let _env = B05EnvGuard::set(true);
+        let scratch = Scratch::new("b05-pressure");
+        let db = scratch.path().join("history.sqlite");
+        let now = b05_now_ns();
+        b05_prepare_policy_store(&db, 1201, "pressure-session", now);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut collector = b05_open_collector(&db, scratch.path(), &stop);
+        let pressure_source = ExtensionId::parse("harness.pressure").unwrap();
+        collector.source_ids.push(pressure_source.clone());
+        collector.startup_failures.insert(
+            pressure_source.clone(),
+            "simulated collector pressure".into(),
+        );
+
+        let pressured = collector.refresh();
+        assert!(pressured.has_failures());
+        assert_eq!(observation_count(&collector), 1201);
+        assert!(
+            collector
+                .store
+                .retention_maintenance_status()
+                .unwrap()
+                .is_none()
+        );
+
+        collector.source_ids.pop();
+        collector.startup_failures.clear();
+        let resumed = collector.refresh();
+        assert!(!resumed.has_failures(), "{}", resumed.summary);
+        assert_eq!(observation_count(&collector), 701);
+        let status = collector
+            .store
+            .retention_maintenance_status()
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, RetentionMaintenanceState::Active);
+        assert_eq!(status.removed_observations, 500);
+    }
+
+    #[test]
+    fn v2_b05_collector_tick_preserves_saved_task_protection() {
+        let _env = B05EnvGuard::set(true);
+        let scratch = Scratch::new("b05-saved");
+        let db = scratch.path().join("history.sqlite");
+        let now = b05_now_ns();
+        b05_prepare_policy_store(&db, 24, "protected-session", now);
+        let ledger = WorkspaceLedger::open(&db).unwrap();
+        ledger
+            .create_task(
+                Some(&WorkspaceAnchor {
+                    harness_id: ExtensionId::parse("harness.fixture").unwrap(),
+                    session_id: "protected-session".into(),
+                    worker_id: None,
+                    turn_id: None,
+                }),
+                "Protected saved task",
+                "Keep this evidence",
+            )
+            .unwrap();
+        drop(ledger);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut collector = b05_open_collector(&db, scratch.path(), &stop);
+        let report = collector.refresh();
+        assert!(!report.has_failures(), "{}", report.summary);
+        assert_eq!(observation_count(&collector), 24);
+        assert!(
+            collector
+                .store
+                .retention_maintenance_status()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn v2_b05_collector_tick_preserves_pending_request_protection() {
+        let _env = B05EnvGuard::set(true);
+        let scratch = Scratch::new("b05-pending");
+        let db = scratch.path().join("history.sqlite");
+        let now = b05_now_ns();
+        b05_prepare_policy_store(&db, 16, "pending-session", now);
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        connection
+            .execute(
+                "INSERT INTO agenturm_request_index
+                 (source_id, session_id, event_id, revision, observed_at_unix_ns,
+                  turn_id, worker_id, kind, reason, request_id, valid_from, valid_until)
+                 VALUES (?1, ?2, ?3, 0, 1, NULL, NULL, 'approval',
+                         'native_approval_request', NULL, 0, NULL)",
+                rusqlite::params!["harness.fixture", "pending-session", "pending-event"],
+            )
+            .unwrap();
+        drop(connection);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut collector = b05_open_collector(&db, scratch.path(), &stop);
+        let report = collector.refresh();
+        assert!(!report.has_failures(), "{}", report.summary);
+        assert_eq!(observation_count(&collector), 16);
+        assert!(
+            collector
+                .store
+                .retention_maintenance_status()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn v2_b05_collector_tick_preserves_pinned_evidence_protection() {
+        let _env = B05EnvGuard::set(true);
+        let scratch = Scratch::new("b05-pin");
+        let db = scratch.path().join("history.sqlite");
+        let now = b05_now_ns();
+        let history_identity = b05_prepare_policy_store(&db, 8, "pin-session", now);
+        let ledger = WorkspaceLedger::open(&db).unwrap();
+        ledger
+            .create_task(None, "Bootstrap sidecar", "Remove after schema creation")
+            .unwrap();
+        drop(ledger);
+        let mut sidecar_path = db.as_os_str().to_os_string();
+        sidecar_path.push(".workspace.sqlite");
+        let sidecar = PathBuf::from(sidecar_path);
+        {
+            let connection = rusqlite::Connection::open(&sidecar).unwrap();
+            connection
+                .execute_batch(
+                    "DELETE FROM agenturm_task_links;
+                     DELETE FROM agenturm_saved_tasks;
+                     CREATE TABLE agenturm_e07_protection_meta (
+                         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                         history_identity TEXT NOT NULL,
+                         schema_version INTEGER NOT NULL
+                     );
+                     CREATE TABLE agenturm_e07_evidence_pins (
+                         pin_id INTEGER PRIMARY KEY,
+                         history_identity TEXT NOT NULL,
+                         source_id TEXT NOT NULL,
+                         session_id TEXT NOT NULL,
+                         worker_key TEXT NOT NULL,
+                         turn_key TEXT NOT NULL,
+                         event_id TEXT NOT NULL,
+                         revision INTEGER NOT NULL,
+                         history_sequence INTEGER NOT NULL,
+                         event_digest BLOB NOT NULL,
+                         created_at_unix_ns INTEGER NOT NULL,
+                         UNIQUE(history_identity, source_id, session_id, worker_key, turn_key, event_id, revision)
+                     );
+                     CREATE INDEX agenturm_e07_evidence_pins_by_scope
+                         ON agenturm_e07_evidence_pins(history_identity, source_id, session_id, worker_key, turn_key);",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO agenturm_e07_protection_meta (singleton, history_identity, schema_version)
+                     VALUES (1, ?1, 1)",
+                    [&history_identity],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO agenturm_e07_evidence_pins
+                     (pin_id, history_identity, source_id, session_id, worker_key, turn_key,
+                      event_id, revision, history_sequence, event_digest, created_at_unix_ns)
+                     VALUES (1, ?1, 'harness.fixture', 'pin-session', '', '',
+                             'pin-session-event-0', 0, 1, ?2, 1)",
+                    rusqlite::params![history_identity, vec![0u8; 32]],
+                )
+                .unwrap();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut collector = b05_open_collector(&db, scratch.path(), &stop);
+        let report = collector.refresh();
+        assert!(!report.has_failures(), "{}", report.summary);
+        assert_eq!(observation_count(&collector), 8);
+        assert!(
+            collector
+                .store
+                .retention_maintenance_status()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn v2_b05_collector_tick_fails_closed_on_unresolved_protection() {
+        let _env = B05EnvGuard::set(true);
+        let scratch = Scratch::new("b05-unresolved");
+        let db = scratch.path().join("history.sqlite");
+        let now = b05_now_ns();
+        b05_prepare_policy_store(&db, 12, "unresolved-session", now);
+        let mut sidecar_path = db.as_os_str().to_os_string();
+        sidecar_path.push(".workspace.sqlite");
+        let sidecar = PathBuf::from(sidecar_path);
+        fs::write(&sidecar, b"not a sqlite workspace sidecar").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut collector = b05_open_collector(&db, scratch.path(), &stop);
+        let report = collector.refresh();
+        assert!(report.has_failures());
+        assert!(
+            report
+                .global_failures
+                .iter()
+                .any(|failure| failure.contains("protection state is unresolved")),
+            "{}",
+            report.summary
+        );
+        assert_eq!(observation_count(&collector), 12);
+        assert!(
+            collector
+                .store
+                .retention_maintenance_status()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            collector
+                .store
+                .automatic_retention_status()
+                .unwrap()
+                .cutoff_unix_ns,
+            0
+        );
+    }
+
+    #[test]
+    fn v2_b05_collector_tick_resumes_bounded_batch_after_restart() {
+        let _env = B05EnvGuard::set(true);
+        let scratch = Scratch::new("b05-restart");
+        let db = scratch.path().join("history.sqlite");
+        let now = b05_now_ns();
+        b05_prepare_policy_store(&db, 1201, "restart-session", now);
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let mut first = b05_open_collector(&db, scratch.path(), &stop);
+            let report = first.refresh();
+            assert!(!report.has_failures(), "{}", report.summary);
+            assert_eq!(observation_count(&first), 701);
+            let status = first.store.retention_maintenance_status().unwrap().unwrap();
+            assert_eq!(status.state, RetentionMaintenanceState::Active);
+            assert_eq!(status.batches_committed, 1);
+            assert!(status.cursor.is_some());
+        }
+        let mut restarted = b05_open_collector(&db, scratch.path(), &stop);
+        let report = restarted.refresh();
+        assert!(!report.has_failures(), "{}", report.summary);
+        assert_eq!(observation_count(&restarted), 201);
+        let status = restarted
+            .store
+            .retention_maintenance_status()
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, RetentionMaintenanceState::Active);
+        assert_eq!(status.batches_committed, 2);
+        let final_report = restarted.refresh();
+        assert!(!final_report.has_failures(), "{}", final_report.summary);
+        assert_eq!(observation_count(&restarted), 0);
+        let status = restarted
+            .store
+            .retention_maintenance_status()
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, RetentionMaintenanceState::Completed);
+        assert_eq!(status.batches_committed, 3);
+        assert_eq!(status.removed_observations, 1201);
     }
 }
