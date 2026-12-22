@@ -174,3 +174,105 @@ fn v2_d14_cost_rejects_omitted_payload_failure_and_skipped_reclamation_fields() 
         "unexpected error: {error}"
     );
 }
+
+#[test]
+fn v2_d14_cost_rejects_missing_work_summary_separation_evidence() {
+    let evidence = d14_synthetic_evidence(true);
+    let mut missing = evidence.clone();
+    missing["workloads"][0]
+        .as_object_mut()
+        .expect("workload object")
+        .remove("work_summary_separation");
+    let error = validate_d14_evidence_structure(&missing)
+        .expect_err("missing work-summary separation must fail closed");
+    assert!(
+        error.contains("work_summary_separation")
+            || error.contains("work-summary memory separation evidence incomplete"),
+        "unexpected error: {error}"
+    );
+
+    let mut overclaim = evidence;
+    overclaim["workloads"][2]["work_summary_separation"]["included_in_historical_size_gate"] =
+        json!(true);
+    let error = validate_d14_evidence_structure(&overclaim)
+        .expect_err("including work summaries in the historical size gate must fail");
+    assert!(
+        error.contains("work-summary memory separation evidence incomplete"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn v2_d14_cost_compaction_query_work_stays_linear_in_owner_rows() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let root = env::temp_dir().join(format!(
+        "agenturm-d14-cost-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    create_private_dir(&root).expect("create cost scratch");
+    let baseline_db = root.join("baseline.sqlite");
+    let archive_db = root.join("archive.sqlite");
+    let profile = WorkloadProfile::Usage(usage_profile("tiny").expect("tiny usage profile"));
+    let mut baseline = Store::open_fresh_with_page_size(&baseline_db, 4096).expect("open V1");
+    let mut archive = CompactStore::create_fresh_v5(&archive_db).expect("open V5");
+    exclude_work_summary_memory(&archive).expect("exclude work summary memory");
+    archive
+        .diagnostic_connection()
+        .execute(
+            "INSERT INTO agenturm_store_meta(key,value) VALUES('read_incarnation','0123456789abcdef0123456789abcdef')",
+            [],
+        )
+        .expect("install read incarnation");
+    admit_fixture(
+        &profile,
+        "tiny",
+        &mut baseline,
+        &mut archive,
+        &baseline_db,
+        &archive_db,
+    )
+    .expect("admit tiny usage fixture");
+    let grants = issue_grants(&profile, "tiny", &mut archive).expect("issue tiny grants");
+    let mut writer = open_writer(&archive_db).expect("open D04 writer");
+    let ticks = Arc::new(AtomicU64::new(0));
+    let callback_ticks = Arc::clone(&ticks);
+    writer.progress_handler(
+        100,
+        Some(move || {
+            callback_ticks.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    );
+    for grant in &grants {
+        for session in &grant.sessions {
+            let authority = grant
+                .authority(&writer, session.clone())
+                .expect("derive tiny grant authority");
+            compact_authority(&mut writer, &authority, "tiny").expect("compact tiny");
+        }
+    }
+    writer.progress_handler(0, None::<fn() -> bool>);
+    let ticks = ticks.load(Ordering::Relaxed);
+    eprintln!("v2_d14_cost_compaction_progress_ticks={ticks}");
+    assert!(
+        ticks > 0,
+        "progress handler must observe D04 compaction SQLite work"
+    );
+    // The O(source_rows x batches) query plan took hundreds of thousands of
+    // progress ticks on this fixture; linear owner-scoped selection stays well
+    // below 50k ticks (~2.1M SQLite VM operations).
+    assert!(
+        ticks < 50_000,
+        "D04 compaction exceeded the linear-work ceiling: {ticks} progress ticks"
+    );
+    drop(writer);
+    drop(archive);
+    drop(baseline);
+    let _ = fs::remove_dir_all(&root);
+}

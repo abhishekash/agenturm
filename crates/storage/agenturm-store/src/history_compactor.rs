@@ -896,7 +896,83 @@ fn select_headers(
     cold_before_unix_ns: i64,
     watermark: i64,
 ) -> Result<Vec<CandidateHeader>, HistoryCompactionError> {
-    let mut statement = connection.prepare(
+    // The active-lifecycle guard only depends on the requested exact owner, not
+    // on any candidate row. Evaluate it once using the sparse lifecycle index
+    // instead of rescanning every source observation for each candidate.
+    let active_owner_exists: bool = if session_key.is_some() {
+        connection.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM agenturm_observations AS active
+                   INDEXED BY agenturm_session_facts_by_kind
+                 WHERE active.source_key=?1 AND active.session_key=?2
+                   AND active.kind_code IN (9, 19) AND active.kind_code=9
+                   AND active.state_code IN (1, 5)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agenturm_v4_observation_locators AS active_newer
+                       WHERE active_newer.source_key=active.source_key
+                         AND active_newer.event_id=active.event_id COLLATE BINARY
+                         AND active_newer.revision > active.revision
+                   )
+             )",
+            params![source_key, session_key],
+            |row| row.get(0),
+        )?
+    } else {
+        connection.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM agenturm_observations AS active
+                   INDEXED BY agenturm_observations_by_source_time
+                 WHERE active.source_key=?1 AND active.session_key IS NULL
+                   AND active.kind_code=9 AND active.state_code IN (1, 5)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agenturm_v4_observation_locators AS active_newer
+                       WHERE active_newer.source_key=active.source_key
+                         AND active_newer.event_id=active.event_id COLLATE BINARY
+                         AND active_newer.revision > active.revision
+                   )
+             )",
+            params![source_key],
+            |row| row.get(0),
+        )?
+    };
+    if active_owner_exists {
+        return Ok(Vec::new());
+    }
+
+    // Session owners use the narrow session index instead of scanning the
+    // source-time index for every batch. Source owners have no session rows to
+    // narrow and retain the source-time index.
+    let sql = if session_key.is_some() {
+        "SELECT o.source_key, o.session_key, o.scope,
+                CAST(session.session_id AS TEXT),
+                o.event_id, o.revision, o.history_sequence, o.event_digest,
+                o.operation_id, o.observed_at_unix_ns, o.worker_id, o.turn_id,
+                o.kind_code, o.state_code, length(CAST(o.kind_json AS BLOB)),
+                l.session_id, l.history_sequence, l.event_digest, l.operation_id,
+                l.observed_at_unix_ns, l.worker_id, l.turn_id,
+                l.block_id, l.record_ordinal, l.record_digest
+         FROM agenturm_observations AS o INDEXED BY agenturm_observations_by_session
+         JOIN agenturm_v4_observation_locators AS l
+           ON l.source_key=o.source_key AND l.event_id=o.event_id COLLATE BINARY
+          AND l.revision=o.revision
+         LEFT JOIN agenturm_v2_session_keys AS session
+           ON session.source_key=o.source_key AND session.session_key=o.session_key
+         WHERE o.session_key=?2 AND o.source_key=?1
+           AND o.observed_at_unix_ns <= ?3 AND o.history_sequence <= ?4
+           AND o.kind_code=?5
+           AND o.kind_json IS NOT NULL
+           AND length(CAST(o.kind_json AS BLOB)) BETWEEN 1 AND ?6
+           AND l.state='hot'
+           AND l.block_id IS NULL AND l.record_ordinal IS NULL AND l.record_digest IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM agenturm_v4_observation_locators AS newer
+               WHERE newer.source_key=o.source_key
+                 AND newer.event_id=o.event_id COLLATE BINARY
+                 AND newer.revision > o.revision
+           )
+         ORDER BY o.history_sequence, o.event_id COLLATE BINARY, o.revision
+         LIMIT ?7"
+    } else {
         "SELECT o.source_key, o.session_key, o.scope,
                 CAST(session.session_id AS TEXT),
                 o.event_id, o.revision, o.history_sequence, o.event_digest,
@@ -911,7 +987,7 @@ fn select_headers(
           AND l.revision=o.revision
          LEFT JOIN agenturm_v2_session_keys AS session
            ON session.source_key=o.source_key AND session.session_key=o.session_key
-         WHERE o.source_key=?1 AND o.session_key IS ?2
+         WHERE o.source_key=?1 AND o.session_key IS NULL
            AND o.observed_at_unix_ns <= ?3 AND o.history_sequence <= ?4
            AND o.kind_code=?5
            AND o.kind_json IS NOT NULL
@@ -924,21 +1000,10 @@ fn select_headers(
                  AND newer.event_id=o.event_id COLLATE BINARY
                  AND newer.revision > o.revision
            )
-            AND NOT EXISTS (
-                SELECT 1 FROM agenturm_observations AS active
-                WHERE active.source_key=o.source_key
-                  AND active.session_key IS o.session_key
-                  AND active.kind_code=9 AND active.state_code IN (1, 5)
-                  AND NOT EXISTS (
-                      SELECT 1 FROM agenturm_v4_observation_locators AS active_newer
-                      WHERE active_newer.source_key=active.source_key
-                        AND active_newer.event_id=active.event_id COLLATE BINARY
-                        AND active_newer.revision > active.revision
-                  )
-            )
          ORDER BY o.history_sequence, o.event_id COLLATE BINARY, o.revision
-         LIMIT ?7",
-    )?;
+         LIMIT ?7"
+    };
+    let mut statement = connection.prepare(sql)?;
     let raw = statement
         .query_map(
             params![

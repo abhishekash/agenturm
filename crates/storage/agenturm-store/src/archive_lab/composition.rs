@@ -189,6 +189,57 @@ pub(crate) fn qualification_evidence(work_root: &Path) -> Result<Value, String> 
     Ok(evidence)
 }
 
+fn exclude_work_summary_memory(archive: &CompactStore) -> Result<Value, String> {
+    let connection = archive.diagnostic_connection();
+    let schema_objects: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('agenturm_work_summaries','agenturm_work_summaries_by_snapshot')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("inspect work summary schema: {e}"))?;
+    if schema_objects != 2 {
+        return Err(format!(
+            "fresh candidate expected two work-summary schema objects, found {schema_objects}"
+        ));
+    }
+    let rows_before_drop: i64 = connection
+        .query_row("SELECT COUNT(*) FROM agenturm_work_summaries", [], |row| {
+            row.get(0)
+        })
+        .map_err(|e| format!("count work summaries before exclusion: {e}"))?;
+    if rows_before_drop != 0 {
+        return Err(format!(
+            "work-summary separation requires an empty fresh table, found {rows_before_drop} rows"
+        ));
+    }
+    connection
+        .execute_batch(
+            "DROP INDEX agenturm_work_summaries_by_snapshot;
+             DROP TABLE agenturm_work_summaries;
+             DELETE FROM agenturm_store_meta WHERE key IN ('work_summary_backfill_v1','work_summary_recheck_v1');",
+        )
+        .map_err(|e| format!("exclude work-summary memory from synthetic historical fixture: {e}"))?;
+    let remaining: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('agenturm_work_summaries','agenturm_work_summaries_by_snapshot')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("verify work-summary schema exclusion: {e}"))?;
+    if remaining != 0 {
+        return Err("work-summary schema remained after exclusion".to_owned());
+    }
+    Ok(json!({
+        "excluded_before_admission": true,
+        "schema_objects_removed": schema_objects,
+        "rows_before_drop": rows_before_drop,
+        "included_in_historical_size_gate": false,
+        "bytes_in_historical_size_gate": 0,
+        "basis": "D14 measures historical archive storage per workload; durable work summaries are separate synthesized work memory and were disabled in the isolated synthetic candidate fixture before any admission"
+    }))
+}
+
 fn qualify_workload(work_root: &Path, name: &str, candidate_sha: &str) -> Result<Value, String> {
     let baseline_dir = work_root.join("baseline");
     let archive_dir = work_root.join("archive");
@@ -200,6 +251,7 @@ fn qualify_workload(work_root: &Path, name: &str, candidate_sha: &str) -> Result
         .map_err(|e| format!("open V1 fixture: {e:?}"))?;
     let mut archive = CompactStore::create_fresh_v5(&archive_db)
         .map_err(|e| format!("create V5 fixture: {e:?}"))?;
+    let work_summary_separation = exclude_work_summary_memory(&archive)?;
     archive
         .diagnostic_connection()
         .execute(
@@ -409,6 +461,7 @@ fn qualify_workload(work_root: &Path, name: &str, candidate_sha: &str) -> Result
             "baseline_attribution": baseline_attribution,
             "archive_attribution": archive_attribution
         },
+        "work_summary_separation": work_summary_separation,
         "size_gate": {
             "status": size_status,
             "baseline_allocated_bytes": baseline_allocated,
@@ -2604,8 +2657,7 @@ fn validate_read_pages(value: &Value, context: &str) -> Result<(), String> {
         let budgets = require_object(page, "budgets", context)?;
         if require_u64(budgets, "max_locator_work_units", context)? != expected_locator as u64
             || require_u64(budgets, "max_sqlite_vm_steps", context)? != VM_STEP_LIMIT
-            || require_u64(budgets, "max_pager_page_acquisitions", context)?
-                != expected_pager
+            || require_u64(budgets, "max_pager_page_acquisitions", context)? != expected_pager
         {
             return Err(format!(
                 "{context}: read budgets differ from pinned approval limits"
@@ -2832,8 +2884,7 @@ pub(crate) fn validate_d14_evidence_structure(evidence: &Value) -> Result<(), St
             != SPARSE_PAGER_LIMIT
         || require_u64(continuous, "max_locator_work_units", "continuous limits")?
             != CONTINUOUS_LOCATOR_LIMIT as u64
-        || require_u64(continuous, "max_sqlite_vm_steps", "continuous limits")?
-            != VM_STEP_LIMIT
+        || require_u64(continuous, "max_sqlite_vm_steps", "continuous limits")? != VM_STEP_LIMIT
         || require_u64(
             continuous,
             "max_pager_page_acquisitions",
@@ -2960,6 +3011,23 @@ pub(crate) fn validate_d14_evidence_structure(evidence: &Value) -> Result<(), St
         if baseline_main_sha != baseline_attr || archive_main_sha != archive_attr {
             return Err(format!(
                 "{context}: layout main SHA disagrees with attribution"
+            ));
+        }
+        let work_summary = require_object(workload, "work_summary_separation", &context)?;
+        if work_summary
+            .get("excluded_before_admission")
+            .and_then(Value::as_bool)
+            != Some(true)
+            || require_u64(work_summary, "schema_objects_removed", &context)? != 2
+            || require_u64(work_summary, "rows_before_drop", &context)? != 0
+            || work_summary
+                .get("included_in_historical_size_gate")
+                .and_then(Value::as_bool)
+                != Some(false)
+            || require_u64(work_summary, "bytes_in_historical_size_gate", &context)? != 0
+        {
+            return Err(format!(
+                "{context}: work-summary memory separation evidence incomplete"
             ));
         }
         let size_gate = require_object(workload, "size_gate", &context)?;
@@ -3346,6 +3414,13 @@ fn d14_synthetic_evidence(payload_failure: bool) -> Value {
                 "archive": synthetic_layout(archive, &archive_sha),
                 "baseline_attribution": synthetic_attribution(baseline, &baseline_sha),
                 "archive_attribution": synthetic_attribution(archive, &archive_sha)
+            },
+            "work_summary_separation": {
+                "excluded_before_admission": true,
+                "schema_objects_removed": 2,
+                "rows_before_drop": 0,
+                "included_in_historical_size_gate": false,
+                "bytes_in_historical_size_gate": 0
             },
             "size_gate": {
                 "baseline_allocated_bytes": baseline,

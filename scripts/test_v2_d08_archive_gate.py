@@ -555,6 +555,13 @@ class D14ArchiveGateTests(unittest.TestCase):
                             archive_sha, archive_layout["raw_bytes"]
                         ),
                     },
+                    "work_summary_separation": {
+                        "excluded_before_admission": True,
+                        "schema_objects_removed": 2,
+                        "rows_before_drop": 0,
+                        "included_in_historical_size_gate": False,
+                        "bytes_in_historical_size_gate": 0,
+                    },
                     "size_gate": {
                         "baseline_allocated_bytes": baseline_layout["allocated_bytes"],
                         "archive_allocated_bytes": archive_layout["allocated_bytes"],
@@ -717,6 +724,12 @@ class D14ArchiveGateTests(unittest.TestCase):
         report = self._evaluate(evidence)
         self.assertTrue(
             any("format decision overclaims promotion" in item for item in report["failures"])
+        )
+        evidence = copy.deepcopy(self.evidence)
+        evidence["workloads"][0]["work_summary_separation"]["included_in_historical_size_gate"] = True
+        report = self._evaluate(evidence)
+        self.assertTrue(
+            any("work-summary memory separation evidence" in item for item in report["failures"])
         )
 
     def test_d14_gate_rejects_tampered_or_missing_artifacts(self):

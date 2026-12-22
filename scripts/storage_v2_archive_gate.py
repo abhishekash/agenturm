@@ -1245,6 +1245,16 @@ def evaluate_d14_evidence(evidence, artifact_root=None):
                 main = archive_layout["files"].get("history.sqlite")
                 if main is None or main.get("sha256") != archive_attr:
                     _d14_fail(failures, f"{label}: archive layout main digest disagrees with attribution")
+        separation = workload.get("work_summary_separation")
+        if (
+            not isinstance(separation, dict)
+            or separation.get("excluded_before_admission") is not True
+            or separation.get("schema_objects_removed") != 2
+            or separation.get("rows_before_drop") != 0
+            or separation.get("included_in_historical_size_gate") is not False
+            or separation.get("bytes_in_historical_size_gate") != 0
+        ):
+            _d14_fail(failures, f"{label}: work-summary memory separation evidence missing or invalid")
         gate = workload.get("size_gate")
         baseline_allocated = archive_allocated = None
         computed_passes = False
