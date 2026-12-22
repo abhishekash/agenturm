@@ -740,10 +740,20 @@ fn record_archived_locator(
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct CompactEntry {
     pub(crate) locator: ObservationLocator,
     pub(crate) envelope_bytes: Vec<u8>,
+}
+
+impl fmt::Debug for CompactEntry {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompactEntry")
+            .field("locator", &self.locator)
+            .field("envelope_bytes_len", &self.envelope_bytes.len())
+            .field("envelope_bytes", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -842,7 +852,7 @@ struct MetaLayout {
     inline_replay: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct HeaderRead<'a> {
     frame_version: u8,
     codec_id: u8,
@@ -861,6 +871,31 @@ struct HeaderRead<'a> {
     grant_binding: [u8; 32],
     header_len: usize,
     compressed: &'a [u8],
+}
+
+impl fmt::Debug for HeaderRead<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeaderRead")
+            .field("frame_version", &self.frame_version)
+            .field("codec_id", &self.codec_id)
+            .field("flags", &self.flags)
+            .field("metadata_version", &self.metadata_version)
+            .field("record_count", &self.record_count)
+            .field("uncompressed_len", &self.uncompressed_len)
+            .field("compressed_len", &self.compressed_len)
+            .field("payload_sha256", &self.payload_sha256)
+            .field("header_digest", &self.header_digest)
+            .field("source_key", &self.source_key)
+            .field("block_id", &self.block_id)
+            .field("source_id", &self.source_id)
+            .field("session_id", &self.session_id)
+            .field("access_domain", &self.access_domain)
+            .field("grant_binding", &self.grant_binding)
+            .field("header_len", &self.header_len)
+            .field("compressed_len_bytes", &self.compressed.len())
+            .field("compressed", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -882,10 +917,11 @@ pub(crate) struct DecodedCompactBlock {
     metadata_len: usize,
     records_len: usize,
     layout: MetaLayout,
+    inline_replay: Option<BTreeMap<(Vec<u8>, u32), usize>>,
     pub(crate) entries: Vec<CompactEntry>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct EncodedCompactBlock {
     frame: Vec<u8>,
     block_id: i64,
@@ -906,6 +942,33 @@ pub(crate) struct EncodedCompactBlock {
     records_len: usize,
     layout: MetaLayout,
     entries: Vec<CompactEntry>,
+}
+
+impl fmt::Debug for EncodedCompactBlock {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncodedCompactBlock")
+            .field("frame_len", &self.frame.len())
+            .field("frame", &"[REDACTED]")
+            .field("block_id", &self.block_id)
+            .field("source_key", &self.source_key)
+            .field("owner", &self.owner)
+            .field("grant_binding", &self.grant_binding)
+            .field("flags", &self.flags)
+            .field("metadata_version", &self.metadata_version)
+            .field("record_count", &self.record_count)
+            .field("uncompressed_len", &self.uncompressed_len)
+            .field("compressed_len", &self.compressed_len)
+            .field("header_len", &self.header_len)
+            .field("payload_sha256", &self.payload_sha256)
+            .field("header_digest", &self.header_digest)
+            .field("first_observed_at_unix_ns", &self.first_observed_at_unix_ns)
+            .field("last_observed_at_unix_ns", &self.last_observed_at_unix_ns)
+            .field("metadata_len", &self.metadata_len)
+            .field("records_len", &self.records_len)
+            .field("layout", &self.layout)
+            .field("entries", &self.entries)
+            .finish()
+    }
 }
 
 struct Reader<'a> {
@@ -1904,6 +1967,7 @@ fn decode_compact_frame(
     }
     let entries_len = reader.offset - entries_start;
     let replay_start = reader.offset;
+    let mut inline_replay = None;
     if header.flags & FLAG_INLINE_REPLAY != 0 {
         let replay_count = reader.read_u16()? as usize;
         if replay_count != header.record_count {
@@ -1911,6 +1975,7 @@ fn decode_compact_frame(
         }
         let mut seen = vec![false; header.record_count];
         let mut previous_key: Option<(Vec<u8>, u32)> = None;
+        let mut replay_map = BTreeMap::new();
         for _ in 0..replay_count {
             let ordinal = usize::from(reader.read_u8()?);
             if ordinal >= header.record_count || seen[ordinal] {
@@ -1953,12 +2018,14 @@ fn decode_compact_frame(
                     "inline replay keys are not strictly sorted",
                 ));
             }
+            replay_map.insert(key.clone(), ordinal);
             previous_key = Some(key);
             seen[ordinal] = true;
         }
         if seen.iter().any(|seen| !seen) {
             return Err(D10Error::Corrupt("inline replay is incomplete"));
         }
+        inline_replay = Some(replay_map);
     }
     let replay_len = reader.offset - replay_start;
     let metadata_len = reader.offset;
@@ -2038,6 +2105,7 @@ fn decode_compact_frame(
             entries: entries_len,
             inline_replay: replay_len,
         },
+        inline_replay,
         entries,
     })
 }
@@ -2788,16 +2856,32 @@ struct KeyDigests {
     record_digest: [u8; 32],
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExistingLookupState {
+    Archive,
+    Hot,
+    Retired,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ExistingKey {
+    event_digest: [u8; 32],
+    record_digest: Option<[u8; 32]>,
+    state: ExistingLookupState,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct WriteReport {
     pub(crate) inserted_blocks: usize,
     pub(crate) inserted_records: usize,
     pub(crate) replayed_blocks: usize,
     pub(crate) replayed_records: usize,
+    pub(crate) hot_records: usize,
+    pub(crate) hot_bytes: usize,
 }
 
 type ExistingKeyIndex = (
-    BTreeMap<(i64, Vec<u8>, u32), KeyDigests>,
+    BTreeMap<(i64, Vec<u8>, u32), ExistingKey>,
     BTreeMap<(i64, [u8; 32], u32), Vec<u8>>,
 );
 
@@ -2827,20 +2911,40 @@ fn load_existing_key_index(
             let event_digest: [u8; 32] = event_digest
                 .try_into()
                 .map_err(|_| D10Error::Corrupt("lookup event digest length"))?;
-            let record_digest = match state.as_str() {
-                "archive" => record_digest
-                    .ok_or(D10Error::Corrupt("lookup archive record digest missing"))?
-                    .try_into()
-                    .map_err(|_| D10Error::Corrupt("lookup record digest length"))?,
-                _ => [0u8; 32],
+            let (state, record_digest) = match state.as_str() {
+                "archive" => (
+                    ExistingLookupState::Archive,
+                    Some(
+                        record_digest
+                            .ok_or(D10Error::Corrupt("lookup archive record digest missing"))?
+                            .try_into()
+                            .map_err(|_| D10Error::Corrupt("lookup record digest length"))?,
+                    ),
+                ),
+                "hot" => {
+                    if record_digest.is_some() {
+                        return Err(D10Error::Corrupt("lookup hot row retains record digest"));
+                    }
+                    (ExistingLookupState::Hot, None)
+                }
+                "retired" => {
+                    if record_digest.is_some() {
+                        return Err(D10Error::Corrupt(
+                            "lookup retired row retains record digest",
+                        ));
+                    }
+                    (ExistingLookupState::Retired, None)
+                }
+                _ => return Err(D10Error::Corrupt("lookup state")),
             };
             let revision =
                 u32::try_from(revision).map_err(|_| D10Error::Corrupt("lookup revision"))?;
             keys.insert(
                 (source_key, event_id.as_bytes().to_vec(), revision),
-                KeyDigests {
+                ExistingKey {
                     event_digest,
                     record_digest,
+                    state,
                 },
             );
             digests.insert(
@@ -2867,9 +2971,10 @@ fn load_existing_key_index(
                 );
                 keys.insert(
                     key,
-                    KeyDigests {
+                    ExistingKey {
                         event_digest: entry.locator.event_digest,
-                        record_digest,
+                        record_digest: Some(record_digest),
+                        state: ExistingLookupState::Archive,
                     },
                 );
                 digests.insert(
@@ -2912,16 +3017,46 @@ pub(crate) fn write_compact_blocks(
         {
             return Err(D10Error::ScopeDenied);
         }
-        let _ = base_auth.with_session(block.owner.session_id().map(str::to_owned))?;
+        let session_auth = base_auth.with_session(block.owner.session_id().map(str::to_owned))?;
+        let decoded = decode_compact_frame(&session_auth, block.block_id, &block.frame)?;
+        if decoded.block_id != block.block_id
+            || decoded.source_key != block.source_key
+            || decoded.owner != block.owner
+            || decoded.grant_binding != block.grant_binding
+            || decoded.flags != block.flags
+            || decoded.metadata_version != block.metadata_version
+            || decoded.record_count != block.record_count
+            || decoded.uncompressed_len != block.uncompressed_len
+            || decoded.compressed_len != block.compressed_len
+            || decoded.header_len != block.header_len
+            || decoded.payload_sha256 != block.payload_sha256
+            || decoded.header_digest != block.header_digest
+            || decoded.first_observed_at_unix_ns != block.first_observed_at_unix_ns
+            || decoded.last_observed_at_unix_ns != block.last_observed_at_unix_ns
+            || decoded.metadata_len != block.metadata_len
+            || decoded.records_len != block.records_len
+            || decoded.layout != block.layout
+            || decoded.entries != block.entries
+        {
+            return Err(D10Error::Corrupt(
+                "encoded block fields differ from decoded frame",
+            ));
+        }
     }
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (existing_keys, existing_digests) = load_existing_key_index(&transaction, arm)?;
     let mut incoming_keys: BTreeMap<(i64, Vec<u8>, u32), KeyDigests> = BTreeMap::new();
     let mut incoming_digests: BTreeMap<(i64, [u8; 32], u32), Vec<u8>> = BTreeMap::new();
+    let mut hot_transitions: BTreeSet<(i64, Vec<u8>, u32)> = BTreeSet::new();
     let mut report = WriteReport::default();
     for block in blocks {
         let mut replay_count = 0usize;
         for entry in &block.entries {
+            ensure_batch_exists(
+                &transaction,
+                entry.locator.source_key,
+                entry.locator.history_sequence,
+            )?;
             let LocatorState::Archive { record_digest, .. } = entry.locator.state else {
                 return Err(D10Error::InvalidInput("write entry is not archive"));
             };
@@ -2949,10 +3084,21 @@ pub(crate) fn write_compact_blocks(
             }
             match existing_keys.get(&key) {
                 Some(existing) => {
-                    if existing != &digest {
+                    if existing.event_digest != digest.event_digest {
                         return Err(D10Error::KeyConflict);
                     }
-                    replay_count += 1;
+                    match existing.state {
+                        ExistingLookupState::Archive => {
+                            if existing.record_digest != Some(digest.record_digest) {
+                                return Err(D10Error::KeyConflict);
+                            }
+                            replay_count += 1;
+                        }
+                        ExistingLookupState::Hot => {
+                            hot_transitions.insert(key.clone());
+                        }
+                        ExistingLookupState::Retired => return Err(D10Error::KeyConflict),
+                    }
                 }
                 None => {
                     if let Some(existing_event) = existing_digests.get(&digest_key)
@@ -3016,21 +3162,48 @@ pub(crate) fn write_compact_blocks(
                 return Err(D10Error::InvalidInput("write entry is not archive"));
             };
             if arm.has_external_lookup() {
-                transaction.execute(
-                    "INSERT INTO d10_lookup_replay
-                     (source_key, event_id, revision, event_digest, record_digest, state,
-                      block_id, record_ordinal)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'archive', ?6, ?7)",
-                    params![
-                        locator.source_key,
-                        locator.event_id,
-                        i64::from(locator.revision),
-                        locator.event_digest.as_slice(),
-                        record_digest.as_slice(),
-                        block.block_id,
-                        i64::from(record_ordinal),
-                    ],
-                )?;
+                let key = (
+                    locator.source_key,
+                    locator.event_id.as_bytes().to_vec(),
+                    locator.revision,
+                );
+                if hot_transitions.contains(&key) {
+                    let changed = transaction.execute(
+                        "UPDATE d10_lookup_replay
+                         SET record_digest = ?4, state = 'archive', block_id = ?5,
+                             record_ordinal = ?6
+                         WHERE source_key = ?1 AND event_id = ?2 AND revision = ?3
+                           AND state = 'hot' AND event_digest = ?7",
+                        params![
+                            locator.source_key,
+                            locator.event_id,
+                            i64::from(locator.revision),
+                            record_digest.as_slice(),
+                            block.block_id,
+                            i64::from(record_ordinal),
+                            locator.event_digest.as_slice(),
+                        ],
+                    )?;
+                    if changed != 1 {
+                        return Err(D10Error::Corrupt("hot lookup transition missing"));
+                    }
+                } else {
+                    transaction.execute(
+                        "INSERT INTO d10_lookup_replay
+                         (source_key, event_id, revision, event_digest, record_digest, state,
+                          block_id, record_ordinal)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'archive', ?6, ?7)",
+                        params![
+                            locator.source_key,
+                            locator.event_id,
+                            i64::from(locator.revision),
+                            locator.event_digest.as_slice(),
+                            record_digest.as_slice(),
+                            block.block_id,
+                            i64::from(record_ordinal),
+                        ],
+                    )?;
+                }
             }
             if arm.has_time_index() {
                 transaction.execute(
@@ -3051,6 +3224,124 @@ pub(crate) fn write_compact_blocks(
         }
         report.inserted_blocks += 1;
         report.inserted_records += block.entries.len();
+    }
+    transaction.commit()?;
+    Ok(report)
+}
+
+/// Admit hot-retained oversized records into the persisted lookup table for
+/// the lookup-only arm. A hot row keeps the exact key (`source_key`, event_id,
+/// revision) and event digest, with all archive fields `NULL`; it carries no
+/// archive block or slot and does not consume the compact block cap. `hot_bytes`
+/// counts the retained envelope bytes. A later compact write transitions a
+/// matching `hot` row to `archive` only when its event digest matches; differing
+/// digests, retired rows, or archive rows are `KeyConflict`. For arms without
+/// `d10_lookup_replay` (original, inline replay, inline replay + time index) the
+/// hot records and count remain caller-owned; no persisted hot lookup row is
+/// available in this prototype.
+pub(crate) fn write_hot_records(
+    connection: &mut Connection,
+    arm: Arm,
+    grant: &GrantHandle,
+    records: &[HotOversizedRecord],
+) -> Result<WriteReport, D10Error> {
+    if !arm.has_external_lookup() {
+        return Err(D10Error::InvalidInput(
+            "persisted hot admission requires the lookup-only arm",
+        ));
+    }
+    let auth = authenticate_grant(connection, grant)?;
+    for record in records {
+        if record.source_key != auth.source_key {
+            return Err(D10Error::ScopeDenied);
+        }
+        validate_text_field("event_id", &record.event_id, MAX_EVENT_ID_BYTES, true)?;
+        let envelope = EvidenceEnvelopeV4::decode(&record.envelope_bytes)
+            .map_err(|_| D10Error::Corrupt("hot record envelope does not decode"))?;
+        if envelope.event_id != record.event_id
+            || envelope.revision != record.revision
+            || envelope.event_digest != record.event_digest
+            || sha256(&envelope.payload) != record.event_digest
+        {
+            return Err(D10Error::Corrupt(
+                "hot record envelope differs from retained key",
+            ));
+        }
+    }
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut report = WriteReport::default();
+    let mut seen_keys: BTreeSet<(i64, Vec<u8>, u32)> = BTreeSet::new();
+    let mut seen_digests: BTreeMap<(i64, [u8; 32], u32), Vec<u8>> = BTreeMap::new();
+    for record in records {
+        let key = (
+            record.source_key,
+            record.event_id.as_bytes().to_vec(),
+            record.revision,
+        );
+        let digest_key = (record.source_key, record.event_digest, record.revision);
+        if !seen_keys.insert(key.clone()) {
+            return Err(D10Error::DuplicateInBatch);
+        }
+        if let Some(existing_event) = seen_digests.get(&digest_key)
+            && existing_event != &key.1
+        {
+            return Err(D10Error::ExternalBytesConflict);
+        }
+        seen_digests.insert(digest_key, key.1.clone());
+        let existing = transaction
+            .query_row(
+                "SELECT event_digest, state
+                 FROM d10_lookup_replay
+                 WHERE source_key = ?1 AND event_id = ?2 AND revision = ?3",
+                params![
+                    record.source_key,
+                    record.event_id,
+                    i64::from(record.revision)
+                ],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        if let Some((existing_digest, state)) = existing {
+            let existing_digest: [u8; 32] = existing_digest
+                .try_into()
+                .map_err(|_| D10Error::Corrupt("lookup event digest length"))?;
+            if existing_digest != record.event_digest || state != "hot" {
+                return Err(D10Error::KeyConflict);
+            }
+            continue;
+        }
+        let conflicting_digest: Option<String> = transaction
+            .query_row(
+                "SELECT event_id
+                 FROM d10_lookup_replay
+                 WHERE source_key = ?1 AND event_digest = ?2 AND revision = ?3",
+                params![
+                    record.source_key,
+                    record.event_digest.as_slice(),
+                    i64::from(record.revision)
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(existing_event) = conflicting_digest
+            && existing_event.as_bytes() != key.1.as_slice()
+        {
+            return Err(D10Error::ExternalBytesConflict);
+        }
+        transaction.execute(
+            "INSERT INTO d10_lookup_replay
+             (source_key, event_id, revision, event_digest, record_digest, state,
+              block_id, record_ordinal)
+             VALUES (?1, ?2, ?3, ?4, NULL, 'hot', NULL, NULL)",
+            params![
+                record.source_key,
+                record.event_id,
+                i64::from(record.revision),
+                record.event_digest.as_slice(),
+            ],
+        )?;
+        report.hot_records += 1;
+        report.hot_bytes += record.envelope_bytes.len();
     }
     transaction.commit()?;
     Ok(report)
@@ -3809,6 +4100,32 @@ fn verify_exact_entry(
     Ok(entry.locator.clone())
 }
 
+fn inline_replay_ordinal(
+    decoded: &DecodedCompactBlock,
+    event_id: &str,
+    revision: u32,
+) -> Result<Option<usize>, D10Error> {
+    let replay = decoded.inline_replay.as_ref().ok_or(D10Error::Corrupt(
+        "decoded inline replay metadata is missing",
+    ))?;
+    Ok(replay
+        .get(&(event_id.as_bytes().to_vec(), revision))
+        .copied())
+}
+
+fn resolve_inline_replay_lookup<'a>(
+    blocks: &'a [DecodedCompactBlock],
+    event_id: &str,
+    revision: u32,
+) -> Result<Option<(&'a DecodedCompactBlock, usize)>, D10Error> {
+    for decoded in blocks {
+        if let Some(ordinal) = inline_replay_ordinal(decoded, event_id, revision)? {
+            return Ok(Some((decoded, ordinal)));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn exact_lookup(
     connection: &Connection,
     arm: Arm,
@@ -3949,26 +4266,66 @@ pub(crate) fn exact_lookup(
                 usize::try_from(found.4.ok_or(D10Error::Corrupt("lookup ordinal missing"))?)
                     .map_err(|_| D10Error::Corrupt("lookup ordinal range"))?;
             let decoded = read_compact_block_by_id_auth(connection, &auth, block_id)?;
-            verify_exact_entry(
+            let locator = verify_exact_entry(
                 &decoded,
                 ordinal,
                 event_id,
                 revision,
                 Some(event_digest),
                 Some(record_digest),
-            )
+            )?;
+            ensure_batch_exists(connection, locator.source_key, locator.history_sequence)?;
+            Ok(locator)
         }
-        Arm::InlineReplay | Arm::InlineReplayTimeIndex => {
-            for decoded in scan_blocks_for_auth(connection, &auth)? {
-                for (ordinal, entry) in decoded.entries.iter().enumerate() {
-                    if entry.locator.event_id == event_id && entry.locator.revision == revision {
-                        return verify_exact_entry(
-                            &decoded, ordinal, event_id, revision, None, None,
-                        );
-                    }
-                }
+        Arm::InlineReplay => {
+            let blocks = scan_blocks_for_auth(connection, &auth)?;
+            if let Some((decoded, ordinal)) =
+                resolve_inline_replay_lookup(&blocks, event_id, revision)?
+            {
+                let locator = verify_exact_entry(decoded, ordinal, event_id, revision, None, None)?;
+                ensure_batch_exists(connection, locator.source_key, locator.history_sequence)?;
+                return Ok(locator);
             }
             Err(D10Error::KeyNotFound)
+        }
+        Arm::InlineReplayTimeIndex => {
+            let mut statement = connection.prepare(
+                "SELECT observed_at_unix_ns, block_id, record_ordinal
+                 FROM d10_time_index
+                 WHERE source_key = ?1 AND event_id = ?2 AND revision = ?3
+                 ORDER BY observed_at_unix_ns, block_id, record_ordinal",
+            )?;
+            let rows = statement
+                .query_map(params![source_key, event_id, i64::from(revision)], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let [(observed, block_id, ordinal)] = rows.as_slice() else {
+                return if rows.is_empty() {
+                    Err(D10Error::KeyNotFound)
+                } else {
+                    Err(D10Error::Corrupt(
+                        "time index lookup is not unique for an exact key",
+                    ))
+                };
+            };
+            let observed = u64::try_from(*observed)
+                .map_err(|_| D10Error::Corrupt("time index observed time range"))?;
+            let ordinal = usize::try_from(*ordinal)
+                .map_err(|_| D10Error::Corrupt("time index ordinal range"))?;
+            let decoded = read_compact_block_by_id_auth(connection, &auth, *block_id)?;
+            let locator = verify_exact_entry(&decoded, ordinal, event_id, revision, None, None)?;
+            if locator.observed_at_unix_ns != observed {
+                return Err(D10Error::Corrupt(
+                    "time index row differs from decoded locator",
+                ));
+            }
+            ensure_batch_exists(connection, locator.source_key, locator.history_sequence)?;
+            Ok(locator)
         }
     }
 }
@@ -4319,13 +4676,26 @@ impl ArmMeasurement {
 // Prototype-only handoff helpers: bounded blocking with hot accounting.
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct HotOversizedRecord {
     pub(crate) source_key: i64,
     pub(crate) event_id: String,
     pub(crate) revision: u32,
     pub(crate) event_digest: [u8; 32],
     pub(crate) envelope_bytes: Vec<u8>,
+}
+
+impl fmt::Debug for HotOversizedRecord {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HotOversizedRecord")
+            .field("source_key", &self.source_key)
+            .field("event_id", &self.event_id)
+            .field("revision", &self.revision)
+            .field("event_digest", &self.event_digest)
+            .field("envelope_bytes_len", &self.envelope_bytes.len())
+            .field("envelope_bytes", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4335,13 +4705,19 @@ pub(crate) enum BoundedEncodeOutcome {
         records: Vec<HotOversizedRecord>,
         combined_bytes: usize,
         limit: usize,
+        hot_records: usize,
+        hot_bytes: usize,
     },
 }
 
-/// Route one candidate block: encode it when it obeys the 128-record and
-/// combined metadata+record 256 KiB cap; otherwise keep every candidate record
-/// hot and report the exact combined size and count. A record is never
-/// truncated to make it fit.
+/// Route one candidate block: candidates with more than 128 records fail with
+/// `TooManyRecords` because a block has only slots `0..=127`. An admitted
+/// 128-record candidate is encoded when it obeys the combined
+/// metadata+record 256 KiB cap; otherwise every candidate record stays hot and
+/// the outcome reports the exact combined size/limit plus the retained hot
+/// record count and envelope bytes. A record is never truncated to make it
+/// fit. Hot records are caller-owned until admitted with `write_hot_records`
+/// on the lookup-only arm (no persisted hot lookup row exists for other arms).
 pub(crate) fn encode_or_keep_hot(
     auth: &AuthenticatedGrant,
     block_id: i64,
@@ -4377,10 +4753,17 @@ pub(crate) fn encode_or_keep_hot(
                     })
                 })
                 .collect::<Result<Vec<_>, D10Error>>()?;
+            let hot_records = records.len();
+            let hot_bytes = records
+                .iter()
+                .map(|record| record.envelope_bytes.len())
+                .sum();
             Ok(BoundedEncodeOutcome::StayedHot {
                 records,
                 combined_bytes: bytes,
                 limit,
+                hot_records,
+                hot_bytes,
             })
         }
         Err(error) => Err(error),
@@ -4482,6 +4865,78 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    fn hot_record_for(record: &FixtureRecord) -> HotOversizedRecord {
+        let envelope = record_envelope(record)
+            .encode()
+            .expect("hot fixture envelope encodes");
+        HotOversizedRecord {
+            source_key: record.source_key,
+            event_id: record.observation.event_id.clone(),
+            revision: record.observation.revision,
+            event_digest: record.event_digest,
+            envelope_bytes: envelope,
+        }
+    }
+
+    fn oversized_fixture_record(number: usize) -> FixtureRecord {
+        let mut oversized = sample_record(0, number, TEST_SESSION, 0);
+        oversized.payload.clear();
+        oversized.event_digest = sha256(&[]);
+        let envelope_overhead = record_envelope(&oversized)
+            .encode()
+            .expect("empty payload envelope")
+            .len();
+        let max_payload_len = evidence_envelope::MAX_ENVELOPE_BYTES - envelope_overhead;
+        oversized.payload = vec![b'x'; max_payload_len];
+        oversized.event_digest = sha256(&oversized.payload);
+        oversized
+    }
+
+    fn recompute_header_digest(frame: &mut [u8], header_len: usize) {
+        let mut hasher = Sha256::new();
+        hasher.update(b"agenturm-v2-d10-block-header/1\0");
+        hasher.update(&frame[..56]);
+        hasher.update(&frame[COMPACT_FIXED_HEADER_BYTES..header_len]);
+        let digest: [u8; 32] = hasher.finalize().into();
+        frame[56..88].copy_from_slice(&digest);
+    }
+
+    fn decode_frame_payload(auth: &AuthenticatedGrant, block_id: i64, frame: &[u8]) -> Vec<u8> {
+        let header = parse_fixed_and_variable_header(auth, block_id, frame)
+            .expect("valid fixture frame header");
+        zstd_decompress_bounded(header.compressed, header.uncompressed_len)
+            .expect("valid fixture compressed payload")
+    }
+
+    fn rebuild_frame_payload(
+        auth: &AuthenticatedGrant,
+        block_id: i64,
+        frame: &[u8],
+        payload: &[u8],
+        uncompressed_override: Option<usize>,
+    ) -> Vec<u8> {
+        let header = parse_fixed_and_variable_header(auth, block_id, frame)
+            .expect("valid fixture frame header");
+        let compressed = zstd_compress_bounded(payload).expect("compress tampered payload");
+        let mut rebuilt = frame[..header.header_len].to_vec();
+        rebuilt[20..24].copy_from_slice(
+            &u32::try_from(compressed.len())
+                .expect("compressed length fits u32")
+                .to_le_bytes(),
+        );
+        if let Some(uncompressed_len) = uncompressed_override {
+            rebuilt[16..20].copy_from_slice(
+                &u32::try_from(uncompressed_len)
+                    .expect("uncompressed length fits u32")
+                    .to_le_bytes(),
+            );
+        }
+        rebuilt[24..56].copy_from_slice(&sha256(payload));
+        recompute_header_digest(&mut rebuilt, header.header_len);
+        rebuilt.extend_from_slice(&compressed);
+        rebuilt
     }
 
     #[test]
@@ -5355,6 +5810,14 @@ mod tests {
                 limit: 128,
             })
         );
+        assert_eq!(
+            encode_or_keep_hot(&auth, 2, &entries_129, false),
+            Err(D10Error::TooManyRecords {
+                count: 129,
+                limit: 128,
+            }),
+            "a 129-record candidate is a hard input error, not a hot-routing case"
+        );
 
         let mut oversized = sample_record(0, 500, TEST_SESSION, 0);
         oversized.payload.clear();
@@ -5381,12 +5844,16 @@ mod tests {
                 records,
                 combined_bytes,
                 limit,
+                hot_records,
+                hot_bytes,
             } => {
                 assert_eq!(records.len(), 1);
                 assert_eq!(records[0].event_id, "fixture-event-000000500");
                 assert_eq!(records[0].envelope_bytes.len(), oversized_envelope.len());
                 assert_eq!(limit, COMPACT_MAX_UNCOMPRESSED_BYTES);
                 assert!(combined_bytes > COMPACT_MAX_UNCOMPRESSED_BYTES);
+                assert_eq!(hot_records, 1);
+                assert_eq!(hot_bytes, oversized_envelope.len());
             }
             BoundedEncodeOutcome::Encoded(_) => {
                 panic!("record whose combined metadata+record exceeds cap must stay hot")
@@ -5489,5 +5956,880 @@ mod tests {
             bounded_block_iterator(&store.connection, &handle, None, 8).expect("max bounded page");
         assert_eq!(max_page.blocks.len(), 3);
         assert_eq!(max_page.next_cursor, None);
+    }
+    #[test]
+    fn v2_d10_inline_replay_lookup() {
+        let root = TempRoot::new("inline-replay-lookup").expect("temp root");
+        let records = [
+            sample_record(0, 10, TEST_SESSION, 0),
+            sample_record(0, 11, TEST_SESSION, 0),
+            sample_record(0, 12, TEST_SESSION, 0),
+            sample_record(0, 13, TEST_SESSION, 0),
+        ];
+        let block_specs: [&[usize]; 3] = [&[0], &[1, 2], &[3]];
+        let expected_slots = [(0usize, 1i64, 0usize), (1, 2, 0), (2, 2, 1), (3, 3, 0)];
+        for arm in [Arm::InlineReplay, Arm::InlineReplayTimeIndex] {
+            let mut store = setup_store(&root, &format!("inline-replay-{}", arm.as_str()), arm)
+                .expect("setup inline replay store");
+            let (handle, auth) = session_auth(&store.connection, 0, TEST_SESSION);
+            let lookup_handle = grant_handle(&store.connection, 0, Some(TEST_SESSION));
+            let mut blocks = Vec::new();
+            for (block_index, record_indexes) in block_specs.iter().enumerate() {
+                let block_id = (block_index + 1) as i64;
+                let entries: Vec<CompactEntry> = record_indexes
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, record_index)| {
+                        entry_for(
+                            &records[*record_index],
+                            block_id,
+                            u8::try_from(ordinal).expect("ordinal fits"),
+                        )
+                    })
+                    .collect();
+                blocks.push(
+                    encode_compact_block(&auth, block_id, &entries, true)
+                        .expect("encode inline replay block"),
+                );
+            }
+            let report = write_compact_blocks(&mut store.connection, arm, &handle, &blocks)
+                .expect("write inline replay blocks");
+            assert_eq!(report.inserted_blocks, 3);
+            assert_eq!(report.inserted_records, 4);
+            assert_eq!(
+                validate_arm(&store.connection, arm)
+                    .expect("validate inline replay store")
+                    .records,
+                4
+            );
+            for (record_index, expected_block, expected_ordinal) in expected_slots {
+                let record = &records[record_index];
+                let locator = exact_lookup(
+                    &store.connection,
+                    arm,
+                    &lookup_handle,
+                    1,
+                    &record.observation.event_id,
+                    record.observation.revision,
+                )
+                .expect("multi-block replay lookup");
+                match locator.state {
+                    LocatorState::Archive {
+                        block_id,
+                        record_ordinal,
+                        ..
+                    } => assert_eq!(
+                        (block_id, usize::from(record_ordinal)),
+                        (expected_block, expected_ordinal),
+                        "replay lookup slot for record {record_index}"
+                    ),
+                    other => panic!("replay lookup returned non-archive state {other:?}"),
+                }
+            }
+            if arm.has_time_index() {
+                let time_rows: i64 = store
+                    .connection
+                    .query_row("SELECT COUNT(*) FROM d10_time_index", [], |row| row.get(0))
+                    .expect("count time index rows");
+                assert_eq!(time_rows, 4);
+                store
+                    .connection
+                    .execute(
+                        "UPDATE d10_time_index
+                         SET observed_at_unix_ns = observed_at_unix_ns + 1
+                         WHERE source_key = 1 AND event_id = ?1 AND revision = 0",
+                        params![records[2].observation.event_id],
+                    )
+                    .expect("corrupt time index observation");
+                assert_eq!(
+                    exact_lookup(
+                        &store.connection,
+                        arm,
+                        &lookup_handle,
+                        1,
+                        &records[2].observation.event_id,
+                        0,
+                    ),
+                    Err(D10Error::Corrupt(
+                        "time index row differs from decoded locator"
+                    )),
+                    "time index corruption must not silently fall back to a block scan"
+                );
+                store
+                    .connection
+                    .execute(
+                        "DELETE FROM d10_time_index
+                         WHERE source_key = 1 AND event_id = ?1 AND revision = 0",
+                        params![records[3].observation.event_id],
+                    )
+                    .expect("delete time index row");
+                assert_eq!(
+                    exact_lookup(
+                        &store.connection,
+                        arm,
+                        &lookup_handle,
+                        1,
+                        &records[3].observation.event_id,
+                        0,
+                    ),
+                    Err(D10Error::KeyNotFound),
+                    "time index lookup must be the distinct lookup path"
+                );
+            } else {
+                let decoded = read_compact_block_persisted(&store.connection, 2)
+                    .expect("decode second replay block");
+                let replay = decoded
+                    .inline_replay
+                    .as_ref()
+                    .expect("decoded replay metadata retained");
+                assert_eq!(replay.len(), 2);
+                assert_eq!(
+                    inline_replay_ordinal(&decoded, &records[1].observation.event_id, 0),
+                    Ok(Some(0))
+                );
+                assert_eq!(
+                    inline_replay_ordinal(&decoded, &records[2].observation.event_id, 0),
+                    Ok(Some(1))
+                );
+
+                let mut missing_metadata = decoded.clone();
+                missing_metadata.inline_replay = None;
+                assert_eq!(
+                    inline_replay_ordinal(&missing_metadata, &records[2].observation.event_id, 0),
+                    Err(D10Error::Corrupt(
+                        "decoded inline replay metadata is missing"
+                    ))
+                );
+
+                let mut dropped = decoded.clone();
+                dropped
+                    .inline_replay
+                    .as_mut()
+                    .expect("replay map")
+                    .remove(&(records[2].observation.event_id.as_bytes().to_vec(), 0));
+                assert_eq!(
+                    inline_replay_ordinal(&dropped, &records[2].observation.event_id, 0),
+                    Ok(None),
+                    "lookup uses the decoded replay key map rather than scanning entries"
+                );
+                let unresolved_blocks = [dropped];
+                let unresolved = resolve_inline_replay_lookup(
+                    &unresolved_blocks,
+                    &records[2].observation.event_id,
+                    0,
+                )
+                .expect("resolved corrupted replay blocks");
+                assert!(
+                    unresolved.is_none(),
+                    "a dropped inline replay key must not be recovered by scanning entries"
+                );
+
+                let mut altered = decoded.clone();
+                altered
+                    .inline_replay
+                    .as_mut()
+                    .expect("replay map")
+                    .insert((records[2].observation.event_id.as_bytes().to_vec(), 0), 0);
+                let altered_blocks = [altered];
+                let (found_block, ordinal) = resolve_inline_replay_lookup(
+                    &altered_blocks,
+                    &records[2].observation.event_id,
+                    0,
+                )
+                .expect("resolved altered replay map")
+                .expect("altered key still present");
+                assert_eq!(ordinal, 0);
+                assert_eq!(
+                    verify_exact_entry(
+                        found_block,
+                        ordinal,
+                        &records[2].observation.event_id,
+                        0,
+                        None,
+                        None,
+                    ),
+                    Err(D10Error::Corrupt(
+                        "exact lookup block slot differs from key"
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v2_d10_missing_batch_rejected() {
+        let root = TempRoot::new("missing-batch").expect("temp root");
+        for arm in [
+            Arm::LookupOnly,
+            Arm::InlineReplay,
+            Arm::InlineReplayTimeIndex,
+        ] {
+            let mut store = setup_store(&root, &format!("missing-batch-{}", arm.as_str()), arm)
+                .expect("setup missing batch store");
+            let (handle, auth) = session_auth(&store.connection, 0, TEST_SESSION);
+            let mut record = sample_record(0, 0, TEST_SESSION, 0);
+            record.history_sequence = 999;
+            let entry = entry_for(&record, 1, 0);
+            let block = encode_compact_block(&auth, 1, &[entry], arm.has_inline_replay())
+                .expect("encode missing batch candidate");
+            assert_eq!(
+                write_compact_blocks(&mut store.connection, arm, &handle, &[block]),
+                Err(D10Error::Corrupt(
+                    "locator references a missing batch sequence"
+                )),
+                "compact arm {arm:?} must reject a missing history batch"
+            );
+            let blocks: i64 = store
+                .connection
+                .query_row("SELECT COUNT(*) FROM d10_compact_blocks", [], |row| {
+                    row.get(0)
+                })
+                .expect("count compact blocks");
+            assert_eq!(blocks, 0);
+            if arm.has_external_lookup() {
+                let lookup_rows: i64 = store
+                    .connection
+                    .query_row("SELECT COUNT(*) FROM d10_lookup_replay", [], |row| {
+                        row.get(0)
+                    })
+                    .expect("count lookup rows");
+                assert_eq!(lookup_rows, 0);
+            }
+            if arm.has_time_index() {
+                let time_rows: i64 = store
+                    .connection
+                    .query_row("SELECT COUNT(*) FROM d10_time_index", [], |row| row.get(0))
+                    .expect("count time rows");
+                assert_eq!(time_rows, 0);
+            }
+            let summary = validate_arm(&store.connection, arm).expect("validate empty store");
+            assert_eq!(summary.blocks, 0);
+            assert_eq!(summary.records, 0);
+        }
+
+        let mut store = setup_store(&root, "missing-batch-lookup", Arm::LookupOnly)
+            .expect("setup lookup missing batch store");
+        let (handle, auth) = session_auth(&store.connection, 0, TEST_SESSION);
+        let lookup_handle = grant_handle(&store.connection, 0, Some(TEST_SESSION));
+        let record = sample_record(0, 1, TEST_SESSION, 0);
+        let block = encode_compact_block(&auth, 1, &[entry_for(&record, 1, 0)], false)
+            .expect("encode valid batch candidate");
+        write_compact_blocks(&mut store.connection, Arm::LookupOnly, &handle, &[block])
+            .expect("write valid block before batch removal");
+        store
+            .connection
+            .execute(
+                "DELETE FROM d10_batches WHERE source_key = ?1 AND sequence = ?2",
+                params![record.source_key, record.history_sequence as i64],
+            )
+            .expect("delete batch referenced only by compact prototype metadata");
+        assert_eq!(
+            exact_lookup(
+                &store.connection,
+                Arm::LookupOnly,
+                &lookup_handle,
+                1,
+                &record.observation.event_id,
+                0,
+            ),
+            Err(D10Error::Corrupt(
+                "locator references a missing batch sequence"
+            )),
+            "exact lookup must re-check batch existence"
+        );
+    }
+
+    #[test]
+    fn v2_d10_hot_admission_and_transition() {
+        let root = TempRoot::new("hot-admission").expect("temp root");
+        let mut store =
+            setup_store(&root, "hot-admission", Arm::LookupOnly).expect("setup hot store");
+        let (handle, auth) = session_auth(&store.connection, 0, TEST_SESSION);
+        let lookup_handle = grant_handle(&store.connection, 0, Some(TEST_SESSION));
+        let oversized = oversized_fixture_record(500);
+        let oversized_entry = entry_for(&oversized, 1, 0);
+        let outcome = encode_or_keep_hot(&auth, 1, &[oversized_entry], false)
+            .expect("oversized record routes hot");
+        let (mut batch, combined_bytes, limit, hot_records, hot_bytes) = match outcome {
+            BoundedEncodeOutcome::StayedHot {
+                records,
+                combined_bytes,
+                limit,
+                hot_records,
+                hot_bytes,
+            } => (records, combined_bytes, limit, hot_records, hot_bytes),
+            BoundedEncodeOutcome::Encoded(_) => {
+                panic!("oversized record must stay hot")
+            }
+        };
+        assert_eq!(hot_records, 1);
+        assert_eq!(limit, COMPACT_MAX_UNCOMPRESSED_BYTES);
+        assert!(combined_bytes > COMPACT_MAX_UNCOMPRESSED_BYTES);
+        assert_eq!(hot_bytes, batch[0].envelope_bytes.len());
+        let small = sample_record(0, 501, TEST_SESSION, 0);
+        let small_hot = hot_record_for(&small);
+        let expected_hot_bytes = hot_bytes + small_hot.envelope_bytes.len();
+        batch.push(small_hot);
+        let report = write_hot_records(&mut store.connection, Arm::LookupOnly, &handle, &batch)
+            .expect("admit hot records");
+        assert_eq!(report.inserted_blocks, 0);
+        assert_eq!(report.inserted_records, 0);
+        assert_eq!(report.replayed_blocks, 0);
+        assert_eq!(report.replayed_records, 0);
+        assert_eq!(report.hot_records, 2);
+        assert_eq!(report.hot_bytes, expected_hot_bytes);
+        for record in [&oversized, &small] {
+            let (state, record_digest, block_id, record_ordinal): (
+                String,
+                Option<Vec<u8>>,
+                Option<i64>,
+                Option<i64>,
+            ) = store
+                .connection
+                .query_row(
+                    "SELECT state, record_digest, block_id, record_ordinal
+                     FROM d10_lookup_replay
+                     WHERE source_key = 1 AND event_id = ?1 AND revision = 0",
+                    params![record.observation.event_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .expect("hot lookup row");
+            assert_eq!(state, "hot");
+            assert!(record_digest.is_none());
+            assert!(block_id.is_none());
+            assert!(record_ordinal.is_none());
+            assert_eq!(
+                exact_lookup(
+                    &store.connection,
+                    Arm::LookupOnly,
+                    &lookup_handle,
+                    1,
+                    &record.observation.event_id,
+                    0,
+                ),
+                Err(D10Error::NotArchived)
+            );
+        }
+        let summary = validate_arm(&store.connection, Arm::LookupOnly)
+            .expect("validate hot-only lookup store");
+        assert_eq!(summary.blocks, 0);
+        assert_eq!(summary.records, 0);
+        let repeat = write_hot_records(&mut store.connection, Arm::LookupOnly, &handle, &batch)
+            .expect("repeat hot admission");
+        assert_eq!(repeat.hot_records, 0);
+        assert_eq!(repeat.hot_bytes, 0);
+
+        let mut inline_store =
+            setup_store(&root, "hot-inline", Arm::InlineReplay).expect("setup inline hot store");
+        let (inline_handle, _) = session_auth(&inline_store.connection, 0, TEST_SESSION);
+        assert_eq!(
+            write_hot_records(
+                &mut inline_store.connection,
+                Arm::InlineReplay,
+                &inline_handle,
+                &[hot_record_for(&small)],
+            ),
+            Err(D10Error::InvalidInput(
+                "persisted hot admission requires the lookup-only arm"
+            ))
+        );
+
+        let mut transition =
+            setup_store(&root, "hot-transition", Arm::LookupOnly).expect("setup transition store");
+        let (handle, auth) = session_auth(&transition.connection, 0, TEST_SESSION);
+        let lookup_handle = grant_handle(&transition.connection, 0, Some(TEST_SESSION));
+        let original = sample_record(0, 700, TEST_SESSION, 0);
+        let hot = hot_record_for(&original);
+        let hot_report = write_hot_records(
+            &mut transition.connection,
+            Arm::LookupOnly,
+            &handle,
+            std::slice::from_ref(&hot),
+        )
+        .expect("admit transition hot row");
+        assert_eq!(hot_report.hot_records, 1);
+        assert_eq!(hot_report.hot_bytes, hot.envelope_bytes.len());
+        assert_eq!(
+            exact_lookup(
+                &transition.connection,
+                Arm::LookupOnly,
+                &lookup_handle,
+                1,
+                &original.observation.event_id,
+                0,
+            ),
+            Err(D10Error::NotArchived)
+        );
+
+        let mut changed = original.clone();
+        changed.observation.kind = ObservationKind::Tool {
+            category: "other".to_owned(),
+            result: "changed".to_owned(),
+        };
+        changed.payload = serde_json::to_vec(&changed.observation).expect("changed payload");
+        changed.event_digest = sha256(&changed.payload);
+        let conflicting = encode_compact_block(&auth, 1, &[entry_for(&changed, 1, 0)], false)
+            .expect("encode conflicting compact block");
+        assert_eq!(
+            write_compact_blocks(
+                &mut transition.connection,
+                Arm::LookupOnly,
+                &handle,
+                &[conflicting],
+            ),
+            Err(D10Error::KeyConflict)
+        );
+        assert_eq!(
+            validate_arm(&transition.connection, Arm::LookupOnly)
+                .expect("validate after rejected hot transition")
+                .records,
+            0
+        );
+        assert_eq!(
+            exact_lookup(
+                &transition.connection,
+                Arm::LookupOnly,
+                &lookup_handle,
+                1,
+                &original.observation.event_id,
+                0,
+            ),
+            Err(D10Error::NotArchived)
+        );
+
+        let archive_block = encode_compact_block(&auth, 1, &[entry_for(&original, 1, 0)], false)
+            .expect("encode archive transition block");
+        let transition_report = write_compact_blocks(
+            &mut transition.connection,
+            Arm::LookupOnly,
+            &handle,
+            &[archive_block],
+        )
+        .expect("transition hot row to archive");
+        assert_eq!(transition_report.inserted_blocks, 1);
+        assert_eq!(transition_report.inserted_records, 1);
+        let locator = exact_lookup(
+            &transition.connection,
+            Arm::LookupOnly,
+            &lookup_handle,
+            1,
+            &original.observation.event_id,
+            0,
+        )
+        .expect("lookup after archive transition");
+        match locator.state {
+            LocatorState::Archive {
+                block_id,
+                record_ordinal,
+                record_digest,
+            } => {
+                assert_eq!(block_id, 1);
+                assert_eq!(record_ordinal, 0);
+                let expected_digest = sha256(
+                    &record_envelope(&original)
+                        .encode()
+                        .expect("transition envelope"),
+                );
+                assert_eq!(record_digest, expected_digest);
+            }
+            other => panic!("expected archived locator, got {other:?}"),
+        }
+        let (state, record_digest, block_id, record_ordinal): (
+            String,
+            Option<Vec<u8>>,
+            Option<i64>,
+            Option<i64>,
+        ) = transition
+            .connection
+            .query_row(
+                "SELECT state, record_digest, block_id, record_ordinal
+                 FROM d10_lookup_replay
+                 WHERE source_key = 1 AND event_id = ?1 AND revision = 0",
+                params![original.observation.event_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("transitioned lookup row");
+        assert_eq!(state, "archive");
+        assert!(record_digest.is_some());
+        assert_eq!(block_id, Some(1));
+        assert_eq!(record_ordinal, Some(0));
+        assert_eq!(
+            write_hot_records(&mut transition.connection, Arm::LookupOnly, &handle, &[hot]),
+            Err(D10Error::KeyConflict),
+            "archived rows cannot be re-admitted as hot"
+        );
+        assert_eq!(
+            validate_arm(&transition.connection, Arm::LookupOnly)
+                .expect("validate transitioned store")
+                .records,
+            1
+        );
+    }
+
+    #[test]
+    fn v2_d10_debug_redaction() {
+        let root = TempRoot::new("debug-redaction").expect("temp root");
+        let mut store =
+            setup_store(&root, "debug-redaction", Arm::LookupOnly).expect("setup redaction store");
+        let (handle, auth) = session_auth(&store.connection, 0, TEST_SESSION);
+        let record = sample_record(0, 900, TEST_SESSION, 0);
+        let entry = entry_for(&record, 1, 0);
+        let block = encode_compact_block(&auth, 1, std::slice::from_ref(&entry), false)
+            .expect("encode redaction block");
+        write_compact_blocks(
+            &mut store.connection,
+            Arm::LookupOnly,
+            &handle,
+            std::slice::from_ref(&block),
+        )
+        .expect("write redaction block");
+        let decoded =
+            read_compact_block_persisted(&store.connection, 1).expect("decode redaction block");
+        let header =
+            parse_fixed_and_variable_header(&auth, 1, &block.frame).expect("redaction header");
+        let hot = hot_record_for(&record);
+
+        let header_debug = format!("{header:?}");
+        assert!(header_debug.contains("[REDACTED]"));
+        assert!(header_debug.contains("compressed_len_bytes"));
+        assert!(!header_debug.contains(&format!(
+            "{:?}",
+            &block.frame[block.header_len..block.header_len + 8]
+        )));
+
+        let entry_debug = format!("{entry:?}");
+        assert!(entry_debug.contains("[REDACTED]"));
+        assert!(entry_debug.contains(&format!(
+            "envelope_bytes_len: {}",
+            entry.envelope_bytes.len()
+        )));
+        assert!(!entry_debug.contains(&format!("{:?}", entry.envelope_bytes)));
+
+        let encoded_debug = format!("{block:?}");
+        assert!(encoded_debug.contains("[REDACTED]"));
+        assert!(encoded_debug.contains(&format!("frame_len: {}", block.frame.len())));
+        assert!(!encoded_debug.contains(&format!("{:?}", block.frame)));
+
+        let decoded_debug = format!("{decoded:?}");
+        assert!(decoded_debug.contains("[REDACTED]"));
+        assert!(!decoded_debug.contains(&format!("{:?}", entry.envelope_bytes)));
+
+        let hot_debug = format!("{hot:?}");
+        assert!(hot_debug.contains("[REDACTED]"));
+        assert!(hot_debug.contains(&format!("envelope_bytes_len: {}", hot.envelope_bytes.len())));
+        assert!(!hot_debug.contains(&format!("{:?}", hot.envelope_bytes)));
+    }
+
+    #[test]
+    fn v2_d10_malformed_frame_negative_controls() {
+        let root = TempRoot::new("malformed-frame").expect("temp root");
+        let mut store = setup_store(&root, "malformed-frame", Arm::InlineReplayTimeIndex)
+            .expect("setup malformed frame store");
+        let (handle, auth) = session_auth(&store.connection, 0, TEST_SESSION);
+        let records = [
+            sample_record(0, 0, TEST_SESSION, 0),
+            sample_record(0, 1, TEST_SESSION, 0),
+        ];
+        let entries = vec![entry_for(&records[0], 1, 0), entry_for(&records[1], 1, 1)];
+        let base_block = encode_compact_block(&auth, 1, &entries, true)
+            .expect("encode valid inline replay baseline");
+        let base_frame = base_block.frame.clone();
+        let base_payload = decode_frame_payload(&auth, 1, &base_frame);
+        let base_decoded =
+            decode_compact_frame(&auth, 1, &base_frame).expect("decode baseline frame");
+        let header_len = base_block.header_len;
+        let compressed_start = header_len;
+        assert!(base_block.compressed_len > 16);
+        let replay_start = base_decoded.layout.header_prefix
+            + base_decoded.layout.dictionaries
+            + base_decoded.layout.times
+            + base_decoded.layout.entries;
+        assert!(base_decoded.layout.inline_replay > 2);
+        let replay_count =
+            u16::from_le_bytes([base_payload[replay_start], base_payload[replay_start + 1]]);
+        assert_eq!(replay_count, 2);
+        let replay_record_len = (base_decoded.layout.inline_replay - 2) / 2;
+
+        let replay_tamper = |mutate: &dyn Fn(&mut Vec<u8>)| -> Vec<u8> {
+            let mut payload = base_payload.clone();
+            mutate(&mut payload);
+            rebuild_frame_payload(&auth, 1, &base_frame, &payload, None)
+        };
+
+        let mut cases: Vec<(&str, Vec<u8>, D10Error)> = Vec::new();
+
+        let mut short = base_frame.clone();
+        short.truncate(40);
+        cases.push(("truncate-short-header", short, D10Error::Truncated));
+
+        let mut tail_truncated = base_frame.clone();
+        tail_truncated.pop();
+        cases.push(("truncate-frame-tail", tail_truncated, D10Error::Truncated));
+
+        let mut f = base_frame.clone();
+        f[0] ^= 1;
+        cases.push(("magic", f, D10Error::Corrupt("compact magic")));
+
+        let mut f = base_frame.clone();
+        f[8] = COMPACT_VERSION + 1;
+        cases.push((
+            "frame-version",
+            f,
+            D10Error::Corrupt("unsupported compact frame version"),
+        ));
+
+        let mut f = base_frame.clone();
+        f[9] = COMPACT_CODEC + 1;
+        cases.push(("codec", f, D10Error::Corrupt("unsupported compact codec")));
+
+        let mut f = base_frame.clone();
+        f[10] = 2;
+        cases.push(("flags", f, D10Error::Corrupt("unsupported compact flags")));
+
+        let mut f = base_frame.clone();
+        f[11] = 1;
+        cases.push((
+            "reserved-byte",
+            f,
+            D10Error::Corrupt("nonzero reserved header byte"),
+        ));
+
+        let mut f = base_frame.clone();
+        f[12..14].copy_from_slice(&(COMPACT_META_VERSION + 1).to_le_bytes());
+        cases.push((
+            "metadata-version",
+            f,
+            D10Error::Corrupt("unsupported metadata version"),
+        ));
+
+        let mut f = base_frame.clone();
+        f[14..16].copy_from_slice(&0u16.to_le_bytes());
+        cases.push((
+            "record-count-zero",
+            f,
+            D10Error::Corrupt("record count exceeds the 128-record cap"),
+        ));
+
+        let mut f = base_frame.clone();
+        f[14..16].copy_from_slice(&((COMPACT_MAX_RECORDS as u16) + 1).to_le_bytes());
+        cases.push((
+            "record-count-over-cap",
+            f,
+            D10Error::Corrupt("record count exceeds the 128-record cap"),
+        ));
+
+        let mut f = base_frame.clone();
+        f[16..20].copy_from_slice(
+            &(u32::try_from(COMPACT_MAX_UNCOMPRESSED_BYTES + 1).expect("cap fits u32"))
+                .to_le_bytes(),
+        );
+        cases.push((
+            "uncompressed-over-cap",
+            f,
+            D10Error::Corrupt("uncompressed length exceeds the 256 KiB cap"),
+        ));
+
+        let mut f = base_frame.clone();
+        f[20..24].copy_from_slice(
+            &(u32::try_from(COMPACT_MAX_COMPRESSED_BYTES + 1).expect("codec cap fits u32"))
+                .to_le_bytes(),
+        );
+        cases.push((
+            "compressed-over-cap",
+            f,
+            D10Error::Corrupt("compressed length exceeds the codec cap"),
+        ));
+
+        let mut f = base_frame.clone();
+        f[56] ^= 1;
+        cases.push((
+            "header-digest",
+            f,
+            D10Error::Corrupt("block header digest mismatch"),
+        ));
+
+        let mut f = base_frame.clone();
+        f[24] ^= 1;
+        recompute_header_digest(&mut f, header_len);
+        cases.push(("payload-sha256", f, D10Error::ChecksumMismatch));
+
+        let mut f = base_frame.clone();
+        f[compressed_start + 10] ^= 0xFF;
+        cases.push((
+            "compressed-payload-corrupt",
+            f,
+            D10Error::Corrupt("Zstd payload is corrupt"),
+        ));
+
+        let mut trailing = base_frame.clone();
+        trailing.push(0);
+        cases.push(("trailing-byte", trailing, D10Error::TrailingData));
+
+        cases.push((
+            "inline-replay-count",
+            replay_tamper(&|payload| {
+                payload[replay_start..replay_start + 2].copy_from_slice(&1u16.to_le_bytes());
+            }),
+            D10Error::Corrupt("inline replay count"),
+        ));
+
+        cases.push((
+            "inline-replay-order",
+            replay_tamper(&|payload| {
+                let first = replay_start + 2;
+                let second = first + replay_record_len;
+                for offset in 0..replay_record_len {
+                    payload.swap(first + offset, second + offset);
+                }
+            }),
+            D10Error::Corrupt("inline replay keys are not strictly sorted"),
+        ));
+
+        cases.push((
+            "inline-replay-entry-mismatch",
+            replay_tamper(&|payload| {
+                payload[replay_start + 2] = 1;
+            }),
+            D10Error::Corrupt("inline replay entry differs from metadata"),
+        ));
+
+        cases.push((
+            "inline-replay-ordinal-out-of-range",
+            replay_tamper(&|payload| {
+                payload[replay_start + 2] = 2;
+            }),
+            D10Error::Corrupt("inline replay ordinal"),
+        ));
+
+        // Inline replay completeness is enforced by replay_count == record_count,
+        // the in-range unique-ordinal check, and strict key sorting; together they
+        // imply every metadata record is indexed. The replay-count and ordinal
+        // cases below cover those boundary checks.
+        cases.push((
+            "inline-replay-duplicate-ordinal",
+            replay_tamper(&|payload| {
+                payload[replay_start + 2 + replay_record_len] = payload[replay_start + 2];
+            }),
+            D10Error::Corrupt("inline replay ordinal"),
+        ));
+
+        let mut f = base_frame.clone();
+        f[compressed_start..compressed_start + 4].copy_from_slice(&[0, 0, 0, 0]);
+        cases.push((
+            "zstd-invalid-magic",
+            f,
+            D10Error::Corrupt("invalid Zstd magic"),
+        ));
+
+        let mut f = base_frame.clone();
+        f[compressed_start..compressed_start + 4].copy_from_slice(&LEGACY_ZSTD_MAGICS[0]);
+        cases.push((
+            "zstd-legacy-frame",
+            f,
+            D10Error::Corrupt("legacy Zstd frame is unsupported"),
+        ));
+
+        let mut f = base_frame.clone();
+        f[compressed_start + 4] |= 0x08;
+        cases.push((
+            "zstd-reserved-descriptor",
+            f,
+            D10Error::Corrupt("reserved Zstd descriptor bit is set"),
+        ));
+
+        let mut f = base_frame.clone();
+        f[compressed_start + 4] = 0;
+        f[compressed_start + 5] = 0xFF;
+        cases.push((
+            "zstd-window-over-cap",
+            f,
+            D10Error::Corrupt("Zstd window exceeds 256 KiB"),
+        ));
+
+        cases.push((
+            "zstd-expansion-over-declared",
+            rebuild_frame_payload(
+                &auth,
+                1,
+                &base_frame,
+                &base_payload,
+                Some(base_payload.len() - 1),
+            ),
+            D10Error::Corrupt("Zstd expansion exceeds declared length"),
+        ));
+
+        cases.push((
+            "zstd-output-shorter-than-declared",
+            rebuild_frame_payload(
+                &auth,
+                1,
+                &base_frame,
+                &base_payload,
+                Some(base_payload.len() + 1),
+            ),
+            D10Error::ChecksumMismatch,
+        ));
+
+        for (name, frame, expected) in &cases {
+            assert_eq!(
+                decode_compact_frame(&auth, 1, frame),
+                Err(expected.clone()),
+                "decode tamper case {name}"
+            );
+            let mut tampered = base_block.clone();
+            tampered.frame = frame.clone();
+            assert_eq!(
+                write_compact_blocks(
+                    &mut store.connection,
+                    Arm::InlineReplayTimeIndex,
+                    &handle,
+                    &[tampered],
+                ),
+                Err(expected.clone()),
+                "write tamper case {name}"
+            );
+            let blocks: i64 = store
+                .connection
+                .query_row("SELECT COUNT(*) FROM d10_compact_blocks", [], |row| {
+                    row.get(0)
+                })
+                .expect("count blocks after tamper");
+            assert_eq!(blocks, 0, "tamper case {name} inserted a block");
+            let time_rows: i64 = store
+                .connection
+                .query_row("SELECT COUNT(*) FROM d10_time_index", [], |row| row.get(0))
+                .expect("count time rows after tamper");
+            assert_eq!(time_rows, 0, "tamper case {name} inserted a time row");
+        }
+
+        assert_eq!(
+            zstd_decompress_bounded(&[0u8; 4], 1),
+            Err(D10Error::Corrupt("Zstd header is truncated"))
+        );
+        let mut content_over = ZSTD_MAGIC.to_vec();
+        content_over.push(0xA0);
+        content_over.extend_from_slice(
+            &(u32::try_from(COMPACT_MAX_ZSTD_WINDOW_BYTES + 1).expect("window cap fits u32"))
+                .to_le_bytes(),
+        );
+        content_over.extend_from_slice(&[0u8; 4]);
+        assert_eq!(
+            zstd_decompress_bounded(&content_over, 1),
+            Err(D10Error::Corrupt("Zstd content size exceeds 256 KiB"))
+        );
+
+        let report = write_compact_blocks(
+            &mut store.connection,
+            Arm::InlineReplayTimeIndex,
+            &handle,
+            &[base_block],
+        )
+        .expect("write valid baseline after malformed controls");
+        assert_eq!(report.inserted_blocks, 1);
+        assert_eq!(report.inserted_records, 2);
+        let summary = validate_arm(&store.connection, Arm::InlineReplayTimeIndex)
+            .expect("validate baseline after malformed controls");
+        assert_eq!(summary.blocks, 1);
+        assert_eq!(summary.records, 2);
     }
 }
