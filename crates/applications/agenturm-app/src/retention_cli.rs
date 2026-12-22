@@ -248,7 +248,7 @@ mod v2_b01_tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod v2_b05_tests {
-    use super::{execute_retention, parse};
+    use super::{execute_broker, execute_retention, parse};
     use agenturm_kernel::{Observation, ObservationIdentity, ObservationKind, ObservationStore};
     use agenturm_store::{AutomaticRetentionPolicy, Store, WorkspaceAnchor, WorkspaceLedger};
     use std::path::{Path, PathBuf};
@@ -398,6 +398,70 @@ mod v2_b05_tests {
         let store = Store::open_read_only(&db).unwrap();
         assert_eq!(store.observations().unwrap().len(), 5);
         assert!(store.retention_maintenance_status().unwrap().is_none());
+    }
+
+    #[test]
+    fn v2_b05_broker_execute_broker_run_is_bounded_and_preserves_unresolved_reason() {
+        let scratch = Scratch::new();
+        let db = scratch.0.join("history.sqlite");
+        seed_old(&db, 1201, "broker-run-session", now_ns());
+        let socket = scratch.0.join("broker.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let history = db.clone();
+        let server = std::thread::spawn(move || {
+            let mut store = Store::open_collector(&history).unwrap();
+            let allowed = std::collections::BTreeSet::new();
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().unwrap();
+                agenturm_storage_service::test_transport::serve_once(
+                    stream, &mut store, &allowed, &history,
+                )
+                .unwrap();
+            }
+        });
+        let client = agenturm_storage_service::test_transport::connect(&socket).unwrap();
+        let options = parse(&["run".into()], true).unwrap();
+
+        let first: serde_json::Value =
+            serde_json::from_str(&execute_broker(&options, &client).unwrap()).unwrap();
+        assert_eq!(first["outcome"]["removed_observations"], 500);
+        assert_eq!(first["status"]["cutoff_unix_ns"], 0);
+        let store = Store::open_read_only(&db).unwrap();
+        assert_eq!(store.observations().unwrap().len(), 701);
+        let status = store.retention_maintenance_status().unwrap().unwrap();
+        assert_eq!(status.batches_committed, 1);
+        assert_eq!(status.removed_observations, 500);
+        drop(store);
+
+        let mut sidecar = db.as_os_str().to_os_string();
+        sidecar.push(".workspace.sqlite");
+        let sidecar = PathBuf::from(sidecar);
+        std::fs::write(&sidecar, b"not a sqlite workspace sidecar").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let error = execute_broker(&options, &client).unwrap_err();
+        assert!(error.contains("protection state is unresolved"), "{error}");
+        assert!(error.contains("saved-task ledger"), "{error}");
+        assert!(!error.contains("broker history is unavailable"), "{error}");
+        server.join().unwrap();
+
+        let store = Store::open_read_only(&db).unwrap();
+        assert_eq!(store.observations().unwrap().len(), 701);
+        assert_eq!(
+            store
+                .retention_maintenance_status()
+                .unwrap()
+                .unwrap()
+                .batches_committed,
+            1
+        );
+        assert_eq!(
+            store.automatic_retention_status().unwrap().cutoff_unix_ns,
+            0
+        );
     }
 
     #[test]

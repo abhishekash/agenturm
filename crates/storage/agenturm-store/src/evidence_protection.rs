@@ -407,7 +407,7 @@ fn read_protection_meta(
     }
     let foreign_pins: i64 = connection.query_row(
         "SELECT COUNT(*) FROM agenturm_e07_evidence_pins
-         WHERE history_identity IS NULL OR history_identity <> ?1",
+         WHERE history_identity IS NOT ?1",
         [&history_identity],
         |row| row.get(0),
     )?;

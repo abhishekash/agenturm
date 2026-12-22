@@ -1540,6 +1540,94 @@ while True:
     }
 
     #[test]
+    fn v2_b05_collector_tick_waits_for_real_index_backfill_before_bounded_retention() {
+        let _env = B05EnvGuard::set(true);
+        let scratch = Scratch::new("b05-real-index-pressure");
+        let db = scratch.path().join("history.sqlite");
+        let now = b05_now_ns();
+        b05_prepare_policy_store(&db, 4097, "real-index-pressure-session", now);
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        let session_end: String = connection
+            .query_row(
+                "SELECT json_array(session_id, observed_at_unix_ns, event_id, revision, rowid)
+                 FROM agenturm_observations
+                 WHERE session_id IS NOT NULL
+                 ORDER BY session_id DESC, observed_at_unix_ns DESC, event_id DESC,
+                          revision DESC, rowid DESC
+                 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let request_end: String = connection
+            .query_row(
+                "SELECT json_array(source_id, event_id, revision)
+                 FROM agenturm_observations
+                 ORDER BY source_id DESC, event_id DESC, revision DESC
+                 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE agenturm_session_catalog_state
+                 SET ready = 0, legacy_watermark = 0, position = NULL, end_position = ?1
+                 WHERE singleton = 1",
+                [&session_end],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE agenturm_request_index_state
+                 SET ready = 0, ready_from = 0, legacy_watermark = 0,
+                     position = NULL, end_position = ?1
+                 WHERE singleton = 1",
+                [&request_end],
+            )
+            .unwrap();
+        drop(connection);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut collector = b05_open_collector(&db, scratch.path(), &stop);
+        assert!(collector.catalog_maintenance.is_some());
+
+        for tick in 1..=32 {
+            let report = collector.refresh();
+            assert!(!report.has_failures(), "tick {tick}: {}", report.summary);
+            assert_eq!(observation_count(&collector), 4097, "tick {tick}");
+            assert!(
+                collector
+                    .store
+                    .retention_maintenance_status()
+                    .unwrap()
+                    .is_none(),
+                "tick {tick}"
+            );
+            assert_eq!(
+                collector
+                    .store
+                    .automatic_retention_status()
+                    .unwrap()
+                    .cutoff_unix_ns,
+                0,
+                "tick {tick}"
+            );
+        }
+
+        let resumed = collector.refresh();
+        assert!(!resumed.has_failures(), "{}", resumed.summary);
+        assert!(collector.catalog_maintenance.is_none());
+        assert_eq!(observation_count(&collector), 3597);
+        let status = collector
+            .store
+            .retention_maintenance_status()
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, RetentionMaintenanceState::Active);
+        assert_eq!(status.removed_observations, 500);
+    }
+
+    #[test]
     fn v2_b05_collector_tick_preserves_saved_task_protection() {
         let _env = B05EnvGuard::set(true);
         let scratch = Scratch::new("b05-saved");
@@ -1730,12 +1818,16 @@ while True:
     }
 
     #[test]
-    fn v2_b05_collector_tick_fails_closed_on_weak_e07_schema_and_null_identity() {
+    fn v2_b05_collector_tick_fails_closed_on_malformed_e07_schema() {
         let _env = B05EnvGuard::set(true);
-        let scratch = Scratch::new("b05-weak-e07");
+        let scratch = Scratch::new("b05-malformed-e07");
         let db = scratch.path().join("history.sqlite");
         let now = b05_now_ns();
-        let history_identity = b05_prepare_policy_store(&db, 12, "weak-e07-session", now);
+        let history_identity = b05_prepare_policy_store(&db, 12, "malformed-e07-session", now);
+        WorkspaceLedger::open(&db)
+            .unwrap()
+            .create_task(None, "Initialize workspace", "Schema fixture")
+            .unwrap();
         let mut sidecar_path = db.as_os_str().to_os_string();
         sidecar_path.push(".workspace.sqlite");
         let sidecar = PathBuf::from(sidecar_path);
@@ -1743,8 +1835,103 @@ while True:
             let connection = rusqlite::Connection::open(&sidecar).unwrap();
             connection
                 .execute_batch(
-                    "CREATE TABLE agenturm_e07_protection_meta (
+                    "DELETE FROM agenturm_task_links;
+                     DELETE FROM agenturm_saved_tasks;
+                     CREATE TABLE agenturm_e07_protection_meta (
                          singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                         history_identity TEXT,
+                         schema_version INTEGER
+                     );
+                     CREATE TABLE agenturm_e07_evidence_pins (
+                         pin_id INTEGER PRIMARY KEY,
+                         history_identity TEXT,
+                         source_id TEXT,
+                         session_id TEXT,
+                         worker_key TEXT,
+                         turn_key TEXT,
+                         event_id TEXT,
+                         revision INTEGER,
+                         history_sequence INTEGER,
+                         event_digest BLOB,
+                         created_at_unix_ns INTEGER
+                     );
+                     CREATE INDEX agenturm_e07_evidence_pins_by_scope
+                         ON agenturm_e07_evidence_pins(history_identity, source_id, session_id, worker_key, turn_key);",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO agenturm_e07_protection_meta (singleton, history_identity, schema_version)
+                     VALUES (1, ?1, 1)",
+                    [&history_identity],
+                )
+                .unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut collector = b05_open_collector(&db, scratch.path(), &stop);
+        let report = collector.refresh();
+        assert!(report.has_failures());
+        assert!(
+            report
+                .global_failures
+                .iter()
+                .any(|failure| failure.contains("protection state is unresolved")),
+            "{}",
+            report.summary
+        );
+        assert!(
+            report
+                .global_failures
+                .iter()
+                .any(|failure| failure.contains("evidence protection schema is unrecognized")),
+            "{}",
+            report.summary
+        );
+        assert_eq!(observation_count(&collector), 12);
+        assert!(
+            collector
+                .store
+                .retention_maintenance_status()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            collector
+                .store
+                .automatic_retention_status()
+                .unwrap()
+                .cutoff_unix_ns,
+            0
+        );
+    }
+
+    #[test]
+    fn v2_b05_collector_tick_fails_closed_on_valid_e07_schema_with_null_history_identity() {
+        let _env = B05EnvGuard::set(true);
+        let scratch = Scratch::new("b05-null-e07-identity");
+        let db = scratch.path().join("history.sqlite");
+        let now = b05_now_ns();
+        let history_identity = b05_prepare_policy_store(&db, 12, "null-e07-session", now);
+        WorkspaceLedger::open(&db)
+            .unwrap()
+            .create_task(None, "Initialize workspace", "Schema fixture")
+            .unwrap();
+        let mut sidecar_path = db.as_os_str().to_os_string();
+        sidecar_path.push(".workspace.sqlite");
+        let sidecar = PathBuf::from(sidecar_path);
+        {
+            let connection = rusqlite::Connection::open(&sidecar).unwrap();
+            connection
+                .execute_batch(
+                    "DELETE FROM agenturm_task_links;
+                     DELETE FROM agenturm_saved_tasks;
+                     CREATE TABLE agenturm_e07_protection_meta (
+                         singleton INTEGER PRIMARY KEY,
                          history_identity TEXT,
                          schema_version INTEGER
                      );
@@ -1777,10 +1964,55 @@ while True:
                     "INSERT INTO agenturm_e07_evidence_pins
                      (pin_id, history_identity, source_id, session_id, worker_key, turn_key,
                       event_id, revision, history_sequence, event_digest, created_at_unix_ns)
-                     VALUES (1, NULL, 'harness.fixture', 'weak-e07-session', '', '',
-                             'weak-e07-session-event-0', 0, 1, ?1, 1)",
+                     VALUES (1, NULL, 'harness.fixture', 'null-e07-session', '', '',
+                             'null-e07-session-event-0', 0, 1, ?1, 1)",
                     [vec![0u8; 32]],
                 )
+                .unwrap();
+            connection
+                .execute_batch("PRAGMA writable_schema = ON;")
+                .unwrap();
+            connection
+                .execute(
+                    "UPDATE sqlite_schema SET sql = ?1
+                     WHERE type = 'table' AND name = 'agenturm_e07_protection_meta'",
+                    ["CREATE TABLE agenturm_e07_protection_meta (
+                        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                        history_identity TEXT NOT NULL CHECK (typeof(history_identity) = 'text' AND length(history_identity) = 32),
+                        schema_version INTEGER NOT NULL CHECK (schema_version = 1)
+                    )"],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "UPDATE sqlite_schema SET sql = ?1
+                     WHERE type = 'table' AND name = 'agenturm_e07_evidence_pins'",
+                    ["CREATE TABLE agenturm_e07_evidence_pins (
+                        pin_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        history_identity TEXT NOT NULL CHECK (typeof(history_identity) = 'text' AND length(history_identity) = 32),
+                        source_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        worker_key TEXT NOT NULL,
+                        turn_key TEXT NOT NULL,
+                        event_id TEXT NOT NULL,
+                        revision INTEGER NOT NULL CHECK (revision >= 0 AND revision <= 4294967295),
+                        history_sequence INTEGER NOT NULL CHECK (history_sequence > 0),
+                        event_digest BLOB NOT NULL CHECK (typeof(event_digest) = 'blob' AND length(event_digest) = 32),
+                        created_at_unix_ns INTEGER NOT NULL CHECK (created_at_unix_ns > 0),
+                        UNIQUE(history_identity, source_id, session_id, worker_key, turn_key, event_id, revision)
+                    )"],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "UPDATE sqlite_schema SET sql = ?1
+                     WHERE type = 'index' AND name = 'agenturm_e07_evidence_pins_by_scope'",
+                    ["CREATE INDEX agenturm_e07_evidence_pins_by_scope
+                        ON agenturm_e07_evidence_pins(history_identity, source_id, session_id, worker_key, turn_key)"],
+                )
+                .unwrap();
+            connection
+                .execute_batch("PRAGMA schema_version = 2; PRAGMA writable_schema = OFF;")
                 .unwrap();
         }
         #[cfg(unix)]
@@ -1800,6 +2032,14 @@ while True:
             "{}",
             report.summary
         );
+        assert!(
+            report
+                .global_failures
+                .iter()
+                .any(|failure| failure.contains("evidence protection ledger contains foreign pins")),
+            "{}",
+            report.summary
+        );
         assert_eq!(observation_count(&collector), 12);
         assert!(
             collector
@@ -1807,6 +2047,14 @@ while True:
                 .retention_maintenance_status()
                 .unwrap()
                 .is_none()
+        );
+        assert_eq!(
+            collector
+                .store
+                .automatic_retention_status()
+                .unwrap()
+                .cutoff_unix_ns,
+            0
         );
     }
 

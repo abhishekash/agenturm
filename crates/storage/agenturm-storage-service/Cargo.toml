@@ -19,6 +19,9 @@ agenturm-content = { path = "../../plugins/host/agenturm-content" }
 agenturm-runtime = { path = "../../plugins/host/agenturm-runtime" }
 serde_json = "1.0"
 
+[features]
+test-transport = ["agenturm-storage-service-contract/test-transport"]
+
 [dev-dependencies]
 sha2 = "0.10"
 
