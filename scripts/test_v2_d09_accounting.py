@@ -1,0 +1,967 @@
+import copy
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import storage_v2_archive_accounting as accounting
+
+
+CANDIDATE_SHA = "a" * 40
+FIXTURE = "tool-heavy"
+FIXTURE_DIGEST = hashlib.sha256(b"d09-tool-heavy-fixture-v1").hexdigest()
+
+
+def _payload(index, size):
+    seed = hashlib.sha256(f"d09-payload-{index}".encode()).digest()
+    return (seed * ((size // len(seed)) + 2))[:size]
+
+
+def _build_store(
+    path,
+    arm,
+    *,
+    baseline_rows=240,
+    baseline_payload=2048,
+    locator_rows=160,
+    blocks=8,
+    block_size=768,
+    free_rows=40,
+    free_size=1024,
+    missing_index=None,
+):
+    connection = sqlite3.connect(str(path), isolation_level=None)
+    connection.execute("PRAGMA page_size=4096")
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA synchronous=FULL")
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.execute("PRAGMA secure_delete=ON")
+    connection.execute(
+        "CREATE TABLE agenturm_store_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )
+    for key, value in (
+        ("fixture", FIXTURE),
+        ("fixture_digest", FIXTURE_DIGEST),
+        ("logical_digest", hashlib.sha256(b"d09-logical").hexdigest()),
+        ("page_digest", hashlib.sha256(b"d09-pages").hexdigest()),
+    ):
+        connection.execute(
+            "INSERT INTO agenturm_store_meta(key, value) VALUES (?, ?)",
+            (key, value),
+        )
+
+    if arm == "baseline":
+        connection.execute(
+            "CREATE TABLE agenturm_observations("
+            "id INTEGER PRIMARY KEY, session_id TEXT, "
+            "observed_at_unix_ns INTEGER, payload BLOB NOT NULL)"
+        )
+        connection.execute(
+            "CREATE INDEX agenturm_observations_by_session "
+            "ON agenturm_observations(session_id)"
+        )
+        connection.execute(
+            "CREATE INDEX agenturm_observations_by_time "
+            "ON agenturm_observations(observed_at_unix_ns)"
+        )
+        connection.execute("BEGIN")
+        for index in range(baseline_rows):
+            connection.execute(
+                "INSERT INTO agenturm_observations"
+                "(session_id, observed_at_unix_ns, payload) VALUES (?, ?, ?)",
+                (
+                    f"session-{index % 10}",
+                    index * 1000,
+                    _payload(index, baseline_payload),
+                ),
+            )
+        connection.execute("COMMIT")
+
+    elif arm == "archive":
+        unique_clause = (
+            ", UNIQUE(block_id, record_ordinal)" if missing_index != "slot" else ""
+        )
+        connection.execute(
+            "CREATE TABLE agenturm_v4_observation_locators("
+            "source_key INTEGER NOT NULL, session_id TEXT, "
+            "event_id TEXT NOT NULL COLLATE BINARY, revision INTEGER NOT NULL, "
+            "history_sequence INTEGER NOT NULL, "
+            "observed_at_unix_ns INTEGER NOT NULL, "
+            "state TEXT NOT NULL COLLATE BINARY "
+            "CHECK(state IN ('hot', 'archive', 'retired')), "
+            "block_id INTEGER, record_ordinal INTEGER, "
+            "PRIMARY KEY(source_key, event_id, revision)"
+            f"{unique_clause}) WITHOUT ROWID"
+        )
+        if missing_index != "sequence":
+            connection.execute(
+                "CREATE INDEX agenturm_v4_observation_locators_by_sequence "
+                "ON agenturm_v4_observation_locators(history_sequence)"
+            )
+        if missing_index != "owner_time":
+            connection.execute(
+                "CREATE INDEX agenturm_v5_active_locators_by_owner_time "
+                "ON agenturm_v4_observation_locators("
+                "source_key, session_id, observed_at_unix_ns DESC, "
+                "event_id COLLATE BINARY DESC, revision DESC) "
+                "WHERE state IN ('hot', 'archive')"
+            )
+        connection.execute(
+            "CREATE TABLE agenturm_evidence_blocks("
+            "block_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "source_id TEXT NOT NULL, frame BLOB NOT NULL)"
+        )
+        connection.execute(
+            "CREATE INDEX agenturm_evidence_blocks_by_owner "
+            "ON agenturm_evidence_blocks(source_id, block_id)"
+        )
+        connection.execute(
+            "CREATE TABLE agenturm_v3_replay_blocks("
+            "block_id INTEGER PRIMARY KEY, payload BLOB NOT NULL)"
+        )
+        connection.execute(
+            "CREATE TABLE agenturm_v3_replay_manifest("
+            "id INTEGER PRIMARY KEY, state TEXT NOT NULL)"
+        )
+        connection.execute("BEGIN")
+        for index in range(blocks):
+            connection.execute(
+                "INSERT INTO agenturm_evidence_blocks(source_id, frame) "
+                "VALUES (?, ?)",
+                (f"source-{index % 4}", _payload(1000 + index, block_size)),
+            )
+        for index in range(locator_rows):
+            connection.execute(
+                "INSERT INTO agenturm_v4_observation_locators("
+                "source_key, session_id, event_id, revision, history_sequence, "
+                "observed_at_unix_ns, state, block_id, record_ordinal) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    1,
+                    f"session-{index % 10}",
+                    f"event-{index:05d}",
+                    1,
+                    index + 1,
+                    index * 1000,
+                    "archive",
+                    index // 20 + 1,
+                    index % 20,
+                ),
+            )
+        for index in range(4):
+            connection.execute(
+                "INSERT INTO agenturm_v3_replay_blocks VALUES (?, ?)",
+                (index, b"replay" * 10),
+            )
+        connection.execute(
+            "INSERT INTO agenturm_v3_replay_manifest VALUES (1, 'sealed')"
+        )
+        connection.execute("COMMIT")
+    else:
+        raise ValueError(f"unknown arm: {arm}")
+
+    if free_rows:
+        connection.execute("CREATE TABLE scratch(payload BLOB NOT NULL)")
+        connection.execute("BEGIN")
+        for index in range(free_rows):
+            connection.execute(
+                "INSERT INTO scratch VALUES (?)",
+                (_payload(5000 + index, free_size),),
+            )
+        connection.execute("COMMIT")
+        connection.execute("DELETE FROM scratch")
+        connection.execute("DROP TABLE scratch")
+
+    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    connection.close()
+
+
+class ArchiveAccountingTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.workroot = self.root / "work"
+        self.workroot.mkdir()
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    # ---- fixture helpers -------------------------------------------------
+
+    def _archive_layout(
+        self,
+        name="archive",
+        *,
+        free_rows=40,
+        missing_index=None,
+    ):
+        layout = self.root / name
+        layout.mkdir(parents=True, exist_ok=False)
+        _build_store(
+            layout / "history.sqlite",
+            "archive",
+            free_rows=free_rows,
+            missing_index=missing_index,
+        )
+        return layout
+
+    def _baseline_layout(self, name="baseline", *, free_rows=0):
+        layout = self.root / name
+        layout.mkdir(parents=True, exist_ok=False)
+        _build_store(
+            layout / "history.sqlite",
+            "baseline",
+            free_rows=free_rows,
+        )
+        return layout
+
+    def _builders(
+        self,
+        *,
+        archive_free_rows=40,
+        baseline_free_rows=0,
+        missing_index=None,
+    ):
+        def baseline_builder(layout):
+            _build_store(
+                layout / "history.sqlite",
+                "baseline",
+                free_rows=baseline_free_rows,
+            )
+
+        def archive_builder(layout):
+            _build_store(
+                layout / "history.sqlite",
+                "archive",
+                free_rows=archive_free_rows,
+                missing_index=missing_index,
+            )
+
+        return {"baseline": baseline_builder, "archive": archive_builder}
+
+    def _green_report(self):
+        report = accounting.build_accounting_evidence(
+            self._builders(),
+            root=self.root / "evidence",
+            candidate_sha=CANDIDATE_SHA,
+            fixture=FIXTURE,
+            fixture_digest=FIXTURE_DIGEST,
+        )
+        return report
+
+    def _measure_archive(self, layout, *, fixture_digest=FIXTURE_DIGEST):
+        return accounting.measure_database_layout(
+            layout,
+            self.workroot,
+            candidate_sha=CANDIDATE_SHA,
+            fixture=FIXTURE,
+            fixture_digest=fixture_digest,
+            arm="archive",
+        )
+
+    # ---- allocation ------------------------------------------------------
+
+    def test_v2_d09_allocation(self):
+        layout = self._archive_layout("inventory")
+        sidecar_bytes = {
+            "history.sqlite-wal": b"",
+            "history.sqlite-shm": b"s" * 512,
+            "history.sqlite-journal": b"j" * 100,
+            "history.workspace.sqlite": b"w" * 300,
+        }
+        for name, content in sidecar_bytes.items():
+            (layout / name).write_bytes(content)
+        inventory = accounting.inventory_layout(layout)
+        self.assertEqual(inventory["status"], "ok")
+        self.assertTrue(inventory["included_once"])
+        self.assertFalse(inventory["double_counted"])
+
+        paths = [item["path"] for item in inventory["files"]]
+        self.assertEqual(len(paths), len(set(paths)))
+        self.assertEqual(
+            set(paths),
+            {"history.sqlite"} | set(sidecar_bytes),
+        )
+        for item in inventory["files"]:
+            stat_result = os.stat(layout / item["path"])
+            self.assertEqual(item["raw_bytes"], stat_result.st_size)
+            self.assertEqual(
+                item["allocated_bytes"], stat_result.st_blocks * 512
+            )
+            self.assertEqual(item["sha256"], hashlib.sha256(
+                (layout / item["path"]).read_bytes()
+            ).hexdigest())
+            self.assertIn("raw_bytes", item)
+            self.assertIn("allocated_bytes", item)
+        self.assertEqual(
+            inventory["raw_bytes"],
+            sum(item["raw_bytes"] for item in inventory["files"]),
+        )
+        self.assertEqual(
+            inventory["allocated_bytes"],
+            sum(item["allocated_bytes"] for item in inventory["files"]),
+        )
+        self.assertEqual(
+            sum(role["raw_bytes"] for role in inventory["roles"].values()),
+            inventory["raw_bytes"],
+        )
+        self.assertEqual(
+            sum(role["allocated_bytes"] for role in inventory["roles"].values()),
+            inventory["allocated_bytes"],
+        )
+        self.assertEqual(
+            inventory["sidecars"],
+            sorted(sidecar_bytes),
+        )
+        self.assertNotIn("history.sqlite", inventory["sidecars"])
+        self.assertEqual(inventory["main"]["path"], "history.sqlite")
+        self.assertEqual(inventory["main"]["role"], "main")
+        by_path = {item["path"]: item for item in inventory["files"]}
+        self.assertEqual(by_path["history.sqlite-wal"]["role"], "wal")
+        self.assertEqual(by_path["history.sqlite-shm"]["role"], "shm")
+        self.assertEqual(by_path["history.sqlite-journal"]["role"], "journal")
+        self.assertEqual(by_path["history.workspace.sqlite"]["role"], "sidecar")
+
+    def test_v2_d09_allocation_distinguishes_one_page_raw_allocation(self):
+        layout = self.root / "sparse"
+        layout.mkdir()
+        database = layout / "history.sqlite"
+        with open(database, "wb") as stream:
+            stream.write(b"x" * 8192)
+        os.truncate(database, 12288)
+        inventory = accounting.inventory_layout(layout)
+        main = inventory["main"]
+        self.assertEqual(main["raw_bytes"], 12288)
+        self.assertEqual(main["allocated_bytes"], 8192)
+        self.assertEqual(
+            main["allocated_bytes"], os.stat(database).st_blocks * 512
+        )
+        self.assertEqual(main["raw_bytes"] - main["allocated_bytes"], 4096)
+        self.assertEqual(inventory["raw_bytes"], 12288)
+        self.assertEqual(inventory["allocated_bytes"], 8192)
+
+    def test_v2_d09_allocation_binds_facts_and_never_writes_source(self):
+        layout = self._archive_layout("binding")
+        before = accounting.inventory_layout(layout)
+        measure = self._measure_archive(layout)
+        after = accounting.inventory_layout(layout)
+        self.assertEqual(after["files"], before["files"])
+        self.assertEqual(after["raw_bytes"], before["raw_bytes"])
+        self.assertEqual(after["allocated_bytes"], before["allocated_bytes"])
+
+        facts = measure["facts"]
+        self.assertTrue(facts["source_unchanged"])
+        self.assertEqual(facts["writable_source_opens"], 0)
+        self.assertTrue(facts["inspection_copy_used"])
+        self.assertEqual(facts["integrity"], "ok")
+
+        binding = measure["binding"]
+        self.assertEqual(binding["candidate_sha"], CANDIDATE_SHA)
+        self.assertEqual(binding["fixture"], FIXTURE)
+        self.assertEqual(binding["fixture_digest"], FIXTURE_DIGEST)
+        self.assertEqual(binding["page_size"], 4096)
+        self.assertEqual(binding["journal_mode"], "wal")
+        self.assertEqual(binding["sqlite_version"], sqlite3.sqlite_version)
+        self.assertEqual(binding["meta_fixture_digest"], FIXTURE_DIGEST)
+        self.assertTrue(binding["meta_matches_fixture_digest"])
+        self.assertEqual(accounting.validate_binding(binding), [])
+        self.assertEqual(
+            accounting.validate_binding(binding, expected=binding), []
+        )
+
+        for key, value in (
+            ("candidate_sha", "b" * 40),
+            ("fixture_digest", "0" * 64),
+            ("page_size", 8192),
+            ("journal_mode", "delete"),
+            ("sqlite_version", "0.0.0"),
+        ):
+            with self.subTest(key=key):
+                bad = copy.deepcopy(binding)
+                bad[key] = value
+                self.assertTrue(
+                    accounting.validate_binding(bad, expected=binding)
+                )
+        for key in (
+            "candidate_sha",
+            "fixture_digest",
+            "page_size",
+            "journal_mode",
+            "sqlite_version",
+        ):
+            with self.subTest(missing=key):
+                bad = copy.deepcopy(binding)
+                del bad[key]
+                self.assertTrue(
+                    accounting.validate_binding(bad, expected=binding)
+                )
+        with self.subTest(format="candidate_sha"):
+            bad = copy.deepcopy(binding)
+            bad["candidate_sha"] = "not-a-sha"
+            self.assertTrue(accounting.validate_binding(bad))
+
+        wrong = self._measure_archive(layout, fixture_digest="f" * 64)
+        self.assertFalse(wrong["binding"]["meta_matches_fixture_digest"])
+        self.assertTrue(accounting.validate_binding(wrong["binding"]))
+
+    # ---- indexes and reconciliation -------------------------------------
+
+    def test_v2_d09_indexes(self):
+        layout = self._archive_layout("indexes")
+        measure = self._measure_archive(layout)
+        attribution = measure["attribution"]
+        reconciliation = measure["reconciliation"]
+        self.assertTrue(attribution["dbstat_available"])
+        self.assertEqual(attribution["status"], "OK")
+        self.assertFalse(attribution["missing_dbstat"])
+        self.assertEqual(attribution["unknown_ownership"], [])
+        self.assertEqual(attribution["duplicate_objects"], [])
+        self.assertEqual(attribution["missing_locator_indexes"], [])
+
+        group = attribution["groups"][accounting.LOCATOR_TABLE]
+        objects = {item["name"]: item for item in group["objects"]}
+        self.assertEqual(
+            set(objects),
+            {
+                accounting.LOCATOR_TABLE,
+                accounting.OWNER_TIME_INDEX,
+                accounting.SLOT_UNIQUENESS_INDEX,
+                accounting.SEQUENCE_INDEX,
+            },
+        )
+        for item in objects.values():
+            self.assertEqual(item["tbl_name"], accounting.LOCATOR_TABLE)
+        self.assertEqual(objects[accounting.LOCATOR_TABLE]["type"], "table")
+        for index_name in (
+            accounting.OWNER_TIME_INDEX,
+            accounting.SLOT_UNIQUENESS_INDEX,
+            accounting.SEQUENCE_INDEX,
+        ):
+            self.assertEqual(objects[index_name]["type"], "index")
+            self.assertGreater(objects[index_name]["bytes"], 0)
+            self.assertGreater(objects[index_name]["pages"], 0)
+
+        locator_indexes = attribution["locator_indexes"]
+        for key, index_name in (
+            ("owner_time", accounting.OWNER_TIME_INDEX),
+            ("slot_uniqueness", accounting.SLOT_UNIQUENESS_INDEX),
+            ("sequence", accounting.SEQUENCE_INDEX),
+        ):
+            self.assertTrue(locator_indexes[key]["present"])
+            self.assertTrue(locator_indexes[key]["attributed_to_locator"])
+            self.assertEqual(locator_indexes[key]["name"], index_name)
+            self.assertEqual(
+                locator_indexes[key]["bytes"], objects[index_name]["bytes"]
+            )
+        self.assertEqual(
+            locator_indexes["slot_uniqueness"]["origin"], "u"
+        )
+
+        table_bytes = objects[accounting.LOCATOR_TABLE]["bytes"]
+        sequence_bytes = objects[accounting.SEQUENCE_INDEX]["bytes"]
+        owner_bytes = objects[accounting.OWNER_TIME_INDEX]["bytes"]
+        slot_bytes = objects[accounting.SLOT_UNIQUENESS_INDEX]["bytes"]
+        locator = attribution["components"]["locator"]
+        self.assertEqual(
+            locator["bytes"], table_bytes + sequence_bytes + owner_bytes + slot_bytes
+        )
+        self.assertEqual(
+            locator["bytes"] - (table_bytes + sequence_bytes),
+            owner_bytes + slot_bytes,
+        )
+        self.assertFalse(locator["included_in_physical_total"])
+        self.assertTrue(attribution["components"]["replay"]["present"])
+        self.assertGreater(attribution["components"]["replay"]["bytes"], 0)
+        self.assertTrue(attribution["components"]["blob"]["present"])
+        self.assertGreater(attribution["components"]["blob"]["bytes"], 0)
+
+        self.assertTrue(reconciliation["reconciled"])
+        self.assertEqual(reconciliation["status"], "OK")
+        self.assertGreater(reconciliation["freelist_pages"], 0)
+        self.assertEqual(
+            reconciliation["page_count"],
+            reconciliation["live_pages"]
+            + reconciliation["freelist_pages"]
+            + reconciliation["structural_overhead_pages"],
+        )
+        self.assertEqual(
+            reconciliation["main_raw_bytes"],
+            reconciliation["live_bytes"]
+            + reconciliation["freelist_bytes"]
+            + reconciliation["structural_overhead_bytes"],
+        )
+        self.assertEqual(
+            reconciliation["freelist_pages"], measure["facts"]["freelist_count"]
+        )
+        self.assertGreaterEqual(reconciliation["sqlite_internal_live_pages"], 2)
+        self.assertFalse(reconciliation["freelist_is_disk_savings"])
+        physical = reconciliation["physical"]
+        self.assertEqual(
+            physical["layout_raw_bytes"], measure["inventory"]["raw_bytes"]
+        )
+        self.assertEqual(
+            physical["layout_allocated_bytes"],
+            measure["inventory"]["allocated_bytes"],
+        )
+        self.assertEqual(
+            physical["layout_allocated_bytes"],
+            sum(
+                item["allocated_bytes"]
+                for item in measure["inventory"]["files"]
+            ),
+        )
+        self.assertTrue(physical["included_once"])
+        self.assertFalse(physical["double_counted"])
+        self.assertFalse(physical["logical_components_added_to_physical_total"])
+        self.assertFalse(physical["components_added_to_physical_total"])
+        self.assertFalse(physical["logical_pages_added_to_physical_total"])
+        self.assertFalse(physical["freelist_subtracted_from_physical_total"])
+
+    def test_v2_d09_indexes_missing_dbstat_unknown_and_duplicates_fail(self):
+        layout = self._archive_layout("index-check")
+        facts = accounting.inspect_database_readonly(layout, self.workroot)
+        inventory = accounting.inventory_layout(layout)
+
+        missing = accounting.group_dbstat(
+            facts["schema"],
+            None,
+            dbstat_available=False,
+            dbstat_reason="no such table: dbstat",
+            index_list_locators=facts["index_list_locators"],
+            arm="archive",
+        )
+        self.assertFalse(missing["dbstat_available"])
+        self.assertTrue(missing["missing_dbstat"])
+        self.assertEqual(missing["status"], "INCOMPLETE")
+        self.assertTrue(
+            any("dbstat" in failure.lower() for failure in missing["failures"])
+        )
+        missing_reconciliation = accounting.reconcile_database(
+            facts, inventory, missing, arm="archive"
+        )
+        self.assertFalse(missing_reconciliation["reconciled"])
+        self.assertEqual(missing_reconciliation["status"], "INCOMPLETE")
+
+        unknown_row = {
+            "name": "mystery_orphan_index",
+            "pages": 2,
+            "bytes": 8192,
+        }
+        unknown = accounting.group_dbstat(
+            facts["schema"],
+            list(facts["dbstat"]["rows"]) + [unknown_row],
+            index_list_locators=facts["index_list_locators"],
+            arm="archive",
+        )
+        self.assertEqual(unknown["status"], "FAIL")
+        self.assertEqual(
+            [item["name"] for item in unknown["unknown_ownership"]],
+            ["mystery_orphan_index"],
+        )
+        self.assertEqual(unknown["unknown_ownership"][0]["bytes"], 8192)
+        self.assertNotIn(
+            "sqlite_schema",
+            [item["name"] for item in unknown["unknown_ownership"]],
+        )
+        self.assertTrue(
+            any("unknown" in failure.lower() for failure in unknown["failures"])
+        )
+
+        duplicate_rows = list(facts["dbstat"]["rows"])
+        duplicate_rows.append(dict(duplicate_rows[0]))
+        duplicated = accounting.group_dbstat(
+            facts["schema"],
+            duplicate_rows,
+            index_list_locators=facts["index_list_locators"],
+            arm="archive",
+        )
+        self.assertEqual(duplicated["status"], "FAIL")
+        self.assertEqual(
+            duplicated["duplicate_objects"], [duplicate_rows[0]["name"]]
+        )
+        duplicated_reconciliation = accounting.reconcile_database(
+            facts, inventory, duplicated, arm="archive"
+        )
+        self.assertFalse(duplicated_reconciliation["reconciled"])
+        self.assertEqual(duplicated_reconciliation["status"], "FAIL")
+
+        for missing_key, missing_name in (
+            ("owner_time", accounting.OWNER_TIME_INDEX),
+            ("slot", accounting.SLOT_UNIQUENESS_INDEX),
+            ("sequence", accounting.SEQUENCE_INDEX),
+        ):
+            with self.subTest(missing_index=missing_key):
+                variant = self._archive_layout(
+                    f"missing-{missing_key}", missing_index=missing_key
+                )
+                result = self._measure_archive(variant)
+                self.assertEqual(result["attribution"]["status"], "FAIL")
+                self.assertIn(
+                    missing_name,
+                    result["attribution"]["missing_locator_indexes"],
+                )
+                self.assertFalse(
+                    result["reconciliation"]["reconciled"]
+                )
+                self.assertEqual(result["reconciliation"]["status"], "FAIL")
+
+    # ---- reclamation and lifecycle --------------------------------------
+
+    def test_v2_d09_reclaim(self):
+        layout = self._archive_layout("reclaim", free_rows=80)
+        source_before = accounting.inventory_layout(layout)
+        measure = self._measure_archive(layout)
+        reconciliation = measure["reconciliation"]
+        free_pages = measure["facts"]["freelist_count"]
+        self.assertGreater(free_pages, 0)
+        self.assertEqual(reconciliation["freelist_pages"], free_pages)
+        self.assertGreater(reconciliation["freelist_bytes"], 0)
+        self.assertEqual(
+            reconciliation["physical"]["layout_allocated_bytes"],
+            source_before["allocated_bytes"],
+        )
+        self.assertFalse(reconciliation["freelist_is_disk_savings"])
+        self.assertFalse(
+            reconciliation["physical"]["freelist_subtracted_from_physical_total"]
+        )
+
+        evidence_path = self.root / "reclaim-evidence.json"
+        result = accounting.vacuum_into_copy(
+            layout,
+            self.workroot,
+            evidence_path=evidence_path,
+        )
+        self.assertEqual(result["status"], "COMPLETE")
+        self.assertTrue(result["complete"])
+        self.assertIsNone(result["interruption"])
+        self.assertEqual(result["vacuum_connection_target"], "disposable_copy")
+        self.assertEqual(result["source_writable_opens"], 0)
+        self.assertTrue(result["source_hashes_unchanged"])
+        self.assertTrue(result["source_inventory_unchanged"])
+        self.assertFalse(result["free_pages_are_disk_savings"])
+        self.assertEqual(result["vacuumed"]["freelist_pages"], 0)
+        self.assertEqual(result["vacuumed"]["journal_mode"], "delete")
+        self.assertTrue(result["integrity"]["passed"])
+        self.assertEqual(result["integrity"]["input"], "ok")
+        self.assertEqual(result["integrity"]["vacuumed"], "ok")
+        self.assertTrue(result["a03_public_parity"]["passed"])
+        self.assertEqual(
+            result["a03_public_parity"]["input_digest"],
+            result["a03_public_parity"]["vacuumed_digest"],
+        )
+        self.assertEqual(
+            result["a03_public_parity"]["input_row_counts"],
+            result["a03_public_parity"]["vacuumed_row_counts"],
+        )
+        self.assertEqual(
+            result["vacuumed"]["meta_fixture_digest"], FIXTURE_DIGEST
+        )
+        self.assertGreater(result["reclaimed"]["raw_bytes"], 0)
+        self.assertGreater(result["reclaimed"]["allocated_bytes"], 0)
+        self.assertEqual(
+            result["reclaimed"]["raw_bytes"],
+            result["input"]["main_raw_bytes"] - result["vacuumed"]["raw_bytes"],
+        )
+        self.assertGreaterEqual(
+            result["reclaimed"]["raw_bytes"],
+            result["input"]["freelist_pages"] * result["input"]["page_size"],
+        )
+        self.assertEqual(
+            result["reclaimed"]["allocated_bytes"],
+            result["input"]["main_allocated_bytes"]
+            - result["vacuumed"]["allocated_bytes"],
+        )
+        self.assertEqual(result["reclaimed"]["free_pages_removed"], free_pages)
+        self.assertGreater(result["elapsed_ms"], 0.0)
+        self.assertGreaterEqual(result["peak_temporary_disk_bytes"], 0)
+        self.assertGreaterEqual(
+            result["peak_temporary_disk_bytes"],
+            result["vacuumed"]["raw_bytes"],
+        )
+        self.assertIsInstance(result["free_space_before_bytes"], int)
+        self.assertIsInstance(result["free_space_after_bytes"], int)
+        self.assertGreaterEqual(result["free_space_before_bytes"], 0)
+        self.assertGreaterEqual(result["free_space_after_bytes"], 0)
+        self.assertTrue(result["temporary_disk_samples"])
+        self.assertFalse(result["workspace_preserved"])
+        self.assertFalse(Path(result["workspace"]).exists())
+        self.assertTrue(evidence_path.exists())
+        persisted = json.loads(evidence_path.read_text())
+        self.assertEqual(persisted["status"], "COMPLETE")
+        self.assertEqual(persisted["schema"], accounting.RECLAMATION_SCHEMA)
+
+        source_after = accounting.inventory_layout(layout)
+        self.assertEqual(source_after["files"], source_before["files"])
+        self.assertEqual(source_after["raw_bytes"], source_before["raw_bytes"])
+        self.assertEqual(
+            source_after["allocated_bytes"], source_before["allocated_bytes"]
+        )
+
+    def test_v2_d09_reclaim_compares_sealed_checkpoint_rebuilt_pairs(self):
+        report = self._green_report()
+        self.assertEqual(report["schema"], accounting.SCHEMA)
+        self.assertEqual(
+            set(report["stages"]), {"sealed", "post_checkpoint", "rebuilt"}
+        )
+        self.assertEqual(
+            set(report["stages"]["sealed"]), {"baseline", "archive"}
+        )
+        lifecycle = report["lifecycle"]
+        self.assertTrue(lifecycle["supported"])
+        self.assertFalse(lifecycle["hand_vacuumed"])
+        self.assertFalse(lifecycle["cherry_picked"])
+        self.assertEqual(
+            lifecycle["stages"], ["sealed", "post_checkpoint", "rebuilt"]
+        )
+        for arm in ("baseline", "archive"):
+            arm_lifecycle = lifecycle["arms"][arm]
+            self.assertTrue(arm_lifecycle["identical"])
+            self.assertEqual(
+                arm_lifecycle["sealed_main_sha256"],
+                arm_lifecycle["post_checkpoint_main_sha256"],
+            )
+            self.assertEqual(
+                arm_lifecycle["sealed_main_sha256"],
+                arm_lifecycle["rebuilt_main_sha256"],
+            )
+            for stage in ("sealed", "post_checkpoint", "rebuilt"):
+                entry = report["stages"][stage][arm]
+                self.assertEqual(entry["reclamation"]["status"], "COMPLETE")
+                self.assertTrue(entry["reclamation"]["complete"])
+                self.assertTrue(entry["reclamation"]["integrity"]["passed"])
+                self.assertTrue(
+                    entry["reclamation"]["a03_public_parity"]["passed"]
+                )
+                self.assertTrue(entry["reconciliation"]["reconciled"])
+                self.assertEqual(entry["binding"]["candidate_sha"], CANDIDATE_SHA)
+                self.assertEqual(
+                    entry["binding"]["fixture_digest"], FIXTURE_DIGEST
+                )
+                self.assertEqual(entry["binding"]["page_size"], 4096)
+                self.assertEqual(entry["binding"]["journal_mode"], "wal")
+                self.assertEqual(
+                    entry["binding"]["sqlite_version"], sqlite3.sqlite_version
+                )
+        self.assertTrue(report["stage_comparison"]["all_identical"])
+        self.assertTrue(report["lifecycle"]["paired_fixture_identical"])
+        self.assertEqual(report["binding"]["candidate_sha"], CANDIDATE_SHA)
+        self.assertEqual(report["binding"]["fixture_digest"], FIXTURE_DIGEST)
+        self.assertIn("D12U", report["reusable_evidence_fields"])
+        self.assertIn("D12T", report["reusable_evidence_fields"])
+        self.assertIn("D14", report["reusable_evidence_fields"])
+        for field in (
+            "binding",
+            "inventory",
+            "attribution",
+            "reconciliation",
+            "reclamation",
+        ):
+            for target in ("D12U", "D12T", "D14"):
+                self.assertIn(field, report["reusable_evidence_fields"][target])
+
+        gate = report["gate"]
+        self.assertEqual(gate["status"], "PASS")
+        self.assertEqual(
+            {name: check["status"] for name, check in gate["checks"].items()},
+            {
+                "v2_d09_binding": "PASS",
+                "v2_d09_inventory": "PASS",
+                "v2_d09_indexes": "PASS",
+                "v2_d09_lifecycle": "PASS",
+                "v2_d09_reclamation": "PASS",
+                "v2_d09_physical": "PASS",
+            },
+        )
+        self.assertLessEqual(
+            gate["checks"]["v2_d09_physical"]["archive_baseline_ratio"],
+            accounting.D08_SIZE_NUMERATOR / accounting.D08_SIZE_DENOMINATOR,
+        )
+
+    def test_v2_d09_reclaim_red_control_fails_physical_gate_with_free_pages(self):
+        report = accounting.build_accounting_evidence(
+            self._builders(archive_free_rows=1100),
+            root=self.root / "red-evidence",
+            candidate_sha=CANDIDATE_SHA,
+            fixture=FIXTURE,
+            fixture_digest=FIXTURE_DIGEST,
+        )
+        gate = report["gate"]
+        physical = gate["checks"]["v2_d09_physical"]
+        self.assertEqual(physical["status"], "FAIL")
+        self.assertGreater(physical["archive_baseline_ratio"], 1.0)
+        self.assertFalse(physical["passed"])
+        self.assertEqual(gate["status"], "FAIL")
+        archive = report["stages"]["sealed"]["archive"]
+        self.assertGreater(archive["reconciliation"]["freelist_pages"], 0)
+        self.assertGreater(archive["reclamation"]["reclaimed"]["raw_bytes"], 0)
+        self.assertEqual(archive["reclamation"]["status"], "COMPLETE")
+
+    def test_v2_d09_reclaim_gate_rejects_hand_vacuumed_cherry_picked_and_bad_evidence(self):
+        report = self._green_report()
+        root = self.root / "evidence"
+
+        mutated = copy.deepcopy(report)
+        mutated["lifecycle"]["hand_vacuumed"] = True
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=root
+        )
+        self.assertEqual(gate["checks"]["v2_d09_lifecycle"]["status"], "FAIL")
+        self.assertNotEqual(gate["status"], "PASS")
+
+        mutated = copy.deepcopy(report)
+        mutated["lifecycle"]["cherry_picked"] = True
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=root
+        )
+        self.assertEqual(gate["checks"]["v2_d09_lifecycle"]["status"], "FAIL")
+        self.assertNotEqual(gate["status"], "PASS")
+
+        mutated = copy.deepcopy(report)
+        mutated["lifecycle"].pop("supported")
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=root
+        )
+        self.assertEqual(gate["checks"]["v2_d09_lifecycle"]["status"], "BLOCKED")
+        self.assertEqual(gate["status"], "BLOCKED")
+
+        mutated = copy.deepcopy(report)
+        del mutated["stages"]["rebuilt"]
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=root
+        )
+        self.assertEqual(gate["checks"]["v2_d09_lifecycle"]["status"], "BLOCKED")
+        self.assertNotEqual(gate["status"], "PASS")
+
+        mutated = copy.deepcopy(report)
+        mutated["stages"]["sealed"]["archive"]["reclamation"]["status"] = "INCOMPLETE"
+        mutated["stages"]["sealed"]["archive"]["reclamation"]["complete"] = False
+        mutated["stages"]["sealed"]["archive"]["reclamation"]["interruption"] = {
+            "kind": "cancelled",
+            "phase": "during_vacuum",
+        }
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=root
+        )
+        self.assertEqual(
+            gate["checks"]["v2_d09_reclamation"]["status"], "INCOMPLETE"
+        )
+        self.assertEqual(gate["status"], "INCOMPLETE")
+
+        mutated = copy.deepcopy(report)
+        mutated["stages"]["sealed"]["archive"]["attribution"][
+            "locator_indexes"
+        ]["owner_time"]["present"] = False
+        mutated["stages"]["sealed"]["archive"]["attribution"][
+            "locator_indexes"
+        ]["owner_time"]["attributed_to_locator"] = False
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=root
+        )
+        self.assertEqual(gate["checks"]["v2_d09_indexes"]["status"], "FAIL")
+        self.assertNotEqual(gate["status"], "PASS")
+
+        mutated = copy.deepcopy(report)
+        mutated["stages"]["sealed"]["baseline"]["inventory"]["raw_bytes"] += 4096
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=root
+        )
+        self.assertEqual(gate["checks"]["v2_d09_inventory"]["status"], "FAIL")
+        self.assertNotEqual(gate["status"], "PASS")
+
+        mutated = copy.deepcopy(report)
+        mutated["binding"]["fixture_digest"] = "0" * 64
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=root
+        )
+        self.assertEqual(gate["checks"]["v2_d09_binding"]["status"], "FAIL")
+        self.assertNotEqual(gate["status"], "PASS")
+
+    # ---- interruption ----------------------------------------------------
+
+    def test_v2_d09_interruption(self):
+        layout = self._archive_layout("interrupt-disk-full")
+        before = accounting.inventory_layout(layout)
+        evidence_path = self.root / "disk-full-evidence.json"
+        result = accounting.vacuum_into_copy(
+            layout,
+            self.workroot,
+            evidence_path=evidence_path,
+            interruption_plan={"kind": "disk_full"},
+            free_space_override=0,
+        )
+        self.assertEqual(result["status"], "INCOMPLETE")
+        self.assertFalse(result["complete"])
+        self.assertTrue(result["partial_evidence_preserved"])
+        self.assertEqual(result["interruption"]["kind"], "disk_full")
+        self.assertEqual(result["interruption"]["phase"], "free_space_preflight")
+        self.assertEqual(result["free_space_before_bytes"], 0)
+        self.assertTrue(result["source_hashes_unchanged"])
+        self.assertTrue(result["source_inventory_unchanged"])
+        self.assertEqual(result["source_writable_opens"], 0)
+        self.assertIsNone(result["vacuumed"])
+        self.assertFalse(result["integrity"]["passed"])
+        self.assertGreaterEqual(result["elapsed_ms"], 0.0)
+        self.assertGreaterEqual(result["peak_temporary_disk_bytes"], 0)
+        self.assertTrue(result["workspace_preserved"])
+        self.assertTrue(Path(result["workspace"]).exists())
+        self.assertTrue(evidence_path.exists())
+        persisted = json.loads(evidence_path.read_text())
+        self.assertEqual(persisted["status"], "INCOMPLETE")
+        self.assertFalse(persisted["complete"])
+        self.assertEqual(persisted["interruption"]["kind"], "disk_full")
+
+        after = accounting.inventory_layout(layout)
+        self.assertEqual(after["files"], before["files"])
+        self.assertEqual(after["raw_bytes"], before["raw_bytes"])
+        self.assertEqual(after["allocated_bytes"], before["allocated_bytes"])
+
+    def test_v2_d09_interruption_cancellation_mid_vacuum_preserves_source(self):
+        layout = self._archive_layout("interrupt-cancel")
+        before = accounting.inventory_layout(layout)
+        evidence_path = self.root / "cancel-evidence.json"
+        result = accounting.vacuum_into_copy(
+            layout,
+            self.workroot,
+            evidence_path=evidence_path,
+            interruption_plan={
+                "kind": "cancelled",
+                "phase": "during_vacuum",
+            },
+        )
+        self.assertEqual(result["status"], "INCOMPLETE")
+        self.assertFalse(result["complete"])
+        self.assertTrue(result["partial_evidence_preserved"])
+        self.assertEqual(result["interruption"]["kind"], "cancelled")
+        self.assertEqual(result["interruption"]["phase"], "during_vacuum")
+        self.assertIn("interrupt", result["interruption"]["reason"].lower())
+        self.assertTrue(result["source_hashes_unchanged"])
+        self.assertTrue(result["source_inventory_unchanged"])
+        self.assertEqual(result["source_writable_opens"], 0)
+        self.assertIsNone(result["vacuumed"])
+        self.assertFalse(result["integrity"]["passed"])
+        self.assertGreaterEqual(result["elapsed_ms"], 0.0)
+        self.assertGreaterEqual(result["peak_temporary_disk_bytes"], 0)
+        self.assertTrue(result["workspace_preserved"])
+        self.assertTrue(Path(result["workspace"]).exists())
+        self.assertTrue(evidence_path.exists())
+        persisted = json.loads(evidence_path.read_text())
+        self.assertEqual(persisted["status"], "INCOMPLETE")
+        self.assertEqual(persisted["interruption"]["kind"], "cancelled")
+
+        after = accounting.inventory_layout(layout)
+        self.assertEqual(after["files"], before["files"])
+        self.assertEqual(after["raw_bytes"], before["raw_bytes"])
+        self.assertEqual(after["allocated_bytes"], before["allocated_bytes"])
+
+
+if __name__ == "__main__":
+    unittest.main()

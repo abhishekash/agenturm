@@ -1,0 +1,669 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>D09 archive index accounting and physical reclamation</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f7fb;
+      --surface: #fff;
+      --text: #172033;
+      --muted: #526078;
+      --border: #d7deea;
+      --accent: #2056a8;
+      --warn-bg: #fff1d6;
+      --warn-text: #673d00;
+      --ok-bg: #e4f4e8;
+      --ok-text: #124a22;
+      --bad-bg: #fde7e7;
+      --bad-text: #7a1717;
+      --code-bg: #edf1f7;
+      font: 16px/1.65 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+        sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #10141d;
+        --surface: #191f2b;
+        --text: #e8edf6;
+        --muted: #b0bbcd;
+        --border: #354052;
+        --accent: #8db9ff;
+        --warn-bg: #3a2a12;
+        --warn-text: #ffe0a6;
+        --ok-bg: #15351f;
+        --ok-text: #b8f0c8;
+        --bad-bg: #3b1a1a;
+        --bad-text: #ffc4c4;
+        --code-bg: #242d3b;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: clamp(1rem, 4vw, 3rem);
+      background: var(--bg);
+      color: var(--text);
+    }
+    main {
+      max-width: 920px;
+      margin: 0 auto;
+      padding: clamp(1.25rem, 4vw, 3rem);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 1rem;
+      box-shadow: 0 1rem 3rem rgb(20 35 60 / 8%);
+    }
+    h1, h2, h3 { line-height: 1.2; }
+    h1 { font-size: clamp(1.8rem, 5vw, 2.6rem); }
+    h2 {
+      margin-top: 2rem;
+      padding-bottom: .45rem;
+      border-bottom: 1px solid var(--border);
+      font-size: 1.35rem;
+    }
+    h3 { margin-top: 1.4rem; font-size: 1.05rem; }
+    p, li { max-width: 80ch; }
+    li + li { margin-top: .45rem; }
+    code, pre, table {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+    code {
+      padding: .08rem .28rem;
+      overflow-wrap: anywhere;
+      background: var(--code-bg);
+      border-radius: .25rem;
+    }
+    pre {
+      padding: 1rem;
+      overflow-x: auto;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: .6rem;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    table {
+      display: block;
+      max-width: 100%;
+      overflow-x: auto;
+      border-collapse: collapse;
+      font-size: .88rem;
+    }
+    th, td {
+      padding: .45rem .6rem;
+      border: 1px solid var(--border);
+      text-align: left;
+      vertical-align: top;
+    }
+    th { color: var(--accent); }
+    td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .status {
+      padding: 1rem 1.1rem;
+      color: var(--warn-text);
+      background: var(--warn-bg);
+      border-left: .3rem solid #d88a16;
+      border-radius: .4rem;
+      font-weight: 650;
+    }
+    .note {
+      padding: .85rem 1rem;
+      background: var(--code-bg);
+      border-left: .3rem solid var(--accent);
+      border-radius: .4rem;
+    }
+    .pass { color: var(--ok-text); background: var(--ok-bg); font-weight: 650; }
+    .fail { color: var(--bad-text); background: var(--bad-bg); font-weight: 650; }
+    .muted { color: var(--muted); }
+    @media (max-width: 520px) {
+      body { padding: .5rem; }
+      main { padding: 1rem; border-radius: .6rem; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <h1>D09 archive index accounting and physical reclamation</h1>
+
+  <p class="status">Current result: D09 accounting implementation and synthetic
+  controls PASS; the reproduced D08R sealed evidence FAILs the physical
+  ceiling and is BLOCKED for incomplete lifecycle/reclamation evidence. This
+  review does not qualify D08R, does not choose or allocate an archive format,
+  and does not change the D08 gate or its tests.</p>
+
+  <p>The real D08R tool-heavy pair is sealed-only evidence: its archive
+  allocates 14,409,728 bytes against a 12,861,440-byte baseline (allocated), a
+  ratio of <code>1.120382</code> against the D08 ceiling of
+  <code>0.30</code>. The D09 gate therefore reports
+  <code>physical FAIL</code>, <code>lifecycle BLOCKED</code>, and
+  <code>reclamation BLOCKED</code>, with overall status <code>FAIL</code>.</p>
+
+  <p>The synthetic supported-lifecycle pair in
+  <code>scripts/test_v2_d09_accounting.py</code> passes all six D09 checks. It
+  is a disposable control for the accounting, lifecycle and reclamation
+  machinery, not an A06/D08R fixture measurement or a qualification result.</p>
+
+  <h2>Scope and method</h2>
+
+  <p><code>scripts/storage_v2_archive_accounting.py</code> adds the D09
+  accounting and measurement layer without modifying
+  <code>scripts/storage_v2_archive_gate.py</code>,
+  <code>scripts/storage_v2_compare.py</code>, or their tests. It provides CLI
+  subcommands:</p>
+
+<pre># Measure selected stage/arm layouts into a report; never opens source DBs writable.
+python3 -B scripts/storage_v2_archive_accounting.py measure \
+  --stage sealed=baseline=/path/to/baseline-layout \
+  --stage sealed=archive=/path/to/archive-layout \
+  --candidate-sha &lt;40-hex-sha&gt; --fixture tool-heavy \
+  --fixture-digest &lt;64-hex-digest&gt; --scratch-root /tmp/d09-scratch \
+  --evidence-out /tmp/d09-report.json
+
+# Evaluate a complete report, independently re-inventorying and re-measuring
+# the sealed artifacts under an artifact root.
+python3 -B scripts/storage_v2_archive_accounting.py gate \
+  --evidence /tmp/d09-report.json --artifact-root /path/to/evidence-root</pre>
+
+  <p><code>-</code> can be used for <code>--evidence</code> (stdin). Gate exit
+  codes are <code>0</code> for <code>PASS</code>, <code>1</code> for
+  <code>FAIL</code>/<code>INCOMPLETE</code>, and <code>2</code> for
+  <code>BLOCKED</code>. <code>build_accounting_evidence</code> in the Python
+  module builds a complete report from supported lifecycle builders, including
+  the sealed build, an independently checkpointed copy, a separately rebuilt
+  identical pair, and paired <code>VACUUM INTO</code> measurements. Schema
+  constants are:</p>
+
+  <ul>
+    <li>accounting report: <code>agenturm-storage-v2-archive-accounting/1</code>;</li>
+    <li>reclamation report: <code>agenturm-storage-v2-archive-reclamation/1</code>;</li>
+    <li>lifecycle attestation: <code>agenturm-storage-v2-archive-lifecycle/1</code>;</li>
+    <li>binding, attribution, reconciliation and gate summaries: their respective
+      <code>agenturm-storage-v2-archive-*/1</code> schemas.</li>
+  </ul>
+
+  <h3>Layout inventory: raw length and allocation are separate</h3>
+
+  <p>Every regular file in a layout directory is inventoried recursively and
+  counted once. Each entry records relative <code>path</code>,
+  <code>role</code>, raw <code>raw_bytes</code> (<code>st_size</code>),
+  filesystem <code>allocated_bytes</code> (<code>st_blocks * 512</code>),
+  <code>sha256</code>, and <code>nlink</code>. The report keeps separate
+  totals for raw and allocated bytes, plus role subtotals and ordered
+  <code>sidecars</code>. Main database, <code>-wal</code>,
+  <code>-shm</code>, <code>-journal</code>, sidecar SQLite files, locators,
+  blocks, indexes, replay and other files are included; nothing is silently
+  omitted. Symlinks, non-regular files, hard-linked files
+  (<code>nlink != 1</code>) and inode aliases are rejected. A missing
+  allocation count is never replaced with raw length.
+  <code>included_once</code> is true and <code>double_counted</code> is
+  false.</p>
+
+  <p>Raw length and block allocation can differ by a page. The D08R baseline
+  file has raw length 12,857,344 bytes and current-filesystem allocation
+  12,861,440 bytes (one additional 4,096-byte block), while its archive file
+  is 14,409,728 bytes for both. D09 reports both values rather than conflating
+  them.</p>
+
+  <h3>Binding facts and source protection</h3>
+
+  <p>Each arm's inspection binds its report to <code>candidate_sha</code>,
+  <code>fixture</code>, <code>fixture_digest</code>, SQLite
+  <code>page_size</code>, <code>journal_mode</code>,
+  <code>sqlite_version</code>, <code>schema_version</code>,
+  <code>user_version</code>, integrity, main-database <code>sha256</code>, and
+  any <code>agenturm_store_meta</code> fixture/logical digests. The
+  top-level binding carries the paired fixture digest and per-arm bindings;
+  <code>validate_binding</code> rejects malformed SHAs/digests, mismatched
+  fixture digests, missing required fields and expected-binding disagreements.
+  When the database stores no fixture digest (the reproduced D08R databases
+  store none), the caller must supply one; <code>meta_fixture_digest</code> is
+  <code>null</code>, <code>meta_matches_fixture_digest</code> is
+  <code>null</code>, and the external supplied digest remains bound in the
+  report. When the database does store one, it must match the supplied
+  digest.</p>
+
+  <p>No source artifact is opened writable or by SQLite. Source files are read
+  only for hashing/copying (binary mode); SQLite inspection, <code>PRAGMA</code>
+  queries and <code>VACUUM INTO</code> all run against private disposable
+  copies under a scratch workspace. Each measurement records
+  <code>source_unchanged</code>, <code>source_hashes</code>,
+  <code>writable_source_opens: 0</code>, <code>inspection_copy_used</code>,
+  and a before/after source inventory comparison. The source inventory is
+  re-read after the operation and must remain unchanged.</p>
+
+  <h3>SQLite dbstat attribution, including indexes</h3>
+
+  <p>Attribution uses <code>dbstat</code> joined to
+  <code>sqlite_schema</code> by object name, grouped by
+  <code>sqlite_schema.tbl_name</code>. Automatic indexes are included even
+  though their <code>sqlite_schema.sql</code> is null. An object with no known
+  owner is reported as <code>unknown_ownership</code> and fails attribution;
+  duplicate dbstat/schema objects fail; a missing <code>dbstat</code> virtual
+  table is explicit (<code>missing_dbstat: true</code>, status
+  <code>INCOMPLETE</code>) rather than treated as zero. SQLite's own
+  <code>sqlite_schema</code> and <code>sqlite_sequence</code> objects are
+  classified as known structural-internal live bytes, not unknown
+  ownership.</p>
+
+  <p>The locator family is attributed to the locator table and its three
+  explicit or automatic indexes:</p>
+
+  <ul>
+    <li><code>agenturm_v4_observation_locators</code> table (row
+      payload/primary B-tree);</li>
+    <li><code>agenturm_v4_observation_locators_by_sequence</code> explicit
+      index;</li>
+    <li><code>agenturm_v5_active_locators_by_owner_time</code> partial V5
+      owner-time index;</li>
+    <li><code>sqlite_autoindex_agenturm_v4_observation_locators_2</code>
+      slot-uniqueness <code>UNIQUE(block_id, record_ordinal)</code>
+      autoindex.</li>
+  </ul>
+
+  <p>The legacy Rust <code>attribute_database</code> prefix rule
+  (<code>name.starts_with("agenturm_v4_observation_locators")</code>) includes
+  the table and sequence index but omits the V5 owner-time index and the
+  slot-uniqueness autoindex. D09 keeps <code>legacy_rust_prefix_bytes</code>
+  for comparison and reports both omitted index objects under
+  <code>omitted_index_objects</code> and <code>omitted_index_bytes</code>.
+  Each locator index summary carries <code>present</code>,
+  <code>attributed_to_locator</code>, <code>origin</code>,
+  <code>bytes</code>, and <code>pages</code>; missing owner-time,
+  slot-uniqueness or sequence index fails <code>v2_d09_indexes</code>. Replay
+  and blob component attribution remains separate, and every logical
+  component is marked <code>included_in_physical_total: false</code>. Logical
+  pages/components are never added to physical disk totals.</p>
+
+  <h3>Reconciliation and physical totals</h3>
+
+  <p>Reconciliation checks both equations independently:</p>
+
+<pre>page_count = live_dbstat_pages + freelist_pages + structural_overhead_pages
+main_raw_bytes = live_dbstat_bytes + freelist_bytes + structural_overhead_bytes</pre>
+
+  <p><code>live_dbstat_bytes</code> is the <code>dbstat</code> sum, including
+  structural-internal pages; <code>freelist_bytes = freelist_count *
+  page_size</code>; structural overhead is the non-page rounding/header
+  residual (zero for the reproduced pair). It also records physical layout
+  raw/allocated bytes from the independent inventory, marks free pages as not
+  disk savings (<code>freelist_is_disk_savings: false</code>), and asserts
+  that logical/components, pages and freelist are not included in the
+  physical total. Missing dbstat makes reconciliation <code>INCOMPLETE</code>;
+  an equation mismatch fails it.</p>
+
+  <h3>Reclamation: VACUUM INTO on disposable copies only</h3>
+
+  <p><code>vacuum_into_copy</code> copies a layout's main database to a
+  private scratch workspace, verifies the copy, and runs
+  <code>VACUUM INTO</code> on a writable connection to that disposable copy
+  only. The original layout is never opened by SQLite and is re-hashed and
+  re-inventoried afterward. The vacuumed output is inspected in the same way
+  and must report:</p>
+
+  <ul>
+    <li><code>freelist_pages == 0</code>, integrity <code>ok</code> for both
+      input and vacuumed copies, and <code>journal_mode</code> recorded for
+      both (the reproduced <code>VACUUM INTO</code> output is
+      <code>delete</code>);</li>
+    <li>A03 public parity: the public snapshot digest over non-SQLite tables,
+      rows, columns, schema and meta content is identical before and after,
+      and per-object row counts match; parity or integrity mismatch makes the
+      reclamation <code>FAIL</code>;</li>
+    <li>separate raw and allocated reclaimed bytes, with free pages never
+      counted as reclaimed disk savings
+      (<code>free_pages_are_disk_savings: false</code>);</li>
+    <li><code>elapsed_ms</code>, free space before/after, peak temporary disk
+      usage sampled at approximately 5 ms from the scratch workspace (raw and
+      allocated), and temporary workspace path/removal state. The workspace is
+      removed only after measurement and parity complete;</li>
+    <li>preserved evidence on interruption or preflight free-space failure:
+      status <code>INCOMPLETE</code>, <code>complete: false</code>,
+      <code>partial_evidence_preserved: true</code>, interruption
+      <code>kind</code>/<code>phase</code>/<code>reason</code>, source layout
+      unchanged, and the partial workspace retained. Tested cases are disk-full
+      preflight (free-space override zero, before VACUUM) and cancellation
+      during VACUUM via a progress handler (SQLite <code>interrupted</code>,
+      no output database).</li>
+  </ul>
+
+  <h3>Supported lifecycle and comparison stages</h3>
+
+  <p>The gate requires evidence produced by the real supported lifecycle, not
+  a hand-vacuumed or cherry-picked pair.
+  <code>evaluate_accounting_evidence</code> rejects
+  <code>hand_vacuumed: true</code>, <code>cherry_picked: true</code>, missing
+  <code>supported</code>, missing producer identity, missing lifecycle,
+  incomplete stages, or missing stage comparison.
+  <code>build_accounting_evidence</code> obtains artifacts from builders in
+  this order:</p>
+
+  <ol>
+    <li><strong><code>sealed</code></strong> — the builder's stopped,
+      checkpoint-and-closed store layout.</li>
+    <li><strong><code>post_checkpoint</code></strong> — a copied arm layout
+      whose main database receives an explicit
+      <code>PRAGMA wal_checkpoint(TRUNCATE)</code> on a separate disposable
+      copy, recording <code>busy</code>, <code>log_frames</code> and
+      <code>checkpointed_frames</code>.</li>
+    <li><strong><code>rebuilt</code></strong> — a fresh, separately
+      constructed pair from the same deterministic builders, without copying
+      the sealed database.</li>
+  </ol>
+
+  <p>For each arm it records main-database SHA-256, public snapshot digest,
+  schema and meta digests, and quiescence at every stage. The two arms must
+  share the same fixture binding; each arm's three stages must have identical
+  main SHA, public digest, schema/meta and quiescence. It then runs the
+  disposable-copy <code>VACUUM INTO</code> reclamation comparison for both
+  arms at every stage and records the stage comparison
+  (<code>all_identical</code>) and lifecycle pairing result
+  (<code>paired_fixture_identical</code>). Missing or differing stage
+  artifacts fail or block the lifecycle check; the gate never substitutes a
+  different stage.</p>
+
+  <h3>Gate checks and precedence</h3>
+
+  <ul>
+    <li><code>v2_d09_binding</code>: candidate/fixture/digest/SQLite/page/
+      journal/meta binding and source-protection facts;</li>
+    <li><code>v2_d09_inventory</code>: every layout file and sidecar, separate
+      raw/allocated totals, no links/duplicates, physical total inclusion
+      once;</li>
+    <li><code>v2_d09_indexes</code>: dbstat availability, grouped attribution,
+      all locator indexes including autoindexes, unknown/duplicate/missing
+      detection, and reconciliation;</li>
+    <li><code>v2_d09_lifecycle</code>: supported producer attestation,
+      sealed/post-checkpoint/rebuilt stages, identical arm identity across
+      stages, paired fixture, and reusable evidence fields;</li>
+    <li><code>v2_d09_reclamation</code>: complete reclamation and
+      parity/integrity results for every stage/arm, with preserved incomplete
+      evidence treated as <code>INCOMPLETE</code>;</li>
+    <li><code>v2_d09_physical</code>: independent allocated-byte ceiling
+      <code>archive_allocated_bytes * 100 &lt;= baseline_allocated_bytes *
+      30</code>, with no float boundary rounding.</li>
+  </ul>
+
+  <p>Overall status precedence is <code>FAIL</code> &gt;
+  <code>INCOMPLETE</code> &gt; <code>BLOCKED</code> &gt; <code>PASS</code>. If
+  <code>artifact_root</code> is supplied, the gate re-inventories every stored
+  layout and re-measures the sealed layouts' binding/attribution/
+  reconciliation against the stored report; source artifacts are again only
+  read/hashed/copied. Missing evidence is labeled <code>BLOCKED</code>, never
+  zero; incomplete runs are labeled <code>INCOMPLETE</code> and never
+  <code>PASS</code>.</p>
+
+  <h2>Reproduced existing D08R evidence</h2>
+
+  <p>Source: <code>/tmp/opencode/d08r-qualification-v5-20261222-final</code>,
+  read-only, candidate
+  <code>e96312b62f6545b1a4c4c56b4de55152e4f470ab</code>, fixture
+  <code>tool-heavy</code> (20,000 events, 200 blocks). The recorded
+  <code>d08-evidence.json</code> is schema
+  <code>agenturm-storage-v2-archive-evidence/3</code> with
+  <code>qualification_status: FAIL</code>. The D08R evidence does not store a
+  fixture digest in the databases; the D09 measurement binds the supplied
+  <code>official_a01_logical_sha256</code> from the recorded archive
+  attestation:
+  <code>dcc4c3f5c2007dc2bcb97f2fcc932023d751c0092ddbf691a64cc09df58c1f37</code>.</p>
+
+  <h3>Sealed allocation, DB facts, and the original failure</h3>
+
+  <table>
+    <thead><tr><th>Quantity</th><th>Baseline</th><th>Archive</th></tr></thead>
+    <tbody>
+      <tr><td>Raw <code>st_size</code></td><td class="num">12,857,344</td><td class="num">14,409,728</td></tr>
+      <tr><td><code>st_blocks * 512</code></td><td class="num">12,861,440</td><td class="num">14,409,728</td></tr>
+      <tr><td><code>page_size</code></td><td class="num">4,096</td><td class="num">4,096</td></tr>
+      <tr><td><code>page_count</code></td><td class="num">3,139</td><td class="num">3,518</td></tr>
+      <tr><td><code>freelist_count</code></td><td class="num">0</td><td class="num">1,544</td></tr>
+      <tr><td><code>freelist_count * page_size</code></td><td class="num">0</td><td class="num">6,324,224</td></tr>
+      <tr><td><code>dbstat</code> live bytes / pages</td><td class="num">12,857,344 / 3,139</td><td class="num">8,085,504 / 1,974</td></tr>
+      <tr><td>Structural-internal live (<code>sqlite_schema</code> + <code>sqlite_sequence</code>)</td><td class="num">28,672 (7 pages)</td><td class="num">40,960 (10 pages)</td></tr>
+      <tr><td><code>journal_mode</code></td><td><code>wal</code></td><td><code>wal</code></td></tr>
+      <tr><td><code>PRAGMA integrity_check</code></td><td><code>ok</code></td><td><code>ok</code></td></tr>
+      <tr><td>Public snapshot digest</td><td><code>6b25730e6f0668a2f36c959bb345b860315b81d049bdc782188ea29b57610bb3</code></td><td><code>971b9a186db389919f5ecff3db597fcffe8a21acfbb5eac224ff5ee9c33dc7fb</code></td></tr>
+    </tbody>
+  </table>
+
+  <p>The physical ceiling result is a <strong class="fail">failure</strong>:
+  archive allocation 14,409,728 exceeds baseline allocation 12,857,344 (raw)
+  and 12,861,440 (current FS allocated) by a ratio of <code>1.120739</code>
+  (using the recorded baseline allocation from D08R) or <code>1.120382</code>
+  (using the current filesystem baseline allocation). The D08R checksums/
+  evidence recorded baseline allocation as 12,857,344 equal to raw length; the
+  current filesystem allocates 12,861,440, one extra 4,096-byte block. This
+  one-page difference is why the recomputed ratio differs at the sixth decimal
+  and is not missing data. Both ratios exceed the D08 <code>0.30</code>
+  ceiling. <code>PRAGMA integrity_check</code> passes and the A03 public
+  parity check inside <code>VACUUM INTO</code> passes; neither changes the
+  physical failure.</p>
+
+  <h3>Archive dbstat attribution and index-accounting fix</h3>
+
+  <table>
+    <thead><tr><th>Object / group</th><th>Pages</th><th>Bytes</th><th>Component</th></tr></thead>
+    <tbody>
+      <tr><td><code>agenturm_v4_observation_locators</code> (table)</td><td class="num">971</td><td class="num">3,977,216</td><td>locator</td></tr>
+      <tr><td><code>agenturm_v4_observation_locators_by_sequence</code></td><td class="num">183</td><td class="num">749,568</td><td>locator</td></tr>
+      <tr><td><code>agenturm_v5_active_locators_by_owner_time</code></td><td class="num">292</td><td class="num">1,196,032</td><td>locator</td></tr>
+      <tr><td><code>sqlite_autoindex_agenturm_v4_observation_locators_2</code></td><td class="num">197</td><td class="num">806,912</td><td>locator (slot uniqueness)</td></tr>
+      <tr><td><strong>Locator component total</strong></td><td class="num"><strong>1,643</strong></td><td class="num"><strong>6,729,728</strong></td><td><strong>83.23% of live</strong></td></tr>
+      <tr><td><code>agenturm_evidence_blocks</code></td><td class="num">235</td><td class="num">962,560</td><td>blob</td></tr>
+      <tr><td><code>agenturm_evidence_blocks_by_owner</code></td><td class="num">7</td><td class="num">28,672</td><td>blob</td></tr>
+      <tr><td><strong>Blob component total</strong></td><td class="num"><strong>242</strong></td><td class="num"><strong>991,232</strong></td><td></td></tr>
+      <tr><td><code>agenturm_v3_replay_blocks</code> + replay manifest/overflow</td><td class="num">3</td><td class="num">12,288</td><td>replay</td></tr>
+      <tr><td><strong>Replay component total</strong></td><td class="num"><strong>3</strong></td><td class="num"><strong>12,288</strong></td><td></td></tr>
+      <tr><td><code>sqlite_schema</code> + <code>sqlite_sequence</code></td><td class="num">10</td><td class="num">40,960</td><td>structural internal</td></tr>
+      <tr><td>Other user schema tables/indexes (each 1–4 pages)</td><td class="num">76</td><td class="num">311,296</td><td>other schema objects</td></tr>
+      <tr><td><strong>Live dbstat total</strong></td><td class="num"><strong>1,974</strong></td><td class="num"><strong>8,085,504</strong></td><td></td></tr>
+    </tbody>
+  </table>
+
+<pre>page_count:       3,518 = 1,974 live + 1,544 freelist + 0 structural overhead
+main_raw_bytes:  14,409,728 = 8,085,504 + 6,324,224 + 0
+component sum:    7,733,248 = 6,729,728 locator + 991,232 blob + 12,288 replay</pre>
+
+  <p>The legacy Rust D08R <code>attribute_database</code> reported locator
+  bytes <code>4,726,784</code> (table 3,977,216 + sequence index 749,568),
+  blob <code>991,232</code>, and replay <code>12,288</code>. It omitted the
+  V5 owner-time index (1,196,032) and the slot-uniqueness autoindex (806,912),
+  totaling <strong>2,002,944 bytes</strong> (13.90% of the archive file). The
+  corrected D09 locator attribution is <strong>6,729,728 bytes</strong>, and
+  both omitted indexes are explicitly listed as attributed to the locator
+  table. Logical attribution does not add bytes to the physical total: the
+  physical archive total remains 14,409,728 bytes from the layout inventory,
+  and the 6,324,224 free bytes remain on disk before reclamation.</p>
+
+  <h3>D09 gate result on reproduced D08R evidence</h3>
+
+  <table>
+    <thead><tr><th>Check</th><th>Result</th><th>Reason</th></tr></thead>
+    <tbody>
+      <tr><td><code>v2_d09_binding</code></td><td class="pass">PASS</td><td>candidate/fixture/digest/page/journal/SQLite/meta binding validated; source unchanged; writable source opens 0</td></tr>
+      <tr><td><code>v2_d09_inventory</code></td><td class="pass">PASS</td><td>complete recursive layout inventory, raw/allocated separate, sidecars counted once</td></tr>
+      <tr><td><code>v2_d09_indexes</code></td><td class="pass">PASS</td><td>dbstat available; all locator indexes attributed, including owner-time and slot autoindex; reconciliation exact</td></tr>
+      <tr><td><code>v2_d09_lifecycle</code></td><td>BLOCKED</td><td>only sealed stage present; missing supported lifecycle attestation and post-checkpoint/rebuilt stages</td></tr>
+      <tr><td><code>v2_d09_reclamation</code></td><td>BLOCKED</td><td>only sealed pair supplied; missing post-checkpoint and rebuilt reclamation comparisons</td></tr>
+      <tr><td><code>v2_d09_physical</code></td><td class="fail">FAIL</td><td>archive 14,409,728 &gt; 30% ceiling; ratio 1.120382 (1.120739 against recorded baseline allocation)</td></tr>
+      <tr><td><strong>Overall</strong></td><td class="fail"><strong>FAIL</strong></td><td>physical failure; lifecycle/reclamation incomplete/blocked; no qualification</td></tr>
+    </tbody>
+  </table>
+
+  <p>The reproduced evidence is preserved as a failed, incomplete D08R
+  qualification artifact, not promoted to passing evidence.</p>
+
+  <h3>Measured physical reclamation (VACUUM INTO on copies)</h3>
+
+  <p>Both sealed arms were copied into a private scratch workspace; SQLite
+  3.45.1 (the Python <code>sqlite3</code> runtime) ran <code>VACUUM INTO</code>
+  on the copies only. A cross-check with Rust <code>libsqlite3-sys</code>
+  bundled SQLite 3.50.2 produced the same output raw sizes on identical inputs.
+  Source layouts were not opened by SQLite and their hashes/inventories were
+  unchanged.</p>
+
+  <table>
+    <thead><tr><th>Quantity</th><th>Baseline</th><th>Archive</th></tr></thead>
+    <tbody>
+      <tr><td>Input main raw / allocated</td><td class="num">12,857,344 / 12,861,440</td><td class="num">14,409,728 / 14,409,728</td></tr>
+      <tr><td>Vacuumed output raw / allocated</td><td class="num">11,128,832 / 11,128,832</td><td class="num">7,360,512 / 7,360,512</td></tr>
+      <tr><td>Reclaimed raw / allocated</td><td class="num">1,728,512 / 1,732,608</td><td class="num">7,049,216 / 7,049,216</td></tr>
+      <tr><td>Savings vs input raw</td><td class="num">13.44%</td><td class="num">48.92%</td></tr>
+      <tr><td>Output pages / freelist</td><td class="num">2,717 / 0</td><td class="num">1,797 / 0</td></tr>
+      <tr><td>Output journal mode</td><td><code>delete</code></td><td><code>delete</code></td></tr>
+      <tr><td>Integrity input / output</td><td><code>ok</code> / <code>ok</code></td><td><code>ok</code> / <code>ok</code></td></tr>
+      <tr><td>A03 public parity</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+      <tr><td>Peak temporary disk observed</td><td class="num">35,115,008 bytes</td><td class="num">29,130,752 bytes</td></tr>
+      <tr><td>Elapsed (one observed run)</td><td class="num">1,899.9 ms</td><td class="num">1,658.5 ms</td></tr>
+      <tr><td>Free space before / after</td><td class="num">90,272,714,752 / 90,272,296,960</td><td class="num">90,272,747,520 / 90,272,739,328</td></tr>
+      <tr><td>Free pages counted as disk savings</td><td>false</td><td>false</td></tr>
+    </tbody>
+  </table>
+
+  <p>The <code>VACUUM INTO</code> outputs are deterministic for these inputs in
+  the measured setup; <code>freelist_count</code> becomes zero and all 1,544
+  archive free pages (6,324,224 bytes) are removed from the output file, which
+  accounts for the archive's large raw reduction. Peak, elapsed and free-space
+  counters are host/timing dependent and are recorded, not used as pass
+  thresholds. The temporary workspace is removed after complete measurements;
+  incomplete runs preserve the workspace and partial report.</p>
+
+  <h2>Prior ticket diagnostic numbers and discrepancy</h2>
+
+  <p>The D08R ticket's earlier diagnostic record reports the same
+  20,000-event, 200-block tool-heavy fixture with offline
+  <code>VACUUM INTO</code> on both arms at 7,983,104 / 12,857,344 bytes
+  (37.91% savings). It also reports prototype layouts: lookup-only 3,698,688
+  bytes (71.23% savings), inline replay 3,592,192 bytes (72.06%), and inline
+  replay plus per-event time index 4,661,248 bytes (63.75%). All 20,000 locator
+  records round-tripped in those diagnostics, but the layouts did not prove
+  equivalent constraints, reads, replay, permissions or recovery, and no
+  prototype qualifies D08R.</p>
+
+  <p>D09's reproducible measurement is 7,360,512 bytes for the archive
+  <code>VACUUM INTO</code> output and 11,128,832 bytes for the baseline output
+  under both Python SQLite 3.45.1 and Rust SQLite 3.50.2. The ticket's
+  7,983,104 / 12,857,344 pair is not reproduced by the measured procedure; the
+  ticket's baseline value equals the sealed baseline raw size, and the archive
+  output differs by 622,592 bytes. The evidence records the exact SQLite
+  version, procedure, input hashes and output stats so D12U/T or D14 can
+  reconcile the difference rather than cherry-picking a favorable number. This
+  review makes no claim that a prior prototype or repack number qualifies any
+  format.</p>
+
+  <h2>Reusable evidence fields for D12U/T and D14</h2>
+
+  <p>The report includes a <code>reusable_evidence_fields</code> object so
+  downstream consumers do not parse prose or invent parallel fields:</p>
+
+  <ul>
+    <li><code>binding</code>: <code>candidate_sha</code>, <code>fixture</code>,
+      <code>fixture_digest</code>, per-arm <code>database_sha256</code>,
+      <code>page_size</code>, <code>journal_mode</code>,
+      <code>sqlite_version</code>, <code>schema_version</code>,
+      <code>user_version</code>, <code>integrity</code>, and meta digest
+      fields;</li>
+    <li><code>inventory</code>: per-stage/arm layouts with files, roles, raw vs
+      allocated totals, sidecars, hashes, <code>included_once</code>/
+      <code>double_counted</code>;</li>
+    <li><code>attribution</code>: grouped objects, locator index summaries,
+      component attribution with <code>included_in_physical_total: false</code>,
+      missing/unknown/duplicate objects, legacy prefix comparison and omitted
+      index bytes;</li>
+    <li><code>reconciliation</code>: live/freelist/structural page and byte
+      equations, physical layout totals, and flags for free pages/logical
+      components not added;</li>
+    <li><code>reclamation</code>: per-stage/arm input/output raw+allocated,
+      reclaimed bytes, free pages removed, integrity and public parity
+      digests/row counts, interruption/free-space/elapsed/peak-temp fields,
+      workspace state.</li>
+  </ul>
+
+  <p>D12U/T can consume binding, inventory, attribution, reconciliation and
+  reclamation fields directly; D14 can consume the lifecycle producer
+  identity, stage comparison and all stage/arm reclamation records for
+  supported-runner integration. No live provider history or operator data is
+  used by the tests or measurements.</p>
+
+  <h2>Validation</h2>
+
+  <p class="note">Red control before implementation: with
+  <code>scripts/test_v2_d09_accounting.py</code> present and
+  <code>scripts/storage_v2_archive_accounting.py</code> absent, discovery
+  failed with <code>ImportError: Failed to import test module:
+  test_v2_d09_accounting</code> / <code>ModuleNotFoundError: No module named
+  'storage_v2_archive_accounting'</code> (1 test collected, errors=1).</p>
+
+  <p>After implementation, the named tests are:</p>
+
+  <ul>
+    <li><code>test_v2_d09_allocation</code> (and
+      <code>..._distinguishes_one_page_raw_allocation</code>,
+      <code>..._binds_facts_and_never_writes_source</code>) — 3 tests;</li>
+    <li><code>test_v2_d09_indexes</code> (and
+      <code>..._missing_dbstat_unknown_and_duplicates_fail</code>) — 2
+      tests;</li>
+    <li><code>test_v2_d09_reclaim</code> (and
+      <code>..._compares_sealed_checkpoint_rebuilt_pairs</code>,
+      <code>..._red_control_fails_physical_gate_with_free_pages</code>,
+      <code>..._gate_rejects_hand_vacuumed_cherry_picked_and_bad_evidence</code>)
+      — 4 tests;</li>
+    <li><code>test_v2_d09_interruption</code> (and
+      <code>..._cancellation_mid_vacuum_preserves_source</code>) — 2 tests.</li>
+  </ul>
+
+<pre>python3 -B -m unittest discover -s scripts -p "test_v2_d09_*.py" -v
+# Ran 11 tests in 4.019s -- OK
+
+python3 -B -m unittest discover -s scripts -p "test_v2_d08_*.py" -v
+# Ran 12 tests in 0.405s -- OK
+
+git diff --check
+# clean (no output)</pre>
+
+  <p>The D08 gate and its tests were run unchanged and still pass. The
+  synthetic red controls include a deliberately over-the-ceiling archive with
+  free pages (physical FAIL while reclamation is COMPLETE), and mutations that
+  reject hand-vacuumed, cherry-picked, missing-lifecycle, incomplete-
+  reclamation, unattributed-index, modified-inventory and bad-binding reports.
+  No tests were weakened.</p>
+
+  <h2>Limitations and open risks</h2>
+
+  <ul>
+    <li><strong>No real supported lifecycle pair exists yet in D09.</strong>
+      The real D08R evidence has only sealed snapshots; D09's supported
+      lifecycle builder is exercised by synthetic tests. D14 must connect the
+      actual candidate runner to produce sealed, post-checkpoint and separately
+      rebuilt arm artifacts and a producer attestation before any fixture can
+      pass lifecycle/reclamation checks.</li>
+    <li><strong>No format is selected or qualified.</strong> This review
+      measures and accounts for the failed D08R pair and synthetic controls
+      only. It does not implement an archive format, approve a layout, or
+      establish D08R qualification.</li>
+    <li><strong>Fixture digest binding is external for D08R.</strong> The D08R
+      databases do not store a fixture digest; the report binds the recorded
+      <code>official_a01_logical_sha256</code> and marks in-database metadata
+      as absent (<code>null</code>), so the binding evidence is only as
+      trustworthy as that supplied record.</li>
+    <li><strong>Reclamation size differs from the prior ticket diagnostic.</strong>
+      Reproduced <code>VACUUM INTO</code> sizes are 7,360,512 / 11,128,832
+      bytes, not 7,983,104 / 12,857,344; the reason is not established by the
+      available evidence (pinned SQLite versions agree in the cross-check).
+      D12U/T or D14 should reconcile the original procedure before comparing
+      archive designs on reclaimed size.</li>
+    <li><strong>Timing, free-space and peak-disk samples are
+      host-dependent.</strong> Peak temporary disk is sampled every ~5 ms and
+      may miss a sub-interval peak; elapsed times vary with host load. These
+      fields are evidence, not pass thresholds.</li>
+    <li><strong>D08R synthetic lifecycle tests are not A06 qualification.</strong>
+      Their passing status proves the gate's accounting, rejection, parity and
+      interruption behavior only; the seven real fixtures and Rust
+      safety/decode results remain required for D08.</li>
+  </ul>
+</main>
+</body>
+</html>
