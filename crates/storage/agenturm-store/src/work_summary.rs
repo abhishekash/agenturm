@@ -570,8 +570,9 @@ fn scope_changed_in_v4_locators(
                AND changed.history_sequence > ?2
                AND changed.history_sequence <= ?3
                AND (
-                    (changed.session_id IS ?4 AND changed.worker_id IS ?5
-                        AND changed.turn_id IS ?6)
+                    (changed.session_id IS ?4
+                        AND (?5 IS NULL OR changed.worker_id IS ?5)
+                        AND (?6 IS NULL OR changed.turn_id IS ?6))
                     OR EXISTS (
                         SELECT 1
                         FROM agenturm_v4_observation_locators AS prior
@@ -580,8 +581,8 @@ fn scope_changed_in_v4_locators(
                           AND prior.revision < changed.revision
                           AND prior.history_sequence <= ?2
                           AND prior.session_id IS ?4
-                          AND prior.worker_id IS ?5
-                          AND prior.turn_id IS ?6
+                          AND (?5 IS NULL OR prior.worker_id IS ?5)
+                          AND (?6 IS NULL OR prior.turn_id IS ?6)
                     )
                )
          )",
@@ -618,8 +619,8 @@ fn scope_changed_in_hot_observations(
                AND (
                     (changed.scope = 'session'
                         AND changed_session.session_id = ?4
-                        AND changed.worker_id IS ?5
-                        AND changed.turn_id IS ?6)
+                        AND (?5 IS NULL OR changed.worker_id IS ?5)
+                        AND (?6 IS NULL OR changed.turn_id IS ?6))
                     OR EXISTS (
                         SELECT 1
                         FROM agenturm_observations AS prior
@@ -632,8 +633,8 @@ fn scope_changed_in_hot_observations(
                           AND prior.history_sequence <= ?2
                           AND prior.scope = 'session'
                           AND prior_session.session_id = ?4
-                          AND prior.worker_id IS ?5
-                          AND prior.turn_id IS ?6
+                          AND (?5 IS NULL OR prior.worker_id IS ?5)
+                          AND (?6 IS NULL OR prior.turn_id IS ?6)
                     )
                )
          )",
@@ -1531,8 +1532,10 @@ mod tests {
         tx.commit().expect("commit pinned summary");
     }
 
-    fn query_at_or_before(
+    fn query_at_or_before_scope(
         connection: &mut Connection,
+        worker_id: Option<&str>,
+        turn_id: Option<&str>,
         requested_snapshot: ReadSnapshot,
     ) -> WorkSummaryPage {
         let tx = connection
@@ -1543,14 +1546,40 @@ mod tests {
             &WorkSummaryQuery {
                 source_id: ExtensionId::parse(SOURCE_ID).expect("valid source ID"),
                 session_id: SESSION_ID.to_owned(),
-                worker_id: Some(WORKER_ID.to_owned()),
-                turn_id: Some(TURN_ID.to_owned()),
+                worker_id: worker_id.map(str::to_owned),
+                turn_id: turn_id.map(str::to_owned),
             },
             requested_snapshot,
         )
         .expect("query per-scope pinned summary");
         tx.commit().expect("finish per-scope summary read fence");
         page
+    }
+
+    fn query_at_or_before(
+        connection: &mut Connection,
+        requested_snapshot: ReadSnapshot,
+    ) -> WorkSummaryPage {
+        query_at_or_before_scope(
+            connection,
+            Some(WORKER_ID),
+            Some(TURN_ID),
+            requested_snapshot,
+        )
+    }
+
+    fn broad_pinned_summary(
+        worker_id: Option<&str>,
+        turn_id: Option<&str>,
+        snapshot: ReadSnapshot,
+    ) -> WorkSummary {
+        let mut summary = summary(Vec::new());
+        summary.scope.turn_worker =
+            (worker_id.is_some() || turn_id.is_some()).then(|| TurnWorkerKey {
+                worker_id: worker_id.map(str::to_owned),
+                turn_id: turn_id.map(str::to_owned),
+            });
+        pin_summary(summary, snapshot)
     }
 
     fn install_v4_locator_probe_schema(connection: &Connection) {
@@ -1687,6 +1716,121 @@ mod tests {
         assert_eq!(page.snapshot, ReadSnapshot::from(9));
         assert_eq!(page.history_watermark, None);
         assert_eq!(page.coverage.state, CoverageState::Unknown);
+    }
+
+    #[test]
+    fn v2_e05_later_concrete_observation_invalidates_broad_scope_fallback() {
+        for (scope_worker, scope_turn, changed_worker, changed_turn) in [
+            (None, None, "worker-other", "turn-other"),
+            (None, Some(TURN_ID), "worker-other", TURN_ID),
+            (Some(WORKER_ID), None, WORKER_ID, "turn-other"),
+        ] {
+            let mut connection = compact_fixture();
+            let stored = broad_pinned_summary(scope_worker, scope_turn, ReadSnapshot::from(8));
+            store_pinned_summary(&mut connection, stored.clone());
+
+            let baseline = query_at_or_before_scope(
+                &mut connection,
+                scope_worker,
+                scope_turn,
+                ReadSnapshot::from(9),
+            );
+            assert_eq!(
+                baseline.summaries.as_slice(),
+                std::slice::from_ref(&stored),
+                "broad scope must fall forward before a later observation"
+            );
+
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .expect("begin broad-scope concrete observation write");
+            insert_observation(
+                &tx,
+                ObservationFixture {
+                    event_id: "broad-concrete-event",
+                    revision: 0,
+                    sequence: 9,
+                    worker_id: changed_worker,
+                    turn_id: changed_turn,
+                    operation_id: "operation-broad-concrete",
+                    observed_at: 99,
+                },
+            );
+            tx.commit()
+                .expect("commit broad-scope concrete observation");
+
+            let page = query_at_or_before_scope(
+                &mut connection,
+                scope_worker,
+                scope_turn,
+                ReadSnapshot::from(9),
+            );
+            assert!(
+                page.summaries.is_empty(),
+                "broad scope {scope_worker:?}/{scope_turn:?} must fail closed after concrete observation"
+            );
+            assert_eq!(page.snapshot, ReadSnapshot::from(9));
+            assert_eq!(page.history_watermark, None);
+            assert_eq!(page.coverage.state, CoverageState::Unknown);
+        }
+    }
+
+    #[test]
+    fn v2_e05_v4_locator_later_concrete_observation_invalidates_broad_scope_fallback() {
+        for (scope_worker, scope_turn, changed_worker, changed_turn) in [
+            (None, None, "worker-other", "turn-other"),
+            (None, Some(TURN_ID), "worker-other", TURN_ID),
+            (Some(WORKER_ID), None, WORKER_ID, "turn-other"),
+        ] {
+            let mut connection = compact_fixture();
+            install_v4_locator_probe_schema(&connection);
+            let stored = broad_pinned_summary(scope_worker, scope_turn, ReadSnapshot::from(8));
+            store_pinned_summary(&mut connection, stored.clone());
+
+            let baseline = query_at_or_before_scope(
+                &mut connection,
+                scope_worker,
+                scope_turn,
+                ReadSnapshot::from(9),
+            );
+            assert_eq!(
+                baseline.summaries.as_slice(),
+                std::slice::from_ref(&stored),
+                "broad v4 scope must fall forward before a later locator"
+            );
+
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .expect("begin broad-scope concrete locator write");
+            tx.execute(
+                "INSERT INTO agenturm_v4_observation_locators
+                    (source_key, session_id, event_id, revision, history_sequence,
+                     worker_id, turn_id)
+                 VALUES (1, 'session-1', 'broad-concrete-event', 0, 9, ?1, ?2)",
+                params![changed_worker, changed_turn],
+            )
+            .expect("record broad-scope concrete observation locator");
+            tx.execute(
+                "UPDATE agenturm_v4_locator_manifest SET locator_count = 2 WHERE source_key = 1",
+                [],
+            )
+            .expect("keep source locator manifest complete");
+            tx.commit().expect("commit broad-scope concrete locator");
+
+            let page = query_at_or_before_scope(
+                &mut connection,
+                scope_worker,
+                scope_turn,
+                ReadSnapshot::from(9),
+            );
+            assert!(
+                page.summaries.is_empty(),
+                "broad v4 scope {scope_worker:?}/{scope_turn:?} must fail closed after concrete locator"
+            );
+            assert_eq!(page.snapshot, ReadSnapshot::from(9));
+            assert_eq!(page.history_watermark, None);
+            assert_eq!(page.coverage.state, CoverageState::Unknown);
+        }
     }
 
     #[test]
