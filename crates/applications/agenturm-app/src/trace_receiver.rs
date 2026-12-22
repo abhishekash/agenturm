@@ -955,6 +955,113 @@ mod tests {
     }
 
     #[test]
+    fn private_payload_and_native_attention_require_authenticated_producer() {
+        let source = parse_source_id("otlp.fixture").unwrap();
+        let binding = parse_payload_scope(&source, "standalone").unwrap();
+        let private_settings = TraceReceiverSettings {
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            source: source.clone(),
+            payload_binding: Some(binding),
+            capture_log_text: false,
+            native_attention_source: None,
+        };
+        assert_eq!(
+            TraceReceiver::bind(private_settings.clone(), None, None).err(),
+            Some("Private trace capture requires an authenticated producer".into())
+        );
+        let receiver =
+            TraceReceiver::bind(private_settings, None, Some(ProducerToken("ab".repeat(32))))
+                .unwrap();
+        assert!(receiver.address().ip().is_loopback());
+
+        let attention_settings = TraceReceiverSettings {
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            source,
+            payload_binding: None,
+            capture_log_text: false,
+            native_attention_source: Some(ExtensionId::parse("harness.fixture").unwrap()),
+        };
+        assert_eq!(
+            TraceReceiver::bind(attention_settings, None, None).err(),
+            Some("Native attention capture requires an authenticated producer".into())
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn producer_token_from_file_requires_owner_only_64_lowercase_hex_file() {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "agenturm-trace-receiver-token-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _scratch = Scratch(root.clone());
+
+        let path = root.join("producer.token");
+        let token = "ab".repeat(32);
+        fs::write(&path, &token).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(ProducerToken::from_file(&path).unwrap().0, token);
+        fs::write(&path, format!("{token}\n")).unwrap();
+        assert_eq!(ProducerToken::from_file(&path).unwrap().0, token);
+
+        let invalid =
+            "Bearer token file must be an owner-only regular file with 64 lowercase hex digits";
+        for content in [
+            String::new(),
+            format!("{}\n", token.to_ascii_uppercase()),
+            token[..63].to_owned(),
+            format!("{token}0"),
+            format!("{token}\n\n"),
+            "g".repeat(64),
+        ] {
+            fs::write(&path, content).unwrap();
+            assert_eq!(
+                ProducerToken::from_file(&path).err().as_deref(),
+                Some(invalid)
+            );
+        }
+        fs::write(&path, &token).unwrap();
+        for mode in [0o644, 0o604, 0o660] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                ProducerToken::from_file(&path).err().as_deref(),
+                Some(invalid)
+            );
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = root.join("producer-link");
+        symlink(&path, &link).unwrap();
+        assert_eq!(
+            ProducerToken::from_file(&link).err().as_deref(),
+            Some(invalid)
+        );
+        assert_eq!(
+            ProducerToken::from_file(&root).err().as_deref(),
+            Some(invalid)
+        );
+        assert_eq!(
+            ProducerToken::from_file(&root.join("missing"))
+                .err()
+                .as_deref(),
+            Some(invalid)
+        );
+    }
+
+    #[test]
     fn native_attention_requires_explicit_header_and_authenticated_json() {
         let address = "127.0.0.1:4318".parse().unwrap();
         let token = ProducerToken("ab".repeat(32));

@@ -237,6 +237,15 @@ fn assert_bytes_omit_secrets(bytes: &[u8]) {
     }
 }
 
+fn sorted_entries(directory: &Path) -> Vec<String> {
+    let mut entries = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    entries.sort();
+    entries
+}
+
 fn assert_text_omits_secrets(text: &str) {
     for secret in [SECRET, PRIVATE_OUTPUT, TOKEN] {
         assert!(
@@ -569,6 +578,161 @@ fn authenticated_receiver_requires_token_and_keeps_payloads_opt_in() {
     .unwrap();
     assert_eq!(preview["payload"]["input"], SECRET);
     assert_eq!(preview["payload"]["output"], PRIVATE_OUTPUT);
+}
+
+#[test]
+fn receiver_auth_boundaries_require_configured_bearer_and_write_no_token_file() {
+    let scratch = Scratch::new();
+    let work = scratch.0.join("work");
+    let home = scratch.0.join("home");
+    let state = scratch.0.join("state");
+    let tokens = scratch.0.join("tokens");
+    let db_dir = scratch.0.join("db");
+    for directory in [&work, &home, &state, &tokens, &db_dir] {
+        fs::create_dir(directory).unwrap();
+    }
+    let token_path = tokens.join("producer.token");
+    let token_content = format!("{TOKEN}\n");
+    fs::write(&token_path, &token_content).unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Without a token file, generic OTLP is accepted unauthenticated, while
+    // private payload capture remains disabled and no token file is created.
+    let db = db_dir.join("history.sqlite");
+    let mut generic = receiver_command(&db, SOURCE, "127.0.0.1:0");
+    generic
+        .current_dir(&work)
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", &state);
+    let receiver = Receiver::start(generic);
+    let generic_body = trace_body(vec![attr("session.id", SESSION)]);
+    let accepted = post(
+        receiver.address,
+        "/v1/traces",
+        "application/json",
+        generic_body.as_bytes(),
+        None,
+    );
+    assert!(accepted.starts_with("HTTP/1.1 200 OK"), "{accepted}");
+    assert_text_omits_secrets(&accepted);
+    assert_span_rows(&db, SOURCE);
+    let private_body = trace_body(vec![
+        attr("session.id", SESSION),
+        attr("agenturm.payload.input", SECRET),
+    ]);
+    let rejected = post(
+        receiver.address,
+        "/v1/traces",
+        "application/json",
+        private_body.as_bytes(),
+        None,
+    );
+    assert!(rejected.starts_with("HTTP/1.1 400"), "{rejected}");
+    assert_text_omits_secrets(&rejected);
+    assert_span_rows(&db, SOURCE);
+    assert_database_omits_secret(&db);
+    let stopped = receiver.stop();
+    assert!(
+        stopped.status.success(),
+        "receiver status {:?}: {}",
+        stopped.status,
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    assert_bytes_omit_secrets(&stopped.stdout);
+    assert_bytes_omit_secrets(&stopped.stderr);
+    assert!(sorted_entries(&work).is_empty());
+    assert!(sorted_entries(&home).is_empty());
+    assert!(sorted_entries(&state).is_empty());
+    assert_eq!(sorted_entries(&tokens), vec!["producer.token"]);
+    assert_eq!(fs::read(&token_path).unwrap(), token_content.as_bytes());
+    assert!(
+        sorted_entries(&db_dir).iter().all(|name| {
+            name.starts_with("history.sqlite") || name == ".history.sqlite.agenturm-writer.lock"
+        }),
+        "receiver created an unexpected file beside its database: {:?}",
+        sorted_entries(&db_dir)
+    );
+
+    // Private capture flags are rejected without a paired token file.
+    let rejected_db = db_dir.join("rejected.sqlite");
+    let token_text = token_path.to_str().unwrap();
+    for extra in [
+        vec!["--payload-scope", "standalone"],
+        vec!["--capture-log-text", "--payload-scope", "standalone"],
+        vec!["--token-file", token_text],
+    ] {
+        let output = receiver_command(&rejected_db, PRIVATE_SOURCE, "127.0.0.1:0")
+            .current_dir(&work)
+            .env("HOME", &home)
+            .env("XDG_STATE_HOME", &state)
+            .args(&extra)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{extra:?}");
+        assert!(!rejected_db.exists());
+        assert_text_omits_secrets(&String::from_utf8_lossy(&output.stderr));
+    }
+
+    // With a token file, every request requires the matching bearer header,
+    // and the receiver still writes no token files of its own.
+    let private_db = db_dir.join("private.sqlite");
+    let mut private = receiver_command(&private_db, PRIVATE_SOURCE, "127.0.0.1:0");
+    private
+        .current_dir(&work)
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", &state)
+        .args(["--payload-scope", "standalone", "--token-file"])
+        .arg(&token_path);
+    let receiver = Receiver::start(private);
+    let wrong = format!("Bearer {}", "f".repeat(64));
+    for path in ["/v1/traces", "/v1/logs", "/v1/metrics"] {
+        for authorization in [None, Some(wrong.as_str())] {
+            let response = post(
+                receiver.address,
+                path,
+                "application/json",
+                private_body.as_bytes(),
+                authorization,
+            );
+            assert!(response.starts_with("HTTP/1.1 401"), "{path}: {response}");
+            assert_text_omits_secrets(&response);
+        }
+    }
+    let bearer = format!("Bearer {TOKEN}");
+    let accepted = post(
+        receiver.address,
+        "/v1/traces",
+        "application/json",
+        private_body.as_bytes(),
+        Some(&bearer),
+    );
+    assert!(accepted.starts_with("HTTP/1.1 200 OK"), "{accepted}");
+    assert_text_omits_secrets(&accepted);
+    assert_span_rows(&private_db, PRIVATE_SOURCE);
+    let stopped = receiver.stop();
+    assert!(
+        stopped.status.success(),
+        "receiver status {:?}: {}",
+        stopped.status,
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    assert_bytes_omit_secrets(&stopped.stdout);
+    assert_bytes_omit_secrets(&stopped.stderr);
+    assert!(sorted_entries(&work).is_empty());
+    assert!(sorted_entries(&home).is_empty());
+    assert!(sorted_entries(&state).is_empty());
+    assert_eq!(sorted_entries(&tokens), vec!["producer.token"]);
+    assert_eq!(fs::read(&token_path).unwrap(), token_content.as_bytes());
+    assert!(
+        sorted_entries(&db_dir).iter().all(|name| {
+            name.starts_with("history.sqlite")
+                || name == ".history.sqlite.agenturm-writer.lock"
+                || name.starts_with("private.sqlite")
+                || name == ".private.sqlite.agenturm-writer.lock"
+        }),
+        "receiver created an unexpected file beside its database: {:?}",
+        sorted_entries(&db_dir)
+    );
 }
 
 #[test]
