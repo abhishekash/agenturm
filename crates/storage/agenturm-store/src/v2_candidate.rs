@@ -408,10 +408,10 @@ impl CompactStore {
     /// available only on a fresh compact-V5 candidate; V4 and earlier formats
     /// keep their exact original grant contract.
     ///
-    /// D08G currently persists this grant but does not connect it to
-    /// [`HistoryCompactionGrant`] or authorize the internal compaction path.
-    /// It is not an operational archive-activation API until a separate
-    /// candidate-only bridge is implemented and qualified.
+    /// The candidate-only MetadataGrant -> HistoryCompactionGrant bridge
+    /// revalidates this exact enabled row and fails closed on mismatch; it is
+    /// qualified by the D08R grant-authority tests and is not yet an
+    /// operational archive-activation API.
     pub fn grant_evidence_metadata(&mut self, scope: &MetadataGrantScope) -> Result<MetadataGrant> {
         self.require_metadata_grant_format()?;
         self.verify_write_admission().map_err(map_candidate_error)?;
@@ -419,9 +419,9 @@ impl CompactStore {
         v2_projections::grant_metadata(&self.connection, scope)
     }
 
-    /// Revokes exactly the named compact-V5 metadata grant binding. Revocation
-    /// currently affects persisted metadata-grant state only; it is not wired
-    /// to the internal history compactor.
+    /// Revokes exactly the named compact-V5 metadata grant binding. The
+    /// candidate-only history-compaction authority bridge revalidates the
+    /// persisted state and fails closed after revocation.
     pub fn revoke_evidence_metadata(&mut self, scope: &MetadataGrantScope) -> Result<bool> {
         self.require_metadata_grant_format()?;
         self.verify_write_admission().map_err(map_candidate_error)?;
@@ -2691,6 +2691,11 @@ fn validate_candidate_shape(connection: &Connection) -> std::result::Result<i64,
 }
 
 #[cfg(test)]
+#[path = "history_compactor.rs"]
+#[allow(clippy::duplicate_mod)]
+mod history_compactor;
+
+#[cfg(test)]
 #[path = "v2_c10_tests.rs"]
 mod c10_tests;
 
@@ -2701,3 +2706,7 @@ mod c10_disk;
 #[cfg(test)]
 #[path = "v2_d08g_tests.rs"]
 mod d08g_tests;
+
+#[cfg(test)]
+#[path = "v2_d08_grant_authority.rs"]
+mod v2_d08_grant_authority;

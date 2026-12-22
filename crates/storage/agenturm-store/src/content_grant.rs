@@ -223,6 +223,75 @@ impl fmt::Debug for MetadataGrant {
     }
 }
 
+/// A metadata grant that matched its exact enabled persisted row when checked.
+///
+/// Only [`MetadataGrant::verify_persisted`] can produce this value, so an
+/// authority holder is evidence that the source, kind, fingerprint, epoch, and
+/// approval binding were all active at verification time.
+#[cfg(test)]
+pub(crate) struct PersistedMetadataGrantAuthority {
+    grant: MetadataGrant,
+    nonce: [u8; 16],
+}
+
+#[cfg(test)]
+impl PersistedMetadataGrantAuthority {
+    pub(crate) fn grant(&self) -> &MetadataGrant {
+        &self.grant
+    }
+
+    pub(crate) fn nonce(&self) -> [u8; 16] {
+        self.nonce
+    }
+}
+
+impl MetadataGrant {
+    /// Revalidates this grant against its exact enabled persisted row. Missing,
+    /// revoked, superseded, or differently bound rows return `None` so callers
+    /// fail closed without learning which check failed.
+    #[cfg(test)]
+    pub(crate) fn verify_persisted(
+        &self,
+        connection: &Connection,
+    ) -> rusqlite::Result<Option<PersistedMetadataGrantAuthority>> {
+        let stored: Option<(Vec<u8>, i64, Vec<u8>, i64)> = connection
+            .query_row(
+                "SELECT source_fingerprint, epoch, nonce, enabled
+                 FROM agenturm_content_grants
+                 WHERE source_id = ?1 AND kind = ?2",
+                params![self.scope.source_id.as_str(), self.scope.kind.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((fingerprint, epoch, nonce, enabled)) = stored else {
+            return Ok(None);
+        };
+        if enabled != 1
+            || epoch != self.epoch
+            || fingerprint.as_slice() != self.scope.source_fingerprint
+        {
+            return Ok(None);
+        }
+        let nonce: [u8; 16] = match nonce.try_into() {
+            Ok(nonce) => nonce,
+            Err(_) => return Ok(None),
+        };
+        let mut approval = Sha256::new();
+        approval.update(b"agenturm-content-approval/1");
+        approval.update(fingerprint.as_slice());
+        approval.update(epoch.to_be_bytes());
+        approval.update(nonce);
+        let approval: [u8; 32] = approval.finalize().into();
+        if approval != self.binding_fingerprint() || nonce != self.nonce {
+            return Ok(None);
+        }
+        Ok(Some(PersistedMetadataGrantAuthority {
+            grant: self.clone(),
+            nonce,
+        }))
+    }
+}
+
 /// Authority for one exact approved source configuration. A private content
 /// caller must use a fresh source scope to validate this before use and again
 /// before disclosure, alongside its independent source evidence checks.
