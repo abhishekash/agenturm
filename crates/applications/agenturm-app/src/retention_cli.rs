@@ -140,11 +140,8 @@ pub(super) fn execute_broker(
                 .map_err(|error| error.to_string())?,
         ),
         Action::Run => {
-            // The broker NativeStore only exposes the legacy full-pass prune;
-            // this path stays explicitly legacy until bounded maintenance is
-            // exposed there.
             let outcome = store
-                .apply_current_automatic_retention()
+                .advance_bounded_retention_maintenance()
                 .map_err(|error| error.to_string())?;
             encode(
                 &serde_json::json!({"outcome": outcome, "status": store.automatic_retention_status().map_err(|error| error.to_string())?}),

@@ -339,6 +339,39 @@ fn require_protection_tables(connection: &Connection) -> Result<(), ProtectionEr
     Ok(())
 }
 
+fn normalize_schema_sql(sql: &str) -> String {
+    sql.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Validates the exact E07 schema contracts (columns, affinity, NOT NULL,
+/// primary keys, CHECK constraints, uniqueness, and scope index) so a weaker
+/// sidecar cannot be mistaken for a protection state that is clear.
+pub(crate) fn validate_protection_schema(connection: &Connection) -> Result<(), ProtectionError> {
+    require_protection_tables(connection)?;
+    let expected: std::collections::BTreeSet<String> = PROTECTION_SCHEMA_SQL
+        .split(';')
+        .map(normalize_schema_sql)
+        .filter(|statement| !statement.is_empty())
+        .collect();
+    let mut statement = connection.prepare(
+        "SELECT sql FROM sqlite_schema
+         WHERE type IN ('table', 'index') AND name LIKE 'agenturm_e07_%'",
+    )?;
+    let stored: std::collections::BTreeSet<String> = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .map(|row| row.map(|sql| normalize_schema_sql(&sql)))
+        .collect::<rusqlite::Result<_>>()?;
+    if stored != expected {
+        return Err(ProtectionError::UnrecognizedLedger(
+            "workspace protection schema is missing expected constraints",
+        ));
+    }
+    Ok(())
+}
+
 fn valid_history_identity(identity: &str) -> bool {
     identity.len() == 32
         && identity
@@ -350,7 +383,7 @@ fn read_protection_meta(
     connection: &Connection,
     expected_identity: &str,
 ) -> Result<ProtectionMeta, ProtectionError> {
-    require_protection_tables(connection)?;
+    validate_protection_schema(connection)?;
     let row = connection
         .query_row(
             "SELECT history_identity, schema_version
@@ -373,7 +406,8 @@ fn read_protection_meta(
         ));
     }
     let foreign_pins: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM agenturm_e07_evidence_pins WHERE history_identity <> ?1",
+        "SELECT COUNT(*) FROM agenturm_e07_evidence_pins
+         WHERE history_identity IS NULL OR history_identity <> ?1",
         [&history_identity],
         |row| row.get(0),
     )?;

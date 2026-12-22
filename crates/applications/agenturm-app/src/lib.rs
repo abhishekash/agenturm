@@ -4637,7 +4637,10 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
                 }
             }
         }
+        // Pending session/request index backfill is pressure: skip bounded
+        // maintenance until both local history indexes are ready.
         if !shutdown_requested
+            && self.catalog_maintenance.is_none()
             && !report.has_failures()
             && let Some(advance) = self.bounded_maintenance
             && let Err(message) = advance(&mut self.store, &self.database)

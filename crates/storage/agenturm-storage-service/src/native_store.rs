@@ -494,12 +494,14 @@ fn allows_telemetry_log(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_with_telemetry(
     store: &mut Store,
     allowed: &BTreeSet<ExtensionId>,
     role: Role,
     operation: NativeOperation,
     backup_directory: Option<&Path>,
+    history_path: Option<&Path>,
     private: Option<&PrivateConfig>,
     telemetry: &[TelemetryBinding],
 ) -> NativeReply {
@@ -557,16 +559,46 @@ pub(crate) fn dispatch_with_telemetry(
         {
             NativeReply::Admin(Err(AdminFailure::Unauthorized))
         }
-        operation => dispatch(store, allowed, role, operation, backup_directory, private),
+        operation => dispatch_with_history(
+            store,
+            allowed,
+            role,
+            operation,
+            backup_directory,
+            history_path,
+            private,
+        ),
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn dispatch(
     store: &mut Store,
     allowed: &BTreeSet<ExtensionId>,
     role: Role,
     operation: NativeOperation,
     backup_directory: Option<&Path>,
+    private: Option<&PrivateConfig>,
+) -> NativeReply {
+    dispatch_with_history(
+        store,
+        allowed,
+        role,
+        operation,
+        backup_directory,
+        None,
+        private,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_with_history(
+    store: &mut Store,
+    allowed: &BTreeSet<ExtensionId>,
+    role: Role,
+    operation: NativeOperation,
+    backup_directory: Option<&Path>,
+    history_path: Option<&Path>,
     private: Option<&PrivateConfig>,
 ) -> NativeReply {
     let admission = match operation {
@@ -858,12 +890,13 @@ pub(crate) fn dispatch(
             return NativeReply::PrivatePrompts(Err(PrivateEvidenceFailure::Unauthorized));
         }
         NativeOperation::Admin { request } => {
-            return NativeReply::Admin(native_admin::dispatch(
+            return NativeReply::Admin(native_admin::dispatch_with_history(
                 store,
                 allowed,
                 role,
                 request,
                 backup_directory,
+                history_path,
             ));
         }
     };
@@ -1736,7 +1769,7 @@ impl NativeStore {
         }
     }
 
-    pub fn apply_current_automatic_retention(
+    pub fn advance_bounded_retention_maintenance(
         &self,
     ) -> Result<Option<RetentionOutcome>, NativeClientError> {
         match self.admin(AdminRequest::ApplyRetentionPolicy {})? {
@@ -2082,6 +2115,7 @@ mod tests {
                 },
                 None,
                 None,
+                None,
                 configured,
             )
         };
@@ -2112,6 +2146,7 @@ mod tests {
                 NativeOperation::Admin {
                     request: AdminRequest::ApproveGrant { binding: grant },
                 },
+                None,
                 None,
                 None,
                 configured,
