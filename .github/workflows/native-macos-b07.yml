@@ -1,0 +1,81 @@
+name: Native macOS B07 qualification
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/native-macos-b07.yml"
+      - "scripts/qualify-native-macos.sh"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/native-macos-b07.yml"
+      - "scripts/qualify-native-macos.sh"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  native-macos-b07:
+    name: Qualify B07 storage and PTY terminal workflows on Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain and tmux dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+          rustup toolchain install 1.100.0 --profile minimal
+          if ! command -v tmux >/dev/null 2>&1; then
+            command -v brew >/dev/null 2>&1 || {
+              echo 'tmux and Homebrew are required for native qualification' >&2
+              exit 1
+            }
+            brew install tmux
+          fi
+      - name: Run native Apple Silicon B07 qualification
+        shell: bash
+        env:
+          AGENTURM_B07_NATIVE_TARGET_DIR: ${{ runner.temp }}/agenturm-b07-native-target
+          AGENTURM_B07_SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+          AGENTURM_B07_BASE_COMMIT: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          bash scripts/qualify-native-macos.sh "$RUNNER_TEMP/agenturm-b07-native"
+      - name: Record native qualification summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          summary="$RUNNER_TEMP/agenturm-b07-native/qualification.txt"
+          if [[ -f $summary ]]; then
+            {
+              echo '### Native Apple Silicon B07 qualification'
+              echo '```'
+              cat "$summary"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: agenturm-b07-native-macos
+          path: ${{ runner.temp }}/agenturm-b07-native/
+          if-no-files-found: error
+          compression-level: 0

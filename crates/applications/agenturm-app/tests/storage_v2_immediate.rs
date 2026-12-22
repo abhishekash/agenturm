@@ -333,7 +333,7 @@ fn v2_b07_preview() {
     assert_eq!(operations.age_limit_ns, Some(7 * DAY_NS));
     assert_eq!(operations.cutoff_unix_ns, Some(cutoff));
     assert_eq!(operations.scanned_records, 12);
-    assert_eq!(operations.eligible_records, 6);
+    assert_eq!(operations.eligible_records, 6, "{report:#?}");
     assert_eq!(operations.protected_records, 2);
     assert_eq!(operations.retained_records, 4);
     assert_eq!(report.logical_estimate.scanned_records, 12);
