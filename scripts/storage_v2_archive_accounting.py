@@ -3223,11 +3223,18 @@ def evaluate_accounting_evidence(report, *, artifact_root=None):
             input_summary = reclamation.get("input") or {}
             vacuumed = reclamation.get("vacuumed") or {}
             reclaimed = reclamation.get("reclaimed") or {}
+            interruption = reclamation.get("interruption")
             integrity_evidenced = (
                 not incomplete_entry
-                or integrity.get("input") is not None
-                or integrity.get("vacuumed") is not None
+                or (
+                    integrity.get("input") is not None
+                    and integrity.get("vacuumed") is not None
+                )
                 or integrity.get("passed") is True
+                or (
+                    isinstance(interruption, dict)
+                    and interruption.get("kind") == "validation"
+                )
             )
             parity_evidenced = (
                 not incomplete_entry

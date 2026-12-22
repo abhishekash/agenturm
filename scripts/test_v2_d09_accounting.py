@@ -1457,6 +1457,65 @@ class ArchiveAccountingTests(unittest.TestCase):
         self.assertEqual(reclamation["status"], "INCOMPLETE")
         self.assertEqual(reclamation.get("violations"), [])
 
+    def test_v2_d09_gate_keeps_real_partial_interruption_incomplete(self):
+        report = self._green_report()
+        root = self.root / "evidence"
+
+        for index, phase in enumerate(("before_vacuum", "during_vacuum")):
+            with self.subTest(phase=phase):
+                layout = self._archive_layout(f"gate-partial-{phase}-{index}")
+                interrupted = accounting.vacuum_into_copy(
+                    layout,
+                    self.workroot,
+                    interruption_plan={
+                        "kind": "cancelled",
+                        "phase": phase,
+                    },
+                )
+                self.assertEqual(interrupted["status"], "INCOMPLETE")
+                self.assertEqual(interrupted["integrity"]["input"], "ok")
+                self.assertIsNone(interrupted["integrity"]["vacuumed"])
+                self.assertFalse(interrupted["integrity"]["passed"])
+                mutated = copy.deepcopy(report)
+                mutated["stages"]["sealed"]["archive"][
+                    "reclamation"
+                ] = interrupted
+                gate = accounting.evaluate_accounting_evidence(
+                    mutated, artifact_root=root
+                )
+                reclamation = gate["checks"]["v2_d09_reclamation"]
+                self.assertEqual(reclamation["status"], "INCOMPLETE")
+                self.assertEqual(reclamation.get("violations"), [])
+                self.assertEqual(gate["status"], "INCOMPLETE")
+
+        mutated = copy.deepcopy(report)
+        incomplete = mutated["stages"]["sealed"]["archive"]["reclamation"]
+        incomplete["status"] = "INCOMPLETE"
+        incomplete["complete"] = False
+        incomplete["interruption"] = {
+            "kind": "validation",
+            "phase": "measurement",
+        }
+        incomplete["workspace_preserved"] = True
+        incomplete["workspace_cleaned"] = False
+        incomplete["integrity"] = {
+            "input": "ok",
+            "vacuumed": "corrupt",
+            "passed": False,
+        }
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=root
+        )
+        reclamation = gate["checks"]["v2_d09_reclamation"]
+        self.assertEqual(reclamation["status"], "FAIL")
+        self.assertTrue(
+            any(
+                "sealed/archive integrity check did not pass" in failure
+                for failure in reclamation["failures"]
+            )
+        )
+        self.assertEqual(gate["status"], "FAIL")
+
     def test_v2_d09_gate_requires_sqlite_temp_store_redirect_on_complete_entries(
         self,
     ):
