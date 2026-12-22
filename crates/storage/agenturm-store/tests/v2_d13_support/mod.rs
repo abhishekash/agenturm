@@ -479,9 +479,10 @@ pub enum PagerEnforcement {
     /// `sqlite3_progress_handler` plus DBSTATUS cache counters: sampled after
     /// page acquisition and unable to cap a single VM opcode exactly.
     SampledSqliteProgress,
-    /// A hypothetical exact in-engine acquisition cap that rejects a page
-    /// before it is acquired. No such boundary is exposed by the current
-    /// SQLite/rusqlite APIs.
+    /// A test-only exact in-engine acquisition cap installed through SQLite's
+    /// process-global `sqlite3_config(SQLITE_CONFIG_PCACHE2)` page-cache
+    /// wrapper. Every `xFetch` past the cap is rejected before acquisition.
+    /// This boundary is external test configuration, not production wiring.
     ExactInEngineAcquisitionCap,
 }
 
@@ -550,6 +551,95 @@ pub fn runtime_sql_accounting_closes(
     }
 }
 
+/// Exact engine-level SQL accounting for one proven prewarmed read window.
+/// Production `sqlite3_db_status` only counts attached pagers and traced
+/// statements omit SQLite's internal schema-init SQL, so the proof closes only
+/// when the schema was prewarmed before the window and every wrapped page
+/// fetch is attributed to attached, lookup, or transient detached caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExactRuntimeSqlAccounting {
+    pub schema_prewarmed: bool,
+    pub engine_fetch_attempts: u64,
+    pub engine_page_grants: u64,
+    pub engine_fetch_denials: u64,
+    pub attached_page_grants: u64,
+    pub attached_lookup_grants: u64,
+    pub detached_grants: u64,
+    pub caches_created: u64,
+    pub caches_destroyed: u64,
+    pub pager_acquisitions: u64,
+    pub progress_callbacks: u64,
+    pub completed_statements: u64,
+    pub sqlite_vm_steps: u64,
+    pub overshoot: u64,
+    pub enforcement: PagerEnforcement,
+}
+
+pub fn exact_runtime_sql_accounting_verdict(accounting: ExactRuntimeSqlAccounting) -> ProofVerdict {
+    match accounting.enforcement {
+        PagerEnforcement::SampledSqliteProgress => {
+            return ProofVerdict::Blocked(
+                "sampled SQLite progress cannot prove no unaccounted work inside a VM opcode",
+            );
+        }
+        PagerEnforcement::ExactInEngineAcquisitionCap => {}
+    }
+    if !accounting.schema_prewarmed {
+        return ProofVerdict::Blocked(
+            "SQLite schema initialization runs internal SQL before trace/profile accounting",
+        );
+    }
+    if accounting.engine_fetch_denials > 0 {
+        return ProofVerdict::Blocked("exact pager cap denied a page fetch");
+    }
+    if accounting.engine_fetch_attempts
+        != accounting.engine_page_grants + accounting.engine_fetch_denials
+    {
+        return ProofVerdict::Blocked(
+            "engine page-fetch attempts were not classified as grants or denials",
+        );
+    }
+    if accounting.engine_page_grants
+        != accounting.attached_page_grants
+            + accounting.attached_lookup_grants
+            + accounting.detached_grants
+    {
+        return ProofVerdict::Blocked(
+            "engine page grants were not fully attributed to attached or transient caches",
+        );
+    }
+    if accounting.pager_acquisitions != accounting.attached_page_grants {
+        return ProofVerdict::Blocked(
+            "DBSTATUS pager acquisitions do not match exact attached page grants",
+        );
+    }
+    if accounting.caches_created != accounting.caches_destroyed {
+        return ProofVerdict::Blocked(
+            "transient SQLite page-cache lifecycle did not close within the window",
+        );
+    }
+    if accounting.detached_grants > 0 && accounting.caches_created == 0 {
+        return ProofVerdict::Blocked(
+            "detached page grants occurred without a transient page cache",
+        );
+    }
+    let pager_work = accounting.engine_page_grants > 0
+        || accounting.pager_acquisitions > 0
+        || accounting.progress_callbacks > 0;
+    if pager_work && (accounting.completed_statements == 0 || accounting.sqlite_vm_steps == 0) {
+        return ProofVerdict::Blocked(
+            "SQL work occurred without exact completed-statement VM accounting",
+        );
+    }
+    if accounting.engine_page_grants > 0 && accounting.progress_callbacks == 0 {
+        return ProofVerdict::Blocked("pager work occurred without runtime progress callbacks");
+    }
+    if accounting.overshoot > 0 {
+        return ProofVerdict::Blocked("observed pager acquisition overshoot");
+    }
+    ProofVerdict::Pass
+}
+
 /// Complete row-level fingerprint of the synthetic archive/locator tables,
 /// snapshot metadata, retention state, and SQLite schema/index inventory.
 /// Used to prove interrupted and resumed reads never advance source state.
@@ -612,6 +702,11 @@ pub enum DecodeMemoryApproval {
         max_process_peak_kib: u64,
     },
 }
+
+/// Numeric decode-memory approval remains missing: `owner-approval-2026-12-22`
+/// approves locator, VM, measured-pager, and owner bounds only.
+pub const DECODE_MEMORY_APPROVAL: DecodeMemoryApproval = DecodeMemoryApproval::Missing;
+pub const DECODE_MEMORY_OWNER_DECISION_REQUIRED: &str = "owner approval of numeric limits for four decoder units: max_peak_requested_bytes, max_retained_requested_bytes, max_stack_scratch_bytes, max_process_peak_kib";
 
 pub fn decode_memory_verdict(
     approval: DecodeMemoryApproval,
