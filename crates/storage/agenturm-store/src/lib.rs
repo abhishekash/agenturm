@@ -15,6 +15,13 @@
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
+extern crate self as agenturm_store;
+
+#[cfg(test)]
+#[path = "archive_lab/usage_fixtures.rs"]
+mod archive_lab_usage_fixtures;
+
+#[cfg(test)]
 #[path = "archive_lab/metadata.rs"]
 pub(crate) mod archive_lab;
 #[cfg(test)]
