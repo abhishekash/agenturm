@@ -42,6 +42,7 @@ impl Scratch {
         fs::create_dir_all(base).expect("create synthetic temporary root");
         let root = base.join(format!("{label}-{}-{stamp}-{sequence}", std::process::id()));
         fs::create_dir(&root).expect("create isolated synthetic scratch");
+        let root = fs::canonicalize(&root).expect("canonicalize isolated synthetic scratch");
         Self { root }
     }
 
