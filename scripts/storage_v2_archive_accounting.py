@@ -35,6 +35,7 @@ sys.dont_write_bytecode = True
 
 SCHEMA = "agenturm-storage-v2-archive-accounting/1"
 RECLAMATION_SCHEMA = "agenturm-storage-v2-archive-reclamation/1"
+RECOVERY_SCHEMA = "agenturm-storage-v2-archive-recovery/1"
 LIFECYCLE_SCHEMA = "agenturm-storage-v2-archive-lifecycle/1"
 BINDING_SCHEMA = "agenturm-storage-v2-archive-binding/1"
 ATTRIBUTION_SCHEMA = "agenturm-storage-v2-archive-attribution/1"
@@ -313,6 +314,30 @@ def _readonly_uri(path):
     return "file:" + urllib.parse.quote(str(Path(path)), safe="/") + "?mode=ro"
 
 
+def _set_sqlite_temp_directory(connection, directory):
+    """Redirect SQLite temp_store_directory to scratch; return prior value."""
+    row = connection.execute("PRAGMA temp_store_directory").fetchone()
+    previous = row[0] if row and row[0] else None
+    target = str(Path(directory).resolve()) if directory is not None else ""
+    escaped = target.replace("'", "''")
+    connection.execute(f"PRAGMA temp_store_directory = '{escaped}'")
+    observed = connection.execute("PRAGMA temp_store_directory").fetchone()
+    observed_value = observed[0] if observed else None
+    if directory is not None and (
+        not observed_value or Path(observed_value).resolve() != Path(directory).resolve()
+    ):
+        raise AccountingError(
+            f"SQLite temp_store_directory was not redirected to {directory}"
+        )
+    return previous
+
+
+def _restore_sqlite_temp_directory(connection, previous):
+    value = str(previous or "").replace("'", "''")
+    connection.execute(f"PRAGMA temp_store_directory = '{value}'")
+
+
+
 def _value_bytes(value):
     if value is None:
         return b"N;"
@@ -409,14 +434,19 @@ def _public_snapshot(connection, schema_rows):
     }
 
 
-def _inspect_connection_copy(database_path, layout_root):
+def _inspect_connection_copy(database_path, layout_root, *, temp_directory=None):
     """Read SQLite facts from a disposable database copy, read-only."""
     connection = sqlite3.connect(
         _readonly_uri(database_path), uri=True, timeout=10.0
     )
+    previous_temp_directory = None
     try:
         connection.execute("PRAGMA query_only=ON")
         connection.execute("PRAGMA busy_timeout=5000")
+        if temp_directory is not None:
+            previous_temp_directory = _set_sqlite_temp_directory(
+                connection, temp_directory
+            )
         sqlite_version = connection.execute("SELECT sqlite_version()").fetchone()[0]
         page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
         page_count = int(connection.execute("PRAGMA page_count").fetchone()[0])
@@ -540,6 +570,11 @@ def _inspect_connection_copy(database_path, layout_root):
             "public_snapshot": public_snapshot,
         }
     finally:
+        if previous_temp_directory is not None or temp_directory is not None:
+            try:
+                _restore_sqlite_temp_directory(connection, previous_temp_directory)
+            except sqlite3.Error:
+                pass
         connection.close()
 
 
@@ -555,16 +590,27 @@ def inspect_database_readonly(layout, workroot):
 
     workdir = Path(tempfile.mkdtemp(prefix="inspect-", dir=str(workroot)))
     try:
+        temp_directory = workdir / "sqlite-temp"
+        temp_directory.mkdir(parents=True, exist_ok=True)
         copy_directory = _copy_layout(before, layout, workdir / "copy")
-        facts = _inspect_connection_copy(copy_directory / main_relative, copy_directory)
+        facts = _inspect_connection_copy(
+            copy_directory / main_relative,
+            copy_directory,
+            temp_directory=temp_directory,
+        )
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
     after = inventory_layout(layout)
+    source_hashes = {
+        entry["path"]: entry["sha256"] for entry in after["files"]
+    }
     facts.update(
         {
             "main_path": main_relative,
             "source_unchanged": before["files"] == after["files"],
+            "source_hashes": source_hashes,
+            # Design invariant: the source layout is only read as bytes for copying.
             "writable_source_opens": 0,
             "inspection_copy_used": True,
         }
@@ -1052,8 +1098,10 @@ def reconcile_database(facts, inventory, attribution, *, arm="archive"):
         failures.append(
             f"dbstat live bytes {live_bytes} do not equal live pages {live_pages} * {page_size}"
         )
-    if attribution.get("live_pages") != attribution.get("dbstat_total_pages", attribution.get("live_pages")):
-        failures.append("dbstat page totals disagree")
+    dbstat_facts = facts.get("dbstat") if isinstance(facts, dict) else None
+    if isinstance(dbstat_facts, dict) and dbstat_facts.get("available") is True:
+        if dbstat_facts.get("total_pages") != attribution.get("live_pages"):
+            failures.append("dbstat page totals disagree")
     if overhead_pages < 0:
         failures.append(
             f"dbstat live pages {live_pages} plus freelist {freelist_pages} exceed page_count {page_count}"
@@ -1172,6 +1220,7 @@ def _facts_for_report(facts):
         "meta_fixture_digest",
         "index_list_locators",
         "source_unchanged",
+        "source_hashes",
         "writable_source_opens",
         "inspection_copy_used",
     ):
@@ -1310,6 +1359,8 @@ def vacuum_into_copy(
     plan = interruption_plan if isinstance(interruption_plan, dict) else None
 
     workdir = Path(tempfile.mkdtemp(prefix="vacuum-", dir=str(workroot)))
+    sqlite_scratch = workdir / "sqlite-temp"
+    sqlite_scratch.mkdir(parents=True, exist_ok=True)
     monitor = _TemporaryDiskMonitor(workdir)
     monitor.start()
     result = {
@@ -1323,6 +1374,7 @@ def vacuum_into_copy(
         "source_inventory_after": None,
         "source_hashes_unchanged": False,
         "source_inventory_unchanged": False,
+        # Design invariant: the source layout is only read as bytes for copying.
         "source_writable_opens": 0,
         "vacuum_connection_target": "disposable_copy",
         "free_pages_are_disk_savings": FREE_PAGES_ARE_DISK_SAVINGS,
@@ -1338,6 +1390,8 @@ def vacuum_into_copy(
         "free_space_before_bytes": None,
         "free_space_after_bytes": None,
         "required_free_space_bytes": required_free,
+        "sqlite_temp_directory": str(sqlite_scratch),
+        "sqlite_temp_store_redirected": True,
         "peak_temporary_disk_bytes": 0,
         "peak_temporary_disk_raw_bytes": 0,
         "peak_temporary_disk_allocated_bytes": 0,
@@ -1426,9 +1480,12 @@ def vacuum_into_copy(
         input_directory = _copy_layout(
             source_before, layout, workdir / "input"
         )
+        input_inventory = inventory_layout(input_directory)
         monitor.sample()
         input_database = input_directory / main_relative
-        input_facts = _inspect_connection_copy(input_database, input_directory)
+        input_facts = _inspect_connection_copy(
+            input_database, input_directory, temp_directory=sqlite_scratch
+        )
         input_snapshot = input_facts["public_snapshot"]
         result["input"] = {
             "page_size": input_facts["page_size"],
@@ -1461,8 +1518,12 @@ def vacuum_into_copy(
         connection = sqlite3.connect(str(input_database), timeout=10.0)
         progress_counter = [0]
         interruption_error = None
+        previous_temp_directory = None
         try:
             connection.execute("PRAGMA busy_timeout=5000")
+            previous_temp_directory = _set_sqlite_temp_directory(
+                connection, sqlite_scratch
+            )
             if (
                 plan
                 and plan.get("kind") == "cancelled"
@@ -1494,6 +1555,10 @@ def vacuum_into_copy(
             finally:
                 connection.set_progress_handler(None, 1)
         finally:
+            try:
+                _restore_sqlite_temp_directory(connection, previous_temp_directory)
+            except sqlite3.Error:
+                pass
             connection.close()
         monitor.sample()
 
@@ -1581,6 +1646,16 @@ def vacuum_into_copy(
             "row_counts": copy.deepcopy(output_snapshot["row_counts"]),
             "database": "vacuumed/history.sqlite",
         }
+        whole_input_raw = int(input_inventory["raw_bytes"])
+        whole_input_allocated = int(input_inventory["allocated_bytes"])
+        whole_output_raw = int(output_inventory["raw_bytes"])
+        whole_output_allocated = int(output_inventory["allocated_bytes"])
+        input_sidecar_raw = int(input_inventory["sidecar_raw_bytes"])
+        input_sidecar_allocated = int(input_inventory["sidecar_allocated_bytes"])
+        output_sidecar_raw = int(output_inventory["sidecar_raw_bytes"])
+        output_sidecar_allocated = int(
+            output_inventory["sidecar_allocated_bytes"]
+        )
         result["reclaimed"] = {
             "raw_bytes": input_main_raw - output_raw,
             "allocated_bytes": input_main_allocated - output_allocated,
@@ -1602,6 +1677,26 @@ def vacuum_into_copy(
             * input_facts["page_size"],
             "free_pages_are_disk_savings": FREE_PAGES_ARE_DISK_SAVINGS,
             "measured_from_physical_files": True,
+            "whole_layout": {
+                "input_raw_bytes": whole_input_raw,
+                "input_allocated_bytes": whole_input_allocated,
+                "vacuumed_raw_bytes": whole_output_raw,
+                "vacuumed_allocated_bytes": whole_output_allocated,
+                "reclaimed_raw_bytes": whole_input_raw - whole_output_raw,
+                "reclaimed_allocated_bytes": (
+                    whole_input_allocated - whole_output_allocated
+                ),
+                "input_sidecar_raw_bytes": input_sidecar_raw,
+                "input_sidecar_allocated_bytes": input_sidecar_allocated,
+                "vacuumed_sidecar_raw_bytes": output_sidecar_raw,
+                "vacuumed_sidecar_allocated_bytes": output_sidecar_allocated,
+                "reclaimed_sidecar_raw_bytes": (
+                    input_sidecar_raw - output_sidecar_raw
+                ),
+                "reclaimed_sidecar_allocated_bytes": (
+                    input_sidecar_allocated - output_sidecar_allocated
+                ),
+            },
         }
         metrics = monitor.stop()
         result["peak_temporary_disk_bytes"] = metrics["peak_bytes"]
@@ -1675,6 +1770,178 @@ def vacuum_into_copy(
         result["partial_evidence_preserved"] = True
         _write_json(evidence_path, result)
         raise
+
+
+def recover_interrupted_reclamation(
+    interrupted_evidence,
+    workroot,
+    *,
+    evidence_path=None,
+):
+    """Validate an interrupted workspace and restart VACUUM INTO from the source.
+
+    The preserved workspace is inventoried and any disposable SQLite databases
+    inside it are reopened read-only through inspection copies.  The source
+    layout must still match the inventory recorded before interruption.  When
+    validation passes, a fresh VACUUM INTO run is measured; the interrupted
+    evidence itself remains INCOMPLETE and is never rewritten.
+    """
+    if isinstance(interrupted_evidence, (str, Path)):
+        interrupted_path = Path(interrupted_evidence)
+        evidence = json.loads(interrupted_path.read_text(encoding="utf-8"))
+        interrupted_reference = str(interrupted_path)
+    elif isinstance(interrupted_evidence, dict):
+        evidence = interrupted_evidence
+        interrupted_reference = None
+    else:
+        raise AccountingError("interrupted evidence must be a path or object")
+
+    if evidence.get("schema") != RECLAMATION_SCHEMA:
+        raise AccountingError("interrupted evidence schema is not reclamation")
+    if evidence.get("status") != "INCOMPLETE" or evidence.get("complete") is True:
+        raise AccountingError(
+            "recovery requires interrupted INCOMPLETE reclamation evidence"
+        )
+    if (
+        evidence.get("workspace_preserved") is not True
+        or evidence.get("workspace_cleaned") is True
+    ):
+        raise AccountingError(
+            "interrupted reclamation workspace was not preserved"
+        )
+    source_layout_value = evidence.get("source_layout")
+    if not isinstance(source_layout_value, str) or not source_layout_value:
+        raise AccountingError("interrupted evidence lacks source_layout")
+    source_before = evidence.get("source_inventory_before")
+    if not isinstance(source_before, dict) or not isinstance(
+        source_before.get("files"), list
+    ):
+        raise AccountingError(
+            "interrupted evidence lacks source_inventory_before"
+        )
+    workspace_value = evidence.get("workspace")
+    if not isinstance(workspace_value, str) or not workspace_value:
+        raise AccountingError("interrupted evidence lacks workspace")
+    workspace = Path(workspace_value)
+    if not workspace.exists():
+        raise AccountingError(
+            f"preserved workspace is missing: {workspace}"
+        )
+
+    workroot = Path(workroot)
+    workroot.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    workspace_inventory = inventory_layout(workspace)
+    source_layout = Path(source_layout_value)
+    source_current = inventory_layout(source_layout)
+    source_unchanged = _layout_file_signature(source_before) == _layout_file_signature(
+        source_current
+    )
+
+    sqlite_checks = {}
+    validation_failure = None
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="recover-validate-", dir=str(workroot)
+        ) as validation_workroot:
+            for name in ("input", "vacuumed"):
+                candidate = workspace / name
+                if not candidate.is_dir():
+                    continue
+                candidate_inventory = inventory_layout(candidate)
+                if candidate_inventory.get("main") is None:
+                    continue
+                try:
+                    facts = inspect_database_readonly(
+                        candidate, Path(validation_workroot)
+                    )
+                except (AccountingError, OSError, ValueError, sqlite3.Error) as error:
+                    if name == "input":
+                        raise
+                    # A partial VACUUM INTO output may be unreadable after an
+                    # interruption; it is disposable and never reused.
+                    sqlite_checks[name] = {
+                        "integrity": "unavailable",
+                        "error": str(error),
+                    }
+                    continue
+                snapshot = facts.get("public_snapshot") or {}
+                sqlite_checks[name] = {
+                    "integrity": facts.get("integrity"),
+                    "page_count": facts.get("page_count"),
+                    "public_digest": snapshot.get("digest"),
+                }
+                if facts.get("integrity") != "ok" and name == "input":
+                    validation_failure = (
+                        "preserved workspace input database integrity is not ok"
+                    )
+    except (AccountingError, OSError, ValueError, sqlite3.Error) as error:
+        validation_failure = f"preserved workspace validation failed: {error}"
+
+    workspace_validated = validation_failure is None
+    if not source_unchanged:
+        validation_failure = (
+            "source layout changed since the interrupted reclamation"
+        )
+
+    restarted = False
+    reclamation = None
+    elapsed_before_restart = (time.monotonic() - started) * 1000.0
+    if validation_failure is None:
+        reclamation = vacuum_into_copy(
+            source_layout,
+            workroot,
+            database=evidence.get("database"),
+        )
+        restarted = True
+    recovered = bool(
+        validation_failure is None
+        and restarted
+        and reclamation is not None
+        and reclamation.get("status") == "COMPLETE"
+        and reclamation.get("complete") is True
+    )
+    interruption_peak = int(
+        evidence.get("peak_temporary_disk_bytes") or 0
+    )
+    recovery_peak = int(
+        (reclamation or {}).get("peak_temporary_disk_bytes") or 0
+    )
+    result = {
+        "schema": RECOVERY_SCHEMA,
+        "status": "RECOVERED" if recovered else "INCOMPLETE",
+        "recovered": recovered,
+        "interrupted_evidence": interrupted_reference,
+        "interrupted_status": evidence.get("status"),
+        "interrupted_interruption": copy.deepcopy(
+            evidence.get("interruption")
+        ),
+        "workspace": str(workspace),
+        "workspace_inventory": workspace_inventory,
+        "workspace_sqlite_checks": sqlite_checks,
+        "workspace_validated": workspace_validated,
+        "workspace_preserved_after_recovery": workspace.exists(),
+        "source_layout": str(source_layout),
+        "source_unchanged_since_interruption": source_unchanged,
+        "restarted": restarted,
+        "reclamation": reclamation,
+        "interruption_peak_temporary_disk_bytes": interruption_peak,
+        "recovery_peak_temporary_disk_bytes": recovery_peak,
+        "peak_temporary_disk_bytes": max(interruption_peak, recovery_peak),
+        "recovery_elapsed_ms": elapsed_before_restart
+        + float((reclamation or {}).get("elapsed_ms") or 0.0),
+        "elapsed_ms": (time.monotonic() - started) * 1000.0,
+        "failure": (
+            None
+            if recovered
+            else {
+                "reason": validation_failure
+                or "recovery VACUUM INTO did not complete",
+            }
+        ),
+    }
+    _write_json(Path(evidence_path) if evidence_path is not None else None, result)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1877,9 +2144,9 @@ def _build_lifecycle(stages, post_checkpoint_info, fixture_digest):
 
     baseline_meta = stages["sealed"]["baseline"]["facts"].get("meta_fixture_digest")
     archive_meta = stages["sealed"]["archive"]["facts"].get("meta_fixture_digest")
-    meta_equal = baseline_meta == archive_meta
+    meta_equal = baseline_meta is not None and baseline_meta == archive_meta
     meta_matches_fixture = (
-        baseline_meta is None or baseline_meta == fixture_digest
+        baseline_meta is not None and baseline_meta == fixture_digest
     )
     paired_fixture_identical = bool(meta_equal and meta_matches_fixture)
 
@@ -2363,6 +2630,7 @@ def evaluate_accounting_evidence(report, *, artifact_root=None):
     index_failures = []
     lifecycle_failures = []
     reclamation_failures = []
+    reclamation_incomplete_reasons = []
     physical_failures = []
     binding_blocked = False
     inventory_blocked = False
@@ -2478,12 +2746,6 @@ def evaluate_accounting_evidence(report, *, artifact_root=None):
                         f"artifact sealed/{arm}: {failure}"
                         for failure in fresh_failures
                     )
-                    stored_core = _attribution_core(stage_binding)
-                    fresh_core = _attribution_core(fresh_binding)
-                    if stored_core != fresh_core:
-                        binding_failures.append(
-                            f"stored binding for sealed/{arm} does not match artifact facts"
-                        )
                     for key in (
                         "candidate_sha",
                         "fixture",
@@ -2785,15 +3047,25 @@ def evaluate_accounting_evidence(report, *, artifact_root=None):
                 archive_meta = (sealed_archive.get("facts") or {}).get(
                     "meta_fixture_digest"
                 )
+                if baseline_meta is None:
+                    lifecycle_failures.append(
+                        "paired baseline fixture metadata is missing"
+                    )
+                if archive_meta is None:
+                    lifecycle_failures.append(
+                        "paired archive fixture metadata is missing"
+                    )
                 if baseline_meta != archive_meta:
                     lifecycle_failures.append(
                         "paired baseline/archive fixture metadata differs"
                     )
-                if baseline_meta is not None and baseline_meta != report.get(
-                    "fixture_digest"
-                ):
+                if baseline_meta != report.get("fixture_digest"):
                     lifecycle_failures.append(
-                        "paired fixture metadata does not match fixture digest"
+                        "paired baseline fixture metadata does not match fixture digest"
+                    )
+                if archive_meta != report.get("fixture_digest"):
+                    lifecycle_failures.append(
+                        "paired archive fixture metadata does not match fixture digest"
                     )
     checks["v2_d09_lifecycle"] = _check_result(
         "BLOCKED" if lifecycle_blocked else ("FAIL" if lifecycle_failures else "PASS"),
@@ -2814,38 +3086,48 @@ def evaluate_accounting_evidence(report, *, artifact_root=None):
                     f"{stage}/{arm} reclamation evidence is missing"
                 )
                 continue
-            if (
-                reclamation.get("status") == "INCOMPLETE"
+            status = reclamation.get("status")
+            incomplete_entry = (
+                status == "INCOMPLETE"
                 or reclamation.get("complete") is not True
                 or reclamation.get("interruption") is not None
-            ):
+            )
+            if incomplete_entry:
                 reclamation_incomplete = True
-                interruption = reclamation.get("interruption") or {}
-                reclamation_failures.append(
-                    f"{stage}/{arm}: reclamation evidence is incomplete"
-                    + (
+                interruption = reclamation.get("interruption")
+                interruption_label = ""
+                if isinstance(interruption, dict) and interruption:
+                    interruption_label = (
                         f" ({interruption.get('kind')}/{interruption.get('phase')})"
-                        if interruption
-                        else ""
                     )
+                reclamation_incomplete_reasons.append(
+                    f"{stage}/{arm}: reclamation evidence is incomplete"
+                    + interruption_label
                 )
-                if reclamation.get("source_hashes_unchanged") is not True:
-                    reclamation_failures.append(
-                        f"{stage}/{arm}: source hashes changed on incomplete reclamation"
-                    )
-                if reclamation.get("source_inventory_unchanged") is not True:
-                    reclamation_failures.append(
-                        f"{stage}/{arm}: source inventory changed on incomplete reclamation"
-                    )
-                continue
-            failures_before = len(reclamation_failures)
+
+            # Invariants that must hold for every reclamation record, including
+            # an interrupted or otherwise incomplete one, so a stale or
+            # tampered incomplete entry cannot mask a failure.
             if reclamation.get("schema") != RECLAMATION_SCHEMA:
                 reclamation_failures.append(
                     f"{stage}/{arm} reclamation schema is wrong"
                 )
-            if reclamation.get("complete") is not True:
+            if incomplete_entry:
+                if status not in ("COMPLETE", "INCOMPLETE"):
+                    reclamation_failures.append(
+                        f"{stage}/{arm} reclamation status is invalid"
+                    )
+                elif status == "COMPLETE":
+                    reclamation_failures.append(
+                        f"{stage}/{arm} incomplete reclamation claims COMPLETE status"
+                    )
+                if reclamation.get("complete") is True:
+                    reclamation_failures.append(
+                        f"{stage}/{arm} incomplete reclamation claims complete"
+                    )
+            elif status != "COMPLETE":
                 reclamation_failures.append(
-                    f"{stage}/{arm} reclamation is not complete"
+                    f"{stage}/{arm} reclamation status is not COMPLETE"
                 )
             if reclamation.get("vacuum_connection_target") != "disposable_copy":
                 reclamation_failures.append(
@@ -2867,6 +3149,9 @@ def evaluate_accounting_evidence(report, *, artifact_root=None):
                 reclamation_failures.append(
                     f"{stage}/{arm} treats free pages as disk savings"
                 )
+            if incomplete_entry:
+                continue
+
             integrity = reclamation.get("integrity") or {}
             if integrity.get("passed") is not True:
                 reclamation_failures.append(
@@ -2946,6 +3231,132 @@ def evaluate_accounting_evidence(report, *, artifact_root=None):
                     reclamation_failures.append(
                         f"{stage}/{arm} reclamation byte fields are missing"
                     )
+                whole = reclaimed.get("whole_layout")
+                whole_keys = (
+                    "input_raw_bytes",
+                    "input_allocated_bytes",
+                    "vacuumed_raw_bytes",
+                    "vacuumed_allocated_bytes",
+                    "reclaimed_raw_bytes",
+                    "reclaimed_allocated_bytes",
+                    "input_sidecar_raw_bytes",
+                    "input_sidecar_allocated_bytes",
+                    "vacuumed_sidecar_raw_bytes",
+                    "vacuumed_sidecar_allocated_bytes",
+                    "reclaimed_sidecar_raw_bytes",
+                    "reclaimed_sidecar_allocated_bytes",
+                )
+                if not isinstance(whole, dict):
+                    reclamation_failures.append(
+                        f"{stage}/{arm} whole-layout reclamation measurements are missing"
+                    )
+                else:
+                    missing_whole = [key for key in whole_keys if key not in whole]
+                    if missing_whole:
+                        reclamation_failures.append(
+                            f"{stage}/{arm} whole-layout reclamation missing "
+                            + ", ".join(missing_whole)
+                        )
+                    else:
+                        try:
+                            whole_values = {
+                                key: int(whole[key]) for key in whole_keys
+                            }
+                            main_raw_input = int(input_summary["main_raw_bytes"])
+                            main_alloc_input = int(
+                                input_summary["main_allocated_bytes"]
+                            )
+                            main_raw_vacuumed = int(vacuumed["raw_bytes"])
+                            main_alloc_vacuumed = int(vacuumed["allocated_bytes"])
+                            main_raw_reclaimed = int(reclaimed["raw_bytes"])
+                            main_alloc_reclaimed = int(
+                                reclaimed["allocated_bytes"]
+                            )
+                            equations = (
+                                (
+                                    "input raw",
+                                    whole_values["input_raw_bytes"],
+                                    whole_values["vacuumed_raw_bytes"]
+                                    + whole_values["reclaimed_raw_bytes"],
+                                ),
+                                (
+                                    "input allocated",
+                                    whole_values["input_allocated_bytes"],
+                                    whole_values["vacuumed_allocated_bytes"]
+                                    + whole_values["reclaimed_allocated_bytes"],
+                                ),
+                                (
+                                    "sidecar input raw",
+                                    whole_values["input_sidecar_raw_bytes"],
+                                    whole_values["vacuumed_sidecar_raw_bytes"]
+                                    + whole_values[
+                                        "reclaimed_sidecar_raw_bytes"
+                                    ],
+                                ),
+                                (
+                                    "sidecar input allocated",
+                                    whole_values["input_sidecar_allocated_bytes"],
+                                    whole_values[
+                                        "vacuumed_sidecar_allocated_bytes"
+                                    ]
+                                    + whole_values[
+                                        "reclaimed_sidecar_allocated_bytes"
+                                    ],
+                                ),
+                                (
+                                    "input raw minus sidecars",
+                                    whole_values["input_raw_bytes"]
+                                    - whole_values["input_sidecar_raw_bytes"],
+                                    main_raw_input,
+                                ),
+                                (
+                                    "input allocated minus sidecars",
+                                    whole_values["input_allocated_bytes"]
+                                    - whole_values[
+                                        "input_sidecar_allocated_bytes"
+                                    ],
+                                    main_alloc_input,
+                                ),
+                                (
+                                    "vacuumed raw minus sidecars",
+                                    whole_values["vacuumed_raw_bytes"]
+                                    - whole_values["vacuumed_sidecar_raw_bytes"],
+                                    main_raw_vacuumed,
+                                ),
+                                (
+                                    "vacuumed allocated minus sidecars",
+                                    whole_values["vacuumed_allocated_bytes"]
+                                    - whole_values[
+                                        "vacuumed_sidecar_allocated_bytes"
+                                    ],
+                                    main_alloc_vacuumed,
+                                ),
+                                (
+                                    "reclaimed raw",
+                                    whole_values["reclaimed_raw_bytes"],
+                                    main_raw_reclaimed
+                                    + whole_values[
+                                        "reclaimed_sidecar_raw_bytes"
+                                    ],
+                                ),
+                                (
+                                    "reclaimed allocated",
+                                    whole_values["reclaimed_allocated_bytes"],
+                                    main_alloc_reclaimed
+                                    + whole_values[
+                                        "reclaimed_sidecar_allocated_bytes"
+                                    ],
+                                ),
+                            )
+                            for label, actual, expected in equations:
+                                if actual != expected:
+                                    reclamation_failures.append(
+                                        f"{stage}/{arm} whole-layout {label} disagrees"
+                                    )
+                        except (KeyError, TypeError, ValueError):
+                            reclamation_failures.append(
+                                f"{stage}/{arm} whole-layout reclamation byte fields are invalid"
+                            )
                 binding = entry.get("binding") if isinstance(entry.get("binding"), dict) else {}
                 if input_summary.get("page_size") != binding.get("page_size"):
                     reclamation_failures.append(
@@ -2979,26 +3390,24 @@ def evaluate_accounting_evidence(report, *, artifact_root=None):
                 reclamation_failures.append(
                     f"{stage}/{arm} completed workspace was not cleaned"
                 )
-            if len(reclamation_failures) == failures_before:
-                pass
-    if reclamation_incomplete:
-        reclamation_status = (
-            "FAIL" if any(
-                "source hashes changed" in failure
-                or "does not match" in failure
-                for failure in reclamation_failures
-            ) else "INCOMPLETE"
-        )
-    elif reclamation_blocked and not reclamation_failures:
-        reclamation_status = "BLOCKED"
-    elif reclamation_failures:
+    if reclamation_failures:
         reclamation_status = "FAIL"
+    elif reclamation_incomplete:
+        reclamation_status = "INCOMPLETE"
+    elif reclamation_blocked:
+        reclamation_status = "BLOCKED"
     else:
         reclamation_status = "PASS"
+    reclamation_check_failures = reclamation_failures
+    if reclamation_status == "INCOMPLETE":
+        reclamation_check_failures = reclamation_incomplete_reasons
     checks["v2_d09_reclamation"] = _check_result(
-        reclamation_status, reclamation_failures
+        reclamation_status,
+        reclamation_check_failures,
+        violations=reclamation_failures,
+        incomplete_reasons=reclamation_incomplete_reasons,
+        blocked=reclamation_blocked,
     )
-
     # 6. Physical ratio check (D08 30% allocated ceiling).
     stage_ratios = {}
     any_missing = False
@@ -3208,7 +3617,11 @@ def _command_measure(args):
 
 
 def _command_gate(args):
-    report = json.loads(Path(args.evidence).read_text(encoding="utf-8"))
+    if args.evidence == "-":
+        evidence_text = sys.stdin.read()
+    else:
+        evidence_text = Path(args.evidence).read_text(encoding="utf-8")
+    report = json.loads(evidence_text)
     gate = evaluate_accounting_evidence(report, artifact_root=args.artifact_root)
     if args.output:
         _write_json(args.output, gate)

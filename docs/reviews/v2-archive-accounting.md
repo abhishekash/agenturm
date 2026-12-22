@@ -36,8 +36,9 @@ python3 -B scripts/storage_v2_archive_accounting.py gate \
   --evidence /tmp/d09-report.json --artifact-root /path/to/evidence-root
 ```
 
-`-` can be used for `--evidence` (stdin). Gate exit codes are `0` for `PASS`,
-`1` for `FAIL`/`INCOMPLETE`, and `2` for `BLOCKED`. `build_accounting_evidence`
+`-` can be used for `--evidence` (the gate reads the report JSON from
+stdin; tested by `test_v2_d09_gate_reads_evidence_from_stdin`). Gate exit codes
+are `0` for `PASS`, `1` for `FAIL`/`INCOMPLETE`, and `2` for `BLOCKED`. `build_accounting_evidence`
 in the Python module builds a complete report from supported lifecycle
 builders, including the sealed build, an independently checkpointed copy, a
 separately rebuilt identical pair, and the paired `VACUUM INTO` measurements.
@@ -45,6 +46,7 @@ The module exports schema constants:
 
 - accounting report: `agenturm-storage-v2-archive-accounting/1`;
 - reclamation report: `agenturm-storage-v2-archive-reclamation/1`;
+- recovery report: `agenturm-storage-v2-archive-recovery/1`;
 - lifecycle attestation: `agenturm-storage-v2-archive-lifecycle/1`;
 - binding, attribution, reconciliation, and gate summaries: their respective
   `agenturm-storage-v2-archive-*/1` schemas.
@@ -85,10 +87,12 @@ database does store one, it must match the supplied digest.
 No source artifact is opened writable or by SQLite. Source files are read
 only for hashing/copying (`rb`); SQLite inspection, `PRAGMA` queries, and
 `VACUUM INTO` all run against private disposable copies under a scratch
-workspace. Each measurement records `source_unchanged`, `source_hashes`,
-`writable_source_opens: 0`, `inspection_copy_used`, and a before/after source
-inventory comparison. The source inventory is re-read after the operation and
-must remain unchanged.
+workspace. Each measurement records `source_unchanged`, `source_hashes` (a
+map of relative layout path to SHA-256 from the after-inventory), a
+`writable_source_opens: 0` design invariant (the source is only opened
+read-only for hashing/copying, not a kernel counter), `inspection_copy_used`,
+and a before/after source inventory comparison. The source inventory is
+re-read after the operation and must remain unchanged.
 
 ### SQLite dbstat attribution, including indexes
 
@@ -136,8 +140,9 @@ non-page rounding/header residual (zero for the reproduced pair). It also
 records physical layout raw/allocated bytes from the independent inventory,
 marks free pages as not disk savings (`freelist_is_disk_savings: false`), and
 asserts that logical/components, pages, and freelist are not included in the
-physical total. Missing dbstat makes reconciliation `INCOMPLETE`; an equation
-mismatch fails it.
+physical total. It also checks that the attribution's `live_pages` equals the
+measured `dbstat.total_pages` when dbstat is available. Missing dbstat makes
+reconciliation `INCOMPLETE`; an equation mismatch fails it.
 
 ### Reclamation: VACUUM INTO on disposable copies only
 
@@ -154,18 +159,43 @@ in the same way and must report:
   rows, columns, schema, and meta content is identical before and after, and
   per-object row counts match; parity or integrity mismatch makes the
   reclamation `FAIL`;
-- separate raw and allocated reclaimed bytes, with free pages never counted
-  as reclaimed disk savings (`free_pages_are_disk_savings: false`);
+- separate raw and allocated reclaimed bytes for the main database, with
+  free pages never counted as reclaimed disk savings
+  (`free_pages_are_disk_savings: false`), plus `reclaimed.whole_layout`
+  recording whole-layout input/output/reclaimed raw and allocated totals and
+  sidecar subtotals for every regular file in the layout;
 - `elapsed_ms`, free space before/after, peak temporary disk usage sampled at
   approximately 5 ms from the scratch workspace (raw and allocated), and the
-  temporary workspace path/removal state. The workspace is removed only after
-  measurement and parity complete;
+  temporary workspace path/removal state. SQLite inspection and `VACUUM INTO`
+  connections redirect `PRAGMA temp_store_directory` to
+  `workspace/sqlite-temp` and record `sqlite_temp_directory` and
+  `sqlite_temp_store_redirected: true`. Peak temporary disk is
+  workspace-scoped: it samples all regular files under the scratch workspace,
+  including redirected SQLite temp files, not unrelated host temp files. The
+  workspace is removed only after measurement and parity complete;
 - preserved evidence on interruption or preflight free-space failure: status
   `INCOMPLETE`, `complete: false`, `partial_evidence_preserved: true`,
   interruption `kind`/`phase`/`reason`, source layout unchanged, and the
   partial workspace retained. Tested cases are disk-full preflight (free-space
-  override zero, before VACUUM) and cancellation during VACUUM via a progress
-  handler (SQLite `interrupted`, no output database).
+  override zero, before VACUUM), cancellation during VACUUM via a progress
+  handler (SQLite `interrupted`, no output database), and source change during
+  VACUUM detected by the before/after source hashes and inventory.
+
+`recover_interrupted_reclamation(evidence, workroot, evidence_path=None)`
+validates preserved interrupted evidence without rewriting it: it requires
+status `INCOMPLETE`, `workspace_preserved: true`, an existing workspace and a
+recorded source inventory. It inventories the workspace, reopens any preserved
+`input` (required integrity `ok`) and `vacuumed` database read-only through
+inspection copies, compares the current source layout signature with the
+inventory recorded before interruption, and only if validation passes reruns a
+fresh `VACUUM INTO` from the original source layout. The recovery report
+(schema `agenturm-storage-v2-archive-recovery/1`) records `RECOVERED` or
+`INCOMPLETE`, `workspace_sqlite_checks`, `workspace_validated`,
+`source_unchanged_since_interruption`, `restarted`, the fresh `reclamation`
+result, interruption/recovery peak and elapsed accounting, and `failure`.
+Recovery does not resume or reuse a partial `VACUUM INTO` output, leaves the
+interrupted evidence `INCOMPLETE`, and preserves the workspace. Tested cases
+recover after cancellation and reject a source changed since interruption.
 
 ### Supported lifecycle and comparison stages
 
@@ -186,11 +216,16 @@ this order:
 For each arm it records main-database SHA-256, public snapshot digest, schema
 and meta digests, and quiescence at every stage. The two arms must share the
 same fixture binding; each arm's three stages must have identical main SHA,
-public digest, schema/meta and quiescence. It then runs the disposable-copy
-`VACUUM INTO` reclamation comparison for both arms at every stage and records
-the stage comparison (`all_identical`) and lifecycle pairing result
-(`paired_fixture_identical`). Missing or differing stage artifacts fail or
-block the lifecycle check; the gate never substitutes a different stage.
+public digest, schema/meta and quiescence. Paired fixture metadata must be
+present: sealed baseline and archive `meta_fixture_digest` values must be
+non-null, equal to each other, and equal to the report's `fixture_digest`;
+missing or mismatched metadata fails lifecycle rather than bypassing the
+fixture binding. It then runs the
+disposable-copy `VACUUM INTO` reclamation comparison for both arms at every
+stage and records the stage comparison (`all_identical`) and lifecycle
+pairing result (`paired_fixture_identical`). Missing or differing stage
+artifacts fail or block the lifecycle check; the gate never substitutes a
+different stage.
 
 ### Gate checks and precedence
 
@@ -206,11 +241,17 @@ block the lifecycle check; the gate never substitutes a different stage.
 - `v2_d09_lifecycle`: supported producer attestation, sealed/post-checkpoint/
   rebuilt stages, identical arm identity across stages, paired fixture, and
   reusable evidence fields;
-- `v2_d09_reclamation`: complete reclamation and parity/integrity results for
-  every stage/arm, with preserved incomplete evidence treated as `INCOMPLETE`;
+- `v2_d09_reclamation`: complete reclamation, parity/integrity and
+  whole-layout accounting results for every stage/arm. Common invariants
+  (schema, status contradictions, disposable-copy target, writable source
+  opens, source hashes/inventory unchanged, free-page flag) are checked on
+  incomplete records too. Any reclamation violation yields `FAIL` whenever
+  reclamation failures are non-empty; otherwise any incomplete entry yields
+  `INCOMPLETE`, then missing evidence yields `BLOCKED`, else `PASS`. An
+  incomplete entry cannot downgrade another entry's failure;
 - `v2_d09_physical`: independent allocated-byte ceiling
   `archive_allocated_bytes * 100 <= baseline_allocated_bytes * 30`, with no
-  float boundary rounding.
+  float boundary rounding (exact ceiling boundary tested).
 
 Overall status precedence is `FAIL` > `INCOMPLETE` > `BLOCKED` > `PASS`.
 If `artifact_root` is supplied, the gate re-inventories every stored layout
@@ -302,7 +343,7 @@ archive total remains 14,409,728 bytes from the layout inventory, and the
 | `v2_d09_binding` | PASS | candidate/fixture/digest/page/journal/SQLite/meta binding validated; source unchanged; writable source opens 0 |
 | `v2_d09_inventory` | PASS | complete recursive layout inventory, raw/allocated separate, sidecars counted once |
 | `v2_d09_indexes` | PASS | dbstat available; all locator indexes attributed, including owner-time and slot autoindex; reconciliation exact |
-| `v2_d09_lifecycle` | BLOCKED | only sealed stage present; missing supported lifecycle attestation and post-checkpoint/rebuilt stages |
+| `v2_d09_lifecycle` | BLOCKED | only sealed stage present; missing supported lifecycle attestation, post-checkpoint/rebuilt stages, and in-database fixture metadata |
 | `v2_d09_reclamation` | BLOCKED | only sealed pair supplied; missing post-checkpoint and rebuilt reclamation comparisons |
 | `v2_d09_physical` | FAIL | archive 14,409,728 > 30% ceiling; ratio 1.120382 (1.120739 against recorded baseline allocation) |
 | **Overall** | **FAIL** | physical failure; lifecycle/reclamation incomplete/blocked; no qualification |
@@ -333,7 +374,11 @@ and their hashes/inventories were unchanged.
 | Free space before / after | 90,272,714,752 / 90,272,296,960 | 90,272,747,520 / 90,272,739,328 |
 | Free pages counted as disk savings | false | false |
 
-The `VACUUM INTO` outputs are deterministic for these inputs in the measured
+The table above shows main-database reclaimed deltas. Each reclamation record
+also reports `reclaimed.whole_layout` with whole-layout input/output/reclaimed
+raw and allocated totals and sidecar subtotals; the D08R pair has no extra
+sidecar bytes beyond the measured layout totals. The `VACUUM INTO` outputs are
+deterministic for these inputs in the measured
 setup; `freelist_count` becomes zero and all 1,544 archive free pages
 (6,324,224 bytes) are removed from the output file, which accounts for the
 archive's large raw reduction. `peak` and `elapsed` and free-space counters
@@ -377,9 +422,13 @@ consumers do not parse prose or invent parallel fields:
   duplicate objects, legacy prefix comparison and omitted index bytes;
 - `reconciliation`: live/freelist/structural page and byte equations, physical
   layout totals, and flags for free pages/logical components not added;
-- `reclamation`: per-stage/arm input/output raw+allocated, reclaimed bytes,
-  free pages removed, integrity and public parity digests/row counts,
-  interruption/free-space/elapsed/peak-temp fields, workspace state.
+- `reclamation`: per-stage/arm main-database input/output raw+allocated,
+  reclaimed bytes and `whole_layout` input/output/reclaimed totals and sidecar
+  subtotals, free pages removed, integrity and public parity digests/row
+  counts, interruption/free-space/elapsed/peak-temp fields, SQLite temp
+  redirect fields, and workspace state. Interrupted evidence can be passed to
+  `recover_interrupted_reclamation`, whose report records workspace validation,
+  source-change detection, restart status, and recovery peak/elapsed values.
 
 D12U/T can consume binding, inventory, attribution, reconciliation, and
 reclamation fields directly; D14 can consume the lifecycle producer identity,
@@ -402,18 +451,27 @@ implementation, the named tests are:
   — 2 tests;
 - `test_v2_d09_reclaim` (and `..._compares_sealed_checkpoint_rebuilt_pairs`,
   `..._red_control_fails_physical_gate_with_free_pages`,
-  `..._gate_rejects_hand_vacuumed_cherry_picked_and_bad_evidence`) — 4 tests;
-- `test_v2_d09_interruption` (and
-  `..._cancellation_mid_vacuum_preserves_source`) — 2 tests.
+  `..._gate_rejects_hand_vacuumed_cherry_picked_and_bad_evidence`,
+  `..._reports_whole_layout_with_sidecar_delta`) — 5 tests;
+- interruption/recovery: `test_v2_d09_interruption` (and
+  `..._cancellation_mid_vacuum_preserves_source`,
+  `..._vacuum_detects_source_change_during_run`,
+  `..._recover_preserved_workspace_after_interruption`,
+  `..._recover_rejects_source_changed_since_interruption`) — 5 tests;
+- gate: `test_v2_d09_gate_exact_thirty_percent_ceiling_boundary`,
+  `..._gate_prefers_failure_over_incomplete_and_checks_incomplete_entries`,
+  `..._gate_reads_evidence_from_stdin`,
+  `..._gate_rejects_tampered_stored_artifact`,
+  `..._gate_requires_paired_fixture_metadata_and_whole_layout` — 5 tests.
 
 Commands and observed results:
 
 ```sh
 python3 -B -m unittest discover -s scripts -p "test_v2_d09_*.py" -v
-# Ran 11 tests in 4.019s -- OK
+# Ran 20 tests in 13.862s -- OK
 
 python3 -B -m unittest discover -s scripts -p "test_v2_d08_*.py" -v
-# Ran 12 tests in 0.405s -- OK
+# Ran 12 tests in 0.423s -- OK
 
 git diff --check
 # clean (no output)
@@ -421,9 +479,13 @@ git diff --check
 
 The D08 gate and its tests were run unchanged and still pass. The synthetic
 red controls include a deliberately over-the-ceiling archive with free pages
-(physical FAIL while reclamation is COMPLETE), and mutations that reject
-hand-vacuumed, cherry-picked, missing-lifecycle, incomplete-reclamation,
-unattributed-index, modified-inventory, and bad-binding reports. No tests were
+(physical FAIL while reclamation is COMPLETE), the exact ceiling boundary and
+one byte over it, mutations that reject hand-vacuumed, cherry-picked,
+missing-lifecycle, missing paired fixture metadata, incomplete-reclamation,
+failure-plus-incomplete classification, tampered whole-layout totals,
+tampered stored artifacts, unattributed-index, modified-inventory, and
+bad-binding reports, detection of a source changed during vacuum, and
+preserved-workspace recovery with source-change rejection. No tests were
 weakened.
 
 ## Limitations and open risks
@@ -441,16 +503,24 @@ weakened.
   store a fixture digest; the report binds the recorded
   `official_a01_logical_sha256` and marks in-database metadata as absent
   (`null`), so the binding evidence is only as trustworthy as that supplied
-  record.
+  record. The gate's lifecycle check requires paired non-null in-database
+  fixture metadata matching the report digest, so the real D08R sealed-only
+  evidence also lacks the metadata required to pass lifecycle.
 - **Reclamation size differs from the prior ticket diagnostic.** Reproduced
   `VACUUM INTO` sizes are 7,360,512 / 11,128,832 bytes, not 7,983,104 /
   12,857,344; the reason is not established by the available evidence (pinned
   SQLite versions agree in the cross-check). D12U/T or D14 should reconcile
   the original procedure before comparing archive designs on reclaimed size.
 - **Timing, free-space, and peak-disk samples are host-dependent.** Peak
-  temporary disk is sampled every ~5 ms and may miss a sub-interval peak;
-  elapsed times vary with host load. These fields are evidence, not pass
-  thresholds.
+  temporary disk is workspace-scoped (SQLite temp is redirected under the
+  scratch workspace) and sampled every ~5 ms, so it may miss a sub-interval
+  peak and does not measure unrelated host temporary usage; elapsed times
+  vary with host load. These fields are evidence, not pass thresholds.
+- **Recovery is an explicit validation-and-restart operation.** It reopens
+  preserved workspace databases read-only, rejects source changes and reruns a
+  fresh disposable-copy `VACUUM INTO`; it does not resume or reuse a partial
+  output and is not an automatic process-crash supervisor. Recovery is
+  exercised by synthetic tests, not by the real D08R evidence.
 - **D08R synthetic lifecycle tests are not A06 qualification.** Their passing
   status proves the gate's accounting, rejection, parity, and interruption
   behavior only; the seven real fixtures and Rust safety/decode results remain

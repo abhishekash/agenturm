@@ -1,5 +1,6 @@
 import copy
 import hashlib
+import io
 import json
 import os
 import sqlite3
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -363,6 +365,17 @@ class ArchiveAccountingTests(unittest.TestCase):
         self.assertEqual(facts["writable_source_opens"], 0)
         self.assertTrue(facts["inspection_copy_used"])
         self.assertEqual(facts["integrity"], "ok")
+        self.assertEqual(
+            facts["source_hashes"],
+            {
+                entry["path"]: entry["sha256"]
+                for entry in accounting.inventory_layout(layout)["files"]
+            },
+        )
+        self.assertEqual(
+            facts["source_hashes"]["history.sqlite"],
+            accounting.inventory_layout(layout)["main"]["sha256"],
+        )
 
         binding = measure["binding"]
         self.assertEqual(binding["candidate_sha"], CANDIDATE_SHA)
@@ -648,6 +661,11 @@ class ArchiveAccountingTests(unittest.TestCase):
         self.assertTrue(result["source_hashes_unchanged"])
         self.assertTrue(result["source_inventory_unchanged"])
         self.assertFalse(result["free_pages_are_disk_savings"])
+        self.assertTrue(result["sqlite_temp_store_redirected"])
+        self.assertEqual(
+            Path(result["sqlite_temp_directory"]),
+            Path(result["workspace"]) / "sqlite-temp",
+        )
         self.assertEqual(result["vacuumed"]["freelist_pages"], 0)
         self.assertEqual(result["vacuumed"]["journal_mode"], "delete")
         self.assertTrue(result["integrity"]["passed"])
@@ -885,6 +903,74 @@ class ArchiveAccountingTests(unittest.TestCase):
         self.assertEqual(gate["checks"]["v2_d09_binding"]["status"], "FAIL")
         self.assertNotEqual(gate["status"], "PASS")
 
+    def test_v2_d09_reclaim_reports_whole_layout_with_sidecar_delta(self):
+        layout = self._archive_layout("sidecar-reclaim", free_rows=80)
+        sidecar = layout / "history.workspace.sqlite"
+        sidecar_bytes = b"d09-sidecar-layout-bytes-" * 1024
+        sidecar.write_bytes(sidecar_bytes)
+        source_before = accounting.inventory_layout(layout)
+        self.assertGreater(source_before["sidecar_raw_bytes"], 0)
+        self.assertEqual(
+            source_before["sidecar_raw_bytes"], len(sidecar_bytes)
+        )
+
+        result = accounting.vacuum_into_copy(layout, self.workroot)
+        self.assertEqual(result["status"], "COMPLETE")
+        self.assertTrue(result["complete"])
+        reclaimed = result["reclaimed"]
+        whole = reclaimed["whole_layout"]
+        self.assertEqual(
+            reclaimed["raw_bytes"],
+            result["input"]["main_raw_bytes"]
+            - result["vacuumed"]["raw_bytes"],
+        )
+        self.assertEqual(
+            reclaimed["allocated_bytes"],
+            result["input"]["main_allocated_bytes"]
+            - result["vacuumed"]["allocated_bytes"],
+        )
+        self.assertEqual(
+            whole["input_sidecar_raw_bytes"],
+            source_before["sidecar_raw_bytes"],
+        )
+        self.assertEqual(
+            whole["input_sidecar_allocated_bytes"],
+            source_before["sidecar_allocated_bytes"],
+        )
+        self.assertEqual(whole["vacuumed_sidecar_raw_bytes"], 0)
+        self.assertEqual(whole["vacuumed_sidecar_allocated_bytes"], 0)
+        self.assertEqual(
+            whole["reclaimed_sidecar_raw_bytes"],
+            whole["input_sidecar_raw_bytes"],
+        )
+        self.assertEqual(
+            whole["reclaimed_sidecar_allocated_bytes"],
+            whole["input_sidecar_allocated_bytes"],
+        )
+        self.assertEqual(
+            whole["input_raw_bytes"],
+            result["input"]["main_raw_bytes"]
+            + whole["input_sidecar_raw_bytes"],
+        )
+        self.assertEqual(
+            whole["reclaimed_raw_bytes"],
+            reclaimed["raw_bytes"] + whole["reclaimed_sidecar_raw_bytes"],
+        )
+        self.assertGreater(
+            whole["reclaimed_raw_bytes"], reclaimed["raw_bytes"]
+        )
+        self.assertEqual(
+            whole["reclaimed_allocated_bytes"],
+            reclaimed["allocated_bytes"]
+            + whole["reclaimed_sidecar_allocated_bytes"],
+        )
+        self.assertGreater(
+            whole["reclaimed_allocated_bytes"],
+            reclaimed["allocated_bytes"],
+        )
+        source_after = accounting.inventory_layout(layout)
+        self.assertEqual(source_after["files"], source_before["files"])
+
     # ---- interruption ----------------------------------------------------
 
     def test_v2_d09_interruption(self):
@@ -961,6 +1047,360 @@ class ArchiveAccountingTests(unittest.TestCase):
         self.assertEqual(after["files"], before["files"])
         self.assertEqual(after["raw_bytes"], before["raw_bytes"])
         self.assertEqual(after["allocated_bytes"], before["allocated_bytes"])
+
+    def test_v2_d09_vacuum_detects_source_change_during_run(self):
+        layout = self._archive_layout("source-change-during-vacuum", free_rows=80)
+        before = accounting.inventory_layout(layout)
+        original_inspect = accounting._inspect_connection_copy
+        inspected = []
+
+        def inspect_then_mutate_source(database_path, layout_root, *, temp_directory=None):
+            facts = original_inspect(
+                database_path, layout_root, temp_directory=temp_directory
+            )
+            inspected.append(database_path)
+            if len(inspected) == 1:
+                (layout / "history.workspace.sqlite").write_bytes(
+                    b"source-mutated-during-vacuum"
+                )
+            return facts
+
+        evidence_path = self.root / "source-change-during-vacuum.json"
+        with mock.patch.object(
+            accounting,
+            "_inspect_connection_copy",
+            side_effect=inspect_then_mutate_source,
+        ):
+            result = accounting.vacuum_into_copy(
+                layout,
+                self.workroot,
+                evidence_path=evidence_path,
+                database="history.sqlite",
+            )
+        self.assertEqual(len(inspected), 2)
+        self.assertEqual(result["status"], "INCOMPLETE")
+        self.assertFalse(result["complete"])
+        self.assertFalse(result["source_hashes_unchanged"])
+        self.assertFalse(result["source_inventory_unchanged"])
+        self.assertEqual(result["interruption"]["kind"], "validation")
+        self.assertEqual(result["interruption"]["phase"], "measurement")
+        self.assertTrue(result["integrity"]["passed"])
+        self.assertTrue(result["a03_public_parity"]["passed"])
+        self.assertGreater(
+            result["source_inventory_after"]["sidecar_raw_bytes"], 0
+        )
+        self.assertGreater(
+            result["source_inventory_after"]["sidecar_raw_bytes"],
+            before["sidecar_raw_bytes"],
+        )
+        persisted = json.loads(evidence_path.read_text())
+        self.assertEqual(persisted["status"], "INCOMPLETE")
+        self.assertFalse(persisted["source_hashes_unchanged"])
+        after = accounting.inventory_layout(layout)
+        self.assertTrue(
+            after["files"]
+            != before["files"]
+        )
+
+    def test_v2_d09_recover_preserved_workspace_after_interruption(self):
+        layout = self._archive_layout("recover-interrupted")
+        before = accounting.inventory_layout(layout)
+        interrupted_path = self.root / "recover-interrupted.json"
+        interrupted = accounting.vacuum_into_copy(
+            layout,
+            self.workroot,
+            evidence_path=interrupted_path,
+            interruption_plan={
+                "kind": "cancelled",
+                "phase": "during_vacuum",
+            },
+        )
+        self.assertEqual(interrupted["status"], "INCOMPLETE")
+        workspace = Path(interrupted["workspace"])
+        self.assertTrue(workspace.exists())
+        recovery_path = self.root / "recover-interrupted-recovery.json"
+
+        recovery = accounting.recover_interrupted_reclamation(
+            interrupted_path, self.workroot, evidence_path=recovery_path
+        )
+        self.assertEqual(recovery["schema"], accounting.RECOVERY_SCHEMA)
+        self.assertEqual(recovery["status"], "RECOVERED")
+        self.assertTrue(recovery["recovered"])
+        self.assertEqual(
+            recovery["interrupted_evidence"], str(interrupted_path)
+        )
+        self.assertEqual(recovery["interrupted_status"], "INCOMPLETE")
+        self.assertEqual(
+            recovery["interrupted_interruption"]["kind"], "cancelled"
+        )
+        self.assertTrue(recovery["workspace_validated"])
+        self.assertTrue(recovery["source_unchanged_since_interruption"])
+        self.assertTrue(recovery["restarted"])
+        self.assertTrue(recovery["workspace_preserved_after_recovery"])
+        self.assertTrue(workspace.exists())
+        self.assertIn("input", recovery["workspace_sqlite_checks"])
+        input_check = recovery["workspace_sqlite_checks"]["input"]
+        self.assertEqual(input_check["integrity"], "ok")
+        self.assertIsInstance(input_check["page_count"], int)
+        self.assertTrue(input_check["public_digest"])
+        self.assertEqual(
+            recovery["reclamation"]["status"], "COMPLETE"
+        )
+        self.assertTrue(recovery["reclamation"]["complete"])
+        self.assertIsNone(recovery["failure"])
+        self.assertEqual(
+            recovery["recovery_peak_temporary_disk_bytes"],
+            recovery["reclamation"]["peak_temporary_disk_bytes"],
+        )
+        self.assertGreaterEqual(
+            recovery["interruption_peak_temporary_disk_bytes"], 0
+        )
+        self.assertEqual(
+            recovery["peak_temporary_disk_bytes"],
+            max(
+                recovery["interruption_peak_temporary_disk_bytes"],
+                recovery["recovery_peak_temporary_disk_bytes"],
+            ),
+        )
+        self.assertGreaterEqual(
+            recovery["recovery_elapsed_ms"],
+            recovery["reclamation"]["elapsed_ms"],
+        )
+        persisted_recovery = json.loads(recovery_path.read_text())
+        self.assertEqual(persisted_recovery["status"], "RECOVERED")
+        persisted_interrupted = json.loads(interrupted_path.read_text())
+        self.assertEqual(persisted_interrupted["status"], "INCOMPLETE")
+        self.assertFalse(persisted_interrupted["complete"])
+        self.assertEqual(persisted_interrupted["workspace"], str(workspace))
+        after = accounting.inventory_layout(layout)
+        self.assertEqual(after["files"], before["files"])
+        self.assertEqual(after["raw_bytes"], before["raw_bytes"])
+        self.assertEqual(after["allocated_bytes"], before["allocated_bytes"])
+
+    def test_v2_d09_recover_rejects_source_changed_since_interruption(self):
+        layout = self._archive_layout("recover-changed-source")
+        interrupted_path = self.root / "recover-changed-source.json"
+        interrupted = accounting.vacuum_into_copy(
+            layout,
+            self.workroot,
+            evidence_path=interrupted_path,
+            interruption_plan={
+                "kind": "cancelled",
+                "phase": "during_vacuum",
+            },
+        )
+        self.assertEqual(interrupted["status"], "INCOMPLETE")
+        workspace = Path(interrupted["workspace"])
+        (layout / "history.workspace.sqlite").write_bytes(
+            b"changed-after-interruption"
+        )
+        recovery = accounting.recover_interrupted_reclamation(
+            interrupted_path, self.workroot
+        )
+        self.assertEqual(recovery["status"], "INCOMPLETE")
+        self.assertFalse(recovery["recovered"])
+        self.assertFalse(recovery["source_unchanged_since_interruption"])
+        self.assertTrue(recovery["workspace_validated"])
+        self.assertFalse(recovery["restarted"])
+        self.assertIsNone(recovery["reclamation"])
+        self.assertEqual(
+            recovery["failure"]["reason"],
+            "source layout changed since the interrupted reclamation",
+        )
+        self.assertTrue(recovery["workspace_preserved_after_recovery"])
+        self.assertTrue(workspace.exists())
+
+    def test_v2_d09_gate_prefers_failure_over_incomplete_and_checks_incomplete_entries(self):
+        report = self._green_report()
+        root = self.root / "evidence"
+
+        mutated = copy.deepcopy(report)
+        incomplete = mutated["stages"]["sealed"]["archive"]["reclamation"]
+        incomplete["status"] = "INCOMPLETE"
+        incomplete["complete"] = False
+        incomplete["interruption"] = {
+            "kind": "cancelled",
+            "phase": "during_vacuum",
+        }
+        mutated["stages"]["rebuilt"]["baseline"]["reclamation"][
+            "source_writable_opens"
+        ] = 1
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=root
+        )
+        reclamation = gate["checks"]["v2_d09_reclamation"]
+        self.assertEqual(reclamation["status"], "FAIL")
+        self.assertTrue(
+            any(
+                "reports writable source opens" in failure
+                for failure in reclamation["failures"]
+            )
+        )
+        self.assertTrue(reclamation["incomplete_reasons"])
+        self.assertEqual(gate["status"], "FAIL")
+
+        mutated = copy.deepcopy(report)
+        incomplete = mutated["stages"]["sealed"]["archive"]["reclamation"]
+        incomplete["status"] = "INCOMPLETE"
+        incomplete["complete"] = False
+        incomplete["interruption"] = {
+            "kind": "cancelled",
+            "phase": "during_vacuum",
+        }
+        incomplete["source_writable_opens"] = 1
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=root
+        )
+        reclamation = gate["checks"]["v2_d09_reclamation"]
+        self.assertEqual(reclamation["status"], "FAIL")
+        self.assertTrue(
+            any(
+                "sealed/archive reports writable source opens" in failure
+                for failure in reclamation["failures"]
+            )
+        )
+        self.assertEqual(gate["status"], "FAIL")
+
+    def test_v2_d09_gate_requires_paired_fixture_metadata_and_whole_layout(self):
+        report = self._green_report()
+
+        mutated = copy.deepcopy(report)
+        mutated["stages"]["sealed"]["baseline"]["facts"][
+            "meta_fixture_digest"
+        ] = None
+        mutated["stages"]["sealed"]["archive"]["facts"][
+            "meta_fixture_digest"
+        ] = None
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=None
+        )
+        lifecycle = gate["checks"]["v2_d09_lifecycle"]
+        self.assertEqual(lifecycle["status"], "FAIL")
+        self.assertTrue(
+            any(
+                "paired baseline fixture metadata is missing" in failure
+                for failure in lifecycle["failures"]
+            )
+        )
+        self.assertTrue(
+            any(
+                "paired archive fixture metadata is missing" in failure
+                for failure in lifecycle["failures"]
+            )
+        )
+        self.assertEqual(gate["status"], "FAIL")
+
+        mutated = copy.deepcopy(report)
+        whole = mutated["stages"]["sealed"]["archive"]["reclamation"][
+            "reclaimed"
+        ]["whole_layout"]
+        whole["reclaimed_raw_bytes"] += 1
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=None
+        )
+        reclamation = gate["checks"]["v2_d09_reclamation"]
+        self.assertEqual(reclamation["status"], "FAIL")
+        self.assertTrue(
+            any(
+                "whole-layout reclaimed raw disagrees" in failure
+                for failure in reclamation["failures"]
+            )
+        )
+        self.assertEqual(gate["status"], "FAIL")
+
+    def test_v2_d09_gate_exact_thirty_percent_ceiling_boundary(self):
+        report = self._green_report()
+        baseline_allocated = 100000
+        exact_allocated = (
+            baseline_allocated
+            * accounting.D08_SIZE_NUMERATOR
+            // accounting.D08_SIZE_DENOMINATOR
+        )
+
+        def at_boundary(archive_allocated):
+            mutated = copy.deepcopy(report)
+            for stage in accounting.STAGES:
+                for arm in accounting.ARMS:
+                    mutated["stages"][stage][arm]["inventory"][
+                        "allocated_bytes"
+                    ] = (
+                        baseline_allocated
+                        if arm == "baseline"
+                        else archive_allocated
+                    )
+            return mutated
+
+        gate = accounting.evaluate_accounting_evidence(
+            at_boundary(exact_allocated), artifact_root=None
+        )
+        physical = gate["checks"]["v2_d09_physical"]
+        self.assertEqual(physical["status"], "PASS")
+        self.assertTrue(physical["passed"])
+        for stage in accounting.STAGES:
+            self.assertTrue(physical["stages"][stage]["passed"])
+            self.assertEqual(
+                physical["stages"][stage]["archive_baseline_ratio"],
+                0.3,
+            )
+
+        gate = accounting.evaluate_accounting_evidence(
+            at_boundary(exact_allocated + 1), artifact_root=None
+        )
+        physical = gate["checks"]["v2_d09_physical"]
+        self.assertEqual(physical["status"], "FAIL")
+        self.assertFalse(physical["passed"])
+        for stage in accounting.STAGES:
+            self.assertFalse(physical["stages"][stage]["passed"])
+            self.assertGreater(
+                physical["stages"][stage]["archive_baseline_ratio"],
+                0.3,
+            )
+        self.assertTrue(
+            any(
+                "exceeds the 0.30 ratio ceiling" in failure
+                for failure in physical["failures"]
+            )
+        )
+
+    def test_v2_d09_gate_rejects_tampered_stored_artifact(self):
+        report = self._green_report()
+        self.assertEqual(report["gate"]["status"], "PASS")
+        root = self.root / "evidence"
+        artifact = root / "post_checkpoint" / "baseline" / "history.sqlite"
+        self.assertTrue(artifact.exists())
+        with artifact.open("ab") as stream:
+            stream.write(b"tampered-stored-artifact")
+        gate = accounting.evaluate_accounting_evidence(
+            report, artifact_root=root
+        )
+        inventory = gate["checks"]["v2_d09_inventory"]
+        self.assertEqual(inventory["status"], "FAIL")
+        self.assertTrue(inventory["failures"])
+        self.assertEqual(gate["status"], "FAIL")
+
+    def test_v2_d09_gate_reads_evidence_from_stdin(self):
+        report = self._green_report()
+        root = self.root / "evidence"
+        payload = json.dumps(report)
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO(payload)), mock.patch.object(
+            sys, "stdout", stdout
+        ):
+            status = accounting.main(
+                [
+                    "gate",
+                    "--evidence",
+                    "-",
+                    "--artifact-root",
+                    str(root),
+                ]
+            )
+        self.assertEqual(status, 0)
+        gate = json.loads(stdout.getvalue())
+        self.assertEqual(gate["status"], "PASS")
+        self.assertEqual(
+            gate["artifact_root"], str(root)
+        )
 
 
 if __name__ == "__main__":
