@@ -190,6 +190,25 @@ pub struct WorkSummaryPage {
     pub snapshot: ReadSnapshot,
 }
 
+/// A helper-level proof that an older pinned summary still describes the
+/// requested global snapshot. This is intentionally not part of the public
+/// facade result or query path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ScopeValidityProof {
+    scope: WorkSummaryScopeKey,
+    summary_snapshot: ReadSnapshot,
+    requested_snapshot: ReadSnapshot,
+    summary_history_watermark: u64,
+    requested_history_watermark: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ScopeValidity {
+    Unchanged(ScopeValidityProof),
+    Changed,
+    Unknown,
+}
+
 struct EncodedSummary {
     scope: WorkSummaryScopeKey,
     snapshot_id: Option<ReadSnapshot>,
@@ -269,7 +288,7 @@ pub(crate) fn query_work_summaries_in(
         return Ok(unknown_page(snapshot));
     };
     let watermark = nonnegative(stored.watermark)?;
-    let Some(summary_json) = stored.summary_json else {
+    let Some(summary) = decode_pinned_summary(&scope, snapshot, &stored)? else {
         return Ok(WorkSummaryPage {
             summaries: Vec::new(),
             coverage: unknown_coverage(Some(snapshot)),
@@ -277,16 +296,416 @@ pub(crate) fn query_work_summaries_in(
             snapshot,
         });
     };
-    let coverage_json = stored
-        .coverage_json
-        .ok_or(WorkSummaryError::CorruptStoredSummary(
-            "active row is missing coverage",
-        ))?;
-    let summary_digest = stored
-        .summary_digest
-        .ok_or(WorkSummaryError::CorruptStoredSummary(
-            "active row is missing digest",
-        ))?;
+    Ok(WorkSummaryPage {
+        coverage: summary.evidence_coverage.clone(),
+        summaries: vec![summary],
+        history_watermark: Some(watermark),
+        snapshot,
+    })
+}
+
+/// Reads the latest pinned summary no newer than `requested_snapshot` only
+/// when the exact scope is provably unchanged through that pin and every
+/// admitted fact reference still validates there. The public compact facade
+/// deliberately continues to use `query_work_summaries_in` for exact reads.
+/// A facade caller must resolve the requested snapshot and enforce its normal
+/// authorization and retention checks inside this same read transaction.
+pub(crate) fn query_work_summaries_at_or_before_in(
+    tx: &Transaction<'_>,
+    query: &WorkSummaryQuery,
+    requested_snapshot: ReadSnapshot,
+) -> Result<WorkSummaryPage, WorkSummaryError> {
+    let scope = WorkSummaryScopeKey {
+        source_id: query.source_id.clone(),
+        session_id: query.session_id.clone(),
+        worker_id: query.worker_id.clone(),
+        turn_id: query.turn_id.clone(),
+    };
+    validate_scope(&scope)?;
+
+    let stored_rows = match stored_pinned_summaries(tx, &scope) {
+        Ok(rows) => rows,
+        Err(WorkSummaryError::Sqlite(_)) => return Ok(unknown_page(requested_snapshot)),
+        Err(error) => return Err(error),
+    };
+    let mut candidate = None;
+    for (snapshot_text, stored) in stored_rows {
+        let Ok(snapshot) = snapshot_text.parse::<ReadSnapshot>() else {
+            return Ok(unknown_page(requested_snapshot));
+        };
+        if snapshot.incarnation() != requested_snapshot.incarnation()
+            || snapshot.watermark() > requested_snapshot.watermark()
+        {
+            continue;
+        }
+        if candidate
+            .as_ref()
+            .is_none_or(|(latest, _): &(ReadSnapshot, StoredSummary)| {
+                snapshot.watermark() > latest.watermark()
+            })
+        {
+            candidate = Some((snapshot, stored));
+        }
+    }
+    let Some((summary_snapshot, stored)) = candidate else {
+        return Ok(unknown_page(requested_snapshot));
+    };
+
+    let validity = scope_validity_in(tx, &scope, summary_snapshot, requested_snapshot)?;
+    let ScopeValidity::Unchanged(proof) = validity else {
+        return Ok(unknown_page(requested_snapshot));
+    };
+    let stored_watermark = match nonnegative(stored.watermark) {
+        Ok(watermark) => watermark,
+        Err(_) => return Ok(unknown_page(requested_snapshot)),
+    };
+    if stored_watermark > proof.summary_history_watermark {
+        return Ok(unknown_page(requested_snapshot));
+    }
+    let Some(summary) = decode_pinned_summary(&scope, summary_snapshot, &stored)? else {
+        return Ok(unknown_page(requested_snapshot));
+    };
+    if matches!(
+        &summary.task,
+        SummaryValue::Known(task) | SummaryValue::Partial(task)
+            if task.origin == agenturm_kernel::work_summary::TaskOrigin::OperatorTask
+    ) {
+        return Ok(unknown_page(requested_snapshot));
+    }
+
+    match validate_summary_fact_refs_in(
+        tx,
+        &summary,
+        i64::try_from(proof.requested_history_watermark)
+            .map_err(|_| WorkSummaryError::Invalid("snapshot watermark"))?,
+    ) {
+        Ok(()) => {}
+        Err(WorkSummaryError::FactReferenceMismatch | WorkSummaryError::ScopeMismatch) => {
+            return Ok(unknown_page(requested_snapshot));
+        }
+        Err(error) => return Err(error),
+    }
+    debug_assert_eq!(proof.scope, scope);
+    debug_assert_eq!(proof.summary_snapshot, summary_snapshot);
+    debug_assert_eq!(proof.requested_snapshot, requested_snapshot);
+
+    Ok(WorkSummaryPage {
+        coverage: summary.evidence_coverage.clone(),
+        summaries: vec![summary],
+        history_watermark: Some(stored_watermark),
+        snapshot: requested_snapshot,
+    })
+}
+
+/// Proves whether one exact summary scope stayed unchanged between two global
+/// pins. Missing retention metadata, an incomplete v4 locator manifest, an
+/// incompatible pin, or an unavailable history query yields `Unknown`.
+pub(crate) fn scope_validity_in(
+    tx: &Transaction<'_>,
+    scope: &WorkSummaryScopeKey,
+    summary_snapshot: ReadSnapshot,
+    requested_snapshot: ReadSnapshot,
+) -> Result<ScopeValidity, WorkSummaryError> {
+    validate_scope(scope)?;
+    if summary_snapshot.incarnation() != requested_snapshot.incarnation()
+        || summary_snapshot.watermark() > requested_snapshot.watermark()
+    {
+        return Ok(ScopeValidity::Unknown);
+    }
+
+    let fence = match scope_retention_fence(tx) {
+        Ok(Some(fence)) => fence,
+        Ok(None) | Err(WorkSummaryError::Sqlite(_)) => return Ok(ScopeValidity::Unknown),
+        Err(error) => return Err(error),
+    };
+    let (Ok(summary_snapshot_watermark), Ok(requested_snapshot_watermark)) = (
+        i64::try_from(summary_snapshot.watermark()),
+        i64::try_from(requested_snapshot.watermark()),
+    ) else {
+        return Ok(ScopeValidity::Unknown);
+    };
+    if fence.snapshot_offset < 0
+        || fence.minimum_snapshot_id < fence.snapshot_offset
+        || summary_snapshot_watermark < fence.minimum_snapshot_id
+        || requested_snapshot_watermark < fence.minimum_snapshot_id
+    {
+        return Ok(ScopeValidity::Unknown);
+    }
+
+    let (Some(summary_history_watermark), Some(requested_history_watermark)) = (
+        summary_snapshot_watermark.checked_sub(fence.snapshot_offset),
+        requested_snapshot_watermark.checked_sub(fence.snapshot_offset),
+    ) else {
+        return Ok(ScopeValidity::Unknown);
+    };
+    if summary_history_watermark < 0 || requested_history_watermark < summary_history_watermark {
+        return Ok(ScopeValidity::Unknown);
+    }
+
+    let current = match stored_summary(tx, scope, None) {
+        Ok(current) => current,
+        Err(WorkSummaryError::Sqlite(_)) => return Ok(ScopeValidity::Unknown),
+        Err(error) => return Err(error),
+    };
+    if let Some(current) = current {
+        if current.watermark < 0 {
+            return Ok(ScopeValidity::Unknown);
+        }
+        if current.watermark <= requested_history_watermark {
+            // Current rows and tombstones have no pinned-snapshot identity.
+            // Their watermark alone cannot prove they were already present at
+            // the older pin, so do not let one establish unchanged scope.
+            return Ok(ScopeValidity::Unknown);
+        }
+    }
+
+    let has_v4_locators = match table_exists(tx, "agenturm_v4_observation_locators") {
+        Ok(exists) => exists,
+        Err(_) => return Ok(ScopeValidity::Unknown),
+    };
+    let changed = if has_v4_locators {
+        match v4_locator_manifest_is_complete(tx, scope) {
+            Ok(true) => scope_changed_in_v4_locators(
+                tx,
+                scope,
+                summary_history_watermark,
+                requested_history_watermark,
+            ),
+            Ok(false) => return Ok(ScopeValidity::Unknown),
+            Err(_) => return Ok(ScopeValidity::Unknown),
+        }
+    } else {
+        scope_changed_in_hot_observations(
+            tx,
+            scope,
+            summary_history_watermark,
+            requested_history_watermark,
+        )
+    };
+    match changed {
+        Ok(true) => Ok(ScopeValidity::Changed),
+        Ok(false) => Ok(ScopeValidity::Unchanged(ScopeValidityProof {
+            scope: scope.clone(),
+            summary_snapshot,
+            requested_snapshot,
+            summary_history_watermark: nonnegative(summary_history_watermark)?,
+            requested_history_watermark: nonnegative(requested_history_watermark)?,
+        })),
+        Err(_) => Ok(ScopeValidity::Unknown),
+    }
+}
+
+struct ScopeRetentionFence {
+    snapshot_offset: i64,
+    minimum_snapshot_id: i64,
+}
+
+fn scope_retention_fence(
+    tx: &Transaction<'_>,
+) -> Result<Option<ScopeRetentionFence>, WorkSummaryError> {
+    Ok(tx
+        .query_row(
+            "SELECT snapshot_offset, minimum_snapshot_id
+             FROM agenturm_retention_state WHERE singleton = 1",
+            [],
+            |row| {
+                Ok(ScopeRetentionFence {
+                    snapshot_offset: row.get(0)?,
+                    minimum_snapshot_id: row.get(1)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn table_exists(tx: &Transaction<'_>, name: &str) -> Result<bool, WorkSummaryError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1
+         )",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+
+fn v4_locator_manifest_is_complete(
+    tx: &Transaction<'_>,
+    scope: &WorkSummaryScopeKey,
+) -> Result<bool, WorkSummaryError> {
+    if !table_exists(tx, "agenturm_v4_locator_manifest")? {
+        return Ok(false);
+    }
+    let complete = tx
+        .query_row(
+            "SELECT manifest.locator_count = (
+                        SELECT COUNT(*) FROM agenturm_v4_observation_locators AS locator
+                        WHERE locator.source_key = source.source_key
+                    )
+             FROM agenturm_v2_source_keys AS source
+             LEFT JOIN agenturm_v4_locator_manifest AS manifest
+               ON manifest.source_key = source.source_key
+             WHERE source.source_id = ?1",
+            [scope.source_id.as_str().as_bytes()],
+            |row| row.get::<_, Option<bool>>(0),
+        )
+        .optional()?
+        .flatten()
+        .unwrap_or(false);
+    Ok(complete)
+}
+
+fn scope_changed_in_v4_locators(
+    tx: &Transaction<'_>,
+    scope: &WorkSummaryScopeKey,
+    after_sequence: i64,
+    through_sequence: i64,
+) -> Result<bool, WorkSummaryError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM agenturm_v4_observation_locators AS changed
+             JOIN agenturm_v2_source_keys AS source
+               ON source.source_key = changed.source_key
+             WHERE source.source_id = ?1
+               AND changed.history_sequence > ?2
+               AND changed.history_sequence <= ?3
+               AND (
+                    (changed.session_id IS ?4
+                        AND (?5 IS NULL OR changed.worker_id IS ?5)
+                        AND (?6 IS NULL OR changed.turn_id IS ?6))
+                    OR EXISTS (
+                        SELECT 1
+                        FROM agenturm_v4_observation_locators AS prior
+                        WHERE prior.source_key = changed.source_key
+                          AND prior.event_id = changed.event_id
+                          AND prior.revision < changed.revision
+                          AND prior.history_sequence <= ?2
+                          AND prior.session_id IS ?4
+                          AND (?5 IS NULL OR prior.worker_id IS ?5)
+                          AND (?6 IS NULL OR prior.turn_id IS ?6)
+                    )
+               )
+         )",
+        params![
+            scope.source_id.as_str().as_bytes(),
+            after_sequence,
+            through_sequence,
+            scope.session_id,
+            scope.worker_id,
+            scope.turn_id
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+fn scope_changed_in_hot_observations(
+    tx: &Transaction<'_>,
+    scope: &WorkSummaryScopeKey,
+    after_sequence: i64,
+    through_sequence: i64,
+) -> Result<bool, WorkSummaryError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM agenturm_observations AS changed
+             JOIN agenturm_v2_source_keys AS source
+               ON source.source_key = changed.source_key
+             LEFT JOIN agenturm_v2_session_keys AS changed_session
+               ON changed_session.session_key = changed.session_key
+              AND changed_session.source_key = changed.source_key
+             WHERE source.source_id = ?1
+               AND changed.history_sequence > ?2
+               AND changed.history_sequence <= ?3
+               AND (
+                    (changed.scope = 'session'
+                        AND changed_session.session_id = ?4
+                        AND (?5 IS NULL OR changed.worker_id IS ?5)
+                        AND (?6 IS NULL OR changed.turn_id IS ?6))
+                    OR EXISTS (
+                        SELECT 1
+                        FROM agenturm_observations AS prior
+                        LEFT JOIN agenturm_v2_session_keys AS prior_session
+                          ON prior_session.session_key = prior.session_key
+                         AND prior_session.source_key = prior.source_key
+                        WHERE prior.source_key = changed.source_key
+                          AND prior.event_id = changed.event_id
+                          AND prior.revision < changed.revision
+                          AND prior.history_sequence <= ?2
+                          AND prior.scope = 'session'
+                          AND prior_session.session_id = ?4
+                          AND (?5 IS NULL OR prior.worker_id IS ?5)
+                          AND (?6 IS NULL OR prior.turn_id IS ?6)
+                    )
+               )
+         )",
+        params![
+            scope.source_id.as_str().as_bytes(),
+            after_sequence,
+            through_sequence,
+            scope.session_id.as_bytes(),
+            scope.worker_id,
+            scope.turn_id
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+fn stored_pinned_summaries(
+    tx: &Transaction<'_>,
+    scope: &WorkSummaryScopeKey,
+) -> Result<Vec<(String, StoredSummary)>, WorkSummaryError> {
+    let mut statement = tx.prepare(
+        "SELECT snapshot_id, history_watermark, summary_json, coverage_json,
+                summary_digest, contract_version
+         FROM agenturm_work_summaries
+         WHERE source_id = ?1 AND session_id = ?2 AND worker_id = ?3
+           AND turn_id = ?4 AND snapshot_id <> ''",
+    )?;
+    let rows = statement.query_map(
+        params![
+            scope.source_id.as_str(),
+            scope.session_id,
+            scope.worker_id.as_deref().unwrap_or(""),
+            scope.turn_id.as_deref().unwrap_or("")
+        ],
+        |row| {
+            Ok((
+                row.get(0)?,
+                StoredSummary {
+                    watermark: row.get(1)?,
+                    summary_json: row.get(2)?,
+                    coverage_json: row.get(3)?,
+                    summary_digest: row.get(4)?,
+                    contract_version: row.get(5)?,
+                },
+            ))
+        },
+    )?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn decode_pinned_summary(
+    scope: &WorkSummaryScopeKey,
+    snapshot: ReadSnapshot,
+    stored: &StoredSummary,
+) -> Result<Option<WorkSummary>, WorkSummaryError> {
+    let Some(summary_json) = stored.summary_json.as_deref() else {
+        return Ok(None);
+    };
+    let coverage_json =
+        stored
+            .coverage_json
+            .as_deref()
+            .ok_or(WorkSummaryError::CorruptStoredSummary(
+                "active row is missing coverage",
+            ))?;
+    let summary_digest =
+        stored
+            .summary_digest
+            .as_deref()
+            .ok_or(WorkSummaryError::CorruptStoredSummary(
+                "active row is missing digest",
+            ))?;
     let contract_version =
         stored
             .contract_version
@@ -305,30 +724,27 @@ pub(crate) fn query_work_summaries_in(
             "summary digest or size does not match",
         ));
     }
-    let summary: WorkSummary = serde_json::from_str(&summary_json)
+    let summary: WorkSummary = serde_json::from_str(summary_json)
         .map_err(|_| WorkSummaryError::CorruptStoredSummary("summary JSON is invalid"))?;
     let encoded = encode_summary(&summary)?;
-    if encoded.scope != scope
+    if encoded.scope != *scope
         || encoded.snapshot_id != Some(snapshot)
         || encoded.watermark != stored.watermark
-        || encoded.coverage_json.as_deref() != Some(coverage_json.as_str())
-        || encoded.summary_digest.as_deref() != Some(summary_digest.as_slice())
+        || encoded.coverage_json.as_deref() != Some(coverage_json)
+        || encoded.summary_digest.as_deref() != Some(summary_digest)
     {
         return Err(WorkSummaryError::CorruptStoredSummary(
             "stored scope, coverage, watermark or digest disagrees",
         ));
     }
-    if summary.evidence_coverage.snapshot_id != Some(snapshot) || watermark > snapshot.watermark() {
+    if summary.evidence_coverage.snapshot_id != Some(snapshot)
+        || nonnegative(stored.watermark)? > snapshot.watermark()
+    {
         return Err(WorkSummaryError::CorruptStoredSummary(
             "summary does not fit the requested snapshot",
         ));
     }
-    Ok(WorkSummaryPage {
-        coverage: summary.evidence_coverage.clone(),
-        summaries: vec![summary],
-        history_watermark: Some(watermark),
-        snapshot,
-    })
+    Ok(Some(summary))
 }
 
 fn encode_update(update: &WorkSummaryUpdate) -> Result<EncodedSummary, WorkSummaryError> {
@@ -934,7 +1350,22 @@ mod tests {
         }
     }
 
+    fn fact_ref_for(
+        event_id: &str,
+        revision: u32,
+        operation_id: &str,
+        observed_at: u64,
+    ) -> FactRef {
+        let mut fact = fact_ref();
+        fact.event_id = event_id.to_owned();
+        fact.revision = revision;
+        fact.operation_id = Some(operation_id.to_owned());
+        fact.observed_at_unix_ns = Some(observed_at);
+        fact
+    }
+
     fn summary(evidence_refs: Vec<FactRef>) -> WorkSummary {
+        let retained_observations = u64::try_from(evidence_refs.len()).ok();
         WorkSummary {
             contract_version: WORK_SUMMARY_CONTRACT_VERSION,
             scope: WorkSummaryScope {
@@ -961,21 +1392,33 @@ mod tests {
             verification: SummaryValue::Unknown,
             outcome: SummaryValue::Unknown,
             usage: SummaryValue::Unknown,
-            evidence_refs,
             evidence_coverage: EvidenceCoverage {
-                state: CoverageState::Unknown,
+                state: CoverageState::Complete,
                 page_truncated: false,
                 collection_truncated: false,
-                retained_observations: None,
+                retained_observations,
                 receipt_sequence: Some(8),
                 snapshot_id: None,
                 reasons: Vec::new(),
             },
+            evidence_refs,
         }
+    }
+
+    fn pin_summary(mut summary: WorkSummary, snapshot: ReadSnapshot) -> WorkSummary {
+        summary.scope.snapshot_id = Some(snapshot);
+        summary.evidence_coverage.snapshot_id = Some(snapshot);
+        for fact in &mut summary.evidence_refs {
+            fact.snapshot_id = Some(snapshot);
+        }
+        summary
     }
 
     fn compact_fixture() -> Connection {
         let mut connection = Connection::open_in_memory().expect("open in-memory database");
+        connection
+            .execute_batch(SCHEMA_FRAGMENT)
+            .expect("install work-summary fragment");
         connection
             .execute_batch(
                 "CREATE TABLE agenturm_v2_source_keys (
@@ -1002,6 +1445,11 @@ mod tests {
                     turn_id TEXT,
                     operation_id TEXT,
                     observed_at_unix_ns INTEGER NOT NULL
+                );
+                CREATE TABLE agenturm_retention_state (
+                    singleton INTEGER PRIMARY KEY,
+                    snapshot_offset INTEGER NOT NULL,
+                    minimum_snapshot_id INTEGER NOT NULL
                 )",
             )
             .expect("create compact observation fixture");
@@ -1023,6 +1471,18 @@ mod tests {
         )
         .expect("insert fixture history batch");
         tx.execute(
+            "INSERT INTO agenturm_history_batches (sequence) VALUES (9)",
+            [],
+        )
+        .expect("insert later empty history batch");
+        tx.execute(
+            "INSERT INTO agenturm_retention_state
+                (singleton, snapshot_offset, minimum_snapshot_id)
+             VALUES (1, 0, 0)",
+            [],
+        )
+        .expect("insert retention fence");
+        tx.execute(
             "INSERT INTO agenturm_observations
                 (source_key, event_id, revision, history_sequence, scope, session_key,
                  worker_id, turn_id, operation_id, observed_at_unix_ns)
@@ -1032,6 +1492,120 @@ mod tests {
         .expect("insert admitted observation");
         tx.commit().expect("commit fixture");
         connection
+    }
+
+    struct ObservationFixture<'a> {
+        event_id: &'a str,
+        revision: u32,
+        sequence: i64,
+        worker_id: &'a str,
+        turn_id: &'a str,
+        operation_id: &'a str,
+        observed_at: i64,
+    }
+
+    fn insert_observation(tx: &Transaction<'_>, observation: ObservationFixture<'_>) {
+        tx.execute(
+            "INSERT INTO agenturm_observations
+                (source_key, event_id, revision, history_sequence, scope, session_key,
+                 worker_id, turn_id, operation_id, observed_at_unix_ns)
+             VALUES (1, ?1, ?2, ?3, 'session', 1, ?4, ?5, ?6, ?7)",
+            params![
+                observation.event_id,
+                i64::from(observation.revision),
+                observation.sequence,
+                observation.worker_id,
+                observation.turn_id,
+                observation.operation_id,
+                observation.observed_at
+            ],
+        )
+        .expect("insert compact observation");
+    }
+
+    fn store_pinned_summary(connection: &mut Connection, summary: WorkSummary) {
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("begin pinned summary write");
+        apply_summary_update_in(&tx, &WorkSummaryUpdate::Upsert(summary))
+            .expect("store pinned summary");
+        tx.commit().expect("commit pinned summary");
+    }
+
+    fn query_at_or_before_scope(
+        connection: &mut Connection,
+        worker_id: Option<&str>,
+        turn_id: Option<&str>,
+        requested_snapshot: ReadSnapshot,
+    ) -> WorkSummaryPage {
+        let tx = connection
+            .transaction()
+            .expect("begin per-scope summary read fence");
+        let page = query_work_summaries_at_or_before_in(
+            &tx,
+            &WorkSummaryQuery {
+                source_id: ExtensionId::parse(SOURCE_ID).expect("valid source ID"),
+                session_id: SESSION_ID.to_owned(),
+                worker_id: worker_id.map(str::to_owned),
+                turn_id: turn_id.map(str::to_owned),
+            },
+            requested_snapshot,
+        )
+        .expect("query per-scope pinned summary");
+        tx.commit().expect("finish per-scope summary read fence");
+        page
+    }
+
+    fn query_at_or_before(
+        connection: &mut Connection,
+        requested_snapshot: ReadSnapshot,
+    ) -> WorkSummaryPage {
+        query_at_or_before_scope(
+            connection,
+            Some(WORKER_ID),
+            Some(TURN_ID),
+            requested_snapshot,
+        )
+    }
+
+    fn broad_pinned_summary(
+        worker_id: Option<&str>,
+        turn_id: Option<&str>,
+        snapshot: ReadSnapshot,
+    ) -> WorkSummary {
+        let mut summary = summary(Vec::new());
+        summary.scope.turn_worker =
+            (worker_id.is_some() || turn_id.is_some()).then(|| TurnWorkerKey {
+                worker_id: worker_id.map(str::to_owned),
+                turn_id: turn_id.map(str::to_owned),
+            });
+        pin_summary(summary, snapshot)
+    }
+
+    fn install_v4_locator_probe_schema(connection: &Connection) {
+        connection
+            .execute_batch(
+                "CREATE TABLE agenturm_v4_observation_locators (
+                    source_key INTEGER NOT NULL,
+                    session_id TEXT,
+                    event_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    history_sequence INTEGER NOT NULL,
+                    worker_id TEXT,
+                    turn_id TEXT
+                );
+                CREATE TABLE agenturm_v4_locator_manifest (
+                    source_key INTEGER PRIMARY KEY,
+                    locator_count INTEGER NOT NULL
+                );
+                INSERT INTO agenturm_v4_observation_locators
+                    (source_key, session_id, event_id, revision, history_sequence,
+                     worker_id, turn_id)
+                VALUES (1, 'session-1', 'event-1', 2, 8, 'worker-1', 'turn-1');
+                INSERT INTO agenturm_v4_locator_manifest(source_key, locator_count)
+                VALUES (1, 1);",
+            )
+            .expect("install v4 locator proof fixture");
     }
 
     fn assert_rejected(tx: &Transaction<'_>, summary: &WorkSummary, watermark: i64) {
@@ -1071,6 +1645,350 @@ mod tests {
             validate_summary_fact_refs_in(&tx, &summary(vec![fact]), -1),
             Err(WorkSummaryError::Invalid("snapshot watermark"))
         ));
+    }
+
+    #[test]
+    fn v2_e05_unchanged_scope_falls_forward_only_to_a_not_newer_pinned_summary() {
+        let mut connection = compact_fixture();
+        connection
+            .execute(
+                "UPDATE agenturm_retention_state
+                 SET snapshot_offset = 10, minimum_snapshot_id = 10",
+                [],
+            )
+            .expect("exercise nonzero global snapshot offset");
+        let other_scope = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("begin unrelated scope write");
+        insert_observation(
+            &other_scope,
+            ObservationFixture {
+                event_id: "other-scope-event",
+                revision: 0,
+                sequence: 9,
+                worker_id: "worker-other",
+                turn_id: "turn-other",
+                operation_id: "operation-other",
+                observed_at: 99,
+            },
+        );
+        other_scope.commit().expect("commit unrelated scope write");
+
+        let snapshot = ReadSnapshot::from(18);
+        let stored = pin_summary(summary(vec![fact_ref()]), snapshot);
+        store_pinned_summary(&mut connection, stored.clone());
+
+        let page = query_at_or_before(&mut connection, ReadSnapshot::from(19));
+        assert_eq!(page.snapshot, ReadSnapshot::from(19));
+        assert_eq!(page.summaries.as_slice(), std::slice::from_ref(&stored));
+        assert_eq!(page.summaries[0].scope.snapshot_id, Some(snapshot));
+        assert_eq!(page.coverage.snapshot_id, Some(snapshot));
+        assert_eq!(page.coverage.state, CoverageState::Complete);
+        assert_eq!(page.history_watermark, Some(8));
+    }
+
+    #[test]
+    fn v2_e05_post_summary_scope_change_makes_fallback_unknown() {
+        let mut connection = compact_fixture();
+        let snapshot = ReadSnapshot::from(8);
+        let stored = pin_summary(summary(vec![fact_ref()]), snapshot);
+        store_pinned_summary(&mut connection, stored);
+
+        let changed_scope = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("begin changed scope write");
+        insert_observation(
+            &changed_scope,
+            ObservationFixture {
+                event_id: "new-scope-event",
+                revision: 0,
+                sequence: 9,
+                worker_id: WORKER_ID,
+                turn_id: TURN_ID,
+                operation_id: "operation-new",
+                observed_at: 99,
+            },
+        );
+        changed_scope.commit().expect("commit changed scope write");
+
+        let page = query_at_or_before(&mut connection, ReadSnapshot::from(9));
+        assert!(page.summaries.is_empty());
+        assert_eq!(page.snapshot, ReadSnapshot::from(9));
+        assert_eq!(page.history_watermark, None);
+        assert_eq!(page.coverage.state, CoverageState::Unknown);
+    }
+
+    #[test]
+    fn v2_e05_later_concrete_observation_invalidates_broad_scope_fallback() {
+        for (scope_worker, scope_turn, changed_worker, changed_turn) in [
+            (None, None, "worker-other", "turn-other"),
+            (None, Some(TURN_ID), "worker-other", TURN_ID),
+            (Some(WORKER_ID), None, WORKER_ID, "turn-other"),
+        ] {
+            let mut connection = compact_fixture();
+            let stored = broad_pinned_summary(scope_worker, scope_turn, ReadSnapshot::from(8));
+            store_pinned_summary(&mut connection, stored.clone());
+
+            let baseline = query_at_or_before_scope(
+                &mut connection,
+                scope_worker,
+                scope_turn,
+                ReadSnapshot::from(9),
+            );
+            assert_eq!(
+                baseline.summaries.as_slice(),
+                std::slice::from_ref(&stored),
+                "broad scope must fall forward before a later observation"
+            );
+
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .expect("begin broad-scope concrete observation write");
+            insert_observation(
+                &tx,
+                ObservationFixture {
+                    event_id: "broad-concrete-event",
+                    revision: 0,
+                    sequence: 9,
+                    worker_id: changed_worker,
+                    turn_id: changed_turn,
+                    operation_id: "operation-broad-concrete",
+                    observed_at: 99,
+                },
+            );
+            tx.commit()
+                .expect("commit broad-scope concrete observation");
+
+            let page = query_at_or_before_scope(
+                &mut connection,
+                scope_worker,
+                scope_turn,
+                ReadSnapshot::from(9),
+            );
+            assert!(
+                page.summaries.is_empty(),
+                "broad scope {scope_worker:?}/{scope_turn:?} must fail closed after concrete observation"
+            );
+            assert_eq!(page.snapshot, ReadSnapshot::from(9));
+            assert_eq!(page.history_watermark, None);
+            assert_eq!(page.coverage.state, CoverageState::Unknown);
+        }
+    }
+
+    #[test]
+    fn v2_e05_v4_locator_later_concrete_observation_invalidates_broad_scope_fallback() {
+        for (scope_worker, scope_turn, changed_worker, changed_turn) in [
+            (None, None, "worker-other", "turn-other"),
+            (None, Some(TURN_ID), "worker-other", TURN_ID),
+            (Some(WORKER_ID), None, WORKER_ID, "turn-other"),
+        ] {
+            let mut connection = compact_fixture();
+            install_v4_locator_probe_schema(&connection);
+            let stored = broad_pinned_summary(scope_worker, scope_turn, ReadSnapshot::from(8));
+            store_pinned_summary(&mut connection, stored.clone());
+
+            let baseline = query_at_or_before_scope(
+                &mut connection,
+                scope_worker,
+                scope_turn,
+                ReadSnapshot::from(9),
+            );
+            assert_eq!(
+                baseline.summaries.as_slice(),
+                std::slice::from_ref(&stored),
+                "broad v4 scope must fall forward before a later locator"
+            );
+
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .expect("begin broad-scope concrete locator write");
+            tx.execute(
+                "INSERT INTO agenturm_v4_observation_locators
+                    (source_key, session_id, event_id, revision, history_sequence,
+                     worker_id, turn_id)
+                 VALUES (1, 'session-1', 'broad-concrete-event', 0, 9, ?1, ?2)",
+                params![changed_worker, changed_turn],
+            )
+            .expect("record broad-scope concrete observation locator");
+            tx.execute(
+                "UPDATE agenturm_v4_locator_manifest SET locator_count = 2 WHERE source_key = 1",
+                [],
+            )
+            .expect("keep source locator manifest complete");
+            tx.commit().expect("commit broad-scope concrete locator");
+
+            let page = query_at_or_before_scope(
+                &mut connection,
+                scope_worker,
+                scope_turn,
+                ReadSnapshot::from(9),
+            );
+            assert!(
+                page.summaries.is_empty(),
+                "broad v4 scope {scope_worker:?}/{scope_turn:?} must fail closed after concrete locator"
+            );
+            assert_eq!(page.snapshot, ReadSnapshot::from(9));
+            assert_eq!(page.history_watermark, None);
+            assert_eq!(page.coverage.state, CoverageState::Unknown);
+        }
+    }
+
+    #[test]
+    fn v2_e05_v4_locator_proves_scope_change_even_when_revision_moves_out() {
+        let mut connection = compact_fixture();
+        install_v4_locator_probe_schema(&connection);
+        let stored = pin_summary(summary(vec![fact_ref()]), ReadSnapshot::from(8));
+        store_pinned_summary(&mut connection, stored);
+
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("begin v4 correction locator write");
+        tx.execute(
+            "INSERT INTO agenturm_v4_observation_locators
+                (source_key, session_id, event_id, revision, history_sequence,
+                 worker_id, turn_id)
+             VALUES (1, 'session-1', 'event-1', 3, 9, 'worker-other', 'turn-other')",
+            [],
+        )
+        .expect("record correction moved out of the selected scope");
+        tx.execute(
+            "UPDATE agenturm_v4_locator_manifest SET locator_count = 2 WHERE source_key = 1",
+            [],
+        )
+        .expect("keep source locator manifest complete");
+        tx.commit().expect("commit v4 correction locator write");
+
+        let page = query_at_or_before(&mut connection, ReadSnapshot::from(9));
+        assert!(page.summaries.is_empty());
+        assert_eq!(page.coverage.state, CoverageState::Unknown);
+    }
+
+    #[test]
+    fn v2_e05_later_pinned_summary_never_answers_an_older_global_pin() {
+        let mut connection = compact_fixture();
+        let later = pin_summary(summary(vec![fact_ref()]), ReadSnapshot::from(10));
+        store_pinned_summary(&mut connection, later);
+
+        let page = query_at_or_before(&mut connection, ReadSnapshot::from(9));
+        assert!(page.summaries.is_empty());
+        assert_eq!(page.snapshot, ReadSnapshot::from(9));
+        assert_eq!(page.history_watermark, None);
+        assert_eq!(page.coverage.state, CoverageState::Unknown);
+    }
+
+    #[test]
+    fn v2_e05_unpinned_current_summary_does_not_prove_historical_scope_validity() {
+        let mut connection = compact_fixture();
+        let stored = pin_summary(summary(vec![fact_ref()]), ReadSnapshot::from(8));
+        store_pinned_summary(&mut connection, stored);
+        store_pinned_summary(&mut connection, summary(vec![fact_ref()]));
+
+        let page = query_at_or_before(&mut connection, ReadSnapshot::from(9));
+        assert!(page.summaries.is_empty());
+        assert_eq!(page.coverage.state, CoverageState::Unknown);
+    }
+
+    #[test]
+    fn v2_e05_retention_floor_past_summary_makes_fallback_unknown() {
+        let mut connection = compact_fixture();
+        let stored = pin_summary(summary(vec![fact_ref()]), ReadSnapshot::from(8));
+        store_pinned_summary(&mut connection, stored);
+        connection
+            .execute(
+                "UPDATE agenturm_retention_state SET minimum_snapshot_id = 9",
+                [],
+            )
+            .expect("expire the candidate summary's global snapshot");
+
+        let page = query_at_or_before(&mut connection, ReadSnapshot::from(9));
+        assert!(page.summaries.is_empty());
+        assert_eq!(page.coverage.state, CoverageState::Unknown);
+    }
+
+    #[test]
+    fn v2_e05_every_cited_fact_is_revalidated_at_the_requested_snapshot() {
+        let mut connection = compact_fixture();
+        let second_fact = fact_ref_for("event-2", 0, "operation-2", 43);
+        let setup = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("begin second admitted fact write");
+        insert_observation(
+            &setup,
+            ObservationFixture {
+                event_id: "event-2",
+                revision: 0,
+                sequence: 8,
+                worker_id: WORKER_ID,
+                turn_id: TURN_ID,
+                operation_id: "operation-2",
+                observed_at: 43,
+            },
+        );
+        setup.commit().expect("commit second admitted fact");
+
+        let stored = pin_summary(
+            summary(vec![fact_ref(), second_fact]),
+            ReadSnapshot::from(8),
+        );
+        store_pinned_summary(&mut connection, stored);
+
+        let invalidate_one_reference = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("begin cited fact removal");
+        invalidate_one_reference
+            .execute(
+                "DELETE FROM agenturm_observations WHERE event_id = 'event-2'",
+                [],
+            )
+            .expect("remove one cited fact to model unavailable history");
+        invalidate_one_reference
+            .commit()
+            .expect("commit cited fact removal");
+
+        let page = query_at_or_before(&mut connection, ReadSnapshot::from(9));
+        assert!(page.summaries.is_empty());
+        assert_eq!(page.coverage.state, CoverageState::Unknown);
+        assert_eq!(page.history_watermark, None);
+    }
+
+    #[test]
+    fn v2_e05_external_operator_task_input_is_not_reused_without_its_own_proof() {
+        use agenturm_kernel::work_summary::{TaskOrigin, WorkTask};
+
+        let mut connection = compact_fixture();
+        let mut stored = pin_summary(summary(vec![fact_ref()]), ReadSnapshot::from(8));
+        stored.task = SummaryValue::Known(WorkTask {
+            title: Some("Operator task".to_owned()),
+            origin: TaskOrigin::OperatorTask,
+            reference: None,
+            completed: Some(false),
+            archived: Some(false),
+        });
+        store_pinned_summary(&mut connection, stored);
+
+        let page = query_at_or_before(&mut connection, ReadSnapshot::from(9));
+        assert!(page.summaries.is_empty());
+        assert_eq!(page.coverage.state, CoverageState::Unknown);
+    }
+
+    #[test]
+    fn v2_e05_missing_retention_or_history_proof_returns_unknown() {
+        let mut connection = Connection::open_in_memory().expect("open incomplete proof database");
+        connection
+            .execute_batch(SCHEMA_FRAGMENT)
+            .expect("install work-summary fragment without compact history");
+        let stored = pin_summary(summary(vec![fact_ref()]), ReadSnapshot::from(8));
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("begin pinned summary write without proof tables");
+        apply_summary_update_in(&tx, &WorkSummaryUpdate::Upsert(stored))
+            .expect("store pinned summary without proof tables");
+        tx.commit()
+            .expect("commit pinned summary without proof tables");
+
+        let page = query_at_or_before(&mut connection, ReadSnapshot::from(9));
+        assert!(page.summaries.is_empty());
+        assert_eq!(page.coverage.state, CoverageState::Unknown);
     }
 
     #[test]
