@@ -18,8 +18,8 @@ mod v2_kind;
 
 use agenturm_kernel::ExtensionId;
 use agenturm_store::{
-    CompactStore, ContentGrantScope, ContentKind, ObservationBatch, ObservationIdentity,
-    ObservationKind, StoredObservation, StoredScope,
+    CompactStore, ContentGrantScope, ContentKind, MetadataGrantKind, ObservationBatch,
+    ObservationIdentity, ObservationKind, StoredObservation, StoredScope,
 };
 use evidence_blocks::{EvidenceOwner, read_evidence_block_by_id_in};
 use evidence_blocks::{
@@ -27,9 +27,9 @@ use evidence_blocks::{
 };
 use evidence_envelope::EvidenceEnvelopeV4;
 use history_compactor::{
-    CompactionSnapshot, FaultPoint, HistoryCompactionError, HistoryCompactionGrant,
-    MAX_COMPACTION_BATCH_BYTES, MAX_COMPACTION_BATCH_RECORDS, Phase, PinnedRevision,
-    compact_one_batch, compact_one_batch_with_hook, test_faults,
+    ArchiveGrantTarget, CompactionSnapshot, FaultPoint, HistoryCompactionError,
+    HistoryCompactionGrant, MAX_COMPACTION_BATCH_BYTES, MAX_COMPACTION_BATCH_RECORDS, Phase,
+    PinnedRevision, compact_one_batch, compact_one_batch_with_hook, test_faults,
 };
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
@@ -48,6 +48,93 @@ const KIND: &str = "codex.user_text";
 const FINGERPRINT: [u8; 32] = [0x35; 32];
 const NONCE: [u8; 16] = [0x44; 16];
 const INCARNATION: &str = "0123456789abcdef0123456789abcdef";
+
+#[test]
+fn v2_d04_archive_targets_keep_existing_content_kind_mappings() {
+    let mappings = [
+        (
+            ContentKind::PiUserText,
+            "pi.user_text",
+            v2_kind::KIND_CODE_MESSAGE,
+        ),
+        (
+            ContentKind::CodexUserText,
+            "codex.user_text",
+            v2_kind::KIND_CODE_MESSAGE,
+        ),
+        (
+            ContentKind::ClaudeUserText,
+            "claude.user_text",
+            v2_kind::KIND_CODE_MESSAGE,
+        ),
+        (
+            ContentKind::KiroUserText,
+            "kiro.user_text",
+            v2_kind::KIND_CODE_MESSAGE,
+        ),
+        (
+            ContentKind::OpenCodeUserText,
+            "opencode.user_text",
+            v2_kind::KIND_CODE_MESSAGE,
+        ),
+        (
+            ContentKind::CodexMcpPayload,
+            "codex.mcp_payload",
+            v2_kind::KIND_CODE_MCP_CALL,
+        ),
+        (
+            ContentKind::ClaudeMcpPayload,
+            "claude.mcp_payload",
+            v2_kind::KIND_CODE_MCP_CALL,
+        ),
+        (
+            ContentKind::CodexEditDetail,
+            "codex.edit_detail",
+            v2_kind::KIND_CODE_FILE_EDIT,
+        ),
+        (
+            ContentKind::ClaudeEditDetail,
+            "claude.edit_detail",
+            v2_kind::KIND_CODE_FILE_EDIT,
+        ),
+        (
+            ContentKind::PiEditDetail,
+            "pi.edit_detail",
+            v2_kind::KIND_CODE_FILE_CHANGE,
+        ),
+        (
+            ContentKind::OpenCodeEditDetail,
+            "opencode.edit_detail",
+            v2_kind::KIND_CODE_FILE_CHANGE,
+        ),
+        (
+            ContentKind::PiMcpDetail,
+            "pi.mcp_payload",
+            v2_kind::KIND_CODE_TOOL,
+        ),
+        (
+            ContentKind::CodexCommandDetail,
+            "codex.command_detail",
+            v2_kind::KIND_CODE_TOOL,
+        ),
+    ];
+    for (kind, stored_kind, observation_code) in mappings {
+        let target = ArchiveGrantTarget::from_content(kind).expect("approved old archive target");
+        assert_eq!(target.grant_kind(), stored_kind);
+        assert_eq!(target.observation_kind_code(), observation_code);
+    }
+    for kind in [
+        ContentKind::TelemetrySpanPayload,
+        ContentKind::EvalResultDetail,
+        ContentKind::TelemetryLogText,
+    ] {
+        assert_eq!(
+            ArchiveGrantTarget::from_content(kind),
+            None,
+            "private-text kind {kind:?} is not metadata archive consent"
+        );
+    }
+}
 
 static UNIQUE: AtomicU64 = AtomicU64::new(0);
 
@@ -81,9 +168,8 @@ fn grant(session_id: &str) -> HistoryCompactionGrant {
     HistoryCompactionGrant {
         source_id: SOURCE.to_owned(),
         session_id: Some(session_id.to_owned()),
-        kind: KIND.to_owned(),
-        observation_kind_code: v2_kind::kind_code_for_name("message")
-            .expect("message is a stable observation kind"),
+        target: ArchiveGrantTarget::from_content(ContentKind::CodexUserText)
+            .expect("user text has an exact archive target"),
         source_fingerprint: FINGERPRINT,
         epoch: 1,
         nonce: NONCE,
@@ -743,25 +829,182 @@ fn v2_d04_ineligible_grant_kind_is_a_mutation_free_no_op() {
     assert!(!outcome.committed);
     assert_eq!(counts(&writer), before);
 
-    // The caller resolves the grant kind through the content-grant contract.
-    // A telemetry or eval grant kind has no observation-kind mapping, so it
-    // must never be handed to compaction as a valid kind code. A code the
-    // stable kind contract does not define must fail closed here.
+    // Private-text grants have no typed archive target. A caller cannot pair
+    // their durable string with a separate observation code.
+    assert_eq!(
+        ArchiveGrantTarget::from_content(ContentKind::TelemetryLogText),
+        None
+    );
     let mut unmapped_grant = grant(SESSION_A);
-    unmapped_grant.kind = "telemetry.log_text".to_owned();
-    unmapped_grant.observation_kind_code = 0;
+    unmapped_grant.target = ArchiveGrantTarget::from_metadata(MetadataGrantKind::Usage);
     assert!(matches!(
         compact_one_batch(&mut writer, &unmapped_grant, 100, None, &[]),
-        Err(HistoryCompactionError::InvalidRequest(message))
-            if message.contains("no exact observation-kind mapping")
+        Err(HistoryCompactionError::GrantChanged)
     ));
-    unmapped_grant.observation_kind_code = 9999;
-    assert!(matches!(
-        compact_one_batch(&mut writer, &unmapped_grant, 100, None, &[]),
-        Err(HistoryCompactionError::InvalidRequest(message))
-            if message.contains("no exact observation-kind mapping")
-    ));
-    assert_eq!(counts(&writer), before, "unmapped grant fails closed");
+    assert_eq!(
+        counts(&writer),
+        before,
+        "mismatched active grant fails closed"
+    );
+}
+
+#[test]
+fn v2_d04_archives_only_the_four_approved_metadata_targets_not_attached_text() {
+    let scratch = Scratch::new("metadata-grants");
+    let mut writer = open_fixture(&scratch.db());
+    writer
+        .execute_batch(
+            "CREATE TABLE agenturm_telemetry_payloads (
+                 source_id TEXT NOT NULL,
+                 event_id TEXT NOT NULL,
+                 payload_json TEXT NOT NULL
+             );",
+        )
+        .expect("install separate attached-telemetry-text fixture");
+
+    let targets = [
+        (
+            MetadataGrantKind::Usage,
+            "usage",
+            "usage-event",
+            v2_kind::KIND_CODE_USAGE,
+            r#"{"kind":"usage","input_tokens":11}"#,
+        ),
+        (
+            MetadataGrantKind::TraceSpan,
+            "trace_span",
+            "trace-event",
+            v2_kind::KIND_CODE_TRACE_SPAN,
+            r#"{"kind":"trace_span","trace_id":"trace-a","span_id":"span-a"}"#,
+        ),
+        (
+            MetadataGrantKind::MetricPoint,
+            "metric_point",
+            "metric-event",
+            v2_kind::KIND_CODE_METRIC_POINT,
+            r#"{"kind":"metric_point","value":2}"#,
+        ),
+        (
+            MetadataGrantKind::TraceSpanSummary,
+            "trace_span_summary",
+            "summary-event",
+            v2_kind::KIND_CODE_TRACE_SPAN_SUMMARY,
+            r#"{"kind":"trace_span_summary","agent_run":true}"#,
+        ),
+    ];
+    for (kind, stored_kind, _, kind_code, _) in targets {
+        let target = ArchiveGrantTarget::from_metadata(kind);
+        assert_eq!(target.grant_kind(), stored_kind);
+        assert_eq!(target.observation_kind_code(), kind_code);
+    }
+    for (index, (_, grant_kind, event_id, kind_code, kind_json)) in targets.iter().enumerate() {
+        writer
+            .execute(
+                "INSERT INTO agenturm_content_grants
+                 (source_id, kind, source_fingerprint, epoch, nonce, enabled)
+                 VALUES (?1, ?2, ?3, 1, ?4, 1)",
+                params![SOURCE, grant_kind, FINGERPRINT.as_slice(), NONCE.as_slice()],
+            )
+            .expect("insert exact metadata grant");
+        seed_row(
+            &writer,
+            SESSION_A,
+            event_id,
+            0,
+            i64::try_from(index + 1).unwrap(),
+            10,
+            *kind_code,
+            None,
+            kind_json,
+        );
+    }
+    // The full payload-heavy store keeps this sidecar text in its existing
+    // table; metadata compaction must neither copy nor rewrite it.
+    let attached_text = r#"{"input":"attached private input sentinel","output":"attached private output sentinel"}"#;
+    writer
+        .execute(
+            "INSERT INTO agenturm_telemetry_payloads(source_id, event_id, payload_json)
+             VALUES (?1, 'trace-event', ?2)",
+            params![SOURCE, attached_text],
+        )
+        .expect("seed private text outside observation metadata");
+
+    let unsupported_usage = [
+        (
+            "credit-usage-event",
+            v2_kind::KIND_CODE_CREDIT_USAGE,
+            r#"{"kind":"credit_usage","nanocredits":4}"#,
+        ),
+        (
+            "reported-cost-event",
+            v2_kind::KIND_CODE_REPORTED_COST,
+            r#"{"kind":"reported_cost","currency":"USD","nanounits":5}"#,
+        ),
+        (
+            "span-token-usage-event",
+            v2_kind::KIND_CODE_SPAN_TOKEN_USAGE,
+            r#"{"kind":"span_token_usage","input_tokens":6}"#,
+        ),
+    ];
+    for (index, (event_id, kind_code, kind_json)) in unsupported_usage.iter().enumerate() {
+        seed_row(
+            &writer,
+            SESSION_A,
+            event_id,
+            0,
+            i64::try_from(index + 10).unwrap(),
+            10,
+            *kind_code,
+            None,
+            kind_json,
+        );
+    }
+
+    for (kind, _, event_id, _, kind_json) in targets {
+        let grant = HistoryCompactionGrant {
+            source_id: SOURCE.to_owned(),
+            session_id: Some(SESSION_A.to_owned()),
+            target: ArchiveGrantTarget::from_metadata(kind),
+            source_fingerprint: FINGERPRINT,
+            epoch: 1,
+            nonce: NONCE,
+        };
+        let outcome = compact_one_batch(&mut writer, &grant, 100, None, &[])
+            .expect("archive exact approved metadata kind");
+        assert_eq!(outcome.selected_records, 1);
+        assert_eq!(outcome.archived_records, 1);
+        assert_archived_payload(&writer, &grant, event_id, 0, kind_json);
+    }
+
+    for (event_id, _, _) in unsupported_usage {
+        assert_eq!(
+            locator_state(&writer, event_id, 0),
+            "hot",
+            "active Usage metadata grant must not archive unsupported row {event_id}"
+        );
+    }
+
+    writer
+        .execute(
+            "INSERT INTO agenturm_content_grants
+             (source_id, kind, source_fingerprint, epoch, nonce, enabled)
+             VALUES (?1, 'telemetry.span_payload', ?2, 1, ?3, 1)",
+            params![SOURCE, FINGERPRINT.as_slice(), NONCE.as_slice()],
+        )
+        .expect("seed existing private-text grant separately");
+    assert!(ArchiveGrantTarget::from_content(ContentKind::TelemetrySpanPayload).is_none());
+    let persisted_text: String = writer
+        .query_row(
+            "SELECT payload_json FROM agenturm_telemetry_payloads
+             WHERE source_id=?1 AND event_id='trace-event'",
+            [SOURCE],
+            |row| row.get(0),
+        )
+        .expect("attached text remains in its separate table");
+    assert_eq!(
+        persisted_text, attached_text,
+        "metadata grants leave the exact attached input/output bytes unchanged"
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -848,9 +1091,8 @@ fn v2_d04_real_v4_source_scope_compaction_preserves_locator_block_integrity() {
     let grant = HistoryCompactionGrant {
         source_id: SOURCE.to_owned(),
         session_id: Some("session-v4".to_owned()),
-        kind: KIND.to_owned(),
-        observation_kind_code: v2_kind::kind_code_for_name("message")
-            .expect("message is a stable observation kind"),
+        target: ArchiveGrantTarget::from_content(ContentKind::CodexUserText)
+            .expect("user text has an exact archive target"),
         source_fingerprint: FINGERPRINT,
         epoch,
         nonce: nonce.try_into().expect("grant nonce has exact length"),

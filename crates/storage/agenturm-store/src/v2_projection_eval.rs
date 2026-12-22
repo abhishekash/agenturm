@@ -10,8 +10,8 @@ use super::{
 };
 use crate::MAX_PROMPT_REFERENCES;
 use crate::content_grant::{
-    CodexOperationEvidence, CodexOperationSelection, ContentGrantScope, ContentKind,
-    UserTextEvidence,
+    CodexOperationEvidence, CodexOperationSelection, ContentGrantScope, ContentKind, MetadataGrant,
+    MetadataGrantScope, UserTextEvidence,
 };
 use crate::eval_detail::{
     EvalDetailRecord, EvalDetailSelection, EvalFindingSelection, EvalResultDetail,
@@ -829,6 +829,38 @@ pub(super) fn grant_content(
     })
 }
 
+pub(super) fn grant_metadata(
+    connection: &Connection,
+    scope: &MetadataGrantScope,
+) -> Result<MetadataGrant> {
+    let transaction =
+        rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+    let (epoch, nonce): (i64, Vec<u8>) = transaction.query_row(
+        "INSERT INTO agenturm_content_grants
+            (source_id, kind, source_fingerprint, epoch, nonce, enabled)
+         VALUES (?1, ?2, ?3, 1, randomblob(16), 1)
+         ON CONFLICT(source_id, kind) DO UPDATE SET
+            source_fingerprint = excluded.source_fingerprint,
+            epoch = CASE WHEN source_fingerprint = excluded.source_fingerprint AND enabled = 1
+                     THEN epoch ELSE epoch + 1 END,
+            nonce = CASE WHEN source_fingerprint = excluded.source_fingerprint AND enabled = 1
+                     THEN nonce ELSE excluded.nonce END,
+            enabled = 1
+         RETURNING epoch, nonce",
+        params![
+            scope.source_id().as_str(),
+            scope.kind().as_str(),
+            scope.source_fingerprint()
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let nonce: [u8; 16] = nonce
+        .try_into()
+        .map_err(|_| StoreError::Invalid("stored metadata grant nonce is invalid"))?;
+    transaction.commit()?;
+    Ok(MetadataGrant::from_parts(scope.clone(), epoch, nonce))
+}
+
 pub(super) fn revoke_content(
     connection: &Connection,
     source_id: &ExtensionId,
@@ -840,6 +872,25 @@ pub(super) fn revoke_content(
         "UPDATE agenturm_content_grants SET enabled = 0
          WHERE source_id = ?1 AND kind = ?2 AND enabled = 1",
         params![source_id.as_str(), kind_str(kind)],
+    )?;
+    transaction.commit()?;
+    Ok(changed != 0)
+}
+
+pub(super) fn revoke_bound_metadata(
+    connection: &Connection,
+    scope: &MetadataGrantScope,
+) -> Result<bool> {
+    let transaction =
+        rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+    let changed = transaction.execute(
+        "UPDATE agenturm_content_grants SET enabled = 0
+         WHERE source_id = ?1 AND kind = ?2 AND source_fingerprint = ?3 AND enabled = 1",
+        params![
+            scope.source_id().as_str(),
+            scope.kind().as_str(),
+            scope.source_fingerprint()
+        ],
     )?;
     transaction.commit()?;
     Ok(changed != 0)

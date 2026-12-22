@@ -11,9 +11,21 @@
 //! revalidates the exact candidate fingerprints, grant, retention barrier,
 //! snapshot/incarnation and correction status. Block insertion, locator
 //! transitions and hot-row deletion then share one atomic transaction.
+//!
+//! Compaction stores only the admitted observation's `kind_json` metadata.
+//! Attached telemetry input/output text in `agenturm_telemetry_payloads` is
+//! intentionally outside this format and is never selected or archived here.
 
+#[cfg(not(test))]
+use crate::ContentKind;
+#[cfg(not(test))]
+use crate::MetadataGrantKind;
 use crate::evidence_blocks::{self, EvidenceArchiveAssignment, EvidenceOwner, EvidenceRecord};
 use crate::evidence_envelope::EvidenceEnvelopeV4;
+#[cfg(test)]
+use agenturm_store::ContentKind;
+#[cfg(test)]
+use agenturm_store::MetadataGrantKind;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::fmt::{self, Display, Formatter};
@@ -27,16 +39,106 @@ const MAX_PROTECTED_REVISIONS: usize = 128;
 const MAX_SELECTION_HEADERS: usize = MAX_COMPACTION_BATCH_RECORDS + MAX_PROTECTED_REVISIONS;
 const MAX_COMPACTION_PAYLOAD_BYTES: usize = crate::evidence_envelope::MAX_PAYLOAD_BYTES;
 
+/// One archiveable grant identity paired with its exact stable observation
+/// discriminator. Callers select a typed variant, never a free string/code pair.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ArchiveGrantTarget {
+    PiUserText,
+    CodexUserText,
+    ClaudeUserText,
+    KiroUserText,
+    OpenCodeUserText,
+    CodexMcpPayload,
+    ClaudeMcpPayload,
+    CodexEditDetail,
+    ClaudeEditDetail,
+    PiEditDetail,
+    OpenCodeEditDetail,
+    PiMcpDetail,
+    CodexCommandDetail,
+    Usage,
+    TraceSpan,
+    MetricPoint,
+    TraceSpanSummary,
+}
+
+impl ArchiveGrantTarget {
+    pub(crate) fn from_content(kind: ContentKind) -> Option<Self> {
+        match kind {
+            ContentKind::PiUserText => Some(Self::PiUserText),
+            ContentKind::CodexUserText => Some(Self::CodexUserText),
+            ContentKind::ClaudeUserText => Some(Self::ClaudeUserText),
+            ContentKind::KiroUserText => Some(Self::KiroUserText),
+            ContentKind::OpenCodeUserText => Some(Self::OpenCodeUserText),
+            ContentKind::CodexMcpPayload => Some(Self::CodexMcpPayload),
+            ContentKind::ClaudeMcpPayload => Some(Self::ClaudeMcpPayload),
+            ContentKind::CodexEditDetail => Some(Self::CodexEditDetail),
+            ContentKind::ClaudeEditDetail => Some(Self::ClaudeEditDetail),
+            ContentKind::PiEditDetail => Some(Self::PiEditDetail),
+            ContentKind::OpenCodeEditDetail => Some(Self::OpenCodeEditDetail),
+            ContentKind::PiMcpDetail => Some(Self::PiMcpDetail),
+            ContentKind::CodexCommandDetail => Some(Self::CodexCommandDetail),
+            ContentKind::TelemetrySpanPayload
+            | ContentKind::EvalResultDetail
+            | ContentKind::TelemetryLogText => None,
+        }
+    }
+
+    pub(crate) const fn from_metadata(kind: MetadataGrantKind) -> Self {
+        match kind {
+            MetadataGrantKind::Usage => Self::Usage,
+            MetadataGrantKind::TraceSpan => Self::TraceSpan,
+            MetadataGrantKind::MetricPoint => Self::MetricPoint,
+            MetadataGrantKind::TraceSpanSummary => Self::TraceSpanSummary,
+        }
+    }
+
+    pub(crate) const fn grant_kind(self) -> &'static str {
+        match self {
+            Self::PiUserText => "pi.user_text",
+            Self::CodexUserText => "codex.user_text",
+            Self::ClaudeUserText => "claude.user_text",
+            Self::KiroUserText => "kiro.user_text",
+            Self::OpenCodeUserText => "opencode.user_text",
+            Self::CodexMcpPayload => "codex.mcp_payload",
+            Self::ClaudeMcpPayload => "claude.mcp_payload",
+            Self::CodexEditDetail => "codex.edit_detail",
+            Self::ClaudeEditDetail => "claude.edit_detail",
+            Self::PiEditDetail => "pi.edit_detail",
+            Self::OpenCodeEditDetail => "opencode.edit_detail",
+            Self::PiMcpDetail => "pi.mcp_payload",
+            Self::CodexCommandDetail => "codex.command_detail",
+            Self::Usage => "usage",
+            Self::TraceSpan => "trace_span",
+            Self::MetricPoint => "metric_point",
+            Self::TraceSpanSummary => "trace_span_summary",
+        }
+    }
+
+    pub(crate) const fn observation_kind_code(self) -> i64 {
+        match self {
+            Self::PiUserText
+            | Self::CodexUserText
+            | Self::ClaudeUserText
+            | Self::KiroUserText
+            | Self::OpenCodeUserText => crate::v2_kind::KIND_CODE_MESSAGE,
+            Self::CodexMcpPayload | Self::ClaudeMcpPayload => crate::v2_kind::KIND_CODE_MCP_CALL,
+            Self::CodexEditDetail | Self::ClaudeEditDetail => crate::v2_kind::KIND_CODE_FILE_EDIT,
+            Self::PiEditDetail | Self::OpenCodeEditDetail => crate::v2_kind::KIND_CODE_FILE_CHANGE,
+            Self::PiMcpDetail | Self::CodexCommandDetail => crate::v2_kind::KIND_CODE_TOOL,
+            Self::Usage => crate::v2_kind::KIND_CODE_USAGE,
+            Self::TraceSpan => crate::v2_kind::KIND_CODE_TRACE_SPAN,
+            Self::MetricPoint => crate::v2_kind::KIND_CODE_METRIC_POINT,
+            Self::TraceSpanSummary => crate::v2_kind::KIND_CODE_TRACE_SPAN_SUMMARY,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct HistoryCompactionGrant {
     pub(crate) source_id: String,
     pub(crate) session_id: Option<String>,
-    pub(crate) kind: String,
-    /// The stored observation kind that `kind` authorizes, resolved from the
-    /// content-grant contract by the caller. Callers derive it with
-    /// `ContentKind::observation_kind_name` and `v2_kind::kind_code_for_name`
-    /// so the mapping has one owner and this module carries no provider names.
-    pub(crate) observation_kind_code: i64,
+    pub(crate) target: ArchiveGrantTarget,
     pub(crate) source_fingerprint: [u8; 32],
     pub(crate) epoch: i64,
     pub(crate) nonce: [u8; 16],
@@ -633,7 +735,7 @@ fn verify_grant(
             "SELECT source_fingerprint, epoch, nonce, enabled
              FROM agenturm_content_grants
              WHERE source_id=?1 AND kind=?2",
-            params![grant.source_id, grant.kind],
+            params![grant.source_id, grant.target.grant_kind()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
@@ -768,15 +870,13 @@ impl SnapshotFence {
     }
 }
 
-/// Accepts only an observation kind code that the stable kind contract
-/// defines. The caller resolves the content grant kind to this code through
-/// the content-grant contract; a grant without an exact observation-kind
-/// mapping must not reach compaction.
+/// Resolves only the paired kind code from an internally typed archive target.
 fn observation_kind_for_grant(
     grant: &HistoryCompactionGrant,
 ) -> Result<i64, HistoryCompactionError> {
-    crate::v2_kind::kind_spec(grant.observation_kind_code)
-        .map(|_| grant.observation_kind_code)
+    let kind_code = grant.target.observation_kind_code();
+    crate::v2_kind::kind_spec(kind_code)
+        .map(|_| kind_code)
         .map_err(|_| {
             HistoryCompactionError::InvalidRequest(
                 "content grant kind has no exact observation-kind mapping",

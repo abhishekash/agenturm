@@ -121,6 +121,108 @@ impl ContentGrantScope {
     }
 }
 
+/// One of the metadata-only archive authorizations supported by compact V5.
+/// This is deliberately separate from `ContentKind`, whose public variants
+/// remain the source-compatible V1/private-content contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MetadataGrantKind {
+    Usage,
+    /// Trace-span metadata only; this does not authorize attached payload text.
+    TraceSpan,
+    MetricPoint,
+    TraceSpanSummary,
+}
+
+impl MetadataGrantKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Usage => "usage",
+            Self::TraceSpan => "trace_span",
+            Self::MetricPoint => "metric_point",
+            Self::TraceSpanSummary => "trace_span_summary",
+        }
+    }
+}
+
+/// Exact metadata grant binding for one configured source and fingerprint.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MetadataGrantScope {
+    source_id: ExtensionId,
+    kind: MetadataGrantKind,
+    source_fingerprint: [u8; 32],
+}
+
+impl MetadataGrantScope {
+    pub fn new(
+        source_id: ExtensionId,
+        kind: MetadataGrantKind,
+        source_fingerprint: [u8; 32],
+    ) -> Self {
+        Self {
+            source_id,
+            kind,
+            source_fingerprint,
+        }
+    }
+
+    pub fn source_id(&self) -> &ExtensionId {
+        &self.source_id
+    }
+
+    pub fn kind(&self) -> MetadataGrantKind {
+        self.kind
+    }
+
+    pub fn source_fingerprint(&self) -> [u8; 32] {
+        self.source_fingerprint
+    }
+}
+
+/// Compact-V5 authorization for one exact metadata grant scope.
+#[derive(Clone, Eq, PartialEq)]
+pub struct MetadataGrant {
+    scope: MetadataGrantScope,
+    epoch: i64,
+    nonce: [u8; 16],
+}
+
+impl MetadataGrant {
+    pub(crate) fn from_parts(scope: MetadataGrantScope, epoch: i64, nonce: [u8; 16]) -> Self {
+        Self {
+            scope,
+            epoch,
+            nonce,
+        }
+    }
+
+    pub fn scope(&self) -> &MetadataGrantScope {
+        &self.scope
+    }
+
+    pub fn epoch(&self) -> i64 {
+        self.epoch
+    }
+
+    pub fn binding_fingerprint(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"agenturm-content-approval/1");
+        hash.update(self.scope.source_fingerprint);
+        hash.update(self.epoch.to_be_bytes());
+        hash.update(self.nonce);
+        hash.finalize().into()
+    }
+}
+
+impl fmt::Debug for MetadataGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetadataGrant")
+            .field("scope", &self.scope)
+            .field("epoch", &self.epoch)
+            .field("nonce", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Authority for one exact approved source configuration. A private content
 /// caller must use a fresh source scope to validate this before use and again
 /// before disclosure, alongside its independent source evidence checks.
@@ -197,6 +299,31 @@ pub struct CodexOperationEvidence {
 }
 
 pub(super) fn create_schema(connection: &Connection, version: i64) -> Result<()> {
+    create_schema_with_archive_grants(connection, version, false)
+}
+
+/// Replaces the empty grant table created by the shared C09 installer with
+/// the fresh-only format-v5 contract. Existing rows are refused so this helper
+/// cannot silently migrate or relabel a v4 history.
+pub(super) fn create_fresh_v5_schema(connection: &Connection) -> Result<()> {
+    let rows: i64 =
+        connection.query_row("SELECT COUNT(*) FROM agenturm_content_grants", [], |row| {
+            row.get(0)
+        })?;
+    if rows != 0 {
+        return Err(StoreError::Invalid(
+            "format-v5 content grants require a fresh empty grant table",
+        ));
+    }
+    connection.execute_batch("DROP TABLE agenturm_content_grants;")?;
+    create_schema_with_archive_grants(connection, SCHEMA_VERSION, true)
+}
+
+fn create_schema_with_archive_grants(
+    connection: &Connection,
+    version: i64,
+    include_archive_grants: bool,
+) -> Result<()> {
     let rule = match version {
         9 => "kind = 'pi.user_text'",
         11 => {
@@ -231,6 +358,9 @@ pub(super) fn create_schema(connection: &Connection, version: i64) -> Result<()>
         }
         26 => {
             "kind IN ('pi.user_text', 'pi.edit_detail', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text')"
+        }
+        27..=SCHEMA_VERSION if include_archive_grants => {
+            "kind IN ('pi.user_text', 'pi.edit_detail', 'pi.mcp_payload', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text', 'usage', 'trace_span', 'metric_point', 'trace_span_summary')"
         }
         27..=SCHEMA_VERSION => {
             "kind IN ('pi.user_text', 'pi.edit_detail', 'pi.mcp_payload', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text')"
@@ -767,6 +897,116 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn public_content_kind_keeps_its_original_exhaustive_match_contract() {
+        fn old_exhaustive_match(kind: ContentKind) -> &'static str {
+            match kind {
+                ContentKind::PiUserText => "pi.user_text",
+                ContentKind::PiEditDetail => "pi.edit_detail",
+                ContentKind::PiMcpDetail => "pi.mcp_payload",
+                ContentKind::ClaudeMcpPayload => "claude.mcp_payload",
+                ContentKind::CodexUserText => "codex.user_text",
+                ContentKind::ClaudeUserText => "claude.user_text",
+                ContentKind::KiroUserText => "kiro.user_text",
+                ContentKind::OpenCodeUserText => "opencode.user_text",
+                ContentKind::CodexMcpPayload => "codex.mcp_payload",
+                ContentKind::CodexEditDetail => "codex.edit_detail",
+                ContentKind::ClaudeEditDetail => "claude.edit_detail",
+                ContentKind::OpenCodeEditDetail => "opencode.edit_detail",
+                ContentKind::CodexCommandDetail => "codex.command_detail",
+                ContentKind::TelemetrySpanPayload => "telemetry.span_payload",
+                ContentKind::EvalResultDetail => "eval.result_detail",
+                ContentKind::TelemetryLogText => "telemetry.log_text",
+            }
+        }
+
+        assert_eq!(
+            old_exhaustive_match(ContentKind::TelemetrySpanPayload),
+            "telemetry.span_payload"
+        );
+        assert_eq!(
+            old_exhaustive_match(ContentKind::TelemetryLogText),
+            "telemetry.log_text"
+        );
+    }
+
+    #[test]
+    fn metadata_grant_kinds_are_separate_and_exact() {
+        let mappings = [
+            (MetadataGrantKind::Usage, "usage"),
+            (MetadataGrantKind::TraceSpan, "trace_span"),
+            (MetadataGrantKind::MetricPoint, "metric_point"),
+            (MetadataGrantKind::TraceSpanSummary, "trace_span_summary"),
+        ];
+        for (kind, stored_name) in mappings {
+            assert_eq!(kind.as_str(), stored_name);
+        }
+        assert_eq!(
+            serde_json::to_value(ContentKind::TelemetrySpanPayload)
+                .expect("serialize attached payload content kind"),
+            serde_json::Value::String("telemetry.span_payload".to_owned()),
+            "metadata grants remain distinct from attached telemetry payload consent"
+        );
+    }
+
+    #[test]
+    fn fresh_v5_grant_schema_alone_accepts_the_four_metadata_kinds() {
+        let make_connection = || {
+            let connection = Connection::open_in_memory().unwrap();
+            connection.execute_batch("PRAGMA user_version=36;").unwrap();
+            connection
+        };
+        let insert_grant = |connection: &Connection, kind: &str| {
+            connection.execute(
+                "INSERT INTO agenturm_content_grants
+                 (source_id, kind, source_fingerprint, epoch, nonce, enabled)
+                 VALUES ('fixture.source', ?1, zeroblob(32), 1, zeroblob(16), 1)",
+                [kind],
+            )
+        };
+
+        let legacy = make_connection();
+        create_schema(&legacy, SCHEMA_VERSION).unwrap();
+        for (kind, stored_name) in [
+            (MetadataGrantKind::Usage, "usage"),
+            (MetadataGrantKind::TraceSpan, "trace_span"),
+            (MetadataGrantKind::MetricPoint, "metric_point"),
+            (MetadataGrantKind::TraceSpanSummary, "trace_span_summary"),
+        ] {
+            assert!(
+                insert_grant(&legacy, kind.as_str()).is_err(),
+                "legacy/v4 grant schema must not accept {stored_name}"
+            );
+        }
+        assert!(insert_grant(&legacy, "codex.user_text").is_ok());
+        assert!(create_fresh_v5_schema(&legacy).is_err());
+        assert!(
+            insert_grant(&legacy, "trace_span").is_err(),
+            "a populated v4 grant table must not be widened in place"
+        );
+
+        let fresh_v5 = make_connection();
+        create_schema(&fresh_v5, SCHEMA_VERSION).unwrap();
+        create_fresh_v5_schema(&fresh_v5).unwrap();
+        for (kind, stored_name) in [
+            (MetadataGrantKind::Usage, "usage"),
+            (MetadataGrantKind::TraceSpan, "trace_span"),
+            (MetadataGrantKind::MetricPoint, "metric_point"),
+            (MetadataGrantKind::TraceSpanSummary, "trace_span_summary"),
+        ] {
+            assert!(
+                insert_grant(&fresh_v5, kind.as_str()).is_ok(),
+                "fresh-v5 grant schema must accept {stored_name}"
+            );
+        }
+        for unsupported in ["credit_usage", "reported_cost", "span_token_usage"] {
+            assert!(
+                insert_grant(&fresh_v5, unsupported).is_err(),
+                "fresh-v5 must not grant {unsupported}"
+            );
+        }
+    }
 
     fn scratch(case: &str) -> PathBuf {
         use std::io::ErrorKind;

@@ -25,7 +25,7 @@
 
 #![allow(dead_code)]
 
-use crate::content_grant::ContentGrantScope;
+use crate::content_grant::{self, ContentGrantScope, MetadataGrant, MetadataGrantScope};
 use crate::evidence_blocks;
 use crate::evidence_blocks::{
     EvidenceArchiveReport, EvidenceBlockError, EvidenceOwner, EvidenceRecord, StoredEvidenceBlock,
@@ -192,6 +192,7 @@ const V4_COMPACT_CAPABILITIES: &[CompactCapability] = &[
 
 const FORMAT_V3: i64 = 3;
 const FORMAT_V4: i64 = 4;
+const FORMAT_V5: i64 = 5;
 
 const FORMAT_KEY: &str = "storage_format";
 const VERSION_KEY: &str = "storage_format_version";
@@ -303,6 +304,14 @@ impl CompactStore {
             .map_err(map_candidate_error)
     }
 
+    /// Creates a new schema-36 compact database with the exact fresh-only
+    /// format-v5 inventory. V5 adds only the four approved metadata grant kinds;
+    /// existing v4 files are never migrated or relabeled.
+    pub fn create_fresh_v5(path: impl AsRef<Path>) -> Result<Self> {
+        Self::create_new_disk_inner(path.as_ref(), None, None, FORMAT_V5)
+            .map_err(map_candidate_error)
+    }
+
     /// Opens an existing compact schema-36 database after read-only preflight
     /// and exact-shape validation. This is not a migration or format detector
     /// for legacy `Store::open`.
@@ -323,7 +332,7 @@ impl CompactStore {
     /// version.
     pub fn available_capabilities(&self) -> &'static [CompactCapability] {
         match self.format_contract_version {
-            FORMAT_V4 => V4_COMPACT_CAPABILITIES,
+            FORMAT_V5 | FORMAT_V4 => V4_COMPACT_CAPABILITIES,
             FORMAT_V3 => V3_COMPACT_CAPABILITIES,
             version if version == COMPACT_SCHEMA36_CONTRACT.format_contract_version => {
                 V2_COMPACT_CAPABILITIES
@@ -362,6 +371,34 @@ impl CompactStore {
         self.verify_write_admission().map_err(map_candidate_error)?;
         self.verify_private_telemetry_storage()?;
         v2_projections::revoke_bound_content(&self.connection, scope)
+    }
+
+    /// Creates or renews an exact metadata-only archive grant. This additive
+    /// API is available only on a fresh compact-V5 candidate; V4 and earlier
+    /// formats keep their exact original grant contract.
+    pub fn grant_evidence_metadata(&mut self, scope: &MetadataGrantScope) -> Result<MetadataGrant> {
+        self.require_metadata_grant_format()?;
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        self.verify_private_telemetry_storage()?;
+        v2_projections::grant_metadata(&self.connection, scope)
+    }
+
+    /// Revokes exactly the named compact-V5 metadata grant binding.
+    pub fn revoke_evidence_metadata(&mut self, scope: &MetadataGrantScope) -> Result<bool> {
+        self.require_metadata_grant_format()?;
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        self.verify_private_telemetry_storage()?;
+        v2_projections::revoke_bound_metadata(&self.connection, scope)
+    }
+
+    fn require_metadata_grant_format(&self) -> Result<()> {
+        if self.format_contract_version == FORMAT_V5 {
+            Ok(())
+        } else {
+            Err(StoreError::UnsupportedCompactCapability(
+                "metadata grants require compact format v5",
+            ))
+        }
     }
 
     /// Archives bounded evidence records after checking the exact current
@@ -1207,6 +1244,10 @@ impl CompactStore {
             connection
                 .execute_batch(evidence_locator::SCHEMA_FRAGMENT)
                 .map_err(|error| initialization_error("compact format-v4 locator schema", error))?;
+        }
+        if format_contract_version >= FORMAT_V5 {
+            content_grant::create_fresh_v5_schema(&connection)
+                .map_err(|error| initialization_error("compact format-v5 grant schema", error))?;
         }
         crate::initialize_history_identity(&connection)
             .map_err(|error| initialization_error("history identity", error))?;
@@ -2206,11 +2247,19 @@ fn expected_schema_object_inventory_for_format(
                     CandidateError::SchemaMismatch("cannot build compact schema reference")
                 })?;
         }
+        if format_contract_version >= FORMAT_V5 {
+            content_grant::create_fresh_v5_schema(&expected).map_err(|_| {
+                CandidateError::SchemaMismatch("cannot build compact schema reference")
+            })?;
+        }
     }
     schema_object_inventory(&expected)
 }
 
-fn validate_auxiliary_schema(connection: &Connection) -> std::result::Result<(), CandidateError> {
+fn validate_auxiliary_schema(
+    connection: &Connection,
+    format_contract_version: i64,
+) -> std::result::Result<(), CandidateError> {
     // Ask the authoritative C09 installer to construct a reference schema in
     // an isolated in-memory database, then compare the exact SQLite contracts.
     let expected = Connection::open_in_memory()
@@ -2225,6 +2274,10 @@ fn validate_auxiliary_schema(connection: &Connection) -> std::result::Result<(),
         .map_err(|_| CandidateError::SchemaMismatch("cannot build C09 schema reference"))?;
     v2_projections::install_projection_schema(&expected)
         .map_err(|_| CandidateError::SchemaMismatch("cannot build C09 schema reference"))?;
+    if format_contract_version >= FORMAT_V5 {
+        content_grant::create_fresh_v5_schema(&expected)
+            .map_err(|_| CandidateError::SchemaMismatch("cannot build C09 schema reference"))?;
+    }
 
     for table in AUXILIARY_TABLES {
         if schema_sql(connection, table)? != schema_sql(&expected, table)? {
@@ -2238,8 +2291,9 @@ fn validate_auxiliary_schema(connection: &Connection) -> std::result::Result<(),
 
 /// Validates the explicit schema-36 compact marker and one exact object
 /// inventory. Format v1 retains the C24 shape; v2 adds telemetry admission;
-/// v3 adds the D/E schema fragments; v4 adds only the D03 locator ledger. No
-/// version migrates or relabels a schema-35 source or C01's schema-36 wide clone.
+/// v3 adds the D/E schema fragments; v4 adds only the D03 locator ledger; v5
+/// widens only the fresh content-grant CHECK for approved metadata. No version
+/// migrates or relabels a schema-35 source or C01's schema-36 wide clone.
 fn validate_candidate_shape(connection: &Connection) -> std::result::Result<i64, CandidateError> {
     let user_version = connection
         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
@@ -2273,6 +2327,7 @@ fn validate_candidate_shape(connection: &Connection) -> std::result::Result<i64,
             COMPACT_SCHEMA36_CONTRACT.format_contract_version,
             FORMAT_V3,
             FORMAT_V4,
+            FORMAT_V5,
         ]
         .contains(&format_contract_version)
         || target_schema_version != Some(COMPACT_SCHEMA36_CONTRACT.target_schema_version)
@@ -2288,7 +2343,7 @@ fn validate_candidate_shape(connection: &Connection) -> std::result::Result<i64,
         .map_err(|_| CandidateError::SchemaMismatch("C05 compact schema is invalid"))?;
     v2_indexes::validate_indexes(connection)
         .map_err(|_| CandidateError::SchemaMismatch("C06 compact indexes are invalid"))?;
-    validate_auxiliary_schema(connection)?;
+    validate_auxiliary_schema(connection, format_contract_version)?;
     if format_contract_version >= FORMAT_V3 {
         replay_index::validate_schema(connection)
             .map_err(|_| CandidateError::SchemaMismatch("D06 replay schema is invalid"))?;
@@ -2316,3 +2371,7 @@ mod c10_tests;
 #[cfg(test)]
 #[path = "v2_c10_disk.rs"]
 mod c10_disk;
+
+#[cfg(test)]
+#[path = "v2_d08g_tests.rs"]
+mod d08g_tests;
