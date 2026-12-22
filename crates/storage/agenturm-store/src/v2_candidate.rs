@@ -305,8 +305,9 @@ impl CompactStore {
     }
 
     /// Creates a new schema-36 compact database with the exact fresh-only
-    /// format-v5 inventory. V5 adds only the four approved metadata grant kinds;
-    /// existing v4 files are never migrated or relabeled.
+    /// format-v5 inventory. V5 adds the four approved metadata grant kinds and
+    /// the ordered V5 active-locator index used by bounded exact reads; existing
+    /// v4 files are never migrated or relabeled.
     pub fn create_fresh_v5(path: impl AsRef<Path>) -> Result<Self> {
         Self::create_new_disk_inner(path.as_ref(), None, None, FORMAT_V5)
             .map_err(map_candidate_error)
@@ -862,6 +863,10 @@ impl CompactStore {
                 evidence_locator::validate_source_integrity_in(&transaction)
                     .map_err(|error| StoreError::CompactStore(error.to_string()))?;
             }
+            // Shared archived-envelope verification accepts the exact format-v4
+            // or exact combined format-v5 locator schema and decodes every
+            // archived frame against its locator, so V5 archive data is checked
+            // rather than rejected by the strict V4 locator validator.
             Self::validate_v4_archived_envelopes_in(&transaction)?;
         }
         transaction.commit()?;

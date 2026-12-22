@@ -305,6 +305,18 @@ pub(crate) fn validate_schema(
     Ok(())
 }
 
+/// Validates the exact V4 locator objects or the exact V5 combined locator
+/// contract. Shared admission, archive and integrity helpers use this dispatch
+/// so both established formats remain operational without weakening either
+/// strict schema validator.
+fn validate_schema_v4_or_v5(connection: &rusqlite::Connection) -> Result<(), EvidenceLocatorError> {
+    match validate_schema_v5(connection) {
+        Ok(()) => Ok(()),
+        Err(EvidenceLocatorError::SchemaMismatch) => validate_schema(connection),
+        Err(error) => Err(error),
+    }
+}
+
 /// Validates the exact V4 locator objects plus the V5 owner-time index. The
 /// V4 validator above intentionally remains strict and rejects this extension.
 pub(crate) fn validate_schema_v5(
@@ -397,7 +409,7 @@ fn insert_locator_record_in(
     transaction: &Transaction<'_>,
     locator: &ObservationLocator,
 ) -> Result<LocatorWriteOutcome, EvidenceLocatorError> {
-    validate_schema(transaction)?;
+    validate_schema_v4_or_v5(transaction)?;
     validate_locator(locator)?;
     validate_source_and_sequence(
         transaction,
@@ -536,7 +548,7 @@ fn set_locator_state_record_in(
     expected_event_digest: [u8; 32],
     new_state: LocatorState,
 ) -> Result<bool, EvidenceLocatorError> {
-    validate_schema(transaction)?;
+    validate_schema_v4_or_v5(transaction)?;
     validate_identity(source_key, event_id)?;
     if expected_history_sequence == 0 || i64::try_from(expected_history_sequence).is_err() {
         return Err(EvidenceLocatorError::InvalidInput("history sequence"));
@@ -632,7 +644,7 @@ pub(crate) fn lookup_locator_in(
         snapshot_sequence,
         requested_worker_id,
         requested_turn_id,
-        validate_schema,
+        validate_schema_v4_or_v5,
         None,
     )
 }
@@ -780,7 +792,7 @@ pub(crate) fn latest_locator_in(
     requested_worker_id: Option<&str>,
     requested_turn_id: Option<&str>,
 ) -> Result<Option<ObservationLocator>, EvidenceLocatorError> {
-    validate_schema(transaction)?;
+    validate_schema_v4_or_v5(transaction)?;
     validate_identity(source_key, event_id)?;
     validate_requested_scope(requested_session_id, requested_worker_id, requested_turn_id)?;
     let snapshot_sequence = i64::try_from(snapshot_sequence).map_err(|_| {
@@ -863,7 +875,7 @@ pub(crate) fn archived_locators_for_block_in(
     transaction: &Transaction<'_>,
     block_id: i64,
 ) -> Result<Vec<ObservationLocator>, EvidenceLocatorError> {
-    validate_schema(transaction)?;
+    validate_schema_v4_or_v5(transaction)?;
     if block_id <= 0 {
         return Err(EvidenceLocatorError::InvalidInput("block ID"));
     }
@@ -1879,7 +1891,7 @@ pub(crate) fn validate_archive_scope_in(
         expected_source_id,
         expected_session_id,
         expected_access_domain,
-        validate_schema,
+        validate_schema_v4_or_v5,
         None,
     )
 }
