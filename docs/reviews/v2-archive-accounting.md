@@ -168,18 +168,23 @@ in the same way and must report:
   approximately 5 ms from the scratch workspace (raw and allocated), and the
   temporary workspace path/removal state. SQLite inspection and `VACUUM INTO`
   connections redirect `PRAGMA temp_store_directory` to
-  `workspace/sqlite-temp` and record `sqlite_temp_directory` and
-  `sqlite_temp_store_redirected: true`. Peak temporary disk is
+  `workspace/sqlite-temp` and record `sqlite_temp_directory`;
+  `sqlite_temp_store_redirected` starts `false` and is set `true` only after
+  the main connection's temp-directory redirect succeeds, and complete
+  reclamation evidence requires `true`. Peak temporary disk is
   workspace-scoped: it samples all regular files under the scratch workspace,
   including redirected SQLite temp files, not unrelated host temp files. The
-  workspace is removed only after measurement and parity complete;
-- preserved evidence on interruption or preflight free-space failure: status
-  `INCOMPLETE`, `complete: false`, `partial_evidence_preserved: true`,
-  interruption `kind`/`phase`/`reason`, source layout unchanged, and the
-  partial workspace retained. Tested cases are disk-full preflight (free-space
-  override zero, before VACUUM), cancellation during VACUUM via a progress
-  handler (SQLite `interrupted`, no output database), and source change during
-  VACUUM detected by the before/after source hashes and inventory.
+  workspace is removed only when integrity, parity, and source checks pass;
+  a validation-failed `INCOMPLETE` record retains the workspace with
+  `workspace_preserved: true` and `partial_evidence_preserved: true`;
+- preserved evidence on interruption, validation failure, or preflight
+  free-space failure: status `INCOMPLETE`, `complete: false`,
+  `partial_evidence_preserved: true`, interruption `kind`/`phase`/`reason`,
+  source layout unchanged, and the partial workspace retained. Tested cases
+  are disk-full preflight (free-space override zero, before VACUUM),
+  cancellation during VACUUM via a progress handler (SQLite `interrupted`, no
+  output database), and source change during VACUUM detected by the
+  before/after source hashes and inventory.
 
 `recover_interrupted_reclamation(evidence, workroot, evidence_path=None)`
 validates preserved interrupted evidence without rewriting it: it requires
@@ -193,9 +198,15 @@ fresh `VACUUM INTO` from the original source layout. The recovery report
 `INCOMPLETE`, `workspace_sqlite_checks`, `workspace_validated`,
 `source_unchanged_since_interruption`, `restarted`, the fresh `reclamation`
 result, interruption/recovery peak and elapsed accounting, and `failure`.
-Recovery does not resume or reuse a partial `VACUUM INTO` output, leaves the
-interrupted evidence `INCOMPLETE`, and preserves the workspace. Tested cases
-recover after cancellation and reject a source changed since interruption.
+Recovery peak temporary disk spans the preserved workspace, recovery
+validation scratch, and fresh reclamation workspace; the report records
+separate raw/allocated recovery peaks, preserved-workspace byte fields, and a
+`recovery_scope` label. When workspace validation and source-change checks
+both fail, `failure.reason` preserves both reasons. Recovery does not resume
+or reuse a partial `VACUUM INTO` output, leaves the interrupted evidence
+`INCOMPLETE`, and preserves the workspace. Tested cases recover after
+cancellation, reject a source changed since interruption, and preserve both
+reasons when workspace validation and source change fail together.
 
 ### Supported lifecycle and comparison stages
 
@@ -245,10 +256,16 @@ different stage.
   whole-layout accounting results for every stage/arm. Common invariants
   (schema, status contradictions, disposable-copy target, writable source
   opens, source hashes/inventory unchanged, free-page flag) are checked on
-  incomplete records too. Any reclamation violation yields `FAIL` whenever
-  reclamation failures are non-empty; otherwise any incomplete entry yields
-  `INCOMPLETE`, then missing evidence yields `BLOCKED`, else `PASS`. An
-  incomplete entry cannot downgrade another entry's failure;
+  incomplete records too. Incomplete records that still carry completed
+  integrity, parity, or measurement evidence have those integrity/parity/
+  whole-layout arithmetic checks enforced rather than skipped; partial records
+  without that evidence remain `INCOMPLETE`. Complete records additionally
+  require `sqlite_temp_store_redirected: true` and
+  `workspace_preserved: false`. Any reclamation violation yields `FAIL`
+  whenever reclamation failures are non-empty; otherwise any incomplete entry
+  yields `INCOMPLETE`, then missing evidence yields `BLOCKED`, else `PASS`.
+  An incomplete entry
+  cannot downgrade another entry's failure;
 - `v2_d09_physical`: independent allocated-byte ceiling
   `archive_allocated_bytes * 100 <= baseline_allocated_bytes * 30`, with no
   float boundary rounding (exact ceiling boundary tested).
@@ -428,7 +445,8 @@ consumers do not parse prose or invent parallel fields:
   counts, interruption/free-space/elapsed/peak-temp fields, SQLite temp
   redirect fields, and workspace state. Interrupted evidence can be passed to
   `recover_interrupted_reclamation`, whose report records workspace validation,
-  source-change detection, restart status, and recovery peak/elapsed values.
+  source-change detection, restart status, recovery peak/elapsed values, the
+  recovery peak scope, and combined failure reasons.
 
 D12U/T can consume binding, inventory, attribution, reconciliation, and
 reclamation fields directly; D14 can consume the lifecycle producer identity,
@@ -457,21 +475,26 @@ implementation, the named tests are:
   `..._cancellation_mid_vacuum_preserves_source`,
   `..._vacuum_detects_source_change_during_run`,
   `..._recover_preserved_workspace_after_interruption`,
-  `..._recover_rejects_source_changed_since_interruption`) — 5 tests;
+  `..._recover_rejects_source_changed_since_interruption`,
+  `..._recover_preserves_workspace_and_source_change_failure_reasons`) — 6
+  tests;
 - gate: `test_v2_d09_gate_exact_thirty_percent_ceiling_boundary`,
   `..._gate_prefers_failure_over_incomplete_and_checks_incomplete_entries`,
   `..._gate_reads_evidence_from_stdin`,
   `..._gate_rejects_tampered_stored_artifact`,
-  `..._gate_requires_paired_fixture_metadata_and_whole_layout` — 5 tests.
+  `..._gate_rejects_validation_failures_in_incomplete_entries`,
+  `..._gate_requires_paired_fixture_metadata_and_whole_layout`,
+  `..._gate_requires_sqlite_temp_store_redirect_on_complete_entries` — 7
+  tests.
 
 Commands and observed results:
 
 ```sh
 python3 -B -m unittest discover -s scripts -p "test_v2_d09_*.py" -v
-# Ran 20 tests in 13.862s -- OK
+# Ran 23 tests in 12.621s -- OK
 
 python3 -B -m unittest discover -s scripts -p "test_v2_d08_*.py" -v
-# Ran 12 tests in 0.423s -- OK
+# Ran 12 tests in 0.323s -- OK
 
 git diff --check
 # clean (no output)
@@ -484,9 +507,11 @@ one byte over it, mutations that reject hand-vacuumed, cherry-picked,
 missing-lifecycle, missing paired fixture metadata, incomplete-reclamation,
 failure-plus-incomplete classification, tampered whole-layout totals,
 tampered stored artifacts, unattributed-index, modified-inventory, and
-bad-binding reports, detection of a source changed during vacuum, and
-preserved-workspace recovery with source-change rejection. No tests were
-weakened.
+bad-binding reports, detection of a source changed during vacuum,
+validation failures retained inside incomplete reclamation entries, missing
+SQLite temp-store redirect on complete entries, and preserved-workspace
+recovery with source-change rejection and combined failure reasons. No tests
+were weakened.
 
 ## Limitations and open risks
 
@@ -512,10 +537,12 @@ weakened.
   SQLite versions agree in the cross-check). D12U/T or D14 should reconcile
   the original procedure before comparing archive designs on reclaimed size.
 - **Timing, free-space, and peak-disk samples are host-dependent.** Peak
-  temporary disk is workspace-scoped (SQLite temp is redirected under the
-  scratch workspace) and sampled every ~5 ms, so it may miss a sub-interval
-  peak and does not measure unrelated host temporary usage; elapsed times
-  vary with host load. These fields are evidence, not pass thresholds.
+  temporary disk is workspace-scoped for reclamation and spans the preserved
+  workspace, validation scratch, and fresh reclamation workspace for recovery
+  (SQLite temp is redirected under the scratch workspace); it is sampled
+  every ~5 ms, so it may miss a sub-interval peak and does not measure
+  unrelated host temporary usage. Elapsed times vary with host load. These
+  fields are evidence, not pass thresholds.
 - **Recovery is an explicit validation-and-restart operation.** It reopens
   preserved workspace databases read-only, rejects source changes and reruns a
   fresh disposable-copy `VACUUM INTO`; it does not resume or reuse a partial

@@ -995,6 +995,7 @@ class ArchiveAccountingTests(unittest.TestCase):
         self.assertEqual(result["source_writable_opens"], 0)
         self.assertIsNone(result["vacuumed"])
         self.assertFalse(result["integrity"]["passed"])
+        self.assertFalse(result["sqlite_temp_store_redirected"])
         self.assertGreaterEqual(result["elapsed_ms"], 0.0)
         self.assertGreaterEqual(result["peak_temporary_disk_bytes"], 0)
         self.assertTrue(result["workspace_preserved"])
@@ -1034,6 +1035,7 @@ class ArchiveAccountingTests(unittest.TestCase):
         self.assertEqual(result["source_writable_opens"], 0)
         self.assertIsNone(result["vacuumed"])
         self.assertFalse(result["integrity"]["passed"])
+        self.assertTrue(result["sqlite_temp_store_redirected"])
         self.assertGreaterEqual(result["elapsed_ms"], 0.0)
         self.assertGreaterEqual(result["peak_temporary_disk_bytes"], 0)
         self.assertTrue(result["workspace_preserved"])
@@ -1086,6 +1088,11 @@ class ArchiveAccountingTests(unittest.TestCase):
         self.assertEqual(result["interruption"]["phase"], "measurement")
         self.assertTrue(result["integrity"]["passed"])
         self.assertTrue(result["a03_public_parity"]["passed"])
+        self.assertTrue(result["workspace_preserved"])
+        self.assertFalse(result["workspace_cleaned"])
+        self.assertTrue(result["partial_evidence_preserved"])
+        self.assertTrue(Path(result["workspace"]).exists())
+        self.assertTrue(result["sqlite_temp_store_redirected"])
         self.assertGreater(
             result["source_inventory_after"]["sidecar_raw_bytes"], 0
         )
@@ -1096,6 +1103,10 @@ class ArchiveAccountingTests(unittest.TestCase):
         persisted = json.loads(evidence_path.read_text())
         self.assertEqual(persisted["status"], "INCOMPLETE")
         self.assertFalse(persisted["source_hashes_unchanged"])
+        self.assertTrue(persisted["workspace_preserved"])
+        self.assertFalse(persisted["workspace_cleaned"])
+        self.assertTrue(persisted["partial_evidence_preserved"])
+        self.assertTrue(Path(persisted["workspace"]).exists())
         after = accounting.inventory_layout(layout)
         self.assertTrue(
             after["files"]
@@ -1148,9 +1159,32 @@ class ArchiveAccountingTests(unittest.TestCase):
         )
         self.assertTrue(recovery["reclamation"]["complete"])
         self.assertIsNone(recovery["failure"])
+        workspace_inventory = accounting.inventory_layout(workspace)
+        fresh_reclamation = recovery["reclamation"]
+        self.assertGreaterEqual(
+            recovery["recovery_peak_temporary_disk_raw_bytes"],
+            workspace_inventory["raw_bytes"]
+            + fresh_reclamation["peak_temporary_disk_raw_bytes"],
+        )
+        self.assertGreaterEqual(
+            recovery["recovery_peak_temporary_disk_allocated_bytes"],
+            workspace_inventory["allocated_bytes"]
+            + fresh_reclamation["peak_temporary_disk_allocated_bytes"],
+        )
         self.assertEqual(
             recovery["recovery_peak_temporary_disk_bytes"],
-            recovery["reclamation"]["peak_temporary_disk_bytes"],
+            max(
+                recovery["recovery_peak_temporary_disk_raw_bytes"],
+                recovery["recovery_peak_temporary_disk_allocated_bytes"],
+            ),
+        )
+        self.assertGreater(
+            recovery["recovery_peak_temporary_disk_bytes"],
+            fresh_reclamation["peak_temporary_disk_bytes"],
+        )
+        self.assertEqual(
+            recovery["recovery_scope"],
+            "preserved_workspace_validation_scratch_and_fresh_reclamation_workspace",
         )
         self.assertGreaterEqual(
             recovery["interruption_peak_temporary_disk_bytes"], 0
@@ -1210,6 +1244,53 @@ class ArchiveAccountingTests(unittest.TestCase):
         self.assertTrue(recovery["workspace_preserved_after_recovery"])
         self.assertTrue(workspace.exists())
 
+    def test_v2_d09_recover_preserves_workspace_and_source_change_failure_reasons(
+        self,
+    ):
+        layout = self._archive_layout("recover-both-failures")
+        interrupted_path = self.root / "recover-both-failures.json"
+        interrupted = accounting.vacuum_into_copy(
+            layout,
+            self.workroot,
+            evidence_path=interrupted_path,
+            interruption_plan={
+                "kind": "cancelled",
+                "phase": "during_vacuum",
+            },
+        )
+        workspace = Path(interrupted["workspace"])
+        (workspace / "input" / "history.sqlite").write_bytes(
+            b"corrupted-preserved-workspace-input"
+        )
+        (layout / "history.workspace.sqlite").write_bytes(
+            b"changed-after-interruption"
+        )
+        recovery = accounting.recover_interrupted_reclamation(
+            interrupted_path, self.workroot
+        )
+        self.assertEqual(recovery["status"], "INCOMPLETE")
+        self.assertFalse(recovery["recovered"])
+        self.assertFalse(recovery["workspace_validated"])
+        self.assertFalse(recovery["source_unchanged_since_interruption"])
+        self.assertFalse(recovery["restarted"])
+        self.assertIsNone(recovery["reclamation"])
+        self.assertIn(
+            "preserved workspace validation failed",
+            recovery["workspace_validation_failure"],
+        )
+        self.assertEqual(
+            recovery["source_change_failure"],
+            "source layout changed since the interrupted reclamation",
+        )
+        reason = recovery["failure"]["reason"]
+        self.assertIn("preserved workspace validation failed", reason)
+        self.assertIn(
+            "source layout changed since the interrupted reclamation",
+            reason,
+        )
+        self.assertTrue(recovery["workspace_preserved_after_recovery"])
+        self.assertTrue(workspace.exists())
+
     def test_v2_d09_gate_prefers_failure_over_incomplete_and_checks_incomplete_entries(self):
         report = self._green_report()
         root = self.root / "evidence"
@@ -1260,6 +1341,142 @@ class ArchiveAccountingTests(unittest.TestCase):
             )
         )
         self.assertEqual(gate["status"], "FAIL")
+
+    def test_v2_d09_gate_rejects_validation_failures_in_incomplete_entries(self):
+        report = self._green_report()
+        root = self.root / "evidence"
+
+        mutated = copy.deepcopy(report)
+        incomplete = mutated["stages"]["sealed"]["archive"]["reclamation"]
+        incomplete["status"] = "INCOMPLETE"
+        incomplete["complete"] = False
+        incomplete["interruption"] = {
+            "kind": "validation",
+            "phase": "measurement",
+        }
+        incomplete["workspace_preserved"] = True
+        incomplete["workspace_cleaned"] = False
+        incomplete["integrity"] = {
+            "input": "ok",
+            "vacuumed": "corrupt",
+            "passed": False,
+        }
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=root
+        )
+        reclamation = gate["checks"]["v2_d09_reclamation"]
+        self.assertEqual(reclamation["status"], "FAIL")
+        self.assertTrue(
+            any(
+                "sealed/archive integrity check did not pass" in failure
+                for failure in reclamation["failures"]
+            )
+        )
+
+        mutated = copy.deepcopy(report)
+        incomplete = mutated["stages"]["sealed"]["archive"]["reclamation"]
+        incomplete["status"] = "INCOMPLETE"
+        incomplete["complete"] = False
+        incomplete["interruption"] = {
+            "kind": "validation",
+            "phase": "measurement",
+        }
+        incomplete["workspace_preserved"] = True
+        incomplete["workspace_cleaned"] = False
+        incomplete["a03_public_parity"]["passed"] = False
+        incomplete["a03_public_parity"]["vacuumed_digest"] = "f" * 64
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=root
+        )
+        reclamation = gate["checks"]["v2_d09_reclamation"]
+        self.assertEqual(reclamation["status"], "FAIL")
+        self.assertTrue(
+            any(
+                "sealed/archive A03 public parity did not pass" in failure
+                for failure in reclamation["failures"]
+            )
+        )
+        self.assertTrue(
+            any(
+                "sealed/archive A03 public digests differ" in failure
+                for failure in reclamation["failures"]
+            )
+        )
+
+        mutated = copy.deepcopy(report)
+        incomplete = mutated["stages"]["sealed"]["archive"]["reclamation"]
+        incomplete["status"] = "INCOMPLETE"
+        incomplete["complete"] = False
+        incomplete["interruption"] = {
+            "kind": "validation",
+            "phase": "measurement",
+        }
+        incomplete["workspace_preserved"] = True
+        incomplete["workspace_cleaned"] = False
+        incomplete["reclaimed"]["whole_layout"]["reclaimed_raw_bytes"] += 1
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=root
+        )
+        reclamation = gate["checks"]["v2_d09_reclamation"]
+        self.assertEqual(reclamation["status"], "FAIL")
+        self.assertTrue(
+            any(
+                "sealed/archive whole-layout reclaimed raw disagrees" in failure
+                for failure in reclamation["failures"]
+            )
+        )
+
+        mutated = copy.deepcopy(report)
+        incomplete = mutated["stages"]["sealed"]["archive"]["reclamation"]
+        incomplete["status"] = "INCOMPLETE"
+        incomplete["complete"] = False
+        incomplete["interruption"] = {
+            "kind": "cancelled",
+            "phase": "before_copy",
+        }
+        incomplete["input"] = None
+        incomplete["vacuumed"] = None
+        incomplete["reclaimed"] = None
+        incomplete["integrity"] = {
+            "input": None,
+            "vacuumed": None,
+            "passed": False,
+        }
+        incomplete["a03_public_parity"] = {
+            "passed": False,
+            "input_digest": None,
+            "vacuumed_digest": None,
+        }
+        incomplete["sqlite_temp_store_redirected"] = False
+        incomplete["workspace_preserved"] = True
+        incomplete["workspace_cleaned"] = False
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=root
+        )
+        reclamation = gate["checks"]["v2_d09_reclamation"]
+        self.assertEqual(reclamation["status"], "INCOMPLETE")
+        self.assertEqual(reclamation.get("violations"), [])
+
+    def test_v2_d09_gate_requires_sqlite_temp_store_redirect_on_complete_entries(
+        self,
+    ):
+        report = self._green_report()
+        root = self.root / "evidence"
+        mutated = copy.deepcopy(report)
+        mutated["stages"]["sealed"]["archive"]["reclamation"][
+            "sqlite_temp_store_redirected"
+        ] = False
+        gate = accounting.evaluate_accounting_evidence(
+            mutated, artifact_root=root
+        )
+        reclamation = gate["checks"]["v2_d09_reclamation"]
+        self.assertEqual(reclamation["status"], "FAIL")
+        self.assertTrue(
+            any(
+                "SQLite temp store was not redirected" in failure
+                for failure in reclamation["failures"]
+            )
+        )
 
     def test_v2_d09_gate_requires_paired_fixture_metadata_and_whole_layout(self):
         report = self._green_report()

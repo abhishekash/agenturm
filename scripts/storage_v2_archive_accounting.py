@@ -1243,7 +1243,12 @@ def _facts_for_report(facts):
 
 class _TemporaryDiskMonitor:
     def __init__(self, root):
-        self.root = Path(root)
+        if isinstance(root, (str, Path)):
+            roots = [Path(root)]
+        else:
+            roots = [Path(item) for item in root]
+        self.roots = roots
+        self.root = roots[0]
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self.samples = []
@@ -1255,10 +1260,18 @@ class _TemporaryDiskMonitor:
     def _sample_once(self):
         raw_total = 0
         allocated_total = 0
-        if self.root.exists():
-            for current_root, _directories, file_names in os.walk(
-                self.root, followlinks=False
+        seen_directories = set()
+        for root in self.roots:
+            if not root.exists():
+                continue
+            for current_root, directories, file_names in os.walk(
+                root, followlinks=False
             ):
+                resolved_root = os.path.realpath(current_root)
+                if resolved_root in seen_directories:
+                    directories[:] = []
+                    continue
+                seen_directories.add(resolved_root)
                 current = Path(current_root)
                 for name in file_names:
                     try:
@@ -1391,7 +1404,7 @@ def vacuum_into_copy(
         "free_space_after_bytes": None,
         "required_free_space_bytes": required_free,
         "sqlite_temp_directory": str(sqlite_scratch),
-        "sqlite_temp_store_redirected": True,
+        "sqlite_temp_store_redirected": False,
         "peak_temporary_disk_bytes": 0,
         "peak_temporary_disk_raw_bytes": 0,
         "peak_temporary_disk_allocated_bytes": 0,
@@ -1524,6 +1537,7 @@ def vacuum_into_copy(
             previous_temp_directory = _set_sqlite_temp_directory(
                 connection, sqlite_scratch
             )
+            result["sqlite_temp_store_redirected"] = True
             if (
                 plan
                 and plan.get("kind") == "cancelled"
@@ -1712,26 +1726,23 @@ def vacuum_into_copy(
         result["source_inventory_unchanged"] = (
             source_before["files"] == result["source_inventory_after"]["files"]
         )
-        result["workspace_preserved"] = False
-        result["workspace_cleaned"] = True
-        result["partial_evidence_preserved"] = False
-        shutil.rmtree(workdir, ignore_errors=True)
-        try:
-            result["free_space_after_bytes"] = int(
-                shutil.disk_usage(str(workroot)).free
-            )
-        except OSError:
-            result["free_space_after_bytes"] = None
-        result["elapsed_ms"] = (time.monotonic() - started) * 1000.0
-        if (
+        validation_passed = (
             integrity_passed
             and parity_passed
             and result["source_hashes_unchanged"]
             and result["source_inventory_unchanged"]
-        ):
+        )
+        if validation_passed:
+            result["workspace_preserved"] = False
+            result["workspace_cleaned"] = True
+            result["partial_evidence_preserved"] = False
+            shutil.rmtree(workdir, ignore_errors=True)
             result["status"] = "COMPLETE"
             result["complete"] = True
         else:
+            result["workspace_preserved"] = True
+            result["workspace_cleaned"] = False
+            result["partial_evidence_preserved"] = True
             result["status"] = "INCOMPLETE"
             result["complete"] = False
             result["failure"] = {
@@ -1743,7 +1754,13 @@ def vacuum_into_copy(
                 "phase": "measurement",
                 "reason": result["failure"]["reason"],
             }
-            result["partial_evidence_preserved"] = True
+        try:
+            result["free_space_after_bytes"] = int(
+                shutil.disk_usage(str(workroot)).free
+            )
+        except OSError:
+            result["free_space_after_bytes"] = None
+        result["elapsed_ms"] = (time.monotonic() - started) * 1000.0
         _write_json(evidence_path, result)
         return result
     except Exception as error:
@@ -1838,62 +1855,89 @@ def recover_interrupted_reclamation(
         source_current
     )
 
+    preserved_workspace_raw = int(workspace_inventory.get("raw_bytes") or 0)
+    preserved_workspace_allocated = int(
+        workspace_inventory.get("allocated_bytes") or 0
+    )
+    recovery_monitor = _TemporaryDiskMonitor([workroot, workspace])
+    recovery_monitor.start()
     sqlite_checks = {}
+    workspace_validation_failure = None
+    source_change_failure = None
     validation_failure = None
-    try:
-        with tempfile.TemporaryDirectory(
-            prefix="recover-validate-", dir=str(workroot)
-        ) as validation_workroot:
-            for name in ("input", "vacuumed"):
-                candidate = workspace / name
-                if not candidate.is_dir():
-                    continue
-                candidate_inventory = inventory_layout(candidate)
-                if candidate_inventory.get("main") is None:
-                    continue
-                try:
-                    facts = inspect_database_readonly(
-                        candidate, Path(validation_workroot)
-                    )
-                except (AccountingError, OSError, ValueError, sqlite3.Error) as error:
-                    if name == "input":
-                        raise
-                    # A partial VACUUM INTO output may be unreadable after an
-                    # interruption; it is disposable and never reused.
-                    sqlite_checks[name] = {
-                        "integrity": "unavailable",
-                        "error": str(error),
-                    }
-                    continue
-                snapshot = facts.get("public_snapshot") or {}
-                sqlite_checks[name] = {
-                    "integrity": facts.get("integrity"),
-                    "page_count": facts.get("page_count"),
-                    "public_digest": snapshot.get("digest"),
-                }
-                if facts.get("integrity") != "ok" and name == "input":
-                    validation_failure = (
-                        "preserved workspace input database integrity is not ok"
-                    )
-    except (AccountingError, OSError, ValueError, sqlite3.Error) as error:
-        validation_failure = f"preserved workspace validation failed: {error}"
-
-    workspace_validated = validation_failure is None
-    if not source_unchanged:
-        validation_failure = (
-            "source layout changed since the interrupted reclamation"
-        )
-
+    workspace_validated = False
     restarted = False
     reclamation = None
-    elapsed_before_restart = (time.monotonic() - started) * 1000.0
-    if validation_failure is None:
-        reclamation = vacuum_into_copy(
-            source_layout,
-            workroot,
-            database=evidence.get("database"),
+    elapsed_before_restart = 0.0
+    try:
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix="recover-validate-", dir=str(workroot)
+            ) as validation_workroot:
+                for name in ("input", "vacuumed"):
+                    candidate = workspace / name
+                    if not candidate.is_dir():
+                        continue
+                    candidate_inventory = inventory_layout(candidate)
+                    if candidate_inventory.get("main") is None:
+                        continue
+                    try:
+                        facts = inspect_database_readonly(
+                            candidate, Path(validation_workroot)
+                        )
+                    except (
+                        AccountingError,
+                        OSError,
+                        ValueError,
+                        sqlite3.Error,
+                    ) as error:
+                        if name == "input":
+                            raise
+                        # A partial VACUUM INTO output may be unreadable after an
+                        # interruption; it is disposable and never reused.
+                        sqlite_checks[name] = {
+                            "integrity": "unavailable",
+                            "error": str(error),
+                        }
+                        continue
+                    snapshot = facts.get("public_snapshot") or {}
+                    sqlite_checks[name] = {
+                        "integrity": facts.get("integrity"),
+                        "page_count": facts.get("page_count"),
+                        "public_digest": snapshot.get("digest"),
+                    }
+                    if facts.get("integrity") != "ok" and name == "input":
+                        workspace_validation_failure = (
+                            "preserved workspace input database integrity is not ok"
+                        )
+        except (AccountingError, OSError, ValueError, sqlite3.Error) as error:
+            workspace_validation_failure = (
+                f"preserved workspace validation failed: {error}"
+            )
+
+        workspace_validated = workspace_validation_failure is None
+        if not source_unchanged:
+            source_change_failure = (
+                "source layout changed since the interrupted reclamation"
+            )
+        failure_reasons = [
+            reason
+            for reason in (workspace_validation_failure, source_change_failure)
+            if reason
+        ]
+        validation_failure = (
+            "; ".join(failure_reasons) if failure_reasons else None
         )
-        restarted = True
+        elapsed_before_restart = (time.monotonic() - started) * 1000.0
+        if validation_failure is None:
+            reclamation = vacuum_into_copy(
+                source_layout,
+                workroot,
+                database=evidence.get("database"),
+            )
+            restarted = True
+    finally:
+        recovery_metrics = recovery_monitor.stop()
     recovered = bool(
         validation_failure is None
         and restarted
@@ -1904,9 +1948,22 @@ def recover_interrupted_reclamation(
     interruption_peak = int(
         evidence.get("peak_temporary_disk_bytes") or 0
     )
-    recovery_peak = int(
-        (reclamation or {}).get("peak_temporary_disk_bytes") or 0
+    recovery_fresh = reclamation or {}
+    fresh_raw_peak = int(
+        recovery_fresh.get("peak_temporary_disk_raw_bytes") or 0
     )
+    fresh_allocated_peak = int(
+        recovery_fresh.get("peak_temporary_disk_allocated_bytes") or 0
+    )
+    recovery_peak_raw = max(
+        int(recovery_metrics["peak_raw_bytes"]),
+        preserved_workspace_raw + fresh_raw_peak,
+    )
+    recovery_peak_allocated = max(
+        int(recovery_metrics["peak_allocated_bytes"]),
+        preserved_workspace_allocated + fresh_allocated_peak,
+    )
+    recovery_peak = max(recovery_peak_raw, recovery_peak_allocated)
     result = {
         "schema": RECOVERY_SCHEMA,
         "status": "RECOVERED" if recovered else "INCOMPLETE",
@@ -1920,13 +1977,25 @@ def recover_interrupted_reclamation(
         "workspace_inventory": workspace_inventory,
         "workspace_sqlite_checks": sqlite_checks,
         "workspace_validated": workspace_validated,
+        "workspace_validation_failure": workspace_validation_failure,
         "workspace_preserved_after_recovery": workspace.exists(),
         "source_layout": str(source_layout),
         "source_unchanged_since_interruption": source_unchanged,
+        "source_change_failure": source_change_failure,
         "restarted": restarted,
         "reclamation": reclamation,
+        "preserved_workspace_raw_bytes": preserved_workspace_raw,
+        "preserved_workspace_allocated_bytes": preserved_workspace_allocated,
         "interruption_peak_temporary_disk_bytes": interruption_peak,
         "recovery_peak_temporary_disk_bytes": recovery_peak,
+        "recovery_peak_temporary_disk_raw_bytes": recovery_peak_raw,
+        "recovery_peak_temporary_disk_allocated_bytes": (
+            recovery_peak_allocated
+        ),
+        "recovery_temporary_disk_samples": recovery_metrics["samples"],
+        "recovery_scope": (
+            "preserved_workspace_validation_scratch_and_fresh_reclamation_workspace"
+        ),
         "peak_temporary_disk_bytes": max(interruption_peak, recovery_peak),
         "recovery_elapsed_ms": elapsed_before_restart
         + float((reclamation or {}).get("elapsed_ms") or 0.0),
@@ -3149,55 +3218,76 @@ def evaluate_accounting_evidence(report, *, artifact_root=None):
                 reclamation_failures.append(
                     f"{stage}/{arm} treats free pages as disk savings"
                 )
-            if incomplete_entry:
-                continue
-
             integrity = reclamation.get("integrity") or {}
-            if integrity.get("passed") is not True:
-                reclamation_failures.append(
-                    f"{stage}/{arm} integrity check did not pass"
-                )
-            if integrity.get("input") != "ok" or integrity.get("vacuumed") != "ok":
-                reclamation_failures.append(
-                    f"{stage}/{arm} integrity values are not ok"
-                )
             parity = reclamation.get("a03_public_parity") or {}
-            if parity.get("passed") is not True:
-                reclamation_failures.append(
-                    f"{stage}/{arm} A03 public parity did not pass"
-                )
-            for key in (
-                "input_digest",
-                "vacuumed_digest",
-                "input_row_counts",
-                "vacuumed_row_counts",
-            ):
-                if key not in parity:
-                    reclamation_failures.append(
-                        f"{stage}/{arm} A03 public parity missing {key}"
-                    )
-            if (
-                "input_digest" in parity
-                and parity.get("input_digest") != parity.get("vacuumed_digest")
-            ):
-                reclamation_failures.append(
-                    f"{stage}/{arm} A03 public digests differ"
-                )
-            if (
-                "input_row_counts" in parity
-                and parity.get("input_row_counts")
-                != parity.get("vacuumed_row_counts")
-            ):
-                reclamation_failures.append(
-                    f"{stage}/{arm} A03 row counts differ"
-                )
             input_summary = reclamation.get("input") or {}
             vacuumed = reclamation.get("vacuumed") or {}
             reclaimed = reclamation.get("reclaimed") or {}
-            if not input_summary or not vacuumed or not reclaimed:
-                reclamation_failures.append(
-                    f"{stage}/{arm} reclamation measurements are incomplete"
+            integrity_evidenced = (
+                not incomplete_entry
+                or integrity.get("input") is not None
+                or integrity.get("vacuumed") is not None
+                or integrity.get("passed") is True
+            )
+            parity_evidenced = (
+                not incomplete_entry
+                or parity.get("passed") is True
+                or any(
+                    parity.get(key) is not None
+                    for key in (
+                        "input_digest",
+                        "vacuumed_digest",
+                        "input_row_counts",
+                        "vacuumed_row_counts",
+                        "input_schema_digest",
+                        "vacuumed_schema_digest",
+                    )
                 )
+            )
+            if integrity_evidenced:
+                if integrity.get("passed") is not True:
+                    reclamation_failures.append(
+                        f"{stage}/{arm} integrity check did not pass"
+                    )
+                if integrity.get("input") != "ok" or integrity.get("vacuumed") != "ok":
+                    reclamation_failures.append(
+                        f"{stage}/{arm} integrity values are not ok"
+                    )
+            if parity_evidenced:
+                if parity.get("passed") is not True:
+                    reclamation_failures.append(
+                        f"{stage}/{arm} A03 public parity did not pass"
+                    )
+                for key in (
+                    "input_digest",
+                    "vacuumed_digest",
+                    "input_row_counts",
+                    "vacuumed_row_counts",
+                ):
+                    if key not in parity:
+                        reclamation_failures.append(
+                            f"{stage}/{arm} A03 public parity missing {key}"
+                        )
+                if (
+                    "input_digest" in parity
+                    and parity.get("input_digest") != parity.get("vacuumed_digest")
+                ):
+                    reclamation_failures.append(
+                        f"{stage}/{arm} A03 public digests differ"
+                    )
+                if (
+                    "input_row_counts" in parity
+                    and parity.get("input_row_counts")
+                    != parity.get("vacuumed_row_counts")
+                ):
+                    reclamation_failures.append(
+                        f"{stage}/{arm} A03 row counts differ"
+                    )
+            if not (input_summary and vacuumed and reclaimed):
+                if not incomplete_entry or vacuumed or reclaimed:
+                    reclamation_failures.append(
+                        f"{stage}/{arm} reclamation measurements are incomplete"
+                    )
             else:
                 if vacuumed.get("freelist_pages") != 0:
                     reclamation_failures.append(
@@ -3372,24 +3462,29 @@ def evaluate_accounting_evidence(report, *, artifact_root=None):
                     reclamation_failures.append(
                         f"{stage}/{arm} reclamation journal_mode disagrees with binding"
                     )
-            for key in (
-                "elapsed_ms",
-                "peak_temporary_disk_bytes",
-                "free_space_before_bytes",
-                "free_space_after_bytes",
-            ):
-                if key not in reclamation:
+            if not incomplete_entry:
+                if reclamation.get("sqlite_temp_store_redirected") is not True:
                     reclamation_failures.append(
-                        f"{stage}/{arm} reclamation missing {key}"
+                        f"{stage}/{arm} SQLite temp store was not redirected"
                     )
-            if not isinstance(reclamation.get("temporary_disk_samples"), list) or not reclamation.get("temporary_disk_samples"):
-                reclamation_failures.append(
-                    f"{stage}/{arm} temporary disk samples are missing"
-                )
-            if reclamation.get("workspace_preserved") is not False:
-                reclamation_failures.append(
-                    f"{stage}/{arm} completed workspace was not cleaned"
-                )
+                for key in (
+                    "elapsed_ms",
+                    "peak_temporary_disk_bytes",
+                    "free_space_before_bytes",
+                    "free_space_after_bytes",
+                ):
+                    if key not in reclamation:
+                        reclamation_failures.append(
+                            f"{stage}/{arm} reclamation missing {key}"
+                        )
+                if not isinstance(reclamation.get("temporary_disk_samples"), list) or not reclamation.get("temporary_disk_samples"):
+                    reclamation_failures.append(
+                        f"{stage}/{arm} temporary disk samples are missing"
+                    )
+                if reclamation.get("workspace_preserved") is not False:
+                    reclamation_failures.append(
+                        f"{stage}/{arm} completed workspace was not cleaned"
+                    )
     if reclamation_failures:
         reclamation_status = "FAIL"
     elif reclamation_incomplete:
