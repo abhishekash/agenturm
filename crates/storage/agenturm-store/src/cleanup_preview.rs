@@ -1600,7 +1600,11 @@ static SNAPSHOT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 impl PrivateSnapshotDir {
     fn create() -> Option<Self> {
-        let base = std::env::temp_dir();
+        // SQLite's read-only snapshot open uses SQLITE_OPEN_NOFOLLOW, which
+        // resolves every path component with lstat and rejects symlinks.
+        // Canonicalize the temporary base so platform symlinks such as
+        // macOS /var -> /private/var do not invalidate the snapshot path.
+        let base = fs::canonicalize(std::env::temp_dir()).ok()?;
         for _ in 0..64 {
             let sequence = SNAPSHOT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let stamp = SystemTime::now()
