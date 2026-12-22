@@ -2,8 +2,9 @@
 
 use agenturm_kernel::ExtensionId;
 use agenturm_store::{
-    AutomaticRetentionPolicy, AutomaticRetentionStatus, ContentGrantScope, ContentKind,
-    RetentionOutcome, Store, StoreError,
+    AutomaticRetentionPolicy, AutomaticRetentionStatus, BoundedRetentionError,
+    BoundedRetentionOutcome, ContentGrantScope, ContentKind, RetentionOutcome, Store, StoreError,
+    advance_bounded_retention_maintenance,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -105,12 +106,24 @@ pub enum AdminFailure {
     IntegrityFailed,
 }
 
+#[allow(dead_code)]
 pub(crate) fn dispatch(
     store: &mut Store,
     allowed: &BTreeSet<ExtensionId>,
     role: Role,
     request: AdminRequest,
     backup_directory: Option<&Path>,
+) -> Result<AdminReply, AdminFailure> {
+    dispatch_with_history(store, allowed, role, request, backup_directory, None)
+}
+
+pub(crate) fn dispatch_with_history(
+    store: &mut Store,
+    allowed: &BTreeSet<ExtensionId>,
+    role: Role,
+    request: AdminRequest,
+    backup_directory: Option<&Path>,
+    history_path: Option<&Path>,
 ) -> Result<AdminReply, AdminFailure> {
     let permitted = match &request {
         AdminRequest::CheckGrant { binding } => {
@@ -173,9 +186,24 @@ pub(crate) fn dispatch(
                 status: store.automatic_retention_status().map_err(failure)?,
             })
         }
-        AdminRequest::ApplyRetentionPolicy {} => Ok(AdminReply::RetentionApplied {
-            outcome: store.apply_current_automatic_retention().map_err(failure)?,
-        }),
+        AdminRequest::ApplyRetentionPolicy {} => {
+            let history_path = history_path.ok_or(AdminFailure::Unavailable)?;
+            let outcome = match advance_bounded_retention_maintenance(store, history_path) {
+                Ok(BoundedRetentionOutcome::Advanced(step)) => {
+                    step.cutoff_unix_ns.map(|cutoff_unix_ns| RetentionOutcome {
+                        cutoff_unix_ns,
+                        removed_observations: step.removed_observations,
+                        minimum_snapshot_id: step.minimum_snapshot_id,
+                    })
+                }
+                Ok(BoundedRetentionOutcome::Idle | BoundedRetentionOutcome::Protected) => None,
+                Err(BoundedRetentionError::Store(error)) => return Err(failure(error)),
+                Err(BoundedRetentionError::ProtectionUnresolved(_)) => {
+                    return Err(AdminFailure::Unavailable);
+                }
+            };
+            Ok(AdminReply::RetentionApplied { outcome })
+        }
         AdminRequest::Backup {} => {
             let directory = backup_directory.ok_or(AdminFailure::Unavailable)?;
             let receipt = backup(store, directory)?;
@@ -240,7 +268,7 @@ pub(crate) fn valid_backup_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agenturm_kernel::ObservationQuery;
+    use agenturm_kernel::{ObservationQuery, ObservationStore};
     use agenturm_store::{
         CommitOutcome, ObservationBatch, ObservationIdentity, ObservationKind, StoredObservation,
         StoredScope,
@@ -274,7 +302,8 @@ mod tests {
     #[test]
     fn automatic_retention_reads_are_separate_from_maintenance_authority() {
         let fixture = Fixture::new();
-        let mut store = Store::open_collector(fixture.0.join("history.sqlite")).unwrap();
+        let history = fixture.0.join("history.sqlite");
+        let mut store = Store::open_collector(&history).unwrap();
         let allowed = BTreeSet::from([ExtensionId::parse("harness.pi").unwrap()]);
         let policy = AutomaticRetentionPolicy {
             max_age_ns: Some(1_000),
@@ -328,12 +357,13 @@ mod tests {
             Err(AdminFailure::Unauthorized)
         ));
         assert!(matches!(
-            dispatch(
+            dispatch_with_history(
                 &mut store,
                 &allowed,
                 Role::Maintenance,
                 AdminRequest::ApplyRetentionPolicy {},
-                None
+                None,
+                Some(&history)
             ),
             Ok(AdminReply::RetentionApplied { outcome: Some(_) })
         ));
@@ -349,6 +379,54 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
+            dispatch_with_history(
+                &mut store,
+                &allowed,
+                Role::Maintenance,
+                AdminRequest::ApplyRetentionPolicy {},
+                None,
+                Some(&history)
+            ),
+            Ok(AdminReply::RetentionApplied { outcome: None })
+        ));
+    }
+
+    #[test]
+    fn bounded_retention_admin_applies_one_batch_and_respects_protection() {
+        let fixture = Fixture::new();
+        let history = fixture.0.join("history.sqlite");
+        let mut store = Store::open_collector(&history).unwrap();
+        let allowed = BTreeSet::from([ExtensionId::parse("harness.pi").unwrap()]);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let old = now - 60 * 86_400_000_000_000;
+        for chunk in 0..13 {
+            let start = chunk * 100;
+            let count = (1201 - start).min(100);
+            let rows: Vec<agenturm_kernel::Observation> = (0..count)
+                .map(|offset| agenturm_kernel::Observation {
+                    harness_id: ExtensionId::parse("harness.pi").unwrap(),
+                    event_id: format!("event-{}", start + offset),
+                    revision: 0,
+                    identity: agenturm_kernel::ObservationIdentity::session("bounded-session"),
+                    observed_at_unix_ns: old + offset as u64,
+                    kind: agenturm_kernel::ObservationKind::SessionStarted,
+                })
+                .collect();
+            let expected = store.source_cursor("harness.pi").unwrap();
+            let next = format!("cursor-{}", chunk + 1);
+            store
+                .commit("harness.pi", expected.as_deref(), &next, &rows)
+                .unwrap();
+        }
+        store
+            .set_automatic_retention(AutomaticRetentionPolicy {
+                max_age_ns: Some(30 * 86_400_000_000_000),
+            })
+            .unwrap();
+        assert!(matches!(
             dispatch(
                 &mut store,
                 &allowed,
@@ -356,8 +434,55 @@ mod tests {
                 AdminRequest::ApplyRetentionPolicy {},
                 None
             ),
+            Err(AdminFailure::Unavailable)
+        ));
+        let first = dispatch_with_history(
+            &mut store,
+            &allowed,
+            Role::Maintenance,
+            AdminRequest::ApplyRetentionPolicy {},
+            None,
+            Some(&history),
+        );
+        assert!(matches!(
+            first,
+            Ok(AdminReply::RetentionApplied { outcome: Some(_) })
+        ));
+        let status = store.retention_maintenance_status().unwrap().unwrap();
+        assert_eq!(
+            status.state,
+            agenturm_store::RetentionMaintenanceState::Active
+        );
+        assert_eq!(status.batches_committed, 1);
+        assert_eq!(status.removed_observations, 500);
+        assert_eq!(store.observations().unwrap().len(), 701);
+
+        let ledger = agenturm_store::WorkspaceLedger::open(&history).unwrap();
+        ledger
+            .create_task(None, "Save evidence", "Keep old records")
+            .unwrap();
+        drop(ledger);
+        let protected = dispatch_with_history(
+            &mut store,
+            &allowed,
+            Role::Maintenance,
+            AdminRequest::ApplyRetentionPolicy {},
+            None,
+            Some(&history),
+        );
+        assert!(matches!(
+            protected,
             Ok(AdminReply::RetentionApplied { outcome: None })
         ));
+        assert_eq!(store.observations().unwrap().len(), 701);
+        assert_eq!(
+            store
+                .retention_maintenance_status()
+                .unwrap()
+                .unwrap()
+                .batches_committed,
+            1
+        );
     }
 
     #[test]

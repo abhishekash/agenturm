@@ -705,9 +705,10 @@ mod unix {
                 Err(error) => return Err(error),
             }
         }
+        let native_history_path = data.path.join(NATIVE_DB);
         let mut native_store = if is_native {
             data.verify()?;
-            let mut store = Store::open_collector(data.path.join(NATIVE_DB))
+            let mut store = Store::open_collector(&native_history_path)
                 .map_err(|_| denied("native history is unavailable"))?;
             if data.database_identity.is_none() {
                 let database = fs::symlink_metadata(data.path.join(NATIVE_DB))?;
@@ -812,6 +813,7 @@ mod unix {
                             role,
                             request,
                             backup.map(|root| root.path.as_path()),
+                            Some(native_history_path.as_path()),
                             private.as_ref(),
                             &config.native_telemetry_bindings,
                         );

@@ -4,12 +4,13 @@ use super::{
     CollectionReport, ConfiguredCollector, WatchReport, trace_receiver::CollectorExport,
     trace_receiver::CollectorReceiver,
 };
-use agenturm_kernel::{ExtensionId, ObservationQuery};
+use agenturm_kernel::ExtensionId;
 use agenturm_runtime::{ProcessConfig, ProcessSource};
-use agenturm_store::request_index_page::{RequestCursor, RequestQuery};
-use agenturm_store::{RetentionMaintenanceState, RetentionMaintenanceStep, Store, WorkspaceLedger};
-use std::fs;
-use std::path::{Path, PathBuf};
+pub(super) use agenturm_store::BoundedRetentionOutcome as BoundedMaintenanceOutcome;
+use agenturm_store::{
+    Store, advance_bounded_retention_maintenance as advance_store_bounded_retention_maintenance,
+};
+use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -22,24 +23,8 @@ const LOOP_WAIT_CAP: Duration = Duration::from_millis(25);
 const WALL_RESUME_THRESHOLD: Duration = Duration::from_secs(1);
 const RECOVERY_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const RECOVERY_RETRY_MAX: Duration = Duration::from_secs(30);
-const PENDING_PROTECTION_PAGE_LIMIT: usize = 128;
-const PENDING_PROTECTION_MAX_PAGES: usize = 8;
-const MAX_EVIDENCE_PINS: i64 = 4096;
 
 pub(super) const BOUNDED_MAINTENANCE_OPT_IN_ENV: &str = "AGENTURM_BOUNDED_RETENTION_MAINTENANCE";
-
-#[derive(Debug)]
-pub(super) enum BoundedMaintenanceOutcome {
-    Idle,
-    Protected,
-    Advanced(RetentionMaintenanceStep),
-}
-
-enum ProtectionGate {
-    Clear,
-    Protected,
-    Unresolved(String),
-}
 
 pub(super) fn advance_collector_bounded_maintenance(
     store: &mut Store,
@@ -60,291 +45,7 @@ pub(super) fn advance_bounded_retention_maintenance(
     store: &mut Store,
     database: &Path,
 ) -> Result<BoundedMaintenanceOutcome, String> {
-    let automatic = store
-        .automatic_retention_status()
-        .map_err(|error| format!("Automatic retention status could not be read: {error}"))?;
-    let active_job = store
-        .retention_maintenance_status()
-        .map_err(|error| format!("Retention maintenance status could not be read: {error}"))?
-        .is_some_and(|status| status.state == RetentionMaintenanceState::Active);
-    if automatic
-        .policy
-        .and_then(|policy| policy.max_age_ns)
-        .is_none()
-        && !active_job
-    {
-        return Ok(BoundedMaintenanceOutcome::Idle);
-    }
-    match protection_gate(store, database) {
-        ProtectionGate::Protected => return Ok(BoundedMaintenanceOutcome::Protected),
-        ProtectionGate::Unresolved(reason) => {
-            return Err(format!(
-                "Bounded retention maintenance stopped: protection state is unresolved: {reason}"
-            ));
-        }
-        ProtectionGate::Clear => {}
-    }
-    let step = store
-        .advance_current_retention_maintenance()
-        .map_err(|error| format!("Bounded retention maintenance step failed: {error}"))?;
-    if step.processed_batch {
-        Ok(BoundedMaintenanceOutcome::Advanced(step))
-    } else {
-        Ok(BoundedMaintenanceOutcome::Idle)
-    }
-}
-
-fn protection_gate(store: &Store, database: &Path) -> ProtectionGate {
-    match saved_task_protection(database) {
-        ProtectionGate::Clear => {}
-        other => return other,
-    }
-    match pending_request_protection(store) {
-        ProtectionGate::Clear => {}
-        other => return other,
-    }
-    pinned_evidence_protection(store, database)
-}
-
-fn saved_task_protection(database: &Path) -> ProtectionGate {
-    let ledger = match WorkspaceLedger::open(database) {
-        Ok(ledger) => ledger,
-        Err(error) => {
-            return ProtectionGate::Unresolved(format!(
-                "saved-task ledger could not be opened: {error}"
-            ));
-        }
-    };
-    match ledger.list_tasks_including_archived(1, None, true) {
-        Ok(page) if page.items.is_empty() => ProtectionGate::Clear,
-        Ok(_) => ProtectionGate::Protected,
-        Err(error) => {
-            ProtectionGate::Unresolved(format!("saved-task ledger could not be verified: {error}"))
-        }
-    }
-}
-
-fn pending_request_protection(store: &Store) -> ProtectionGate {
-    let snapshot = match store.query_observations(&ObservationQuery::latest(1)) {
-        Ok(page) => page.snapshot_id,
-        Err(error) => {
-            return ProtectionGate::Unresolved(format!(
-                "pending-request snapshot is unavailable: {error}"
-            ));
-        }
-    };
-    let mut after = None::<RequestCursor>;
-    for _ in 0..PENDING_PROTECTION_MAX_PAGES {
-        let request = RequestQuery {
-            source_id: None,
-            session_id: None,
-            snapshot_id: Some(snapshot),
-            after: after.clone(),
-            limit: PENDING_PROTECTION_PAGE_LIMIT,
-        };
-        let page = match store.query_pending_requests(&request, None) {
-            Ok(Some(page)) => page,
-            Ok(None) => {
-                return ProtectionGate::Unresolved(
-                    "pending-request index is not ready for this snapshot".into(),
-                );
-            }
-            Err(error) => {
-                return ProtectionGate::Unresolved(format!(
-                    "pending-request protection could not be read: {error}"
-                ));
-            }
-        };
-        if page.snapshot_id != snapshot {
-            return ProtectionGate::Unresolved(
-                "pending-request snapshot changed during verification".into(),
-            );
-        }
-        if !page.pending.is_empty() {
-            return ProtectionGate::Protected;
-        }
-        if page.partial {
-            return ProtectionGate::Unresolved("pending-request protection is partial".into());
-        }
-        match page.next {
-            Some(next) => {
-                if after.as_ref() == Some(&next) {
-                    return ProtectionGate::Unresolved(
-                        "pending-request pagination did not advance".into(),
-                    );
-                }
-                after = Some(next);
-            }
-            None => return ProtectionGate::Clear,
-        }
-    }
-    ProtectionGate::Unresolved("pending-request protection exceeded its page budget".into())
-}
-
-fn pinned_evidence_protection(store: &Store, database: &Path) -> ProtectionGate {
-    let canonical = match fs::canonicalize(database) {
-        Ok(path) => path,
-        Err(error) => {
-            return ProtectionGate::Unresolved(format!(
-                "history path could not be resolved for pinned-evidence verification: {error}"
-            ));
-        }
-    };
-    let mut sidecar = canonical.into_os_string();
-    sidecar.push(".workspace.sqlite");
-    let sidecar = PathBuf::from(sidecar);
-    let metadata = match fs::symlink_metadata(&sidecar) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return ProtectionGate::Clear;
-        }
-        Err(error) => {
-            return ProtectionGate::Unresolved(format!(
-                "pinned-evidence sidecar metadata is unavailable: {error}"
-            ));
-        }
-    };
-    if !metadata.file_type().is_file() {
-        return ProtectionGate::Unresolved("pinned-evidence sidecar is not a regular file".into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
-            return ProtectionGate::Unresolved(
-                "pinned-evidence sidecar does not have a private file mode".into(),
-            );
-        }
-    }
-    let connection = match rusqlite::Connection::open_with_flags(
-        &sidecar,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    ) {
-        Ok(connection) => connection,
-        Err(error) => {
-            return ProtectionGate::Unresolved(format!(
-                "pinned-evidence sidecar could not be opened: {error}"
-            ));
-        }
-    };
-    let _ = connection.busy_timeout(Duration::from_millis(500));
-    let tables = match protection_table_names(&connection) {
-        Ok(tables) => tables,
-        Err(error) => {
-            return ProtectionGate::Unresolved(format!(
-                "pinned-evidence sidecar could not be read: {error}"
-            ));
-        }
-    };
-    if tables.is_empty() {
-        return ProtectionGate::Clear;
-    }
-    let mut expected_tables = vec![
-        "agenturm_e07_evidence_pins".to_owned(),
-        "agenturm_e07_protection_meta".to_owned(),
-    ];
-    expected_tables.sort();
-    let index_count: Result<i64, rusqlite::Error> = connection.query_row(
-        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = ?1",
-        ["agenturm_e07_evidence_pins_by_scope"],
-        |row| row.get(0),
-    );
-    let tables_recognized = tables == expected_tables && matches!(index_count, Ok(1));
-    if !tables_recognized {
-        return ProtectionGate::Unresolved(
-            "evidence protection tables are missing or unrecognized".into(),
-        );
-    }
-    let expected_identity = match store.history_identity() {
-        Ok(identity) => identity,
-        Err(error) => {
-            return ProtectionGate::Unresolved(format!(
-                "history identity is unavailable for pinned-evidence verification: {error}"
-            ));
-        }
-    };
-    let meta: Result<Option<(String, i64)>, rusqlite::Error> = connection
-        .query_row(
-            "SELECT history_identity, schema_version
-             FROM agenturm_e07_protection_meta WHERE singleton = 1",
-            [],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-        )
-        .map(Some)
-        .or_else(|error| match error {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        });
-    let (history_identity, schema_version) = match meta {
-        Ok(Some(meta)) => meta,
-        Ok(None) => {
-            return ProtectionGate::Unresolved("evidence protection metadata is missing".into());
-        }
-        Err(error) => {
-            return ProtectionGate::Unresolved(format!(
-                "evidence protection metadata could not be read: {error}"
-            ));
-        }
-    };
-    if schema_version != 1
-        || !valid_history_identity(&history_identity)
-        || history_identity != expected_identity
-    {
-        return ProtectionGate::Unresolved(
-            "evidence protection metadata does not match this archive".into(),
-        );
-    }
-    let foreign_pins: Result<i64, rusqlite::Error> = connection.query_row(
-        "SELECT COUNT(*) FROM agenturm_e07_evidence_pins WHERE history_identity <> ?1",
-        [&history_identity],
-        |row| row.get(0),
-    );
-    match foreign_pins {
-        Ok(0) => {}
-        Ok(_) => {
-            return ProtectionGate::Unresolved(
-                "evidence protection ledger contains foreign pins".into(),
-            );
-        }
-        Err(error) => {
-            return ProtectionGate::Unresolved(format!(
-                "evidence protection ledger could not be verified: {error}"
-            ));
-        }
-    }
-    let pins: Result<i64, rusqlite::Error> = connection.query_row(
-        "SELECT COUNT(*) FROM agenturm_e07_evidence_pins WHERE history_identity = ?1",
-        [&history_identity],
-        |row| row.get(0),
-    );
-    match pins {
-        Ok(0) => ProtectionGate::Clear,
-        Ok(count) if count <= MAX_EVIDENCE_PINS => ProtectionGate::Protected,
-        Ok(_) => ProtectionGate::Unresolved("evidence protection pin limit exceeded".into()),
-        Err(error) => ProtectionGate::Unresolved(format!(
-            "evidence protection pins could not be verified: {error}"
-        )),
-    }
-}
-
-fn protection_table_names(
-    connection: &rusqlite::Connection,
-) -> Result<Vec<String>, rusqlite::Error> {
-    let mut statement = connection.prepare(
-        "SELECT name FROM sqlite_schema
-         WHERE type = 'table' AND name LIKE 'agenturm_e07_%'
-         ORDER BY name",
-    )?;
-    statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()
-}
-
-fn valid_history_identity(identity: &str) -> bool {
-    identity.len() == 32
-        && identity
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    advance_store_bounded_retention_maintenance(store, database).map_err(|error| error.to_string())
 }
 
 /// Time source for collector lifecycle decisions. Monotonic time schedules
@@ -786,7 +487,10 @@ mod tests {
     use crate::local_collector_watch::{CollectorWatch, FakeWatchHandle, WatchConfig};
     use crate::{ConfiguredCollector, ValidatedCollectionConfig, load_collection_config};
     use agenturm_kernel::{Observation, ObservationIdentity, ObservationKind, ObservationStore};
-    use agenturm_store::{AutomaticRetentionPolicy, Store, WorkspaceAnchor};
+    use agenturm_store::{
+        AutomaticRetentionPolicy, RetentionMaintenanceState, Store, WorkspaceAnchor,
+        WorkspaceLedger,
+    };
     use serde_json::json;
     use sha2::{Digest, Sha256};
     use std::fs;
@@ -1793,6 +1497,49 @@ while True:
     }
 
     #[test]
+    fn v2_b05_collector_tick_skips_under_pending_index_backfill_pressure() {
+        let _env = B05EnvGuard::set(true);
+        let scratch = Scratch::new("b05-index-pressure");
+        let db = scratch.path().join("history.sqlite");
+        let now = b05_now_ns();
+        b05_prepare_policy_store(&db, 1201, "index-pressure-session", now);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut collector = b05_open_collector(&db, scratch.path(), &stop);
+        collector.catalog_maintenance = Some(|_| Ok(false));
+
+        let pressured = collector.refresh();
+        assert!(!pressured.has_failures(), "{}", pressured.summary);
+        assert_eq!(observation_count(&collector), 1201);
+        assert!(
+            collector
+                .store
+                .retention_maintenance_status()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            collector
+                .store
+                .automatic_retention_status()
+                .unwrap()
+                .cutoff_unix_ns,
+            0
+        );
+
+        collector.catalog_maintenance = Some(|_| Ok(true));
+        let resumed = collector.refresh();
+        assert!(!resumed.has_failures(), "{}", resumed.summary);
+        assert_eq!(observation_count(&collector), 701);
+        let status = collector
+            .store
+            .retention_maintenance_status()
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, RetentionMaintenanceState::Active);
+        assert_eq!(status.removed_observations, 500);
+    }
+
+    #[test]
     fn v2_b05_collector_tick_preserves_saved_task_protection() {
         let _env = B05EnvGuard::set(true);
         let scratch = Scratch::new("b05-saved");
@@ -1882,26 +1629,26 @@ while True:
                     "DELETE FROM agenturm_task_links;
                      DELETE FROM agenturm_saved_tasks;
                      CREATE TABLE agenturm_e07_protection_meta (
-                         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                         history_identity TEXT NOT NULL,
-                         schema_version INTEGER NOT NULL
-                     );
-                     CREATE TABLE agenturm_e07_evidence_pins (
-                         pin_id INTEGER PRIMARY KEY,
-                         history_identity TEXT NOT NULL,
-                         source_id TEXT NOT NULL,
-                         session_id TEXT NOT NULL,
-                         worker_key TEXT NOT NULL,
-                         turn_key TEXT NOT NULL,
-                         event_id TEXT NOT NULL,
-                         revision INTEGER NOT NULL,
-                         history_sequence INTEGER NOT NULL,
-                         event_digest BLOB NOT NULL,
-                         created_at_unix_ns INTEGER NOT NULL,
-                         UNIQUE(history_identity, source_id, session_id, worker_key, turn_key, event_id, revision)
-                     );
-                     CREATE INDEX agenturm_e07_evidence_pins_by_scope
-                         ON agenturm_e07_evidence_pins(history_identity, source_id, session_id, worker_key, turn_key);",
+                        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                        history_identity TEXT NOT NULL CHECK (typeof(history_identity) = 'text' AND length(history_identity) = 32),
+                        schema_version INTEGER NOT NULL CHECK (schema_version = 1)
+                    );
+                    CREATE TABLE agenturm_e07_evidence_pins (
+                        pin_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        history_identity TEXT NOT NULL CHECK (typeof(history_identity) = 'text' AND length(history_identity) = 32),
+                        source_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        worker_key TEXT NOT NULL,
+                        turn_key TEXT NOT NULL,
+                        event_id TEXT NOT NULL,
+                        revision INTEGER NOT NULL CHECK (revision >= 0 AND revision <= 4294967295),
+                        history_sequence INTEGER NOT NULL CHECK (history_sequence > 0),
+                        event_digest BLOB NOT NULL CHECK (typeof(event_digest) = 'blob' AND length(event_digest) = 32),
+                        created_at_unix_ns INTEGER NOT NULL CHECK (created_at_unix_ns > 0),
+                        UNIQUE(history_identity, source_id, session_id, worker_key, turn_key, event_id, revision)
+                    );
+                    CREATE INDEX agenturm_e07_evidence_pins_by_scope
+                        ON agenturm_e07_evidence_pins(history_identity, source_id, session_id, worker_key, turn_key);",
                 )
                 .unwrap();
             connection
@@ -1979,6 +1726,87 @@ while True:
                 .unwrap()
                 .cutoff_unix_ns,
             0
+        );
+    }
+
+    #[test]
+    fn v2_b05_collector_tick_fails_closed_on_weak_e07_schema_and_null_identity() {
+        let _env = B05EnvGuard::set(true);
+        let scratch = Scratch::new("b05-weak-e07");
+        let db = scratch.path().join("history.sqlite");
+        let now = b05_now_ns();
+        let history_identity = b05_prepare_policy_store(&db, 12, "weak-e07-session", now);
+        let mut sidecar_path = db.as_os_str().to_os_string();
+        sidecar_path.push(".workspace.sqlite");
+        let sidecar = PathBuf::from(sidecar_path);
+        {
+            let connection = rusqlite::Connection::open(&sidecar).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE agenturm_e07_protection_meta (
+                         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                         history_identity TEXT,
+                         schema_version INTEGER
+                     );
+                     CREATE TABLE agenturm_e07_evidence_pins (
+                         pin_id INTEGER PRIMARY KEY,
+                         history_identity TEXT,
+                         source_id TEXT,
+                         session_id TEXT,
+                         worker_key TEXT,
+                         turn_key TEXT,
+                         event_id TEXT,
+                         revision INTEGER,
+                         history_sequence INTEGER,
+                         event_digest BLOB,
+                         created_at_unix_ns INTEGER
+                     );
+                     CREATE INDEX agenturm_e07_evidence_pins_by_scope
+                         ON agenturm_e07_evidence_pins(history_identity, source_id, session_id, worker_key, turn_key);",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO agenturm_e07_protection_meta (singleton, history_identity, schema_version)
+                     VALUES (1, ?1, 1)",
+                    [&history_identity],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO agenturm_e07_evidence_pins
+                     (pin_id, history_identity, source_id, session_id, worker_key, turn_key,
+                      event_id, revision, history_sequence, event_digest, created_at_unix_ns)
+                     VALUES (1, NULL, 'harness.fixture', 'weak-e07-session', '', '',
+                             'weak-e07-session-event-0', 0, 1, ?1, 1)",
+                    [vec![0u8; 32]],
+                )
+                .unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut collector = b05_open_collector(&db, scratch.path(), &stop);
+        let report = collector.refresh();
+        assert!(report.has_failures());
+        assert!(
+            report
+                .global_failures
+                .iter()
+                .any(|failure| failure.contains("protection state is unresolved")),
+            "{}",
+            report.summary
+        );
+        assert_eq!(observation_count(&collector), 12);
+        assert!(
+            collector
+                .store
+                .retention_maintenance_status()
+                .unwrap()
+                .is_none()
         );
     }
 

@@ -29,6 +29,7 @@ pub(crate) mod archive_lab;
 mod archive_lab_ranges;
 mod automatic_retention;
 mod backup;
+mod bounded_retention;
 pub mod cleanup_preview;
 mod content_grant;
 mod eval_detail;
@@ -93,6 +94,9 @@ pub use automatic_retention::{
     AutomaticRetentionPolicy, AutomaticRetentionStatus, DEFAULT_RETENTION_AGE_NS,
 };
 pub use backup::BackupError;
+pub use bounded_retention::{
+    BoundedRetentionError, BoundedRetentionOutcome, advance_bounded_retention_maintenance,
+};
 pub use content_grant::{
     CodexOperationEvidence, CodexOperationSelection, ContentGrant, ContentGrantScope, ContentKind,
     MAX_PROMPT_REFERENCES, MetadataGrant, MetadataGrantKind, MetadataGrantScope, UserTextEvidence,
