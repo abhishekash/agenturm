@@ -422,6 +422,12 @@ impl HostRollup {
             self.tombstone_index_complete = false;
         }
     }
+
+    fn has_expired_contribution(&self, source_id: &str, event_id: &str) -> bool {
+        let key = record_key(source_id, event_id);
+        self.expired_keys.contains_key(&key)
+            || (!self.expired_index_complete && self.coverage.details_expired > 0)
+    }
 }
 
 fn validate_record(record: &HostSampleRecord) -> Result<(), &'static str> {
@@ -478,6 +484,21 @@ pub(crate) fn apply_host_rollup_in(
         store_host_state(tx, &rollup, update.history_sequence)?;
     }
     Ok(())
+}
+
+/// Whether this target bucket may already have folded an earlier revision of
+/// the event. Admission uses this before extending a moved correction into a
+/// new bucket so folded totals are not counted a second time.
+pub(crate) fn host_rollup_target_expired_in(
+    tx: &Transaction<'_>,
+    source_id: &str,
+    bucket: &TimeBucket,
+    event_id: &str,
+) -> Result<bool, RollupError> {
+    let Some((_, state)) = load_latest_host_state(tx, source_id, bucket, None)? else {
+        return Ok(false);
+    };
+    Ok(state.has_expired_contribution(source_id, event_id))
 }
 
 /// Read only the requested source and bounded buckets at a pinned snapshot.
@@ -867,21 +888,6 @@ pub(crate) fn store_host_locator_in(
         "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![key, value],
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-pub(crate) fn delete_host_locator_in(
-    tx: &Transaction<'_>,
-    source_id: &str,
-    event_id: &str,
-) -> Result<(), RollupError> {
-    validate_locator_identity(source_id, event_id)?;
-    let key = host_locator_key(source_id, event_id);
-    tx.execute(
-        "DELETE FROM agenturm_store_meta WHERE key = ?1",
-        params![key],
     )
     .map_err(|error| error.to_string())?;
     Ok(())

@@ -569,12 +569,40 @@ fn apply_usage_rollup_record_in(
         usage_scopes_for_observation(source_id, observation, attributed_source.as_deref())?;
     let previous =
         usage_rollup::load_usage_locator_in(transaction, source_id, &observation.event_id)?;
-    let targets = resolve_usage_rollup_targets(
-        previous.as_ref(),
-        scopes,
-        &current_bucket,
-        observation.observed_at_unix_ns,
-    )?;
+    if previous
+        .as_ref()
+        .is_some_and(|previous| record.revision < previous.revision)
+    {
+        return Ok(());
+    }
+    let mut expired_target = false;
+    if let Some(previous) = &previous {
+        for (scope, bucket) in &previous.targets {
+            if usage_rollup::usage_rollup_target_expired_in(
+                transaction,
+                scope,
+                bucket,
+                source_id,
+                &observation.event_id,
+            )? {
+                expired_target = true;
+                break;
+            }
+        }
+    }
+    let targets = if expired_target {
+        previous
+            .as_ref()
+            .map(|previous| previous.targets.iter().cloned().collect())
+            .unwrap_or_default()
+    } else {
+        resolve_usage_rollup_targets(
+            previous.as_ref(),
+            scopes,
+            &current_bucket,
+            observation.observed_at_unix_ns,
+        )?
+    };
     for (scope, bucket) in &targets {
         usage_rollup::apply_usage_rollup_in(
             transaction,
@@ -727,11 +755,38 @@ fn apply_host_rollup_observation_in(
     };
     let previous =
         host_rollup::load_host_locator_in(transaction, source_id, &observation.event_id)?;
-    let targets = resolve_host_rollup_targets(
-        previous.as_ref(),
-        &current_bucket,
-        observation.observed_at_unix_ns,
-    )?;
+    if previous
+        .as_ref()
+        .is_some_and(|previous| record.revision < previous.revision)
+    {
+        return Ok(());
+    }
+    let mut expired_target = false;
+    if let Some(previous) = &previous {
+        for bucket in &previous.targets {
+            if host_rollup::host_rollup_target_expired_in(
+                transaction,
+                source_id,
+                bucket,
+                &observation.event_id,
+            )? {
+                expired_target = true;
+                break;
+            }
+        }
+    }
+    let targets = if expired_target {
+        previous
+            .as_ref()
+            .map(|previous| previous.targets.iter().cloned().collect())
+            .unwrap_or_default()
+    } else {
+        resolve_host_rollup_targets(
+            previous.as_ref(),
+            &current_bucket,
+            observation.observed_at_unix_ns,
+        )?
+    };
     for bucket in &targets {
         host_rollup::apply_host_rollup_in(
             transaction,
@@ -1050,18 +1105,10 @@ fn run_compact_retention_phase(
                      WHERE source_key = ?1 AND event_id = ?2 AND revision = ?3",
                     params![source_key, event_id, revision],
                 )?;
-                let remains: bool = transaction.query_row(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM agenturm_observations
-                         WHERE source_key = ?1 AND event_id = ?2
-                     )",
-                    params![source_key, event_id],
-                    |row| row.get(0),
-                )?;
-                if !remains {
-                    usage_rollup::delete_usage_locator_in(transaction, source_id, event_id)?;
-                    host_rollup::delete_host_locator_in(transaction, source_id, event_id)?;
-                }
+                // Retain rollup locators after observation pruning: folded
+                // bucket contributions still need their target identity so a
+                // later moved correction cannot be inserted into a second
+                // bucket and double count.
                 next_cursor = Some(ObservationsCursor {
                     source_key: *source_key,
                     event_id: event_id.clone(),

@@ -609,6 +609,12 @@ impl UsageRollup {
             self.tombstone_index_complete = false;
         }
     }
+
+    fn has_expired_contribution(&self, source_id: &str, event_id: &str) -> bool {
+        let key = record_key(source_id, event_id);
+        self.expired_keys.contains_key(&key)
+            || (!self.expired_index_complete && self.coverage.details_expired > 0)
+    }
 }
 
 fn clear_derived_reasons(coverage: &mut RollupCoverage) {
@@ -765,6 +771,22 @@ pub(crate) fn apply_usage_rollup_in(
         store_usage_state(tx, &rollup, update.history_sequence)?;
     }
     Ok(())
+}
+
+/// Whether this target bucket may already have folded an earlier revision of
+/// the event. Admission uses this before extending a moved correction into a
+/// new bucket so folded totals are not counted a second time.
+pub(crate) fn usage_rollup_target_expired_in(
+    tx: &Transaction<'_>,
+    scope: &UsageScope,
+    bucket: &TimeBucket,
+    source_id: &str,
+    event_id: &str,
+) -> Result<bool, RollupError> {
+    let Some((_, state)) = load_latest_usage_state(tx, scope, bucket, None)? else {
+        return Ok(false);
+    };
+    Ok(state.has_expired_contribution(source_id, event_id))
 }
 
 /// Read only the requested source/scope and bucket set at a pinned snapshot.
@@ -1175,21 +1197,6 @@ pub(crate) fn store_usage_locator_in(
         "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![key, value],
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-pub(crate) fn delete_usage_locator_in(
-    tx: &Transaction<'_>,
-    source_id: &str,
-    event_id: &str,
-) -> Result<(), RollupError> {
-    validate_locator_identity(source_id, event_id)?;
-    let key = usage_locator_key(source_id, event_id);
-    tx.execute(
-        "DELETE FROM agenturm_store_meta WHERE key = ?1",
-        params![key],
     )
     .map_err(|error| error.to_string())?;
     Ok(())

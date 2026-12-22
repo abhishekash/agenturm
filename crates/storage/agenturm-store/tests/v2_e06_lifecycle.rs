@@ -912,6 +912,274 @@ fn v2_e06_expiry_retains_folded_totals_once_and_marks_late_corrections_unverifia
 }
 
 #[test]
+fn v2_e06_moved_expired_usage_correction_marks_old_bucket_unverifiable_without_new_bucket_contribution()
+ {
+    let (mut store, scratch) = open_store("moved-expired-usage");
+    let calendar = RollupCalendar::utc();
+    let first_at = 1_901_232_000_000_000_000u64 + 10;
+    let first_bucket = calendar.daily_bucket(first_at).unwrap();
+    let second_at = first_at + DAY_NS;
+    let second_bucket = calendar.daily_bucket(second_at).unwrap();
+    assert_ne!(first_bucket, second_bucket);
+
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation(
+            "moved-expiring-usage",
+            0,
+            first_at,
+            "session-a",
+            Some(9),
+        )],
+    );
+    store.prune_observations_before(first_at + 10).unwrap();
+    let connection = raw(&scratch);
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            &format!(
+                "SELECT COUNT(*) FROM agenturm_store_meta WHERE key = '{}'",
+                usage_locator_key(HARNESS, "moved-expiring-usage")
+            )
+        ),
+        1
+    );
+
+    let query = usage_query(
+        UsageScope::new(HARNESS, Some("session-a".into())).unwrap(),
+        vec![first_bucket, second_bucket],
+    );
+    let before = store
+        .query_usage_rollups(&query, &allowed(&[HARNESS]), None)
+        .unwrap();
+    assert_eq!(
+        before.buckets[0].totals.as_ref().unwrap().native.sums[0],
+        Some(9)
+    );
+    assert_eq!(
+        before.buckets[1].availability,
+        UsageBucketAvailability::Unavailable
+    );
+
+    // A correction moving to the next day must not invent a second
+    // contribution while the original folded contribution remains in bucket 1.
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation(
+            "moved-expiring-usage",
+            1,
+            second_at,
+            "session-a",
+            Some(12),
+        )],
+    );
+    let page = store
+        .query_usage_rollups(&query, &allowed(&[HARNESS]), None)
+        .unwrap();
+    let old_totals = page.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(old_totals.native.sums[0], Some(9));
+    assert_eq!(
+        page.buckets[0].availability,
+        UsageBucketAvailability::Partial
+    );
+    assert!(
+        old_totals
+            .coverage
+            .partial_reasons
+            .contains(&CoverageReason::UnverifiableCorrection)
+    );
+    assert_eq!(
+        page.buckets[1].availability,
+        UsageBucketAvailability::Unavailable
+    );
+    assert!(page.buckets[1].totals.is_none());
+}
+
+#[test]
+fn v2_e06_moved_expired_host_correction_marks_old_bucket_unverifiable_without_new_bucket_contribution()
+ {
+    let (mut store, scratch) = open_store("moved-expired-host");
+    let calendar = RollupCalendar::utc();
+    let first_at = 1_901_232_000_000_000_000u64 + 10 * HOUR_NS;
+    let first_bucket = calendar.hourly_bucket(first_at).unwrap();
+    let second_at = first_at + HOUR_NS;
+    let second_bucket = calendar.hourly_bucket(second_at).unwrap();
+    assert_ne!(first_bucket, second_bucket);
+
+    admit(
+        &mut store,
+        HOST,
+        vec![host_observation("moved-expiring-host", 0, first_at + 1, 20)],
+    );
+    store.prune_observations_before(first_at + 2).unwrap();
+    let connection = raw(&scratch);
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            &format!(
+                "SELECT COUNT(*) FROM agenturm_store_meta WHERE key = '{}'",
+                host_locator_key(HOST, "moved-expiring-host")
+            )
+        ),
+        1
+    );
+
+    let query = host_query(vec![first_bucket, second_bucket]);
+    let before = store
+        .query_host_rollups(&query, &allowed(&[HOST]), None)
+        .unwrap();
+    assert_eq!(before.buckets[0].totals.as_ref().unwrap().sample_count, 1);
+    assert_eq!(
+        before.buckets[1].availability,
+        HostBucketAvailability::Unavailable
+    );
+
+    admit(
+        &mut store,
+        HOST,
+        vec![host_observation(
+            "moved-expiring-host",
+            1,
+            second_at + 1,
+            40,
+        )],
+    );
+    let page = store
+        .query_host_rollups(&query, &allowed(&[HOST]), None)
+        .unwrap();
+    let old_totals = page.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(old_totals.sample_count, 1);
+    assert_eq!(
+        old_totals
+            .metrics
+            .iter()
+            .find(|metric| metric.metric == HostMetric::Load1mMilli)
+            .unwrap()
+            .sum
+            .as_deref(),
+        Some("20")
+    );
+    assert_eq!(
+        page.buckets[0].availability,
+        HostBucketAvailability::Partial
+    );
+    assert!(
+        old_totals
+            .coverage
+            .partial_reasons
+            .contains(&CoverageReason::UnverifiableCorrection)
+    );
+    assert_eq!(
+        page.buckets[1].availability,
+        HostBucketAvailability::Unavailable
+    );
+    assert!(page.buckets[1].totals.is_none());
+}
+
+#[test]
+fn v2_e06_unseen_older_usage_revision_outside_target_buckets_does_not_extend_rollup() {
+    let (mut store, _scratch) = open_store("stale-usage");
+    let calendar = RollupCalendar::utc();
+    let first_at = 1_901_232_000_000_000_000u64 + 10;
+    let first_bucket = calendar.daily_bucket(first_at).unwrap();
+    let second_at = first_at + DAY_NS;
+    let second_bucket = calendar.daily_bucket(second_at).unwrap();
+    assert_ne!(first_bucket, second_bucket);
+
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation(
+            "stale-usage",
+            1,
+            first_at,
+            "session-a",
+            Some(7),
+        )],
+    );
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation(
+            "stale-usage",
+            0,
+            second_at,
+            "session-a",
+            Some(5),
+        )],
+    );
+    let query = usage_query(
+        UsageScope::new(HARNESS, Some("session-a".into())).unwrap(),
+        vec![first_bucket, second_bucket],
+    );
+    let page = store
+        .query_usage_rollups(&query, &allowed(&[HARNESS]), None)
+        .unwrap();
+    assert_eq!(
+        page.buckets[0].totals.as_ref().unwrap().native.sums[0],
+        Some(7)
+    );
+    assert_eq!(
+        page.buckets[0].availability,
+        UsageBucketAvailability::Available
+    );
+    assert_eq!(
+        page.buckets[1].availability,
+        UsageBucketAvailability::Unavailable
+    );
+    assert!(page.buckets[1].totals.is_none());
+}
+
+#[test]
+fn v2_e06_unseen_older_host_revision_outside_target_buckets_does_not_extend_rollup() {
+    let (mut store, _scratch) = open_store("stale-host");
+    let calendar = RollupCalendar::utc();
+    let first_at = 1_901_232_000_000_000_000u64 + 10 * HOUR_NS;
+    let first_bucket = calendar.hourly_bucket(first_at).unwrap();
+    let second_at = first_at + HOUR_NS;
+    let second_bucket = calendar.hourly_bucket(second_at).unwrap();
+    assert_ne!(first_bucket, second_bucket);
+
+    admit(
+        &mut store,
+        HOST,
+        vec![host_observation("stale-host", 1, first_at + 1, 30)],
+    );
+    admit(
+        &mut store,
+        HOST,
+        vec![host_observation("stale-host", 0, second_at + 1, 10)],
+    );
+    let query = host_query(vec![first_bucket, second_bucket]);
+    let page = store
+        .query_host_rollups(&query, &allowed(&[HOST]), None)
+        .unwrap();
+    let first_totals = page.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(first_totals.sample_count, 1);
+    assert_eq!(
+        first_totals
+            .metrics
+            .iter()
+            .find(|metric| metric.metric == HostMetric::Load1mMilli)
+            .unwrap()
+            .sum
+            .as_deref(),
+        Some("30")
+    );
+    assert_eq!(
+        page.buckets[0].availability,
+        HostBucketAvailability::Available
+    );
+    assert_eq!(
+        page.buckets[1].availability,
+        HostBucketAvailability::Unavailable
+    );
+    assert!(page.buckets[1].totals.is_none());
+}
+
+#[test]
 fn v2_e06_unadvertised_rollup_contract_and_zero_timestamp_production_admission() {
     let scratch = Scratch::new("unadvertised");
     let mut store = CompactStore::create_fresh_v3(scratch.db()).unwrap();
@@ -2032,7 +2300,7 @@ fn v2_e06_calendar_reconfiguration_correction_updates_original_host_bucket_once(
 }
 
 #[test]
-fn v2_e06_bounded_resumable_retention_folds_cleans_versions_and_prunes_locators() {
+fn v2_e06_bounded_resumable_retention_folds_cleans_versions_and_retains_locators() {
     let (mut store, scratch) = open_store("bounded-retention");
     let at = 1_901_232_000_000_000_000u64 + 5 * HOUR_NS;
     let day = RollupCalendar::utc().daily_bucket(at).unwrap();
@@ -2151,13 +2419,22 @@ fn v2_e06_bounded_resumable_retention_folds_cleans_versions_and_prunes_locators(
         ),
         0
     );
-    assert_eq!(
-        scalar_i64(
-            &connection,
-            "SELECT COUNT(*) FROM agenturm_store_meta WHERE key LIKE 'e06.usage_rollup_locator:%' OR key LIKE 'e06.host_rollup_locator:%'"
-        ),
-        0
-    );
+    for key in [
+        usage_locator_key(HARNESS, "ret-a"),
+        usage_locator_key(HARNESS, "ret-b"),
+        usage_locator_key(HARNESS, "ret-c"),
+        host_locator_key(HOST, "host-ret-a"),
+        host_locator_key(HOST, "host-ret-b"),
+    ] {
+        let present: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM agenturm_store_meta WHERE key = ?1",
+                [&key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(present, 1, "retained locator {key}");
+    }
     assert_eq!(
         scalar_i64(
             &connection,
