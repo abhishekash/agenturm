@@ -317,6 +317,22 @@ impl WorkspaceLedger {
         self.connect(false)
     }
 
+    pub(super) fn open_protection_connection(&self, write: bool) -> Result<Option<Connection>> {
+        self.connect(write)
+    }
+
+    pub(super) fn ensure_protection_sidecar(&self) -> Result<()> {
+        self.write_workspace(true, |_| Ok(())).map(|_| ())
+    }
+
+    pub(super) fn verify_protection_history(&self) -> Result<()> {
+        self.verify_history()
+    }
+
+    pub(super) fn protection_binding(&self) -> [u8; 32] {
+        self.binding
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn task_archive_identity(&self) -> Result<Option<(u64, u64)>> {
         use std::os::unix::fs::MetadataExt;
@@ -1424,6 +1440,28 @@ fn contains_event_in(
         ],
         |row| row.get(0),
     )?)
+}
+
+pub(super) fn protection_schema_version() -> i64 {
+    SCHEMA_VERSION
+}
+
+pub(super) fn read_protection_schema_version(connection: &Connection) -> Result<i64> {
+    schema_version(connection)
+}
+
+pub(super) fn validate_protection_anchor(anchor: &WorkspaceAnchor) -> Result<()> {
+    validate_link_anchor(anchor)
+}
+
+pub(super) fn validate_protection_request(anchor: &WorkspaceAnchor, event_id: &str) -> Result<()> {
+    validate_request_key(anchor, event_id)
+}
+
+pub(super) fn validate_protection_proof(
+    proof: &crate::workspace_ledger::TaskSourceProof,
+) -> Result<()> {
+    proof.validate()
 }
 
 fn validate_link_anchor(anchor: &WorkspaceAnchor) -> Result<()> {
