@@ -31,9 +31,10 @@ use crate::evidence_blocks::{
     EvidenceArchiveReport, EvidenceBlockError, EvidenceOwner, EvidenceRecord, StoredEvidenceBlock,
 };
 use crate::evidence_locator;
-use crate::host_rollup;
+use crate::host_rollup::{self, HostRollupPage, HostRollupQuery};
 use crate::replay_index;
-use crate::usage_rollup;
+use crate::rollup_bucket::RollupCalendar;
+use crate::usage_rollup::{self, UsageRollupPage, UsageRollupQuery};
 use crate::v2_admission::{self, AdmissionError};
 use crate::v2_history;
 use crate::v2_identity;
@@ -175,6 +176,8 @@ const V3_COMPACT_CAPABILITIES: &[CompactCapability] = &[
     CompactCapability::TelemetryAdmission,
     CompactCapability::PushExport,
     CompactCapability::EvidenceBlocks,
+    CompactCapability::UsageRollups,
+    CompactCapability::HostRollups,
 ];
 
 const V4_COMPACT_CAPABILITIES: &[CompactCapability] = &[
@@ -187,6 +190,8 @@ const V4_COMPACT_CAPABILITIES: &[CompactCapability] = &[
     CompactCapability::TelemetryAdmission,
     CompactCapability::PushExport,
     CompactCapability::EvidenceBlocks,
+    CompactCapability::UsageRollups,
+    CompactCapability::HostRollups,
     CompactCapability::ExactEvidenceLocators,
 ];
 
@@ -1499,6 +1504,80 @@ impl CompactStore {
         allowed_sources: Option<&std::collections::BTreeSet<ExtensionId>>,
     ) -> Result<UsageHistoryPage> {
         v2_projections::query_usage_history(&self.connection, query, allowed_sources)
+    }
+
+    /// Stores the explicit local-day calendar used to assign future usage and
+    /// host observations to bounded buckets. The caller supplies zone identity
+    /// and transitions; the store never guesses process timezone rules.
+    pub fn configure_rollup_calendar(&mut self, calendar: &RollupCalendar) -> Result<()> {
+        self.require_capability(CompactCapability::UsageRollups)?;
+        self.require_capability(CompactCapability::HostRollups)?;
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        v2_admission::configure_compact_rollup_calendar(&mut self.connection, calendar)
+            .map_err(map_admission_error)
+    }
+
+    /// Reads authorized usage rollup buckets at an optional pinned snapshot.
+    /// Source authorization is enforced before resolving the snapshot; unknown
+    /// counters and incomplete coverage remain explicit in each bucket.
+    pub fn query_usage_rollups(
+        &self,
+        query: &UsageRollupQuery,
+        allowed_sources: &std::collections::BTreeSet<ExtensionId>,
+        snapshot: Option<ReadSnapshot>,
+    ) -> Result<UsageRollupPage> {
+        self.require_capability(CompactCapability::UsageRollups)?;
+        let source = ExtensionId::parse(query.scope.source_id.clone())
+            .map_err(|_| StoreError::Invalid("usage rollup source is invalid"))?;
+        if !allowed_sources.contains(&source) {
+            return Err(StoreError::Invalid(
+                "usage rollup source is outside the authorized query",
+            ));
+        }
+        self.verify_private_telemetry_storage()?;
+        let transaction = self.connection.unchecked_transaction()?;
+        let (canonical_snapshot, _) = v2_projections::resolve_snapshot(&transaction, snapshot)?;
+        let page = usage_rollup::query_usage_rollups_in(&transaction, query, canonical_snapshot)
+            .map_err(StoreError::CompactStore)?;
+        transaction.commit()?;
+        Ok(page)
+    }
+
+    /// Reads authorized hourly host rollup buckets at an optional pinned
+    /// snapshot. Only host sources and valid supported metrics are aggregated.
+    pub fn query_host_rollups(
+        &self,
+        query: &HostRollupQuery,
+        allowed_sources: &std::collections::BTreeSet<ExtensionId>,
+        snapshot: Option<ReadSnapshot>,
+    ) -> Result<HostRollupPage> {
+        self.require_capability(CompactCapability::HostRollups)?;
+        let source = ExtensionId::parse(query.source_id.clone())
+            .map_err(|_| StoreError::Invalid("host rollup source is invalid"))?;
+        if !allowed_sources.contains(&source) {
+            return Err(StoreError::Invalid(
+                "host rollup source is outside the authorized query",
+            ));
+        }
+        self.verify_private_telemetry_storage()?;
+        let transaction = self.connection.unchecked_transaction()?;
+        let (canonical_snapshot, _) = v2_projections::resolve_snapshot(&transaction, snapshot)?;
+        let page = host_rollup::query_host_rollups_in(&transaction, query, canonical_snapshot)
+            .map_err(StoreError::CompactStore)?;
+        transaction.commit()?;
+        Ok(page)
+    }
+
+    /// Folds affected rollup details into bounded retained totals before
+    /// removing compact observations older than `cutoff_unix_ns`, then advances
+    /// the compact retention barrier and drops superseded rollup versions.
+    pub fn prune_observations_before(
+        &mut self,
+        cutoff_unix_ns: u64,
+    ) -> Result<crate::RetentionOutcome> {
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        v2_admission::prune_compact_observations_before(&mut self.connection, cutoff_unix_ns)
+            .map_err(map_admission_error)
     }
 
     /// Returns the history identity bound into compact snapshots.

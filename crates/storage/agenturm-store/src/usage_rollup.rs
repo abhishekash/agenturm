@@ -10,6 +10,7 @@
 
 use super::rollup_bucket::{
     CoverageReason, RollupCoverage, RollupError, TimeBucket, TimeBucketSeries,
+    raw_history_watermark,
 };
 use agenturm_kernel::{ExtensionId, ReadSnapshot};
 use rusqlite::Transaction;
@@ -318,7 +319,10 @@ impl UsageAccumulator {
     }
 
     fn result(&self, window: &TimeBucket, coverage: RollupCoverage) -> UsageBucketRollup {
+        // Always combine the complete native counter first. Per-session native
+        // counters are only for overlap reporting and may be bounded separately.
         let mut combined = self.span.clone();
+        combined.absorb(&self.native);
         let mut possibly_overlapping_native_reports = 0usize;
         for (session, counters) in &self.native_by_session {
             if self.linked_span_sessions.contains(session) {
@@ -328,7 +332,6 @@ impl UsageAccumulator {
                 possibly_overlapping_native_reports =
                     possibly_overlapping_native_reports.saturating_add(counters.reports);
             }
-            combined.absorb(counters);
         }
         let mut coverage = coverage;
         if possibly_overlapping_native_reports > 0 {
@@ -755,8 +758,7 @@ pub(crate) fn query_usage_rollups_in(
     snapshot: ReadSnapshot,
 ) -> Result<UsageRollupPage, RollupError> {
     query.validate().map_err(str::to_owned)?;
-    let watermark = i64::try_from(snapshot.watermark())
-        .map_err(|_| "usage rollup snapshot watermark is invalid".to_owned())?;
+    let watermark = raw_history_watermark(tx, snapshot.watermark())?;
     let mut buckets = Vec::with_capacity(query.buckets.len());
     for bucket in &query.buckets {
         let Some((_, state)) = load_latest_usage_state(tx, &query.scope, bucket, Some(watermark))?
@@ -837,6 +839,130 @@ pub fn mark_usage_rollup_partial_in(
     } else {
         Ok(false)
     }
+}
+
+/// Create or mark a usage bucket when only unsupported credit evidence was
+/// observed. Credits are never converted into token or reported-cost totals.
+pub(crate) fn mark_usage_rollup_credit_only_in(
+    tx: &Transaction<'_>,
+    scope: &UsageScope,
+    bucket: &TimeBucket,
+    history_sequence: i64,
+) -> Result<(), RollupError> {
+    validate_storage_arguments(scope, bucket, history_sequence)?;
+    let current = load_latest_usage_state(tx, scope, bucket, None)?;
+    let mut state = match current {
+        Some((latest_sequence, state)) => {
+            if history_sequence < latest_sequence {
+                return Err("usage rollup watermark regressed".into());
+            }
+            state
+        }
+        None => UsageRollup::new(bucket.clone(), scope.clone()).map_err(str::to_owned)?,
+    };
+    let before = serde_json::to_string(&state).map_err(|_| "usage rollup serialization failed")?;
+    state.mark_partial(CoverageReason::CreditUsageExcluded);
+    let after = serde_json::to_string(&state).map_err(|_| "usage rollup serialization failed")?;
+    if before != after {
+        store_usage_state(tx, &state, history_sequence)?;
+    }
+    Ok(())
+}
+
+/// List every persisted usage bucket (latest row per bucket key) so retention
+/// can fold expired detail before observations are deleted.
+pub(crate) fn list_usage_rollup_buckets_in(
+    tx: &Transaction<'_>,
+) -> Result<Vec<(UsageScope, TimeBucket)>, RollupError> {
+    let mut statement = tx
+        .prepare(
+            "SELECT source_id, session_id, timezone_id, local_label,
+                    bucket_start_unix_ns, bucket_end_unix_ns
+             FROM agenturm_e06_usage_rollups
+             GROUP BY source_id, session_id, timezone_id, local_label,
+                      bucket_start_unix_ns, bucket_end_unix_ns",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut buckets = Vec::new();
+    for row in rows {
+        let (source_id, session_id, timezone_id, local_label, start, end) =
+            row.map_err(|error| error.to_string())?;
+        let scope = UsageScope::new(source_id, (!session_id.is_empty()).then_some(session_id))
+            .map_err(str::to_owned)?;
+        let bucket = TimeBucket::new(timezone_id, local_label, start as u64, end as u64)
+            .map_err(str::to_owned)?;
+        buckets.push((scope, bucket));
+    }
+    Ok(buckets)
+}
+
+const USAGE_LOCATOR_KEY: &str = "e06.usage_rollup_locators";
+const MAX_USAGE_ROLLUP_LOCATORS: usize = 16_384;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct UsageRollupLocator {
+    pub source_id: String,
+    pub event_id: String,
+    pub revision: u32,
+    pub targets: Vec<(UsageScope, TimeBucket)>,
+}
+
+pub(crate) type UsageLocatorMap = BTreeMap<String, UsageRollupLocator>;
+
+pub(crate) fn load_usage_locators_in(tx: &Transaction<'_>) -> Result<UsageLocatorMap, RollupError> {
+    let value: Option<String> = tx
+        .query_row(
+            "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+            params![USAGE_LOCATOR_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some(value) = value else {
+        return Ok(BTreeMap::new());
+    };
+    if value.len() > MAX_ROLLUP_STATE_BYTES {
+        return Err("usage rollup locator index exceeds its byte limit".into());
+    }
+    let locators: UsageLocatorMap = serde_json::from_str(&value)
+        .map_err(|_| "usage rollup locator index is invalid".to_owned())?;
+    if locators.len() > MAX_USAGE_ROLLUP_LOCATORS {
+        return Err("usage rollup locator index exceeds its bound".into());
+    }
+    Ok(locators)
+}
+
+pub(crate) fn store_usage_locators_in(
+    tx: &Transaction<'_>,
+    locators: &UsageLocatorMap,
+) -> Result<(), RollupError> {
+    if locators.len() > MAX_USAGE_ROLLUP_LOCATORS {
+        return Err("usage rollup locator index exceeds its bound".into());
+    }
+    let value = serde_json::to_string(locators)
+        .map_err(|_| "usage rollup locator serialization failed".to_owned())?;
+    if value.len() > MAX_ROLLUP_STATE_BYTES {
+        return Err("usage rollup locator index exceeds its byte limit".into());
+    }
+    tx.execute(
+        "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![USAGE_LOCATOR_KEY, value],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn validate_storage_arguments(

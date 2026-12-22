@@ -2901,6 +2901,8 @@ fn v2_d03_fresh_v4_admission_archive_exact_read_and_integrity() {
         CompactCapability::TelemetryAdmission,
         CompactCapability::PushExport,
         CompactCapability::EvidenceBlocks,
+        CompactCapability::UsageRollups,
+        CompactCapability::HostRollups,
         CompactCapability::ExactEvidenceLocators,
     ];
     let expected_locator_objects = [
@@ -3242,6 +3244,8 @@ fn compact_store_v1_v2_v3_inventories_stay_unchanged_and_reject_v4_objects() {
         CompactCapability::TelemetryAdmission,
         CompactCapability::PushExport,
         CompactCapability::EvidenceBlocks,
+        CompactCapability::UsageRollups,
+        CompactCapability::HostRollups,
     ];
 
     let v1_path = root.join("compat-v1.sqlite");
@@ -3412,14 +3416,18 @@ fn compact_store_fresh_v3_has_exact_inventory_and_logical_integrity_path() {
     for capability in [
         CompactCapability::ReplayIndex,
         CompactCapability::WorkSummaries,
-        CompactCapability::UsageRollups,
-        CompactCapability::HostRollups,
     ] {
         assert!(matches!(
             compact.require_capability(capability),
             Err(StoreError::UnsupportedCompactCapability(_))
         ));
     }
+    compact
+        .require_capability(CompactCapability::UsageRollups)
+        .expect("E06 usage rollups are integrated into format v3");
+    compact
+        .require_capability(CompactCapability::HostRollups)
+        .expect("E06 host rollups are integrated into format v3");
     compact
         .check_integrity()
         .expect("fresh v3 passes schema, structural and logical integrity");

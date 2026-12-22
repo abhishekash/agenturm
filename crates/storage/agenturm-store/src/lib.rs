@@ -95,6 +95,10 @@ pub use evidence_blocks::{
     EvidenceArchiveReport, EvidenceBlockError, EvidenceOwner, EvidenceRecord,
     EvidenceSizeAccounting, OversizedEvidenceRecord, StoredEvidenceBlock,
 };
+pub use host_rollup::{
+    HostBucketAvailability, HostBucketRead, HostBucketRollup, HostMetric, HostMetricAggregate,
+    HostRollupPage, HostRollupQuery,
+};
 use linked_trace::TraceLink;
 pub use linked_trace::{
     McpTraceQuery, ResolvedTraceReview, ResolvedTraceTurn, StandaloneTraceQuery, TraceReviewQuery,
@@ -115,6 +119,10 @@ pub use private_text::{bounded_local_prompt, bounded_text_preview};
 pub use request_index::RequestIndexBackfill;
 pub use retention::RetentionOutcome;
 pub use review_ledger::{ReviewDecisionNote, ReviewError, ReviewKey, ReviewLedger, ReviewVersion};
+pub use rollup_bucket::{
+    BucketZoneIdentity, CalendarTransition, CoverageReason, RollupCalendar, RollupCoverage,
+    TimeBucket,
+};
 pub use session_catalog::{
     MAX_PINNED_SESSION_KEYS, MAX_SESSION_PAGE_SIZE, SessionCatalogBackfill, SessionKey,
     SessionLifecycle, SessionPage, SessionPosition, SessionQuery, SessionSummary,
@@ -126,6 +134,10 @@ pub use telemetry_log_text::{
 pub use telemetry_payload::{
     MAX_TELEMETRY_PAYLOAD_BATCH_BYTES, MAX_TELEMETRY_PAYLOAD_TEXT_BYTES, TelemetryBinding,
     TelemetryPayload, TelemetryPayloadRecord, TelemetryPayloadSelection,
+};
+pub use usage_rollup::{
+    UsageAttribution, UsageBucketAvailability, UsageBucketRead, UsageBucketRollup, UsageCounters,
+    UsageEvidence, UsageRecord, UsageRollupPage, UsageRollupQuery, UsageScope, UsageValues,
 };
 pub use v2_candidate::{CompactCapability, CompactStore};
 pub use v2_projections::ProjectionContentGrant as CompactContentGrant;

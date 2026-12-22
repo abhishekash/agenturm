@@ -8,6 +8,7 @@
 
 use super::rollup_bucket::{
     CoverageReason, RollupCoverage, RollupError, TimeBucket, TimeBucketSeries,
+    raw_history_watermark,
 };
 use agenturm_kernel::ReadSnapshot;
 use agenturm_kernel::{HostSample, is_host_source};
@@ -490,8 +491,7 @@ pub(crate) fn query_host_rollups_in(
     snapshot: ReadSnapshot,
 ) -> Result<HostRollupPage, RollupError> {
     query.validate().map_err(str::to_owned)?;
-    let watermark = i64::try_from(snapshot.watermark())
-        .map_err(|_| "host rollup snapshot watermark is invalid".to_owned())?;
+    let watermark = raw_history_watermark(tx, snapshot.watermark())?;
     let mut buckets = Vec::with_capacity(query.buckets.len());
     for bucket in &query.buckets {
         let Some((_, state)) =
@@ -573,6 +573,99 @@ pub fn mark_host_rollup_partial_in(
     } else {
         Ok(false)
     }
+}
+
+pub(crate) fn list_host_rollup_buckets_in(
+    tx: &Transaction<'_>,
+) -> Result<Vec<(String, TimeBucket)>, RollupError> {
+    let mut statement = tx
+        .prepare(
+            "SELECT source_id, timezone_id, local_label,
+                    bucket_start_unix_ns, bucket_end_unix_ns
+             FROM agenturm_e06_host_rollups
+             GROUP BY source_id, timezone_id, local_label,
+                      bucket_start_unix_ns, bucket_end_unix_ns",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut buckets = Vec::new();
+    for row in rows {
+        let (source_id, timezone_id, local_label, start, end) =
+            row.map_err(|error| error.to_string())?;
+        buckets.push((
+            source_id,
+            TimeBucket::new(timezone_id, local_label, start as u64, end as u64)
+                .map_err(str::to_owned)?,
+        ));
+    }
+    Ok(buckets)
+}
+
+const HOST_LOCATOR_KEY: &str = "e06.host_rollup_locators";
+const MAX_HOST_ROLLUP_LOCATORS: usize = 16_384;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct HostRollupLocator {
+    pub source_id: String,
+    pub event_id: String,
+    pub revision: u32,
+    pub targets: Vec<TimeBucket>,
+}
+
+pub(crate) type HostLocatorMap = BTreeMap<String, HostRollupLocator>;
+
+pub(crate) fn load_host_locators_in(tx: &Transaction<'_>) -> Result<HostLocatorMap, RollupError> {
+    let value: Option<String> = tx
+        .query_row(
+            "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+            params![HOST_LOCATOR_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some(value) = value else {
+        return Ok(BTreeMap::new());
+    };
+    if value.len() > MAX_ROLLUP_STATE_BYTES {
+        return Err("host rollup locator index exceeds its byte limit".into());
+    }
+    let locators: HostLocatorMap = serde_json::from_str(&value)
+        .map_err(|_| "host rollup locator index is invalid".to_owned())?;
+    if locators.len() > MAX_HOST_ROLLUP_LOCATORS {
+        return Err("host rollup locator index exceeds its bound".into());
+    }
+    Ok(locators)
+}
+
+pub(crate) fn store_host_locators_in(
+    tx: &Transaction<'_>,
+    locators: &HostLocatorMap,
+) -> Result<(), RollupError> {
+    if locators.len() > MAX_HOST_ROLLUP_LOCATORS {
+        return Err("host rollup locator index exceeds its bound".into());
+    }
+    let value = serde_json::to_string(locators)
+        .map_err(|_| "host rollup locator serialization failed".to_owned())?;
+    if value.len() > MAX_ROLLUP_STATE_BYTES {
+        return Err("host rollup locator index exceeds its byte limit".into());
+    }
+    tx.execute(
+        "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![HOST_LOCATOR_KEY, value],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn validate_storage_arguments(

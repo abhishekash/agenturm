@@ -61,7 +61,17 @@
 #![allow(dead_code)]
 
 use super::evidence_locator::{self, EvidenceLocatorError, LocatorState, ObservationLocator};
+use super::host_rollup::{
+    self, HostLocatorMap, HostRollupLocator, HostRollupUpdate, HostSampleRecord,
+};
 use super::replay_index::{self, ReplayIndexError, RetiredEvent};
+use super::rollup_bucket::{
+    RollupCalendar, RollupError, TimeBucket, load_rollup_calendar_in, store_rollup_calendar_in,
+};
+use super::usage_rollup::{
+    self, UsageAttribution, UsageEvidence, UsageLocatorMap, UsageRecord, UsageRollupLocator,
+    UsageRollupUpdate, UsageScope, UsageValues,
+};
 use super::v2_identity::{self, IdentityError, SourceKey};
 use super::v2_kind::{self, KindCodeError};
 use super::v2_receipts::{
@@ -70,14 +80,14 @@ use super::v2_receipts::{
 };
 use super::{
     MAX_OTLP_BATCH_SPANS, MAX_TELEMETRY_PAYLOAD_BATCH_BYTES, MAX_TELEMETRY_PAYLOAD_TEXT_BYTES,
-    ObservationBatch, ObservationIdentity, ObservationKind, StoreError, StoredObservation,
-    StoredScope, TelemetryBinding, TelemetryLogText, TelemetryLogTextBinding,
+    ObservationBatch, ObservationIdentity, ObservationKind, RetentionOutcome, StoreError,
+    StoredObservation, StoredScope, TelemetryBinding, TelemetryLogText, TelemetryLogTextBinding,
     TelemetryPayloadRecord, bounded_text_preview,
 };
 use agenturm_kernel::{
     ExtensionId, Observation as KernelObservation,
     ObservationIdentity as KernelObservationIdentity, ObservationPosition,
-    ObservationScope as KernelObservationScope, ReadIncarnation, ReadSnapshot,
+    ObservationScope as KernelObservationScope, ReadIncarnation, ReadSnapshot, is_host_source,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
@@ -320,6 +330,7 @@ pub(crate) enum AdmissionError {
     Serialization(serde_json::Error),
     ReplayIndex(ReplayIndexError),
     Locator(EvidenceLocatorError),
+    Rollup(RollupError),
 }
 
 #[derive(Clone, Copy)]
@@ -327,6 +338,479 @@ struct CompactAdmissionFeatures {
     telemetry_payload_table: bool,
     replay_index: bool,
     locator_ledger: bool,
+    rollups: bool,
+}
+
+fn usage_scopes_for_observation(
+    source_id: &str,
+    observation: &StoredObservation,
+    attributed_source: Option<&str>,
+) -> Result<Vec<UsageScope>, AdmissionError> {
+    let session_id = observation.identity.session_id.clone();
+    let mut scopes = std::collections::BTreeSet::new();
+    scopes.insert(
+        UsageScope::new(source_id.to_owned(), None)
+            .map_err(|error| AdmissionError::Rollup(error.to_owned()))?,
+    );
+    if let Some(session_id) = session_id.clone() {
+        scopes.insert(
+            UsageScope::new(source_id.to_owned(), Some(session_id))
+                .map_err(|error| AdmissionError::Rollup(error.to_owned()))?,
+        );
+    }
+    if let Some(target_source_id) = attributed_source {
+        scopes.insert(
+            UsageScope::new(target_source_id.to_owned(), None)
+                .map_err(|error| AdmissionError::Rollup(error.to_owned()))?,
+        );
+        if let Some(session_id) = session_id {
+            scopes.insert(
+                UsageScope::new(target_source_id.to_owned(), Some(session_id))
+                    .map_err(|error| AdmissionError::Rollup(error.to_owned()))?,
+            );
+        }
+    }
+    Ok(scopes.into_iter().collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_usage_rollup_observation_in(
+    transaction: &Transaction<'_>,
+    source_id: &str,
+    observation: &StoredObservation,
+    history_sequence: i64,
+    cutoff_unix_ns: u64,
+    calendar: &RollupCalendar,
+    locators: &mut UsageLocatorMap,
+    span_targets: &BTreeMap<(String, String), String>,
+) -> Result<(), AdmissionError> {
+    let observed_at = observation.observed_at_unix_ns;
+    match &observation.kind {
+        ObservationKind::CreditUsage { .. } => {
+            let bucket = calendar
+                .daily_bucket(observed_at)
+                .map_err(|error| AdmissionError::Rollup(error.to_owned()))?;
+            for scope in usage_scopes_for_observation(source_id, observation, None)? {
+                usage_rollup::mark_usage_rollup_credit_only_in(
+                    transaction,
+                    &scope,
+                    &bucket,
+                    history_sequence,
+                )?;
+                usage_rollup::expire_usage_rollup_details_in(
+                    transaction,
+                    &scope,
+                    &bucket,
+                    history_sequence,
+                    cutoff_unix_ns,
+                )?;
+            }
+            Ok(())
+        }
+        ObservationKind::Usage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            total_tokens,
+        } => apply_usage_rollup_record_in(
+            transaction,
+            source_id,
+            observation,
+            UsageEvidence::Native(UsageValues::new([
+                *input_tokens,
+                *output_tokens,
+                *cache_read_tokens,
+                *cache_write_tokens,
+                None,
+                *total_tokens,
+            ])),
+            history_sequence,
+            cutoff_unix_ns,
+            calendar,
+            locators,
+        ),
+        ObservationKind::SpanTokenUsage(span) => {
+            let attribution =
+                span.target_source_id
+                    .as_ref()
+                    .map(|target_source_id| UsageAttribution {
+                        target_source_id: target_source_id.clone(),
+                        target_session_id: observation.identity.session_id.clone(),
+                    });
+            apply_usage_rollup_record_in(
+                transaction,
+                source_id,
+                observation,
+                UsageEvidence::Span {
+                    values: UsageValues::new([
+                        span.input_tokens,
+                        span.output_tokens,
+                        span.cache_read_input_tokens,
+                        span.cache_write_input_tokens,
+                        span.reasoning_output_tokens,
+                        span.total_tokens,
+                    ]),
+                    attribution,
+                },
+                history_sequence,
+                cutoff_unix_ns,
+                calendar,
+                locators,
+            )
+        }
+        ObservationKind::ReportedCost(cost) => {
+            let attribution = cost
+                .span
+                .as_ref()
+                .and_then(|span| {
+                    span_targets
+                        .get(&(span.trace_id.clone(), span.span_id.clone()))
+                        .cloned()
+                })
+                .and_then(|target_source_id| {
+                    observation
+                        .identity
+                        .session_id
+                        .clone()
+                        .map(|target_session_id| UsageAttribution {
+                            target_source_id,
+                            target_session_id: Some(target_session_id),
+                        })
+                });
+            apply_usage_rollup_record_in(
+                transaction,
+                source_id,
+                observation,
+                UsageEvidence::ReportedCost {
+                    currency: cost.currency.clone(),
+                    nanounits: cost.nanounits,
+                    attribution,
+                },
+                history_sequence,
+                cutoff_unix_ns,
+                calendar,
+                locators,
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_usage_rollup_record_in(
+    transaction: &Transaction<'_>,
+    source_id: &str,
+    observation: &StoredObservation,
+    evidence: UsageEvidence,
+    history_sequence: i64,
+    cutoff_unix_ns: u64,
+    calendar: &RollupCalendar,
+    locators: &mut UsageLocatorMap,
+) -> Result<(), AdmissionError> {
+    let bucket = calendar
+        .daily_bucket(observation.observed_at_unix_ns)
+        .map_err(|error| AdmissionError::Rollup(error.to_owned()))?;
+    let attributed_source = match &evidence {
+        UsageEvidence::Span {
+            attribution: Some(target),
+            ..
+        }
+        | UsageEvidence::ReportedCost {
+            attribution: Some(target),
+            ..
+        } => Some(target.target_source_id.clone()),
+        _ => None,
+    };
+    let record = UsageRecord {
+        source_id: source_id.to_owned(),
+        event_id: observation.event_id.clone(),
+        revision: observation.revision,
+        observed_at_unix_ns: observation.observed_at_unix_ns,
+        session_id: observation.identity.session_id.clone(),
+        evidence,
+    };
+    let new_targets: Vec<(UsageScope, TimeBucket)> =
+        usage_scopes_for_observation(source_id, observation, attributed_source.as_deref())?
+            .into_iter()
+            .map(|scope| (scope, bucket.clone()))
+            .collect();
+    let key = format!("{source_id}\0{}", observation.event_id);
+    let mut targets = std::collections::BTreeSet::new();
+    if let Some(previous) = locators.get(&key) {
+        targets.extend(previous.targets.iter().cloned());
+    }
+    targets.extend(new_targets.iter().cloned());
+    for (scope, bucket) in &targets {
+        usage_rollup::apply_usage_rollup_in(
+            transaction,
+            &UsageRollupUpdate {
+                scope: scope.clone(),
+                bucket: bucket.clone(),
+                history_sequence,
+                record: record.clone(),
+            },
+        )?;
+        usage_rollup::expire_usage_rollup_details_in(
+            transaction,
+            scope,
+            bucket,
+            history_sequence,
+            cutoff_unix_ns,
+        )?;
+    }
+    if locators
+        .get(&key)
+        .is_none_or(|previous| record.revision > previous.revision)
+    {
+        locators.insert(
+            key,
+            UsageRollupLocator {
+                source_id: source_id.to_owned(),
+                event_id: observation.event_id.clone(),
+                revision: record.revision,
+                targets: new_targets,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn apply_host_rollup_observation_in(
+    transaction: &Transaction<'_>,
+    source_id: &str,
+    observation: &StoredObservation,
+    history_sequence: i64,
+    cutoff_unix_ns: u64,
+    calendar: &RollupCalendar,
+    locators: &mut HostLocatorMap,
+) -> Result<(), AdmissionError> {
+    let ObservationKind::HostSample(sample) = &observation.kind else {
+        return Ok(());
+    };
+    if !is_host_source(source_id) {
+        return Ok(());
+    }
+    let bucket = calendar
+        .hourly_bucket(observation.observed_at_unix_ns)
+        .map_err(|error| AdmissionError::Rollup(error.to_owned()))?;
+    let record = HostSampleRecord {
+        source_id: source_id.to_owned(),
+        event_id: observation.event_id.clone(),
+        revision: observation.revision,
+        observed_at_unix_ns: observation.observed_at_unix_ns,
+        sample: sample.clone(),
+    };
+    let key = format!("{source_id}\0{}", observation.event_id);
+    let mut targets = std::collections::BTreeSet::new();
+    if let Some(previous) = locators.get(&key) {
+        targets.extend(previous.targets.iter().cloned());
+    }
+    targets.insert(bucket.clone());
+    for bucket in &targets {
+        host_rollup::apply_host_rollup_in(
+            transaction,
+            &HostRollupUpdate {
+                source_id: source_id.to_owned(),
+                bucket: bucket.clone(),
+                history_sequence,
+                record: record.clone(),
+            },
+        )?;
+        host_rollup::expire_host_rollup_details_in(
+            transaction,
+            source_id,
+            bucket,
+            history_sequence,
+            cutoff_unix_ns,
+        )?;
+    }
+    if locators
+        .get(&key)
+        .is_none_or(|previous| record.revision > previous.revision)
+    {
+        locators.insert(
+            key,
+            HostRollupLocator {
+                source_id: source_id.to_owned(),
+                event_id: observation.event_id.clone(),
+                revision: record.revision,
+                targets: vec![bucket],
+            },
+        );
+    }
+    Ok(())
+}
+
+fn table_exists_in(connection: &Connection, name: &str) -> Result<bool, AdmissionError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+
+fn cleanup_rollup_versions_in(
+    transaction: &Transaction<'_>,
+    raw_floor: i64,
+) -> Result<(), AdmissionError> {
+    transaction.execute(
+        "DELETE FROM agenturm_e06_usage_rollups
+         WHERE history_sequence < ?1
+           AND history_sequence < (
+               SELECT MAX(latest.history_sequence)
+               FROM agenturm_e06_usage_rollups AS latest
+               WHERE latest.source_id = agenturm_e06_usage_rollups.source_id
+                 AND latest.session_id = agenturm_e06_usage_rollups.session_id
+                 AND latest.timezone_id = agenturm_e06_usage_rollups.timezone_id
+                 AND latest.local_label = agenturm_e06_usage_rollups.local_label
+                 AND latest.bucket_start_unix_ns = agenturm_e06_usage_rollups.bucket_start_unix_ns
+                 AND latest.bucket_end_unix_ns = agenturm_e06_usage_rollups.bucket_end_unix_ns
+           )",
+        [raw_floor],
+    )?;
+    transaction.execute(
+        "DELETE FROM agenturm_e06_host_rollups
+         WHERE history_sequence < ?1
+           AND history_sequence < (
+               SELECT MAX(latest.history_sequence)
+               FROM agenturm_e06_host_rollups AS latest
+               WHERE latest.source_id = agenturm_e06_host_rollups.source_id
+                 AND latest.timezone_id = agenturm_e06_host_rollups.timezone_id
+                 AND latest.local_label = agenturm_e06_host_rollups.local_label
+                 AND latest.bucket_start_unix_ns = agenturm_e06_host_rollups.bucket_start_unix_ns
+                 AND latest.bucket_end_unix_ns = agenturm_e06_host_rollups.bucket_end_unix_ns
+           )",
+        [raw_floor],
+    )?;
+    Ok(())
+}
+
+/// Fold rollup details before deleting expired compact observations, then
+/// advance the retention snapshot and bound old rollup versions.
+pub(crate) fn prune_compact_observations_before(
+    connection: &mut Connection,
+    cutoff: u64,
+) -> Result<RetentionOutcome, AdmissionError> {
+    let cutoff_i = i64::try_from(cutoff)
+        .map_err(|_| AdmissionError::Invalid("retention cutoff exceeds SQLite INTEGER"))?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let state = read_retention_state(&transaction)?;
+    let incarnation = read_incarnation(&transaction)?;
+    if cutoff_i < state.cutoff_unix_ns {
+        return Err(AdmissionError::Invalid("retention cutoff cannot decrease"));
+    }
+    if cutoff_i == state.cutoff_unix_ns {
+        transaction.commit()?;
+        return Ok(RetentionOutcome {
+            cutoff_unix_ns: cutoff,
+            removed_observations: 0,
+            minimum_snapshot_id: ReadSnapshot::new(state.minimum_snapshot_id as u64, incarnation),
+        });
+    }
+    let head = receipt_head(&transaction)?;
+    let has_rollups = table_exists_in(&transaction, "agenturm_e06_usage_rollups")?
+        && table_exists_in(&transaction, "agenturm_e06_host_rollups")?;
+    if has_rollups {
+        for (scope, bucket) in usage_rollup::list_usage_rollup_buckets_in(&transaction)? {
+            usage_rollup::expire_usage_rollup_details_in(
+                &transaction,
+                &scope,
+                &bucket,
+                head,
+                cutoff,
+            )?;
+        }
+        for (source_id, bucket) in host_rollup::list_host_rollup_buckets_in(&transaction)? {
+            host_rollup::expire_host_rollup_details_in(
+                &transaction,
+                &source_id,
+                &bucket,
+                head,
+                cutoff,
+            )?;
+        }
+    }
+    if table_exists_in(&transaction, "agenturm_telemetry_payloads")? {
+        purge_expired_compact_telemetry_text(&transaction, cutoff_i)?;
+    }
+    let removed: i64 = transaction.query_row(
+        "SELECT COUNT(*) FROM agenturm_observations WHERE observed_at_unix_ns < ?1",
+        [cutoff_i],
+        |row| row.get(0),
+    )?;
+    transaction.execute(
+        "INSERT OR IGNORE INTO agenturm_retired_observations
+            (source_id, event_id, revision, event_digest)
+         SELECT s.source_id, o.event_id, o.revision, o.event_digest
+         FROM agenturm_observations AS o
+         JOIN agenturm_v2_source_keys AS s ON s.source_key = o.source_key
+         WHERE o.observed_at_unix_ns < ?1",
+        [cutoff_i],
+    )?;
+    transaction.execute(
+        "DELETE FROM agenturm_observations WHERE observed_at_unix_ns < ?1",
+        [cutoff_i],
+    )?;
+    if table_exists_in(&transaction, "agenturm_eval_outcomes")? {
+        transaction.execute_batch(
+            "UPDATE agenturm_eval_outcomes AS evaluation SET outcome_json=NULL
+             WHERE outcome_json IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM agenturm_observations o
+                JOIN agenturm_v2_source_keys s ON s.source_key=o.source_key
+                WHERE s.source_id=CAST(evaluation.trace_source_id AS BLOB)
+                  AND o.scope='session' AND o.kind_code=26
+                  AND json_extract(o.kind_json,'$.kind')='trace_span'
+                  AND json_extract(o.kind_json,'$.trace_id')=evaluation.trace_id);",
+        )?;
+    }
+    if table_exists_in(&transaction, "agenturm_eval_details")? {
+        transaction.execute_batch(
+            "UPDATE agenturm_eval_details AS d SET detail_json=NULL
+             WHERE detail_json IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM agenturm_observations o
+                JOIN agenturm_v2_source_keys s ON s.source_key=o.source_key
+                WHERE s.source_id=CAST(d.trace_source_id AS BLOB)
+                  AND o.event_id=d.support_event_id AND o.revision=d.support_revision);",
+        )?;
+    }
+    let new_offset = state
+        .snapshot_offset
+        .checked_add(1)
+        .ok_or(AdmissionError::Invalid(
+            "history snapshot offset is exhausted",
+        ))?;
+    let barrier = head
+        .checked_add(new_offset)
+        .ok_or(AdmissionError::Invalid("history snapshot ID is exhausted"))?;
+    transaction.execute(
+        "UPDATE agenturm_retention_state
+         SET cutoff_unix_ns=?1, snapshot_offset=?2, minimum_snapshot_id=?3
+         WHERE singleton=1",
+        params![cutoff_i, new_offset, barrier],
+    )?;
+    if has_rollups {
+        cleanup_rollup_versions_in(&transaction, head)?;
+    }
+    transaction.commit()?;
+    Ok(RetentionOutcome {
+        cutoff_unix_ns: cutoff,
+        removed_observations: usize::try_from(removed)
+            .map_err(|_| AdmissionError::Invalid("removed observation count is invalid"))?,
+        minimum_snapshot_id: ReadSnapshot::new(barrier as u64, incarnation),
+    })
+}
+
+/// Stores an explicit rollup calendar in compact metadata. The caller owns the
+/// transaction and write-admission check.
+pub(crate) fn configure_compact_rollup_calendar(
+    connection: &mut Connection,
+    calendar: &RollupCalendar,
+) -> Result<(), AdmissionError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    store_rollup_calendar_in(&transaction, calendar)?;
+    transaction.commit()?;
+    Ok(())
 }
 
 fn record_admitted_locator_in(
@@ -385,6 +869,7 @@ impl Display for AdmissionError {
             Self::Serialization(error) => Display::fmt(error, formatter),
             Self::ReplayIndex(error) => Display::fmt(error, formatter),
             Self::Locator(error) => Display::fmt(error, formatter),
+            Self::Rollup(error) => write!(formatter, "rollup update failed: {error}"),
         }
     }
 }
@@ -400,6 +885,12 @@ impl std::error::Error for AdmissionError {
             Self::Locator(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+impl From<RollupError> for AdmissionError {
+    fn from(error: RollupError) -> Self {
+        Self::Rollup(error)
     }
 }
 
@@ -1651,6 +2142,7 @@ fn admit_compact_batch_in_with_order_and_format(
             telemetry_payload_table: has_telemetry_payload_table,
             replay_index: false,
             locator_ledger: false,
+            rollups: false,
         },
     )?
     .into_admission()
@@ -1822,6 +2314,37 @@ fn admit_compact_batch_in_with_policy(
         admitted_at,
     )?;
 
+    let rollup_calendar = if features.rollups {
+        Some(load_rollup_calendar_in(transaction)?)
+    } else {
+        None
+    };
+    let mut usage_locators = if features.rollups {
+        usage_rollup::load_usage_locators_in(transaction)?
+    } else {
+        UsageLocatorMap::new()
+    };
+    let mut host_locators = if features.rollups {
+        host_rollup::load_host_locators_in(transaction)?
+    } else {
+        HostLocatorMap::new()
+    };
+    let rollup_cutoff = u64::try_from(retention.cutoff_unix_ns)
+        .map_err(|_| AdmissionError::CorruptState("retention cutoff is invalid"))?;
+    let mut span_targets = BTreeMap::new();
+    if features.rollups {
+        for observation in &batch.observations {
+            if let ObservationKind::TraceSpan(span) = &observation.kind
+                && let Some(target_source_id) = &span.target_source_id
+            {
+                span_targets.insert(
+                    (span.trace_id.clone(), span.span_id.clone()),
+                    target_source_id.clone(),
+                );
+            }
+        }
+    }
+
     let mut source_key = existing_source_key;
     #[cfg(test)]
     let mut prepared_order = (0..prepared.len()).collect::<Vec<_>>();
@@ -1891,6 +2414,27 @@ fn admit_compact_batch_in_with_policy(
             continue;
         }
         let observation = prepared_observation.observation;
+        if let Some(calendar) = &rollup_calendar {
+            apply_usage_rollup_observation_in(
+                transaction,
+                &batch.source_id,
+                observation,
+                sequence.get(),
+                rollup_cutoff,
+                calendar,
+                &mut usage_locators,
+                &span_targets,
+            )?;
+            apply_host_rollup_observation_in(
+                transaction,
+                &batch.source_id,
+                observation,
+                sequence.get(),
+                rollup_cutoff,
+                calendar,
+                &mut host_locators,
+            )?;
+        }
         if needs_request_index(observation) {
             request_events.push(observation.event_id.clone());
         }
@@ -2022,6 +2566,14 @@ fn admit_compact_batch_in_with_policy(
 
     if features.replay_index && !retired_events.is_empty() {
         replay_index::record_retired_events_in(transaction, &retired_events)?;
+    }
+    if features.rollups {
+        if !usage_locators.is_empty() {
+            usage_rollup::store_usage_locators_in(transaction, &usage_locators)?;
+        }
+        if !host_locators.is_empty() {
+            host_rollup::store_host_locators_in(transaction, &host_locators)?;
+        }
     }
 
     if batch.observations.iter().any(needs_content_proof) {
@@ -2253,6 +2805,7 @@ pub(crate) fn admit_compact_batch_for_format(
             telemetry_payload_table: has_telemetry_payload_table,
             replay_index: use_replay_index,
             locator_ledger: use_locator_ledger,
+            rollups: use_replay_index,
         },
     )
     .and_then(CompactCommitOutcome::into_admission)
@@ -2321,6 +2874,7 @@ pub(crate) fn admit_compact_collection_batch_for_format(
             telemetry_payload_table: has_telemetry_payload_table,
             replay_index: use_replay_index,
             locator_ledger: use_locator_ledger,
+            rollups: use_replay_index,
         },
     )
     .map(CompactCommitOutcome::into_commit)
@@ -2343,6 +2897,7 @@ fn admit_compact_collection_with_order(
             telemetry_payload_table: true,
             replay_index: false,
             locator_ledger: false,
+            rollups: false,
         },
     )
 }
