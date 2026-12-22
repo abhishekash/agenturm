@@ -177,7 +177,7 @@ impl UsageFixtureProfile {
     pub(crate) fn archive_measurement(self) -> ArchiveFixtureMeasurement {
         ArchiveFixtureMeasurement {
             profile: self.name,
-            fixture: "usage",
+            fixture: self.mode,
             fixture_digest: self.expected_digest,
             observations: self.observations,
             status: "blocked: composed archive reader unavailable",
@@ -1434,6 +1434,11 @@ mod tests {
 
     #[test]
     fn v2_d12u_grants() {
+        // Internal test-only bridge: reads the stored grant nonce directly and
+        // reconstructs the dormant history_compactor::HistoryCompactionGrant
+        // to verify revocation denial at that dormant primitive. This does NOT
+        // exercise or satisfy the blocked D08 public grant-authority gate
+        // (v2_d08_grant_authority), which requires a separate activation bridge.
         let selected = profile("tiny");
         let limits = UsageFixtureLimits {
             batch_rows: 100,
@@ -1527,7 +1532,7 @@ mod tests {
             other => panic!("revoked grant did not deny subsequent archive batch: {other:?}"),
         }
         println!(
-            "v2_d12u_grants first_selection={} first_archived={} first_committed={} revoked={} denied=GrantChanged",
+            "v2_d12u_grants path=internal-test-only-HistoryCompactionGrant-bridge (dormant primitive revocation check; NOT D08 public grant-authority gate) first_selection={} first_archived={} first_committed={} revoked={} denied=GrantChanged",
             outcome.selected_records, outcome.archived_records, outcome.committed, revoked
         );
     }
@@ -1557,6 +1562,10 @@ mod tests {
         let v1_ms = started.elapsed().as_millis();
         eprintln!("v2_d12u_full profile={} v1_ms={}", profile.name, v1_ms);
 
+        let expected_batches = USAGE_FIXTURE_SOURCE_IDS.len()
+            * profile
+                .per_source_observations()
+                .div_ceil(limits.batch_rows);
         let v5_started = std::time::Instant::now();
         let (_v5_dir, v5_path) = temp_store_path(&format!("full-{}-v5", profile.name));
         let v5_receipt = admit_usage_fixture_v5(&v5_path, profile, limits, false)?;
@@ -1565,6 +1574,9 @@ mod tests {
             "v2_d12u_full profile={} v5_admit_ms={}",
             profile.name, v5_admit_ms
         );
+        assert_eq!(v1_receipt.batches, expected_batches);
+        assert_eq!(v5_receipt.batches, expected_batches);
+        assert_eq!(v1_receipt.batches, v5_receipt.batches);
         assert_eq!(v5_receipt.inserted_rows, profile.observations);
         let v5 = CompactStore::open_existing_disk(&v5_path)
             .map_err(|_| crate::StoreError::Invalid("cannot reopen full v5 fixture"))?;
@@ -1585,7 +1597,7 @@ mod tests {
             measurement.fixture,
             oracle.logical_sha256,
             profile.observations,
-            profile.observations.div_ceil(limits.batch_rows),
+            v1_receipt.batches,
             v1_receipt.inserted_rows,
             v5_receipt.inserted_rows,
             v5_default
