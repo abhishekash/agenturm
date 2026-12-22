@@ -54,6 +54,7 @@ fn usage_record(
         revision,
         observed_at_unix_ns: at,
         session_id: session.map(str::to_owned),
+        unresolved_attribution: false,
         evidence,
     }
 }
@@ -1181,6 +1182,7 @@ fn v2_e06_usage_detail_limit_accepts_bound_and_rejects_overflow_without_mutation
     assert_eq!(at_bound.native.reports, bound);
     assert_eq!(at_bound.native.sums[0], Some(bound as u128));
     assert_eq!(at_bound.coverage.details_retained, bound);
+    let bound_coverage = at_bound.coverage.clone();
 
     let overflow = native(
         "harness.fixture",
@@ -1196,6 +1198,9 @@ fn v2_e06_usage_detail_limit_accepts_bound_and_rejects_overflow_without_mutation
     let after_overflow = rollup.query();
     assert_eq!(after_overflow.native.reports, bound);
     assert_eq!(after_overflow.native.sums[0], Some(bound as u128));
+    assert_eq!(after_overflow.coverage, bound_coverage);
+    assert!(after_overflow.coverage.complete);
+    assert!(after_overflow.coverage.partial_reasons.is_empty());
     assert_eq!(after_overflow.coverage.details_retained, bound);
 }
 
@@ -1215,6 +1220,7 @@ fn v2_e06_host_detail_limit_accepts_bound_and_rejects_overflow_without_mutation(
     let at_bound = rollup.query();
     assert_eq!(at_bound.sample_count, bound);
     assert_eq!(at_bound.coverage.details_retained, bound);
+    let bound_coverage = at_bound.coverage.clone();
 
     assert_eq!(
         rollup.apply(host_record("detail-overflow", 0, 10 * HOUR_NS + 1, Some(1))),
@@ -1222,6 +1228,9 @@ fn v2_e06_host_detail_limit_accepts_bound_and_rejects_overflow_without_mutation(
     );
     let after_overflow = rollup.query();
     assert_eq!(after_overflow.sample_count, bound);
+    assert_eq!(after_overflow.coverage, bound_coverage);
+    assert!(after_overflow.coverage.complete);
+    assert!(after_overflow.coverage.partial_reasons.is_empty());
     assert_eq!(after_overflow.coverage.details_retained, bound);
 }
 

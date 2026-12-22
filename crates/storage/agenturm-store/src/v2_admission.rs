@@ -67,8 +67,7 @@ use super::host_rollup::{
 };
 use super::replay_index::{self, ReplayIndexError, RetiredEvent};
 use super::rollup_bucket::{
-    CoverageReason, RollupCalendar, RollupError, TimeBucket, load_rollup_calendar_in,
-    store_rollup_calendar_in,
+    RollupCalendar, RollupError, TimeBucket, load_rollup_calendar_in, store_rollup_calendar_in,
 };
 use super::usage_rollup::{
     self, UsageAttribution, UsageBucketCursor, UsageEvidence, UsageRecord, UsageRollupLocator,
@@ -94,7 +93,7 @@ use agenturm_kernel::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -409,34 +408,19 @@ fn apply_usage_rollup_observation_in(
     calendar: &RollupCalendar,
     span_targets: &BTreeMap<(String, String), String>,
 ) -> Result<(), AdmissionError> {
-    let observed_at = observation.observed_at_unix_ns;
     match &observation.kind {
-        ObservationKind::CreditUsage { .. } => {
-            if observed_at == 0 {
-                return Err(AdmissionError::Rollup(
-                    "rollup observation timestamp is zero and cannot be bucketed".into(),
-                ));
-            }
-            let bucket = calendar
-                .daily_bucket(observed_at)
-                .map_err(|error| AdmissionError::Rollup(error.to_owned()))?;
-            for scope in usage_scopes_for_observation(source_id, observation, None)? {
-                usage_rollup::mark_usage_rollup_credit_only_in(
-                    transaction,
-                    &scope,
-                    &bucket,
-                    history_sequence,
-                )?;
-                usage_rollup::expire_usage_rollup_details_in(
-                    transaction,
-                    &scope,
-                    &bucket,
-                    history_sequence,
-                    cutoff_unix_ns,
-                )?;
-            }
-            Ok(())
-        }
+        ObservationKind::CreditUsage { nanocredits } => apply_usage_rollup_record_in(
+            transaction,
+            source_id,
+            observation,
+            UsageEvidence::CreditUsage {
+                nanocredits: *nanocredits,
+            },
+            history_sequence,
+            cutoff_unix_ns,
+            calendar,
+            false,
+        ),
         ObservationKind::Usage {
             input_tokens,
             output_tokens,
@@ -558,7 +542,7 @@ fn apply_usage_rollup_record_in(
             "rollup observation timestamp is zero and cannot be bucketed".into(),
         ));
     }
-    let bucket = calendar
+    let current_bucket = calendar
         .daily_bucket(observation.observed_at_unix_ns)
         .map_err(|error| AdmissionError::Rollup(error.to_owned()))?;
     let attributed_source = match &evidence {
@@ -578,20 +562,19 @@ fn apply_usage_rollup_record_in(
         revision: observation.revision,
         observed_at_unix_ns: observation.observed_at_unix_ns,
         session_id: observation.identity.session_id.clone(),
+        unresolved_attribution,
         evidence,
     };
-    let new_targets: Vec<(UsageScope, TimeBucket)> =
-        usage_scopes_for_observation(source_id, observation, attributed_source.as_deref())?
-            .into_iter()
-            .map(|scope| (scope, bucket.clone()))
-            .collect();
+    let scopes =
+        usage_scopes_for_observation(source_id, observation, attributed_source.as_deref())?;
     let previous =
         usage_rollup::load_usage_locator_in(transaction, source_id, &observation.event_id)?;
-    let mut targets = std::collections::BTreeSet::new();
-    if let Some(previous) = &previous {
-        targets.extend(previous.targets.iter().cloned());
-    }
-    targets.extend(new_targets.iter().cloned());
+    let targets = resolve_usage_rollup_targets(
+        previous.as_ref(),
+        scopes,
+        &current_bucket,
+        observation.observed_at_unix_ns,
+    )?;
     for (scope, bucket) in &targets {
         usage_rollup::apply_usage_rollup_in(
             transaction,
@@ -609,15 +592,6 @@ fn apply_usage_rollup_record_in(
             history_sequence,
             cutoff_unix_ns,
         )?;
-        if unresolved_attribution {
-            usage_rollup::mark_usage_rollup_partial_in(
-                transaction,
-                scope,
-                bucket,
-                history_sequence,
-                CoverageReason::UnresolvedAttribution,
-            )?;
-        }
     }
     if previous
         .as_ref()
@@ -634,6 +608,92 @@ fn apply_usage_rollup_record_in(
         )?;
     }
     Ok(())
+}
+
+fn resolve_usage_rollup_targets(
+    previous: Option<&UsageRollupLocator>,
+    scopes: Vec<UsageScope>,
+    current_bucket: &TimeBucket,
+    observed_at_unix_ns: u64,
+) -> Result<BTreeSet<(UsageScope, TimeBucket)>, AdmissionError> {
+    let mut targets = BTreeSet::new();
+    if let Some(previous) = previous {
+        targets.extend(previous.targets.iter().cloned());
+    }
+    for scope in scopes {
+        let existing: Vec<&TimeBucket> = previous
+            .map(|previous| {
+                previous
+                    .targets
+                    .iter()
+                    .filter(|(existing_scope, _)| existing_scope == &scope)
+                    .map(|(_, bucket)| bucket)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if existing.is_empty() {
+            targets.insert((scope, current_bucket.clone()));
+            continue;
+        }
+        if targets.contains(&(scope.clone(), current_bucket.clone())) {
+            continue;
+        }
+        if existing
+            .iter()
+            .any(|bucket| bucket.contains(observed_at_unix_ns))
+        {
+            continue;
+        }
+        if existing
+            .iter()
+            .any(|bucket| bucket.timezone_id() == current_bucket.timezone_id())
+        {
+            targets.insert((scope, current_bucket.clone()));
+            continue;
+        }
+        return Err(AdmissionError::Rollup(
+            "rollup calendar cannot represent corrected rollup target".into(),
+        ));
+    }
+    Ok(targets)
+}
+
+fn resolve_host_rollup_targets(
+    previous: Option<&HostRollupLocator>,
+    current_bucket: &TimeBucket,
+    observed_at_unix_ns: u64,
+) -> Result<BTreeSet<TimeBucket>, AdmissionError> {
+    let mut targets = BTreeSet::new();
+    if let Some(previous) = previous {
+        targets.extend(previous.targets.iter().cloned());
+        if targets.contains(current_bucket) {
+            return Ok(targets);
+        }
+        if previous.targets.is_empty() {
+            targets.insert(current_bucket.clone());
+            return Ok(targets);
+        }
+        if previous
+            .targets
+            .iter()
+            .any(|bucket| bucket.contains(observed_at_unix_ns))
+        {
+            return Ok(targets);
+        }
+        if previous
+            .targets
+            .iter()
+            .any(|bucket| bucket.timezone_id() == current_bucket.timezone_id())
+        {
+            targets.insert(current_bucket.clone());
+            return Ok(targets);
+        }
+        return Err(AdmissionError::Rollup(
+            "rollup calendar cannot represent corrected rollup target".into(),
+        ));
+    }
+    targets.insert(current_bucket.clone());
+    Ok(targets)
 }
 
 fn apply_host_rollup_observation_in(
@@ -655,7 +715,7 @@ fn apply_host_rollup_observation_in(
             "rollup observation timestamp is zero and cannot be bucketed".into(),
         ));
     }
-    let bucket = calendar
+    let current_bucket = calendar
         .hourly_bucket(observation.observed_at_unix_ns)
         .map_err(|error| AdmissionError::Rollup(error.to_owned()))?;
     let record = HostSampleRecord {
@@ -667,11 +727,11 @@ fn apply_host_rollup_observation_in(
     };
     let previous =
         host_rollup::load_host_locator_in(transaction, source_id, &observation.event_id)?;
-    let mut targets = std::collections::BTreeSet::new();
-    if let Some(previous) = &previous {
-        targets.extend(previous.targets.iter().cloned());
-    }
-    targets.insert(bucket);
+    let targets = resolve_host_rollup_targets(
+        previous.as_ref(),
+        &current_bucket,
+        observation.observed_at_unix_ns,
+    )?;
     for bucket in &targets {
         host_rollup::apply_host_rollup_in(
             transaction,

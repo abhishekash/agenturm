@@ -117,6 +117,9 @@ pub enum UsageEvidence {
         nanounits: u64,
         attribution: Option<UsageAttribution>,
     },
+    CreditUsage {
+        nanocredits: u64,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -126,6 +129,8 @@ pub struct UsageRecord {
     pub revision: u32,
     pub observed_at_unix_ns: u64,
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub unresolved_attribution: bool,
     pub evidence: UsageEvidence,
 }
 
@@ -253,6 +258,10 @@ struct UsageAccumulator {
 impl UsageAccumulator {
     fn add(&mut self, record: &UsageRecord, scope: &UsageScope) {
         self.coverage.records_seen = self.coverage.records_seen.saturating_add(1);
+        if record.unresolved_attribution {
+            self.coverage
+                .mark_partial(CoverageReason::UnresolvedAttribution);
+        }
         match &record.evidence {
             UsageEvidence::Native(values) => {
                 self.native.add(*values);
@@ -283,6 +292,10 @@ impl UsageAccumulator {
                 nanounits,
                 ..
             } => self.costs.add(currency, *nanounits, &mut self.coverage),
+            UsageEvidence::CreditUsage { .. } => {
+                self.coverage
+                    .mark_partial(CoverageReason::CreditUsageExcluded);
+            }
         }
     }
 
@@ -498,7 +511,6 @@ impl UsageRollup {
                 && self.bucket.contains(record.observed_at_unix_ns)
             {
                 if self.details.len() >= MAX_USAGE_ROLLUP_DETAILS {
-                    self.coverage.mark_partial(CoverageReason::ScanLimit);
                     return Err("usage rollup detail limit exceeded");
                 }
                 self.tombstones.remove(&key);
@@ -530,7 +542,6 @@ impl UsageRollup {
             return Ok(false);
         }
         if self.details.len() >= MAX_USAGE_ROLLUP_DETAILS {
-            self.coverage.mark_partial(CoverageReason::ScanLimit);
             return Err("usage rollup detail limit exceeded");
         }
         self.details.insert(key, record);
@@ -566,7 +577,7 @@ impl UsageRollup {
         let detail = accumulate_records(self.details.values(), &self.scope);
         combined.absorb(&detail);
         let mut coverage = self.coverage.clone();
-        clear_derived_overlap(&mut coverage);
+        clear_derived_reasons(&mut coverage);
         coverage.details_retained = self.details.len();
         coverage.details_expired = coverage
             .details_expired
@@ -600,10 +611,17 @@ impl UsageRollup {
     }
 }
 
-fn clear_derived_overlap(coverage: &mut RollupCoverage) {
-    if coverage
+fn clear_derived_reasons(coverage: &mut RollupCoverage) {
+    let removed_ambig = coverage
         .partial_reasons
-        .remove(&CoverageReason::AmbiguousUsageOverlap)
+        .remove(&CoverageReason::AmbiguousUsageOverlap);
+    let removed_credit = coverage
+        .partial_reasons
+        .remove(&CoverageReason::CreditUsageExcluded);
+    let removed_unresolved = coverage
+        .partial_reasons
+        .remove(&CoverageReason::UnresolvedAttribution);
+    if (removed_ambig || removed_credit || removed_unresolved)
         && coverage.partial_reasons.is_empty()
     {
         coverage.complete = true;
@@ -644,7 +662,7 @@ fn validate_record(record: &UsageRecord) -> Result<(), &'static str> {
                         .is_some_and(|session| session.is_empty() || session.len() > 256)
             })
         }
-        UsageEvidence::Native(_) => false,
+        UsageEvidence::Native(_) | UsageEvidence::CreditUsage { .. } => false,
     };
     if attribution_is_invalid {
         return Err("usage rollup attribution is invalid");
@@ -678,7 +696,7 @@ fn record_in_scope(record: &UsageRecord, scope: &UsageScope) -> bool {
     let target = match &record.evidence {
         UsageEvidence::Span { attribution, .. }
         | UsageEvidence::ReportedCost { attribution, .. } => attribution.as_ref(),
-        UsageEvidence::Native(_) => None,
+        UsageEvidence::Native(_) | UsageEvidence::CreditUsage { .. } => None,
     };
     target.is_some_and(|target| {
         target.target_source_id == scope.source_id
@@ -839,34 +857,6 @@ pub fn mark_usage_rollup_partial_in(
     } else {
         Ok(false)
     }
-}
-
-/// Create or mark a usage bucket when only unsupported credit evidence was
-/// observed. Credits are never converted into token or reported-cost totals.
-pub(crate) fn mark_usage_rollup_credit_only_in(
-    tx: &Transaction<'_>,
-    scope: &UsageScope,
-    bucket: &TimeBucket,
-    history_sequence: i64,
-) -> Result<(), RollupError> {
-    validate_storage_arguments(scope, bucket, history_sequence)?;
-    let current = load_latest_usage_state(tx, scope, bucket, None)?;
-    let mut state = match current {
-        Some((latest_sequence, state)) => {
-            if history_sequence < latest_sequence {
-                return Err("usage rollup watermark regressed".into());
-            }
-            state
-        }
-        None => UsageRollup::new(bucket.clone(), scope.clone()).map_err(str::to_owned)?,
-    };
-    let before = serde_json::to_string(&state).map_err(|_| "usage rollup serialization failed")?;
-    state.mark_partial(CoverageReason::CreditUsageExcluded);
-    let after = serde_json::to_string(&state).map_err(|_| "usage rollup serialization failed")?;
-    if before != after {
-        store_usage_state(tx, &state, history_sequence)?;
-    }
-    Ok(())
 }
 
 /// Cursor over the persisted usage bucket key in primary-key order.
@@ -1281,7 +1271,7 @@ fn store_usage_state(
     let public = state.query();
     let mut stored_state = state.clone();
     stored_state.coverage = public.coverage.clone();
-    clear_derived_overlap(&mut stored_state.coverage);
+    clear_derived_reasons(&mut stored_state.coverage);
     let state_json = serde_json::to_string(&stored_state)
         .map_err(|_| "usage rollup serialization failed".to_owned())?;
     if state_json.len() > MAX_ROLLUP_STATE_BYTES {

@@ -315,17 +315,19 @@ fn usage_locator_json(
     .unwrap()
 }
 
-fn cost_observation_for(
+fn reported_cost_observation(
+    event: &str,
+    revision: u32,
     at: u64,
     session: &str,
-    trace_id: &str,
-    span_id: &str,
+    span: (&str, &str),
     currency: &str,
     nanounits: u64,
 ) -> StoredObservation {
+    let (trace_id, span_id) = span;
     StoredObservation {
-        event_id: format!("otlp-cost:{trace_id}:{span_id}"),
-        revision: 0,
+        event_id: event.into(),
+        revision,
         identity: session_identity(session),
         observed_at_unix_ns: at,
         kind: ObservationKind::ReportedCost(ReportedCost {
@@ -338,6 +340,25 @@ fn cost_observation_for(
             native_origin: None,
         }),
     }
+}
+
+fn cost_observation_for(
+    at: u64,
+    session: &str,
+    trace_id: &str,
+    span_id: &str,
+    currency: &str,
+    nanounits: u64,
+) -> StoredObservation {
+    reported_cost_observation(
+        &format!("otlp-cost:{trace_id}:{span_id}"),
+        0,
+        at,
+        session,
+        (trace_id, span_id),
+        currency,
+        nanounits,
+    )
 }
 
 fn usage_query(scope: UsageScope, buckets: Vec<TimeBucket>) -> UsageRollupQuery {
@@ -578,6 +599,66 @@ fn v2_e06_missing_unknown_counters_and_partial_buckets_remain_labelled() {
     assert_eq!(credit.combined.reports, 0);
     assert!(
         credit
+            .coverage
+            .partial_reasons
+            .contains(&CoverageReason::CreditUsageExcluded)
+    );
+}
+
+#[test]
+fn v2_e06_credit_only_correction_clears_partial_reason() {
+    let (mut store, _scratch) = open_store("credit-correction");
+    let at = 1_901_232_000_000_000_000u64 + 5 * HOUR_NS;
+    let day = RollupCalendar::utc().daily_bucket(at).unwrap();
+    admit(
+        &mut store,
+        HARNESS,
+        vec![credit_observation("credit-fix", at, "session-a")],
+    );
+    let scope = UsageScope::new(HARNESS, Some("session-a".into())).unwrap();
+    let before = store
+        .query_usage_rollups(
+            &usage_query(scope.clone(), vec![day.clone()]),
+            &allowed(&[HARNESS]),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        before.buckets[0].availability,
+        UsageBucketAvailability::Partial
+    );
+    let before_totals = before.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(before_totals.combined.reports, 0);
+    assert!(
+        before_totals
+            .coverage
+            .partial_reasons
+            .contains(&CoverageReason::CreditUsageExcluded)
+    );
+
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation(
+            "credit-fix",
+            1,
+            at,
+            "session-a",
+            Some(11),
+        )],
+    );
+    let after = store
+        .query_usage_rollups(&usage_query(scope, vec![day]), &allowed(&[HARNESS]), None)
+        .unwrap();
+    assert_eq!(
+        after.buckets[0].availability,
+        UsageBucketAvailability::Available
+    );
+    let after_totals = after.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(after_totals.combined.reports, 1);
+    assert_eq!(after_totals.combined.sums[0], Some(11));
+    assert!(
+        !after_totals
             .coverage
             .partial_reasons
             .contains(&CoverageReason::CreditUsageExcluded)
@@ -1513,6 +1594,101 @@ fn v2_e06_cross_batch_reported_cost_resolves_persisted_trace_spans_and_labels_un
 }
 
 #[test]
+fn v2_e06_unresolved_cost_correction_clears_partial_reason_while_details_retained() {
+    let (mut store, _scratch) = open_store("unresolved-correction");
+    let at = 1_901_232_000_000_000_000u64 + 5 * HOUR_NS;
+    let day = RollupCalendar::utc().daily_bucket(at).unwrap();
+    let trace_id = "00000000000000000000000000000001";
+    let span_id = "00000000000000ff";
+    let event = format!("otlp-cost:{trace_id}:{span_id}");
+    admit(
+        &mut store,
+        OTLP,
+        vec![reported_cost_observation(
+            &event,
+            0,
+            at,
+            "session-a",
+            (trace_id, span_id),
+            "USD",
+            111,
+        )],
+    );
+    let scope = UsageScope::new(OTLP, None).unwrap();
+    let before = store
+        .query_usage_rollups(
+            &usage_query(scope.clone(), vec![day.clone()]),
+            &allowed(&[OTLP]),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        before.buckets[0].availability,
+        UsageBucketAvailability::Partial
+    );
+    let before_totals = before.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(before_totals.costs[0].nanounits, "111");
+    assert_eq!(before_totals.costs[0].reports, 1);
+    assert_eq!(before_totals.coverage.details_retained, 1);
+    assert!(
+        before_totals
+            .coverage
+            .partial_reasons
+            .contains(&CoverageReason::UnresolvedAttribution)
+    );
+
+    admit(
+        &mut store,
+        OTLP,
+        vec![StoredObservation {
+            event_id: format!("otlp:{trace_id}:{span_id}"),
+            revision: 0,
+            identity: session_identity("session-a"),
+            observed_at_unix_ns: at,
+            kind: ObservationKind::TraceSpan(TraceSpan {
+                trace_id: trace_id.into(),
+                span_id: span_id.into(),
+                parent_span_id: None,
+                target_source_id: Some(HARNESS.into()),
+                target_operation_id: None,
+                started_at_unix_ns: at.saturating_sub(1).max(1),
+                status: TraceStatus::Ok,
+            }),
+        }],
+    );
+    admit(
+        &mut store,
+        OTLP,
+        vec![reported_cost_observation(
+            &event,
+            1,
+            at,
+            "session-a",
+            (trace_id, span_id),
+            "USD",
+            222,
+        )],
+    );
+    let after = store
+        .query_usage_rollups(&usage_query(scope, vec![day]), &allowed(&[OTLP]), None)
+        .unwrap();
+    assert_eq!(
+        after.buckets[0].availability,
+        UsageBucketAvailability::Available
+    );
+    let after_totals = after.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(after_totals.costs[0].nanounits, "222");
+    assert_eq!(after_totals.costs[0].reports, 1);
+    assert_eq!(after_totals.coverage.details_retained, 1);
+    assert!(
+        !after_totals
+            .coverage
+            .partial_reasons
+            .contains(&CoverageReason::UnresolvedAttribution)
+    );
+}
+
+#[test]
 fn v2_e06_queries_enforce_authorization_and_do_not_mutate_state() {
     let (mut store, scratch) = open_store("authorization");
     let at = 1_901_232_000_000_000_000u64 + 5 * HOUR_NS;
@@ -1726,6 +1902,133 @@ fn v2_e06_calendar_is_required_and_reconfiguration_only_affects_future_admission
         plus_page.buckets[0].totals.as_ref().unwrap().combined.sums[0],
         Some(7)
     );
+}
+
+#[test]
+fn v2_e06_calendar_reconfiguration_correction_updates_original_usage_bucket_once() {
+    let (mut store, _scratch) = open_store("calendar-correction-usage");
+    let utc = RollupCalendar::utc();
+    let at = 1_901_232_000_000_000_000u64 + 23 * HOUR_NS + 30 * 60 * 1_000_000_000;
+    let utc_day = utc.daily_bucket(at).unwrap();
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation("cal-a", 0, at, "session-a", Some(5))],
+    );
+    let plus = RollupCalendar::new("Test/PlusOne", 3_600, vec![]).unwrap();
+    store.configure_rollup_calendar(&plus).unwrap();
+    let plus_day = plus.daily_bucket(at).unwrap();
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation("cal-b", 0, at, "session-b", Some(7))],
+    );
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation("cal-a", 1, at, "session-a", Some(9))],
+    );
+
+    let scope = UsageScope::new(HARNESS, None).unwrap();
+    let utc_page = store
+        .query_usage_rollups(
+            &usage_query(scope.clone(), vec![utc_day]),
+            &allowed(&[HARNESS]),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        utc_page.buckets[0].availability,
+        UsageBucketAvailability::Available
+    );
+    let utc_totals = utc_page.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(utc_totals.combined.reports, 1);
+    assert_eq!(utc_totals.combined.sums[0], Some(9));
+    assert!(utc_totals.coverage.partial_reasons.is_empty());
+
+    let plus_page = store
+        .query_usage_rollups(
+            &usage_query(scope, vec![plus_day]),
+            &allowed(&[HARNESS]),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        plus_page.buckets[0].availability,
+        UsageBucketAvailability::Available
+    );
+    let plus_totals = plus_page.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(plus_totals.combined.reports, 1);
+    assert_eq!(plus_totals.combined.sums[0], Some(7));
+    assert!(plus_totals.coverage.partial_reasons.is_empty());
+}
+
+#[test]
+fn v2_e06_calendar_reconfiguration_correction_updates_original_host_bucket_once() {
+    let (mut store, _scratch) = open_store("calendar-correction-host");
+    let utc = RollupCalendar::utc();
+    let at = 1_901_232_000_000_000_000u64 + 23 * HOUR_NS + 30 * 60 * 1_000_000_000;
+    let utc_hour = utc.hourly_bucket(at).unwrap();
+    admit(
+        &mut store,
+        HOST,
+        vec![host_observation("host-a", 0, at, 20)],
+    );
+    let plus = RollupCalendar::new("Test/PlusOne", 3_600, vec![]).unwrap();
+    store.configure_rollup_calendar(&plus).unwrap();
+    let plus_hour = plus.hourly_bucket(at).unwrap();
+    admit(
+        &mut store,
+        HOST,
+        vec![host_observation("host-b", 0, at, 30)],
+    );
+    admit(
+        &mut store,
+        HOST,
+        vec![host_observation("host-a", 1, at, 50)],
+    );
+
+    let utc_page = store
+        .query_host_rollups(&host_query(vec![utc_hour]), &allowed(&[HOST]), None)
+        .unwrap();
+    assert_eq!(
+        utc_page.buckets[0].availability,
+        HostBucketAvailability::Available
+    );
+    let utc_totals = utc_page.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(utc_totals.sample_count, 1);
+    assert_eq!(
+        utc_totals
+            .metrics
+            .iter()
+            .find(|metric| metric.metric == HostMetric::Load1mMilli)
+            .unwrap()
+            .sum
+            .as_deref(),
+        Some("50")
+    );
+    assert!(utc_totals.coverage.partial_reasons.is_empty());
+
+    let plus_page = store
+        .query_host_rollups(&host_query(vec![plus_hour]), &allowed(&[HOST]), None)
+        .unwrap();
+    assert_eq!(
+        plus_page.buckets[0].availability,
+        HostBucketAvailability::Available
+    );
+    let plus_totals = plus_page.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(plus_totals.sample_count, 1);
+    assert_eq!(
+        plus_totals
+            .metrics
+            .iter()
+            .find(|metric| metric.metric == HostMetric::Load1mMilli)
+            .unwrap()
+            .sum
+            .as_deref(),
+        Some("30")
+    );
+    assert!(plus_totals.coverage.partial_reasons.is_empty());
 }
 
 #[test]

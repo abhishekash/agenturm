@@ -338,7 +338,6 @@ impl HostRollup {
                 && self.bucket.contains(record.observed_at_unix_ns)
             {
                 if self.details.len() >= MAX_HOST_ROLLUP_DETAILS {
-                    self.coverage.mark_partial(CoverageReason::ScanLimit);
                     return Err("host rollup detail limit exceeded");
                 }
                 self.tombstones.remove(&key);
@@ -368,7 +367,6 @@ impl HostRollup {
             return Ok(false);
         }
         if self.details.len() >= MAX_HOST_ROLLUP_DETAILS {
-            self.coverage.mark_partial(CoverageReason::ScanLimit);
             return Err("host rollup detail limit exceeded");
         }
         self.details.insert(key, record);
