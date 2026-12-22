@@ -210,6 +210,9 @@ pub enum CoverageReason {
     /// Credit usage is intentionally not converted into token or reported-cost
     /// totals; the bucket is marked partial instead of summing unsupported units.
     CreditUsageExcluded,
+    /// Reported cost referenced a span whose attribution target could not be
+    /// resolved from the persisted trace history, so attribution is incomplete.
+    UnresolvedAttribution,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -407,8 +410,8 @@ impl RollupCalendar {
 const ROLLUP_CALENDAR_KEY: &str = "e06.rollup_calendar";
 const MAX_ROLLUP_CALENDAR_BYTES: usize = 512 * 1024;
 
-/// Load the explicitly configured local calendar. A missing calendar defaults
-/// to UTC and never consults the host process timezone.
+/// Load the explicitly configured local calendar. Rollup admission requires
+/// an explicit calendar; the store never guesses a process or UTC timezone.
 pub(crate) fn load_rollup_calendar_in(
     connection: &Connection,
 ) -> Result<RollupCalendar, RollupError> {
@@ -425,7 +428,7 @@ pub(crate) fn load_rollup_calendar_in(
         })
         .map_err(|error| error.to_string())?;
     let Some(value) = value else {
-        return Ok(RollupCalendar::utc());
+        return Err("rollup calendar is not configured".into());
     };
     if value.len() > MAX_ROLLUP_CALENDAR_BYTES {
         return Err("rollup calendar exceeds its byte limit".into());

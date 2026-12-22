@@ -1157,6 +1157,74 @@ fn v2_e06_expiry_folds_exactly_once_and_marks_late_corrections_unverifiable() {
     tx.commit().unwrap();
 }
 
+#[test]
+fn v2_e06_usage_detail_limit_accepts_bound_and_rejects_overflow_without_mutation() {
+    let bound = usage_rollup::MAX_USAGE_ROLLUP_DETAILS;
+    let window = bucket("UTC", "2030-05-01", 30 * DAY_NS, 31 * DAY_NS);
+    let scope = UsageScope::new("harness.fixture", None).unwrap();
+    let mut rollup = UsageRollup::new(window, scope).unwrap();
+    for index in 0..bound {
+        let event = format!("detail-{index:05}");
+        assert!(
+            rollup
+                .apply(native(
+                    "harness.fixture",
+                    &event,
+                    30 * DAY_NS + 1,
+                    "session-a",
+                    Some(1),
+                ))
+                .unwrap()
+        );
+    }
+    let at_bound = rollup.query();
+    assert_eq!(at_bound.native.reports, bound);
+    assert_eq!(at_bound.native.sums[0], Some(bound as u128));
+    assert_eq!(at_bound.coverage.details_retained, bound);
+
+    let overflow = native(
+        "harness.fixture",
+        "detail-overflow",
+        30 * DAY_NS + 1,
+        "session-a",
+        Some(1),
+    );
+    assert_eq!(
+        rollup.apply(overflow),
+        Err("usage rollup detail limit exceeded")
+    );
+    let after_overflow = rollup.query();
+    assert_eq!(after_overflow.native.reports, bound);
+    assert_eq!(after_overflow.native.sums[0], Some(bound as u128));
+    assert_eq!(after_overflow.coverage.details_retained, bound);
+}
+
+#[test]
+fn v2_e06_host_detail_limit_accepts_bound_and_rejects_overflow_without_mutation() {
+    let bound = host_rollup::MAX_HOST_ROLLUP_DETAILS;
+    let window = bucket("UTC", "2030-05-01T10", 10 * HOUR_NS, 11 * HOUR_NS);
+    let mut rollup = HostRollup::new("host.fixture", window).unwrap();
+    for index in 0..bound {
+        let event = format!("detail-{index:05}");
+        assert!(
+            rollup
+                .apply(host_record(&event, 0, 10 * HOUR_NS + 1, Some(1)))
+                .unwrap()
+        );
+    }
+    let at_bound = rollup.query();
+    assert_eq!(at_bound.sample_count, bound);
+    assert_eq!(at_bound.coverage.details_retained, bound);
+
+    assert_eq!(
+        rollup.apply(host_record("detail-overflow", 0, 10 * HOUR_NS + 1, Some(1))),
+        Err("host rollup detail limit exceeded")
+    );
+    let after_overflow = rollup.query();
+    assert_eq!(after_overflow.sample_count, bound);
+    assert_eq!(after_overflow.coverage.details_retained, bound);
+}
+
 fn table_columns(connection: &Connection, table: &str) -> Vec<String> {
     let mut statement = connection
         .prepare(&format!("PRAGMA table_info({table})"))

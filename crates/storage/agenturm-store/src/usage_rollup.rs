@@ -869,31 +869,93 @@ pub(crate) fn mark_usage_rollup_credit_only_in(
     Ok(())
 }
 
-/// List every persisted usage bucket (latest row per bucket key) so retention
-/// can fold expired detail before observations are deleted.
-pub(crate) fn list_usage_rollup_buckets_in(
+/// Cursor over the persisted usage bucket key in primary-key order.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct UsageBucketCursor {
+    pub source_id: String,
+    pub session_id: String,
+    pub timezone_id: String,
+    pub local_label: String,
+    pub bucket_start_unix_ns: i64,
+    pub bucket_end_unix_ns: i64,
+}
+
+impl UsageBucketCursor {
+    pub(crate) fn from_bucket(
+        scope: &UsageScope,
+        bucket: &TimeBucket,
+    ) -> Result<Self, RollupError> {
+        let start = i64::try_from(bucket.start_unix_ns())
+            .map_err(|_| "usage rollup bucket start exceeds SQLite INTEGER".to_owned())?;
+        let end = i64::try_from(bucket.end_unix_ns())
+            .map_err(|_| "usage rollup bucket end exceeds SQLite INTEGER".to_owned())?;
+        Ok(Self {
+            source_id: scope.source_id.clone(),
+            session_id: scope.session_id.clone().unwrap_or_default(),
+            timezone_id: bucket.timezone_id().to_owned(),
+            local_label: bucket.local_label().to_owned(),
+            bucket_start_unix_ns: start,
+            bucket_end_unix_ns: end,
+        })
+    }
+}
+
+/// List one bounded page of persisted usage buckets (latest row per bucket
+/// key) in primary-key order starting strictly after `cursor`.
+pub(crate) fn list_usage_rollup_buckets_batch_in(
     tx: &Transaction<'_>,
+    cursor: Option<&UsageBucketCursor>,
+    limit: usize,
 ) -> Result<Vec<(UsageScope, TimeBucket)>, RollupError> {
+    if limit == 0 {
+        return Err("usage rollup bucket page limit must be positive".into());
+    }
+    let limit = i64::try_from(limit).map_err(|_| "usage rollup bucket page limit is invalid")?;
+    let cursor_source = cursor.map(|value| value.source_id.as_str());
+    let cursor_session = cursor.map(|value| value.session_id.as_str());
+    let cursor_timezone = cursor.map(|value| value.timezone_id.as_str());
+    let cursor_label = cursor.map(|value| value.local_label.as_str());
+    let cursor_start = cursor.map(|value| value.bucket_start_unix_ns);
+    let cursor_end = cursor.map(|value| value.bucket_end_unix_ns);
     let mut statement = tx
         .prepare(
             "SELECT source_id, session_id, timezone_id, local_label,
                     bucket_start_unix_ns, bucket_end_unix_ns
              FROM agenturm_e06_usage_rollups
+             WHERE (?1 IS NULL OR
+                    (source_id, session_id, timezone_id, local_label,
+                     bucket_start_unix_ns, bucket_end_unix_ns)
+                    > (?2, ?3, ?4, ?5, ?6, ?7))
              GROUP BY source_id, session_id, timezone_id, local_label,
-                      bucket_start_unix_ns, bucket_end_unix_ns",
+                      bucket_start_unix_ns, bucket_end_unix_ns
+             ORDER BY source_id, session_id, timezone_id, local_label,
+                      bucket_start_unix_ns, bucket_end_unix_ns
+             LIMIT ?8",
         )
         .map_err(|error| error.to_string())?;
     let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-            ))
-        })
+        .query_map(
+            params![
+                cursor_source,
+                cursor_source,
+                cursor_session,
+                cursor_timezone,
+                cursor_label,
+                cursor_start,
+                cursor_end,
+                limit
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            },
+        )
         .map_err(|error| error.to_string())?;
     let mut buckets = Vec::new();
     for row in rows {
@@ -901,15 +963,141 @@ pub(crate) fn list_usage_rollup_buckets_in(
             row.map_err(|error| error.to_string())?;
         let scope = UsageScope::new(source_id, (!session_id.is_empty()).then_some(session_id))
             .map_err(str::to_owned)?;
-        let bucket = TimeBucket::new(timezone_id, local_label, start as u64, end as u64)
-            .map_err(str::to_owned)?;
+        let start = u64::try_from(start).map_err(|_| "usage rollup bucket start is invalid")?;
+        let end = u64::try_from(end).map_err(|_| "usage rollup bucket end is invalid")?;
+        let bucket =
+            TimeBucket::new(timezone_id, local_label, start, end).map_err(str::to_owned)?;
         buckets.push((scope, bucket));
     }
     Ok(buckets)
 }
 
-const USAGE_LOCATOR_KEY: &str = "e06.usage_rollup_locators";
-const MAX_USAGE_ROLLUP_LOCATORS: usize = 16_384;
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct UsageRollupVersionCursor {
+    pub source_id: String,
+    pub session_id: String,
+    pub timezone_id: String,
+    pub local_label: String,
+    pub bucket_start_unix_ns: i64,
+    pub bucket_end_unix_ns: i64,
+    pub history_sequence: i64,
+}
+
+/// Drop one bounded page of superseded usage rollup versions. Cursor advances
+/// over the table's primary key even for retained latest rows so cleanup is
+/// resumable without an unbounded scan or delete.
+pub(crate) fn cleanup_usage_rollup_versions_batch_in(
+    tx: &Transaction<'_>,
+    raw_floor: i64,
+    cursor: Option<&UsageRollupVersionCursor>,
+    limit: usize,
+) -> Result<(Option<UsageRollupVersionCursor>, bool, usize), RollupError> {
+    if limit == 0 {
+        return Err("usage rollup version cleanup limit must be positive".into());
+    }
+    let limit =
+        i64::try_from(limit).map_err(|_| "usage rollup version cleanup limit is invalid")?;
+    let cursor_source = cursor.map(|value| value.source_id.as_str());
+    let cursor_session = cursor.map(|value| value.session_id.as_str());
+    let cursor_timezone = cursor.map(|value| value.timezone_id.as_str());
+    let cursor_label = cursor.map(|value| value.local_label.as_str());
+    let cursor_start = cursor.map(|value| value.bucket_start_unix_ns);
+    let cursor_end = cursor.map(|value| value.bucket_end_unix_ns);
+    let cursor_sequence = cursor.map(|value| value.history_sequence);
+    let rows = {
+        let mut statement = tx
+            .prepare(
+                "SELECT source_id, session_id, timezone_id, local_label,
+                        bucket_start_unix_ns, bucket_end_unix_ns, history_sequence
+                 FROM agenturm_e06_usage_rollups
+                 WHERE (?1 IS NULL OR
+                        (source_id, session_id, timezone_id, local_label,
+                         bucket_start_unix_ns, bucket_end_unix_ns, history_sequence)
+                        > (?2, ?3, ?4, ?5, ?6, ?7, ?8))
+                 ORDER BY source_id, session_id, timezone_id, local_label,
+                          bucket_start_unix_ns, bucket_end_unix_ns, history_sequence
+                 LIMIT ?9",
+            )
+            .map_err(|error| error.to_string())?;
+        let mapped = statement
+            .query_map(
+                params![
+                    cursor_source,
+                    cursor_source,
+                    cursor_session,
+                    cursor_timezone,
+                    cursor_label,
+                    cursor_start,
+                    cursor_end,
+                    cursor_sequence,
+                    limit
+                ],
+                |row| {
+                    Ok(UsageRollupVersionCursor {
+                        source_id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        timezone_id: row.get(2)?,
+                        local_label: row.get(3)?,
+                        bucket_start_unix_ns: row.get(4)?,
+                        bucket_end_unix_ns: row.get(5)?,
+                        history_sequence: row.get(6)?,
+                    })
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let mut collected = Vec::new();
+        for row in mapped {
+            collected.push(row.map_err(|error| error.to_string())?);
+        }
+        collected
+    };
+    let selected = rows.len();
+    let exhausted = selected < limit as usize;
+    let mut last = None;
+    for row in rows {
+        let latest: i64 = tx
+            .query_row(
+                "SELECT MAX(history_sequence) FROM agenturm_e06_usage_rollups
+                 WHERE source_id = ?1 AND session_id = ?2 AND timezone_id = ?3
+                   AND local_label = ?4 AND bucket_start_unix_ns = ?5
+                   AND bucket_end_unix_ns = ?6",
+                params![
+                    row.source_id,
+                    row.session_id,
+                    row.timezone_id,
+                    row.local_label,
+                    row.bucket_start_unix_ns,
+                    row.bucket_end_unix_ns
+                ],
+                |result| result.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if row.history_sequence < raw_floor && row.history_sequence < latest {
+            tx.execute(
+                "DELETE FROM agenturm_e06_usage_rollups
+                 WHERE source_id = ?1 AND session_id = ?2 AND timezone_id = ?3
+                   AND local_label = ?4 AND bucket_start_unix_ns = ?5
+                   AND bucket_end_unix_ns = ?6 AND history_sequence = ?7",
+                params![
+                    row.source_id,
+                    row.session_id,
+                    row.timezone_id,
+                    row.local_label,
+                    row.bucket_start_unix_ns,
+                    row.bucket_end_unix_ns,
+                    row.history_sequence
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        last = Some(row);
+    }
+    Ok((last, exhausted, selected))
+}
+
+const USAGE_LOCATOR_KEY_PREFIX: &str = "e06.usage_rollup_locator";
+const MAX_ROLLUP_LOCATOR_TARGETS: usize = 64;
+const MAX_ROLLUP_LOCATOR_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct UsageRollupLocator {
@@ -919,47 +1107,99 @@ pub(crate) struct UsageRollupLocator {
     pub targets: Vec<(UsageScope, TimeBucket)>,
 }
 
-pub(crate) type UsageLocatorMap = BTreeMap<String, UsageRollupLocator>;
+pub(crate) fn usage_locator_key(source_id: &str, event_id: &str) -> String {
+    format!(
+        "{USAGE_LOCATOR_KEY_PREFIX}:{}:{source_id}:{event_id}",
+        source_id.len()
+    )
+}
 
-pub(crate) fn load_usage_locators_in(tx: &Transaction<'_>) -> Result<UsageLocatorMap, RollupError> {
+fn validate_locator_identity(source_id: &str, event_id: &str) -> Result<(), RollupError> {
+    if source_id.is_empty()
+        || source_id.len() > 128
+        || source_id.bytes().any(|byte| byte.is_ascii_control())
+        || event_id.is_empty()
+        || event_id.len() > 512
+        || event_id.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err("usage rollup locator identity is invalid".into());
+    }
+    Ok(())
+}
+
+fn validate_usage_locator(locator: &UsageRollupLocator) -> Result<(), RollupError> {
+    validate_locator_identity(&locator.source_id, &locator.event_id)?;
+    if locator.targets.len() > MAX_ROLLUP_LOCATOR_TARGETS {
+        return Err("usage rollup locator exceeds its target bound".into());
+    }
+    for (scope, bucket) in &locator.targets {
+        UsageScope::new(scope.source_id.clone(), scope.session_id.clone())
+            .map_err(str::to_owned)?;
+        bucket.validate().map_err(str::to_owned)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn load_usage_locator_in(
+    tx: &Transaction<'_>,
+    source_id: &str,
+    event_id: &str,
+) -> Result<Option<UsageRollupLocator>, RollupError> {
+    validate_locator_identity(source_id, event_id)?;
+    let key = usage_locator_key(source_id, event_id);
     let value: Option<String> = tx
         .query_row(
             "SELECT value FROM agenturm_store_meta WHERE key = ?1",
-            params![USAGE_LOCATOR_KEY],
+            params![key],
             |row| row.get(0),
         )
         .optional()
         .map_err(|error| error.to_string())?;
     let Some(value) = value else {
-        return Ok(BTreeMap::new());
+        return Ok(None);
     };
-    if value.len() > MAX_ROLLUP_STATE_BYTES {
-        return Err("usage rollup locator index exceeds its byte limit".into());
+    if value.len() > MAX_ROLLUP_LOCATOR_BYTES {
+        return Err("usage rollup locator exceeds its byte limit".into());
     }
-    let locators: UsageLocatorMap = serde_json::from_str(&value)
-        .map_err(|_| "usage rollup locator index is invalid".to_owned())?;
-    if locators.len() > MAX_USAGE_ROLLUP_LOCATORS {
-        return Err("usage rollup locator index exceeds its bound".into());
+    let locator: UsageRollupLocator =
+        serde_json::from_str(&value).map_err(|_| "usage rollup locator is invalid".to_owned())?;
+    validate_usage_locator(&locator)?;
+    if locator.source_id != source_id || locator.event_id != event_id {
+        return Err("usage rollup locator identity does not match its key".into());
     }
-    Ok(locators)
+    Ok(Some(locator))
 }
 
-pub(crate) fn store_usage_locators_in(
+pub(crate) fn store_usage_locator_in(
     tx: &Transaction<'_>,
-    locators: &UsageLocatorMap,
+    locator: &UsageRollupLocator,
 ) -> Result<(), RollupError> {
-    if locators.len() > MAX_USAGE_ROLLUP_LOCATORS {
-        return Err("usage rollup locator index exceeds its bound".into());
-    }
-    let value = serde_json::to_string(locators)
+    validate_usage_locator(locator)?;
+    let value = serde_json::to_string(locator)
         .map_err(|_| "usage rollup locator serialization failed".to_owned())?;
-    if value.len() > MAX_ROLLUP_STATE_BYTES {
-        return Err("usage rollup locator index exceeds its byte limit".into());
+    if value.len() > MAX_ROLLUP_LOCATOR_BYTES {
+        return Err("usage rollup locator exceeds its byte limit".into());
     }
+    let key = usage_locator_key(&locator.source_id, &locator.event_id);
     tx.execute(
         "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![USAGE_LOCATOR_KEY, value],
+        params![key, value],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn delete_usage_locator_in(
+    tx: &Transaction<'_>,
+    source_id: &str,
+    event_id: &str,
+) -> Result<(), RollupError> {
+    validate_locator_identity(source_id, event_id)?;
+    let key = usage_locator_key(source_id, event_id);
+    tx.execute(
+        "DELETE FROM agenturm_store_meta WHERE key = ?1",
+        params![key],
     )
     .map_err(|error| error.to_string())?;
     Ok(())

@@ -2,19 +2,19 @@
 //! correction, retention and authorized-read paths. Synthetic fixtures only.
 
 use agenturm_kernel::{
-    HostPlatform, HostSample, ReadSnapshot, ReportedCost, SpanTokenUsage, TraceSpan,
-    TraceSpanIdentity, TraceStatus,
+    HostPlatform, HostSample, ObservationQuery, ReadSnapshot, ReportedCost, SpanTokenUsage,
+    TraceSpan, TraceSpanIdentity, TraceStatus,
 };
 use agenturm_store::{
-    BucketZoneIdentity, CalendarTransition, CompactStore, CoverageReason, HostBucketAvailability,
+    CalendarTransition, CompactCapability, CompactStore, CoverageReason, HostBucketAvailability,
     HostMetric, HostRollupQuery, ObservationBatch, ObservationIdentity, ObservationKind,
-    RollupCalendar, StoredObservation, StoredScope, TimeBucket, UsageBucketAvailability,
-    UsageEvidence, UsageRollupQuery, UsageScope, UsageValues,
+    RollupCalendar, StoreError, StoredObservation, StoredScope, TimeBucket,
+    UsageBucketAvailability, UsageRollupQuery, UsageScope,
 };
 use rusqlite::Connection;
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,7 +36,8 @@ impl Scratch {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
-        let root = Path::new("/tmp/opencode/agenturm-e06-tests")
+        let root = std::env::temp_dir()
+            .join("agenturm-e06-tests")
             .join(format!("{label}-{}-{stamp}-{sequence}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         Self { root }
@@ -55,7 +56,13 @@ impl Drop for Scratch {
 
 fn open_store(label: &str) -> (CompactStore, Scratch) {
     let scratch = Scratch::new(label);
-    let store = CompactStore::create_fresh_v3(scratch.db()).unwrap();
+    let mut store = CompactStore::create_fresh_v3(scratch.db()).unwrap();
+    store
+        .enable_unadvertised_rollup_lifecycle_for_test()
+        .unwrap();
+    store
+        .configure_rollup_calendar(&RollupCalendar::utc())
+        .unwrap();
     (store, scratch)
 }
 
@@ -214,8 +221,8 @@ fn host_observation(event: &str, revision: u32, at: u64, load: u64) -> StoredObs
     }
 }
 
-fn admit(
-    store: &mut CompactStore,
+fn build_batch(
+    store: &CompactStore,
     source: &str,
     observations: Vec<StoredObservation>,
 ) -> ObservationBatch {
@@ -224,15 +231,113 @@ fn admit(
         "cursor-{}",
         store.history_identity().unwrap_or_default().len() + observations.len()
     );
-    let batch = ObservationBatch::new_deterministic(
+    ObservationBatch::new_deterministic(
         source,
         expected,
         format!("{next}-{}", observations[0].event_id),
         observations,
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn admit(
+    store: &mut CompactStore,
+    source: &str,
+    observations: Vec<StoredObservation>,
+) -> ObservationBatch {
+    let batch = build_batch(store, source, observations);
     store.admit_batch(&batch).unwrap();
     batch
+}
+
+fn try_admit(
+    store: &mut CompactStore,
+    source: &str,
+    observations: Vec<StoredObservation>,
+) -> Result<ObservationBatch, StoreError> {
+    let batch = build_batch(store, source, observations);
+    store.admit_batch(&batch)?;
+    Ok(batch)
+}
+
+fn raw(scratch: &Scratch) -> Connection {
+    Connection::open(scratch.db()).unwrap()
+}
+
+fn scalar_i64(connection: &Connection, sql: &str) -> i64 {
+    connection.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+fn table_exists(connection: &Connection, table: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+}
+
+fn usage_locator_key(source: &str, event: &str) -> String {
+    format!("e06.usage_rollup_locator:{}:{source}:{event}", source.len())
+}
+
+fn host_locator_key(source: &str, event: &str) -> String {
+    format!("e06.host_rollup_locator:{}:{source}:{event}", source.len())
+}
+
+fn usage_locator_json(
+    source: &str,
+    event: &str,
+    revision: u32,
+    targets: &[(UsageScope, TimeBucket)],
+) -> String {
+    let entries = targets
+        .iter()
+        .map(|(scope, bucket)| {
+            serde_json::json!([
+                {"source_id": scope.source_id, "session_id": scope.session_id},
+                {
+                    "timezone_id": bucket.timezone_id(),
+                    "local_label": bucket.local_label(),
+                    "start_unix_ns": bucket.start_unix_ns(),
+                    "end_unix_ns": bucket.end_unix_ns(),
+                }
+            ])
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_string(&serde_json::json!({
+        "source_id": source,
+        "event_id": event,
+        "revision": revision,
+        "targets": entries,
+    }))
+    .unwrap()
+}
+
+fn cost_observation_for(
+    at: u64,
+    session: &str,
+    trace_id: &str,
+    span_id: &str,
+    currency: &str,
+    nanounits: u64,
+) -> StoredObservation {
+    StoredObservation {
+        event_id: format!("otlp-cost:{trace_id}:{span_id}"),
+        revision: 0,
+        identity: session_identity(session),
+        observed_at_unix_ns: at,
+        kind: ObservationKind::ReportedCost(ReportedCost {
+            currency: currency.into(),
+            nanounits,
+            span: Some(TraceSpanIdentity {
+                trace_id: trace_id.into(),
+                span_id: span_id.into(),
+            }),
+            native_origin: None,
+        }),
+    }
 }
 
 fn usage_query(scope: UsageScope, buckets: Vec<TimeBucket>) -> UsageRollupQuery {
@@ -725,9 +830,1404 @@ fn v2_e06_expiry_retains_folded_totals_once_and_marks_late_corrections_unverifia
     );
 }
 
-#[allow(dead_code)]
-fn _unused_connection_probe() {
-    let _ = Connection::open_in_memory();
-    let _ = BucketZoneIdentity::new("UTC").unwrap();
-    let _ = UsageEvidence::Native(UsageValues::new([None; 6]));
+#[test]
+fn v2_e06_unadvertised_rollup_contract_and_zero_timestamp_production_admission() {
+    let scratch = Scratch::new("unadvertised");
+    let mut store = CompactStore::create_fresh_v3(scratch.db()).unwrap();
+    assert!(
+        !store
+            .available_capabilities()
+            .contains(&CompactCapability::UsageRollups)
+    );
+    assert!(
+        !store
+            .available_capabilities()
+            .contains(&CompactCapability::HostRollups)
+    );
+    assert!(
+        store
+            .require_capability(CompactCapability::UsageRollups)
+            .is_err()
+    );
+    assert!(
+        store
+            .require_capability(CompactCapability::HostRollups)
+            .is_err()
+    );
+
+    let calendar_error = store
+        .configure_rollup_calendar(&RollupCalendar::utc())
+        .unwrap_err();
+    assert!(matches!(
+        calendar_error,
+        StoreError::UnsupportedCompactCapability(_)
+    ));
+    let query_error = store
+        .query_usage_rollups(
+            &usage_query(
+                UsageScope::new(HARNESS, None).unwrap(),
+                vec![utc_bucket("2030-04-01", 1_901_232_000)],
+            ),
+            &allowed(&[HARNESS]),
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        query_error,
+        StoreError::UnsupportedCompactCapability(_)
+    ));
+    let host_error = store
+        .query_host_rollups(
+            &host_query(vec![bucket(
+                "UTC",
+                "2030-04-01T10",
+                1_901_232_000 * 1_000_000_000,
+                1_901_232_000 * 1_000_000_000 + HOUR_NS,
+            )]),
+            &allowed(&[HOST]),
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        host_error,
+        StoreError::UnsupportedCompactCapability(_)
+    ));
+    let prune_error = store.prune_observations_before(1_901_232_000).unwrap_err();
+    assert!(matches!(
+        prune_error,
+        StoreError::UnsupportedCompactCapability(_)
+    ));
+
+    admit(
+        &mut store,
+        HARNESS,
+        vec![
+            credit_observation("zero-credit", 0, "session-a"),
+            usage_observation("zero-usage", 0, 0, "session-a", Some(4)),
+        ],
+    );
+    admit(
+        &mut store,
+        HOST,
+        vec![host_observation("zero-host", 0, 0, 7)],
+    );
+    let rows = store
+        .query_observations(&ObservationQuery::latest(100))
+        .unwrap();
+    assert!(!rows.observations.is_empty());
+    let raw_connection = raw(&scratch);
+    assert_eq!(
+        scalar_i64(
+            &raw_connection,
+            "SELECT COUNT(*) FROM agenturm_observations"
+        ),
+        3
+    );
+    assert_eq!(
+        scalar_i64(
+            &raw_connection,
+            "SELECT COUNT(*) FROM agenturm_e06_usage_rollups"
+        ),
+        0
+    );
+    assert_eq!(
+        scalar_i64(
+            &raw_connection,
+            "SELECT COUNT(*) FROM agenturm_e06_host_rollups"
+        ),
+        0
+    );
+    assert_eq!(
+        scalar_i64(
+            &raw_connection,
+            "SELECT COUNT(*) FROM agenturm_store_meta WHERE key LIKE 'e06.usage_rollup_locator:%' OR key LIKE 'e06.host_rollup_locator:%'"
+        ),
+        0
+    );
+    let opt_in_after_history = store
+        .enable_unadvertised_rollup_lifecycle_for_test()
+        .unwrap_err();
+    assert!(
+        opt_in_after_history
+            .to_string()
+            .contains("fresh store with no admitted history")
+    );
+    drop(store);
+    let reopened = CompactStore::open_existing(scratch.db()).unwrap();
+    assert!(
+        !reopened
+            .available_capabilities()
+            .contains(&CompactCapability::UsageRollups)
+    );
+    assert!(
+        !reopened
+            .available_capabilities()
+            .contains(&CompactCapability::HostRollups)
+    );
+    let historical_error = reopened
+        .query_usage_rollups(
+            &usage_query(
+                UsageScope::new(HARNESS, None).unwrap(),
+                vec![utc_bucket("2030-04-01", 1_901_232_000)],
+            ),
+            &allowed(&[HARNESS]),
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        historical_error,
+        StoreError::UnsupportedCompactCapability(_)
+    ));
+    assert!(
+        !reopened
+            .query_observations(&ObservationQuery::latest(100))
+            .unwrap()
+            .observations
+            .is_empty()
+    );
+    assert_eq!(
+        scalar_i64(
+            &raw_connection,
+            "SELECT COUNT(*) FROM agenturm_observations"
+        ),
+        3
+    );
+}
+
+#[test]
+fn v2_e06_zero_timestamp_rollup_admission_fails_atomically() {
+    let (mut store, scratch) = open_store("zero-rollup");
+    let credit_error = try_admit(
+        &mut store,
+        HARNESS,
+        vec![credit_observation("zero-credit", 0, "session-a")],
+    )
+    .unwrap_err();
+    assert!(credit_error.to_string().contains("timestamp is zero"));
+    let usage_error = try_admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation("zero-usage", 0, 0, "session-a", Some(3))],
+    )
+    .unwrap_err();
+    assert!(usage_error.to_string().contains("timestamp is zero"));
+    let host_error = try_admit(
+        &mut store,
+        HOST,
+        vec![host_observation("zero-host", 0, 0, 5)],
+    )
+    .unwrap_err();
+    assert!(host_error.to_string().contains("timestamp is zero"));
+    let connection = raw(&scratch);
+    assert_eq!(
+        scalar_i64(&connection, "SELECT COUNT(*) FROM agenturm_observations"),
+        0
+    );
+    assert_eq!(
+        scalar_i64(&connection, "SELECT COUNT(*) FROM agenturm_history_batches"),
+        0
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_e06_usage_rollups"
+        ),
+        0
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_e06_host_rollups"
+        ),
+        0
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_store_meta WHERE key LIKE 'e06.usage_rollup_locator:%' OR key LIKE 'e06.host_rollup_locator:%'"
+        ),
+        0
+    );
+    assert!(store.source_cursor(HARNESS).unwrap().is_none());
+    assert!(store.source_cursor(HOST).unwrap().is_none());
+
+    let at = 1_901_232_000_000_000_000u64 + 5 * HOUR_NS;
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation(
+            "valid-usage",
+            0,
+            at,
+            "session-a",
+            Some(9),
+        )],
+    );
+    let day = RollupCalendar::utc().daily_bucket(at).unwrap();
+    let page = store
+        .query_usage_rollups(
+            &usage_query(UsageScope::new(HARNESS, None).unwrap(), vec![day.clone()]),
+            &allowed(&[HARNESS]),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        page.buckets[0].availability,
+        UsageBucketAvailability::Available
+    );
+    assert_eq!(
+        page.buckets[0].totals.as_ref().unwrap().combined.sums[0],
+        Some(9)
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_e06_usage_rollups WHERE bucket_start_unix_ns = 0"
+        ),
+        0
+    );
+}
+
+#[test]
+fn v2_e06_rollup_failure_rolls_back_batch_and_retry_succeeds() {
+    let (mut store, scratch) = open_store("rollback");
+    let at = 1_901_232_000_000_000_000u64 + 5 * HOUR_NS;
+    let event = "rollback-usage";
+    let connection = raw(&scratch);
+    connection
+        .execute(
+            "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, 'not-json')",
+            [usage_locator_key(HARNESS, event)],
+        )
+        .unwrap();
+    let batch = build_batch(
+        &store,
+        HARNESS,
+        vec![usage_observation(event, 0, at, "session-a", Some(5))],
+    );
+    let error = store.admit_batch(&batch).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("usage rollup locator is invalid")
+    );
+    assert_eq!(
+        scalar_i64(&connection, "SELECT COUNT(*) FROM agenturm_observations"),
+        0
+    );
+    assert_eq!(
+        scalar_i64(&connection, "SELECT COUNT(*) FROM agenturm_history_batches"),
+        0
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_e06_usage_rollups"
+        ),
+        0
+    );
+    assert!(store.source_cursor(HARNESS).unwrap().is_none());
+    connection
+        .execute(
+            "DELETE FROM agenturm_store_meta WHERE key = ?1",
+            [usage_locator_key(HARNESS, event)],
+        )
+        .unwrap();
+    store.admit_batch(&batch).unwrap();
+    assert_eq!(
+        scalar_i64(&connection, "SELECT COUNT(*) FROM agenturm_observations"),
+        1
+    );
+    let day = RollupCalendar::utc().daily_bucket(at).unwrap();
+    let page = store
+        .query_usage_rollups(
+            &usage_query(UsageScope::new(HARNESS, None).unwrap(), vec![day]),
+            &allowed(&[HARNESS]),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        page.buckets[0].totals.as_ref().unwrap().combined.sums[0],
+        Some(5)
+    );
+
+    let host_event = "rollback-host";
+    connection
+        .execute(
+            "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, 'not-json')",
+            [host_locator_key(HOST, host_event)],
+        )
+        .unwrap();
+    let host_batch = build_batch(&store, HOST, vec![host_observation(host_event, 0, at, 11)]);
+    let host_error = store.admit_batch(&host_batch).unwrap_err();
+    assert!(
+        host_error
+            .to_string()
+            .contains("host rollup locator is invalid")
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_observations WHERE event_id = 'rollback-host'"
+        ),
+        0
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_e06_host_rollups"
+        ),
+        0
+    );
+    connection
+        .execute(
+            "DELETE FROM agenturm_store_meta WHERE key = ?1",
+            [host_locator_key(HOST, host_event)],
+        )
+        .unwrap();
+    store.admit_batch(&host_batch).unwrap();
+    let hour = RollupCalendar::utc().hourly_bucket(at).unwrap();
+    let host_page = store
+        .query_host_rollups(
+            &HostRollupQuery::new(HOST, "UTC", vec![hour]).unwrap(),
+            &allowed(&[HOST]),
+            None,
+        )
+        .unwrap();
+    let host_totals = host_page.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(host_totals.sample_count, 1);
+    assert_eq!(
+        host_totals
+            .metrics
+            .iter()
+            .find(|metric| metric.metric == HostMetric::Load1mMilli)
+            .unwrap()
+            .sum
+            .as_deref(),
+        Some("11")
+    );
+}
+
+#[test]
+fn v2_e06_usage_locator_limits_accept_bound_and_reject_overage_atomically() {
+    let (mut store, scratch) = open_store("usage-locator");
+    let at = 1_901_232_000_000_000_000u64 + 5 * HOUR_NS;
+    let day = RollupCalendar::utc().daily_bucket(at).unwrap();
+    let event = "usage-bound";
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation(event, 0, at, "session-a", Some(1))],
+    );
+    let connection = raw(&scratch);
+    let mut targets = vec![
+        (UsageScope::new(HARNESS, None).unwrap(), day.clone()),
+        (
+            UsageScope::new(HARNESS, Some("session-a".into())).unwrap(),
+            day.clone(),
+        ),
+    ];
+    for index in 0..62 {
+        targets.push((
+            UsageScope::new(HARNESS, Some(format!("session-seed-{index}"))).unwrap(),
+            day.clone(),
+        ));
+    }
+    assert_eq!(targets.len(), 64);
+    let seeded = usage_locator_json(HARNESS, event, 0, &targets);
+    assert!(seeded.len() <= 16_384);
+    connection
+        .execute(
+            "UPDATE agenturm_store_meta SET value = ?1 WHERE key = ?2",
+            rusqlite::params![seeded, usage_locator_key(HARNESS, event)],
+        )
+        .unwrap();
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation(event, 1, at, "session-a", Some(2))],
+    );
+    let stored_rev1: String = connection
+        .query_row(
+            "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+            [usage_locator_key(HARNESS, event)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&stored_rev1).unwrap();
+    assert_eq!(parsed["revision"], 1);
+    assert_eq!(parsed["targets"].as_array().unwrap().len(), 64);
+
+    let over_error = try_admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation(event, 2, at, "session-b", Some(4))],
+    )
+    .unwrap_err();
+    assert!(
+        over_error
+            .to_string()
+            .contains("usage rollup locator exceeds its target bound")
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_observations WHERE event_id = 'usage-bound' AND revision = 2"
+        ),
+        0
+    );
+    let stored_after_over: String = connection
+        .query_row(
+            "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+            [usage_locator_key(HARNESS, event)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let parsed_after_over: serde_json::Value = serde_json::from_str(&stored_after_over).unwrap();
+    assert_eq!(parsed_after_over["revision"], 1);
+    let page = store
+        .query_usage_rollups(
+            &usage_query(UsageScope::new(HARNESS, None).unwrap(), vec![day.clone()]),
+            &allowed(&[HARNESS]),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        page.buckets[0].totals.as_ref().unwrap().combined.sums[0],
+        Some(2)
+    );
+
+    let byte_event = "usage-bytes";
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation(byte_event, 0, at, "session-b", Some(1))],
+    );
+    let long_session = "s".repeat(240);
+    let mut byte_targets = vec![(UsageScope::new(HARNESS, None).unwrap(), day.clone())];
+    for index in 0..63 {
+        byte_targets.push((
+            UsageScope::new(HARNESS, Some(format!("{long_session}-{index:02}"))).unwrap(),
+            day.clone(),
+        ));
+    }
+    assert_eq!(byte_targets.len(), 64);
+    let oversized = usage_locator_json(HARNESS, byte_event, 0, &byte_targets);
+    assert!(oversized.len() > 16_384);
+    connection
+        .execute(
+            "UPDATE agenturm_store_meta SET value = ?1 WHERE key = ?2",
+            rusqlite::params![oversized, usage_locator_key(HARNESS, byte_event)],
+        )
+        .unwrap();
+    let byte_error = try_admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation(byte_event, 1, at, "session-b", Some(3))],
+    )
+    .unwrap_err();
+    assert!(
+        byte_error
+            .to_string()
+            .contains("usage rollup locator exceeds its byte limit")
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_observations WHERE event_id = 'usage-bytes' AND revision = 1"
+        ),
+        0
+    );
+}
+
+#[test]
+fn v2_e06_host_locator_union_accepts_64_buckets_and_rejects_65th_atomically() {
+    let (mut store, scratch) = open_store("host-locator");
+    let base = 1_901_232_000_000_000_000u64 + 5 * HOUR_NS;
+    let event = "host-moving";
+    for index in 0..64u32 {
+        admit(
+            &mut store,
+            HOST,
+            vec![host_observation(
+                event,
+                index,
+                base + u64::from(index) * HOUR_NS,
+                u64::from(index) + 1,
+            )],
+        );
+    }
+    let connection = raw(&scratch);
+    let stored: String = connection
+        .query_row(
+            "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+            [host_locator_key(HOST, event)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(parsed["revision"], 63);
+    assert_eq!(parsed["targets"].as_array().unwrap().len(), 64);
+
+    let over_error = try_admit(
+        &mut store,
+        HOST,
+        vec![host_observation(event, 64, base + 64 * HOUR_NS, 99)],
+    )
+    .unwrap_err();
+    assert!(
+        over_error
+            .to_string()
+            .contains("host rollup locator exceeds its target bound")
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_observations WHERE event_id = 'host-moving' AND revision = 64"
+        ),
+        0
+    );
+    let stored_after: String = connection
+        .query_row(
+            "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+            [host_locator_key(HOST, event)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let parsed_after: serde_json::Value = serde_json::from_str(&stored_after).unwrap();
+    assert_eq!(parsed_after["revision"], 63);
+    assert_eq!(parsed_after["targets"].as_array().unwrap().len(), 64);
+
+    let current = RollupCalendar::utc()
+        .hourly_bucket(base + 63 * HOUR_NS)
+        .unwrap();
+    let page = store
+        .query_host_rollups(
+            &HostRollupQuery::new(HOST, "UTC", vec![current]).unwrap(),
+            &allowed(&[HOST]),
+            None,
+        )
+        .unwrap();
+    let totals = page.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(totals.sample_count, 1);
+    assert_eq!(
+        totals
+            .metrics
+            .iter()
+            .find(|metric| metric.metric == HostMetric::Load1mMilli)
+            .unwrap()
+            .sum
+            .as_deref(),
+        Some("64")
+    );
+}
+
+#[test]
+fn v2_e06_cross_batch_reported_cost_resolves_persisted_trace_spans_and_labels_unresolved() {
+    let (mut store, _scratch) = open_store("cross-batch-cost");
+    let at = 1_901_232_000_000_000_000u64 + 5 * HOUR_NS;
+    let day = RollupCalendar::utc().daily_bucket(at).unwrap();
+    admit(&mut store, OTLP, vec![trace_anchor(at, "session-a")]);
+    admit(
+        &mut store,
+        OTLP,
+        vec![cost_observation_for(
+            at,
+            "session-a",
+            "00000000000000000000000000000001",
+            "0000000000000001",
+            "USD",
+            777,
+        )],
+    );
+    let harness_page = store
+        .query_usage_rollups(
+            &usage_query(UsageScope::new(HARNESS, None).unwrap(), vec![day.clone()]),
+            &allowed(&[HARNESS]),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        harness_page.buckets[0].availability,
+        UsageBucketAvailability::Available
+    );
+    let harness_totals = harness_page.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(harness_totals.costs.len(), 1);
+    assert_eq!(harness_totals.costs[0].currency, "USD");
+    assert_eq!(harness_totals.costs[0].nanounits, "777");
+    assert_eq!(harness_totals.costs[0].reports, 1);
+    assert!(
+        !harness_totals
+            .coverage
+            .partial_reasons
+            .contains(&CoverageReason::UnresolvedAttribution)
+    );
+
+    admit(
+        &mut store,
+        OTLP,
+        vec![cost_observation_for(
+            at,
+            "session-a",
+            "00000000000000000000000000000001",
+            "00000000000000ff",
+            "USD",
+            111,
+        )],
+    );
+    let otlp_page = store
+        .query_usage_rollups(
+            &usage_query(UsageScope::new(OTLP, None).unwrap(), vec![day.clone()]),
+            &allowed(&[OTLP]),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        otlp_page.buckets[0].availability,
+        UsageBucketAvailability::Partial
+    );
+    let otlp_totals = otlp_page.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(otlp_totals.costs[0].nanounits, "888");
+    assert_eq!(otlp_totals.costs[0].reports, 2);
+    assert!(
+        otlp_totals
+            .coverage
+            .partial_reasons
+            .contains(&CoverageReason::UnresolvedAttribution)
+    );
+    let harness_after = store
+        .query_usage_rollups(
+            &usage_query(UsageScope::new(HARNESS, None).unwrap(), vec![day]),
+            &allowed(&[HARNESS]),
+            None,
+        )
+        .unwrap();
+    let harness_totals_after = harness_after.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(harness_totals_after.costs[0].nanounits, "777");
+    assert!(
+        !harness_totals_after
+            .coverage
+            .partial_reasons
+            .contains(&CoverageReason::UnresolvedAttribution)
+    );
+}
+
+#[test]
+fn v2_e06_queries_enforce_authorization_and_do_not_mutate_state() {
+    let (mut store, scratch) = open_store("authorization");
+    let at = 1_901_232_000_000_000_000u64 + 5 * HOUR_NS;
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation(
+            "auth-usage",
+            0,
+            at,
+            "session-a",
+            Some(12),
+        )],
+    );
+    admit(
+        &mut store,
+        HOST,
+        vec![host_observation("auth-host", 0, at, 8)],
+    );
+    let day = RollupCalendar::utc().daily_bucket(at).unwrap();
+    let hour = RollupCalendar::utc().hourly_bucket(at).unwrap();
+    let usage_q = usage_query(UsageScope::new(HARNESS, None).unwrap(), vec![day.clone()]);
+    let host_q = HostRollupQuery::new(HOST, "UTC", vec![hour.clone()]).unwrap();
+
+    for sources in [vec![], vec![OTLP]] {
+        let error = store
+            .query_usage_rollups(&usage_q, &allowed(&sources), None)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("usage rollup source is outside the authorized query")
+        );
+        let host_error = store
+            .query_host_rollups(&host_q, &allowed(&sources), None)
+            .unwrap_err();
+        assert!(
+            host_error
+                .to_string()
+                .contains("host rollup source is outside the authorized query")
+        );
+    }
+    let other_usage = UsageScope::new("other.fixture", None).unwrap();
+    let other_query = usage_query(other_usage, vec![day.clone()]);
+    let unknown_error = store
+        .query_usage_rollups(&other_query, &allowed(&[HARNESS]), None)
+        .unwrap_err();
+    assert!(
+        unknown_error
+            .to_string()
+            .contains("usage rollup source is outside the authorized query")
+    );
+
+    let connection = raw(&scratch);
+    let meta_before = scalar_i64(&connection, "SELECT COUNT(*) FROM agenturm_store_meta");
+    let usage_rows_before = scalar_i64(
+        &connection,
+        "SELECT COUNT(*) FROM agenturm_e06_usage_rollups",
+    );
+    let host_rows_before = scalar_i64(
+        &connection,
+        "SELECT COUNT(*) FROM agenturm_e06_host_rollups",
+    );
+    let history_before = scalar_i64(&connection, "SELECT COUNT(*) FROM agenturm_history_batches");
+    let offset_before = scalar_i64(
+        &connection,
+        "SELECT snapshot_offset FROM agenturm_retention_state",
+    );
+    connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let usage_page = store
+        .query_usage_rollups(&usage_q, &allowed(&[HARNESS]), None)
+        .unwrap();
+    assert_eq!(
+        usage_page.buckets[0].totals.as_ref().unwrap().combined.sums[0],
+        Some(12)
+    );
+    let pinned = usage_page.snapshot;
+    let pinned_page = store
+        .query_usage_rollups(&usage_q, &allowed(&[HARNESS]), Some(pinned))
+        .unwrap();
+    assert_eq!(
+        pinned_page.buckets[0]
+            .totals
+            .as_ref()
+            .unwrap()
+            .combined
+            .sums[0],
+        Some(12)
+    );
+    let host_page = store
+        .query_host_rollups(&host_q, &allowed(&[HOST]), None)
+        .unwrap();
+    let host_totals = host_page.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(
+        host_totals
+            .metrics
+            .iter()
+            .find(|metric| metric.metric == HostMetric::Load1mMilli)
+            .unwrap()
+            .sum
+            .as_deref(),
+        Some("8")
+    );
+    connection.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(
+        scalar_i64(&connection, "SELECT COUNT(*) FROM agenturm_store_meta"),
+        meta_before
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_e06_usage_rollups"
+        ),
+        usage_rows_before
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_e06_host_rollups"
+        ),
+        host_rows_before
+    );
+    assert_eq!(
+        scalar_i64(&connection, "SELECT COUNT(*) FROM agenturm_history_batches"),
+        history_before
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT snapshot_offset FROM agenturm_retention_state"
+        ),
+        offset_before
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_store_meta WHERE key = 'e06.compact_retention_job'"
+        ),
+        0
+    );
+}
+
+#[test]
+fn v2_e06_calendar_is_required_and_reconfiguration_only_affects_future_admissions() {
+    let scratch = Scratch::new("calendar");
+    let mut store = CompactStore::create_fresh_v3(scratch.db()).unwrap();
+    store
+        .enable_unadvertised_rollup_lifecycle_for_test()
+        .unwrap();
+    let at = 1_901_232_000_000_000_000u64 + 23 * HOUR_NS + 30 * 60 * 1_000_000_000;
+    let missing_calendar = try_admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation("cal-a", 0, at, "session-a", Some(5))],
+    )
+    .unwrap_err();
+    assert!(
+        missing_calendar
+            .to_string()
+            .contains("rollup calendar is not configured")
+    );
+    let connection = raw(&scratch);
+    assert_eq!(
+        scalar_i64(&connection, "SELECT COUNT(*) FROM agenturm_observations"),
+        0
+    );
+    assert_eq!(
+        scalar_i64(&connection, "SELECT COUNT(*) FROM agenturm_history_batches"),
+        0
+    );
+
+    let utc = RollupCalendar::utc();
+    store.configure_rollup_calendar(&utc).unwrap();
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation("cal-a", 0, at, "session-a", Some(5))],
+    );
+    let utc_day = utc.daily_bucket(at).unwrap();
+    let plus = RollupCalendar::new("Test/PlusOne", 3_600, vec![]).unwrap();
+    store.configure_rollup_calendar(&plus).unwrap();
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation("cal-b", 0, at, "session-b", Some(7))],
+    );
+    let plus_day = plus.daily_bucket(at).unwrap();
+    assert_ne!(utc_day.local_label(), plus_day.local_label());
+    assert_ne!(utc_day.start_unix_ns(), plus_day.start_unix_ns());
+    assert_ne!(utc_day.timezone_id(), plus_day.timezone_id());
+
+    let utc_page = store
+        .query_usage_rollups(
+            &usage_query(UsageScope::new(HARNESS, None).unwrap(), vec![utc_day]),
+            &allowed(&[HARNESS]),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        utc_page.buckets[0].totals.as_ref().unwrap().combined.sums[0],
+        Some(5)
+    );
+    let plus_page = store
+        .query_usage_rollups(
+            &usage_query(UsageScope::new(HARNESS, None).unwrap(), vec![plus_day]),
+            &allowed(&[HARNESS]),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        plus_page.buckets[0].totals.as_ref().unwrap().combined.sums[0],
+        Some(7)
+    );
+}
+
+#[test]
+fn v2_e06_bounded_resumable_retention_folds_cleans_versions_and_prunes_locators() {
+    let (mut store, scratch) = open_store("bounded-retention");
+    let at = 1_901_232_000_000_000_000u64 + 5 * HOUR_NS;
+    let day = RollupCalendar::utc().daily_bucket(at).unwrap();
+    let hour = RollupCalendar::utc().hourly_bucket(at).unwrap();
+    admit(
+        &mut store,
+        HARNESS,
+        vec![
+            usage_observation("ret-a", 0, at + 1, "session-a", Some(10)),
+            usage_observation("ret-b", 0, at + 2, "session-a", Some(20)),
+            usage_observation("ret-c", 0, at + 3, "session-a", Some(30)),
+        ],
+    );
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation("ret-a", 1, at + 4, "session-a", Some(15))],
+    );
+    admit(
+        &mut store,
+        HOST,
+        vec![
+            host_observation("host-ret-a", 0, at + 1, 20),
+            host_observation("host-ret-b", 0, at + 2, 30),
+        ],
+    );
+    let usage_q = usage_query(UsageScope::new(HARNESS, None).unwrap(), vec![day.clone()]);
+    let host_q = HostRollupQuery::new(HOST, "UTC", vec![hour.clone()]).unwrap();
+    let before = store
+        .query_usage_rollups(&usage_q, &allowed(&[HARNESS]), None)
+        .unwrap();
+    let before_totals = before.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(before_totals.combined.sums[0], Some(65));
+    assert_eq!(before_totals.coverage.details_retained, 3);
+    let pinned = before.snapshot;
+    let host_before = store
+        .query_host_rollups(&host_q, &allowed(&[HOST]), None)
+        .unwrap();
+    let host_before_totals = host_before.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(host_before_totals.sample_count, 2);
+    assert_eq!(
+        host_before_totals
+            .metrics
+            .iter()
+            .find(|metric| metric.metric == HostMetric::Load1mMilli)
+            .unwrap()
+            .sum
+            .as_deref(),
+        Some("50")
+    );
+
+    let cutoff = at + 100;
+    let connection = raw(&scratch);
+    let mut removed = 0usize;
+    let mut batches = 0usize;
+    loop {
+        let (outcome, completed) = store
+            .prune_observations_before_batch_for_test(cutoff, 1)
+            .unwrap();
+        assert_eq!(outcome.cutoff_unix_ns, cutoff);
+        assert!(outcome.removed_observations <= 1);
+        removed += outcome.removed_observations;
+        batches += 1;
+        if batches == 1 {
+            assert!(!completed);
+            assert_eq!(
+                scalar_i64(
+                    &connection,
+                    "SELECT COUNT(*) FROM agenturm_store_meta WHERE key = 'e06.compact_retention_job'"
+                ),
+                1
+            );
+            let expired = store
+                .query_usage_rollups(&usage_q, &allowed(&[HARNESS]), Some(pinned))
+                .unwrap_err();
+            assert!(matches!(expired, StoreError::ExpiredHistorySnapshot { .. }));
+        }
+        let current_usage = store
+            .query_usage_rollups(&usage_q, &allowed(&[HARNESS]), None)
+            .unwrap();
+        assert_eq!(
+            current_usage.buckets[0]
+                .totals
+                .as_ref()
+                .unwrap()
+                .combined
+                .sums[0],
+            Some(65)
+        );
+        let current_host = store
+            .query_host_rollups(&host_q, &allowed(&[HOST]), None)
+            .unwrap();
+        assert_eq!(
+            current_host.buckets[0]
+                .totals
+                .as_ref()
+                .unwrap()
+                .sample_count,
+            2
+        );
+        if completed {
+            break;
+        }
+        assert!(batches < 200, "bounded batches should make progress");
+    }
+    assert!(batches > 2);
+    assert_eq!(removed, 6);
+    assert_eq!(
+        scalar_i64(&connection, "SELECT COUNT(*) FROM agenturm_observations"),
+        0
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_store_meta WHERE key = 'e06.compact_retention_job'"
+        ),
+        0
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_store_meta WHERE key LIKE 'e06.usage_rollup_locator:%' OR key LIKE 'e06.host_rollup_locator:%'"
+        ),
+        0
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_e06_usage_rollups"
+        ),
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM (SELECT DISTINCT source_id, session_id, timezone_id, local_label, bucket_start_unix_ns, bucket_end_unix_ns FROM agenturm_e06_usage_rollups)"
+        )
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_e06_usage_rollups"
+        ),
+        2
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_e06_host_rollups"
+        ),
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM (SELECT DISTINCT source_id, timezone_id, local_label, bucket_start_unix_ns, bucket_end_unix_ns FROM agenturm_e06_host_rollups)"
+        )
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_e06_host_rollups"
+        ),
+        1
+    );
+    let after = store
+        .query_usage_rollups(&usage_q, &allowed(&[HARNESS]), None)
+        .unwrap();
+    let after_totals = after.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(after_totals.combined.sums[0], Some(65));
+    assert_eq!(after_totals.coverage.details_expired, 3);
+    assert_eq!(after_totals.coverage.details_retained, 0);
+    let after_host = store
+        .query_host_rollups(&host_q, &allowed(&[HOST]), None)
+        .unwrap();
+    let after_host_totals = after_host.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(after_host_totals.sample_count, 2);
+    assert_eq!(after_host_totals.coverage.details_expired, 2);
+    assert_eq!(after_host_totals.coverage.details_retained, 0);
+    assert_eq!(
+        after_host_totals
+            .metrics
+            .iter()
+            .find(|metric| metric.metric == HostMetric::Load1mMilli)
+            .unwrap()
+            .sum
+            .as_deref(),
+        Some("50")
+    );
+
+    let no_op = store.prune_observations_before(cutoff).unwrap();
+    assert_eq!(no_op.removed_observations, 0);
+    assert_eq!(no_op.cutoff_unix_ns, cutoff);
+    let decrease = store.prune_observations_before(cutoff - 1).unwrap_err();
+    assert!(
+        decrease
+            .to_string()
+            .contains("retention cutoff cannot decrease")
+    );
+}
+
+#[test]
+fn v2_e06_interrupted_retention_job_resumes_after_reopen() {
+    let (mut store, scratch) = open_store("recovery");
+    let at = 1_901_232_000_000_000_000u64 + 5 * HOUR_NS;
+    let day = RollupCalendar::utc().daily_bucket(at).unwrap();
+    let hour = RollupCalendar::utc().hourly_bucket(at).unwrap();
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation(
+            "recover-usage",
+            0,
+            at + 1,
+            "session-a",
+            Some(10),
+        )],
+    );
+    admit(
+        &mut store,
+        HOST,
+        vec![host_observation("recover-host", 0, at + 1, 20)],
+    );
+    let usage_q = usage_query(UsageScope::new(HARNESS, None).unwrap(), vec![day]);
+    let host_q = HostRollupQuery::new(HOST, "UTC", vec![hour]).unwrap();
+    let cutoff = at + 100;
+    let (first, completed) = store
+        .prune_observations_before_batch_for_test(cutoff, 1)
+        .unwrap();
+    assert!(!completed);
+    assert_eq!(first.removed_observations, 0);
+    let connection = raw(&scratch);
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_store_meta WHERE key = 'e06.compact_retention_job'"
+        ),
+        1
+    );
+    drop(store);
+
+    let mut reopened = CompactStore::open_existing(scratch.db()).unwrap();
+    assert!(
+        !reopened
+            .available_capabilities()
+            .contains(&CompactCapability::UsageRollups)
+    );
+    assert!(
+        !reopened
+            .available_capabilities()
+            .contains(&CompactCapability::HostRollups)
+    );
+    let not_fresh = reopened
+        .enable_unadvertised_rollup_lifecycle_for_test()
+        .unwrap_err();
+    assert!(not_fresh.to_string().contains("fresh v3 or newer store"));
+    let usage_page = reopened
+        .query_usage_rollups(&usage_q, &allowed(&[HARNESS]), None)
+        .unwrap();
+    assert_eq!(
+        usage_page.buckets[0].totals.as_ref().unwrap().combined.sums[0],
+        Some(10)
+    );
+    let host_page = reopened
+        .query_host_rollups(&host_q, &allowed(&[HOST]), None)
+        .unwrap();
+    let host_totals = host_page.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(host_totals.sample_count, 1);
+    assert_eq!(
+        host_totals
+            .metrics
+            .iter()
+            .find(|metric| metric.metric == HostMetric::Load1mMilli)
+            .unwrap()
+            .sum
+            .as_deref(),
+        Some("20")
+    );
+    let mismatch = reopened
+        .prune_observations_before_batch_for_test(cutoff + DAY_NS, 1)
+        .unwrap_err();
+    assert!(
+        mismatch
+            .to_string()
+            .contains("different compact retention cutoff")
+    );
+    reopened.prune_observations_before(cutoff).unwrap();
+    assert_eq!(
+        scalar_i64(&connection, "SELECT COUNT(*) FROM agenturm_observations"),
+        0
+    );
+    assert_eq!(
+        scalar_i64(
+            &connection,
+            "SELECT COUNT(*) FROM agenturm_store_meta WHERE key = 'e06.compact_retention_job'"
+        ),
+        0
+    );
+    let resumed_usage = reopened
+        .query_usage_rollups(&usage_q, &allowed(&[HARNESS]), None)
+        .unwrap();
+    assert_eq!(
+        resumed_usage.buckets[0]
+            .totals
+            .as_ref()
+            .unwrap()
+            .combined
+            .sums[0],
+        Some(10)
+    );
+    let resumed_host = reopened
+        .query_host_rollups(&host_q, &allowed(&[HOST]), None)
+        .unwrap();
+    assert_eq!(
+        resumed_host.buckets[0]
+            .totals
+            .as_ref()
+            .unwrap()
+            .sample_count,
+        1
+    );
+    drop(reopened);
+    let final_open = CompactStore::open_existing(scratch.db()).unwrap();
+    let final_usage = final_open
+        .query_usage_rollups(&usage_q, &allowed(&[HARNESS]), None)
+        .unwrap();
+    assert_eq!(
+        final_usage.buckets[0]
+            .totals
+            .as_ref()
+            .unwrap()
+            .combined
+            .sums[0],
+        Some(10)
+    );
+}
+
+fn assert_gated_compact_format(mut store: CompactStore, scratch: &Scratch, label: &str) {
+    let at = 1_901_232_000_000_000_000u64 + 5 * HOUR_NS;
+    assert!(
+        !store
+            .available_capabilities()
+            .contains(&CompactCapability::UsageRollups)
+    );
+    assert!(
+        !store
+            .available_capabilities()
+            .contains(&CompactCapability::HostRollups)
+    );
+    let calendar_error = store
+        .configure_rollup_calendar(&RollupCalendar::utc())
+        .unwrap_err();
+    assert!(
+        matches!(calendar_error, StoreError::UnsupportedCompactCapability(_)),
+        "{label}"
+    );
+    let usage_error = store
+        .query_usage_rollups(
+            &usage_query(
+                UsageScope::new(HARNESS, None).unwrap(),
+                vec![RollupCalendar::utc().daily_bucket(at).unwrap()],
+            ),
+            &allowed(&[HARNESS]),
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(usage_error, StoreError::UnsupportedCompactCapability(_)),
+        "{label}"
+    );
+    let host_error = store
+        .query_host_rollups(
+            &host_query(vec![RollupCalendar::utc().hourly_bucket(at).unwrap()]),
+            &allowed(&[HOST]),
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(host_error, StoreError::UnsupportedCompactCapability(_)),
+        "{label}"
+    );
+    let prune_error = store.prune_observations_before(at).unwrap_err();
+    assert!(
+        matches!(prune_error, StoreError::UnsupportedCompactCapability(_)),
+        "{label}"
+    );
+    admit(
+        &mut store,
+        HARNESS,
+        vec![usage_observation(
+            &format!("compat-{label}"),
+            0,
+            at,
+            "session-a",
+            Some(21),
+        )],
+    );
+    let connection = raw(scratch);
+    assert_eq!(
+        scalar_i64(&connection, "SELECT COUNT(*) FROM agenturm_observations"),
+        1,
+        "{label}"
+    );
+    let has_usage_table = table_exists(&connection, "agenturm_e06_usage_rollups");
+    let has_host_table = table_exists(&connection, "agenturm_e06_host_rollups");
+    if label == "v2" {
+        assert!(!has_usage_table, "v2 has no rollup tables");
+        assert!(!has_host_table, "v2 has no rollup tables");
+    } else {
+        assert!(has_usage_table, "{label} has no usage rollup rows");
+        assert!(has_host_table, "{label} has no host rollup rows");
+        assert_eq!(
+            scalar_i64(
+                &connection,
+                "SELECT COUNT(*) FROM agenturm_e06_usage_rollups"
+            ),
+            0,
+            "{label}"
+        );
+        assert_eq!(
+            scalar_i64(
+                &connection,
+                "SELECT COUNT(*) FROM agenturm_e06_host_rollups"
+            ),
+            0,
+            "{label}"
+        );
+    }
+    drop(store);
+    let mut reopened = CompactStore::open_existing(scratch.db()).unwrap();
+    assert!(
+        !reopened
+            .available_capabilities()
+            .contains(&CompactCapability::UsageRollups),
+        "{label}"
+    );
+    assert!(
+        !reopened
+            .available_capabilities()
+            .contains(&CompactCapability::HostRollups),
+        "{label}"
+    );
+    let historical_error = reopened
+        .query_usage_rollups(
+            &usage_query(
+                UsageScope::new(HARNESS, None).unwrap(),
+                vec![RollupCalendar::utc().daily_bucket(at).unwrap()],
+            ),
+            &allowed(&[HARNESS]),
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            historical_error,
+            StoreError::UnsupportedCompactCapability(_)
+        ),
+        "{label}"
+    );
+    assert!(
+        matches!(
+            reopened.prune_observations_before(at).unwrap_err(),
+            StoreError::UnsupportedCompactCapability(_)
+        ),
+        "{label}"
+    );
+    assert!(
+        !reopened
+            .query_observations(&ObservationQuery::latest(100))
+            .unwrap()
+            .observations
+            .is_empty()
+    );
+    assert_eq!(
+        scalar_i64(&connection, "SELECT COUNT(*) FROM agenturm_observations"),
+        1,
+        "{label}"
+    );
+}
+
+#[test]
+fn v2_e06_v2_v3_v4_v5_formats_never_advertise_or_activate_rollups() {
+    let scratch_v2 = Scratch::new("compat-v2");
+    assert_gated_compact_format(
+        CompactStore::create_fresh(scratch_v2.db()).unwrap(),
+        &scratch_v2,
+        "v2",
+    );
+    let scratch_v3 = Scratch::new("compat-v3");
+    assert_gated_compact_format(
+        CompactStore::create_fresh_v3(scratch_v3.db()).unwrap(),
+        &scratch_v3,
+        "v3",
+    );
+    let scratch_v4 = Scratch::new("compat-v4");
+    assert_gated_compact_format(
+        CompactStore::create_fresh_v4(scratch_v4.db()).unwrap(),
+        &scratch_v4,
+        "v4",
+    );
+    let scratch_v5 = Scratch::new("compat-v5");
+    assert_gated_compact_format(
+        CompactStore::create_fresh_v5(scratch_v5.db()).unwrap(),
+        &scratch_v5,
+        "v5",
+    );
 }

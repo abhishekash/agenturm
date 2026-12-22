@@ -62,15 +62,17 @@
 
 use super::evidence_locator::{self, EvidenceLocatorError, LocatorState, ObservationLocator};
 use super::host_rollup::{
-    self, HostLocatorMap, HostRollupLocator, HostRollupUpdate, HostSampleRecord,
+    self, HostBucketCursor, HostRollupLocator, HostRollupUpdate, HostRollupVersionCursor,
+    HostSampleRecord,
 };
 use super::replay_index::{self, ReplayIndexError, RetiredEvent};
 use super::rollup_bucket::{
-    RollupCalendar, RollupError, TimeBucket, load_rollup_calendar_in, store_rollup_calendar_in,
+    CoverageReason, RollupCalendar, RollupError, TimeBucket, load_rollup_calendar_in,
+    store_rollup_calendar_in,
 };
 use super::usage_rollup::{
-    self, UsageAttribution, UsageEvidence, UsageLocatorMap, UsageRecord, UsageRollupLocator,
-    UsageRollupUpdate, UsageScope, UsageValues,
+    self, UsageAttribution, UsageBucketCursor, UsageEvidence, UsageRecord, UsageRollupLocator,
+    UsageRollupUpdate, UsageRollupVersionCursor, UsageScope, UsageValues,
 };
 use super::v2_identity::{self, IdentityError, SourceKey};
 use super::v2_kind::{self, KindCodeError};
@@ -90,7 +92,7 @@ use agenturm_kernel::{
     ObservationScope as KernelObservationScope, ReadIncarnation, ReadSnapshot, is_host_source,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
@@ -373,6 +375,30 @@ fn usage_scopes_for_observation(
     Ok(scopes.into_iter().collect())
 }
 
+fn resolve_persisted_span_target_in(
+    transaction: &Transaction<'_>,
+    trace_id: &str,
+    span_id: &str,
+) -> Result<Option<String>, AdmissionError> {
+    let event_id = format!("otlp:{trace_id}:{span_id}");
+    transaction
+        .query_row(
+            "SELECT json_extract(kind_json, '$.target_source_id')
+             FROM agenturm_observations
+             WHERE event_id = ?1 AND kind_code = 26
+               AND json_extract(kind_json, '$.kind') = 'trace_span'
+               AND json_extract(kind_json, '$.trace_id') = ?2
+               AND json_extract(kind_json, '$.span_id') = ?3
+             ORDER BY history_sequence DESC, revision DESC
+             LIMIT 1",
+            params![event_id, trace_id, span_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(Option::flatten)
+        .map_err(AdmissionError::from)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_usage_rollup_observation_in(
     transaction: &Transaction<'_>,
@@ -381,12 +407,16 @@ fn apply_usage_rollup_observation_in(
     history_sequence: i64,
     cutoff_unix_ns: u64,
     calendar: &RollupCalendar,
-    locators: &mut UsageLocatorMap,
     span_targets: &BTreeMap<(String, String), String>,
 ) -> Result<(), AdmissionError> {
     let observed_at = observation.observed_at_unix_ns;
     match &observation.kind {
         ObservationKind::CreditUsage { .. } => {
+            if observed_at == 0 {
+                return Err(AdmissionError::Rollup(
+                    "rollup observation timestamp is zero and cannot be bucketed".into(),
+                ));
+            }
             let bucket = calendar
                 .daily_bucket(observed_at)
                 .map_err(|error| AdmissionError::Rollup(error.to_owned()))?;
@@ -428,7 +458,7 @@ fn apply_usage_rollup_observation_in(
             history_sequence,
             cutoff_unix_ns,
             calendar,
-            locators,
+            false,
         ),
         ObservationKind::SpanTokenUsage(span) => {
             let attribution =
@@ -456,28 +486,43 @@ fn apply_usage_rollup_observation_in(
                 history_sequence,
                 cutoff_unix_ns,
                 calendar,
-                locators,
+                false,
             )
         }
         ObservationKind::ReportedCost(cost) => {
-            let attribution = cost
-                .span
-                .as_ref()
-                .and_then(|span| {
-                    span_targets
+            let mut unresolved_attribution = false;
+            let attribution = match &cost.span {
+                Some(span) => {
+                    let target = match span_targets
                         .get(&(span.trace_id.clone(), span.span_id.clone()))
                         .cloned()
-                })
-                .and_then(|target_source_id| {
-                    observation
-                        .identity
-                        .session_id
-                        .clone()
-                        .map(|target_session_id| UsageAttribution {
-                            target_source_id,
-                            target_session_id: Some(target_session_id),
-                        })
-                });
+                    {
+                        Some(target) => Some(target),
+                        None => resolve_persisted_span_target_in(
+                            transaction,
+                            &span.trace_id,
+                            &span.span_id,
+                        )?,
+                    };
+                    match target {
+                        Some(target_source_id) => match observation.identity.session_id.clone() {
+                            Some(target_session_id) => Some(UsageAttribution {
+                                target_source_id,
+                                target_session_id: Some(target_session_id),
+                            }),
+                            None => {
+                                unresolved_attribution = true;
+                                None
+                            }
+                        },
+                        None => {
+                            unresolved_attribution = true;
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
             apply_usage_rollup_record_in(
                 transaction,
                 source_id,
@@ -490,7 +535,7 @@ fn apply_usage_rollup_observation_in(
                 history_sequence,
                 cutoff_unix_ns,
                 calendar,
-                locators,
+                unresolved_attribution,
             )
         }
         _ => Ok(()),
@@ -506,8 +551,13 @@ fn apply_usage_rollup_record_in(
     history_sequence: i64,
     cutoff_unix_ns: u64,
     calendar: &RollupCalendar,
-    locators: &mut UsageLocatorMap,
+    unresolved_attribution: bool,
 ) -> Result<(), AdmissionError> {
+    if observation.observed_at_unix_ns == 0 {
+        return Err(AdmissionError::Rollup(
+            "rollup observation timestamp is zero and cannot be bucketed".into(),
+        ));
+    }
     let bucket = calendar
         .daily_bucket(observation.observed_at_unix_ns)
         .map_err(|error| AdmissionError::Rollup(error.to_owned()))?;
@@ -535,9 +585,10 @@ fn apply_usage_rollup_record_in(
             .into_iter()
             .map(|scope| (scope, bucket.clone()))
             .collect();
-    let key = format!("{source_id}\0{}", observation.event_id);
+    let previous =
+        usage_rollup::load_usage_locator_in(transaction, source_id, &observation.event_id)?;
     let mut targets = std::collections::BTreeSet::new();
-    if let Some(previous) = locators.get(&key) {
+    if let Some(previous) = &previous {
         targets.extend(previous.targets.iter().cloned());
     }
     targets.extend(new_targets.iter().cloned());
@@ -558,20 +609,29 @@ fn apply_usage_rollup_record_in(
             history_sequence,
             cutoff_unix_ns,
         )?;
+        if unresolved_attribution {
+            usage_rollup::mark_usage_rollup_partial_in(
+                transaction,
+                scope,
+                bucket,
+                history_sequence,
+                CoverageReason::UnresolvedAttribution,
+            )?;
+        }
     }
-    if locators
-        .get(&key)
+    if previous
+        .as_ref()
         .is_none_or(|previous| record.revision > previous.revision)
     {
-        locators.insert(
-            key,
-            UsageRollupLocator {
+        usage_rollup::store_usage_locator_in(
+            transaction,
+            &UsageRollupLocator {
                 source_id: source_id.to_owned(),
                 event_id: observation.event_id.clone(),
                 revision: record.revision,
-                targets: new_targets,
+                targets: targets.into_iter().collect(),
             },
-        );
+        )?;
     }
     Ok(())
 }
@@ -583,13 +643,17 @@ fn apply_host_rollup_observation_in(
     history_sequence: i64,
     cutoff_unix_ns: u64,
     calendar: &RollupCalendar,
-    locators: &mut HostLocatorMap,
 ) -> Result<(), AdmissionError> {
     let ObservationKind::HostSample(sample) = &observation.kind else {
         return Ok(());
     };
     if !is_host_source(source_id) {
         return Ok(());
+    }
+    if observation.observed_at_unix_ns == 0 {
+        return Err(AdmissionError::Rollup(
+            "rollup observation timestamp is zero and cannot be bucketed".into(),
+        ));
     }
     let bucket = calendar
         .hourly_bucket(observation.observed_at_unix_ns)
@@ -601,12 +665,13 @@ fn apply_host_rollup_observation_in(
         observed_at_unix_ns: observation.observed_at_unix_ns,
         sample: sample.clone(),
     };
-    let key = format!("{source_id}\0{}", observation.event_id);
+    let previous =
+        host_rollup::load_host_locator_in(transaction, source_id, &observation.event_id)?;
     let mut targets = std::collections::BTreeSet::new();
-    if let Some(previous) = locators.get(&key) {
+    if let Some(previous) = &previous {
         targets.extend(previous.targets.iter().cloned());
     }
-    targets.insert(bucket.clone());
+    targets.insert(bucket);
     for bucket in &targets {
         host_rollup::apply_host_rollup_in(
             transaction,
@@ -625,19 +690,19 @@ fn apply_host_rollup_observation_in(
             cutoff_unix_ns,
         )?;
     }
-    if locators
-        .get(&key)
+    if previous
+        .as_ref()
         .is_none_or(|previous| record.revision > previous.revision)
     {
-        locators.insert(
-            key,
-            HostRollupLocator {
+        host_rollup::store_host_locator_in(
+            transaction,
+            &HostRollupLocator {
                 source_id: source_id.to_owned(),
                 event_id: observation.event_id.clone(),
                 revision: record.revision,
-                targets: vec![bucket],
+                targets: targets.into_iter().collect(),
             },
-        );
+        )?;
     }
     Ok(())
 }
@@ -650,48 +715,594 @@ fn table_exists_in(connection: &Connection, name: &str) -> Result<bool, Admissio
     )?)
 }
 
-fn cleanup_rollup_versions_in(
+const COMPACT_RETENTION_JOB_KEY: &str = "e06.compact_retention_job";
+const COMPACT_RETENTION_BATCH_LIMIT: usize = 100;
+const MAX_COMPACT_RETENTION_BATCH_LIMIT: usize = 4096;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CompactRetentionJob {
+    cutoff_unix_ns: i64,
+    phase: CompactRetentionPhase,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
+enum CompactRetentionPhase {
+    UsageBuckets {
+        cursor: Option<UsageBucketCursor>,
+    },
+    HostBuckets {
+        cursor: Option<HostBucketCursor>,
+    },
+    Observations {
+        cursor: Option<ObservationsCursor>,
+    },
+    UsageVersions {
+        cursor: Option<UsageRollupVersionCursor>,
+    },
+    HostVersions {
+        cursor: Option<HostRollupVersionCursor>,
+    },
+    EvalOutcomes {
+        cursor: Option<EvalRetentionCursor>,
+    },
+    EvalDetails {
+        cursor: Option<EvalRetentionCursor>,
+    },
+}
+
+impl CompactRetentionPhase {
+    fn start() -> Self {
+        Self::UsageBuckets { cursor: None }
+    }
+
+    fn advance(self) -> Option<Self> {
+        match self {
+            Self::UsageBuckets { .. } => Some(Self::HostBuckets { cursor: None }),
+            Self::HostBuckets { .. } => Some(Self::Observations { cursor: None }),
+            Self::Observations { .. } => Some(Self::UsageVersions { cursor: None }),
+            Self::UsageVersions { .. } => Some(Self::HostVersions { cursor: None }),
+            Self::HostVersions { .. } => Some(Self::EvalOutcomes { cursor: None }),
+            Self::EvalOutcomes { .. } => Some(Self::EvalDetails { cursor: None }),
+            Self::EvalDetails { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ObservationsCursor {
+    source_key: i64,
+    event_id: String,
+    revision: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct EvalRetentionCursor {
+    trace_source_id: String,
+    trace_id: String,
+    revision: i64,
+}
+
+struct PhaseBatchOutcome {
+    phase: CompactRetentionPhase,
+    exhausted: bool,
+    selected: usize,
+    removed: usize,
+}
+
+fn run_compact_retention_phase(
     transaction: &Transaction<'_>,
-    raw_floor: i64,
+    phase: CompactRetentionPhase,
+    cutoff_i: i64,
+    head: i64,
+    limit: usize,
+) -> Result<PhaseBatchOutcome, AdmissionError> {
+    match phase {
+        CompactRetentionPhase::UsageBuckets { cursor } => {
+            if !table_exists_in(transaction, "agenturm_e06_usage_rollups")? {
+                return Ok(PhaseBatchOutcome {
+                    phase: CompactRetentionPhase::UsageBuckets { cursor: None },
+                    exhausted: true,
+                    selected: 0,
+                    removed: 0,
+                });
+            }
+            let rows = usage_rollup::list_usage_rollup_buckets_batch_in(
+                transaction,
+                cursor.as_ref(),
+                limit,
+            )?;
+            let selected = rows.len();
+            let mut next_cursor = None;
+            for (scope, bucket) in &rows {
+                usage_rollup::expire_usage_rollup_details_in(
+                    transaction,
+                    scope,
+                    bucket,
+                    head,
+                    u64::try_from(cutoff_i).map_err(|_| {
+                        AdmissionError::Invalid("retention cutoff must be nonnegative")
+                    })?,
+                )?;
+                next_cursor = Some(UsageBucketCursor::from_bucket(scope, bucket)?);
+            }
+            let exhausted = selected < limit;
+            let stored_cursor = if exhausted { None } else { next_cursor };
+            Ok(PhaseBatchOutcome {
+                phase: CompactRetentionPhase::UsageBuckets {
+                    cursor: stored_cursor,
+                },
+                exhausted,
+                selected,
+                removed: 0,
+            })
+        }
+        CompactRetentionPhase::HostBuckets { cursor } => {
+            if !table_exists_in(transaction, "agenturm_e06_host_rollups")? {
+                return Ok(PhaseBatchOutcome {
+                    phase: CompactRetentionPhase::HostBuckets { cursor: None },
+                    exhausted: true,
+                    selected: 0,
+                    removed: 0,
+                });
+            }
+            let rows = host_rollup::list_host_rollup_buckets_batch_in(
+                transaction,
+                cursor.as_ref(),
+                limit,
+            )?;
+            let selected = rows.len();
+            let mut next_cursor = None;
+            for (source_id, bucket) in &rows {
+                host_rollup::expire_host_rollup_details_in(
+                    transaction,
+                    source_id,
+                    bucket,
+                    head,
+                    u64::try_from(cutoff_i).map_err(|_| {
+                        AdmissionError::Invalid("retention cutoff must be nonnegative")
+                    })?,
+                )?;
+                next_cursor = Some(HostBucketCursor::from_bucket(source_id, bucket)?);
+            }
+            let exhausted = selected < limit;
+            let stored_cursor = if exhausted { None } else { next_cursor };
+            Ok(PhaseBatchOutcome {
+                phase: CompactRetentionPhase::HostBuckets {
+                    cursor: stored_cursor,
+                },
+                exhausted,
+                selected,
+                removed: 0,
+            })
+        }
+        CompactRetentionPhase::Observations { cursor } => {
+            let cursor_source = cursor.as_ref().map(|value| value.source_key);
+            let cursor_event = cursor.as_ref().map(|value| value.event_id.as_str());
+            let cursor_revision = cursor.as_ref().map(|value| value.revision);
+            let rows = {
+                let mut statement = transaction.prepare(
+                    "SELECT o.source_key, CAST(s.source_id AS TEXT), o.event_id, o.revision,
+                            o.event_digest
+                     FROM agenturm_observations AS o
+                     JOIN agenturm_v2_source_keys AS s ON s.source_key = o.source_key
+                     WHERE o.observed_at_unix_ns < ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM agenturm_history_batches AS batch
+                           WHERE batch.sequence = o.history_sequence
+                             AND batch.admitted_at_unix_ns >= ?1
+                             AND o.observed_at_unix_ns = 0
+                             AND o.revision = 0
+                             AND o.kind_code = 1
+                             AND o.scope = 'session'
+                             AND o.turn_id IS NULL
+                             AND o.operation_id IS NULL
+                             AND json_extract(o.kind_json, '$.kind') = 'activity'
+                             AND json_extract(o.kind_json, '$.category') = 'session_discovered'
+                       )
+                       AND (?2 IS NULL OR
+                            (o.source_key, o.event_id, o.revision) > (?3, ?4, ?5))
+                     ORDER BY o.source_key, o.event_id, o.revision
+                     LIMIT ?6",
+                )?;
+                let mapped = statement.query_map(
+                    params![
+                        cutoff_i,
+                        cursor_source,
+                        cursor_source,
+                        cursor_event,
+                        cursor_revision,
+                        i64::try_from(limit).map_err(|_| AdmissionError::Invalid(
+                            "retention batch limit is invalid"
+                        ))?
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, Vec<u8>>(4)?,
+                        ))
+                    },
+                )?;
+                let mut collected = Vec::new();
+                for row in mapped {
+                    collected.push(row?);
+                }
+                collected
+            };
+            let selected = rows.len();
+            let has_telemetry = table_exists_in(transaction, "agenturm_telemetry_payloads")?;
+            let cutoff_u64 = u64::try_from(cutoff_i)
+                .map_err(|_| AdmissionError::Invalid("retention cutoff must be nonnegative"))?;
+            let mut next_cursor = None;
+            for (source_key, source_id, event_id, revision, event_digest) in &rows {
+                // Fold any retained details for this observation before its
+                // source rows are deleted. This also covers observations
+                // admitted after an earlier bucket-enumeration batch in a
+                // resumed retention run, so no bucket contribution is dropped.
+                if let Some(locator) =
+                    usage_rollup::load_usage_locator_in(transaction, source_id, event_id)?
+                {
+                    for (scope, bucket) in &locator.targets {
+                        usage_rollup::expire_usage_rollup_details_in(
+                            transaction,
+                            scope,
+                            bucket,
+                            head,
+                            cutoff_u64,
+                        )?;
+                    }
+                }
+                if let Some(locator) =
+                    host_rollup::load_host_locator_in(transaction, source_id, event_id)?
+                {
+                    for bucket in &locator.targets {
+                        host_rollup::expire_host_rollup_details_in(
+                            transaction,
+                            source_id,
+                            bucket,
+                            head,
+                            cutoff_u64,
+                        )?;
+                    }
+                }
+                if has_telemetry {
+                    transaction.execute(
+                        "UPDATE agenturm_telemetry_payloads SET payload_json = NULL
+                         WHERE source_key = ?1 AND event_id = ?2 AND revision = ?3
+                           AND payload_json IS NOT NULL",
+                        params![source_key, event_id, revision],
+                    )?;
+                }
+                transaction.execute(
+                    "INSERT OR IGNORE INTO agenturm_retired_observations
+                        (source_id, event_id, revision, event_digest)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![source_id, event_id, revision, event_digest],
+                )?;
+                transaction.execute(
+                    "DELETE FROM agenturm_observations
+                     WHERE source_key = ?1 AND event_id = ?2 AND revision = ?3",
+                    params![source_key, event_id, revision],
+                )?;
+                let remains: bool = transaction.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM agenturm_observations
+                         WHERE source_key = ?1 AND event_id = ?2
+                     )",
+                    params![source_key, event_id],
+                    |row| row.get(0),
+                )?;
+                if !remains {
+                    usage_rollup::delete_usage_locator_in(transaction, source_id, event_id)?;
+                    host_rollup::delete_host_locator_in(transaction, source_id, event_id)?;
+                }
+                next_cursor = Some(ObservationsCursor {
+                    source_key: *source_key,
+                    event_id: event_id.clone(),
+                    revision: *revision,
+                });
+            }
+            let exhausted = selected < limit;
+            Ok(PhaseBatchOutcome {
+                phase: CompactRetentionPhase::Observations {
+                    cursor: if exhausted { None } else { next_cursor },
+                },
+                exhausted,
+                selected,
+                removed: selected,
+            })
+        }
+        CompactRetentionPhase::UsageVersions { cursor } => {
+            if !table_exists_in(transaction, "agenturm_e06_usage_rollups")? {
+                return Ok(PhaseBatchOutcome {
+                    phase: CompactRetentionPhase::UsageVersions { cursor: None },
+                    exhausted: true,
+                    selected: 0,
+                    removed: 0,
+                });
+            }
+            let (next_cursor, exhausted, selected) =
+                usage_rollup::cleanup_usage_rollup_versions_batch_in(
+                    transaction,
+                    head,
+                    cursor.as_ref(),
+                    limit,
+                )?;
+            Ok(PhaseBatchOutcome {
+                phase: CompactRetentionPhase::UsageVersions {
+                    cursor: if exhausted { None } else { next_cursor },
+                },
+                exhausted,
+                selected,
+                removed: 0,
+            })
+        }
+        CompactRetentionPhase::HostVersions { cursor } => {
+            if !table_exists_in(transaction, "agenturm_e06_host_rollups")? {
+                return Ok(PhaseBatchOutcome {
+                    phase: CompactRetentionPhase::HostVersions { cursor: None },
+                    exhausted: true,
+                    selected: 0,
+                    removed: 0,
+                });
+            }
+            let (next_cursor, exhausted, selected) =
+                host_rollup::cleanup_host_rollup_versions_batch_in(
+                    transaction,
+                    head,
+                    cursor.as_ref(),
+                    limit,
+                )?;
+            Ok(PhaseBatchOutcome {
+                phase: CompactRetentionPhase::HostVersions {
+                    cursor: if exhausted { None } else { next_cursor },
+                },
+                exhausted,
+                selected,
+                removed: 0,
+            })
+        }
+        CompactRetentionPhase::EvalOutcomes { cursor } => {
+            if !table_exists_in(transaction, "agenturm_eval_outcomes")? {
+                return Ok(PhaseBatchOutcome {
+                    phase: CompactRetentionPhase::EvalOutcomes { cursor: None },
+                    exhausted: true,
+                    selected: 0,
+                    removed: 0,
+                });
+            }
+            let cursor_source = cursor.as_ref().map(|value| value.trace_source_id.as_str());
+            let cursor_trace = cursor.as_ref().map(|value| value.trace_id.as_str());
+            let cursor_revision = cursor.as_ref().map(|value| value.revision);
+            let rows = {
+                let mut statement = transaction.prepare(
+                    "SELECT trace_source_id, trace_id, revision
+                     FROM agenturm_eval_outcomes
+                     WHERE outcome_json IS NOT NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM agenturm_observations AS o
+                           JOIN agenturm_v2_source_keys AS s ON s.source_key = o.source_key
+                           WHERE s.source_id = CAST(agenturm_eval_outcomes.trace_source_id AS BLOB)
+                             AND o.scope = 'session' AND o.kind_code = 26
+                             AND json_extract(o.kind_json, '$.kind') = 'trace_span'
+                             AND json_extract(o.kind_json, '$.trace_id') = agenturm_eval_outcomes.trace_id
+                       )
+                       AND (?1 IS NULL OR
+                            (trace_source_id, trace_id, revision) > (?2, ?3, ?4))
+                     ORDER BY trace_source_id, trace_id, revision
+                     LIMIT ?5",
+                )?;
+                let mapped = statement.query_map(
+                    params![
+                        cursor_source,
+                        cursor_source,
+                        cursor_trace,
+                        cursor_revision,
+                        i64::try_from(limit).map_err(|_| AdmissionError::Invalid(
+                            "retention batch limit is invalid"
+                        ))?
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )?;
+                let mut collected = Vec::new();
+                for row in mapped {
+                    collected.push(row?);
+                }
+                collected
+            };
+            let selected = rows.len();
+            let mut next_cursor = None;
+            for (trace_source_id, trace_id, revision) in &rows {
+                transaction.execute(
+                    "UPDATE agenturm_eval_outcomes SET outcome_json = NULL
+                     WHERE trace_source_id = ?1 AND trace_id = ?2 AND revision = ?3",
+                    params![trace_source_id, trace_id, revision],
+                )?;
+                next_cursor = Some(EvalRetentionCursor {
+                    trace_source_id: trace_source_id.clone(),
+                    trace_id: trace_id.clone(),
+                    revision: *revision,
+                });
+            }
+            let exhausted = selected < limit;
+            Ok(PhaseBatchOutcome {
+                phase: CompactRetentionPhase::EvalOutcomes {
+                    cursor: if exhausted { None } else { next_cursor },
+                },
+                exhausted,
+                selected,
+                removed: 0,
+            })
+        }
+        CompactRetentionPhase::EvalDetails { cursor } => {
+            if !table_exists_in(transaction, "agenturm_eval_details")? {
+                return Ok(PhaseBatchOutcome {
+                    phase: CompactRetentionPhase::EvalDetails { cursor: None },
+                    exhausted: true,
+                    selected: 0,
+                    removed: 0,
+                });
+            }
+            let cursor_source = cursor.as_ref().map(|value| value.trace_source_id.as_str());
+            let cursor_trace = cursor.as_ref().map(|value| value.trace_id.as_str());
+            let cursor_revision = cursor.as_ref().map(|value| value.revision);
+            let rows = {
+                let mut statement = transaction.prepare(
+                    "SELECT trace_source_id, trace_id, revision
+                     FROM agenturm_eval_details AS d
+                     WHERE detail_json IS NOT NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM agenturm_observations AS o
+                           JOIN agenturm_v2_source_keys AS s ON s.source_key = o.source_key
+                           WHERE s.source_id = CAST(d.trace_source_id AS BLOB)
+                             AND o.event_id = d.support_event_id
+                             AND o.revision = d.support_revision
+                       )
+                       AND (?1 IS NULL OR
+                            (trace_source_id, trace_id, revision) > (?2, ?3, ?4))
+                     ORDER BY trace_source_id, trace_id, revision
+                     LIMIT ?5",
+                )?;
+                let mapped = statement.query_map(
+                    params![
+                        cursor_source,
+                        cursor_source,
+                        cursor_trace,
+                        cursor_revision,
+                        i64::try_from(limit).map_err(|_| AdmissionError::Invalid(
+                            "retention batch limit is invalid"
+                        ))?
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )?;
+                let mut collected = Vec::new();
+                for row in mapped {
+                    collected.push(row?);
+                }
+                collected
+            };
+            let selected = rows.len();
+            let mut next_cursor = None;
+            for (trace_source_id, trace_id, revision) in &rows {
+                transaction.execute(
+                    "UPDATE agenturm_eval_details SET detail_json = NULL
+                     WHERE trace_source_id = ?1 AND trace_id = ?2 AND revision = ?3",
+                    params![trace_source_id, trace_id, revision],
+                )?;
+                next_cursor = Some(EvalRetentionCursor {
+                    trace_source_id: trace_source_id.clone(),
+                    trace_id: trace_id.clone(),
+                    revision: *revision,
+                });
+            }
+            let exhausted = selected < limit;
+            Ok(PhaseBatchOutcome {
+                phase: CompactRetentionPhase::EvalDetails {
+                    cursor: if exhausted { None } else { next_cursor },
+                },
+                exhausted,
+                selected,
+                removed: 0,
+            })
+        }
+    }
+}
+
+fn load_compact_retention_job(
+    transaction: &Transaction<'_>,
+) -> Result<Option<CompactRetentionJob>, AdmissionError> {
+    let value: Option<String> = transaction
+        .query_row(
+            "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+            [COMPACT_RETENTION_JOB_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    value
+        .map(|value| {
+            serde_json::from_str(&value).map_err(|_| {
+                AdmissionError::CorruptState("compact retention job metadata is invalid")
+            })
+        })
+        .transpose()
+}
+
+fn store_compact_retention_job(
+    transaction: &Transaction<'_>,
+    job: &CompactRetentionJob,
 ) -> Result<(), AdmissionError> {
+    let value = serde_json::to_string(job)
+        .map_err(|_| AdmissionError::CorruptState("compact retention job serialization failed"))?;
     transaction.execute(
-        "DELETE FROM agenturm_e06_usage_rollups
-         WHERE history_sequence < ?1
-           AND history_sequence < (
-               SELECT MAX(latest.history_sequence)
-               FROM agenturm_e06_usage_rollups AS latest
-               WHERE latest.source_id = agenturm_e06_usage_rollups.source_id
-                 AND latest.session_id = agenturm_e06_usage_rollups.session_id
-                 AND latest.timezone_id = agenturm_e06_usage_rollups.timezone_id
-                 AND latest.local_label = agenturm_e06_usage_rollups.local_label
-                 AND latest.bucket_start_unix_ns = agenturm_e06_usage_rollups.bucket_start_unix_ns
-                 AND latest.bucket_end_unix_ns = agenturm_e06_usage_rollups.bucket_end_unix_ns
-           )",
-        [raw_floor],
-    )?;
-    transaction.execute(
-        "DELETE FROM agenturm_e06_host_rollups
-         WHERE history_sequence < ?1
-           AND history_sequence < (
-               SELECT MAX(latest.history_sequence)
-               FROM agenturm_e06_host_rollups AS latest
-               WHERE latest.source_id = agenturm_e06_host_rollups.source_id
-                 AND latest.timezone_id = agenturm_e06_host_rollups.timezone_id
-                 AND latest.local_label = agenturm_e06_host_rollups.local_label
-                 AND latest.bucket_start_unix_ns = agenturm_e06_host_rollups.bucket_start_unix_ns
-                 AND latest.bucket_end_unix_ns = agenturm_e06_host_rollups.bucket_end_unix_ns
-           )",
-        [raw_floor],
+        "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![COMPACT_RETENTION_JOB_KEY, value],
     )?;
     Ok(())
 }
 
-/// Fold rollup details before deleting expired compact observations, then
-/// advance the retention snapshot and bound old rollup versions.
-pub(crate) fn prune_compact_observations_before(
+fn advance_compact_retention_state(
+    transaction: &Transaction<'_>,
+    state: RetentionState,
+    head: i64,
+    final_cutoff: Option<i64>,
+) -> Result<i64, AdmissionError> {
+    let new_offset = state
+        .snapshot_offset
+        .checked_add(1)
+        .ok_or(AdmissionError::Invalid(
+            "history snapshot offset is exhausted",
+        ))?;
+    let barrier = snapshot_id(head, new_offset)?;
+    if let Some(cutoff) = final_cutoff {
+        transaction.execute(
+            "UPDATE agenturm_retention_state
+             SET cutoff_unix_ns = ?1, snapshot_offset = ?2, minimum_snapshot_id = ?3
+             WHERE singleton = 1",
+            params![cutoff, new_offset, barrier],
+        )?;
+    } else {
+        transaction.execute(
+            "UPDATE agenturm_retention_state
+             SET snapshot_offset = ?1, minimum_snapshot_id = ?2
+             WHERE singleton = 1",
+            params![new_offset, barrier],
+        )?;
+    }
+    Ok(barrier)
+}
+
+/// Removes one bounded, committed, resumable batch of expired compact data.
+/// Every phase persists its cursor and the advanced retention barrier in the
+/// same transaction; no phase scans or mutates an unbounded row set.
+pub(crate) fn prune_compact_observations_batch_before(
     connection: &mut Connection,
     cutoff: u64,
-) -> Result<RetentionOutcome, AdmissionError> {
+    limit: usize,
+) -> Result<(RetentionOutcome, bool), AdmissionError> {
+    if limit == 0 || limit > MAX_COMPACT_RETENTION_BATCH_LIMIT {
+        return Err(AdmissionError::Invalid(
+            "compact retention batch limit is out of range",
+        ));
+    }
     let cutoff_i = i64::try_from(cutoff)
         .map_err(|_| AdmissionError::Invalid("retention cutoff exceeds SQLite INTEGER"))?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -700,105 +1311,104 @@ pub(crate) fn prune_compact_observations_before(
     if cutoff_i < state.cutoff_unix_ns {
         return Err(AdmissionError::Invalid("retention cutoff cannot decrease"));
     }
+    let existing_job = load_compact_retention_job(&transaction)?;
     if cutoff_i == state.cutoff_unix_ns {
+        if existing_job.is_some() {
+            return Err(AdmissionError::CorruptState(
+                "compact retention job exists at a completed cutoff",
+            ));
+        }
+        let minimum_snapshot_id = ReadSnapshot::new(state.minimum_snapshot_id as u64, incarnation);
         transaction.commit()?;
-        return Ok(RetentionOutcome {
-            cutoff_unix_ns: cutoff,
-            removed_observations: 0,
-            minimum_snapshot_id: ReadSnapshot::new(state.minimum_snapshot_id as u64, incarnation),
-        });
+        return Ok((
+            RetentionOutcome {
+                cutoff_unix_ns: cutoff,
+                removed_observations: 0,
+                minimum_snapshot_id,
+            },
+            true,
+        ));
     }
+    let mut job = match existing_job {
+        Some(job) => {
+            if job.cutoff_unix_ns != cutoff_i {
+                return Err(AdmissionError::Invalid(
+                    "a different compact retention cutoff is already in progress",
+                ));
+            }
+            job
+        }
+        None => CompactRetentionJob {
+            cutoff_unix_ns: cutoff_i,
+            phase: CompactRetentionPhase::start(),
+        },
+    };
     let head = receipt_head(&transaction)?;
-    let has_rollups = table_exists_in(&transaction, "agenturm_e06_usage_rollups")?
-        && table_exists_in(&transaction, "agenturm_e06_host_rollups")?;
-    if has_rollups {
-        for (scope, bucket) in usage_rollup::list_usage_rollup_buckets_in(&transaction)? {
-            usage_rollup::expire_usage_rollup_details_in(
-                &transaction,
-                &scope,
-                &bucket,
-                head,
-                cutoff,
-            )?;
-        }
-        for (source_id, bucket) in host_rollup::list_host_rollup_buckets_in(&transaction)? {
-            host_rollup::expire_host_rollup_details_in(
-                &transaction,
-                &source_id,
-                &bucket,
-                head,
-                cutoff,
-            )?;
+    let mut removed_this_batch = 0usize;
+    let mut completed = false;
+    loop {
+        let outcome =
+            run_compact_retention_phase(&transaction, job.phase.clone(), cutoff_i, head, limit)?;
+        removed_this_batch += outcome.removed;
+        if outcome.exhausted {
+            match outcome.phase.advance() {
+                Some(next) => job.phase = next,
+                None => {
+                    completed = true;
+                    break;
+                }
+            }
+        } else {
+            job.phase = outcome.phase;
+            break;
         }
     }
-    if table_exists_in(&transaction, "agenturm_telemetry_payloads")? {
-        purge_expired_compact_telemetry_text(&transaction, cutoff_i)?;
-    }
-    let removed: i64 = transaction.query_row(
-        "SELECT COUNT(*) FROM agenturm_observations WHERE observed_at_unix_ns < ?1",
-        [cutoff_i],
-        |row| row.get(0),
-    )?;
-    transaction.execute(
-        "INSERT OR IGNORE INTO agenturm_retired_observations
-            (source_id, event_id, revision, event_digest)
-         SELECT s.source_id, o.event_id, o.revision, o.event_digest
-         FROM agenturm_observations AS o
-         JOIN agenturm_v2_source_keys AS s ON s.source_key = o.source_key
-         WHERE o.observed_at_unix_ns < ?1",
-        [cutoff_i],
-    )?;
-    transaction.execute(
-        "DELETE FROM agenturm_observations WHERE observed_at_unix_ns < ?1",
-        [cutoff_i],
-    )?;
-    if table_exists_in(&transaction, "agenturm_eval_outcomes")? {
-        transaction.execute_batch(
-            "UPDATE agenturm_eval_outcomes AS evaluation SET outcome_json=NULL
-             WHERE outcome_json IS NOT NULL AND NOT EXISTS (
-                SELECT 1 FROM agenturm_observations o
-                JOIN agenturm_v2_source_keys s ON s.source_key=o.source_key
-                WHERE s.source_id=CAST(evaluation.trace_source_id AS BLOB)
-                  AND o.scope='session' AND o.kind_code=26
-                  AND json_extract(o.kind_json,'$.kind')='trace_span'
-                  AND json_extract(o.kind_json,'$.trace_id')=evaluation.trace_id);",
+    let barrier = if completed {
+        transaction.execute(
+            "DELETE FROM agenturm_store_meta WHERE key = ?1",
+            [COMPACT_RETENTION_JOB_KEY],
         )?;
-    }
-    if table_exists_in(&transaction, "agenturm_eval_details")? {
-        transaction.execute_batch(
-            "UPDATE agenturm_eval_details AS d SET detail_json=NULL
-             WHERE detail_json IS NOT NULL AND NOT EXISTS (
-                SELECT 1 FROM agenturm_observations o
-                JOIN agenturm_v2_source_keys s ON s.source_key=o.source_key
-                WHERE s.source_id=CAST(d.trace_source_id AS BLOB)
-                  AND o.event_id=d.support_event_id AND o.revision=d.support_revision);",
-        )?;
-    }
-    let new_offset = state
-        .snapshot_offset
-        .checked_add(1)
-        .ok_or(AdmissionError::Invalid(
-            "history snapshot offset is exhausted",
-        ))?;
-    let barrier = head
-        .checked_add(new_offset)
-        .ok_or(AdmissionError::Invalid("history snapshot ID is exhausted"))?;
-    transaction.execute(
-        "UPDATE agenturm_retention_state
-         SET cutoff_unix_ns=?1, snapshot_offset=?2, minimum_snapshot_id=?3
-         WHERE singleton=1",
-        params![cutoff_i, new_offset, barrier],
-    )?;
-    if has_rollups {
-        cleanup_rollup_versions_in(&transaction, head)?;
-    }
+        advance_compact_retention_state(&transaction, state, head, Some(cutoff_i))?
+    } else {
+        store_compact_retention_job(&transaction, &job)?;
+        advance_compact_retention_state(&transaction, state, head, None)?
+    };
     transaction.commit()?;
-    Ok(RetentionOutcome {
-        cutoff_unix_ns: cutoff,
-        removed_observations: usize::try_from(removed)
-            .map_err(|_| AdmissionError::Invalid("removed observation count is invalid"))?,
-        minimum_snapshot_id: ReadSnapshot::new(barrier as u64, incarnation),
-    })
+    Ok((
+        RetentionOutcome {
+            cutoff_unix_ns: cutoff,
+            removed_observations: removed_this_batch,
+            minimum_snapshot_id: ReadSnapshot::new(barrier as u64, incarnation),
+        },
+        completed,
+    ))
+}
+
+/// Runs bounded compact retention batches until the requested cutoff commits.
+pub(crate) fn prune_compact_observations_before(
+    connection: &mut Connection,
+    cutoff: u64,
+) -> Result<RetentionOutcome, AdmissionError> {
+    let mut removed_observations = 0usize;
+    loop {
+        let (outcome, completed) = prune_compact_observations_batch_before(
+            connection,
+            cutoff,
+            COMPACT_RETENTION_BATCH_LIMIT,
+        )?;
+        removed_observations = removed_observations
+            .checked_add(outcome.removed_observations)
+            .ok_or(AdmissionError::Invalid(
+                "removed observation count overflowed",
+            ))?;
+        if completed {
+            return Ok(RetentionOutcome {
+                cutoff_unix_ns: cutoff,
+                removed_observations,
+                minimum_snapshot_id: outcome.minimum_snapshot_id,
+            });
+        }
+    }
 }
 
 /// Stores an explicit rollup calendar in compact metadata. The caller owns the
@@ -2319,16 +2929,6 @@ fn admit_compact_batch_in_with_policy(
     } else {
         None
     };
-    let mut usage_locators = if features.rollups {
-        usage_rollup::load_usage_locators_in(transaction)?
-    } else {
-        UsageLocatorMap::new()
-    };
-    let mut host_locators = if features.rollups {
-        host_rollup::load_host_locators_in(transaction)?
-    } else {
-        HostLocatorMap::new()
-    };
     let rollup_cutoff = u64::try_from(retention.cutoff_unix_ns)
         .map_err(|_| AdmissionError::CorruptState("retention cutoff is invalid"))?;
     let mut span_targets = BTreeMap::new();
@@ -2422,7 +3022,6 @@ fn admit_compact_batch_in_with_policy(
                 sequence.get(),
                 rollup_cutoff,
                 calendar,
-                &mut usage_locators,
                 &span_targets,
             )?;
             apply_host_rollup_observation_in(
@@ -2432,7 +3031,6 @@ fn admit_compact_batch_in_with_policy(
                 sequence.get(),
                 rollup_cutoff,
                 calendar,
-                &mut host_locators,
             )?;
         }
         if needs_request_index(observation) {
@@ -2566,14 +3164,6 @@ fn admit_compact_batch_in_with_policy(
 
     if features.replay_index && !retired_events.is_empty() {
         replay_index::record_retired_events_in(transaction, &retired_events)?;
-    }
-    if features.rollups {
-        if !usage_locators.is_empty() {
-            usage_rollup::store_usage_locators_in(transaction, &usage_locators)?;
-        }
-        if !host_locators.is_empty() {
-            host_rollup::store_host_locators_in(transaction, &host_locators)?;
-        }
     }
 
     if batch.observations.iter().any(needs_content_proof) {
@@ -2794,6 +3384,7 @@ pub(crate) fn admit_compact_batch_for_format(
     has_telemetry_payload_table: bool,
     use_replay_index: bool,
     use_locator_ledger: bool,
+    use_rollups: bool,
 ) -> Result<AdmissionOutcome, AdmissionError> {
     admit_compact_collection_with_format(
         connection,
@@ -2805,7 +3396,7 @@ pub(crate) fn admit_compact_batch_for_format(
             telemetry_payload_table: has_telemetry_payload_table,
             replay_index: use_replay_index,
             locator_ledger: use_locator_ledger,
-            rollups: use_replay_index,
+            rollups: use_rollups,
         },
     )
     .and_then(CompactCommitOutcome::into_admission)
@@ -2852,9 +3443,11 @@ pub(crate) fn admit_compact_collection_batch(
         true,
         false,
         false,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn admit_compact_collection_batch_for_format(
     connection: &mut Connection,
     batch: &ObservationBatch,
@@ -2863,6 +3456,7 @@ pub(crate) fn admit_compact_collection_batch_for_format(
     has_telemetry_payload_table: bool,
     use_replay_index: bool,
     use_locator_ledger: bool,
+    use_rollups: bool,
 ) -> Result<crate::CommitOutcome, AdmissionError> {
     admit_compact_collection_with_format(
         connection,
@@ -2874,7 +3468,7 @@ pub(crate) fn admit_compact_collection_batch_for_format(
             telemetry_payload_table: has_telemetry_payload_table,
             replay_index: use_replay_index,
             locator_ledger: use_locator_ledger,
-            rollups: use_replay_index,
+            rollups: use_rollups,
         },
     )
     .map(CompactCommitOutcome::into_commit)
