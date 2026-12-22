@@ -25,6 +25,21 @@ operational archive-authority path. `v2_d08_grant_authority` remains
 bridge through the authentic compaction path; no live compactor/reader wiring
 is part of D08I.
 
+## Candidate integration (2026-12-22)
+
+The reviewed D08I control commits were replayed without change onto the
+integrated D08G squash (#641, `aa3ea81e`) plus main `4a5d3242`: `4c0ee6bf`,
+`d80ece42`, `37817bee`. The candidate branch is `v2/D08I`; the preserved
+reviewed control is `94ea7c04` and the preserved runner is `e96312b6`. No
+per-event index or production wiring was added. Validation on candidate
+`37817bee`: `v2_d05_tiered_history` 44 passed; `agenturm-store` full suite 438
+passed / 4 pre-existing ignored (plus its remaining test binaries all passed);
+`agenturm-sqlite-metrics` 4 passed; Python gate tests 15 passed; `cargo fmt --all
+-- --check` passed; strict Clippy for `agenturm-store` and
+`agenturm-sqlite-metrics` passed; `git diff --check` passed. These test results
+do not change the gate status below: candidate-bound archive, pager hard-bound
+and grant-authority evidence remain BLOCKED.
+
 ## Method
 
 Run `scripts/storage_v2_archive_gate.py` with an explicit JSON evidence bundle

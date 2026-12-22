@@ -289,6 +289,20 @@
     a synthetic 0.25 size control, a failing 0.50 control, and deliberate
     locator/replay omission controls.</p>
 
+  <h2>Candidate integration (2026-12-22)</h2>
+  <p>The reviewed D08I control commits were replayed without change onto the
+    integrated D08G squash (#641, <code>aa3ea81e</code>) plus main
+    <code>4a5d3242</code>: <code>4c0ee6bf</code>, <code>d80ece42</code>,
+    <code>37817bee</code>. Preserved heads: control <code>94ea7c04</code> and
+    runner <code>e96312b6</code>. No per-event index or production wiring was
+    added.</p>
+  <p>Validation on candidate <code>37817bee</code>: tiered-history tests 44
+    passed; <code>agenturm-store</code> full suite 438 passed / 4 pre-existing
+    ignored (other test binaries passed); <code>agenturm-sqlite-metrics</code>
+    4 passed; Python gate tests 15 passed; formatting, focused strict Clippy
+    and <code>git diff --check</code> passed. The gate remains BLOCKED for
+    candidate-bound archive, pager hard-bound and grant-authority evidence.</p>
+
   <h2>Validation</h2>
   <pre>python3 -m unittest discover -s scripts -p "test_v2_d08_*.py" -v
 python3 -m unittest discover -s scripts -p "test_benchmark_macos_cockpit.py" -v
