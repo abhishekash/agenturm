@@ -2,6 +2,7 @@
 
 #[path = "../src/work_summary.rs"]
 mod work_summary;
+use agenturm_store::v2_kind;
 
 use agenturm_kernel::work_summary::{
     ActionResult, ActionSummary, CoverageState, EvidenceCoverage, FactRef, SourceSessionKey,

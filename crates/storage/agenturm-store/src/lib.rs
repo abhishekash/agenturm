@@ -58,6 +58,8 @@ mod v2_candidate;
 #[cfg(test)]
 mod v2_compact_qualification;
 #[cfg(test)]
+mod v2_e05_lifecycle_tests;
+#[cfg(test)]
 mod v2_fault_tests;
 pub(crate) mod v2_history;
 mod v2_identity;
@@ -129,7 +131,7 @@ pub use telemetry_payload::{
 };
 pub use v2_candidate::{CompactCapability, CompactStore};
 pub use v2_projections::ProjectionContentGrant as CompactContentGrant;
-#[cfg(test)]
+pub use work_summary::WorkSummaryBackfillProgress;
 pub(crate) use work_summary::{WorkSummaryPage, WorkSummaryQuery, WorkSummaryUpdate};
 pub use workspace_ledger::{
     ApprovedTaskDraft, ApprovedTaskSource, DesktopAttentionRequest, LegacyActivityId,
