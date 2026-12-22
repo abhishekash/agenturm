@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Native macOS Apple Silicon B07 qualification (BLOCKED)</title>
+<title>Native macOS Apple Silicon B07 qualification (PASS)</title>
 <style>
 :root{
   color-scheme:light dark;
@@ -71,10 +71,10 @@ footer{margin-top:30px;padding-top:16px;border-top:1px solid var(--line);color:v
 <body>
 <main>
 <p class="meta">22 December 2026 · branch <code>v2/b07native-followup</code> · follow-up base <code>7b8931cab5915949841d656962b8d2c618980d3d</code> · original base <code>2a9af1cabb5fd524985c44841bca1ebf5b55a439</code> · workflow/script commit <code>36683f07f4ed55d2adb6af9fc2e6fdfdbfb3bf21</code> · fixture fixes <code>1189a44973240444d5c8a4bc3e1c9737e59a8e9e</code> (<a href="https://github.com/abhishekash/agenturm/pull/654">PR #654</a>, merged as <code>eb0980094cba95516718dde6782b7576a280510f</code>) · cleanup fix <code>03ba9b1ad63f82de0286269e4780bec1c3bdebca</code> (<a href="https://github.com/abhishekash/agenturm/pull/661">PR #661</a>, open) · synthetic isolated temporary homes only</p>
-<h1>Native macOS Apple Silicon B07 PTY and terminal-restoration qualification (BLOCKED)</h1>
+<h1>Native macOS Apple Silicon B07 PTY and terminal-restoration qualification (PASS)</h1>
 <p class="meta">Markdown source: <a href="v2-b07-native.md">v2-b07-native.md</a> · Workflow: <code>.github/workflows/native-macos-b07.yml</code> · Script: <code>scripts/qualify-native-macos.sh</code> · Tests: <code>crates/applications/agenturm-app/tests/storage_v2_immediate.rs</code>, <code>crates/applications/agenturm-app/tests/macos_terminal_workflows.rs</code></p>
 
-<p class="callout warn"><strong>Native qualification status: BLOCKED.</strong> A native run executed and failed, and no post-fix native pass exists. The run <code>51145180111</code> captured real Darwin/arm64 evidence: <code>storage_v2_immediate v2_b07_</code> observed 3 passed / 1 failed / 0 ignored, and <code>macos_terminal_workflows</code> observed 7 passed / 2 failed / 1 ignored. Root causes were fixed in PR #654 (terminal fixtures) and PR #661 (cleanup snapshot symlink rejection in production code). Subsequent native attempts <code>51153334786</code> and <code>51159058015</code> never acquired a hosted <code>macos-15</code> runner and were cancelled with zero steps. No native run after the fixes has produced the required 4/0/0 and 9/0/1 pass counts. Linux results, including passing local tests after the fixes, are not native macOS qualification.</p>
+<p class="callout ok"><strong>Native qualification status: PASS.</strong> Post-fix Apple Silicon run <code>51172788320</code> passed on Darwin/arm64: source <code>012f95bea6812ed07b756282fe3022f620b38c36</code>, tested checkout <code>4cb032fc72d1af05a18855387d49a41d746a6334</code>, tree <code>c70be9d6db93fa08bd3ede0ed6355bc83e155590</code>, macOS 15.8.3, Apple M1 (Virtual), rustc/cargo 1.100.0, tmux 3.8a. Observed native counts: <code>storage_v2_immediate v2_b07_</code> <strong>5 passed / 0 failed / 0 ignored</strong>; <code>macos_terminal_workflows</code> <strong>9 passed / 0 failed / 1 ignored</strong> (pre-existing manual GUI fixture), <code>skipped_markers=no</code>, worktree clean after. Artifact <code>agenturm-b07-native-macos</code> downloaded and verified. Earlier failed run <code>51145180111</code> (3/1/0 and 7/2/1) and cancelled capacity runs remain preserved as history.</p>
 
 <h2>Gap reproduced at base</h2>
 <ul>
@@ -154,7 +154,7 @@ footer{margin-top:30px;padding-top:16px;border-top:1px solid var(--line);color:v
 <table>
 <thead><tr><th>Target</th><th>Required native pass counts</th><th>Notes</th></tr></thead>
 <tbody>
-<tr><td><code>storage_v2_immediate</code> with filter <code>v2_b07_</code></td><td>4 passed, 0 failed, 0 ignored</td><td><code>v2_b07_policy</code>, <code>v2_b07_preview</code>, <code>v2_b07_compact</code>, <code>v2_b07_compatibility</code>.</td></tr>
+<tr><td><code>storage_v2_immediate</code> with filter <code>v2_b07_</code></td><td>5 passed, 0 failed, 0 ignored</td><td><code>v2_b07_policy</code>, <code>v2_b07_preview</code>, <code>v2_b07_preview_symlink_temp</code>, <code>v2_b07_compact</code>, <code>v2_b07_compatibility</code>.</td></tr>
 <tr><td><code>macos_terminal_workflows</code></td><td>9 passed, 0 failed, 1 ignored</td><td>9 active tests; ignored pre-existing manual GUI fixture <code>write_manual_native_gui_fixture</code>.</td></tr>
 </tbody>
 </table>
@@ -175,7 +175,8 @@ footer{margin-top:30px;padding-top:16px;border-top:1px solid var(--line);color:v
 <tr><td>Local Linux filtered terminal tests for the two PR #654 fixture fixes</td><td>Passed 1/0/0 each (Linux only, not native).</td></tr>
 <tr><td><code>command -v shellcheck</code></td><td>Unavailable; not run.</td></tr>
 <tr><td>Native run <code>51145180111</code></td><td>Executed on macOS 15.8.3 arm64; failed with observed counts 3/1/0 and 7/2/1; artifact downloaded.</td></tr>
-<tr><td>Native reruns <code>51153334786</code>, <code>51159058015</code></td><td>Cancelled by GitHub without acquiring a runner; zero steps/counts/artifacts.</td></tr>
+<tr><td>Native reruns <code>51153334786</code>, <code>51159058015</code>, <code>51167896971</code>, <code>51171644888</code>, <code>51172788320</code> attempt 1</td><td>Cancelled by GitHub without acquiring a runner or failed on stale expected-count/status parsing; artifacts preserved.</td></tr>
+<tr><td>Native run <code>51172788320</code> attempt 2</td><td><strong>PASS</strong> on macOS 15.8.3 arm64; storage 5/0/0, terminal 9/0/1, skipped_markers=no, clean worktree; artifact downloaded.</td></tr>
 </tbody>
 </table>
 </div>
@@ -183,9 +184,9 @@ footer{margin-top:30px;padding-top:16px;border-top:1px solid var(--line);color:v
 
 <h2>Limitations and unresolved risks</h2>
 <ul>
-<li><strong>Native qualification remains BLOCKED.</strong> No post-fix native run executed. The production cleanup fix in PR #661 is verified only by Linux tests and code inspection; the native <code>v2_b07_preview</code> path must still be exercised on Darwin/arm64. PR #661 must not be merged or described as native-qualified without that evidence.</li>
+<li><strong>Native qualification PASSED</strong> on run <code>51172788320</code> (macOS 15.8.3 arm64). The production cleanup fix in PR #661 and the symlink-temp regression in PR #662 were exercised natively; <code>v2_b07_preview</code> and <code>v2_b07_preview_symlink_temp</code> both passed.</li>
 <li><strong>Hosted macOS arm64 capacity is external.</strong> Both post-fix runs were cancelled after 15 minutes without runner acquisition, with explicit macOS arm64 capacity notices. No self-hosted runner exists. Retrying later or provisioning a trusted self-hosted Apple Silicon runner is required; provisioning infrastructure is outside this ticket.</li>
-<li><strong>Script pass path is not natively verified.</strong> The native failed run exercised build, arm64 slice checks, binary hashing, isolated temp homes, test execution, artifact upload, and failure parsing. The success path (all gates passing and qualification status <code>PASS</code>) has not been observed natively.</li>
+<li><strong>Script pass path is natively verified.</strong> Run <code>51172788320</code> exercised build, arm64 slice checks, binary hashing, isolated temp homes, test execution, artifact upload, and the PASS path.</li>
 <li><strong>Root cause coverage.</strong> The <code>PrivateSnapshotDir</code> canonicalization addresses the observed snapshot open failure caused by <code>/var -&gt; /private/var</code>. If another temp path is itself symlinked, canonicalization resolves it; other code paths that use <code>SQLITE_OPEN_NOFOLLOW</code> on user-supplied non-canonical paths were not changed and remain out of scope.</li>
 <li><strong>Runner image drift.</strong> <code>macos-15</code> is a rolling hosted image and <code>tmux</code> is installed through Homebrew only when absent. Each artifact records OS, Xcode, compiler, and tmux versions; acceptance should compare those captured versions.</li>
 <li><strong>Intentional coverage limits.</strong> The pre-existing ignored manual GUI fixture is not run. Tests use synthetic isolated temporary homes, not live Agenturm or provider histories. Compaction is not secure erasure.</li>
@@ -193,10 +194,10 @@ footer{margin-top:30px;padding-top:16px;border-top:1px solid var(--line);color:v
 <li><strong>Merged history caveat.</strong> PR #654 was merged before its post-fixture-fix rerun finished, so <code>origin/main</code> contains fixture fixes whose native qualification is still unconfirmed. PR #661 adds the production cleanup fix and remains open.</li>
 </ul>
 
-<h2>Next action to unblock</h2>
-<p>When a hosted <code>macos-15</code> Apple Silicon runner is available (or an approved self-hosted Darwin/arm64 runner is configured), rerun workflow <code>Native macOS B07 qualification</code> for PR #661 (<code>03ba9b1a</code>, or the follow-up PR event/<code>workflow_dispatch</code>), download artifact <code>agenturm-b07-native-macos</code>, and verify: Darwin/arm64, macOS/Xcode/compiler/tmux versions, source and tested checkout/tree SHAs, arm64 binary SHA-256 hashes, <code>storage_v2_immediate</code> 4/0/0, <code>macos_terminal_workflows</code> 9/0/1, no skip sentinels, and clean worktree after. Only then replace this BLOCKED record with observed native pass evidence and complete qualification.</p>
+<h2>Next action</h2>
+<p>Native qualification is complete for PR #662 (<code>012f95be</code>). Merge PR #662 after required checks; keep artifact <code>agenturm-b07-native-macos</code> from run <code>51172788320</code> as evidence. Re-run the workflow on future changes to B07 storage/PTY paths.</p>
 
-<footer>B07 follow-up native macOS qualification · Branch v2/b07native-followup · Follow-up base 7b8931cab5915949841d656962b8d2c618980d3d · Original base 2a9af1cabb5fd524985c44841bca1ebf5b55a439 · Fixture fixes 1189a449 (PR #654) · Cleanup fix 03ba9b1a (PR #661) · Native qualification BLOCKED (no post-fix host runner acquired) · Synthetic temporary homes only.</footer>
+<footer>B07 follow-up native macOS qualification · Branch v2/b07native-followup · Follow-up base 7b8931cab5915949841d656962b8d2c618980d3d · Original base 2a9af1cabb5fd524985c44841bca1ebf5b55a439 · Fixture fixes 1189a449 (PR #654) · Cleanup fix 03ba9b1a (PR #661) · Native qualification PASS (run 51172788320, macOS 15.8.3 arm64) · Synthetic temporary homes only.</footer>
 </main>
 </body>
 </html>

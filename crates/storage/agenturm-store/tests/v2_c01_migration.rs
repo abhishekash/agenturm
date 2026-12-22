@@ -42,6 +42,7 @@ impl Scratch {
         fs::create_dir_all(base).expect("create synthetic temporary root");
         let root = base.join(format!("{label}-{}-{stamp}-{sequence}", std::process::id()));
         fs::create_dir(&root).expect("create isolated synthetic scratch");
+        let root = fs::canonicalize(&root).expect("canonicalize isolated synthetic scratch");
         Self { root }
     }
 
@@ -971,6 +972,63 @@ fn v2_c01_wal_child() {
         }
         _ => panic!("unknown child mode {mode}"),
     }
+}
+
+#[test]
+fn v2_c01_symlink_temp_child() {
+    let Ok(source) = env::var("AGENTURM_V2_C01_SYMLINK_TEMP_SOURCE") else {
+        return;
+    };
+    let source = PathBuf::from(source);
+    let candidate = PathBuf::from(
+        env::var("AGENTURM_V2_C01_SYMLINK_TEMP_CANDIDATE")
+            .expect("symlink temp child candidate path"),
+    );
+    let result = migrate_to_v2_candidate(&source, &candidate)
+        .expect("migration with symlinked temp ancestor succeeds");
+    assert_eq!(result.state.phase, MigrationPhase::Ready);
+}
+
+#[cfg(unix)]
+#[test]
+fn v2_c01_symlink_temp() {
+    let scratch = Scratch::new("symlink-temp");
+    let source = seed_source(&scratch, 3);
+    let candidate = scratch.candidate_dir().join("candidate.sqlite");
+    let tmp = scratch.root.join("tmp");
+    fs::create_dir(&tmp).expect("create synthetic temp directory");
+    let tmp_alias = scratch.root.join("tmp-alias");
+    std::os::unix::fs::symlink(&tmp, &tmp_alias).expect("create symlinked temp ancestor");
+
+    let output = Command::new(env::current_exe().expect("current test binary"))
+        .args(["--exact", "v2_c01_symlink_temp_child", "--nocapture"])
+        .env("TMPDIR", &tmp_alias)
+        .env("AGENTURM_V2_C01_SYMLINK_TEMP_SOURCE", &source)
+        .env("AGENTURM_V2_C01_SYMLINK_TEMP_CANDIDATE", &candidate)
+        .output()
+        .expect("spawn symlink temp child");
+    assert!(
+        output.status.success(),
+        "migration with symlinked TMPDIR failed: status={:?} stdout={:?} stderr={:?}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let handle =
+        open_v2_candidate(&candidate).expect("candidate opens after symlink temp migration");
+    assert_eq!(
+        handle
+            .table_row_count("agenturm_observations")
+            .expect("candidate observation count"),
+        3
+    );
+    assert_eq!(
+        fs::read_dir(&tmp)
+            .expect("read synthetic temp directory")
+            .count(),
+        0,
+        "snapshot temporary directory must be cleaned up"
+    );
 }
 
 #[test]

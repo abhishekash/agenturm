@@ -200,7 +200,7 @@ set -e
 
 b07_result_line=$(grep -E '^test result: (ok|FAILED)\.' "$b07_log" | tail -n 1 || true)
 if [[ -n $b07_result_line ]]; then
-    b07_result=$(printf '%s\n' "$b07_result_line" | awk '{print $3}')
+    b07_result=$(printf '%s\n' "$b07_result_line" | awk '{print $3}' | tr -d '.')
     b07_passed=$(printf '%s\n' "$b07_result_line" | awk '{print $4}')
     b07_failed=$(printf '%s\n' "$b07_result_line" | awk '{print $6}')
     b07_ignored=$(printf '%s\n' "$b07_result_line" | awk '{print $8}')
@@ -224,7 +224,7 @@ set -e
 
 wf_result_line=$(grep -E '^test result: (ok|FAILED)\.' "$wf_log" | tail -n 1 || true)
 if [[ -n $wf_result_line ]]; then
-    wf_result=$(printf '%s\n' "$wf_result_line" | awk '{print $3}')
+    wf_result=$(printf '%s\n' "$wf_result_line" | awk '{print $3}' | tr -d '.')
     wf_passed=$(printf '%s\n' "$wf_result_line" | awk '{print $4}')
     wf_failed=$(printf '%s\n' "$wf_result_line" | awk '{print $6}')
     wf_ignored=$(printf '%s\n' "$wf_result_line" | awk '{print $8}')
@@ -249,7 +249,7 @@ for test_target in storage_v2_immediate macos_terminal_workflows; do
 done
 
 overall_status=0
-if [[ $b07_rc -ne 0 || $b07_result != ok || $b07_passed != 4 || $b07_failed != 0 || $b07_ignored != 0 ]]; then
+if [[ $b07_rc -ne 0 || $b07_result != ok || $b07_passed != 5 || $b07_failed != 0 || $b07_ignored != 0 ]]; then
     overall_status=1
 fi
 if [[ $wf_rc -ne 0 || $wf_result != ok || $wf_passed != 9 || $wf_failed != 0 || $wf_ignored != 1 || $wf_skipped_markers != no ]]; then
@@ -298,7 +298,7 @@ fi
     echo "macos_terminal_workflows_command: cargo test --locked --target-dir $target_dir -p agenturm-app --test macos_terminal_workflows -- --nocapture"
     echo "macos_terminal_workflows_result: result=$wf_result passed=$wf_passed failed=$wf_failed ignored=$wf_ignored exit=$wf_rc skipped_markers=$wf_skipped_markers"
     echo "runtime_env: AGENTURM_RUNTIME_PLUGIN_HOST=$AGENTURM_RUNTIME_PLUGIN_HOST AGENTURM_RUNTIME_PI_ADAPTER=$AGENTURM_RUNTIME_PI_ADAPTER"
-    echo "expected_counts: storage_v2_immediate=4/0/0, macos_terminal_workflows=9/0/1"
+    echo "expected_counts: storage_v2_immediate=5/0/0, macos_terminal_workflows=9/0/1"
     echo "binary_hashes_file: binary-sha256.txt"
     echo "logs: build.log storage_v2_immediate.log macos_terminal_workflows.log"
 } > "$output_dir/qualification.txt"
