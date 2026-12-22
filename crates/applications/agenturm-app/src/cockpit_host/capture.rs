@@ -554,6 +554,11 @@ mod linux {
                 working_directory_name(Path::new("/home/operator/作業 tree")),
                 Some("作業 tree".into())
             );
+            let nested =
+                working_directory_name(Path::new("/home/operator/private-project/src")).unwrap();
+            assert_eq!(nested, "src");
+            assert!(!nested.contains('/'));
+            assert!(!nested.contains("private-project"));
             for path in [
                 "relative/project",
                 "/",

@@ -174,4 +174,118 @@ mod tests {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn exported_loaded_view_panes_do_not_disclose_host_sample_fields_without_grant() {
+        use agenturm_kernel::permission::{
+            PermissionDecision, PermissionDecisionKind, PermissionOrigin, PermissionScope,
+        };
+        use agenturm_kernel::{
+            ExtensionId, HostProcess, HostRuntime, HostSample, Observation, ObservationIdentity,
+            ObservationKind, Snapshot,
+        };
+        const BOOT_ID: &str = "12345678-1234-1234-1234-123456789abc";
+        const HOSTNAME: &str = "privacy-host";
+        const CWD_BASENAME: &str = "privacy-project";
+        let sample = HostSample {
+            boot_id: BOOT_ID.into(),
+            hostname: Some(HOSTNAME.into()),
+            platform: None,
+            clock_ticks_per_second: None,
+            cpu: None,
+            load_1m_milli: None,
+            load_5m_milli: None,
+            load_15m_milli: None,
+            memory_total_bytes: None,
+            memory_available_bytes: None,
+            processes: vec![HostProcess {
+                pid: 42,
+                parent_pid: Some(1),
+                start_ticks: 10,
+                runtime: HostRuntime::Codex,
+                state: None,
+                resident_bytes: Some(4096),
+                user_ticks: None,
+                system_ticks: None,
+                working_directory_name: Some(CWD_BASENAME.into()),
+            }],
+            processes_partial: false,
+        };
+        assert!(sample.is_valid());
+        let host = Observation {
+            harness_id: ExtensionId::parse("host.privacy").unwrap(),
+            event_id: "host-sample-1".into(),
+            revision: 0,
+            identity: ObservationIdentity::source(),
+            observed_at_unix_ns: 1,
+            kind: ObservationKind::HostSample(sample),
+        };
+        let benign = Observation {
+            harness_id: ExtensionId::parse("harness.codex").unwrap(),
+            event_id: "permission-1".into(),
+            revision: 0,
+            identity: ObservationIdentity {
+                worker_id: None,
+                turn_id: Some("turn-1".into()),
+                ..ObservationIdentity::session("session-a")
+            },
+            observed_at_unix_ns: 2_000_000_000,
+            kind: ObservationKind::PermissionDecision(PermissionDecision {
+                request_id: None,
+                decision: PermissionDecisionKind::Allowed,
+                capability: "safe-capability".into(),
+                target: "safe-target".into(),
+                scope: PermissionScope::Once,
+                origin: PermissionOrigin::User,
+            }),
+        };
+        let mut snapshot = Snapshot {
+            observations: vec![host, benign],
+            ..Default::default()
+        };
+        let panes = crate::session_evidence::add_workspace_panes(&mut snapshot);
+        let mut rows = Vec::new();
+        for pane in [
+            &panes.activity,
+            &panes.mcp,
+            &panes.findings,
+            &panes.operations,
+            &panes.usage,
+            &panes.traces,
+        ] {
+            rows.extend(snapshot.panes[pane].rows.clone());
+        }
+        let view = LoadedView {
+            title: "Work log".into(),
+            scope: "loaded snapshot".into(),
+            rows,
+            truncated: false,
+        };
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "agenturm-loaded-view-host-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let destination = root.join("view export");
+        assert!(export(&view, destination.to_str().unwrap()).is_ok());
+        for file in ["view.md", "view.html", "view.json"] {
+            let exported = std::fs::read_to_string(destination.join(file)).unwrap();
+            assert!(
+                exported.contains("Permission allowed")
+                    && exported.contains("safe-capability")
+                    && exported.contains("safe-target"),
+                "{file} omitted benign permission row: {exported}"
+            );
+            for sensitive in [BOOT_ID, HOSTNAME, CWD_BASENAME] {
+                assert!(
+                    !exported.contains(sensitive),
+                    "{file} leaked host sample field {sensitive}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

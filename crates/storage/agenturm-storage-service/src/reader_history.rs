@@ -561,6 +561,211 @@ mod tests {
     }
 
     #[test]
+    fn host_reads_require_host_grant_reader_role_and_current_binding() {
+        use crate::native_store::NativeSelection;
+        use agenturm_kernel::{
+            HostProcess, HostRuntime, HostSample, Observation, ObservationIdentity,
+            ObservationKind, ObservationStore,
+        };
+        const BOOT_ID: &str = "12345678-1234-1234-1234-123456789abc";
+        const HOSTNAME: &str = "privacy-host";
+        const CWD_BASENAME: &str = "privacy-project";
+        let mut store = Store::open(":memory:").unwrap();
+        let identity = store.history_identity().unwrap();
+        let binding = match store.read_incarnation().unwrap() {
+            Some(marker) => format!("{identity}:{marker}"),
+            None => identity,
+        };
+        let host = ExtensionId::parse("host.privacy").unwrap();
+        let native = ExtensionId::parse("harness.codex.fixture").unwrap();
+        let sample = HostSample {
+            boot_id: BOOT_ID.into(),
+            hostname: Some(HOSTNAME.into()),
+            platform: None,
+            clock_ticks_per_second: None,
+            cpu: None,
+            load_1m_milli: None,
+            load_5m_milli: None,
+            load_15m_milli: None,
+            memory_total_bytes: None,
+            memory_available_bytes: None,
+            processes: vec![HostProcess {
+                pid: 42,
+                parent_pid: Some(1),
+                start_ticks: 10,
+                runtime: HostRuntime::Codex,
+                state: None,
+                resident_bytes: Some(4096),
+                user_ticks: None,
+                system_ticks: None,
+                working_directory_name: Some(CWD_BASENAME.into()),
+            }],
+            processes_partial: false,
+        };
+        assert!(sample.is_valid());
+        ObservationStore::commit(
+            &mut store,
+            host.as_str(),
+            None,
+            "host-sample-1",
+            &[Observation {
+                harness_id: host.clone(),
+                event_id: "host-sample-1".into(),
+                revision: 0,
+                identity: ObservationIdentity::source(),
+                observed_at_unix_ns: 10,
+                kind: ObservationKind::HostSample(sample),
+            }],
+        )
+        .unwrap();
+
+        let allowed = BTreeSet::from([host.clone(), native.clone()]);
+        let ordinary = dispatch(
+            &store,
+            &allowed,
+            Role::Reader,
+            Some(&binding),
+            ReaderHistoryRequest::History {
+                query: ObservationQuery::latest(10),
+                selection: NativeSelection::Observations,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            &ordinary,
+            ReaderHistoryReply::History(page) if page.observations.is_empty()
+        ));
+        let wire = serde_json::to_string(&ordinary).unwrap();
+        for sensitive in [BOOT_ID, HOSTNAME, CWD_BASENAME] {
+            assert!(
+                !wire.contains(sensitive),
+                "ordinary history leaked {sensitive}"
+            );
+        }
+
+        let unhosted = dispatch(
+            &store,
+            &BTreeSet::from([native.clone()]),
+            Role::Reader,
+            Some(&binding),
+            ReaderHistoryRequest::HostHistory {
+                query: ObservationQuery::latest(10),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            &unhosted,
+            ReaderHistoryReply::HostHistory(page) if page.observations.is_empty()
+        ));
+        let wire = serde_json::to_string(&unhosted).unwrap();
+        for sensitive in [BOOT_ID, HOSTNAME, CWD_BASENAME] {
+            assert!(
+                !wire.contains(sensitive),
+                "ungranted host history leaked {sensitive}"
+            );
+        }
+
+        let explicit = dispatch(
+            &store,
+            &allowed,
+            Role::Reader,
+            Some(&binding),
+            ReaderHistoryRequest::HostHistory {
+                query: ObservationQuery::latest(10),
+            },
+        )
+        .unwrap();
+        let ReaderHistoryReply::HostHistory(page) = explicit else {
+            panic!("expected host history page");
+        };
+        assert_eq!(page.observations.len(), 1);
+        let ObservationKind::HostSample(recorded) = &page.observations[0].kind else {
+            panic!("expected host sample");
+        };
+        assert_eq!(recorded.hostname.as_deref(), Some(HOSTNAME));
+        assert_eq!(
+            recorded.processes[0].working_directory_name.as_deref(),
+            Some(CWD_BASENAME)
+        );
+
+        let host_query = ObservationQuery {
+            harness_id: Some(host.as_str().into()),
+            ..ObservationQuery::latest(10)
+        };
+        assert_eq!(
+            dispatch(
+                &store,
+                &BTreeSet::from([native.clone()]),
+                Role::Reader,
+                Some(&binding),
+                ReaderHistoryRequest::HostHistory {
+                    query: host_query.clone(),
+                },
+            )
+            .unwrap_err(),
+            ReadFailure::Unauthorized
+        );
+        assert_eq!(
+            dispatch(
+                &store,
+                &allowed,
+                Role::Reader,
+                Some(&binding),
+                ReaderHistoryRequest::HostHistory {
+                    query: ObservationQuery {
+                        harness_id: Some(native.as_str().into()),
+                        ..ObservationQuery::latest(10)
+                    },
+                },
+            )
+            .unwrap_err(),
+            ReadFailure::Unauthorized
+        );
+        assert_eq!(
+            dispatch(
+                &store,
+                &allowed,
+                Role::Collector,
+                Some(&binding),
+                ReaderHistoryRequest::HostHistory {
+                    query: host_query.clone(),
+                },
+            )
+            .unwrap_err(),
+            ReadFailure::Unauthorized
+        );
+        assert_eq!(
+            dispatch(
+                &store,
+                &allowed,
+                Role::Reader,
+                None,
+                ReaderHistoryRequest::HostHistory {
+                    query: host_query.clone(),
+                },
+            )
+            .unwrap_err(),
+            ReadFailure::InvalidRequest
+        );
+        let other = if binding == "0".repeat(32) {
+            "1".repeat(32)
+        } else {
+            "0".repeat(32)
+        };
+        assert_eq!(
+            dispatch(
+                &store,
+                &allowed,
+                Role::Reader,
+                Some(&other),
+                ReaderHistoryRequest::HostHistory { query: host_query },
+            )
+            .unwrap_err(),
+            ReadFailure::HistoryReplaced
+        );
+    }
+
+    #[test]
     fn gateway_does_not_accept_collector_or_administrative_principals() {
         let store = Store::open(":memory:").unwrap();
         for role in [Role::Collector, Role::GrantAdministrator, Role::Maintenance] {

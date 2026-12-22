@@ -127,6 +127,59 @@ fn raw(event_id: &str, at: u64, kind: ObservationKind) -> RawObservation {
 }
 
 #[test]
+fn host_samples_contribute_no_action_outcome_evidence_or_serialized_fields() {
+    use agenturm_kernel::{HostProcess, HostRuntime, HostSample, ObservationIdentity};
+    const BOOT_ID: &str = "12345678-1234-1234-1234-123456789abc";
+    const HOSTNAME: &str = "privacy-host";
+    const CWD_BASENAME: &str = "privacy-project";
+    let sample = HostSample {
+        boot_id: BOOT_ID.into(),
+        hostname: Some(HOSTNAME.into()),
+        platform: None,
+        clock_ticks_per_second: None,
+        cpu: None,
+        load_1m_milli: None,
+        load_5m_milli: None,
+        load_15m_milli: None,
+        memory_total_bytes: None,
+        memory_available_bytes: None,
+        processes: vec![HostProcess {
+            pid: 42,
+            parent_pid: Some(1),
+            start_ticks: 10,
+            runtime: HostRuntime::Codex,
+            state: None,
+            resident_bytes: Some(4096),
+            user_ticks: None,
+            system_ticks: None,
+            working_directory_name: Some(CWD_BASENAME.into()),
+        }],
+        processes_partial: false,
+    };
+    assert!(sample.is_valid());
+    let host_session = session("host.privacy");
+    let mut row = observation(
+        "host.privacy",
+        "host-sample-1",
+        20,
+        ObservationKind::HostSample(sample),
+    );
+    row.identity = ObservationIdentity::source();
+
+    let summary = project_session_summary(&host_session, &evidence(&[row]), None, false);
+    assert_eq!(summary.latest_action, SummaryValue::Unknown);
+    assert_eq!(summary.outcome, SummaryValue::Unknown);
+    assert!(summary.evidence_refs.is_empty());
+    let serialized = serde_json::to_string(&summary).unwrap();
+    for sensitive in [BOOT_ID, HOSTNAME, CWD_BASENAME, "host-sample-1"] {
+        assert!(
+            !serialized.contains(sensitive),
+            "work summary leaked {sensitive}"
+        );
+    }
+}
+
+#[test]
 fn v2_e01_unknown_missing_totals_checks_and_times_stay_unknown() {
     let mut session = session(SOURCE);
     session.pending_status_known = false;
