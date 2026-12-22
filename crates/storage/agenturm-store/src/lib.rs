@@ -14,6 +14,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+#[path = "archive_lab/metadata.rs"]
+pub(crate) mod archive_lab;
 mod automatic_retention;
 mod backup;
 pub mod cleanup_preview;
