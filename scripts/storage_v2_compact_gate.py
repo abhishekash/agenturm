@@ -151,6 +151,10 @@ def _nonnegative_integer(value):
     return _is_int(value) and 0 <= value <= MAX_SUPPORTED_INTEGER
 
 
+def _positive_integer(value):
+    return _nonnegative_integer(value) and value > 0
+
+
 def _finite_nonnegative(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
         return False
@@ -632,12 +636,63 @@ def _validate_fixtures(evidence, artifact_root, missing, reasons):
     if not _valid_text(conditions.get("hardware")):
         _add_missing(missing, "hardware identity")
         conditions_valid = False
+    if not _valid_text(conditions.get("os")):
+        _add_missing(missing, "operating system identity")
+        conditions_valid = False
+    if not _valid_text(conditions.get("compiler")):
+        _add_missing(missing, "compiler identity")
+        conditions_valid = False
     if not _valid_text(conditions.get("journal_mode")):
         _add_missing(missing, "journal mode")
         conditions_valid = False
     if not _valid_text(conditions.get("sqlite_version")):
         _add_missing(missing, "SQLite version")
         conditions_valid = False
+    for field in ("baseline_binary_sha256", "candidate_binary_sha256"):
+        value = conditions.get(field)
+        if not isinstance(value, str) or not HEX64.fullmatch(value):
+            _add_missing(missing, f"{field.replace('_', ' ')}")
+            conditions_valid = False
+    baseline_binary = conditions.get("baseline_binary_sha256")
+    candidate_binary = conditions.get("candidate_binary_sha256")
+    if (
+        isinstance(baseline_binary, str)
+        and isinstance(candidate_binary, str)
+        and HEX64.fullmatch(baseline_binary)
+        and HEX64.fullmatch(candidate_binary)
+        and baseline_binary == candidate_binary
+    ):
+        _add_reason(
+            reasons,
+            "baseline and candidate release binaries must be distinct builds",
+        )
+        conditions_valid = False
+    sample_counts = conditions.get("sample_counts")
+    if (
+        not isinstance(sample_counts, dict)
+        or not sample_counts
+        or any(not _valid_text(key) or not _positive_integer(value)
+               for key, value in sample_counts.items())
+    ):
+        _add_missing(missing, "measurement sample counts")
+        conditions_valid = False
+    fixture_digests = conditions.get("fixture_digests")
+    if not isinstance(fixture_digests, dict):
+        _add_missing(missing, "A01 fixture logical digests")
+        conditions_valid = False
+    elif set(fixture_digests) != set(REQUIRED_FIXTURES):
+        _add_reason(reasons, "fixture logical digests must cover exactly the seven full A01 families")
+        conditions_valid = False
+    else:
+        for family in REQUIRED_FIXTURES:
+            expected_digest = baseline.FULL_FIXTURES[family]["logical_sha256"]
+            actual_digest = fixture_digests.get(family)
+            if not isinstance(actual_digest, str) or not HEX64.fullmatch(actual_digest):
+                _add_missing(missing, f"{family} fixture logical digest")
+                conditions_valid = False
+            elif actual_digest != expected_digest:
+                _add_reason(reasons, f"{family} fixture logical digest differs from A01")
+                conditions_valid = False
     source_sha = conditions.get("source_sha")
     if not isinstance(source_sha, str) or not HEX40.fullmatch(source_sha):
         _add_missing(missing, "source commit SHA")
@@ -1179,6 +1234,9 @@ def _validate_performance(item, expected_conditions, expected_candidate_sha,
         _add_reason(reasons, "million-observation fixture must be unpruned")
     if fixture.get("matched_conditions") is not True:
         _add_reason(reasons, "million-row reference and compact conditions are not matched")
+    expected_large_digest = baseline.FULL_FIXTURES["large"]["logical_sha256"]
+    if fixture.get("logical_sha256") != expected_large_digest:
+        _add_missing(missing, "million-row A01 fixture logical digest")
 
     measurements = item.get("measurements_ms")
     if not isinstance(measurements, dict):

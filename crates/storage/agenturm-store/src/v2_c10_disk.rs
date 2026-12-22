@@ -396,6 +396,7 @@ fn qualify_profile(
     let mut maximum_time = 0u64;
     let mut blockers = Vec::new();
     let mut expected_projection = Vec::new();
+    let mut combined_projection_digest = Sha256::new();
     for source_id in A01_SOURCE_IDS {
         let source_root = work.join(source_id);
         let mut projection = ProjectionDigest::new(source_id);
@@ -416,7 +417,7 @@ fn qualify_profile(
                     .unwrap_or(0),
             );
             for observation in &batch.observations {
-                projection.update(observation);
+                projection.update(observation, &mut combined_projection_digest);
             }
 
             let v1_outcome = v1.commit_batch(&batch).expect("admit A01 batch to V1");
@@ -457,6 +458,16 @@ fn qualify_profile(
             "expected": expected,
             "matched": matches,
         }));
+    }
+    let actual_fixture_logical_sha256 = format!("{:x}", combined_projection_digest.finalize());
+    let expected_fixture = expected_full_projection_contract(profile);
+    let fixture_logical_digest_matched =
+        actual_fixture_logical_sha256 == expected_fixture["logical_sha256"];
+    if !fixture_logical_digest_matched {
+        blockers.push(format!(
+            "A01 full-fixture logical digest mismatch: actual {actual_fixture_logical_sha256}, expected {}",
+            expected_fixture["logical_sha256"]
+        ));
     }
     if admitted_observations != profile.observations {
         blockers.push(format!(
@@ -573,19 +584,38 @@ fn qualify_profile(
     let v1_wal_frames = wal_frame_count(&v1_storage, page_size);
     let compact_wal_frames = wal_frame_count(&compact_storage, page_size);
     let storage_comparison = compare_storage(&v1_storage, &compact_storage);
+    let target_raw_ceiling_bytes = v1_storage["logical_bytes"]
+        .as_u64()
+        .and_then(maximum_bytes_for_strict_40_percent_reduction);
+    let target_raw_headroom_bytes = target_raw_ceiling_bytes
+        .zip(compact_storage["logical_bytes"].as_u64())
+        .map(|(ceiling, candidate)| i128::from(ceiling) - i128::from(candidate));
     let target_allocated_ceiling_bytes = v1_storage["allocated_bytes"]
         .as_u64()
-        .and_then(maximum_allocated_bytes_for_strict_40_percent_reduction);
+        .and_then(maximum_bytes_for_strict_40_percent_reduction);
     let target_allocated_headroom_bytes = target_allocated_ceiling_bytes
         .zip(compact_storage["allocated_bytes"].as_u64())
         .map(|(ceiling, candidate)| i128::from(ceiling) - i128::from(candidate));
-    let target_met = v1_storage["allocated_bytes"]
+    let raw_target_met = v1_storage["logical_bytes"]
+        .as_u64()
+        .zip(compact_storage["logical_bytes"].as_u64())
+        .is_some_and(|(baseline, candidate)| {
+            storage_reduction_exceeds_40_percent(baseline, candidate)
+        });
+    let allocated_target_met = v1_storage["allocated_bytes"]
         .as_u64()
         .zip(compact_storage["allocated_bytes"].as_u64())
         .is_some_and(|(baseline, candidate)| {
-            allocated_reduction_exceeds_40_percent(baseline, candidate)
+            storage_reduction_exceeds_40_percent(baseline, candidate)
         });
-    if !target_met {
+    let target_met = raw_target_met && allocated_target_met;
+    if !raw_target_met {
+        blockers.push(format!(
+            "raw DB/WAL/SHM reduction must exceed 40%: {} basis points",
+            storage_comparison["logical_savings_basis_points"]
+        ));
+    }
+    if !allocated_target_met {
         blockers.push(format!(
             "allocated DB/WAL/SHM reduction must exceed 40%: {} basis points",
             storage_comparison["allocated_savings_basis_points"]
@@ -599,7 +629,8 @@ fn qualify_profile(
     };
     let fixture_contract_matched = expected_projection
         .iter()
-        .all(|projection| projection["matched"] == true);
+        .all(|projection| projection["matched"] == true)
+        && fixture_logical_digest_matched;
     let read_equivalence = history["matched"] == true
         && session_history["matched"] == true
         && sessions["matched"] == true
@@ -650,6 +681,26 @@ fn qualify_profile(
             "sessions": profile.sessions,
             "batches": batches,
         },
+        "measurement_conditions": runtime_conditions(
+            profile,
+            batches,
+            &actual_fixture_logical_sha256,
+            fixture_logical_digest_matched,
+        ),
+        "fixture_logical_sha256": actual_fixture_logical_sha256,
+        "fixture_logical_digest_matched": fixture_logical_digest_matched,
+        "fixture_digests": expected_projection
+            .iter()
+            .map(|projection| {
+                json!({
+                    "source_id": projection["source_id"],
+                    "logical_sha256": projection["actual"]["logical_sha256"],
+                    "rows": projection["actual"]["rows"],
+                    "by_kind": projection["actual"]["by_kind"],
+                    "matched": projection["matched"],
+                })
+            })
+            .collect::<Vec<_>>(),
         "candidate_admission_order": admission_order.label(),
         "candidate_session_index_path": session_index_path.label(),
         "session_index_path_diagnostic_only": session_index_path != SessionIndexPath::FullOrder,
@@ -675,8 +726,13 @@ fn qualify_profile(
                 "v1": v1_wal_frames,
                 "compact": compact_wal_frames,
             },
-            "target_allocated_reduction_percent": 40,
+            "target_reduction_percent": 40,
+            "target_reduction_requires_both_raw_and_allocated": true,
             "target_met": target_met,
+            "raw_target_met": raw_target_met,
+            "allocated_target_met": allocated_target_met,
+            "target_raw_ceiling_bytes": target_raw_ceiling_bytes,
+            "target_raw_headroom_bytes": target_raw_headroom_bytes,
             "target_allocated_ceiling_bytes": target_allocated_ceiling_bytes,
             "target_allocated_headroom_bytes": target_allocated_headroom_bytes,
             "v1": v1_storage,
@@ -710,6 +766,65 @@ fn qualify_profile(
         },
         "workload_not_exercised": unsupported,
     })
+}
+
+fn expected_full_projection_contract(profile: Profile) -> Value {
+    const SCRIPT: &str = r#"
+import hashlib
+import json
+import sys
+from collections import Counter
+from storage_v2 import expected, source
+
+request = json.loads(sys.argv[1])
+config = {
+    "mode": request["mode"],
+    "seed": request["seed"],
+    "sessions": request["sessions"],
+    "records": request["records"],
+}
+digest = hashlib.sha256()
+rows = 0
+by_kind = Counter()
+for source_id in request["source_ids"]:
+    prefix = b"[" + source.canonical(source_id) + b","
+    for fact in expected.adapter_facts(config):
+        encoded = source.canonical(list(fact))
+        digest.update(prefix + encoded[1:] + b"\n")
+        rows += 1
+        by_kind[fact[8]["kind"]] += 1
+print(json.dumps({
+    "logical_sha256": digest.hexdigest(),
+    "rows": rows,
+    "by_kind": dict(by_kind),
+}, sort_keys=True))
+"#;
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../scripts")
+        .canonicalize()
+        .expect("locate A01 expected projection module");
+    let python = std::env::var_os("AGENTURM_PYTHON").unwrap_or_else(|| "python3".into());
+    let request = json!({
+        "mode": profile.mode,
+        "seed": A01_SEED,
+        "sessions": profile.source_sessions(),
+        "records": profile.per_source(),
+        "source_ids": A01_SOURCE_IDS,
+    });
+    let output = Command::new(python)
+        .arg("-c")
+        .arg(SCRIPT)
+        .arg(request.to_string())
+        .env("PYTHONPATH", &scripts)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .expect("run A01 full-fixture expected projection contract");
+    assert!(
+        output.status.success(),
+        "A01 full-fixture expected projection failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("parse A01 full-fixture expected projection")
 }
 
 fn run_a01_source(
@@ -885,7 +1000,7 @@ impl ProjectionDigest {
         }
     }
 
-    fn update(&mut self, observation: &StoredObservation) {
+    fn update(&mut self, observation: &StoredObservation, combined: &mut Sha256) {
         let key = (observation.event_id.clone(), observation.revision);
         assert!(
             self.previous_key
@@ -911,12 +1026,14 @@ impl ProjectionDigest {
             null
         ]);
         let encoded = serde_json::to_vec(&projection).expect("encode A01 projected fact");
-        self.digest.update(b"[");
-        self.digest
-            .update(serde_json::to_vec(&self.source_id).expect("encode A01 source ID"));
-        self.digest.update(b",");
-        self.digest.update(&encoded[1..]);
-        self.digest.update(b"\n");
+        let prefix = serde_json::to_vec(&self.source_id).expect("encode A01 source ID");
+        for digest in [&mut self.digest, combined] {
+            digest.update(b"[");
+            digest.update(&prefix);
+            digest.update(b",");
+            digest.update(&encoded[1..]);
+            digest.update(b"\n");
+        }
     }
 
     fn finish(self) -> Value {
@@ -1478,12 +1595,103 @@ fn savings_basis_points(baseline: u64, candidate: u64) -> Option<i64> {
         .then(|| (((baseline as i128 - candidate as i128) * 10_000) / baseline as i128) as i64)
 }
 
-fn allocated_reduction_exceeds_40_percent(baseline: u64, candidate: u64) -> bool {
+fn storage_reduction_exceeds_40_percent(baseline: u64, candidate: u64) -> bool {
     baseline > 0 && u128::from(candidate) * 10_000 < u128::from(baseline) * 6_000
 }
 
-fn maximum_allocated_bytes_for_strict_40_percent_reduction(baseline: u64) -> Option<u64> {
+fn maximum_bytes_for_strict_40_percent_reduction(baseline: u64) -> Option<u64> {
     (baseline > 0).then(|| ((u128::from(baseline) * 3 - 1) / 5) as u64)
+}
+
+fn storage_target_met(
+    raw_baseline: u64,
+    raw_candidate: u64,
+    allocated_baseline: u64,
+    allocated_candidate: u64,
+) -> bool {
+    storage_reduction_exceeds_40_percent(raw_baseline, raw_candidate)
+        && storage_reduction_exceeds_40_percent(allocated_baseline, allocated_candidate)
+}
+
+fn command_output(program: &str, args: &[&str]) -> String {
+    Command::new(program)
+        .args(args)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "unavailable".to_owned())
+}
+
+fn hardware_description() -> String {
+    if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo")
+        && let Some(model) = cpuinfo
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("model name").and_then(|rest| {
+                    rest.split_once(':')
+                        .map(|(_, value)| value.trim().to_owned())
+                })
+            })
+            .filter(|value| !value.is_empty())
+    {
+        return format!("{model}; {}", command_output("uname", &["-srm"]));
+    }
+    command_output("uname", &["-srm"])
+}
+
+fn runtime_conditions(
+    profile: Profile,
+    batches: usize,
+    fixture_logical_sha256: &str,
+    fixture_logical_digest_matched: bool,
+) -> Value {
+    let candidate_executable = std::env::current_exe().ok();
+    let candidate_sha256 = candidate_executable.as_deref().map(hash_file);
+    let baseline_executable = std::env::var_os("AGENTURM_C10_BASELINE_BINARY")
+        .map(PathBuf::from)
+        .or_else(|| candidate_executable.clone());
+    let baseline_sha256 = baseline_executable.as_deref().map(hash_file);
+    let candidate_source_sha = std::env::var("AGENTURM_C10_SOURCE_SHA").ok();
+    let baseline_source_sha = std::env::var("AGENTURM_C10_BASELINE_SOURCE_SHA").ok();
+    json!({
+        "seed": A01_SEED,
+        "retention": "unpruned",
+        "hardware": hardware_description(),
+        "os": format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        "compiler": command_output("rustc", &["--version"]),
+        "journal_mode": "wal",
+        "sqlite_version": rusqlite::version(),
+        "source_sha": candidate_source_sha,
+        "baseline_binary_sha256": baseline_sha256,
+        "candidate_binary_sha256": candidate_sha256,
+        "baseline_binary": {
+            "path": baseline_executable.as_ref().map(|path| path.display().to_string()),
+            "sha256": baseline_sha256,
+            "source_sha": baseline_source_sha,
+        },
+        "candidate_binary": {
+            "path": candidate_executable.as_ref().map(|path| path.display().to_string()),
+            "sha256": candidate_sha256,
+            "source_sha": candidate_source_sha,
+        },
+        "distinct_baseline_and_candidate_binaries": baseline_sha256 != candidate_sha256,
+        "fixture_family": profile.name,
+        "fixture_logical_sha256": fixture_logical_sha256,
+        "fixture_logical_digest_matches_a01": fixture_logical_digest_matched,
+        "fixture_digests": {
+            profile.name: fixture_logical_sha256,
+        },
+        "sample_counts": {
+            "profiles": PROFILES.len(),
+            "sources": A01_SOURCE_IDS.len(),
+            "observations": profile.observations,
+            "sessions": profile.sessions,
+            "batches": batches,
+            "performance_repeats_required": 4,
+        },
+    })
 }
 
 struct ProducerProcess<'a> {
@@ -2514,22 +2722,13 @@ fn compact_entrypoint_refuses_legacy_schema35_without_mutation_or_migration() {
 
 #[test]
 fn c10_storage_reduction_target_uses_exact_integer_boundary() {
-    assert!(allocated_reduction_exceeds_40_percent(100, 59));
-    assert!(!allocated_reduction_exceeds_40_percent(100, 60));
-    assert!(allocated_reduction_exceeds_40_percent(10_001, 6_000));
-    assert!(!allocated_reduction_exceeds_40_percent(0, 0));
-    assert_eq!(
-        maximum_allocated_bytes_for_strict_40_percent_reduction(100),
-        Some(59)
-    );
-    assert_eq!(
-        maximum_allocated_bytes_for_strict_40_percent_reduction(101),
-        Some(60)
-    );
-    assert_eq!(
-        maximum_allocated_bytes_for_strict_40_percent_reduction(0),
-        None
-    );
+    assert!(storage_reduction_exceeds_40_percent(100, 59));
+    assert!(!storage_reduction_exceeds_40_percent(100, 60));
+    assert!(storage_reduction_exceeds_40_percent(10_001, 6_000));
+    assert!(!storage_reduction_exceeds_40_percent(0, 0));
+    assert_eq!(maximum_bytes_for_strict_40_percent_reduction(100), Some(59));
+    assert_eq!(maximum_bytes_for_strict_40_percent_reduction(101), Some(60));
+    assert_eq!(maximum_bytes_for_strict_40_percent_reduction(0), None);
 }
 
 #[test]

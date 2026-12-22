@@ -1,5 +1,8 @@
 use super::*;
-use crate::{CommitOutcome, ObservationBatch, ObservationIdentity, StoredObservation, StoredScope};
+use crate::{
+    CommitOutcome, CompactStore, ObservationBatch, ObservationIdentity, StoredObservation,
+    StoredScope,
+};
 use rusqlite::{Connection, Params, Statement, StatementStatus, params};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -868,6 +871,78 @@ fn seed_reference_cockpit_history() {
     std::fs::write(home.join("agenturm-reference-fixture-v1"), b"1000000\n").unwrap();
 }
 
+fn remove_sqlite_trial(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+    let lock = path.parent().unwrap().join(format!(
+        ".{}.agenturm-writer.lock",
+        path.file_name().unwrap().to_string_lossy()
+    ));
+    let _ = std::fs::remove_file(lock);
+}
+
+fn compact_append(cursor: &str) -> ObservationBatch {
+    batch(
+        "harness.fixture3",
+        Some(cursor),
+        "compact-appended",
+        vec![event("rerank-compact", "session-000", 100_000)],
+    )
+}
+
+// Seeds the schema-36 compact candidate with the same million-observation
+// scale as the legacy fixture, using deterministic batches of at most
+// MAX_BATCH_EVENTS observations. Returns the last cursor for the source used
+// by the timed append.
+fn seed_compact(path: &Path, count: usize) -> String {
+    let mut store = CompactStore::create_fresh(path).unwrap();
+    let per_source = count / 4;
+    let mut last_cursor = String::new();
+    for source in 0..4 {
+        let source_id = format!("harness.fixture{source}");
+        let mut previous: Option<String> = None;
+        let mut offset = 0;
+        while offset < per_source {
+            let end = (offset + 2048).min(per_source);
+            let mut observations = Vec::with_capacity(end - offset);
+            for n in offset..end {
+                let session = (n + source) % 200;
+                observations.push(event(
+                    &format!("event-{n:09}"),
+                    &format!("session-{session:03}"),
+                    (session * 100 + n % 10) as u64,
+                ));
+            }
+            let next = format!("cursor-{source}-{end}");
+            let batch = ObservationBatch::new_deterministic(
+                &source_id,
+                previous.clone(),
+                &next,
+                observations,
+            )
+            .unwrap();
+            let outcome = store.admit_batch(&batch).unwrap();
+            assert_eq!(outcome.inserted(), end - offset);
+            previous = Some(next.clone());
+            if source == 3 {
+                last_cursor = next;
+            }
+            offset = end;
+        }
+    }
+    store
+        .diagnostic_connection()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    drop(store);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+    last_cursor
+}
+
 // cargo test --release -p agenturm-store benchmark_million_observation_roster -- --ignored --nocapture
 #[cfg(target_os = "linux")]
 #[test]
@@ -908,15 +983,58 @@ fn benchmark_million_observation_roster() {
     drop(writer);
     std::fs::remove_file(&trial).unwrap();
 
+    let compact_base = fixture.0.join("compact-base.sqlite");
+    let compact_trial = fixture.0.join("compact-trial.sqlite");
+    let compact_seed_start = Instant::now();
+    let compact_cursor = seed_compact(&compact_base, 1_000_000);
+    eprintln!("compact_seed_ms={:.3}", ms(compact_seed_start.elapsed()));
+
     let repeats = std::env::var("AGENTURM_CATALOG_BENCH_REPEATS")
         .map(|n| n.parse::<usize>().unwrap())
         .unwrap_or(12);
     assert!(repeats >= 2);
-    let mut result = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+    let mut result = [
+        (Vec::new(), Vec::new()),
+        (Vec::new(), Vec::new()),
+        (Vec::new(), Vec::new()),
+    ];
     let query = SessionQuery::latest(200);
     let event = append();
+    let compact_event = compact_append(&compact_cursor);
     for round in 0..repeats {
-        for arm in [round % 2, 1 - round % 2] {
+        let order = match round % 3 {
+            0 => [0, 1, 2],
+            1 => [1, 2, 0],
+            _ => [2, 0, 1],
+        };
+        for arm in order {
+            if arm == 2 {
+                remove_sqlite_trial(&compact_trial);
+                std::fs::copy(&compact_base, &compact_trial).unwrap();
+                let mut writer = CompactStore::open_existing(&compact_trial).unwrap();
+                writer
+                    .diagnostic_connection()
+                    .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .unwrap();
+                assert_eq!(writer.query_sessions(&query).unwrap().sessions.len(), 200);
+                let start = Instant::now();
+                let outcome = writer.admit_batch(&compact_event).unwrap();
+                let commit = start.elapsed();
+                let start = Instant::now();
+                let page = writer.query_sessions(&query).unwrap();
+                let refresh = start.elapsed();
+                assert_eq!(outcome.inserted(), 1);
+                assert_eq!(page.sessions[0].observed_at_unix_ns, 100_000);
+                result[2].0.push(ms(commit));
+                result[2].1.push(ms(refresh));
+                writer
+                    .diagnostic_connection()
+                    .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .unwrap();
+                drop(writer);
+                remove_sqlite_trial(&compact_trial);
+                continue;
+            }
             std::fs::copy(if arm == 0 { &baseline } else { &indexed }, &trial).unwrap();
             let mut writer = Store::open(&trial).unwrap();
             if arm == 0 {
@@ -948,13 +1066,24 @@ fn benchmark_million_observation_roster() {
             std::fs::remove_file(&trial).unwrap();
         }
     }
+    eprintln!(
+        "C10_BENCH_SAMPLES {}",
+        serde_json::json!({
+            "repeats": repeats,
+            "arms": {
+                "aggregate": {"commit_ms": result[0].0, "roster_refresh_ms": result[0].1},
+                "indexed": {"commit_ms": result[1].0, "roster_refresh_ms": result[1].1},
+                "compact": {"commit_ms": result[2].0, "roster_refresh_ms": result[2].1},
+            }
+        })
+    );
     for (arm, (commits, refreshes)) in result.iter_mut().enumerate() {
         commits.sort_by(f64::total_cmp);
         refreshes.sort_by(f64::total_cmp);
         let p95 = (repeats * 95).div_ceil(100) - 1;
         eprintln!(
             "arm={} repeats={repeats} commit_p50_ms={:.4} commit_p95_ms={:.4} refresh_p50_ms={:.4} refresh_p95_ms={:.4}",
-            ["aggregate", "indexed"][arm],
+            ["aggregate", "indexed", "compact"][arm],
             median(commits),
             commits[p95],
             median(refreshes),

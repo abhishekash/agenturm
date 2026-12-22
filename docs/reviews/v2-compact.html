@@ -49,7 +49,7 @@
       border-radius: 1rem;
       box-shadow: 0 1rem 3rem rgb(20 35 60 / 8%);
     }
-    h1, h2 { line-height: 1.2; }
+    h1, h2, h3 { line-height: 1.2; }
     h1 { font-size: clamp(1.8rem, 5vw, 2.6rem); }
     h2 {
       margin-top: 2rem;
@@ -57,6 +57,7 @@
       border-bottom: 1px solid var(--border);
       font-size: 1.35rem;
     }
+    h3 { margin-top: 1.5rem; font-size: 1.08rem; }
     p, li { max-width: 76ch; }
     li + li { margin-top: .45rem; }
     code, pre {
@@ -86,6 +87,21 @@
       border-radius: .4rem;
       font-weight: 650;
     }
+    table {
+      width: 100%;
+      margin: 1rem 0;
+      border-collapse: collapse;
+      font-size: .92rem;
+      display: block;
+      overflow-x: auto;
+    }
+    th, td {
+      padding: .5rem .6rem;
+      border: 1px solid var(--border);
+      text-align: left;
+      vertical-align: top;
+    }
+    th { background: var(--code-bg); }
     .muted { color: var(--muted); }
     @media (max-width: 520px) {
       body { padding: .5rem; }
@@ -95,137 +111,73 @@
 </head>
 <body>
 <main>
-  <h1>C10 compact-store qualification gate</h1>
-  <p class="status"><strong>Owner decision: accepted for iterative development
-    under an explicit C10 qualification waiver.</strong> The storage-reduction
-    minimum was revised from 50% to <strong>strictly more than 40%</strong>, and
-    the owner waived the broader C10 qualification campaign for iteration. The
-    existing combined test-only diagnostic reports 53.54% and 56.21%
-    allocated-file savings on
-    Standard and Tool-heavy, with matching C07/C08 reads, and a separate
-    opt-in usage diagnostic with 19,924 exact standard reports. The normal
-    Standard C09 query remains partial at 16,384 reports; the opt-in result
-    does not change the default reader. These results are diagnostic evidence,
-    not a technical qualification of an integrated production store; C10 is not
-    technically qualified. An explicit production-code <code>CompactStore</code>
-    API for fresh compact stores is available, and C25 adds compact
-    telemetry/push-export admission. This is a library opt-in only: legacy
-    <code>Store</code> open paths, application startup, and collectors remain on
-    legacy storage. C10's iterative disposition accepts allocated-file savings
-    only; raw-byte savings remain unproven. The evidence gate below remains
-    available for later full qualification.</p>
-
-  <h2>What the gate accepts</h2>
-  <p><code>scripts/storage_v2_compact_gate.py</code> consumes one explicit JSON
-    evidence bundle (<code>agenturm-storage-v2-compact-evidence/2</code>) and a
-    separate artifact root. It emits a JSON report and exits with status 2
-    unless every qualification requirement passes. It does not open Agenturm
-    homes, create fixture databases, infer absent results, or write Beads. Use
-    disposable synthetic stores.</p>
-  <p>For file-allocation and A03/A04 evidence, the gate does not trust
-    <code>inventory_complete</code>, <code>included_once</code>,
-    <code>passed</code>, or <code>result_present</code> flags. It rescans each
-    layout with the A05 inventory implementation, hashes every file, rejects
-    aliases and links, and compares the independent results with the manifest.
-    It profiles the actual main SQLite database and its WAL, SHM, journals, and
-    known sidecars from a read-only snapshot using the A02 profiler. Logical
-    page size/count/free-page attribution is compared with that profile; it is
-    not added to raw or filesystem-allocated bytes. Sparse-file allocation
-    remains the OS-reported allocated size.</p>
-  <p>A03/A04 evidence must identify a GitHub Actions run attempt, artifact ID,
-    and local ZIP path. The gate queries GitHub for the exact repository,
-    candidate SHA, workflow, successful CI job, artifact identity, and
-    server-side SHA-256 digest, then verifies the downloaded ZIP digest. It
-    parses archived raw logs for the exact command marker, candidate/run
-    marker, expected test names, passing Cargo summary, and trace-overflow
-    outcome. Caller-supplied commands and test booleans are not evidence. Keep
-    original ZIP bytes under the artifact root; extracted/repacked artifacts
-    do not match GitHub's server-side digest.</p>
-  <ul>
-    <li>All seven <strong>full A01</strong> fixtures, with matching A01 seed,
-      logical digest, counts, and coverage on reference and compact stores.</li>
-    <li>Identical hardware, journal mode, SQLite version, source SHA, and seed;
-      retained counts equal A01 and both stores are explicitly unpruned.</li>
-    <li>A complete one-time file inventory for each store. Raw and allocated
-      bytes reconcile to independently hashed files and role totals, including
-      main DB, WAL, SHM, journals, indexes, auxiliary files, replay data,
-      blocks, and other files. SQLite page attribution separately covers
-      tables, indexes, receipts, retired identities, auxiliary metadata, and
-      other pages. It is logical page accounting, not physical bytes added a
-      second time. Missing sidecars, forged page counts, sparse-allocation
-      mismatches, duplicate files, and unaccounted allocation fail.</li>
-    <li><strong>Strictly more than 40% reduction in both raw and filesystem-allocated
-      bytes</strong> for <code>standard</code> and <code>tool-heavy</code>
-      independently.</li>
-    <li>Candidate-scoped A03 parity and A04 fault results from the exact compact
-      qualification module, not legacy <code>Store</code>/collector tests. A03
-      compares compact observation snapshots and the actual V1/compact
-      trace-overflow projection results. A04 kills a child process at compact
-      admission precommit/postcommit barriers against a synthetic file-backed
-      compact database, then reopens it to verify rollback or replay; an
-      injected precommit rollback is also checked.</li>
-    <li>Four matched repeats of the million-observation workload, operation
-      samples whose p50/p95 summaries reconcile, no p95 regression against the
-      reference, and passing existing interaction-budget evidence.</li>
-    <li>Explicit integration evidence for schema 36, migration, Store dispatch,
-      admission, C08/C09 readers, maintenance, and receipt helpers.</li>
-  </ul>
-  <p>The gate compares integer byte totals and requires a reduction strictly
-    greater than 40% (compact bytes strictly below 60% of reference); it will
-    not accept missing metadata, unequal retention, or an omitted
-    WAL/index/auxiliary/replay allocation as a storage win. Ratios are computed
-    from the independently scanned artifact files.</p>
-
-  <h2>Current blockers</h2>
-  <p>The explicit fresh compact-library API and compact schema composition are
-    not dispatched by legacy <code>Store</code> open paths. No automatic
-    migration or startup/collector switch is enabled; older histories remain
-    on the legacy path.</p>
-  <p>Compact standard and push-export admission is available through the
-    explicit <code>CompactStore</code> API, including C25's telemetry path, but
-    it does not dispatch from <code>Store::open</code>,
-    <code>Store::open_collector</code>, or <code>Store::open_read_only</code>.
-    The C08/C09 APIs are exposed through <code>CompactStore</code>; production
-    <code>Store</code> dispatch and end-to-end C10 integration/qualification
-    remain incomplete. Remaining qualification work includes compact retention,
-    grants, payload handling, and receipt reference/digest helpers. C03 receipt
-    helpers expect wide observation columns; use the compact observation
-    reference/digest path instead. Preserve writer leases and private-storage
-    checks, bounded/resumable migration, atomic admission, and recovery
-    behavior. No compact-aware backup/restore API is available yet; D07 owns
-    that work. Do not dual-write.</p>
-  <p>The prior A03 trace-overflow mismatch is now covered by
-    <code>v2_a03_compact_trace_overflow_matches_v1_partial_coverage</code> in
-    <code>v2_compact_qualification.rs</code>. It compares the actual V1 and
-    compact usage pages before deriving and printing the
-    <code>C10_TRACE_OVERFLOW</code> marker; both must report partial coverage
-    and the payloads must be equal. The historical
-    <code>TraceScopeTooLarge</code> result is not accepted as a passing
-    substitute. This synthetic fixture qualifies the selected reader behavior
-    only; it does not establish production Store dispatch.</p>
-  <p>The existing ignored <code>benchmark_million_observation_roster</code>
-    currently compares legacy aggregate and indexed paths, not the wired
-    schema-36 compact candidate. Extend the benchmark/integration path so its
-    four alternating runs actually exercise reference and compact stores.
-    Until then its output is not C10 compact performance evidence. The
-    interaction cap is the existing 2,000 ms roster-page assertion in
-    <code>session_catalog/tests.rs</code>, not a new product latency claim.</p>
-  <p>The opt-in <code>workflow_dispatch</code> C10 producer now runs the
-    compact-specific A03 and A04 selectors and uploads the versioned
-    run-result ZIPs required by the gate. No fresh candidate-bound run or its
-    original digest-bound ZIPs are attached to this review yet. Synthetic ZIPs
-    and injected test verifiers only exercise the gate and cannot replace that
-    CI provenance.</p>
-  <p>The compact A04 tests use real file-backed SQLite/WAL state and process
-    kills, but their schema is assembled directly from the candidate modules.
-    They do not exercise <code>Store</code> writer leases, production
-    open/dispatch, migration, or operator databases. Those integration and
-    recovery paths remain unqualified and keep the overall gate blocked.</p>
-
-  <h2>Validation</h2>
-  <p>Named controls use disposable synthetic SQLite/WAL layouts and synthetic
-    digest-bound CI artifacts only:</p>
-  <pre>cargo test --locked --color never -p agenturm-store --lib v2_compact_qualification::v2_a03_ -- --nocapture
+<h1>C10 compact-store qualification gate</h1>
+<p class="status"><strong>Owner decision: accepted for iterative development under an explicit C10 qualification waiver; C10 is not technically qualified and the waiver is not production acceptance.</strong> The storage-reduction minimum was revised from 50% to <strong>strictly more than 40%</strong>, and the owner waived the broader C10 qualification campaign for iteration. The historical waiver evidence covered allocated-file savings of 53.54% on Standard and 56.21% on Tool-heavy while raw-byte savings remained unproven. This follow-up reproduces the raw-byte gap, measures raw and filesystem-allocated bytes together on every required profile, adds candidate-bound A03/A04 evidence and four-repeat million-row performance, and records the exact remaining live-dispatch requirements. The threshold was not lowered and the waiver is not claimed as a pass.</p>
+<p>An explicit production-code <code>CompactStore</code> API for fresh compact stores is available, and C25 adds compact telemetry/push-export admission. This is a library opt-in only: legacy <code>Store::open</code> paths, application startup and collectors remain on legacy storage. The production compact storage dispatch path has not yet been activated, so C10 remains <strong>blocked</strong> and <strong>not technically qualified</strong> until F04/H01/H02 and the orchestrator integration requirements are implemented and independently qualified.</p>
+<h2>What the gate accepts</h2>
+<p><code>scripts/storage_v2_compact_gate.py</code> consumes one explicit JSON evidence bundle (<code>agenturm-storage-v2-compact-evidence/2</code>) and a separate artifact root. It emits a JSON report and exits with status 2 unless every qualification requirement passes. It does not open Agenturm homes, create fixture databases, infer absent results, or write Beads. Use disposable synthetic stores.</p>
+<p>For file-allocation and A03/A04 evidence, the gate does not trust <code>inventory_complete</code>, <code>included_once</code>, <code>passed</code>, or <code>result_present</code> flags. It rescans each layout with the A05 inventory implementation, hashes every file, rejects aliases and links, and compares the independent results with the manifest. It profiles the actual main SQLite database and its WAL, SHM, journals, and known sidecars from a read-only snapshot using the A02 profiler. Logical page size/count/free-page attribution is compared with that profile; it is not added to raw or filesystem-allocated bytes. Sparse-file allocation remains the OS-reported allocated size.</p>
+<p>A03/A04 evidence must identify a GitHub Actions run attempt, artifact ID, and local ZIP path. The gate queries GitHub for the exact repository, candidate SHA, workflow, successful CI job, artifact identity, and server-side SHA-256 digest, then verifies the downloaded ZIP digest. It parses the archived raw logs for the exact command marker, candidate/run marker, exact expected test names, passing Cargo summary, and trace-overflow outcome. Caller-supplied commands and test booleans are not evidence. Keep the original ZIP bytes under the artifact root; extracted/repacked artifacts will not match GitHub's server-side digest.</p>
+<p>The bundle must establish:</p>
+<ul><li>All seven <strong>full A01</strong> fixtures, each with matching A01 seed, logical digest, counts and coverage on reference and compact stores.</li><li>Identical hardware, OS, compiler, journal mode, SQLite version, source SHA and seed; distinct baseline and candidate release binary SHA-256 digests; non-empty sample counts; fixture logical digests for all seven A01 families; retained counts equal A01 and both stores are explicitly unpruned.</li><li>A complete one-time file inventory for each store. Raw and allocated bytes must reconcile to independently hashed files and role totals, including main DB, WAL, SHM, journals, indexes, auxiliary files, replay data, blocks and other files. SQLite page attribution separately covers tables, indexes, receipts, retired identities, auxiliary metadata and other pages. It is logical page accounting, not physical bytes added a second time. Missing sidecars, forged page counts, sparse-allocation mismatches, duplicate files, and unaccounted allocation fail.</li><li><strong>Strictly more than 40% reduction in both raw and filesystem-allocated bytes</strong> for <code>standard</code> and <code>tool-heavy</code> independently. Both integer byte comparisons must pass; a pass in one metric cannot offset a failure in the other.</li><li>Candidate-scoped A03 parity and A04 fault results from the exact compact qualification module, not legacy <code>Store</code>/collector tests. A03 compares compact observation snapshots and the actual V1/compact trace-overflow projection results. A04 kills a child process at compact-admission precommit/postcommit barriers against a synthetic file-backed compact database, then reopens it to verify rollback or replay; an injected precommit rollback is also checked.</li><li>Four matched repeats of the million-observation A01 <code>large</code> workload, with its logical digest bound in the performance evidence, operation samples whose p50/p95 summaries reconcile, no p95 regression against the matched reference, and passing existing interaction-budget evidence.</li><li>Explicit orchestrator integration evidence for schema 36, migration, Store dispatch, admission, C08/C09 readers, maintenance and receipt helpers.</li></ul>
+<p>The gate compares integer byte totals and requires a reduction strictly greater than 40% (compact bytes strictly below 60% of reference); it will not accept missing metadata, unequal retention, or an omitted WAL/index/auxiliary/replay allocation as a storage win. Size ratios are computed from the independently scanned artifact files.</p>
+<h2>Measured evidence (2026-12-22)</h2>
+<p>Measurements used distinct baseline and candidate release test binaries and disposable synthetic output directories; no live Agenturm or provider history was read or modified.</p>
+<ul><li>Base commit: <code>2a9af1cabb5fd524985c44841bca1ebf5b55a439</code>.</li><li>Code candidate commit: <code>ec5168d5c81aff10dd4a9f0181ecae342106e70a</code>.</li><li>Baseline release test binary: <code>/tmp/c10-baseline-release-test-bin</code>, SHA-256 <code>010c7b4e6753fff15941a0755d47ca6975c060c5e551edf7be73a8347e29dce3</code>.</li><li>Candidate release test binary: SHA-256 <code>c5d6920069b6c1029d17518284be0a16fa574f56b93742df16714c2469060594</code>.</li><li>Hardware: <code>11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz; Linux 7.0.0-44-generic x86_64</code>.</li><li>OS: <code>linux x86_64</code>. Compiler: <code>rustc 1.100.0 (0ef1bc386 2026-11-09)</code>.</li><li>Seed: <code>35035</code>. Required profiles: <code>standard</code> and <code>tool-heavy</code>, each with 20,000 observations, 2 sources, 200 sessions, 80 and 82 producer batches, retention <code>unpruned</code>, WAL journal mode, and 4,096-byte SQLite pages.</li><li>Fixture logical digests matched A01: <code>standard</code> <code>6dff434cc11573f83ac8b471ac42819eb0ce3b147f250eba45a96b6703be29e5</code>; <code>tool-heavy</code> <code>dcc4c3f5c2007dc2bcb97f2fcc932023d751c0092ddbf691a64cc09df58c1f37</code>.</li><li>Both reports recorded <code>distinct_baseline_and_candidate_binaries: true</code> and <code>fixture_logical_digest_matched: true</code>.</li></ul>
+<h3>Reproduced raw-byte gap on the default full-order path</h3>
+<p>Command:</p>
+<pre>AGENTURM_C10_OUTPUT_DIR=/tmp/c10-final-default \
+AGENTURM_C10_BASELINE_BINARY=/tmp/c10-baseline-release-test-bin \
+AGENTURM_C10_BASELINE_SOURCE_SHA=2a9af1cabb5fd524985c44841bca1ebf5b55a439 \
+AGENTURM_C10_SOURCE_SHA=ec5168d5c81aff10dd4a9f0181ecae342106e70a \
+cargo test --release --locked -p agenturm-store --lib \
+  c10_disk_qualification_runner -- --ignored --nocapture</pre>
+<p>Result: <code>1 passed; 0 failed; 490 filtered out</code> in 24.04s; report at <code>/tmp/c10-final-default/report.json</code>, overall status <code>measurement_only_not_qualified</code>. Failed evidence is preserved and the target is not relaxed:</p>
+<table>
+<thead><tr><th>Profile</th><th>Raw V1 -&gt; compact</th><th>Raw savings</th><th>Raw ceiling / headroom</th><th>Allocated V1 -&gt; compact</th><th>Allocated savings</th><th>Allocated ceiling / headroom</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td><code>standard</code></td><td>65,555,312 -&gt; 41,301,160</td><td>3,699 bp (36.99%), fail</td><td>39,333,187 / -1,967,973</td><td>65,560,576 -&gt; 41,308,160</td><td>3,699 bp (36.99%), fail</td><td>39,336,345 / -1,971,815</td><td><code>measurement_only_not_qualified</code></td></tr>
+<tr><td><code>tool-heavy</code></td><td>61,130,432 -&gt; 37,906,280</td><td>3,799 bp (37.99%), fail</td><td>36,678,259 / -1,228,021</td><td>61,136,896 -&gt; 37,912,576</td><td>3,798 bp (37.98%), fail</td><td>36,682,137 / -1,230,439</td><td><code>measurement_only_not_qualified</code></td></tr>
+</tbody></table>
+<p>Measured blockers recorded by the runner: both raw and allocated DB/WAL/SHM reduction must exceed 40% and fail on both profiles; <code>standard</code> also records the pending repeated default-profile performance runs and the C09 unscoped usage query scan-limited on both V1 and compact. The unpruned WAL dominates both stores' allocation (V1 WAL 65,186,672 raw / 65,191,936 allocated for <code>standard</code>; compact WAL 40,981,672 / 40,988,672). The allocated-only waiver numbers do not close the raw-byte requirement and are not production acceptance.</p>
+<h3>Diagnostic hybrid session-index measurement</h3>
+<p>Command adds <code>AGENTURM_C10_SESSION_INDEX_PATH=hybrid-promoted</code> and <code>AGENTURM_C10_STANDARD_USAGE_DIAGNOSTIC=1</code> to the same runner command, writing <code>/tmp/c10-final-hybrid/report.json</code>. Result: <code>1 passed; 0 failed; 490 filtered out</code> in 33.55s. Both profiles met both targets, but this path is test-only diagnostic configuration and cannot qualify the default reader:</p>
+<table>
+<thead><tr><th>Profile</th><th>Raw V1 -&gt; compact</th><th>Raw savings</th><th>Raw headroom</th><th>Allocated V1 -&gt; compact</th><th>Allocated savings</th><th>Allocated headroom</th><th>Status</th></tr></thead>
+<tbody>
+<tr><td><code>standard</code></td><td>65,555,312 -&gt; 30,366,872</td><td>5,367 bp (53.67%), pass</td><td>8,966,315</td><td>65,560,576 -&gt; 30,371,840</td><td>5,367 bp (53.67%), pass</td><td>8,964,505</td><td><code>hybrid_session_index_diagnostic_only</code></td></tr>
+<tr><td><code>tool-heavy</code></td><td>61,130,432 -&gt; 26,679,472</td><td>5,635 bp (56.35%), pass</td><td>9,998,787</td><td>61,136,896 -&gt; 26,685,440</td><td>5,635 bp (56.35%), pass</td><td>9,996,697</td><td><code>hybrid_session_index_diagnostic_only</code></td></tr>
+</tbody></table>
+<p>Remaining blockers on the hybrid diagnostic: pending repeated default-profile performance runs on both profiles, and <code>standard</code> C09 usage scan-limited on both V1 and compact (<code>19,924</code> native reports matched by the opt-in usage diagnostic, complete, but the default reader is unchanged). The hybrid session-index path is a test-only diagnostic; it is not live Store dispatch and the candidate is not qualified.</p>
+<h3>Four-repeat million-row benchmark</h3>
+<p><code>benchmark_million_observation_roster</code> now seeds a schema-36 <code>CompactStore</code> with 1,000,000 observations through bounded <code>admit_batch</code> calls, checkpoints it, and exercises three alternating arms (legacy aggregate, legacy indexed, and compact) for four repeats with matched workload state. Command:</p>
+<pre>AGENTURM_CATALOG_BENCH_REPEATS=4 \
+cargo test --release --locked -p agenturm-store --lib \
+  benchmark_million_observation_roster -- --ignored --nocapture</pre>
+<p>Result: <code>1 passed; 0 failed; 490 filtered out</code> in 307.69s; <code>compact_seed_ms=178722.443</code>; four samples per arm:</p>
+<table>
+<thead><tr><th>Arm</th><th>Commit p50 / p95 ms</th><th>Roster refresh p50 / p95 ms</th></tr></thead>
+<tbody>
+<tr><td>aggregate (legacy)</td><td>184.5702 / 208.5239</td><td>6368.9626 / 6586.9373</td></tr>
+<tr><td>indexed (legacy)</td><td>189.1818 / 194.1865</td><td>4.0697 / 4.1636</td></tr>
+<tr><td>compact (schema 36)</td><td>9.2653 / 11.6218</td><td>32.0533 / 36.1736</td></tr>
+</tbody></table>
+<p><code>added_commit_p50_ms=4.6116</code>, <code>added_commit_p50_percent=2.50</code>. Compact commit latency is lower than both legacy arms and compact roster refresh is far below the existing 2,000 ms interaction budget, but compact roster refresh p95 (36.17 ms) is an 8.7x regression against the indexed legacy arm's p95 (4.16 ms). If the matched reference for gate performance evidence is the indexed arm, the gate's no-p95-regression rule remains a measured blocker; if the reference is the pre-index aggregate arm, compact improves both operations. No threshold or budget was lowered, and this single Linux four-repeat run does not satisfy H02's native Linux plus Apple Silicon release performance qualification.</p>
+<h3>Candidate-bound A03/A04 evidence</h3>
+<p>The opt-in <code>workflow_dispatch</code> producer ran on commit <code>ec5168d5c81aff10dd4a9f0181ecae342106e70a</code> in GitHub Actions run <code>51150339327</code>, attempt <code>1</code>, job <code>Rust protocol and plugin adapters</code>, which completed successfully. Both compact-specific selectors passed and uploaded original digest-bound ZIP archives:</p>
+<ul><li>A03 (<code>agenturm-c10-a03</code>): artifact ID <code>17587296138</code>, archive <code>/tmp/c10-artifacts/agenturm-c10-a03.zip</code>, server-side SHA-256 digest <code>sha256:4c56533c436d1a29e3c6164f879a5e08dd285fb7b2457447a1fbf8911d98a379</code> (downloaded ZIP bytes hash to the same value). Log marker <code>C10_CANDIDATE suite=a03 schema=36 sha=ec5168d5c81aff10dd4a9f0181ecae342106e70a run=51150339327 attempt=1</code>; exact <code>C10_INVOKE</code> command marker; result: <code>2 passed; 0 failed; 489 filtered out</code>; tests <code>v2_a03_compact_observation_snapshots_match_v1</code> and <code>v2_a03_compact_trace_overflow_matches_v1_partial_coverage</code>; trace outcome <code>C10_TRACE_OVERFLOW v1=partial compact=partial</code>.</li><li>A04 (<code>agenturm-c10-a04</code>): artifact ID <code>17584629988</code>, archive <code>/tmp/c10-artifacts/agenturm-c10-a04.zip</code>, server-side SHA-256 digest <code>sha256:da58bbd30c5d683ae14c3033e53ca235da27bc79e2b4d1a76b53d67a02bf2a00</code> (downloaded ZIP bytes hash to the same value). Log marker <code>C10_CANDIDATE suite=a04 schema=36 sha=ec5168d5c81aff10dd4a9f0181ecae342106e70a run=51150339327 attempt=1</code>; exact <code>C10_INVOKE</code> command marker; result: <code>3 passed; 0 failed; 488 filtered out</code>; tests <code>v2_a04_compact_failed_admission_rolls_back_rows_receipt_and_cursor</code>, <code>v2_a04_compact_precommit_kill_preserves_checkpoint</code>, and <code>v2_a04_compact_postcommit_kill_keeps_replayable_commit</code>.</li></ul>
+<p>Both archives were checked locally with the gate's live <code>GitHubArtifactVerifier</code> plus <code>_validate_a03</code>/<code>_validate_a04</code>: no missing items or rejection reasons; repository, candidate SHA, workflow, successful job, artifact identity, and server-side SHA-256 matched the original ZIP bytes. The prior review's statement "No fresh candidate-bound run or its original digest-bound ZIPs are attached here" is superseded by this run. These are compact-specific synthetic qualification module results; they do not exercise production Store dispatch, migration, writer leases, or operator databases. The historical <code>TraceScopeTooLarge</code> result remains rejected as a passing substitute; the accepted trace result is the <code>partial</code> V1/compact parity above.</p>
+<h2>Live compact storage dispatch and opt-in collector switch requirements</h2>
+<p>The following requirements are not implemented by this ticket (no production Store dispatch, migration, or schema changes were made) and continue to keep C10 blocked and not technically qualified:</p>
+<ul><li><strong>F04 (<code>agenturm-acy.6.4</code>): migrate existing histories with recovery and explicit opt-in.</strong> Implement <code>agenturm storage migrate --dry-run</code> or <code>--apply [--db PATH]</code> with preflight schema, free-space estimate, active clients, and same-filesystem permissions; dry run creates nothing. Under supported offline coordination, create an owner-only candidate, checkpoint restartable conversion, and verify source identity, A03 parity, integrity, replay, ledgers, and grant policy before switching. Use durable same-filesystem cutover with a recoverable original and explicit rollback instructions; resume or recover safely from interruption; never combine migration with retention removal; already-current migration must be a no-op. No compaction migration path is active today.</li><li><strong>H01 (<code>agenturm-acy.8.1</code>): qualify privacy, compatibility, and synthetic plugin support.</strong> Ordinary <code>Store::open</code>, <code>Store::open_read_only</code>, and <code>Store::open_collector</code> must dispatch schema 36 to the compact implementation while preserving supported legacy histories, with writer leases, private storage checks, atomic admission, C08/C09 readers, compact retention/grant/ payload handling, compact receipt reference/digest helpers, push-export admission, and no provider-name branches. Qualification must cover legacy, compact, mixed, archived, and restored stores; grants/revocation, source and worker scope, private sentinels, malformed blocks, missing source and unknown usage through CLI, TUI, and broker; and a synthetic sixth configured plugin through ordinary registration. No compact-aware backup/restore API is available yet (D07 owns that work), and the C03 receipt helpers still expect wide observation columns.</li><li><strong>H02 (<code>agenturm-acy.8.2</code>): qualify native Linux and Apple Silicon release performance.</strong> Compare distinct baseline/candidate release builds on equivalent Linux and native arm64 Mac runners, recording source SHA, binary digest, OS, compiler, hardware, flags, power, fixture, and journal state; reject same binary or unmatched workload. Use fresh processes, 12 warm launches per arm, and at least 200 post-warmup UI interactions per measured type, recording p50/p95/p99, sample counts, peak RSS, logical/physical I/O, idle CPU over 60 s, WAL, maintenance stalls, recovery, and whole-store bytes. Require the documented warm p95 budgets, selection/reveal/idle limits, and C10/D08 savings, attach evidence or open blockers. The current evidence is one Linux four-repeat run; no native arm64 Mac run exists and the compact roster-refresh p95 regression against indexed remains unresolved.</li><li><strong>Opt-in collector switch.</strong> Production collectors and startup must continue on legacy storage until an explicit opt-in switch (configuration/CLI selection, default off, with user consent, preflight, crash-safe migration, observability, and rollback) is implemented and tested. There must be no silent automatic migration, no dual-write, and no environment-only qualification path used as production dispatch. The current <code>Store::open</code>, <code>Store::open_collector</code>, and <code>Store::open_read_only</code> paths do not route to <code>CompactStore</code>; the C08/C09 and admission APIs remain library calls only.</li><li><strong>Orchestrator integration evidence.</strong> Schema 36 integration requirements (<code>schema_36_compact_shape</code>, <code>migration_from_schema_35</code>, <code>store_open_dispatch</code>, <code>store_collector_dispatch</code>, <code>store_read_only_dispatch</code>, <code>compact_admission_dispatch</code>, <code>compact_push_export_dispatch</code>, <code>compact_c08_c09_reader_dispatch</code>, <code>compact_retention_grant_payload_dispatch</code>, <code>compact_receipt_helpers_dispatch</code>, <code>writer_lease_and_private_checks_preserved</code>, and <code>post_migration_reopen</code>) must pass end-to-end, including compact backup/restore (D07). They are currently absent or test-only, not production wiring.</li></ul>
+<h2>Current blockers</h2>
+<p>C10 remains blocked and not technically qualified. The default full-order candidate fails both raw and allocated strict &gt;40% reduction on both required profiles (36.99%/36.99% Standard and 37.99%/37.98% Tool-heavy); only the test-only hybrid diagnostic exceeds both targets (53.67%/56.35%), and it is not default reader or production Store dispatch. The normal Standard C09 query remains partial at 16,384 reports; the opt-in 19,924-report usage diagnostic does not change the default reader. Compact roster refresh p95 regressed against the indexed legacy arm; no native Apple Silicon H02 evidence exists. The candidate-bound A03/A04 run and four-repeat million-row samples are recorded above, but a complete evidence bundle with all seven full A01 fixture layouts, independent allocation scans, four-repeat gate-format performance evidence, integration requirements, and the A03/A04 artifact descriptors still does not pass the gate. The gate therefore remains fail-closed and exits 2 until those items are implemented and attached. Passing synthetic unit controls and these diagnostic measurements do not qualify the integrated store or authorize production readiness.</p>
+<h2>Validation</h2>
+<p>Focused and supporting commands use disposable synthetic SQLite/WAL layouts and synthetic digest-bound CI artifacts only:</p>
+<pre>cargo test --release --locked -p agenturm-store --lib v2_compact_qualification::v2_a03_ -- --nocapture
+cargo test --release --locked -p agenturm-store --lib v2_compact_qualification::v2_a04_ -- --nocapture
+AGENTURM_CATALOG_BENCH_REPEATS=4 cargo test --release --locked -p agenturm-store --lib benchmark_million_observation_roster -- --ignored --nocapture
+cargo test --locked --color never -p agenturm-store --lib v2_compact_qualification::v2_a03_ -- --nocapture
 cargo test --locked --color never -p agenturm-store --lib v2_compact_qualification::v2_a04_ -- --nocapture
 cargo test --locked -p agenturm-store
 cargo clippy --locked -p agenturm-store --all-targets -- -D warnings
@@ -234,18 +186,12 @@ python3 -m unittest discover -s scripts -p "test_*c10*.py" -v
 python3 -m unittest discover -s scripts -p "test_benchmark_macos_cockpit.py" -v
 python3 -m py_compile scripts/storage_v2_compact_gate.py scripts/storage_v2_c10_ci_evidence.py scripts/test_v2_c10_gate.py scripts/test_storage_v2_c10_ci_evidence.py scripts/test_v2_c10_docs.py
 git diff --check</pre>
-  <p>Run the gate with an explicit bundle and the directory containing its
-    fixture layouts and downloaded GitHub artifact ZIPs. GitHub run and artifact
-    metadata are checked using <code>gh</code> authentication:</p>
-  <pre>python3 scripts/storage_v2_compact_gate.py \
+<p>Run the gate with an explicit bundle and the directory containing its fixture layouts and downloaded GitHub artifact ZIPs (the verifier uses <code>gh</code> auth to check run and artifact metadata):</p>
+<pre>python3 scripts/storage_v2_compact_gate.py \
   --evidence /path/to/c10-evidence.json \
   --artifact-root /path/to/c10-artifacts \
   --pretty</pre>
-  <p class="muted">No fresh candidate evidence bundle or digest-bound C10 CI
-    artifact run is attached here. Passing synthetic unit controls verify the
-    scan, provenance, digest, command, and test-result checks only; they are
-    not candidate size or performance measurements and do not qualify the
-    integrated store.</p>
+<p>The candidate-bound run-result artifacts were validated with the gate's live GitHub verifier as recorded above, and the runner/benchmark commands completed with the counts shown. The full evidence bundle is not attached here and the gate still fails closed; synthetic ZIPs and injected test verifiers only exercise the gate and cannot replace candidate provenance. Waiver evidence is not production acceptance.</p>
 </main>
 </body>
 </html>

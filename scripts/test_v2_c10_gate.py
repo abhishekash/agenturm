@@ -269,10 +269,23 @@ def complete_evidence(root):
     conditions = {
         "seed": gate.DEFAULT_SEED,
         "hardware": "synthetic-linux-x86_64",
+        "os": "linux x86_64",
+        "compiler": "rustc synthetic",
         "journal_mode": "wal",
         "sqlite_version": gate.profile.sqlite3.sqlite_version,
         "source_sha": candidate_sha,
         "retention": "unpruned",
+        "baseline_binary_sha256": "1" * 64,
+        "candidate_binary_sha256": "2" * 64,
+        "sample_counts": {
+            "profiles": len(gate.REQUIRED_SIZE_FIXTURES),
+            "fixtures": len(gate.REQUIRED_FIXTURES),
+            "performance_repeats": 4,
+        },
+        "fixture_digests": {
+            family: baseline.FULL_FIXTURES[family]["logical_sha256"]
+            for family in gate.REQUIRED_FIXTURES
+        },
     }
     fixtures = {}
     for family in gate.REQUIRED_FIXTURES:
@@ -346,6 +359,7 @@ def complete_evidence(root):
                 "seed": gate.DEFAULT_SEED,
                 "retention": "unpruned",
                 "matched_conditions": True,
+                "logical_sha256": baseline.FULL_FIXTURES["large"]["logical_sha256"],
             },
             "measurements_ms": measurements,
             "interaction_budget_tests": {
@@ -395,6 +409,27 @@ class CompactGateTests(unittest.TestCase):
         self.assertFalse(qualifies(0, 0))
         self.assertFalse(qualifies(100, -1))
         self.assertFalse(qualifies(True, 0))
+
+    def test_v2_c10_conditions_require_distinct_binaries_os_compiler_and_sample_counts(self):
+        for field in ("os", "compiler", "sample_counts", "fixture_digests"):
+            evidence = copy.deepcopy(self.evidence)
+            del evidence["conditions"][field]
+            report = self.evaluate(evidence)
+            self.assertFalse(report["qualified"], field)
+        evidence = copy.deepcopy(self.evidence)
+        evidence["conditions"]["candidate_binary_sha256"] = evidence["conditions"][
+            "baseline_binary_sha256"
+        ]
+        report = self.evaluate(evidence)
+        self.assertFalse(report["qualified"])
+        self.assertTrue(any("distinct builds" in reason
+                            for reason in report["reasons"]))
+        evidence = copy.deepcopy(self.evidence)
+        evidence["conditions"]["fixture_digests"]["standard"] = "0" * 64
+        report = self.evaluate(evidence)
+        self.assertFalse(report["qualified"])
+        self.assertTrue(any("fixture logical digest differs" in reason
+                            for reason in report["reasons"]))
 
     def test_v2_c10_synthetic_provenance_positive_control(self):
         report = self.evaluate(self.evidence)
