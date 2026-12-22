@@ -1,6 +1,7 @@
 //! Explicit configuration and inspection of the writer's age policy.
 
-use agenturm_store::{AutomaticRetentionPolicy, Store};
+use crate::local_collector::{BoundedMaintenanceOutcome, advance_bounded_retention_maintenance};
+use agenturm_store::{AutomaticRetentionPolicy, RetentionOutcome, Store};
 use std::path::PathBuf;
 use std::time::Duration;
 pub(super) const USAGE: &str = "agenturm retention <status|set|disable|run> --db <path> [--max-age-days <positive-days>]\nFor broker history use agenturm broker retention with --broker-config in place of --db.";
@@ -104,9 +105,17 @@ pub fn execute_retention(options: &RetentionOptions) -> Result<String, String> {
                 return Err("Automatic retention requires an existing history".into());
             }
             let mut store = Store::open_collector(db).map_err(|error| error.to_string())?;
-            let outcome = store
-                .apply_current_automatic_retention()
-                .map_err(|error| error.to_string())?;
+            let bounded = advance_bounded_retention_maintenance(&mut store, db)?;
+            let outcome = match bounded {
+                BoundedMaintenanceOutcome::Advanced(step) => {
+                    step.cutoff_unix_ns.map(|cutoff_unix_ns| RetentionOutcome {
+                        cutoff_unix_ns,
+                        removed_observations: step.removed_observations,
+                        minimum_snapshot_id: step.minimum_snapshot_id,
+                    })
+                }
+                BoundedMaintenanceOutcome::Idle | BoundedMaintenanceOutcome::Protected => None,
+            };
             encode(
                 &serde_json::json!({"outcome": outcome, "status": store.automatic_retention_status().map_err(|error| error.to_string())?}),
             )
@@ -131,6 +140,9 @@ pub(super) fn execute_broker(
                 .map_err(|error| error.to_string())?,
         ),
         Action::Run => {
+            // The broker NativeStore only exposes the legacy full-pass prune;
+            // this path stays explicitly legacy until bounded maintenance is
+            // exposed there.
             let outcome = store
                 .apply_current_automatic_retention()
                 .map_err(|error| error.to_string())?;
@@ -234,5 +246,185 @@ mod v2_b01_tests {
                 Some(AutomaticRetentionPolicy { max_age_ns: None })
             );
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod v2_b05_tests {
+    use super::{execute_retention, parse};
+    use agenturm_kernel::{Observation, ObservationIdentity, ObservationKind, ObservationStore};
+    use agenturm_store::{AutomaticRetentionPolicy, Store, WorkspaceAnchor, WorkspaceLedger};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const DAY_NS: u64 = 86_400 * 1_000_000_000;
+    static UNIQUE: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "agenturm-retention-b05-{}-{}",
+                std::process::id(),
+                UNIQUE.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn now_ns() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+    }
+
+    fn seed_old(db: &Path, count: usize, session: &str, now: u64) {
+        let mut store = Store::open_collector(db).unwrap();
+        let mut start = 0;
+        let mut chunk = 0;
+        while start < count {
+            let end = (start + 400).min(count);
+            let rows: Vec<Observation> = (start..end)
+                .map(|index| Observation {
+                    harness_id: agenturm_kernel::ExtensionId::parse("harness.fixture").unwrap(),
+                    event_id: format!("{session}-event-{index}"),
+                    revision: 0,
+                    identity: ObservationIdentity::session(session),
+                    observed_at_unix_ns: now - 60 * DAY_NS + index as u64,
+                    kind: ObservationKind::SessionStarted,
+                })
+                .collect();
+            let expected = store.source_cursor("harness.fixture").unwrap();
+            let next = format!("{session}-cursor-{chunk}");
+            store
+                .commit("harness.fixture", expected.as_deref(), &next, &rows)
+                .unwrap();
+            start = end;
+            chunk += 1;
+        }
+        store
+            .set_automatic_retention(AutomaticRetentionPolicy {
+                max_age_ns: Some(30 * DAY_NS),
+            })
+            .unwrap();
+    }
+
+    fn run_options(db: &Path) -> super::RetentionOptions {
+        parse(
+            &[
+                "run".into(),
+                "--db".into(),
+                db.to_string_lossy().into_owned(),
+            ],
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn v2_b05_retention_run_is_bounded_per_invocation() {
+        let scratch = Scratch::new();
+        let db = scratch.0.join("history.sqlite");
+        seed_old(&db, 1201, "run-session", now_ns());
+        let options = run_options(&db);
+
+        let first: serde_json::Value =
+            serde_json::from_str(&execute_retention(&options).unwrap()).unwrap();
+        assert_eq!(first["outcome"]["removed_observations"], 500);
+        assert_eq!(first["status"]["cutoff_unix_ns"], 0);
+        assert_eq!(
+            Store::open_read_only(&db)
+                .unwrap()
+                .observations()
+                .unwrap()
+                .len(),
+            701
+        );
+
+        let second: serde_json::Value =
+            serde_json::from_str(&execute_retention(&options).unwrap()).unwrap();
+        assert_eq!(second["outcome"]["removed_observations"], 500);
+        assert_eq!(second["status"]["cutoff_unix_ns"], 0);
+        assert_eq!(
+            Store::open_read_only(&db)
+                .unwrap()
+                .observations()
+                .unwrap()
+                .len(),
+            201
+        );
+
+        let third: serde_json::Value =
+            serde_json::from_str(&execute_retention(&options).unwrap()).unwrap();
+        assert_eq!(third["outcome"]["removed_observations"], 201);
+        assert!(third["status"]["cutoff_unix_ns"].as_u64().unwrap() > 0);
+        assert_eq!(
+            Store::open_read_only(&db)
+                .unwrap()
+                .observations()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn v2_b05_retention_run_preserves_saved_task_protection() {
+        let scratch = Scratch::new();
+        let db = scratch.0.join("history.sqlite");
+        let now = now_ns();
+        seed_old(&db, 5, "protected-run-session", now);
+        WorkspaceLedger::open(&db)
+            .unwrap()
+            .create_task(
+                Some(&WorkspaceAnchor {
+                    harness_id: agenturm_kernel::ExtensionId::parse("harness.fixture").unwrap(),
+                    session_id: "protected-run-session".into(),
+                    worker_id: None,
+                    turn_id: None,
+                }),
+                "Protected run task",
+                "Keep evidence",
+            )
+            .unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(&execute_retention(&run_options(&db)).unwrap()).unwrap();
+        assert!(result["outcome"].is_null());
+        assert_eq!(result["status"]["cutoff_unix_ns"], 0);
+        let store = Store::open_read_only(&db).unwrap();
+        assert_eq!(store.observations().unwrap().len(), 5);
+        assert!(store.retention_maintenance_status().unwrap().is_none());
+    }
+
+    #[test]
+    fn v2_b05_retention_run_fails_closed_on_unresolved_protection() {
+        let scratch = Scratch::new();
+        let db = scratch.0.join("history.sqlite");
+        seed_old(&db, 5, "unresolved-run-session", now_ns());
+        let mut sidecar = db.as_os_str().to_os_string();
+        sidecar.push(".workspace.sqlite");
+        let sidecar = PathBuf::from(sidecar);
+        std::fs::write(&sidecar, b"not a sqlite workspace sidecar").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let error = execute_retention(&run_options(&db)).unwrap_err();
+        assert!(error.contains("protection state is unresolved"), "{error}");
+        let store = Store::open_read_only(&db).unwrap();
+        assert_eq!(store.observations().unwrap().len(), 5);
+        assert!(store.retention_maintenance_status().unwrap().is_none());
+        assert_eq!(
+            store.automatic_retention_status().unwrap().cutoff_unix_ns,
+            0
+        );
     }
 }

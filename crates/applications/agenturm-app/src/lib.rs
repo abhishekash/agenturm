@@ -4226,6 +4226,7 @@ impl Drop for WatchSignalRegistrations {
 }
 
 type CatalogMaintenance<S> = fn(&mut S) -> Result<bool, String>;
+type BoundedMaintenance<S> = fn(&mut S, &std::path::Path) -> Result<(), String>;
 
 fn advance_local_history_indexes(store: &mut Store) -> Result<bool, String> {
     let start = Instant::now();
@@ -4268,6 +4269,7 @@ pub struct ConfiguredCollector<S = Store> {
     next_scan: Instant,
     watch: Option<local_collector_watch::CollectorWatch>,
     catalog_maintenance: Option<CatalogMaintenance<S>>,
+    bounded_maintenance: Option<BoundedMaintenance<S>>,
     backfill_jobs: Option<backfill::Jobs>,
     host_capture: Option<host_cli::HostCaptureSchedule>,
 }
@@ -4321,6 +4323,8 @@ impl ConfiguredCollector {
     ) -> Result<Self, String> {
         let mut collector = Self::with_store(config, database, store, stop)?;
         collector.catalog_maintenance = Some(advance_local_history_indexes);
+        collector.bounded_maintenance =
+            Some(local_collector::advance_collector_bounded_maintenance);
         collector.backfill_jobs = stop.map(|_| backfill::Jobs::new(&collector.database));
         collector
             .store
@@ -4337,6 +4341,8 @@ impl ConfiguredCollector {
     ) -> Result<Self, String> {
         let mut collector = Self::with_store_mode(config, database, store, stop, true)?;
         collector.catalog_maintenance = Some(advance_local_history_indexes);
+        collector.bounded_maintenance =
+            Some(local_collector::advance_collector_bounded_maintenance);
         collector.backfill_jobs = stop.map(|_| backfill::Jobs::new(&collector.database));
         collector
             .store
@@ -4402,6 +4408,7 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
             next_scan: Instant::now() + FOLLOW_INTERVAL,
             watch,
             catalog_maintenance: None,
+            bounded_maintenance: None,
             backfill_jobs: None,
             host_capture: config.host_capture,
         };
@@ -4629,6 +4636,14 @@ impl<S: ObservationStore> ConfiguredCollector<S> {
                     report.global_failures.push(message);
                 }
             }
+        }
+        if !shutdown_requested
+            && !report.has_failures()
+            && let Some(advance) = self.bounded_maintenance
+            && let Err(message) = advance(&mut self.store, &self.database)
+        {
+            report.summary.push_str(&format!("{message}\n"));
+            report.global_failures.push(message);
         }
         if let Some(follow) = &self.follow {
             report.discovery = Some(follow.coverage);
