@@ -28,6 +28,7 @@ mod evidence_blocks;
 pub mod evidence_codec;
 mod evidence_envelope;
 mod evidence_locator;
+mod evidence_protection;
 mod history_projection;
 mod history_read;
 mod host_inventory;
