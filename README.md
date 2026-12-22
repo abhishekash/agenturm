@@ -107,12 +107,12 @@ For an agent reading an existing archive, use the repository skill [agenturm-ins
 
 Session records and telemetry can contain prompts, commands, file paths, tool inputs, and results. Treat the local database and exports as sensitive project data.
 
-- The normal workflow stores data in local SQLite; the receiver binds to loopback by default.
+- The normal workflow stores data in local SQLite; the receiver accepts loopback listeners only.
 - Local inspection does not require an Agenturm account or API key.
-- Linux prompt history opens locally without an enable step, timeout, or display acknowledgement; exact source proofs still apply and tool payload permissions stay separate. [Prompt privacy](docs/default-prompt-history.html).
+- Prompt history on Linux and macOS opens locally without an enable step, timeout, or display acknowledgement; exact source proofs still apply and tool payload permissions stay separate. [Prompt privacy](docs/default-prompt-history.html).
 - Content access and exports have explicit boundaries. Retention is logical deletion, not secure erasure.
 
-Read [privacy and capture boundaries](docs/privacy.md) before sharing a database or review export. For network access, follow the receiver guide’s authentication and TLS requirements rather than exposing the local receiver directly.
+Read [privacy and capture boundaries](docs/privacy.md) before sharing a database or review export. The local receiver is loopback-only; see the [receiver guide](docs/receiver.md) for authentication and payload-capture boundaries.
 
 ## Development
 

@@ -1,11 +1,11 @@
 # Local prompt history
 
-In the Linux live local cockpit, open **Prompts** (or press **P** from the agent
-list). The latest request opens automatically; use **[** and **]** to browse
-between prompts. User prompt text opens without an approval step, including when
-that source had a content grant revoked earlier. Tool inputs/results, commands,
+In the live local cockpit, open **Prompts** (or press **P** from the agent list).
+The latest request opens automatically; use **[** and **]** to browse between
+prompts. User prompt text opens without an approval step, including when that
+source had a content grant revoked earlier. Tool inputs/results, commands,
 edits, telemetry and evaluations keep their separate permissions. Native prompt
-reading remains Linux-only.
+reading is available on Linux and macOS.
 
 The prompt reader stays open until you close it or choose another prompt. There
 is no display timeout or acknowledgement step. Prompt text is read from the

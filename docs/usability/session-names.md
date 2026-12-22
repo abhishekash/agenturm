@@ -1,6 +1,6 @@
 # Session names in the Agents roster
 
-On Linux, the **Task** column uses a linked, operator-saved task title first. Without one, Agenturm looks for a native session name for that exact source and session. For example, a Pi session named **Fix tax rounding** and an OpenCode session titled **Check refunds** appear under those names, even if both providers use the same session ID.
+On Linux and macOS, the **Task** column uses a linked, operator-saved task title first. Without one, Agenturm looks for a native session name for that exact source and session. For example, a Pi session named **Fix tax rounding** and an OpenCode session titled **Check refunds** appear under those names, even if both providers use the same session ID.
 
 ## Where a name comes from
 
@@ -55,7 +55,7 @@ Pi verifies the committed prefix, with a 1 MiB line limit, a 16 MiB post-header 
 
 ## Configured adapters and replay
 
-A v2 collection's plugin catalog can optionally declare `"roster_format": "pi-session-info/1"` or `"roster_format": "opencode-session-v2/1"`. This selects an installed metadata reader; it neither executes code for display nor grants access to prompts or tool content. The two bundled harness IDs work with their existing catalogs. An unrecognized format supplies no native label; it does not disable collection. Only the Linux local reader is qualified here.
+A v2 collection's plugin catalog can optionally declare `"roster_format": "pi-session-info/1"` or `"roster_format": "opencode-session-v2/1"`. This selects an installed metadata reader; it neither executes code for display nor grants access to prompts or tool content. The two bundled harness IDs work with their existing catalogs. An unrecognized format supplies no native label; it does not disable collection. The local reader is qualified on Linux and macOS.
 
 Run the regression on a synthetic archive with a Python interpreter that has `pyte==0.8.2`:
 
