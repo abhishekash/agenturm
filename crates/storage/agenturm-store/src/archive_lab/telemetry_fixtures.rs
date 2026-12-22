@@ -151,6 +151,7 @@ pub(crate) struct TelemetryArmObservation {
     pub payload_bytes: u64,
     pub payload_table_rows: u64,
     pub stored_payload_digests_verified: u64,
+    pub metadata_rows_with_payload_content: u64,
     pub adjacent_timestamp_ties: u64,
     pub pages: u64,
     pub public_rows: u64,
@@ -1173,6 +1174,7 @@ struct VerifiedArm {
     facts: TelemetryFacts,
     payload_table_rows: u64,
     stored_payload_digests_verified: u64,
+    metadata_rows_with_payload_content: u64,
 }
 
 fn arm_label(arm: ArmSql) -> &'static str {
@@ -1389,6 +1391,7 @@ fn verify_sql_arm(
         facts: result.facts,
         payload_table_rows: total_payload_rows as u64,
         stored_payload_digests_verified,
+        metadata_rows_with_payload_content: result.metadata_rows_with_payload_content,
     })
 }
 
@@ -1781,7 +1784,8 @@ fn verify_plan_match(
         archived_payload_bytes: 0,
         dropped_payload_rows: 0,
         dropped_payload_bytes: 0,
-        metadata_rows_with_payload_content: 0,
+        metadata_rows_with_payload_content: legacy_arm.metadata_rows_with_payload_content
+            + candidate_arm.metadata_rows_with_payload_content,
         retained_payload_lower_bound_bytes: expected.payload_bytes,
         coverage_complete: true,
         archive_complete: expected.payload_rows == 0,
@@ -1885,6 +1889,7 @@ fn arm_observation(
         payload_bytes: facts.payload_bytes,
         payload_table_rows: verified.payload_table_rows,
         stored_payload_digests_verified: verified.stored_payload_digests_verified,
+        metadata_rows_with_payload_content: verified.metadata_rows_with_payload_content,
         adjacent_timestamp_ties: facts.adjacent_timestamp_ties,
         pages: public_coverage.pages,
         public_rows: public_coverage.rows,
@@ -2243,6 +2248,7 @@ mod tests {
                     assert!(report.measured_blocker.is_none());
                     assert!(report.payload_coverage.archive_complete);
                     assert!(report.retained_payload_lower_bound_bytes == 0);
+                    assert!(!report.payload_lower_bound_exceeds_thirty_percent_baseline_main_proxy);
                 }
                 "payload-heavy" => {
                     assert_eq!(report.producer_records, 4_000);
@@ -2267,6 +2273,7 @@ mod tests {
                     assert_eq!(report.payload_coverage.admitted_payload_rows, 4_000);
                     assert_eq!(report.payload_coverage.admitted_payload_bytes, 16_384_000);
                     assert_eq!(report.retained_payload_lower_bound_bytes, 16_384_000);
+                    assert!(report.payload_lower_bound_exceeds_thirty_percent_baseline_main_proxy);
                     assert!(!report.payload_coverage.archive_complete);
                     assert!(report.measured_blocker.is_some());
                     assert!(
