@@ -473,6 +473,92 @@ fn v2_b07_preview() {
     assert_eq!(tree_hashes(fixture.root()), provider_before);
 }
 
+#[cfg(unix)]
+#[test]
+fn v2_b07_preview_symlink_temp() {
+    let scratch = Scratch::new("preview-symlink-temp");
+    let db = scratch.db();
+    let eval = unix_now_ns();
+    let cutoff = eval - 7 * DAY_NS;
+
+    {
+        let mut store = Store::open_collector(&db).unwrap();
+        commit_observations(
+            &mut store,
+            "cursor-preview-symlink-temp",
+            &[
+                activity("symlink-old-0", "symlink-old-session", cutoff - 2 * HOUR_NS),
+                activity("symlink-old-1", "symlink-old-session", cutoff - HOUR_NS),
+                activity("symlink-saved", "symlink-saved-session", cutoff - HOUR_NS),
+                activity(
+                    "symlink-pending",
+                    "symlink-pending-session",
+                    cutoff - HOUR_NS,
+                ),
+                activity("symlink-recent", "symlink-recent-session", cutoff + HOUR_NS),
+            ],
+        );
+    }
+    write_profile(&db, &StorageProfile::balanced());
+    {
+        let mut store = Store::open_collector(&db).unwrap();
+        store
+            .set_automatic_retention(AutomaticRetentionPolicy {
+                max_age_ns: Some(7 * DAY_NS),
+            })
+            .unwrap();
+    }
+    WorkspaceLedger::open(&db)
+        .unwrap()
+        .create_task(
+            Some(&WorkspaceAnchor {
+                harness_id: ExtensionId::parse(SOURCE).unwrap(),
+                session_id: "symlink-saved-session".into(),
+                worker_id: None,
+                turn_id: None,
+            }),
+            "Synthetic symlink temp task",
+            "Synthetic symlink temp note",
+        )
+        .unwrap();
+    insert_pending_request(&db, SOURCE, "symlink-pending-session", "symlink-pending");
+    remove_writer_lock(&db);
+
+    let tmp_alias = scratch.root.join("tmp-alias");
+    std::os::unix::fs::symlink(&scratch.tmp, &tmp_alias).unwrap();
+    let preview_output = run_with_tmpdir(
+        &scratch,
+        &tmp_alias,
+        &[
+            "storage",
+            "cleanup",
+            "--dry-run",
+            "--db",
+            path(&db),
+            "--json",
+        ],
+    );
+    assert!(
+        preview_output.status.success(),
+        "preview with symlinked TMPDIR failed: status={:?} stdout={:?} stderr={:?}",
+        preview_output.status.code(),
+        String::from_utf8_lossy(&preview_output.stdout),
+        String::from_utf8_lossy(&preview_output.stderr)
+    );
+    let preview = json(&preview_output);
+    assert_eq!(preview["schema"], CLEANUP_PREVIEW_SCHEMA);
+    assert_eq!(preview["status"], "ok");
+    assert_eq!(preview["logical_estimate"]["scanned_records"], 5);
+    assert_eq!(preview["logical_estimate"]["eligible_records"], 2);
+    assert_eq!(preview["logical_estimate"]["protected_records"], 2);
+    assert_eq!(preview["logical_estimate"]["retained_records"], 1);
+    assert_eq!(preview["logical_estimate"]["unknown_protection_records"], 0);
+    assert_eq!(preview["protection"]["saved_tasks"]["matched_records"], 1);
+    assert_eq!(preview["protection"]["unresolved"]["matched_records"], 1);
+    assert_eq!(preview["protection"]["record_protection_verified"], true);
+    assert_temp_clean(&scratch);
+}
+
 #[test]
 fn v2_b07_compact() {
     let fixture = FixtureRoot::build();
@@ -978,12 +1064,16 @@ impl Drop for Scratch {
 }
 
 fn run(scratch: &Scratch, args: &[&str]) -> Output {
+    run_with_tmpdir(scratch, &scratch.tmp, args)
+}
+
+fn run_with_tmpdir(scratch: &Scratch, tmpdir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_agenturm"))
         .args(args)
         .env_clear()
         .env("HOME", &scratch.home)
         .env("XDG_STATE_HOME", &scratch.state)
-        .env("TMPDIR", &scratch.tmp)
+        .env("TMPDIR", tmpdir)
         .env("PATH", "")
         .output()
         .unwrap()

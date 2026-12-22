@@ -1656,7 +1656,11 @@ fn capture_source_snapshot(source: &Path) -> Result<SourceSnapshot, MigrationErr
 }
 
 fn create_snapshot_dir() -> Result<SnapshotDir, MigrationError> {
-    let base = std::env::temp_dir();
+    // SQLite's snapshot open uses SQLITE_OPEN_NOFOLLOW, which resolves every
+    // path component with lstat and rejects symlinks. Canonicalize the temporary
+    // base so platform symlinks such as macOS /var -> /private/var do not
+    // invalidate the snapshot path.
+    let base = fs::canonicalize(std::env::temp_dir()).map_err(MigrationError::Io)?;
     for _ in 0..64 {
         let sequence = SNAPSHOT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let stamp = SystemTime::now()
