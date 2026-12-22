@@ -7417,3 +7417,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "archive_lab/telemetry_fixtures.rs"]
+mod archive_lab_telemetry_fixtures;
