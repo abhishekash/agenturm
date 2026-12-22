@@ -26,8 +26,8 @@ mod v5_locator_index;
 
 use agenturm_kernel::ReadSnapshot;
 use evidence_codec::{
-    CodecError, HEADER_BYTES, MAX_BLOCK_FRAME_BYTES, MAX_BLOCK_RECORDS,
-    MAX_BLOCK_UNCOMPRESSED_BYTES, decode_block, encode_block,
+    CodecError, DECOMPRESS_STACK_SCRATCH_BYTES, HEADER_BYTES, MAX_BLOCK_FRAME_BYTES,
+    MAX_BLOCK_RECORDS, MAX_BLOCK_UNCOMPRESSED_BYTES, decode_block, encode_block,
 };
 use rusqlite::{Connection, params};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -41,7 +41,9 @@ use tiered_history::{
 };
 
 const WATERMARK: i64 = 1_000;
-const DECOMPRESS_STACK_SCRATCH_BYTES: u64 = 16 * 1024;
+const PROCESS_PEAK_CHILD_ENV: &str = "V2_D13_MEMORY_PROCESS_PEAK_CHILD";
+const PROCESS_PEAK_CHILD_ITERATIONS: usize = 256;
+const PROCESS_PEAK_MARKER: &str = "D13_MEMORY_CHILD_PEAK ";
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ThreadCounters {
@@ -250,6 +252,85 @@ fn random_record(len: usize, seed: u64) -> Vec<u8> {
     record
 }
 
+fn max_block_frame() -> Vec<u8> {
+    let max_records: Vec<Vec<u8>> = (0..MAX_BLOCK_RECORDS)
+        .map(|index| random_record(2044, index as u64 + 1))
+        .collect();
+    encode_block(&max_records).expect("encode max-size valid block")
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProcessPeakMeasurement {
+    baseline_rss_kib: u64,
+    baseline_hwm_kib: u64,
+    sampled_peak_rss_kib: u64,
+    sampled_hwm_kib: u64,
+    rss_after_kib: u64,
+    hwm_after_kib: u64,
+    process_peak_rss_kib: u64,
+    process_peak_hwm_kib: u64,
+    iterations: u64,
+    decoded_records: u64,
+    child_heap_peak_bytes: u64,
+    child_heap_retained_bytes: u64,
+}
+
+fn parse_process_peak_marker(stdout: &str) -> ProcessPeakMeasurement {
+    let marker_line = stdout
+        .lines()
+        .find_map(|line| line.find(PROCESS_PEAK_MARKER).map(|offset| &line[offset..]))
+        .expect("child process peak marker");
+    let fields: std::collections::HashMap<&str, u64> = marker_line[PROCESS_PEAK_MARKER.len()..]
+        .split_whitespace()
+        .filter_map(|part| part.split_once('='))
+        .map(|(key, value)| {
+            (
+                key,
+                value
+                    .parse::<u64>()
+                    .expect("numeric child process peak field"),
+            )
+        })
+        .collect();
+    ProcessPeakMeasurement {
+        baseline_rss_kib: fields["baseline_rss_kib"],
+        baseline_hwm_kib: fields["baseline_hwm_kib"],
+        sampled_peak_rss_kib: fields["sampled_peak_rss_kib"],
+        sampled_hwm_kib: fields["sampled_hwm_kib"],
+        rss_after_kib: fields["rss_after_kib"],
+        hwm_after_kib: fields["hwm_after_kib"],
+        process_peak_rss_kib: fields["process_peak_rss_kib"],
+        process_peak_hwm_kib: fields["process_peak_hwm_kib"],
+        iterations: fields["iterations"],
+        decoded_records: fields["decoded_records"],
+        child_heap_peak_bytes: fields["child_heap_peak_bytes"],
+        child_heap_retained_bytes: fields["child_heap_retained_bytes"],
+    }
+}
+
+fn measure_process_peak_in_child() -> ProcessPeakMeasurement {
+    let executable = std::env::current_exe().expect("resolve D13 memory test executable");
+    let output = std::process::Command::new(executable)
+        .args([
+            "--ignored",
+            "--exact",
+            "v2_d13_memory_child_process_peak_probe",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(PROCESS_PEAK_CHILD_ENV, "1")
+        .output()
+        .expect("spawn isolated D13 process-peak child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "isolated D13 process-peak child failed: status={} stdout={stdout} stderr={stderr}",
+        output.status
+    );
+    parse_process_peak_marker(&stdout)
+}
+
 fn synthetic_frame(record_count: u32, uncompressed_len: u32, compressed: &[u8]) -> Vec<u8> {
     let mut frame = vec![0_u8; HEADER_BYTES + compressed.len()];
     frame[..8].copy_from_slice(b"AGURMBLK");
@@ -303,6 +384,11 @@ fn try_page_v5_at(
 #[test]
 fn v2_d13_memory() {
     let (rss_before_kib, hwm_before_kib) = process_memory_kib();
+    let stack_scratch_bytes = DECOMPRESS_STACK_SCRATCH_BYTES as u64;
+    assert!(
+        stack_scratch_bytes > 0,
+        "codec decompression stack scratch must be a positive explicit unit"
+    );
 
     // Exact structural accounting units for one bounded block.
     let header_bytes = HEADER_BYTES as u64;
@@ -314,16 +400,12 @@ fn v2_d13_memory() {
     let record_framing_bytes = max_records * 4;
     let decoded_block_struct_bytes = std::mem::size_of::<evidence_codec::DecodedBlock>() as u64;
     println!(
-        "D13_MEMORY units max_frame_bytes={max_frame_bytes} max_uncompressed_bytes={max_uncompressed_bytes} max_records={max_records} header_bytes={header_bytes} record_framing_bytes={record_framing_bytes} vec_header_bytes={vec_header_bytes} max_record_vec_metadata_bytes={record_vec_metadata_bytes} decoded_block_struct_bytes={decoded_block_struct_bytes} decompress_stack_scratch_bytes={DECOMPRESS_STACK_SCRATCH_BYTES} process_rss_before_kib={rss_before_kib} process_hwm_before_kib={hwm_before_kib}"
+        "D13_MEMORY units max_frame_bytes={max_frame_bytes} max_uncompressed_bytes={max_uncompressed_bytes} max_records={max_records} header_bytes={header_bytes} record_framing_bytes={record_framing_bytes} vec_header_bytes={vec_header_bytes} max_record_vec_metadata_bytes={record_vec_metadata_bytes} decoded_block_struct_bytes={decoded_block_struct_bytes} decompress_stack_scratch_bytes={stack_scratch_bytes} process_rss_before_kib={rss_before_kib} process_hwm_before_kib={hwm_before_kib}"
     );
 
     // Worst-case valid block: exactly MAX_BLOCK_UNCOMPRESSED_BYTES of framed
     // records (128 records x (4-byte length + 2044 random bytes)).
-    let max_records_input: Vec<Vec<u8>> = (0..MAX_BLOCK_RECORDS)
-        .map(|index| random_record(2044, index as u64 + 1))
-        .collect();
-    let max_frame = encode_block(&max_records_input).expect("encode max-size valid block");
-    drop(max_records_input);
+    let max_frame = max_block_frame();
     let (decoded_result, max_measurement) = measure(|| decode_block(&max_frame));
     let decoded = decoded_result.expect("decode max-size valid block");
     assert_eq!(decoded.record_count, MAX_BLOCK_RECORDS);
@@ -404,19 +486,53 @@ fn v2_d13_memory() {
         tiny_measurement.dealloc_calls,
     );
 
-    // Sampled process peak under repeated max-block decode includes native
-    // zstd workspace, allocator overhead, and sampler-thread stack/pages that
-    // Rust's global allocator cannot see directly.
-    let (sampled_rss_kib, sampled_hwm_kib, sampled_records) =
-        sample_peak_process_memory(&max_frame, 256);
-    assert_eq!(sampled_records, 256 * MAX_BLOCK_RECORDS as u64);
-    let (rss_after_kib, hwm_after_kib) = process_memory_kib();
-    assert!(hwm_after_kib >= hwm_before_kib);
-    let process_peak_hwm_kib = sampled_hwm_kib.max(hwm_after_kib);
+    // Process peak under repeated max-block decode includes native zstd
+    // workspace, allocator overhead, and sampler-thread pages that Rust's
+    // global allocator cannot see directly. The probe runs in an isolated
+    // child process so parallel test threads cannot perturb process-wide HWM.
+    let process_peak = measure_process_peak_in_child();
+    assert_eq!(
+        process_peak.iterations,
+        PROCESS_PEAK_CHILD_ITERATIONS as u64
+    );
+    assert_eq!(
+        process_peak.decoded_records,
+        (PROCESS_PEAK_CHILD_ITERATIONS * MAX_BLOCK_RECORDS) as u64
+    );
+    assert!(process_peak.process_peak_rss_kib > 0);
+    assert!(
+        process_peak.process_peak_hwm_kib >= process_peak.baseline_hwm_kib,
+        "isolated process HWM must not fall below its baseline: {process_peak:?}"
+    );
+    assert!(
+        process_peak.process_peak_hwm_kib >= process_peak.process_peak_rss_kib,
+        "isolated process HWM must cover observed peak RSS: {process_peak:?}"
+    );
+    assert!(
+        process_peak.process_peak_hwm_kib.saturating_mul(1024) >= max_measurement.peak_bytes(),
+        "isolated process HWM must cover measured decode heap peak: {process_peak:?}"
+    );
+    assert!(
+        process_peak.process_peak_hwm_kib.saturating_mul(1024) >= max_frame.len() as u64,
+        "isolated process HWM must cover the resident max frame: {process_peak:?}"
+    );
+    let process_peak_hwm_kib = process_peak.process_peak_hwm_kib;
     println!(
-        "D13_MEMORY process iterations=256 sampled_peak_rss_kib={sampled_rss_kib} sampled_hwm_kib={sampled_hwm_kib} rss_after_kib={rss_after_kib} hwm_after_kib={hwm_after_kib} process_peak_hwm_kib={process_peak_hwm_kib} process_rss_delta_kib={} process_hwm_delta_kib={} note=process_peak_includes_native_zstd_workspace_allocator_overhead_and_sampler_stack",
-        rss_after_kib.saturating_sub(rss_before_kib),
-        hwm_after_kib.saturating_sub(hwm_before_kib),
+        "D13_MEMORY process isolation=child iterations={} baseline_rss_kib={} baseline_hwm_kib={} sampled_peak_rss_kib={} sampled_hwm_kib={} rss_after_kib={} hwm_after_kib={} process_peak_rss_kib={} process_peak_hwm_kib={process_peak_hwm_kib} child_heap_peak_bytes={} child_heap_retained_bytes={} process_rss_delta_kib={} process_hwm_delta_kib={} note=process_peak_includes_native_zstd_workspace_allocator_overhead_and_sampler_stack",
+        process_peak.iterations,
+        process_peak.baseline_rss_kib,
+        process_peak.baseline_hwm_kib,
+        process_peak.sampled_peak_rss_kib,
+        process_peak.sampled_hwm_kib,
+        process_peak.rss_after_kib,
+        process_peak.hwm_after_kib,
+        process_peak.process_peak_rss_kib,
+        process_peak.child_heap_peak_bytes,
+        process_peak.child_heap_retained_bytes,
+        process_peak
+            .process_peak_rss_kib
+            .saturating_sub(process_peak.baseline_rss_kib),
+        process_peak_hwm_kib.saturating_sub(process_peak.baseline_hwm_kib),
     );
 
     // Frame validation must reject malformed or oversized inputs before any
@@ -593,13 +709,138 @@ fn v2_d13_memory() {
         DecodeMemoryApproval::Missing,
         measured_peak,
         measured_retained,
+        stack_scratch_bytes,
+        process_peak_hwm_kib,
     );
     assert!(
         !verdict.is_pass(),
         "measured decoder allocations are not an independently reviewed ceiling"
     );
     println!(
-        "D13_MEMORY_VERDICT approval=Missing status={verdict:?} measured_peak_requested_bytes={measured_peak} measured_retained_requested_bytes={measured_retained} measured_bytes_allocated={} measured_alloc_calls={} process_peak_hwm_kib={process_peak_hwm_kib} process_rss_after_kib={rss_after_kib} decision_needed=independently_reviewed_numeric_decode_memory_ceiling_covering_rust_allocations_native_zstd_workspace_sqlite_frame_and_process_peak",
+        "D13_MEMORY_VERDICT approval=Missing status={verdict:?} measured_peak_requested_bytes={measured_peak} measured_retained_requested_bytes={measured_retained} measured_stack_scratch_bytes={stack_scratch_bytes} measured_process_peak_kib={process_peak_hwm_kib} measured_bytes_allocated={} measured_alloc_calls={} decision_needed=independently_reviewed_numeric_decode_memory_ceiling_covering_rust_allocations_stack_scratch_native_zstd_workspace_sqlite_frame_and_process_peak",
         max_measurement.bytes_allocated, max_measurement.alloc_calls,
+    );
+}
+
+#[test]
+fn v2_d13_decode_memory_verdict_controls() {
+    let measured_peak = 512 * 1024;
+    let measured_retained = 384 * 1024;
+    let measured_stack_scratch = DECOMPRESS_STACK_SCRATCH_BYTES as u64;
+    let measured_process_peak_kib = 8 * 1024;
+    let approval = DecodeMemoryApproval::Approved {
+        max_peak_requested_bytes: measured_peak,
+        max_retained_requested_bytes: measured_retained,
+        max_stack_scratch_bytes: measured_stack_scratch,
+        max_process_peak_kib: measured_process_peak_kib,
+    };
+    let at_limit = decode_memory_verdict(
+        approval,
+        measured_peak,
+        measured_retained,
+        measured_stack_scratch,
+        measured_process_peak_kib,
+    );
+    assert!(
+        at_limit.is_pass(),
+        "approved numeric limits must pass at the exact boundary: {at_limit:?}"
+    );
+    let below_limit = decode_memory_verdict(
+        approval,
+        measured_peak - 1,
+        measured_retained - 1,
+        measured_stack_scratch - 1,
+        measured_process_peak_kib - 1,
+    );
+    assert!(
+        below_limit.is_pass(),
+        "approved numeric limits must pass below the boundary: {below_limit:?}"
+    );
+    let over_limit_cases = [
+        (
+            "peak_bytes",
+            measured_peak + 1,
+            measured_retained,
+            measured_stack_scratch,
+            measured_process_peak_kib,
+        ),
+        (
+            "retained_bytes",
+            measured_peak,
+            measured_retained + 1,
+            measured_stack_scratch,
+            measured_process_peak_kib,
+        ),
+        (
+            "stack_scratch_bytes",
+            measured_peak,
+            measured_retained,
+            measured_stack_scratch + 1,
+            measured_process_peak_kib,
+        ),
+        (
+            "process_peak_kib",
+            measured_peak,
+            measured_retained,
+            measured_stack_scratch,
+            measured_process_peak_kib + 1,
+        ),
+    ];
+    for (unit, peak, retained, scratch, process_peak_kib) in over_limit_cases {
+        let verdict = decode_memory_verdict(approval, peak, retained, scratch, process_peak_kib);
+        assert!(
+            !verdict.is_pass(),
+            "approved limits must block when {unit} exceeds the ceiling: {verdict:?}"
+        );
+    }
+    let missing = decode_memory_verdict(
+        DecodeMemoryApproval::Missing,
+        measured_peak,
+        measured_retained,
+        measured_stack_scratch,
+        measured_process_peak_kib,
+    );
+    assert!(
+        !missing.is_pass(),
+        "missing approval must remain blocked even within measured units"
+    );
+    println!(
+        "D13_MEMORY_VERDICT_CONTROLS approved_at_limit={at_limit:?} approved_below_limit={below_limit:?} over_limit_cases={} missing={missing:?} stack_scratch_bytes={measured_stack_scratch}",
+        over_limit_cases.len()
+    );
+}
+
+#[test]
+#[ignore = "spawned in an isolated child process by v2_d13_memory"]
+fn v2_d13_memory_child_process_peak_probe() {
+    if std::env::var_os(PROCESS_PEAK_CHILD_ENV).is_none() {
+        return;
+    }
+    let max_frame = max_block_frame();
+    let (decoded_result, child_measurement) = measure(|| decode_block(&max_frame));
+    let decoded = decoded_result.expect("child decode max-size valid block");
+    assert_eq!(decoded.record_count, MAX_BLOCK_RECORDS);
+    drop(decoded);
+
+    let (baseline_rss_kib, baseline_hwm_kib) = process_memory_kib();
+    let (sampled_peak_rss_kib, sampled_hwm_kib, decoded_records) =
+        sample_peak_process_memory(&max_frame, PROCESS_PEAK_CHILD_ITERATIONS);
+    let (rss_after_kib, hwm_after_kib) = process_memory_kib();
+    let process_peak_rss_kib = sampled_peak_rss_kib.max(rss_after_kib);
+    let process_peak_hwm_kib = sampled_hwm_kib.max(hwm_after_kib);
+    assert_eq!(
+        decoded_records,
+        (PROCESS_PEAK_CHILD_ITERATIONS * MAX_BLOCK_RECORDS) as u64
+    );
+    assert!(process_peak_rss_kib > 0);
+    assert!(process_peak_hwm_kib > 0);
+    assert!(process_peak_hwm_kib >= baseline_hwm_kib);
+    assert!(process_peak_hwm_kib >= process_peak_rss_kib);
+    assert!(process_peak_hwm_kib.saturating_mul(1024) >= child_measurement.peak_bytes());
+    assert!(process_peak_hwm_kib.saturating_mul(1024) >= max_frame.len() as u64);
+    println!(
+        "{PROCESS_PEAK_MARKER}baseline_rss_kib={baseline_rss_kib} baseline_hwm_kib={baseline_hwm_kib} sampled_peak_rss_kib={sampled_peak_rss_kib} sampled_hwm_kib={sampled_hwm_kib} rss_after_kib={rss_after_kib} hwm_after_kib={hwm_after_kib} process_peak_rss_kib={process_peak_rss_kib} process_peak_hwm_kib={process_peak_hwm_kib} iterations={PROCESS_PEAK_CHILD_ITERATIONS} decoded_records={decoded_records} child_heap_peak_bytes={} child_heap_retained_bytes={}",
+        child_measurement.peak_bytes(),
+        child_measurement.retained_bytes(),
     );
 }

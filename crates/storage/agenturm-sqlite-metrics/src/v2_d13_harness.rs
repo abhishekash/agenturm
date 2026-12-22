@@ -214,11 +214,11 @@ fn v2_d13_sqlite_fresh_prepare_work_precedes_statement_accounting() {
         prepared_is_interrupted,
         "pager guard must interrupt schema preparation at the one-unit boundary"
     );
-    assert!(
-        pager >= 2,
-        "fresh schema preparation acquires pages before any statement completes"
+    assert_eq!(
+        pager, 2,
+        "fresh schema preparation must observe exactly one page beyond the one-unit boundary"
     );
-    assert_eq!(overshoot, pager - 1);
+    assert_eq!(overshoot, 1);
     assert!(progress.progress_callbacks > 0);
     assert_eq!(progress.stopped, Some(ProgressStop::PagerPageAcquisitions));
     assert_eq!(

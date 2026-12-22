@@ -550,7 +550,8 @@ pub fn runtime_sql_accounting_closes(
     }
 }
 
-/// Complete row-level fingerprint of the synthetic archive/locator tables.
+/// Complete row-level fingerprint of the synthetic archive/locator tables,
+/// snapshot metadata, retention state, and SQLite schema/index inventory.
 /// Used to prove interrupted and resumed reads never advance source state.
 pub fn database_state(connection: &Connection) -> Vec<String> {
     let queries = [
@@ -572,6 +573,11 @@ pub fn database_state(connection: &Connection) -> Vec<String> {
          ORDER BY block_id",
         "SELECT sequence, request_id FROM agenturm_history_batches ORDER BY sequence",
         "SELECT request_id, source_id FROM agenturm_ingest_receipts ORDER BY request_id",
+        "SELECT key, value FROM agenturm_store_meta ORDER BY key",
+        "SELECT singleton, cutoff_unix_ns, snapshot_offset, minimum_snapshot_id
+         FROM agenturm_retention_state
+         ORDER BY singleton",
+        "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
     ];
     let mut state = Vec::new();
     for sql in queries {
@@ -602,6 +608,8 @@ pub enum DecodeMemoryApproval {
     Approved {
         max_peak_requested_bytes: u64,
         max_retained_requested_bytes: u64,
+        max_stack_scratch_bytes: u64,
+        max_process_peak_kib: u64,
     },
 }
 
@@ -609,6 +617,8 @@ pub fn decode_memory_verdict(
     approval: DecodeMemoryApproval,
     measured_peak_requested_bytes: u64,
     measured_retained_requested_bytes: u64,
+    measured_stack_scratch_bytes: u64,
+    measured_process_peak_kib: u64,
 ) -> ProofVerdict {
     match approval {
         DecodeMemoryApproval::Missing => ProofVerdict::Blocked(
@@ -617,13 +627,19 @@ pub fn decode_memory_verdict(
         DecodeMemoryApproval::Approved {
             max_peak_requested_bytes,
             max_retained_requested_bytes,
+            max_stack_scratch_bytes,
+            max_process_peak_kib,
         } => {
             if measured_peak_requested_bytes <= max_peak_requested_bytes
                 && measured_retained_requested_bytes <= max_retained_requested_bytes
+                && measured_stack_scratch_bytes <= max_stack_scratch_bytes
+                && measured_process_peak_kib <= max_process_peak_kib
             {
                 ProofVerdict::Pass
             } else {
-                ProofVerdict::Blocked("decoder allocation exceeded the approved numeric limit")
+                ProofVerdict::Blocked(
+                    "decoder allocation, stack scratch, or process peak exceeded the approved numeric limit",
+                )
             }
         }
     }

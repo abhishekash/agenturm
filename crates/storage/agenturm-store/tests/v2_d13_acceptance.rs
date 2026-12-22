@@ -961,3 +961,119 @@ fn v2_d13_approved_sparse_continuous_ceilings() {
         assert!(!runtime_verdict.is_pass());
     }
 }
+
+#[test]
+fn v2_d13_enforcement_controls() {
+    let exact_at_limit =
+        hard_pager_bound_verdict(PagerEnforcement::ExactInEngineAcquisitionCap, 8, 8, 0);
+    assert!(
+        exact_at_limit.is_pass(),
+        "exact cap must pass when observed acquisitions equal the maximum: {exact_at_limit:?}"
+    );
+    let exact_below_limit =
+        hard_pager_bound_verdict(PagerEnforcement::ExactInEngineAcquisitionCap, 8, 6, 0);
+    assert!(
+        exact_below_limit.is_pass(),
+        "exact cap must pass below the maximum with zero overshoot: {exact_below_limit:?}"
+    );
+    let exact_overshoot =
+        hard_pager_bound_verdict(PagerEnforcement::ExactInEngineAcquisitionCap, 8, 9, 1);
+    assert_eq!(
+        exact_overshoot,
+        ProofVerdict::Blocked("exact acquisition cap was exceeded")
+    );
+    let exact_observed_over_limit =
+        hard_pager_bound_verdict(PagerEnforcement::ExactInEngineAcquisitionCap, 8, 9, 0);
+    assert!(
+        !exact_observed_over_limit.is_pass(),
+        "exact cap must block observed acquisitions above the maximum"
+    );
+
+    let runtime_pass = runtime_sql_accounting_closes(
+        8,
+        4,
+        2,
+        32,
+        0,
+        PagerEnforcement::ExactInEngineAcquisitionCap,
+    );
+    assert!(
+        runtime_pass.is_pass(),
+        "exact runtime accounting must pass with nonzero statement work and zero overshoot: {runtime_pass:?}"
+    );
+    let runtime_zero_pager =
+        runtime_sql_accounting_closes(0, 0, 0, 0, 0, PagerEnforcement::ExactInEngineAcquisitionCap);
+    assert!(runtime_zero_pager.is_pass());
+    let runtime_overshoot = runtime_sql_accounting_closes(
+        8,
+        4,
+        2,
+        32,
+        1,
+        PagerEnforcement::ExactInEngineAcquisitionCap,
+    );
+    assert!(!runtime_overshoot.is_pass());
+    let runtime_missing_statements = runtime_sql_accounting_closes(
+        8,
+        4,
+        0,
+        32,
+        0,
+        PagerEnforcement::ExactInEngineAcquisitionCap,
+    );
+    assert!(!runtime_missing_statements.is_pass());
+    let runtime_missing_vm =
+        runtime_sql_accounting_closes(8, 4, 2, 0, 0, PagerEnforcement::ExactInEngineAcquisitionCap);
+    assert!(!runtime_missing_vm.is_pass());
+    let runtime_sampled =
+        runtime_sql_accounting_closes(8, 4, 2, 32, 0, PagerEnforcement::SampledSqliteProgress);
+    assert!(!runtime_sampled.is_pass());
+    println!(
+        "D13_ENFORCEMENT_CONTROLS exact_at_limit={exact_at_limit:?} exact_below_limit={exact_below_limit:?} exact_overshoot={exact_overshoot:?} runtime_pass={runtime_pass:?} runtime_zero_pager={runtime_zero_pager:?} runtime_overshoot={runtime_overshoot:?} runtime_missing_statements={runtime_missing_statements:?} runtime_missing_vm={runtime_missing_vm:?} runtime_sampled={runtime_sampled:?} observed_counts=nonexecuted_unit_controls"
+    );
+}
+
+#[test]
+fn v2_d13_database_state_fingerprint_controls() {
+    let connection = database();
+    let baseline = database_state(&connection);
+    connection
+        .execute(
+            "UPDATE agenturm_store_meta
+             SET value = 'fedcba9876543210fedcba9876543210'
+             WHERE key = 'read_incarnation'",
+            [],
+        )
+        .expect("mutate synthetic store metadata");
+    let after_meta = database_state(&connection);
+    assert_ne!(
+        after_meta, baseline,
+        "database_state must fingerprint agenturm_store_meta"
+    );
+    connection
+        .execute(
+            "UPDATE agenturm_retention_state SET cutoff_unix_ns = 1 WHERE singleton = 1",
+            [],
+        )
+        .expect("mutate synthetic retention state");
+    let after_retention = database_state(&connection);
+    assert_ne!(
+        after_retention, after_meta,
+        "database_state must fingerprint agenturm_retention_state"
+    );
+    connection
+        .execute_batch(
+            "CREATE INDEX synthetic_d13_state_probe
+             ON agenturm_observations(history_sequence)",
+        )
+        .expect("mutate synthetic SQLite schema");
+    let after_schema = database_state(&connection);
+    assert_ne!(
+        after_schema, after_retention,
+        "database_state must fingerprint SQLite schema and index state"
+    );
+    println!(
+        "D13_DATABASE_STATE_CONTROLS store_meta=covered retention_state=covered sqlite_schema=covered rows={}",
+        after_schema.len()
+    );
+}
