@@ -17,6 +17,9 @@
 #[cfg(test)]
 #[path = "archive_lab/metadata.rs"]
 pub(crate) mod archive_lab;
+#[cfg(test)]
+#[path = "archive_lab/ranges.rs"]
+mod archive_lab_ranges;
 mod automatic_retention;
 mod backup;
 pub mod cleanup_preview;
