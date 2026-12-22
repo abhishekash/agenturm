@@ -37,10 +37,6 @@ use crate::evidence_codec::{
 use crate::evidence_envelope::EvidenceEnvelopeV4;
 use crate::v2_receipts;
 
-#[cfg(test)]
-#[path = "../tiered_history.rs"]
-mod tiered_history;
-
 pub(crate) const MAX_AUTHORIZED_OWNERS: usize = 256;
 pub(crate) const MAX_EVENT_ID_BYTES: usize = 256;
 pub(crate) const MAX_IDENTITY_BYTES: usize = 512;
@@ -3421,7 +3417,7 @@ mod tests {
     use super::*;
     use crate::content_grant::ContentKind;
 
-    use super::tiered_history::{
+    use crate::tiered_history::{
         Coverage as V5Coverage, ReadBudgets as V5ReadBudgets, ResolvedCompactSnapshot,
         TieredHistoryQuery, TieredHistoryResult, query_v5_in,
     };
@@ -4405,7 +4401,7 @@ mod tests {
         connection: &Connection,
         query: &TieredHistoryQuery<'_>,
         watermark: u64,
-    ) -> Result<TieredHistoryResult, super::tiered_history::TieredHistoryError> {
+    ) -> Result<TieredHistoryResult, crate::tiered_history::TieredHistoryError> {
         let transaction = connection
             .unchecked_transaction()
             .expect("begin V5 control read");

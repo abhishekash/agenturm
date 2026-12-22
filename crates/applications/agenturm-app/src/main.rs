@@ -1,12 +1,13 @@
 use agenturm_app::{
     AgenturmApp, Command, discover, execute_attention, execute_backup, execute_backup_workspace,
-    execute_cockpit_with_extensions, execute_collect, execute_content_stdout, execute_doctor,
-    execute_eval_detail_stdout, execute_evals, execute_ingest, execute_inspect_ui,
-    execute_investigation, execute_payload_stdout, execute_prune, execute_query,
-    execute_restore_workspace, execute_retention, execute_selected_review, execute_service,
-    execute_span_jsonl_import, execute_storage, execute_summary, execute_task_stdout,
-    execute_trace_import, execute_trace_receiver, execute_trace_run, execute_watch,
-    parse_os_command, render, with_private_stdout,
+    execute_backup_workspace_v4, execute_cockpit_with_extensions, execute_collect,
+    execute_content_stdout, execute_doctor, execute_eval_detail_stdout, execute_evals,
+    execute_ingest, execute_inspect_ui, execute_investigation, execute_payload_stdout,
+    execute_prune, execute_query, execute_restore_workspace, execute_restore_workspace_v4,
+    execute_retention, execute_selected_review, execute_service, execute_span_jsonl_import,
+    execute_storage, execute_summary, execute_task_stdout, execute_trace_import,
+    execute_trace_receiver, execute_trace_run, execute_watch, parse_os_command, render,
+    with_private_stdout,
 };
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -206,15 +207,33 @@ fn main() -> ExitCode {
             }
             println!("Saved backup to {}", output.display());
         }
-        Command::BackupWorkspace { db, output } => {
-            if let Err(message) = execute_backup_workspace(&db, &output) {
+        Command::BackupWorkspace {
+            db,
+            output,
+            compact_v4,
+        } => {
+            let result = if compact_v4 {
+                execute_backup_workspace_v4(&db, &output)
+            } else {
+                execute_backup_workspace(&db, &output)
+            };
+            if let Err(message) = result {
                 eprintln!("workspace backup failed: {message}");
                 return ExitCode::FAILURE;
             }
             println!("Saved workspace backup to {}", output.display());
         }
-        Command::RestoreWorkspace { bundle, output } => {
-            if let Err(message) = execute_restore_workspace(&bundle, &output) {
+        Command::RestoreWorkspace {
+            bundle,
+            output,
+            compact_v4,
+        } => {
+            let result = if compact_v4 {
+                execute_restore_workspace_v4(&bundle, &output)
+            } else {
+                execute_restore_workspace(&bundle, &output)
+            };
+            if let Err(message) = result {
                 eprintln!("workspace restore failed: {message}");
                 return ExitCode::FAILURE;
             }

@@ -64,6 +64,7 @@ pub mod storage_profile;
 pub mod storage_status;
 mod telemetry_log_text;
 mod telemetry_payload;
+mod tiered_history;
 pub mod usage_history;
 mod usage_rollup;
 pub(crate) mod v2_admission;

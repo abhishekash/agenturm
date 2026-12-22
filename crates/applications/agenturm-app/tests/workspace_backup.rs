@@ -1,10 +1,13 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use agenturm_kernel::{ExtensionId, ObservationQuery};
+use agenturm_store::v2_receipts::AdmissionOutcome;
 use agenturm_store::{
-    CommitOutcome, ObservationBatch, ObservationIdentity, ObservationKind, Store, StoreError,
+    CommitOutcome, CompactContentGrant, CompactStore, ContentGrantScope, ContentKind,
+    EvidenceOwner, ObservationBatch, ObservationIdentity, ObservationKind, Store, StoreError,
     StoredObservation, StoredScope, WorkspaceAnchor, WorkspaceLedger,
 };
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -477,6 +480,275 @@ fn cli_backup_and_restore_failures_leave_live_store_and_files_intact() {
         2,
     );
     collector.check_history_integrity().unwrap();
+    assert_no_staging_directories(&scratch.0);
+}
+
+fn create_compact_cli_store(db: &Path) -> (CompactStore, ContentGrantScope, CompactContentGrant) {
+    let mut store = CompactStore::create_fresh_v4(db).unwrap();
+    let scope = ContentGrantScope::new(
+        ExtensionId::parse("fixture.cli").unwrap(),
+        ContentKind::CodexUserText,
+        [0x66; 32],
+    );
+    let grant = store.grant_evidence_content(&scope).unwrap();
+    let batch = ObservationBatch::new_deterministic(
+        "fixture.cli",
+        None,
+        "cursor-cli-1",
+        vec![StoredObservation {
+            event_id: "event-cli-1".into(),
+            revision: 0,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some("session-cli".into()),
+                worker_id: Some("worker-cli".into()),
+                turn_id: Some("turn-cli-1".into()),
+                operation_id: None,
+            },
+            observed_at_unix_ns: 42,
+            kind: ObservationKind::Message {
+                role: "user".into(),
+            },
+        }],
+    )
+    .unwrap();
+    assert!(matches!(
+        store.admit_batch(&batch).unwrap(),
+        AdmissionOutcome::Committed { inserted: 1, .. }
+    ));
+    (store, scope, grant)
+}
+
+fn evidence_owner_for_grant(
+    scope: &ContentGrantScope,
+    grant: &CompactContentGrant,
+) -> EvidenceOwner {
+    let access_domain = grant
+        .binding_fingerprint()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    EvidenceOwner::new(
+        scope.source_id().as_str(),
+        Some("session-cli".into()),
+        access_domain,
+    )
+    .unwrap()
+}
+
+#[test]
+fn cli_compact_v4_workspace_bundle_round_trip_preserves_history_and_revokes_grants() {
+    let scratch = Scratch::new();
+    let db = scratch.0.join("compact.sqlite");
+    let (compact, scope, grant) = create_compact_cli_store(&db);
+    let before = compact
+        .query_observations(&ObservationQuery::latest(10))
+        .unwrap();
+    drop(compact);
+
+    let bundle = scratch.0.join("compact-bundle");
+    checked(run([
+        "backup",
+        "--compact-v4",
+        "--db",
+        path(&db),
+        "--bundle",
+        path(&bundle),
+    ]));
+
+    let legacy_bundle = scratch.0.join("legacy-backup-refused");
+    let legacy_backup = run([
+        "backup",
+        "--db",
+        path(&db),
+        "--bundle",
+        path(&legacy_bundle),
+    ]);
+    assert!(
+        !legacy_backup.status.success(),
+        "legacy backup must reject a compact-v4 history without opt-in"
+    );
+    assert!(!legacy_bundle.exists());
+
+    let legacy_refusal_bundle = scratch.0.join("legacy-refusal-bundle");
+    copy_bundle(&bundle, &legacy_refusal_bundle);
+    let legacy_restored = scratch.0.join("legacy-restore-refused");
+    let legacy_restore = run([
+        "restore",
+        "--bundle",
+        path(&legacy_refusal_bundle),
+        "--output",
+        path(&legacy_restored),
+    ]);
+    assert!(
+        !legacy_restore.status.success(),
+        "legacy restore must reject a compact-v4 bundle without opt-in"
+    );
+    assert!(!legacy_restored.exists());
+
+    let standalone = scratch.0.join("compact-standalone-refused.sqlite");
+    let rejected = run([
+        "backup",
+        "--compact-v4",
+        "--db",
+        path(&db),
+        "--output",
+        path(&standalone),
+    ]);
+    assert_eq!(
+        rejected.status.code(),
+        Some(2),
+        "compact-v4 must reject the standalone database backup form"
+    );
+    assert!(!standalone.exists());
+
+    let restored = scratch.0.join("compact-restored");
+    let output = checked(run([
+        "restore",
+        "--compact-v4",
+        "--bundle",
+        path(&bundle),
+        "--output",
+        path(&restored),
+    ]));
+    let restored_db = restored.join("history.sqlite");
+    assert!(output.contains(path(&restored_db)));
+
+    let restored_store = CompactStore::open_existing(&restored_db).unwrap();
+    restored_store.check_integrity().unwrap();
+    let after = restored_store
+        .query_observations(&ObservationQuery::latest(10))
+        .unwrap();
+    assert_eq!(after.observations, before.observations);
+    assert_ne!(after.snapshot_id, before.snapshot_id);
+    let owner = evidence_owner_for_grant(&scope, &grant);
+    let sessions = BTreeSet::from(["session-cli".to_owned()]);
+    assert!(matches!(
+        restored_store.read_evidence_blocks(&scope, &grant, &owner, &sessions, 8, None),
+        Err(StoreError::StaleContentGrant)
+    ));
+    assert_no_staging_directories(&scratch.0);
+}
+
+#[test]
+fn cli_compact_v4_opt_in_rejects_legacy_history_and_bundle() {
+    let scratch = Scratch::new();
+    let db = scratch.0.join("legacy.sqlite");
+    let mut store = Store::open_collector(&db).unwrap();
+    commit_observation(
+        &mut store,
+        "harness.pi",
+        None,
+        "cursor-legacy-1",
+        "event-legacy-1",
+        "session-legacy",
+        1,
+    );
+    drop(store);
+
+    let legacy_bundle = scratch.0.join("legacy-bundle");
+    checked(run([
+        "backup",
+        "--db",
+        path(&db),
+        "--bundle",
+        path(&legacy_bundle),
+    ]));
+
+    let compact_backup = scratch.0.join("compact-backup-refused");
+    let backup = run([
+        "backup",
+        "--compact-v4",
+        "--db",
+        path(&db),
+        "--bundle",
+        path(&compact_backup),
+    ]);
+    assert!(!backup.status.success());
+    assert!(!compact_backup.exists());
+
+    let compact_restore = scratch.0.join("compact-restore-refused");
+    let restore = run([
+        "restore",
+        "--compact-v4",
+        "--bundle",
+        path(&legacy_bundle),
+        "--output",
+        path(&compact_restore),
+    ]);
+    assert!(!restore.status.success());
+    assert!(!compact_restore.exists());
+    assert_no_staging_directories(&scratch.0);
+}
+
+#[test]
+fn cli_compact_v4_restore_rejects_corrupt_or_missing_archive_evidence() {
+    let scratch = Scratch::new();
+    let db = scratch.0.join("compact.sqlite");
+    let (compact, _, _) = create_compact_cli_store(&db);
+    drop(compact);
+    let bundle = scratch.0.join("compact-bundle");
+    checked(run([
+        "backup",
+        "--compact-v4",
+        "--db",
+        path(&db),
+        "--bundle",
+        path(&bundle),
+    ]));
+
+    let missing_bundle = scratch.0.join("missing-history-bundle");
+    copy_bundle(&bundle, &missing_bundle);
+    fs::remove_file(missing_bundle.join("history.sqlite")).unwrap();
+    let missing_restore = scratch.0.join("missing-restore");
+    let missing = run([
+        "restore",
+        "--compact-v4",
+        "--bundle",
+        path(&missing_bundle),
+        "--output",
+        path(&missing_restore),
+    ]);
+    assert!(!missing.status.success());
+    assert!(!missing_restore.exists());
+
+    let corrupt_bundle = scratch.0.join("corrupt-history-bundle");
+    copy_bundle(&bundle, &corrupt_bundle);
+    fs::write(
+        corrupt_bundle.join("history.sqlite"),
+        b"not a sqlite database",
+    )
+    .unwrap();
+    let corrupt_restore = scratch.0.join("corrupt-restore");
+    let corrupt = run([
+        "restore",
+        "--compact-v4",
+        "--bundle",
+        path(&corrupt_bundle),
+        "--output",
+        path(&corrupt_restore),
+    ]);
+    assert!(!corrupt.status.success());
+    assert!(!corrupt_restore.exists());
+
+    let corrupt_manifest_bundle = scratch.0.join("corrupt-manifest-bundle");
+    copy_bundle(&bundle, &corrupt_manifest_bundle);
+    fs::write(
+        corrupt_manifest_bundle.join("agenturm-workspace-backup"),
+        b"bad",
+    )
+    .unwrap();
+    let manifest_restore = scratch.0.join("manifest-restore");
+    let manifest = run([
+        "restore",
+        "--compact-v4",
+        "--bundle",
+        path(&corrupt_manifest_bundle),
+        "--output",
+        path(&manifest_restore),
+    ]);
+    assert!(!manifest.status.success());
+    assert!(!manifest_restore.exists());
     assert_no_staging_directories(&scratch.0);
 }
 

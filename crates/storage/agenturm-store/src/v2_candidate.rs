@@ -1632,6 +1632,152 @@ impl CompactStore {
         v2_history::query_worker_observations(&self.connection, query, worker_id)
     }
 
+    /// Reads the newest bounded page through the grant-scoped tiered reader.
+    /// The caller presents the exact content scope, current grant, and
+    /// authorized sessions; archived rows are never disclosed without them.
+    pub fn observation_page_with_grant(
+        &self,
+        limit: usize,
+        scope: &ContentGrantScope,
+        grant: &crate::CompactContentGrant,
+        authorized_sessions: &std::collections::BTreeSet<String>,
+    ) -> Result<ObservationPage> {
+        self.query_observations_with_grant(
+            &ObservationQuery::latest(limit),
+            scope,
+            grant,
+            authorized_sessions,
+        )
+    }
+
+    /// Reads hot and archived rows for one grant's exact source and
+    /// authorized sessions through the bounded tiered reader. Bare
+    /// `query_observations` remains hot-only and never exposes archived rows.
+    pub fn query_observations_with_grant(
+        &self,
+        query: &ObservationQuery,
+        scope: &ContentGrantScope,
+        grant: &crate::CompactContentGrant,
+        authorized_sessions: &std::collections::BTreeSet<String>,
+    ) -> Result<ObservationPage> {
+        self.require_capability(CompactCapability::ExactEvidenceLocators)?;
+        v2_history::query_observations_with_grant(
+            &self.connection,
+            query,
+            scope,
+            grant,
+            authorized_sessions,
+            self.format_contract_version >= FORMAT_V5,
+        )
+    }
+
+    /// Grant-scoped equivalent of `query_observations_from_sources`.
+    pub fn query_observations_from_sources_with_grant(
+        &self,
+        query: &ObservationQuery,
+        allowed_sources: &std::collections::BTreeSet<ExtensionId>,
+        scope: &ContentGrantScope,
+        grant: &crate::CompactContentGrant,
+        authorized_sessions: &std::collections::BTreeSet<String>,
+    ) -> Result<ObservationPage> {
+        self.require_capability(CompactCapability::ExactEvidenceLocators)?;
+        v2_history::query_observations_from_sources_with_grant(
+            &self.connection,
+            query,
+            allowed_sources,
+            scope,
+            grant,
+            authorized_sessions,
+            self.format_contract_version >= FORMAT_V5,
+        )
+    }
+
+    /// Grant-scoped equivalent of `query_host_history`.
+    pub fn query_host_history_with_grant(
+        &self,
+        query: &ObservationQuery,
+        allowed_sources: Option<&std::collections::BTreeSet<ExtensionId>>,
+        scope: &ContentGrantScope,
+        grant: &crate::CompactContentGrant,
+        authorized_sessions: &std::collections::BTreeSet<String>,
+    ) -> Result<ObservationPage> {
+        self.require_capability(CompactCapability::ExactEvidenceLocators)?;
+        v2_history::query_host_history_with_grant(
+            &self.connection,
+            query,
+            allowed_sources,
+            scope,
+            grant,
+            authorized_sessions,
+            self.format_contract_version >= FORMAT_V5,
+        )
+    }
+
+    /// Grant-scoped equivalent of `query_turn_observations`.
+    pub fn query_turn_observations_with_grant(
+        &self,
+        query: &ObservationQuery,
+        turn_id: &str,
+        scope: &ContentGrantScope,
+        grant: &crate::CompactContentGrant,
+        authorized_sessions: &std::collections::BTreeSet<String>,
+    ) -> Result<ObservationPage> {
+        self.require_capability(CompactCapability::ExactEvidenceLocators)?;
+        v2_history::query_turn_observations_with_grant(
+            &self.connection,
+            query,
+            turn_id,
+            scope,
+            grant,
+            authorized_sessions,
+            self.format_contract_version >= FORMAT_V5,
+        )
+    }
+
+    /// Grant-scoped equivalent of `query_worker_turn_observations`.
+    pub fn query_worker_turn_observations_with_grant(
+        &self,
+        query: &ObservationQuery,
+        turn_id: &str,
+        worker_id: Option<&str>,
+        scope: &ContentGrantScope,
+        grant: &crate::CompactContentGrant,
+        authorized_sessions: &std::collections::BTreeSet<String>,
+    ) -> Result<ObservationPage> {
+        self.require_capability(CompactCapability::ExactEvidenceLocators)?;
+        v2_history::query_worker_turn_observations_with_grant(
+            &self.connection,
+            query,
+            turn_id,
+            worker_id,
+            scope,
+            grant,
+            authorized_sessions,
+            self.format_contract_version >= FORMAT_V5,
+        )
+    }
+
+    /// Grant-scoped equivalent of `query_worker_observations`.
+    pub fn query_worker_observations_with_grant(
+        &self,
+        query: &ObservationQuery,
+        worker_id: Option<&str>,
+        scope: &ContentGrantScope,
+        grant: &crate::CompactContentGrant,
+        authorized_sessions: &std::collections::BTreeSet<String>,
+    ) -> Result<ObservationPage> {
+        self.require_capability(CompactCapability::ExactEvidenceLocators)?;
+        v2_history::query_worker_observations_with_grant(
+            &self.connection,
+            query,
+            worker_id,
+            scope,
+            grant,
+            authorized_sessions,
+            self.format_contract_version >= FORMAT_V5,
+        )
+    }
+
     /// Reads the C08 compact current or snapshot-pinned session roster.
     pub fn query_sessions(&self, query: &SessionQuery) -> Result<SessionPage> {
         v2_roster::query_sessions(&self.connection, query)

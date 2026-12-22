@@ -18,9 +18,12 @@ mod history_compactor;
 mod v2_kind;
 
 use agenturm_kernel::ExtensionId;
+use agenturm_kernel::{ObservationPage, ObservationQuery};
+use agenturm_store::v2_receipts::AdmissionOutcome;
 use agenturm_store::{
     CompactContentGrant, CompactStore, ContentGrantScope, ContentKind, EvidenceOwner,
-    ObservationBatch, ObservationIdentity, ObservationKind, Store, StoredObservation, StoredScope,
+    ObservationBatch, ObservationIdentity, ObservationKind, Store, StoreError, StoredObservation,
+    StoredScope,
 };
 use history_compactor::{
     ArchiveGrantTarget, FaultPoint, HistoryCompactionGrant, compact_one_batch_with_hook,
@@ -143,14 +146,31 @@ fn admitted_batch(
 /// primitive. `compact=false` leaves its single cold row available for the
 /// interrupted-phase child test.
 fn create_fixture(tag: &str, cold_records: usize, hot_records: usize, compact: bool) -> V4Fixture {
+    create_fixture_version(tag, cold_records, hot_records, compact, false)
+}
+
+fn create_fixture_v5(tag: &str, cold_records: usize, hot_records: usize) -> V4Fixture {
+    create_fixture_version(tag, cold_records, hot_records, true, true)
+}
+
+fn create_fixture_version(
+    tag: &str,
+    cold_records: usize,
+    hot_records: usize,
+    compact: bool,
+    v5: bool,
+) -> V4Fixture {
     assert!(
         cold_records + hot_records <= 8,
         "synthetic D07 fixture is deliberately bounded"
     );
     let scratch = Scratch::new(tag);
     let database = scratch.db();
-    let mut store =
-        CompactStore::create_fresh_v4(&database).expect("create real compact-v4 schema");
+    let mut store = if v5 {
+        CompactStore::create_fresh_v5(&database).expect("create real compact-v5 schema")
+    } else {
+        CompactStore::create_fresh_v4(&database).expect("create real compact-v4 schema")
+    };
 
     let content_scope = scope();
     let active_grant = store
@@ -949,6 +969,477 @@ fn assert_child_terminated(phase: &str, status: &std::process::ExitStatus) {
     assert!(
         !status.success(),
         "D07 paused child must be terminated at {phase}, got {status}"
+    );
+}
+
+fn observation_summary(page: &ObservationPage) -> Vec<(&str, u32, u64)> {
+    page.observations
+        .iter()
+        .map(|row| (row.event_id.as_str(), row.revision, row.observed_at_unix_ns))
+        .collect()
+}
+
+fn authorized_sessions() -> BTreeSet<String> {
+    BTreeSet::from([SESSION.to_owned()])
+}
+
+#[test]
+fn v2_d07_grant_scoped_archived_read_parity_and_pagination() {
+    let fixture = create_fixture("grant-read-parity", 2, 1, true);
+    let store = CompactStore::open_existing(&fixture.database).expect("reopen compact-v4 fixture");
+    let sessions = authorized_sessions();
+    let query = ObservationQuery::latest(10);
+
+    let bare = store
+        .query_observations(&query)
+        .expect("bare compact history stays hot-only");
+    assert_eq!(
+        observation_summary(&bare),
+        [("event-d07-2", 0, 1_000)],
+        "bare history must not expose archived rows"
+    );
+
+    let granted = store
+        .query_observations_with_grant(&query, &fixture.scope, &fixture.active_grant, &sessions)
+        .expect("grant-scoped compact history routes archived and hot rows");
+    assert_eq!(
+        observation_summary(&granted),
+        [
+            ("event-d07-0", 0, 10),
+            ("event-d07-1", 0, 10),
+            ("event-d07-2", 0, 1_000),
+        ],
+        "archived and hot rows must retain oldest-to-newest durable order"
+    );
+    assert!(!granted.has_more);
+
+    let newest = store
+        .query_observations_with_grant(
+            &ObservationQuery::latest(2),
+            &fixture.scope,
+            &fixture.active_grant,
+            &sessions,
+        )
+        .expect("query granted newest page");
+    assert_eq!(
+        observation_summary(&newest),
+        [("event-d07-1", 0, 10), ("event-d07-2", 0, 1_000)]
+    );
+    assert!(newest.has_more);
+    assert!(newest.older_position().is_some());
+    let mut older_query = ObservationQuery::latest(2);
+    older_query.harness_id = Some(SOURCE.to_owned());
+    older_query.session_id = Some(SESSION.to_owned());
+    older_query.snapshot_id = Some(newest.snapshot_id);
+    older_query.before = newest.older_position();
+    let older = store
+        .query_observations_with_grant(
+            &older_query,
+            &fixture.scope,
+            &fixture.active_grant,
+            &sessions,
+        )
+        .expect("continue grant-scoped page into archived history");
+    assert_eq!(observation_summary(&older), [("event-d07-0", 0, 10)]);
+    assert!(!older.has_more);
+}
+
+#[test]
+fn v2_d07_grant_scoped_filtered_history_routes_archived_rows() {
+    let fixture = create_fixture("grant-filtered-routes", 2, 1, true);
+    let store = CompactStore::open_existing(&fixture.database).expect("reopen compact-v4 fixture");
+    let sessions = authorized_sessions();
+    let allowed = BTreeSet::from([ExtensionId::parse(SOURCE).expect("valid source")]);
+    let empty_allowed = BTreeSet::new();
+    let mut scoped_query = ObservationQuery::latest(10);
+    scoped_query.harness_id = Some(SOURCE.to_owned());
+    scoped_query.session_id = Some(SESSION.to_owned());
+
+    let granted_sources = store
+        .query_observations_from_sources_with_grant(
+            &scoped_query,
+            &allowed,
+            &fixture.scope,
+            &fixture.active_grant,
+            &sessions,
+        )
+        .expect("grant-scoped source-filtered history");
+    assert_eq!(
+        observation_summary(&granted_sources),
+        [
+            ("event-d07-0", 0, 10),
+            ("event-d07-1", 0, 10),
+            ("event-d07-2", 0, 1_000),
+        ]
+    );
+    let bare_sources = store
+        .query_observations_from_sources(&scoped_query, &allowed)
+        .expect("bare source-filtered history remains hot-only");
+    assert_eq!(
+        observation_summary(&bare_sources),
+        [("event-d07-2", 0, 1_000)]
+    );
+    let denied_sources = store
+        .query_observations_from_sources_with_grant(
+            &scoped_query,
+            &empty_allowed,
+            &fixture.scope,
+            &fixture.active_grant,
+            &sessions,
+        )
+        .expect("empty allowed-source set returns no rows");
+    assert!(denied_sources.observations.is_empty());
+
+    let turn = store
+        .query_turn_observations_with_grant(
+            &scoped_query,
+            "turn-event-d07-0",
+            &fixture.scope,
+            &fixture.active_grant,
+            &sessions,
+        )
+        .expect("grant-scoped turn history routes archived rows");
+    assert_eq!(observation_summary(&turn), [("event-d07-0", 0, 10)]);
+    assert!(
+        store
+            .query_turn_observations(&scoped_query, "turn-event-d07-0")
+            .expect("bare turn history remains hot-only")
+            .observations
+            .is_empty()
+    );
+
+    let worker_turn = store
+        .query_worker_turn_observations_with_grant(
+            &scoped_query,
+            "turn-event-d07-0",
+            Some("worker-d07"),
+            &fixture.scope,
+            &fixture.active_grant,
+            &sessions,
+        )
+        .expect("grant-scoped worker-turn history routes archived rows");
+    assert_eq!(observation_summary(&worker_turn), [("event-d07-0", 0, 10)]);
+    assert!(
+        store
+            .query_worker_turn_observations_with_grant(
+                &scoped_query,
+                "turn-event-d07-0",
+                Some("worker-other"),
+                &fixture.scope,
+                &fixture.active_grant,
+                &sessions,
+            )
+            .expect("wrong worker filter returns no rows")
+            .observations
+            .is_empty()
+    );
+    assert!(
+        store
+            .query_worker_turn_observations(&scoped_query, "turn-event-d07-0", Some("worker-d07"))
+            .expect("bare worker-turn history remains hot-only")
+            .observations
+            .is_empty()
+    );
+
+    let worker = store
+        .query_worker_observations_with_grant(
+            &scoped_query,
+            Some("worker-d07"),
+            &fixture.scope,
+            &fixture.active_grant,
+            &sessions,
+        )
+        .expect("grant-scoped worker history routes archived rows");
+    assert_eq!(
+        observation_summary(&worker),
+        [
+            ("event-d07-0", 0, 10),
+            ("event-d07-1", 0, 10),
+            ("event-d07-2", 0, 1_000),
+        ]
+    );
+    let bare_worker = store
+        .query_worker_observations(&scoped_query, Some("worker-d07"))
+        .expect("bare worker history remains hot-only");
+    assert_eq!(
+        observation_summary(&bare_worker),
+        [("event-d07-2", 0, 1_000)]
+    );
+    assert!(
+        store
+            .query_worker_observations_with_grant(
+                &scoped_query,
+                None,
+                &fixture.scope,
+                &fixture.active_grant,
+                &sessions,
+            )
+            .expect("workerless filter returns no rows")
+            .observations
+            .is_empty()
+    );
+
+    assert!(matches!(
+        store.query_host_history_with_grant(
+            &scoped_query,
+            None,
+            &fixture.scope,
+            &fixture.active_grant,
+            &sessions,
+        ),
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(
+        store
+            .query_host_history_with_grant(
+                &ObservationQuery::latest(5),
+                None,
+                &fixture.scope,
+                &fixture.active_grant,
+                &sessions,
+            )
+            .expect("grant-scoped host history preserves host-only filter")
+            .observations
+            .is_empty()
+    );
+}
+
+#[test]
+fn v2_d07_grant_scoped_v5_archived_read_parity() {
+    let fixture = create_fixture_v5("grant-read-v5", 2, 1);
+    let store = CompactStore::open_existing(&fixture.database).expect("reopen compact-v5 fixture");
+    let sessions = authorized_sessions();
+    let query = ObservationQuery::latest(10);
+    let bare = store
+        .query_observations(&query)
+        .expect("bare compact-v5 history remains hot-only");
+    assert_eq!(observation_summary(&bare), [("event-d07-2", 0, 1_000)]);
+    let granted = store
+        .query_observations_with_grant(&query, &fixture.scope, &fixture.active_grant, &sessions)
+        .expect("grant-scoped compact-v5 history routes archived rows");
+    assert_eq!(
+        observation_summary(&granted),
+        [
+            ("event-d07-0", 0, 10),
+            ("event-d07-1", 0, 10),
+            ("event-d07-2", 0, 1_000),
+        ]
+    );
+}
+
+#[test]
+fn v2_d07_grant_scoped_archived_read_fails_closed_on_denied_scope() {
+    let fixture = create_fixture("grant-denied-scope", 1, 1, true);
+    let mut store =
+        CompactStore::open_existing(&fixture.database).expect("reopen compact-v4 fixture");
+    let query = ObservationQuery::latest(10);
+
+    assert!(
+        store
+            .query_observations_with_grant(
+                &query,
+                &fixture.scope,
+                &fixture.active_grant,
+                &BTreeSet::new(),
+            )
+            .expect("no authorized session returns no rows")
+            .observations
+            .is_empty()
+    );
+    assert!(
+        store
+            .query_observations_with_grant(
+                &query,
+                &fixture.scope,
+                &fixture.active_grant,
+                &BTreeSet::from(["other-session".to_owned()]),
+            )
+            .expect("wrong authorized session returns no rows")
+            .observations
+            .is_empty()
+    );
+
+    for (label, scope) in [
+        (
+            "wrong source",
+            ContentGrantScope::new(
+                ExtensionId::parse("other.d07").expect("valid other source"),
+                ContentKind::CodexUserText,
+                FINGERPRINT,
+            ),
+        ),
+        (
+            "wrong fingerprint",
+            ContentGrantScope::new(
+                ExtensionId::parse(SOURCE).expect("valid source"),
+                ContentKind::CodexUserText,
+                [0x58; 32],
+            ),
+        ),
+        (
+            "wrong kind",
+            ContentGrantScope::new(
+                ExtensionId::parse(SOURCE).expect("valid source"),
+                ContentKind::PiUserText,
+                FINGERPRINT,
+            ),
+        ),
+    ] {
+        assert!(
+            matches!(
+                store.query_observations_with_grant(
+                    &query,
+                    &scope,
+                    &fixture.active_grant,
+                    &authorized_sessions(),
+                ),
+                Err(StoreError::StaleContentGrant)
+            ),
+            "mismatched grant scope must fail closed for {label}"
+        );
+    }
+    assert!(
+        store
+            .revoke_evidence_content(&fixture.scope)
+            .expect("revoke synthetic grant")
+    );
+    assert!(matches!(
+        store.query_observations_with_grant(
+            &query,
+            &fixture.scope,
+            &fixture.active_grant,
+            &authorized_sessions(),
+        ),
+        Err(StoreError::StaleContentGrant)
+    ));
+}
+
+#[test]
+fn v2_d07_grant_scoped_archived_read_rejects_corrupt_or_missing_evidence() {
+    for corruption in Corruption::all() {
+        let fixture = create_fixture(
+            &format!("grant-evidence-corruption-{corruption:?}"),
+            1,
+            0,
+            true,
+        );
+        corrupt_archive(&fixture.database, corruption);
+        let store =
+            CompactStore::open_existing(&fixture.database).expect("reopen corruptible fixture");
+        let result = store.query_observations_with_grant(
+            &ObservationQuery::latest(10),
+            &fixture.scope,
+            &fixture.active_grant,
+            &authorized_sessions(),
+        );
+        assert!(
+            matches!(result, Err(StoreError::CompactStore(_))),
+            "corrupt or missing archived evidence must fail closed for {corruption:?}, got {result:?}"
+        );
+    }
+}
+
+#[test]
+fn v2_d07_grant_scoped_read_preserves_replay_conflict_and_correction_semantics() {
+    let fixture = create_fixture("grant-replay-correction", 1, 1, true);
+    let mut store =
+        CompactStore::open_existing(&fixture.database).expect("reopen compact-v4 fixture");
+    let query = ObservationQuery::latest(10);
+
+    let replay = admitted_batch("event-d07-0", Some("cursor-d07-1"), "cursor-d07-replay", 10);
+    assert!(matches!(
+        store.admit_batch(&replay).expect("replay archived event"),
+        AdmissionOutcome::Committed { inserted: 0, .. }
+    ));
+    let after_replay = store
+        .query_observations_with_grant(
+            &query,
+            &fixture.scope,
+            &fixture.active_grant,
+            &authorized_sessions(),
+        )
+        .expect("replayed archived event remains visible once");
+    assert_eq!(
+        observation_summary(&after_replay),
+        [("event-d07-0", 0, 10), ("event-d07-1", 0, 1_000)]
+    );
+
+    let conflict = ObservationBatch::new_deterministic(
+        SOURCE,
+        Some("cursor-d07-replay".to_owned()),
+        "cursor-d07-conflict",
+        vec![StoredObservation {
+            event_id: "event-d07-0".to_owned(),
+            revision: 0,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some(SESSION.to_owned()),
+                worker_id: Some("worker-d07".to_owned()),
+                turn_id: Some("turn-event-d07-0".to_owned()),
+                operation_id: None,
+            },
+            observed_at_unix_ns: 10,
+            kind: ObservationKind::Message {
+                role: "assistant".to_owned(),
+            },
+        }],
+    )
+    .expect("build conflicting archived event batch");
+    match store.admit_batch(&conflict) {
+        Err(StoreError::EventConflict { event_id }) => assert_eq!(event_id, "event-d07-0"),
+        other => panic!("archived replay conflict must remain fail-closed, got {other:?}"),
+    }
+
+    let correction = ObservationBatch::new_deterministic(
+        SOURCE,
+        Some("cursor-d07-replay".to_owned()),
+        "cursor-d07-correction",
+        vec![StoredObservation {
+            event_id: "event-d07-0".to_owned(),
+            revision: 1,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some(SESSION.to_owned()),
+                worker_id: Some("worker-d07".to_owned()),
+                turn_id: Some("turn-event-d07-0".to_owned()),
+                operation_id: None,
+            },
+            observed_at_unix_ns: 15,
+            kind: ObservationKind::Message {
+                role: "assistant".to_owned(),
+            },
+        }],
+    )
+    .expect("build correction for archived event");
+    assert!(matches!(
+        store
+            .admit_batch(&correction)
+            .expect("admit correction for archived event"),
+        AdmissionOutcome::Committed { inserted: 1, .. }
+    ));
+
+    let with_revisions = store
+        .query_observations_with_grant(
+            &query,
+            &fixture.scope,
+            &fixture.active_grant,
+            &authorized_sessions(),
+        )
+        .expect("grant-scoped read exposes archived and corrected revisions");
+    assert_eq!(
+        observation_summary(&with_revisions),
+        [
+            ("event-d07-0", 0, 10),
+            ("event-d07-0", 1, 15),
+            ("event-d07-1", 0, 1_000),
+        ]
+    );
+    let bare = store
+        .query_observations(&query)
+        .expect("bare read remains hot-only after correction");
+    assert_eq!(
+        observation_summary(&bare),
+        [("event-d07-0", 1, 15), ("event-d07-1", 0, 1_000)]
     );
 }
 

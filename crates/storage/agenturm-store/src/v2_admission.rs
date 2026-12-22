@@ -2250,16 +2250,16 @@ fn prior_event_digest(
             return Ok(compact);
         }
         if use_locator_ledger {
-            let locator_session_id: Option<Option<String>> = connection
+            let locator_scope: Option<(Option<String>, Option<String>, Option<String>)> = connection
                 .query_row(
-                    "SELECT session_id FROM agenturm_v4_observation_locators
+                    "SELECT session_id, worker_id, turn_id FROM agenturm_v4_observation_locators
                      WHERE source_key = ?1 AND event_id = ?2 COLLATE BINARY AND revision = ?3
                      LIMIT 1",
                     params![source_key.sql_value(), event_id, i64::from(revision)],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            if let Some(locator_session_id) = locator_session_id {
+            if let Some((locator_session_id, locator_worker_id, locator_turn_id)) = locator_scope {
                 let locator = evidence_locator::lookup_locator_in(
                     connection,
                     source_key.sql_value(),
@@ -2267,8 +2267,8 @@ fn prior_event_digest(
                     event_id,
                     revision,
                     None,
-                    None,
-                    None,
+                    locator_worker_id.as_deref(),
+                    locator_turn_id.as_deref(),
                 )?
                 .ok_or(AdmissionError::CorruptState(
                     "exact v4 observation locator disappeared during replay lookup",
