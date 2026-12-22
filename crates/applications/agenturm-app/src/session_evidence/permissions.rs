@@ -1,7 +1,9 @@
 //! Permission history from admitted facts, not effective permission state.
 
 use agenturm_kernel::native_review::{NativeRequestKind, NativeRequestState};
-use agenturm_kernel::permission::{PermissionDecisionKind, PermissionOrigin, PermissionScope};
+use agenturm_kernel::permission::{
+    PermissionDecision, PermissionDecisionKind, PermissionOrigin, PermissionScope,
+};
 use agenturm_kernel::{Observation, ObservationKind, ObservationScope};
 use agenturm_ui::{
     PermissionEvent, PermissionEventKind, PermissionEventRef, RequestEntry, RequestProof,
@@ -12,6 +14,82 @@ use std::collections::BTreeMap;
 // A repeated identity is ambiguous, even when the displayed metadata agrees.
 #[derive(Default)]
 struct Unique<T>(Option<T>, bool);
+
+/// Public presentation of an admitted permission decision. Worker-owned
+/// capability and target can carry private source text, so only main-session
+/// rows disclose them; worker rows keep the closed decision and scope labels.
+pub(super) struct PermissionPresentation<'a> {
+    decision: &'static str,
+    scope: &'static str,
+    capability: Option<&'a str>,
+    target: Option<&'a str>,
+    origin: &'static str,
+    request_id: Option<&'a str>,
+}
+
+pub(super) fn presentation<'a>(
+    row: &Observation,
+    decision: &'a PermissionDecision,
+) -> PermissionPresentation<'a> {
+    let reveal = row.identity.worker_id.is_none();
+    PermissionPresentation {
+        decision: decision_label(decision.decision),
+        scope: super::scope_label(decision.scope),
+        capability: reveal.then_some(decision.capability.as_str()),
+        target: reveal.then_some(decision.target.as_str()),
+        origin: origin_label(decision.origin),
+        request_id: decision.request_id.as_deref(),
+    }
+}
+
+impl PermissionPresentation<'_> {
+    pub(super) fn activity_value(&self) -> String {
+        match (self.capability, self.target) {
+            (Some(capability), Some(target)) => {
+                format!("{} {capability} · {target} · {}", self.decision, self.scope)
+            }
+            _ => format!("{} · {}", self.decision, self.scope),
+        }
+    }
+
+    pub(super) fn work_log_label(&self) -> String {
+        match (self.capability, self.target) {
+            (Some(capability), Some(target)) => {
+                format!("Permission {} · {capability} · {target}", self.decision)
+            }
+            _ => format!("Permission {} · {}", self.decision, self.scope),
+        }
+    }
+
+    pub(super) fn fingerprint(&self) -> String {
+        match (self.capability, self.target) {
+            (Some(capability), Some(target)) => format!(
+                "permission:{}:{}:{}:{}:{capability}:{target}",
+                self.decision,
+                self.scope,
+                self.origin,
+                self.request_id.unwrap_or("")
+            ),
+            _ => format!("permission:{}:{}", self.decision, self.scope),
+        }
+    }
+}
+
+fn decision_label(decision: PermissionDecisionKind) -> &'static str {
+    match decision {
+        PermissionDecisionKind::Allowed => "allowed",
+        PermissionDecisionKind::Denied => "denied",
+    }
+}
+
+fn origin_label(origin: PermissionOrigin) -> &'static str {
+    match origin {
+        PermissionOrigin::User => "User",
+        PermissionOrigin::Automatic => "Automatic",
+        PermissionOrigin::Rule => "Rule",
+        PermissionOrigin::Unknown => "Unknown",
+    }
+}
 
 impl<T: Copy> Unique<T> {
     fn insert(&mut self, value: T) {

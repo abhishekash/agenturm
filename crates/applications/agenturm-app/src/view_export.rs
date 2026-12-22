@@ -106,4 +106,72 @@ mod tests {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn exported_loaded_view_rows_hide_worker_permission_capability_and_target() {
+        use agenturm_kernel::permission::{
+            PermissionDecision, PermissionDecisionKind, PermissionOrigin, PermissionScope,
+        };
+        use agenturm_kernel::{
+            ExtensionId, Observation, ObservationIdentity, ObservationKind, Snapshot,
+        };
+        const SECRET: &str = "private-worker-command-output";
+        const MAIN_CAPABILITY: &str = "main-control-capability";
+        const MAIN_TARGET: &str = "./main-control-target/";
+        let permission =
+            |sequence: u64, worker: Option<&str>, capability: &str, target: &str| Observation {
+                harness_id: ExtensionId::parse("harness.codex").unwrap(),
+                event_id: format!("event-{sequence}"),
+                revision: 0,
+                identity: ObservationIdentity {
+                    worker_id: worker.map(str::to_owned),
+                    turn_id: Some("turn-1".into()),
+                    ..ObservationIdentity::session("session-a")
+                },
+                observed_at_unix_ns: sequence * 1_000_000_000,
+                kind: ObservationKind::PermissionDecision(PermissionDecision {
+                    request_id: None,
+                    decision: PermissionDecisionKind::Allowed,
+                    capability: capability.into(),
+                    target: target.into(),
+                    scope: PermissionScope::Once,
+                    origin: PermissionOrigin::User,
+                }),
+            };
+        let mut snapshot = Snapshot {
+            observations: vec![
+                permission(1, Some("worker-a"), SECRET, &format!("./{SECRET}/")),
+                permission(2, None, MAIN_CAPABILITY, MAIN_TARGET),
+            ],
+            ..Default::default()
+        };
+        let panes = crate::session_evidence::add_workspace_panes(&mut snapshot);
+        let view = LoadedView {
+            title: "Work log".into(),
+            scope: "loaded snapshot".into(),
+            rows: snapshot.panes[&panes.activity].rows.clone(),
+            truncated: false,
+        };
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "agenturm-loaded-view-permission-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let destination = root.join("view export");
+        assert!(export(&view, destination.to_str().unwrap()).is_ok());
+        for file in ["view.md", "view.html", "view.json"] {
+            let exported = std::fs::read_to_string(destination.join(file)).unwrap();
+            assert!(
+                !exported.contains(SECRET),
+                "{file} leaked worker permission capability/target"
+            );
+            assert!(exported.contains("Permission allowed · once"));
+            assert!(exported.contains(MAIN_CAPABILITY));
+            assert!(exported.contains(MAIN_TARGET));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

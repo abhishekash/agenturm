@@ -441,7 +441,7 @@ fn activity_captions(
         );
         if row.identity.scope == ObservationScope::Session
             && owners.contains(&key)
-            && let Some((rank, caption)) = activity_caption(&row.kind)
+            && let Some((rank, caption)) = activity_caption(row)
         {
             // Break ties in favor of a specific check/patch over its generic tool
             // event. A later operation always supersedes an earlier check.
@@ -480,7 +480,7 @@ pub(super) fn owner_caption(
     activity_captions(&BTreeSet::from([key.clone()]), &page.observations).remove(key)
 }
 
-fn activity_caption(kind: &ObservationKind) -> Option<(u8, String)> {
+fn activity_caption(row: &Observation) -> Option<(u8, String)> {
     let outcome = |result: &str| match result {
         "started" => "started",
         "succeeded" => "succeeded",
@@ -488,14 +488,14 @@ fn activity_caption(kind: &ObservationKind) -> Option<(u8, String)> {
         "denied" => "denied",
         _ => "outcome unknown",
     };
-    Some(match kind {
+    Some(match &row.kind {
         ObservationKind::PullRequestRaised { repository, number } => (
             3,
             safe_title(&format!("Pull request #{number} · {repository}"))
                 .unwrap_or_else(|| format!("Pull request #{number}")),
         ),
         ObservationKind::FileEdit(_) => {
-            let (kind, detail) = super::session_evidence::describe_observation(kind);
+            let (kind, detail) = super::session_evidence::describe_observation(row);
             (3, format!("{kind} · {detail}"))
         }
         ObservationKind::FileChange(change) => (
