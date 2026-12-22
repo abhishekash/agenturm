@@ -706,7 +706,7 @@ fn v2_d13_memory() {
     let measured_peak = max_measurement.peak_bytes();
     let measured_retained = max_measurement.retained_bytes();
     let verdict = decode_memory_verdict(
-        DecodeMemoryApproval::Missing,
+        DECODE_MEMORY_APPROVAL,
         measured_peak,
         measured_retained,
         stack_scratch_bytes,
@@ -717,7 +717,7 @@ fn v2_d13_memory() {
         "measured decoder allocations are not an independently reviewed ceiling"
     );
     println!(
-        "D13_MEMORY_VERDICT approval=Missing status={verdict:?} measured_peak_requested_bytes={measured_peak} measured_retained_requested_bytes={measured_retained} measured_stack_scratch_bytes={stack_scratch_bytes} measured_process_peak_kib={process_peak_hwm_kib} measured_bytes_allocated={} measured_alloc_calls={} decision_needed=independently_reviewed_numeric_decode_memory_ceiling_covering_rust_allocations_stack_scratch_native_zstd_workspace_sqlite_frame_and_process_peak",
+        "D13_MEMORY_VERDICT approval=Missing approval_status={DECODE_MEMORY_APPROVAL:?} status={verdict:?} owner_approval={OWNER_APPROVAL} measured_peak_requested_bytes={measured_peak} measured_retained_requested_bytes={measured_retained} measured_stack_scratch_bytes={stack_scratch_bytes} measured_process_peak_kib={process_peak_hwm_kib} measured_bytes_allocated={} measured_alloc_calls={} decision_needed=independently_reviewed_numeric_decode_memory_ceiling_covering_rust_allocations_stack_scratch_native_zstd_workspace_sqlite_frame_and_process_peak owner_decision_needed={DECODE_MEMORY_OWNER_DECISION_REQUIRED}",
         max_measurement.bytes_allocated, max_measurement.alloc_calls,
     );
 }
@@ -794,7 +794,7 @@ fn v2_d13_decode_memory_verdict_controls() {
         );
     }
     let missing = decode_memory_verdict(
-        DecodeMemoryApproval::Missing,
+        DECODE_MEMORY_APPROVAL,
         measured_peak,
         measured_retained,
         measured_stack_scratch,
@@ -804,8 +804,9 @@ fn v2_d13_decode_memory_verdict_controls() {
         !missing.is_pass(),
         "missing approval must remain blocked even within measured units"
     );
+    assert_eq!(DECODE_MEMORY_APPROVAL, DecodeMemoryApproval::Missing);
     println!(
-        "D13_MEMORY_VERDICT_CONTROLS approved_at_limit={at_limit:?} approved_below_limit={below_limit:?} over_limit_cases={} missing={missing:?} stack_scratch_bytes={measured_stack_scratch}",
+        "D13_MEMORY_VERDICT_CONTROLS approved_at_limit={at_limit:?} approved_below_limit={below_limit:?} over_limit_cases={} missing={missing:?} approval_status={DECODE_MEMORY_APPROVAL:?} owner_decision_needed={DECODE_MEMORY_OWNER_DECISION_REQUIRED} stack_scratch_bytes={measured_stack_scratch}",
         over_limit_cases.len()
     );
 }

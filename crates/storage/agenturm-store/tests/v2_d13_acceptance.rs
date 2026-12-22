@@ -1028,8 +1028,118 @@ fn v2_d13_enforcement_controls() {
     let runtime_sampled =
         runtime_sql_accounting_closes(8, 4, 2, 32, 0, PagerEnforcement::SampledSqliteProgress);
     assert!(!runtime_sampled.is_pass());
+
+    let exact_accounting = ExactRuntimeSqlAccounting {
+        schema_prewarmed: true,
+        engine_fetch_attempts: 16,
+        engine_page_grants: 16,
+        engine_fetch_denials: 0,
+        attached_page_grants: 8,
+        attached_lookup_grants: 2,
+        detached_grants: 6,
+        caches_created: 2,
+        caches_destroyed: 2,
+        pager_acquisitions: 8,
+        progress_callbacks: 4,
+        completed_statements: 2,
+        sqlite_vm_steps: 32,
+        overshoot: 0,
+        enforcement: PagerEnforcement::ExactInEngineAcquisitionCap,
+    };
+    let exact_accounting_pass = exact_runtime_sql_accounting_verdict(exact_accounting);
+    assert!(
+        exact_accounting_pass.is_pass(),
+        "exact accounting must pass when every engine fetch is attributed: {exact_accounting_pass:?}"
+    );
+    let exact_accounting_cases = [
+        (
+            "schema_not_prewarmed",
+            ExactRuntimeSqlAccounting {
+                schema_prewarmed: false,
+                ..exact_accounting
+            },
+        ),
+        (
+            "fetch_denied",
+            ExactRuntimeSqlAccounting {
+                engine_fetch_denials: 1,
+                ..exact_accounting
+            },
+        ),
+        (
+            "attempts_unclassified",
+            ExactRuntimeSqlAccounting {
+                engine_fetch_attempts: 17,
+                ..exact_accounting
+            },
+        ),
+        (
+            "grants_unattributed",
+            ExactRuntimeSqlAccounting {
+                detached_grants: 5,
+                ..exact_accounting
+            },
+        ),
+        (
+            "pager_mismatch",
+            ExactRuntimeSqlAccounting {
+                pager_acquisitions: 7,
+                ..exact_accounting
+            },
+        ),
+        (
+            "cache_lifecycle",
+            ExactRuntimeSqlAccounting {
+                caches_destroyed: 1,
+                ..exact_accounting
+            },
+        ),
+        (
+            "missing_statements",
+            ExactRuntimeSqlAccounting {
+                completed_statements: 0,
+                ..exact_accounting
+            },
+        ),
+        (
+            "missing_vm_steps",
+            ExactRuntimeSqlAccounting {
+                sqlite_vm_steps: 0,
+                ..exact_accounting
+            },
+        ),
+        (
+            "missing_callbacks",
+            ExactRuntimeSqlAccounting {
+                progress_callbacks: 0,
+                ..exact_accounting
+            },
+        ),
+        (
+            "overshoot",
+            ExactRuntimeSqlAccounting {
+                overshoot: 1,
+                ..exact_accounting
+            },
+        ),
+        (
+            "sampled_enforcement",
+            ExactRuntimeSqlAccounting {
+                enforcement: PagerEnforcement::SampledSqliteProgress,
+                ..exact_accounting
+            },
+        ),
+    ];
+    for (case, accounting) in exact_accounting_cases {
+        let verdict = exact_runtime_sql_accounting_verdict(accounting);
+        assert!(
+            !verdict.is_pass(),
+            "exact runtime accounting control {case} must remain blocked: {verdict:?}"
+        );
+    }
     println!(
-        "D13_ENFORCEMENT_CONTROLS exact_at_limit={exact_at_limit:?} exact_below_limit={exact_below_limit:?} exact_overshoot={exact_overshoot:?} runtime_pass={runtime_pass:?} runtime_zero_pager={runtime_zero_pager:?} runtime_overshoot={runtime_overshoot:?} runtime_missing_statements={runtime_missing_statements:?} runtime_missing_vm={runtime_missing_vm:?} runtime_sampled={runtime_sampled:?} observed_counts=nonexecuted_unit_controls"
+        "D13_ENFORCEMENT_CONTROLS exact_at_limit={exact_at_limit:?} exact_below_limit={exact_below_limit:?} exact_overshoot={exact_overshoot:?} runtime_pass={runtime_pass:?} runtime_zero_pager={runtime_zero_pager:?} runtime_overshoot={runtime_overshoot:?} runtime_missing_statements={runtime_missing_statements:?} runtime_missing_vm={runtime_missing_vm:?} runtime_sampled={runtime_sampled:?} exact_accounting_pass={exact_accounting_pass:?} exact_accounting_blocked_cases={} observed_counts=nonexecuted_unit_controls",
+        exact_accounting_cases.len()
     );
 }
 
