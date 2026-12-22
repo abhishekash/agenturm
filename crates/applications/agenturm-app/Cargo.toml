@@ -40,6 +40,9 @@ rustix = { version = "1.1", features = ["fs"] }
 [dev-dependencies]
 agenturm-lifecycle-extension-fixture = { path = "../../test-support/plugins/lifecycle-extension" }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+agenturm-storage-service = { path = "../../storage/agenturm-storage-service", features = ["test-transport"] }
+
 [lib]
 name = "agenturm_app"
 path = "src/lib.rs"

@@ -461,8 +461,9 @@ mod local {
             })
         }
 
-        #[cfg(test)]
-        pub(super) fn synthetic_for_test(
+        #[cfg(any(test, feature = "test-transport"))]
+        #[doc(hidden)]
+        pub fn synthetic_for_test(
             service_uid: u32,
             client_uid: u32,
             client_gid: u32,
@@ -537,8 +538,9 @@ mod local {
             })
         }
 
-        #[cfg(test)]
-        pub(super) fn synthetic_for_test(
+        #[cfg(any(test, feature = "test-transport"))]
+        #[doc(hidden)]
+        pub fn synthetic_for_test(
             service_uid: u32,
             service_gid: u32,
             client_uid: u32,

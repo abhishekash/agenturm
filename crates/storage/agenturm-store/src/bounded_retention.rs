@@ -290,7 +290,7 @@ fn pinned_evidence_protection(store: &Store, database: &Path) -> ProtectionGate 
     }
     let foreign_pins: Result<i64, rusqlite::Error> = connection.query_row(
         "SELECT COUNT(*) FROM agenturm_e07_evidence_pins
-         WHERE history_identity IS NULL OR history_identity <> ?1",
+         WHERE history_identity IS NOT ?1",
         [&history_identity],
         |row| row.get(0),
     );
@@ -327,4 +327,114 @@ fn valid_history_identity(identity: &str) -> bool {
         && identity
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AutomaticRetentionPolicy, CommitOutcome, ObservationBatch, ObservationIdentity,
+        ObservationKind, StoredObservation, StoredScope,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static UNIQUE: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "agenturm-bounded-retention-{tag}-{}-{}",
+                std::process::id(),
+                UNIQUE.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn db(&self) -> PathBuf {
+            self.0.join("history.sqlite")
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn observation(event_id: &str, session_id: &str, timestamp: u64) -> StoredObservation {
+        StoredObservation {
+            event_id: event_id.into(),
+            revision: 0,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some(session_id.into()),
+                worker_id: None,
+                turn_id: None,
+                operation_id: None,
+            },
+            observed_at_unix_ns: timestamp,
+            kind: ObservationKind::SessionStarted,
+        }
+    }
+
+    #[test]
+    fn fails_closed_when_pending_request_index_is_not_ready() {
+        let scratch = Scratch::new("pending-index-unready");
+        let db = scratch.db();
+        let mut store = Store::open_collector(&db).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let day = 24 * 60 * 60 * 1_000_000_000u64;
+        let batch = ObservationBatch::new_deterministic(
+            "harness.fixture",
+            None,
+            "ingest-1",
+            vec![observation("old-0", "session-0", now - 60 * day)],
+        )
+        .unwrap();
+        assert!(matches!(
+            store.commit_batch(&batch).unwrap(),
+            CommitOutcome::Committed { inserted: 1 }
+        ));
+        store
+            .set_automatic_retention(AutomaticRetentionPolicy {
+                max_age_ns: Some(30 * day),
+            })
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE agenturm_request_index_state SET ready = 0 WHERE singleton = 1",
+                [],
+            )
+            .unwrap();
+
+        match advance_bounded_retention_maintenance(&mut store, &db) {
+            Err(BoundedRetentionError::ProtectionUnresolved(reason)) => {
+                assert_eq!(
+                    reason,
+                    "pending-request index is not ready for this snapshot"
+                );
+            }
+            other => panic!("expected unresolved protection, got {other:?}"),
+        }
+        let observations: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM agenturm_observations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(observations, 1);
+        assert!(store.retention_maintenance_status().unwrap().is_none());
+        assert_eq!(
+            store.automatic_retention_status().unwrap().cutoff_unix_ns,
+            0
+        );
+    }
 }

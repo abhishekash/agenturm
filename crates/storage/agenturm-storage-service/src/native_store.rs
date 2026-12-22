@@ -1107,6 +1107,10 @@ impl Display for NativeClientError {
             Self::Admin(AdminFailure::IntegrityFailed) => {
                 formatter.write_str("broker history failed integrity verification")
             }
+            Self::Admin(AdminFailure::ProtectionUnresolved(reason)) => write!(
+                formatter,
+                "bounded retention maintenance stopped: protection state is unresolved: {reason}"
+            ),
             Self::InvalidReply => formatter.write_str("unexpected broker reply"),
             Self::InvalidPath => formatter.write_str("broker socket path must be absolute"),
             Self::InvalidBatch(error) => write!(formatter, "{error}"),
@@ -1245,12 +1249,10 @@ impl NativeStore {
         .map_err(NativeClientError::Read)
     }
 
-    pub fn new(
+    fn validated_endpoint(
         socket_path: impl Into<PathBuf>,
         receiver_id: impl Into<String>,
-        service_uid: u32,
-        service_gid: u32,
-    ) -> Result<Self, NativeClientError> {
+    ) -> Result<(PathBuf, String), NativeClientError> {
         let socket_path = socket_path.into();
         if !socket_path.is_absolute() {
             return Err(NativeClientError::InvalidPath);
@@ -1263,10 +1265,35 @@ impl NativeStore {
             operation: (),
         }
         .validate()?;
+        Ok((socket_path, receiver_id))
+    }
+
+    pub fn new(
+        socket_path: impl Into<PathBuf>,
+        receiver_id: impl Into<String>,
+        service_uid: u32,
+        service_gid: u32,
+    ) -> Result<Self, NativeClientError> {
+        let (socket_path, receiver_id) = Self::validated_endpoint(socket_path, receiver_id)?;
         Ok(Self {
             socket_path,
             receiver_id,
             policy: ServerPolicy::for_current_client(service_uid, service_gid)?,
+            read_binding: None,
+        })
+    }
+
+    #[cfg(feature = "test-transport")]
+    fn with_test_policy(
+        socket_path: impl Into<PathBuf>,
+        receiver_id: impl Into<String>,
+        policy: ServerPolicy,
+    ) -> Result<Self, NativeClientError> {
+        let (socket_path, receiver_id) = Self::validated_endpoint(socket_path, receiver_id)?;
+        Ok(Self {
+            socket_path,
+            receiver_id,
+            policy,
             read_binding: None,
         })
     }
@@ -2710,5 +2737,66 @@ mod tests {
         ));
         drop((original, replacement));
         std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[cfg(feature = "test-transport")]
+pub mod test_transport {
+    use super::{NativeOperation, NativeStore, dispatch_with_telemetry};
+    use crate::native_admin::Role;
+    use agenturm_kernel::ExtensionId;
+    use agenturm_storage_service_contract::{PeerPolicy, ServerPolicy, native};
+    use agenturm_store::Store;
+    use std::collections::BTreeSet;
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+
+    const RECEIVER_ID: &str = "receiver:native";
+
+    fn test_credentials() -> Result<(u32, u32, u32), String> {
+        // SAFETY: geteuid and getegid take no pointers or caller input.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        if uid == 0 || gid == 0 {
+            return Err("test transport requires non-root credentials".into());
+        }
+        let alternate = uid
+            .checked_add(1)
+            .ok_or_else(|| "test transport requires an alternate uid".to_string())?;
+        Ok((uid, gid, alternate))
+    }
+
+    /// Connects a NativeStore using same-process test credentials.
+    pub fn connect(socket_path: impl Into<PathBuf>) -> Result<NativeStore, String> {
+        let (uid, gid, alternate) = test_credentials()?;
+        let policy = ServerPolicy::synthetic_for_test(uid, gid, alternate)
+            .map_err(|error| error.to_string())?;
+        NativeStore::with_test_policy(socket_path, RECEIVER_ID, policy)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Serves one native request from a test client against a real Store.
+    pub fn serve_once(
+        mut stream: UnixStream,
+        store: &mut Store,
+        allowed: &BTreeSet<ExtensionId>,
+        history_path: &Path,
+    ) -> Result<(), String> {
+        let (uid, gid, alternate) = test_credentials()?;
+        let policy = PeerPolicy::synthetic_for_test(alternate, uid, gid)
+            .map_err(|error| error.to_string())?;
+        let (operation, identity) =
+            native::read_authorized_request::<NativeOperation>(&mut stream, policy, RECEIVER_ID)
+                .map_err(|error| error.to_string())?;
+        let reply = dispatch_with_telemetry(
+            store,
+            allowed,
+            Role::Maintenance,
+            operation,
+            None,
+            Some(history_path),
+            None,
+            &[],
+        );
+        native::send_reply(&mut stream, &identity, reply).map_err(|error| error.to_string())
     }
 }

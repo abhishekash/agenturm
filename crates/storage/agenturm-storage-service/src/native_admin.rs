@@ -97,13 +97,14 @@ pub(crate) enum AdminReply {
     IntegrityPassed,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdminFailure {
     Unauthorized,
     InvalidRequest,
     Unavailable,
     IntegrityFailed,
+    ProtectionUnresolved(String),
 }
 
 #[allow(dead_code)]
@@ -198,8 +199,8 @@ pub(crate) fn dispatch_with_history(
                 }
                 Ok(BoundedRetentionOutcome::Idle | BoundedRetentionOutcome::Protected) => None,
                 Err(BoundedRetentionError::Store(error)) => return Err(failure(error)),
-                Err(BoundedRetentionError::ProtectionUnresolved(_)) => {
-                    return Err(AdminFailure::Unavailable);
+                Err(BoundedRetentionError::ProtectionUnresolved(reason)) => {
+                    return Err(AdminFailure::ProtectionUnresolved(reason));
                 }
             };
             Ok(AdminReply::RetentionApplied { outcome })
@@ -482,6 +483,66 @@ mod tests {
                 .unwrap()
                 .batches_committed,
             1
+        );
+    }
+
+    #[test]
+    fn bounded_retention_admin_preserves_unresolved_protection_reason() {
+        let fixture = Fixture::new();
+        let history = fixture.0.join("history.sqlite");
+        let mut store = Store::open_collector(&history).unwrap();
+        let allowed = BTreeSet::from([ExtensionId::parse("harness.pi").unwrap()]);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let old = now - 60 * 86_400_000_000_000;
+        let rows: Vec<agenturm_kernel::Observation> = (0..5)
+            .map(|offset| agenturm_kernel::Observation {
+                harness_id: ExtensionId::parse("harness.pi").unwrap(),
+                event_id: format!("event-{offset}"),
+                revision: 0,
+                identity: agenturm_kernel::ObservationIdentity::session("unresolved-session"),
+                observed_at_unix_ns: old + offset as u64,
+                kind: agenturm_kernel::ObservationKind::SessionStarted,
+            })
+            .collect();
+        let expected = store.source_cursor("harness.pi").unwrap();
+        store
+            .commit("harness.pi", expected.as_deref(), "cursor-0", &rows)
+            .unwrap();
+        store
+            .set_automatic_retention(AutomaticRetentionPolicy {
+                max_age_ns: Some(30 * 86_400_000_000_000),
+            })
+            .unwrap();
+        let mut sidecar = history.as_os_str().to_os_string();
+        sidecar.push(".workspace.sqlite");
+        let sidecar = PathBuf::from(sidecar);
+        fs::write(&sidecar, b"not a sqlite workspace sidecar").unwrap();
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let result = dispatch_with_history(
+            &mut store,
+            &allowed,
+            Role::Maintenance,
+            AdminRequest::ApplyRetentionPolicy {},
+            None,
+            Some(&history),
+        );
+        let Err(AdminFailure::ProtectionUnresolved(reason)) = result else {
+            panic!("expected unresolved protection failure, got {result:?}");
+        };
+        assert!(reason.contains("saved-task ledger"), "{reason}");
+        let encoded =
+            serde_json::to_string(&AdminFailure::ProtectionUnresolved(reason.clone())).unwrap();
+        let decoded: AdminFailure = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, AdminFailure::ProtectionUnresolved(reason));
+        assert_eq!(store.observations().unwrap().len(), 5);
+        assert!(store.retention_maintenance_status().unwrap().is_none());
+        assert_eq!(
+            store.automatic_retention_status().unwrap().cutoff_unix_ns,
+            0
         );
     }
 

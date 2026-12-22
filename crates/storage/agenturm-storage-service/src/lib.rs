@@ -23,6 +23,11 @@ mod reader_history;
 pub use native_admin::{AdminFailure, BackupReceipt, GrantBinding, GrantStatus};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native_content::{PrivateEvidenceFailure, PrivateEvidenceKind, PrivateEvidenceSelection};
+#[cfg(all(
+    feature = "test-transport",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use native_store::test_transport;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native_store::{
     NativeClientError, NativeSelection, NativeStore, ProjectedHistoryScope, logical_read_identity,
