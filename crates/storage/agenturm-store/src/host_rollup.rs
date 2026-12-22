@@ -374,6 +374,60 @@ impl HostRollup {
         Ok(true)
     }
 
+    /// Apply a correction whose earlier revision already folded in one of the
+    /// event's previous target buckets. Such a correction cannot contribute to
+    /// any target without risking a second contribution alongside folded
+    /// evidence, so it only checks indexed revision state and marks coverage
+    /// unverifiable. In particular, a tombstone is preserved and never
+    /// resurrected into a detail row.
+    pub fn apply_expired_correction(
+        &mut self,
+        record: HostSampleRecord,
+    ) -> Result<bool, &'static str> {
+        validate_record(&record)?;
+        let key = record_key(&record.source_id, &record.event_id);
+        if let Some(current) = self.details.get(&key) {
+            if record.revision < current.revision {
+                return Ok(false);
+            }
+            if record.revision == current.revision {
+                if record == *current {
+                    return Ok(false);
+                }
+                return Err("host event revision conflicts with retained contribution");
+            }
+            return Ok(self.mark_unverifiable_correction());
+        }
+        if let Some(current) = self.tombstones.get(&key) {
+            if record.revision < current.revision {
+                return Ok(false);
+            }
+            if record.revision == current.revision {
+                if record == *current {
+                    return Ok(false);
+                }
+                return Err("host event revision conflicts with removed contribution");
+            }
+            // A tombstone stores a record outside this bucket and cannot be
+            // replaced by this in-bucket correction without violating that
+            // invariant. The advanced locator revision prevents a stale
+            // replay from reaching this path.
+            return Ok(self.mark_unverifiable_correction());
+        }
+        if let Some(expired_revision) = self.expired_keys.get(&key) {
+            if record.revision <= *expired_revision {
+                return Ok(false);
+            }
+            return Ok(self.mark_unverifiable_correction());
+        }
+        if (!self.expired_index_complete && self.coverage.details_expired > 0)
+            || !self.tombstone_index_complete
+        {
+            return Ok(self.mark_unverifiable_correction());
+        }
+        Ok(self.mark_unverifiable_correction())
+    }
+
     /// Fold the strictly expired prefix exactly once while retaining only a
     /// bounded identity/revision index for late-correction detection.
     pub fn expire_details_before(&mut self, cutoff_unix_ns: u64) {
@@ -412,6 +466,16 @@ impl HostRollup {
             metrics: totals.public(),
             coverage,
         }
+    }
+
+    fn mark_unverifiable_correction(&mut self) -> bool {
+        let already_partial = self
+            .coverage
+            .partial_reasons
+            .contains(&CoverageReason::UnverifiableCorrection);
+        self.coverage
+            .mark_partial(CoverageReason::UnverifiableCorrection);
+        !already_partial
     }
 
     fn remember_tombstone(&mut self, key: String, record: HostSampleRecord) {
@@ -478,6 +542,36 @@ pub(crate) fn apply_host_rollup_in(
     let before_state =
         serde_json::to_string(&rollup).map_err(|_| "host rollup serialization failed")?;
     let contribution_changed = rollup.apply(update.record.clone()).map_err(str::to_owned)?;
+    let after_state =
+        serde_json::to_string(&rollup).map_err(|_| "host rollup serialization failed")?;
+    if contribution_changed || before_state != after_state {
+        store_host_state(tx, &rollup, update.history_sequence)?;
+    }
+    Ok(())
+}
+
+/// No-contribution correction path for buckets whose earlier revision has
+/// already folded in at least one previous target bucket.
+pub(crate) fn apply_expired_host_rollup_correction_in(
+    tx: &Transaction<'_>,
+    update: &HostRollupUpdate,
+) -> Result<(), RollupError> {
+    validate_storage_arguments(&update.source_id, &update.bucket, update.history_sequence)?;
+    let current = load_latest_host_state(tx, &update.source_id, &update.bucket, None)?;
+    let mut rollup = match current {
+        Some((latest_sequence, state)) => {
+            if update.history_sequence < latest_sequence {
+                return Err("host rollup watermark regressed".into());
+            }
+            state
+        }
+        None => HostRollup::new(&update.source_id, update.bucket.clone()).map_err(str::to_owned)?,
+    };
+    let before_state =
+        serde_json::to_string(&rollup).map_err(|_| "host rollup serialization failed")?;
+    let contribution_changed = rollup
+        .apply_expired_correction(update.record.clone())
+        .map_err(str::to_owned)?;
     let after_state =
         serde_json::to_string(&rollup).map_err(|_| "host rollup serialization failed")?;
     if contribution_changed || before_state != after_state {

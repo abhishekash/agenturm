@@ -149,7 +149,13 @@ explicitly configured rollup calendar before admissions; the persisted
 Pre-existing v1-v5 histories remain gated and never report incomplete totals.
 Calendar configuration applies only to future admissions: reconfiguring does
 not reassign stored buckets, and corrections to an existing rollup locator
-resolve against its original target bucket identity.
+resolve against its original target bucket identity. E06 locators bound each
+row's target count, byte size and identity lengths, but they are deliberately
+exempt from observation-retention deletion: bucket tombstones and expired-key
+indexes persist so a later moved correction is recognized and cannot double
+count folded evidence. Opt-in stores therefore accept `agenturm_store_meta`
+locator metadata growth proportional to admitted E06 events even after
+observations are pruned.
 
 **Integration status (2026-12-22):** the v3, v4 and v5 fresh stores validate
 their exact inventories. The fresh-v3 facade advertises only `EvidenceBlocks`;
@@ -370,11 +376,14 @@ changing v1-v5 inventories or treating pre-existing history as complete:
   incomplete totals as complete.
 - **Zero-timestamp policy:** document and enforce a zero-timestamp policy that
   never silently buckets an unbucketable event at Unix epoch 1970.
-- **Bounded lifecycle:** preserve the bounded per-event locator and
-  cursor-driven retention lifecycle validated by the E06 implementation,
-  including explicit calendar reconfiguration, correction against original
-  target bucket identity, tombstoned revisions, derived partial-coverage
-  reasons and resumable retention.
+- **Bounded lifecycle:** preserve the per-event locator with bounded row size,
+  target count and identity lengths plus cursor-driven retention lifecycle
+  validated by the E06 implementation, including explicit calendar
+  reconfiguration, correction against original target bucket identity,
+  tombstoned revisions, derived partial-coverage reasons and resumable
+  retention. Retained locator rows are not bounded by retention count because
+  folded bucket evidence needs original target identities to prevent late
+  moved corrections from double counting.
 - **Validation and scope:** validate v6 creation/reopen/exact-shape checks,
   authorized snapshot reads, rollback and corruption behavior, and prove v1-v5
   files remain unchanged and gated. A v6 contract does not imply production

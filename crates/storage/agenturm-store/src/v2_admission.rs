@@ -604,15 +604,17 @@ fn apply_usage_rollup_record_in(
         )?
     };
     for (scope, bucket) in &targets {
-        usage_rollup::apply_usage_rollup_in(
-            transaction,
-            &UsageRollupUpdate {
-                scope: scope.clone(),
-                bucket: bucket.clone(),
-                history_sequence,
-                record: record.clone(),
-            },
-        )?;
+        let update = UsageRollupUpdate {
+            scope: scope.clone(),
+            bucket: bucket.clone(),
+            history_sequence,
+            record: record.clone(),
+        };
+        if expired_target {
+            usage_rollup::apply_expired_usage_rollup_correction_in(transaction, &update)?;
+        } else {
+            usage_rollup::apply_usage_rollup_in(transaction, &update)?;
+        }
         usage_rollup::expire_usage_rollup_details_in(
             transaction,
             scope,
@@ -788,15 +790,17 @@ fn apply_host_rollup_observation_in(
         )?
     };
     for bucket in &targets {
-        host_rollup::apply_host_rollup_in(
-            transaction,
-            &HostRollupUpdate {
-                source_id: source_id.to_owned(),
-                bucket: bucket.clone(),
-                history_sequence,
-                record: record.clone(),
-            },
-        )?;
+        let update = HostRollupUpdate {
+            source_id: source_id.to_owned(),
+            bucket: bucket.clone(),
+            history_sequence,
+            record: record.clone(),
+        };
+        if expired_target {
+            host_rollup::apply_expired_host_rollup_correction_in(transaction, &update)?;
+        } else {
+            host_rollup::apply_host_rollup_in(transaction, &update)?;
+        }
         host_rollup::expire_host_rollup_details_in(
             transaction,
             source_id,
