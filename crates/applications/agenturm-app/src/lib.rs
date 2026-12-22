@@ -127,8 +127,8 @@ use agenturm_service::{
     Systemctl, install_user_service, status_user_service, uninstall_user_service,
 };
 use agenturm_store::{
-    ResolvedTraceReview, ReviewKey, ReviewLedger, ReviewVersion as StoredReviewVersion,
-    SessionPosition, SessionQuery, Store, TraceReviewQuery,
+    CompactStore, ResolvedTraceReview, ReviewKey, ReviewLedger,
+    ReviewVersion as StoredReviewVersion, SessionPosition, SessionQuery, Store, TraceReviewQuery,
 };
 use agenturm_ui::{
     HistorySelection, McpSearchScope, NativeSessionContext, ProjectOrigin, RecordedSession,
@@ -300,10 +300,12 @@ pub enum Command {
     BackupWorkspace {
         db: PathBuf,
         output: PathBuf,
+        compact_v4: bool,
     },
     RestoreWorkspace {
         bundle: PathBuf,
         output: PathBuf,
+        compact_v4: bool,
     },
     Prune {
         db: PathBuf,
@@ -942,26 +944,8 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Some("review") => parse_query_options(&args[1..], true),
         Some("investigate") => investigate_cli::parse(&args[1..], false).map(Command::Investigate),
-        Some("backup") => {
-            if let Ok((db, output)) = parse_db_and_option(&args[1..], "--bundle") {
-                return Ok(Command::BackupWorkspace {
-                    db,
-                    output: output.into(),
-                });
-            }
-            let (db, output) = parse_db_and_option(&args[1..], "--output")?;
-            Ok(Command::Backup {
-                db,
-                output: output.into(),
-            })
-        }
-        Some("restore") => {
-            let (bundle, output) = parse_two_options(&args[1..], "--bundle", "--output")?;
-            Ok(Command::RestoreWorkspace {
-                bundle: bundle.into(),
-                output: output.into(),
-            })
-        }
+        Some("backup") => parse_backup_command(&args[1..]),
+        Some("restore") => parse_restore_command(&args[1..]),
         Some("prune") => {
             let (db, cutoff) = parse_db_and_option(&args[1..], "--before-unix-ns")?;
             let before_unix_ns = cutoff
@@ -1857,7 +1841,67 @@ fn parse_ingest_options(
 }
 
 fn usage() -> String {
-    "usage: agenturm [--help|--version|status] | agenturm cockpit [--db <path> [--extension-catalog <json-path> --extension <plugin-id> ...]] | agenturm inspect --db <path> [--extension-catalog <json-path> --extension <plugin-id> ...] | agenturm query --db <path> [--harness-id <id>] [--session-id <id>] [--limit <1..16384>] [--snapshot-id <id>] [--before-timestamp-ns <ns> --before-harness-id <id> --before-event-id <id> --before-revision <n>] | agenturm backup --db <path> [--output <new-path>|--bundle <new-directory>] | agenturm restore --bundle <directory> --output <new-directory> | agenturm prune --db <path> --before-unix-ns <ns> | agenturm discover [--follow] [--sessions-per-harness <1..8>] | agenturm doctor [--json] [--db <path>] [--config <json-path>] | agenturm collect --config <json-path> --db <path> [--watch [--interval-ms <100..60000>]] | agenturm service install --config <json-path> --db <path> [--interval-ms <100..60000>] | agenturm service status | agenturm service uninstall | agenturm ingest-usage --plugin-id <id> --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id> | agenturm ingest-codex-usage --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id>".into()
+    "usage: agenturm [--help|--version|status] | agenturm cockpit [--db <path> [--extension-catalog <json-path> --extension <plugin-id> ...]] | agenturm inspect --db <path> [--extension-catalog <json-path> --extension <plugin-id> ...] | agenturm query --db <path> [--harness-id <id>] [--session-id <id>] [--limit <1..16384>] [--snapshot-id <id>] [--before-timestamp-ns <ns> --before-harness-id <id> --before-event-id <id> --before-revision <n>] | agenturm backup --db <path> [--output <new-path>|--bundle <new-directory> [--compact-v4]] | agenturm restore --bundle <directory> --output <new-directory> [--compact-v4] | agenturm prune --db <path> --before-unix-ns <ns> | agenturm discover [--follow] [--sessions-per-harness <1..8>] | agenturm doctor [--json] [--db <path>] [--config <json-path>] | agenturm collect --config <json-path> --db <path> [--watch [--interval-ms <100..60000>]] | agenturm service install --config <json-path> --db <path> [--interval-ms <100..60000>] | agenturm service status | agenturm service uninstall | agenturm ingest-usage --plugin-id <id> --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id> | agenturm ingest-codex-usage --plugin-host <absolute-path> --adapter <absolute-path> --source-root <absolute-path> --db <path> --source-id <id>".into()
+}
+
+fn parse_backup_command(args: &[String]) -> Result<Command, String> {
+    let (compact_v4, stripped) = split_optional_flag(args, "--compact-v4")?;
+    let args = if compact_v4 {
+        stripped.as_slice()
+    } else {
+        args
+    };
+    if compact_v4 {
+        let (db, output) = parse_db_and_option(args, "--bundle")?;
+        return Ok(Command::BackupWorkspace {
+            db,
+            output: output.into(),
+            compact_v4: true,
+        });
+    }
+    if let Ok((db, output)) = parse_db_and_option(args, "--bundle") {
+        return Ok(Command::BackupWorkspace {
+            db,
+            output: output.into(),
+            compact_v4: false,
+        });
+    }
+    let (db, output) = parse_db_and_option(args, "--output")?;
+    Ok(Command::Backup {
+        db,
+        output: output.into(),
+    })
+}
+
+fn parse_restore_command(args: &[String]) -> Result<Command, String> {
+    let (compact_v4, stripped) = split_optional_flag(args, "--compact-v4")?;
+    let args = if compact_v4 {
+        stripped.as_slice()
+    } else {
+        args
+    };
+    let (bundle, output) = parse_two_options(args, "--bundle", "--output")?;
+    Ok(Command::RestoreWorkspace {
+        bundle: bundle.into(),
+        output: output.into(),
+        compact_v4,
+    })
+}
+
+fn split_optional_flag(args: &[String], flag: &str) -> Result<(bool, Vec<String>), String> {
+    let mut found = false;
+    let mut remaining = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg == flag {
+            if found {
+                return Err(format!("duplicate option {flag}\n{}", usage()));
+            }
+            found = true;
+        } else {
+            remaining.push(arg.clone());
+        }
+    }
+    Ok((found, remaining))
 }
 
 fn parse_db_and_option<'a>(args: &'a [String], option: &str) -> Result<(PathBuf, &'a str), String> {
@@ -1908,6 +1952,25 @@ pub fn execute_restore_workspace(
     output: &std::path::Path,
 ) -> Result<(), String> {
     Store::restore_workspace_bundle(bundle, output).map_err(|error| error.to_string())
+}
+
+/// Publishes a workspace bundle from an explicit compact-v4 history. This is
+/// separate from the legacy path and never auto-detects or converts formats.
+pub fn execute_backup_workspace_v4(
+    db: &std::path::Path,
+    output: &std::path::Path,
+) -> Result<(), String> {
+    CompactStore::backup_workspace_bundle_v4(db, output).map_err(|error| error.to_string())
+}
+
+/// Restores an explicit compact-v4 workspace bundle to a fresh private
+/// directory. Pre-backup content grants are revoked and the read incarnation
+/// is renewed by the store restore path.
+pub fn execute_restore_workspace_v4(
+    bundle: &std::path::Path,
+    output: &std::path::Path,
+) -> Result<(), String> {
+    CompactStore::restore_workspace_bundle_v4(bundle, output).map_err(|error| error.to_string())
 }
 
 pub fn execute_prune(db: &std::path::Path, before_unix_ns: u64) -> Result<String, String> {
@@ -5593,8 +5656,8 @@ pub fn render(command: Command) -> String {
             "       agenturm investigate <instruction|path|command|source> <query> [options]\n",
             "       agenturm investigate failures [--source-id <id>] [--session-id <id>] [options]\n",
             "       agenturm backup --db <path> --output <new-path>\n",
-            "       agenturm backup --db <path> --bundle <new-directory>\n",
-            "       agenturm restore --bundle <directory> --output <new-directory>\n",
+            "       agenturm backup --db <path> --bundle <new-directory> [--compact-v4]\n",
+            "       agenturm restore --bundle <directory> --output <new-directory> [--compact-v4]\n",
             "       agenturm prune --db <path> --before-unix-ns <ns>\n",
             "       agenturm storage status [--db <path>] [--json]\n",
             "Native backfill follows the latest 10 sessions per runtime updated within 48 hours.\n",

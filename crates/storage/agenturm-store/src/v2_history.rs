@@ -57,10 +57,16 @@ use super::{
     MAX_EVENT_ID_BYTES, MAX_HOST_HISTORY_PAGE, MAX_SESSION_KEY_BYTES, MAX_SOURCE_ID_BYTES, Result,
     StoreError, validate_identifier,
 };
+use crate::CompactContentGrant;
+use crate::content_grant::ContentGrantScope;
+use crate::evidence_blocks::EvidenceOwner;
+use crate::tiered_history::{
+    self, Coverage, ReadBudgets, ResolvedCompactSnapshot, TieredHistoryQuery,
+};
 use agenturm_kernel::{
     ExtensionId, MAX_DURABLE_SNAPSHOT_OBSERVATIONS, Observation as KernelObservation,
-    ObservationIdentity as KernelObservationIdentity, ObservationPage, ObservationPosition,
-    ObservationQuery, ObservationScope as KernelObservationScope,
+    ObservationIdentity as KernelObservationIdentity, ObservationKind, ObservationPage,
+    ObservationPosition, ObservationQuery, ObservationScope as KernelObservationScope,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
@@ -138,6 +144,14 @@ pub(crate) const MAX_KIND_JSON_BYTES: usize = 128 * 1024;
 
 const HOST_SOURCE_PREFIX: &[u8] = b"host.";
 const EVENT_ID_MAX_BYTES: usize = MAX_EVENT_ID_BYTES;
+/// Sibling owners are the source-scoped owner plus at most 255 sessions, the
+/// same per-query fan-out bound used by the bounded V5 owner reader.
+const MAX_GRANT_AUTHORIZED_OWNERS: usize = 256;
+/// Explicit per-page work bounds for grant-scoped ordinary V5 reads. These are
+/// fail-closed resource limits for one page, not qualification ceilings.
+const GRANT_V5_MAX_LOCATOR_WORK_UNITS: usize = 65_536;
+const GRANT_V5_MAX_VM_STEPS: u64 = 8_000_000;
+const GRANT_V5_MAX_PAGER_PAGE_ACQUISITIONS: u64 = 131_072;
 
 /// Core history selection filters matching the V1 `query_history_in` options.
 #[derive(Clone, Copy, Debug, Default)]
@@ -191,6 +205,21 @@ pub(crate) fn query_host_history(
     query: &ObservationQuery,
     allowed_sources: Option<&BTreeSet<ExtensionId>>,
 ) -> Result<ObservationPage> {
+    validate_host_history(query)?;
+    query_core(
+        connection,
+        query,
+        CoreOptions {
+            host_history: true,
+            turn_id: None,
+            worker_filter: None,
+        },
+        allowed_sources,
+    )
+    .map(|(page, _)| page)
+}
+
+fn validate_host_history(query: &ObservationQuery) -> Result<()> {
     if query.limit > MAX_HOST_HISTORY_PAGE
         || query.session_id.is_some()
         || query
@@ -209,17 +238,7 @@ pub(crate) fn query_host_history(
             "invalid host history scope or page limit",
         ));
     }
-    query_core(
-        connection,
-        query,
-        CoreOptions {
-            host_history: true,
-            turn_id: None,
-            worker_filter: None,
-        },
-        allowed_sources,
-    )
-    .map(|(page, _)| page)
+    Ok(())
 }
 
 /// Compact observation equivalent of `Store::query_turn_observations`.
@@ -286,6 +305,292 @@ pub(crate) fn query_worker_observations(
         None,
     )
     .map(|(page, _)| page)
+}
+
+/// Compact observation equivalent of `Store::query_observations` with an
+/// explicit caller-presented content grant. Hot and archived rows in the
+/// grant's exact source and authorized sessions are merged through the
+/// bounded tiered reader inside one read fence.
+pub(crate) fn query_observations_with_grant(
+    connection: &Connection,
+    query: &ObservationQuery,
+    scope: &ContentGrantScope,
+    grant: &CompactContentGrant,
+    authorized_sessions: &BTreeSet<String>,
+    use_v5: bool,
+) -> Result<ObservationPage> {
+    query_grant_core(
+        connection,
+        query,
+        CoreOptions::default(),
+        None,
+        scope,
+        grant,
+        authorized_sessions,
+        use_v5,
+    )
+}
+
+/// Grant-scoped equivalent of `query_observations_from_sources`.
+pub(crate) fn query_observations_from_sources_with_grant(
+    connection: &Connection,
+    query: &ObservationQuery,
+    allowed_sources: &BTreeSet<ExtensionId>,
+    scope: &ContentGrantScope,
+    grant: &CompactContentGrant,
+    authorized_sessions: &BTreeSet<String>,
+    use_v5: bool,
+) -> Result<ObservationPage> {
+    query_grant_core(
+        connection,
+        query,
+        CoreOptions::default(),
+        Some(allowed_sources),
+        scope,
+        grant,
+        authorized_sessions,
+        use_v5,
+    )
+}
+
+/// Grant-scoped equivalent of `query_host_history`.
+pub(crate) fn query_host_history_with_grant(
+    connection: &Connection,
+    query: &ObservationQuery,
+    allowed_sources: Option<&BTreeSet<ExtensionId>>,
+    scope: &ContentGrantScope,
+    grant: &CompactContentGrant,
+    authorized_sessions: &BTreeSet<String>,
+    use_v5: bool,
+) -> Result<ObservationPage> {
+    validate_host_history(query)?;
+    query_grant_core(
+        connection,
+        query,
+        CoreOptions {
+            host_history: true,
+            turn_id: None,
+            worker_filter: None,
+        },
+        allowed_sources,
+        scope,
+        grant,
+        authorized_sessions,
+        use_v5,
+    )
+}
+
+/// Grant-scoped equivalent of `query_turn_observations`.
+pub(crate) fn query_turn_observations_with_grant(
+    connection: &Connection,
+    query: &ObservationQuery,
+    turn_id: &str,
+    scope: &ContentGrantScope,
+    grant: &CompactContentGrant,
+    authorized_sessions: &BTreeSet<String>,
+    use_v5: bool,
+) -> Result<ObservationPage> {
+    query_grant_core(
+        connection,
+        query,
+        CoreOptions {
+            turn_id: Some(turn_id),
+            worker_filter: None,
+            host_history: false,
+        },
+        None,
+        scope,
+        grant,
+        authorized_sessions,
+        use_v5,
+    )
+}
+
+/// Grant-scoped equivalent of `query_worker_turn_observations`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn query_worker_turn_observations_with_grant(
+    connection: &Connection,
+    query: &ObservationQuery,
+    turn_id: &str,
+    worker_id: Option<&str>,
+    scope: &ContentGrantScope,
+    grant: &CompactContentGrant,
+    authorized_sessions: &BTreeSet<String>,
+    use_v5: bool,
+) -> Result<ObservationPage> {
+    query_grant_core(
+        connection,
+        query,
+        CoreOptions {
+            turn_id: Some(turn_id),
+            worker_filter: Some(worker_id),
+            host_history: false,
+        },
+        None,
+        scope,
+        grant,
+        authorized_sessions,
+        use_v5,
+    )
+}
+
+/// Grant-scoped equivalent of `query_worker_observations`.
+pub(crate) fn query_worker_observations_with_grant(
+    connection: &Connection,
+    query: &ObservationQuery,
+    worker_id: Option<&str>,
+    scope: &ContentGrantScope,
+    grant: &CompactContentGrant,
+    authorized_sessions: &BTreeSet<String>,
+    use_v5: bool,
+) -> Result<ObservationPage> {
+    if query.harness_id.is_none() || query.session_id.is_none() {
+        return Err(StoreError::Invalid(
+            "worker history requires a source and session",
+        ));
+    }
+    query_grant_core(
+        connection,
+        query,
+        CoreOptions {
+            turn_id: None,
+            worker_filter: Some(worker_id),
+            host_history: false,
+        },
+        None,
+        scope,
+        grant,
+        authorized_sessions,
+        use_v5,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_grant_core(
+    connection: &Connection,
+    query: &ObservationQuery,
+    options: CoreOptions<'_>,
+    allowed_sources: Option<&BTreeSet<ExtensionId>>,
+    scope: &ContentGrantScope,
+    grant: &CompactContentGrant,
+    authorized_sessions: &BTreeSet<String>,
+    use_v5: bool,
+) -> Result<ObservationPage> {
+    validate_query(query, options)?;
+    let transaction =
+        rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
+            .map_err(StoreError::Sqlite)?;
+    // Verify the exact current grant inside the same writer fence as the
+    // disclosure so revocation or rebinding is serialized against this read.
+    crate::v2_projections::verify_content_grant(&transaction, scope, grant)?;
+    let (snapshot_id, watermark) =
+        v2_admission::resolve_compact_snapshot(&transaction, query.snapshot_id)
+            .map_err(map_admission_error)?;
+    let mut owners = grant_authorized_owners(scope, grant, authorized_sessions)?;
+    if allowed_sources.is_some_and(|allowed| !allowed.contains(scope.source_id())) {
+        owners.clear();
+    }
+    let page = if owners.is_empty() {
+        ObservationPage {
+            observations: Vec::new(),
+            has_more: false,
+            snapshot_id,
+        }
+    } else {
+        let mut budgets = ReadBudgets::default();
+        if use_v5 {
+            budgets.max_locator_work_units = Some(GRANT_V5_MAX_LOCATOR_WORK_UNITS);
+            budgets.max_vm_steps = Some(GRANT_V5_MAX_VM_STEPS);
+            budgets.max_pager_page_acquisitions = Some(GRANT_V5_MAX_PAGER_PAGE_ACQUISITIONS);
+        }
+        let tiered_query = TieredHistoryQuery {
+            limit: query.limit,
+            snapshot_id: query.snapshot_id,
+            source_id: query.harness_id.as_deref(),
+            session_id: query.session_id.as_deref(),
+            turn_id: options.turn_id,
+            worker_filter: options.worker_filter,
+            before: query.before.as_ref(),
+            authorized_owners: &owners,
+            latest_revision_only: false,
+            budgets,
+        };
+        let resolved = ResolvedCompactSnapshot {
+            snapshot_id,
+            history_watermark: watermark,
+        };
+        let host_history = options.host_history;
+        let project = |observation: &KernelObservation| -> bool {
+            let source_is_host = source_starts_with_host_prefix(observation.harness_id.as_str());
+            let is_host_sample = matches!(&observation.kind, ObservationKind::HostSample(_));
+            if host_history {
+                source_is_host && is_host_sample
+            } else {
+                !(source_is_host && is_host_sample)
+            }
+        };
+        let result = if use_v5 {
+            tiered_history::query_v5_in(&transaction, &tiered_query, resolved, project)
+        } else {
+            tiered_history::query_in(&transaction, &tiered_query, resolved, project)
+        }
+        .map_err(map_tiered_history_error)?;
+        if result.page.observations.is_empty()
+            && matches!(result.coverage, Coverage::Incomplete { .. })
+        {
+            return Err(StoreError::CompactStore(
+                "authorized tiered history read could not complete within its bounds".into(),
+            ));
+        }
+        result.page
+    };
+    crate::v2_projections::verify_content_grant(&transaction, scope, grant)?;
+    transaction.commit().map_err(StoreError::Sqlite)?;
+    Ok(page)
+}
+
+fn grant_authorized_owners(
+    scope: &ContentGrantScope,
+    grant: &CompactContentGrant,
+    authorized_sessions: &BTreeSet<String>,
+) -> Result<Vec<EvidenceOwner>> {
+    if authorized_sessions.len() + 1 > MAX_GRANT_AUTHORIZED_OWNERS {
+        return Err(StoreError::Invalid(
+            "authorized session count exceeds its bound",
+        ));
+    }
+    let mut domain = String::with_capacity(64);
+    for byte in grant.binding_fingerprint() {
+        use std::fmt::Write as _;
+        write!(&mut domain, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    let source_id = scope.source_id().as_str();
+    let mut owners = Vec::with_capacity(authorized_sessions.len() + 1);
+    owners.push(
+        EvidenceOwner::new(source_id, None, domain.clone())
+            .map_err(|error| StoreError::CompactStore(error.to_string()))?,
+    );
+    for session_id in authorized_sessions {
+        owners.push(
+            EvidenceOwner::new(source_id, Some(session_id.clone()), domain.clone())
+                .map_err(|error| StoreError::CompactStore(error.to_string()))?,
+        );
+    }
+    Ok(owners)
+}
+
+fn map_tiered_history_error(error: tiered_history::TieredHistoryError) -> StoreError {
+    match error {
+        tiered_history::TieredHistoryError::Invalid(message) => StoreError::Invalid(message),
+        tiered_history::TieredHistoryError::Corrupt(message) => {
+            StoreError::CompactStore(format!("corrupt tiered history: {message}"))
+        }
+        tiered_history::TieredHistoryError::Sqlite(error) => StoreError::Sqlite(error),
+        tiered_history::TieredHistoryError::Serialization(error) => {
+            StoreError::Serialization(error)
+        }
+        other => StoreError::CompactStore(other.to_string()),
+    }
 }
 
 fn validate_query(query: &ObservationQuery, options: CoreOptions<'_>) -> Result<()> {
