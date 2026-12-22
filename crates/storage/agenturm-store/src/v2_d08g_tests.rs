@@ -1,4 +1,5 @@
 use super::*;
+use crate::v5_locator_index;
 use agenturm_kernel::ExtensionId;
 
 const ARCHIVE_GRANT_KINDS: [&str; 4] =
@@ -95,6 +96,15 @@ fn v5_widens_only_fresh_metadata_grants_and_v4_keeps_its_exact_shape() {
         .expect("unchanged v4 shape remains valid");
     v5.check_integrity().expect("fresh v5 shape remains valid");
     v5.connection
+        .execute_batch("DROP INDEX agenturm_v5_active_locators_by_owner_time;")
+        .expect("remove the V5 ordered locator index");
+    assert!(
+        validate_candidate_shape(&v5.connection).is_err(),
+        "the unpublished G-only V5 intermediate without the locator index is not accepted"
+    );
+    v5_locator_index::install_fresh_schema(&v5.connection)
+        .expect("restore the combined V5 locator contract");
+    v5.connection
         .execute_batch(
             "DROP INDEX agenturm_v5_active_locators_by_owner_time;
              CREATE INDEX agenturm_v5_active_locators_by_owner_time
@@ -140,6 +150,9 @@ fn additive_metadata_grant_api_refuses_v4_and_grants_revokes_v5_scopes() {
             "V4 must refuse the additive metadata revoke API for {kind:?}"
         );
 
+        // This verifies persistence and exact grant lifecycle only. The public
+        // MetadataGrant is not currently consumed by HistoryCompactionGrant,
+        // so this does not establish archive activation authority.
         let first = v5
             .grant_evidence_metadata(&scope)
             .expect("V5 accepts typed metadata grant");

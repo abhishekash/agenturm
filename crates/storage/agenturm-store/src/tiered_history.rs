@@ -35,6 +35,7 @@ const MAX_SESSION_ID_BYTES: usize = 512;
 const MAX_IDENTITY_ID_BYTES: usize = 512;
 const MAX_KIND_JSON_BYTES: usize = 128 * 1024;
 const DEFAULT_CANDIDATE_KEYS: usize = 4096;
+/// Bound the caller-provided owner fan-out before any V5 stream is materialized.
 const MAX_AUTHORIZED_OWNERS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,14 +56,18 @@ pub(crate) struct ReadBudgets {
     pub(crate) max_block_reads: usize,
     /// Maximum ordered locator candidates materialized for one page.
     pub(crate) max_candidate_keys: usize,
-    /// Maximum raw locator rows plus latest-revision and revalidation probes.
-    /// V5 callers must set this explicitly; there is no unapproved default.
-    pub(crate) max_locator_work_units: Option<usize>,
-    /// Maximum SQLite VM opcodes for one V5 read. V5 callers must set this
+    /// Maximum ordered-stream locator read probes (including the terminal
+    /// no-row read), latest-revision probes and their raw locator visits, plus
+    /// candidate/archive locator revalidations. V5 callers must set this
     /// explicitly; there is no unapproved default.
+    pub(crate) max_locator_work_units: Option<usize>,
+    /// Maximum exact SQLite VM opcodes for one V5 read. This is measured from
+    /// completed statement status, so an individual statement can exceed it
+    /// before the reader can return incomplete coverage.
     pub(crate) max_vm_steps: Option<u64>,
-    /// Maximum aggregate pager-cache hits plus misses for one V5 read. V5
-    /// callers must set this explicitly; this is not physical disk I/O.
+    /// Maximum measured aggregate pager-cache hits plus misses for one V5
+    /// read. Progress sampling is not a strict runtime ceiling and this is not
+    /// physical disk I/O.
     pub(crate) max_pager_page_acquisitions: Option<u64>,
 }
 
@@ -114,16 +119,26 @@ pub(crate) enum Coverage {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ReadWork {
     pub(crate) candidate_keys: usize,
-    /// Locator rows returned by ordered streams and latest-revision probes.
+    /// Ordered locator stream reads and locator rows visited by latest-
+    /// revision probes. A stream-exhaustion read is counted because it is an
+    /// executed locator lookup, even when it returns no row.
     pub(crate) locator_visits: usize,
     pub(crate) latest_revision_probes: usize,
     pub(crate) revalidation_probes: usize,
     /// Sum of locator visits and the two probe classes above.
     pub(crate) locator_work_units: usize,
+    /// Exact `SQLITE_STMTSTATUS_VM_STEP` totals for completed SQLite statements.
     pub(crate) sqlite_vm_steps: u64,
+    /// Number of completed SQLite statements included in the exact VM total.
+    pub(crate) completed_sql_statements: u64,
+    /// Approximate SQLite progress callback count; not VM-step work.
+    pub(crate) progress_callbacks: u64,
     /// Aggregate `SQLITE_DBSTATUS_CACHE_HIT + CACHE_MISS` deltas.
     pub(crate) pager_page_acquisitions: u64,
     pub(crate) pager_cache_misses: u64,
+    /// Observed amount over the measured pager ceiling, if any. This does not
+    /// bound the possible runtime overshoot within one VM opcode.
+    pub(crate) pager_page_acquisition_overshoot: u64,
     pub(crate) decoded_records: usize,
     pub(crate) decoded_bytes: usize,
     pub(crate) block_reads: usize,
@@ -407,9 +422,10 @@ where
     let connection: &Connection = transaction;
     let pager_scope = agenturm_sqlite_metrics::PagerPageScope::start(connection)
         .map_err(|error| TieredHistoryError::Metrics(error.to_string()))?;
+    let vm_scope = agenturm_sqlite_metrics::StatementVmScope::start(connection)
+        .map_err(|error| TieredHistoryError::Metrics(error.to_string()))?;
     let progress_guard = agenturm_sqlite_metrics::PagerProgressGuard::install(
         connection,
-        max_vm_steps,
         max_pager_page_acquisitions,
     )
     .map_err(|error| TieredHistoryError::Metrics(error.to_string()))?;
@@ -428,8 +444,13 @@ where
     let progress = progress_guard
         .snapshot()
         .map_err(|error| TieredHistoryError::Metrics(error.to_string()))?;
+    let vm = vm_scope
+        .snapshot()
+        .map_err(|error| TieredHistoryError::Metrics(error.to_string()))?;
     drop(progress_guard);
-    state.work.sqlite_vm_steps = progress.vm_steps;
+    state.work.sqlite_vm_steps = vm.vm_steps;
+    state.work.completed_sql_statements = vm.completed_statements;
+    state.work.progress_callbacks = progress.progress_callbacks;
 
     match run_result {
         Ok(()) => {}
@@ -448,7 +469,13 @@ where
         .map_err(|error| TieredHistoryError::Metrics(error.to_string()))?;
     state.work.pager_page_acquisitions = pager.page_acquisitions();
     state.work.pager_cache_misses = pager.cache_misses;
-    if state.work.pager_page_acquisitions >= max_pager_page_acquisitions {
+    state.work.pager_page_acquisition_overshoot = state
+        .work
+        .pager_page_acquisitions
+        .saturating_sub(max_pager_page_acquisitions);
+    if state.work.pager_page_acquisitions > max_pager_page_acquisitions
+        || state.work.sqlite_vm_steps > max_vm_steps
+    {
         state.budget_incomplete = true;
     }
 
@@ -557,10 +584,24 @@ where
                 let ordinal = candidate.record_ordinal.ok_or(TieredHistoryError::Corrupt(
                     "archived candidate has no record ordinal",
                 ))?;
-                let Some(owner) = archive_owner_for_locator_v5(transaction, &locator, query)?
-                else {
-                    state.last_processed = Some(position_for(&candidate, snapshot.snapshot_id));
-                    continue;
+                let owner = match archive_owner_for_locator_v5(
+                    transaction,
+                    &locator,
+                    query,
+                    &mut state.work,
+                    max_locator_work_units,
+                    max_pager_page_acquisitions,
+                    pager_scope,
+                )? {
+                    ArchiveOwnerLookup::Authorized(owner) => owner,
+                    ArchiveOwnerLookup::Denied => {
+                        state.last_processed = Some(position_for(&candidate, snapshot.snapshot_id));
+                        continue;
+                    }
+                    ArchiveOwnerLookup::Budget => {
+                        state.budget_incomplete = true;
+                        break;
+                    }
                 };
                 if let std::collections::btree_map::Entry::Vacant(entry) =
                     block_cache.entry(block_id)
@@ -801,13 +842,12 @@ impl<'a> CandidateMerge<'a> {
                 )?;
                 match next {
                     Some(candidate) => self.heads[index] = Some(candidate),
-                    None if work.locator_work_units >= self.max_locator_work_units
-                        || pager_limit_reached(
+                    None if !self.streams[index].exhausted => {
+                        let _ = pager_limit_reached(
                             self.pager_scope,
                             self.max_pager_page_acquisitions,
                             work,
-                        )? =>
-                    {
+                        )?;
                         self.stopped_budget = true;
                         return Ok(None);
                     }
@@ -842,6 +882,9 @@ fn next_owner_candidate(
         if work.locator_work_units >= max_locator_work_units
             || pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)?
         {
+            return Ok(None);
+        }
+        if !charge_probe(work, max_locator_work_units, ProbeKind::LocatorVisit) {
             return Ok(None);
         }
         let mut sql = String::from(
@@ -960,9 +1003,6 @@ fn next_owner_candidate(
             event_id: candidate.event_id.clone(),
             revision: i64::from(candidate.revision),
         });
-        if !charge_probe(work, max_locator_work_units, ProbeKind::LocatorVisit) {
-            return Ok(None);
-        }
         if pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)? {
             return Ok(None);
         }
@@ -1053,12 +1093,12 @@ fn latest_revision_at_watermark(
         {
             return Ok(None);
         }
-        let Some(row) = rows.next()? else {
-            return Ok(None);
-        };
         if !charge_probe(work, max_locator_work_units, ProbeKind::LocatorVisit) {
             return Ok(None);
         }
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
         let revision = row.get::<_, i64>(0)?;
         let sequence = row.get::<_, i64>(1)?;
         if sequence <= 0 {
@@ -1686,16 +1726,32 @@ fn archive_owner_for_locator(
     ))
 }
 
+enum ArchiveOwnerLookup {
+    Authorized(EvidenceOwner),
+    Denied,
+    Budget,
+}
+
 fn archive_owner_for_locator_v5(
     transaction: &Transaction<'_>,
     locator: &ObservationLocator,
     query: &TieredHistoryQuery<'_>,
-) -> Result<Option<EvidenceOwner>, TieredHistoryError> {
+    work: &mut ReadWork,
+    max_locator_work_units: usize,
+    max_pager_page_acquisitions: u64,
+    pager_scope: &agenturm_sqlite_metrics::PagerPageScope<'_>,
+) -> Result<ArchiveOwnerLookup, TieredHistoryError> {
     let source_id = locator_source_id(transaction, locator)?;
     let mut saw_scope_mismatch = false;
     for owner in query.authorized_owners.iter().filter(|owner| {
         owner.source_id() == source_id && owner.session_id() == locator.session_id.as_deref()
     }) {
+        if work.locator_work_units >= max_locator_work_units
+            || pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)?
+            || !charge_probe(work, max_locator_work_units, ProbeKind::Revalidation)
+        {
+            return Ok(ArchiveOwnerLookup::Budget);
+        }
         match evidence_locator::validate_archive_scope_v5_in(
             transaction,
             locator,
@@ -1703,13 +1759,13 @@ fn archive_owner_for_locator_v5(
             owner.session_id(),
             owner.access_domain(),
         ) {
-            Ok(()) => return Ok(Some(owner.clone())),
+            Ok(()) => return Ok(ArchiveOwnerLookup::Authorized(owner.clone())),
             Err(EvidenceLocatorError::ScopeMismatch) => saw_scope_mismatch = true,
             Err(error) => return Err(error.into()),
         }
     }
     if saw_scope_mismatch {
-        return Ok(None);
+        return Ok(ArchiveOwnerLookup::Denied);
     }
     Err(TieredHistoryError::Corrupt(
         "archived V5 locator has no authorized exact owner",

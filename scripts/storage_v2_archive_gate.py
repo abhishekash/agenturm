@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed D08 archive footprint, safety, and decode evidence gate.
+"""Fail-closed D08 archive footprint, safety, and bounded-read evidence gate.
 
 The gate reads an explicit evidence bundle and inventories disposable fixture
 layouts under an artifact root. It never creates or repairs a store and never
@@ -25,7 +25,7 @@ import storage_v2_compact_gate as compact  # noqa: E402
 import storage_v2_compare as compare  # noqa: E402
 
 
-SCHEMA = "agenturm-storage-v2-archive-evidence/2"
+SCHEMA = "agenturm-storage-v2-archive-evidence/3"
 REQUIRED_FIXTURES = tuple(baseline.FAMILY_ORDER)
 SIZE_RATIO_NUMERATOR = 30
 SIZE_RATIO_DENOMINATOR = 100
@@ -35,7 +35,12 @@ SAFETY_TESTS = {
     "parity": "v2_d07_mixed",
     "corrupt_block": "v2_d07_corrupt",
 }
-DECODE_TEST = "v2_d08_decode_bounds"
+READ_BOUNDS_TEST = "v2_d08_bounded_read"
+OWNER_CAP_TEST = "v2_d08_owner_cap_and_nullable_cursor_plans_are_bounded"
+MAX_AUTHORIZED_OWNERS = 256
+PAGER_HARD_BOUND_TEST = "v2_d08_pager_hard_bound"
+GRANT_AUTHORITY_TEST = "v2_d08g_metadata_compaction_authority"
+OWNER_APPROVAL_REF = "owner-approval-2026-12-22"
 MAX_EVIDENCE_BYTES = 4 * 1024 * 1024
 MAX_LAYOUT_BYTES = 2 * 1024 * 1024 * 1024
 MAX_LAYOUT_FILES = 20_000
@@ -461,27 +466,41 @@ def _validate_safety(evidence, missing, failures):
     }
 
 
-def _validate_decode(evidence, missing, failures):
-    item = evidence.get("decode")
+def _validate_read_bounds(evidence, missing, failures):
+    item = evidence.get("read_bounds")
     if not isinstance(item, dict):
         _add_once(
             missing,
-            "decode Rust instrumentation: locator work, SQLite VM steps, "
-            "pager page acquisitions, and approved ceilings for sparse and continuous history",
+            "read_bounds Rust instrumentation: locator work, exact statement VM steps, "
+            "progress callbacks, pager page acquisitions, and approved ceilings",
         )
         return {"status": "BLOCKED", "missing": list(missing), "failures": []}
     candidate_sha = item.get("candidate_sha")
     if not isinstance(candidate_sha, str) or not HEX40.fullmatch(candidate_sha):
-        _add_once(missing, "decode.candidate_sha (instrumented Rust candidate)")
-    if item.get("test") != DECODE_TEST:
-        _add_once(missing, f"decode.test ({DECODE_TEST}; Rust instrumentation is not present)")
+        _add_once(missing, "read_bounds.candidate_sha (instrumented Rust candidate)")
+    if item.get("test") != READ_BOUNDS_TEST:
+        _add_once(
+            missing,
+            f"read_bounds.test ({READ_BOUNDS_TEST}; Rust instrumentation is not present)",
+        )
+    if item.get("owner_cap_test") != OWNER_CAP_TEST:
+        _add_once(missing, f"read_bounds.owner_cap_test ({OWNER_CAP_TEST})")
+    owner_limit = item.get("max_authorized_owners")
+    if owner_limit is None:
+        _add_once(missing, "read_bounds.max_authorized_owners")
+    elif not compact._nonnegative_integer(owner_limit) or owner_limit != MAX_AUTHORIZED_OWNERS:
+        _add_once(failures, "read_bounds.max_authorized_owners must equal 256")
+    if item.get("owner_cap_outcome") is None:
+        _add_once(missing, "read_bounds.owner_cap_outcome")
+    elif item.get("owner_cap_outcome") != "passed":
+        _add_once(failures, "read_bounds authorized-owner cap test did not pass")
     measurements = item.get("workloads")
     if not isinstance(measurements, dict):
-        _add_once(missing, "decode.workloads (sparse and continuous)")
+        _add_once(missing, "read_bounds.workloads (sparse and continuous)")
         measurements = {}
     for workload in ("sparse", "continuous"):
         result = measurements.get(workload)
-        label = f"decode.workloads.{workload}"
+        label = f"read_bounds.workloads.{workload}"
         if not isinstance(result, dict):
             _add_once(missing, f"{label} bounded-work measurements")
             continue
@@ -490,24 +509,30 @@ def _validate_decode(evidence, missing, failures):
             "max_locator_work_units",
             "sqlite_vm_steps",
             "max_sqlite_vm_steps",
+            "completed_sql_statements",
+            "progress_callbacks",
             "pager_page_acquisitions",
             "pager_cache_misses",
             "max_pager_page_acquisitions",
-            "decoded_uncompressed_bytes",
-            "max_decoded_uncompressed_bytes",
+            "pager_page_acquisition_overshoot",
+            "coverage",
         ):
             value = result.get(field)
             if value is None:
                 _add_once(missing, f"{label}.{field}")
-            elif not compact._nonnegative_integer(value):
+            elif field != "coverage" and not compact._nonnegative_integer(value):
                 _add_once(failures, f"{label}.{field} is not a nonnegative integer")
-        if not isinstance(result.get("approval_ref"), str) or not result["approval_ref"].strip():
-            _add_once(missing, f"{label}.approval_ref (approved numeric bounds)")
+        if result.get("approval_ref") != OWNER_APPROVAL_REF:
+            _add_once(
+                failures,
+                f"{label}.approval_ref does not match {OWNER_APPROVAL_REF}",
+            )
+        if result.get("coverage") != "complete":
+            _add_once(failures, f"{label} did not complete its bounded read")
         metrics = (
             ("locator_work_units", "max_locator_work_units"),
             ("sqlite_vm_steps", "max_sqlite_vm_steps"),
             ("pager_page_acquisitions", "max_pager_page_acquisitions"),
-            ("decoded_uncompressed_bytes", "max_decoded_uncompressed_bytes"),
         )
         for measured_field, bound_field in metrics:
             measured_value = result.get(measured_field)
@@ -519,9 +544,18 @@ def _validate_decode(evidence, missing, failures):
             ):
                 _add_once(
                     failures,
-                    f"{label}.{measured_field} exceeds its approved bound",
+                    f"{label}.{measured_field} exceeds its approved measured ceiling",
                 )
         acquisitions = result.get("pager_page_acquisitions")
+        maximum = result.get("max_pager_page_acquisitions")
+        overshoot = result.get("pager_page_acquisition_overshoot")
+        if (
+            compact._nonnegative_integer(acquisitions)
+            and compact._nonnegative_integer(maximum)
+            and compact._nonnegative_integer(overshoot)
+            and overshoot != max(0, acquisitions - maximum)
+        ):
+            _add_once(failures, f"{label}.pager_page_acquisition_overshoot is inconsistent")
         misses = result.get("pager_cache_misses")
         if (
             compact._nonnegative_integer(acquisitions)
@@ -539,8 +573,35 @@ def _validate_decode(evidence, missing, failures):
     }
 
 
+def _validate_candidate_proof(evidence, field, expected_test, label, missing, failures):
+    item = evidence.get(field)
+    if not isinstance(item, dict):
+        _add_once(missing, f"{label} candidate-bound proof ({expected_test})")
+        return {"status": "BLOCKED", "missing": list(missing), "failures": list(failures)}
+    candidate_sha = item.get("candidate_sha")
+    if not isinstance(candidate_sha, str) or not HEX40.fullmatch(candidate_sha):
+        _add_once(missing, f"{label}.candidate_sha")
+    if item.get("test") != expected_test:
+        _add_once(missing, f"{label}.test ({expected_test})")
+    if item.get("outcome") is None:
+        _add_once(missing, f"{label}.outcome")
+    elif item.get("outcome") != "passed":
+        _add_once(failures, f"{label} proof did not pass")
+    read_bounds = evidence.get("read_bounds")
+    measured_sha = read_bounds.get("candidate_sha") if isinstance(read_bounds, dict) else None
+    if measured_sha is None:
+        _add_once(missing, f"{label} matching read_bounds.candidate_sha")
+    elif item.get("candidate_sha") != measured_sha:
+        _add_once(failures, f"{label} is not bound to the measured read candidate")
+    return {
+        "status": _status(failures, missing),
+        "missing": list(missing),
+        "failures": list(failures),
+    }
+
+
 def evaluate_evidence(evidence, *, artifact_root=None, input_error=None):
-    """Evaluate the four D08 checks; PASS is possible only when all pass."""
+    """Evaluate D08 checks; PASS is possible only when all checks pass."""
     check_results = {}
     if input_error is not None:
         check_results = {
@@ -553,7 +614,9 @@ def evaluate_evidence(evidence, *, artifact_root=None, input_error=None):
                 "v2_d08_size",
                 "v2_d08_overhead",
                 "v2_d08_safety",
-                "v2_d08_decode",
+                "v2_d08_read_bounds",
+                "v2_d08_pager_hard_bound",
+                "v2_d08_grant_authority",
             )
         }
         return {"status": "FAIL", "checks": check_results, "fixtures": {}}
@@ -621,12 +684,32 @@ def evaluate_evidence(evidence, *, artifact_root=None, input_error=None):
         item for item in top_failures if not item.startswith("fixtures.")
     ]
     safety = _validate_safety(evidence, list(global_missing), list(global_failures))
-    decode = _validate_decode(evidence, list(global_missing), list(global_failures))
+    read_bounds = _validate_read_bounds(
+        evidence, list(global_missing), list(global_failures)
+    )
+    pager_hard_bound = _validate_candidate_proof(
+        evidence,
+        "pager_runtime_bound",
+        PAGER_HARD_BOUND_TEST,
+        "pager_runtime_bound",
+        list(global_missing),
+        list(global_failures),
+    )
+    grant_authority = _validate_candidate_proof(
+        evidence,
+        "grant_authority",
+        GRANT_AUTHORITY_TEST,
+        "grant_authority",
+        list(global_missing),
+        list(global_failures),
+    )
     check_results = {
         "v2_d08_size": size,
         "v2_d08_overhead": overhead,
         "v2_d08_safety": safety,
-        "v2_d08_decode": decode,
+        "v2_d08_read_bounds": read_bounds,
+        "v2_d08_pager_hard_bound": pager_hard_bound,
+        "v2_d08_grant_authority": grant_authority,
     }
     # Include global schema/layout failures in each affected check rather than
     # letting an invalid bundle appear to have completed with green rows.
@@ -681,7 +764,14 @@ def render_summary(report):
             f"{ratio_text:>7}  {row.get('status', 'BLOCKED')}"
         )
     lines.extend(["", "Check             Status", "----------------  -------"])
-    for name in ("v2_d08_size", "v2_d08_overhead", "v2_d08_safety", "v2_d08_decode"):
+    for name in (
+        "v2_d08_size",
+        "v2_d08_overhead",
+        "v2_d08_safety",
+        "v2_d08_read_bounds",
+        "v2_d08_pager_hard_bound",
+        "v2_d08_grant_authority",
+    ):
         lines.append(f"{name:<17} {report['checks'][name]['status']}")
     lines.extend(["", f"OVERALL: {report['status']}"])
     for name, result in report["checks"].items():

@@ -373,9 +373,14 @@ impl CompactStore {
         v2_projections::revoke_bound_content(&self.connection, scope)
     }
 
-    /// Creates or renews an exact metadata-only archive grant. This additive
-    /// API is available only on a fresh compact-V5 candidate; V4 and earlier
-    /// formats keep their exact original grant contract.
+    /// Creates or renews an exact metadata-only grant. This additive API is
+    /// available only on a fresh compact-V5 candidate; V4 and earlier formats
+    /// keep their exact original grant contract.
+    ///
+    /// D08G currently persists this grant but does not connect it to
+    /// [`HistoryCompactionGrant`] or authorize the internal compaction path.
+    /// It is not an operational archive-activation API until a separate
+    /// candidate-only bridge is implemented and qualified.
     pub fn grant_evidence_metadata(&mut self, scope: &MetadataGrantScope) -> Result<MetadataGrant> {
         self.require_metadata_grant_format()?;
         self.verify_write_admission().map_err(map_candidate_error)?;
@@ -383,7 +388,9 @@ impl CompactStore {
         v2_projections::grant_metadata(&self.connection, scope)
     }
 
-    /// Revokes exactly the named compact-V5 metadata grant binding.
+    /// Revokes exactly the named compact-V5 metadata grant binding. Revocation
+    /// currently affects persisted metadata-grant state only; it is not wired
+    /// to the internal history compactor.
     pub fn revoke_evidence_metadata(&mut self, scope: &MetadataGrantScope) -> Result<bool> {
         self.require_metadata_grant_format()?;
         self.verify_write_admission().map_err(map_candidate_error)?;

@@ -28,7 +28,8 @@ use evidence_blocks::{
     read_evidence_block_by_id_in,
 };
 use evidence_envelope::EvidenceEnvelopeV4;
-use rusqlite::{Connection, params};
+use rusqlite::types::Value;
+use rusqlite::{Connection, params, params_from_iter};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1086,7 +1087,11 @@ fn v2_d05_v5_indexed_stream_preserves_order_and_reports_bounded_work() {
     vm_bounded.budgets.max_vm_steps = Some(1);
     vm_bounded.budgets.max_pager_page_acquisitions = Some(100_000);
     let vm_incomplete = page_v5(&connection, &vm_bounded, |_| true);
-    assert!(vm_incomplete.work.sqlite_vm_steps <= 1);
+    assert!(
+        vm_incomplete.work.sqlite_vm_steps > 1,
+        "exact completed-statement VM work is measured after this approximate interruption boundary"
+    );
+    assert!(vm_incomplete.work.progress_callbacks > 0);
     assert!(matches!(
         vm_incomplete.coverage,
         Coverage::Incomplete { .. }
@@ -1097,7 +1102,22 @@ fn v2_d05_v5_indexed_stream_preserves_order_and_reports_bounded_work() {
     page_bounded.budgets.max_vm_steps = Some(100_000);
     page_bounded.budgets.max_pager_page_acquisitions = Some(1);
     let page_incomplete = page_v5(&connection, &page_bounded, |_| true);
-    assert!(page_incomplete.work.pager_page_acquisitions <= 1);
+    assert!(page_incomplete.work.pager_page_acquisitions >= 1);
+    println!(
+        "D08_PAGER_BUDGET max=1 measured={} overshoot={} callbacks={} coverage={:?}",
+        page_incomplete.work.pager_page_acquisitions,
+        page_incomplete.work.pager_page_acquisition_overshoot,
+        page_incomplete.work.progress_callbacks,
+        page_incomplete.coverage,
+    );
+    assert_eq!(
+        page_incomplete.work.pager_page_acquisition_overshoot,
+        page_incomplete
+            .work
+            .pager_page_acquisitions
+            .saturating_sub(1),
+        "report measured overshoot rather than claiming a strict callback-time ceiling"
+    );
     assert!(matches!(
         page_incomplete.coverage,
         Coverage::Incomplete { .. }
@@ -1132,7 +1152,7 @@ fn v2_d05_v5_indexed_stream_preserves_order_and_reports_bounded_work() {
 }
 
 #[test]
-fn v2_d08_decode_bounds() {
+fn v2_d08_bounded_read() {
     let scratch = Scratch::new();
     let connection = database_at(scratch.path());
     let mut event_ids = Vec::new();
@@ -1196,23 +1216,286 @@ fn v2_d08_decode_bounds() {
         );
         assert!(matches!(result.coverage, Coverage::Complete));
         println!(
-            "D08_METRIC workload={name} locator_work_units={} locator_visits={} latest_revision_probes={} revalidation_probes={} sqlite_vm_steps={} pager_page_acquisitions={} pager_cache_misses={} decoded_uncompressed_bytes={} decoded_records={} block_reads={}",
+            "D08_METRIC workload={name} locator_work_units={} locator_visits={} latest_revision_probes={} revalidation_probes={} sqlite_vm_steps={} completed_sql_statements={} progress_callbacks={} pager_page_acquisitions={} pager_cache_misses={} pager_overshoot={} decoded_uncompressed_bytes={} decoded_records={} block_reads={} coverage={:?}",
             result.work.locator_work_units,
             result.work.locator_visits,
             result.work.latest_revision_probes,
             result.work.revalidation_probes,
             result.work.sqlite_vm_steps,
+            result.work.completed_sql_statements,
+            result.work.progress_callbacks,
             result.work.pager_page_acquisitions,
             result.work.pager_cache_misses,
+            result.work.pager_page_acquisition_overshoot,
             result.work.decoded_bytes,
             result.work.decoded_records,
             result.work.block_reads,
+            result.coverage,
         );
         outcomes.push((name, result.work));
         drop(connection);
     }
     assert!(outcomes[0].1.locator_work_units > outcomes[1].1.locator_work_units);
     assert!(outcomes[0].1.decoded_bytes > outcomes[1].1.decoded_bytes);
+}
+
+#[test]
+fn v2_d08_locator_work_counts_every_read_before_execution() {
+    let connection = database();
+    seed(
+        &connection,
+        1,
+        "harness.alpha",
+        1,
+        "session-a",
+        "archived",
+        0,
+        1,
+        1,
+        Some(WORKER_A),
+        Some(TURN_A),
+        "archived",
+    );
+    archive(&connection, &[("archived", 0)]);
+    v5_locator_index::install_fresh_schema(&connection).expect("install V5 stream index");
+    let owners = [owner("harness.alpha", "session-a")];
+    let mut query = request(&owners, 10, None);
+    query.latest_revision_only = true;
+    query.budgets.max_locator_work_units = Some(6);
+    query.budgets.max_vm_steps = Some(100_000);
+    query.budgets.max_pager_page_acquisitions = Some(100_000);
+
+    let result = page_v5(&connection, &query, |_| true);
+    assert_eq!(
+        ids(&result),
+        vec![("harness.alpha".into(), "archived".into(), 0)]
+    );
+    assert_eq!(
+        result.work.locator_visits, 3,
+        "one stream row, one latest-revision row, and one empty stream-exhaustion lookup"
+    );
+    assert_eq!(result.work.latest_revision_probes, 1);
+    assert_eq!(
+        result.work.revalidation_probes, 2,
+        "charge candidate resolution and archived-scope locator revalidation"
+    );
+    assert_eq!(result.work.locator_work_units, 6);
+    assert!(matches!(result.coverage, Coverage::Complete));
+}
+
+#[test]
+fn v2_d08_incomplete_page_resumes_without_duplicates_or_omissions() {
+    let connection = database();
+    for index in 0_i64..10 {
+        let event_id = format!("resume-{index:02}");
+        seed(
+            &connection,
+            1,
+            "harness.alpha",
+            1,
+            "session-a",
+            &event_id,
+            0,
+            index + 1,
+            u64::try_from(index + 1).expect("positive timestamp"),
+            Some(WORKER_A),
+            Some(TURN_A),
+            &event_id,
+        );
+    }
+    v5_locator_index::install_fresh_schema(&connection).expect("install V5 stream index");
+    let owners = [owner("harness.alpha", "session-a")];
+    let mut bounded = request(&owners, 20, None);
+    bounded.budgets.max_locator_work_units = Some(4);
+    bounded.budgets.max_vm_steps = Some(100_000);
+    bounded.budgets.max_pager_page_acquisitions = Some(100_000);
+    let first = page_v5(&connection, &bounded, |_| true);
+    assert!(matches!(first.coverage, Coverage::Incomplete { .. }));
+    assert!(!first.page.observations.is_empty());
+    let cursor = match &first.coverage {
+        Coverage::Incomplete {
+            before: Some(cursor),
+            ..
+        } => cursor.clone(),
+        coverage => panic!("incomplete page must expose an exclusive resume cursor: {coverage:?}"),
+    };
+
+    let mut continuation = request(&owners, 20, Some(&cursor));
+    continuation.budgets.max_locator_work_units = Some(100);
+    continuation.budgets.max_vm_steps = Some(100_000);
+    continuation.budgets.max_pager_page_acquisitions = Some(100_000);
+    let second = page_v5(&connection, &continuation, |_| true);
+    assert!(matches!(second.coverage, Coverage::Complete));
+
+    let expected = (0_i64..10)
+        .map(|index| ("harness.alpha".to_owned(), format!("resume-{index:02}"), 0))
+        .collect::<Vec<_>>();
+    let combined = ids(&second)
+        .into_iter()
+        .chain(ids(&first))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        combined, expected,
+        "resume has neither duplicates nor omissions"
+    );
+}
+
+#[test]
+fn v2_d08_watermark_between_revisions_selects_visible_revision() {
+    let connection = database();
+    seed(
+        &connection,
+        1,
+        "harness.alpha",
+        1,
+        "session-a",
+        "revised",
+        0,
+        10,
+        10,
+        Some(WORKER_A),
+        Some(TURN_A),
+        "visible-at-watermark",
+    );
+    seed(
+        &connection,
+        1,
+        "harness.alpha",
+        1,
+        "session-a",
+        "revised",
+        1,
+        20,
+        20,
+        Some(WORKER_A),
+        Some(TURN_A),
+        "above-watermark",
+    );
+    v5_locator_index::install_fresh_schema(&connection).expect("install V5 stream index");
+    let owners = [owner("harness.alpha", "session-a")];
+    let mut query = request(&owners, 10, None);
+    query.latest_revision_only = true;
+    query.budgets.max_locator_work_units = Some(100);
+    query.budgets.max_vm_steps = Some(100_000);
+    query.budgets.max_pager_page_acquisitions = Some(100_000);
+
+    let result = page_v5_at(&connection, &query, 15, |_| true);
+    assert_eq!(
+        ids(&result),
+        vec![("harness.alpha".into(), "revised".into(), 0)]
+    );
+    assert!(matches!(result.coverage, Coverage::Complete));
+}
+
+#[test]
+fn v2_d08_owner_cap_and_nullable_cursor_plans_are_bounded() {
+    let connection = database();
+    seed(
+        &connection,
+        1,
+        "harness.alpha",
+        1,
+        "session-a",
+        "bounded-owner",
+        0,
+        1,
+        1,
+        Some(WORKER_A),
+        Some(TURN_A),
+        "bounded-owner",
+    );
+    v5_locator_index::install_fresh_schema(&connection).expect("install V5 stream index");
+
+    let mut owners = vec![owner("harness.alpha", "session-a")];
+    owners.extend((0..255).map(|index| owner(&format!("fixture.owner-{index:04}"), "session-a")));
+    let mut at_cap = request(&owners, 10, None);
+    at_cap.budgets.max_locator_work_units = Some(10_000);
+    at_cap.budgets.max_vm_steps = Some(1_000_000);
+    at_cap.budgets.max_pager_page_acquisitions = Some(100_000);
+    let result = page_v5(&connection, &at_cap, |_| true);
+    assert_eq!(
+        ids(&result),
+        vec![("harness.alpha".into(), "bounded-owner".into(), 0)]
+    );
+    assert!(matches!(result.coverage, Coverage::Complete));
+
+    owners.push(owner("fixture.owner-over-cap", "session-a"));
+    let mut over_cap = request(&owners, 10, None);
+    over_cap.budgets.max_locator_work_units = Some(10_000);
+    over_cap.budgets.max_vm_steps = Some(1_000_000);
+    over_cap.budgets.max_pager_page_acquisitions = Some(100_000);
+    let transaction = connection
+        .unchecked_transaction()
+        .expect("begin over-cap validation read");
+    let error = query_v5_in(
+        &transaction,
+        &over_cap,
+        ResolvedCompactSnapshot {
+            snapshot_id: ReadSnapshot::new(SNAPSHOT, None),
+            history_watermark: SNAPSHOT as i64,
+        },
+        |_| true,
+    )
+    .expect_err("257 owners must be rejected before stream materialization");
+    assert!(matches!(
+        error,
+        tiered_history::TieredHistoryError::Invalid("authorized owner count exceeds its bound")
+    ));
+
+    for session in [None, Some("session-a")] {
+        for with_cursor in [false, true] {
+            let cursor_clause = if with_cursor {
+                " AND (locator.observed_at_unix_ns, locator.event_id COLLATE BINARY,
+                        locator.revision) < (?3, ?4 COLLATE BINARY, ?5)"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "EXPLAIN QUERY PLAN
+                 SELECT locator.event_id, source.source_id
+                 FROM agenturm_v4_observation_locators AS locator
+                 JOIN agenturm_v2_source_keys AS source
+                   ON source.source_key=locator.source_key
+                 WHERE locator.source_key=?1
+                   AND locator.session_id IS ?2
+                   AND locator.state IN ('hot', 'archive')
+                   {cursor_clause}
+                 ORDER BY locator.observed_at_unix_ns DESC,
+                          locator.event_id COLLATE BINARY DESC,
+                          locator.revision DESC
+                 LIMIT 1"
+            );
+            let mut bindings = vec![
+                Value::Integer(1),
+                session.map_or(Value::Null, |value| Value::Text(value.to_owned())),
+            ];
+            if with_cursor {
+                bindings.extend([
+                    Value::Integer(100),
+                    Value::Text("cursor-event".to_owned()),
+                    Value::Integer(0),
+                ]);
+            }
+            let plan = connection
+                .prepare(&sql)
+                .expect("prepare nullable owner/cursor plan")
+                .query_map(params_from_iter(bindings.iter().cloned()), |row| {
+                    row.get::<_, String>(3)
+                })
+                .expect("explain nullable owner/cursor plan")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("collect nullable owner/cursor plan");
+            let details = plan.join("\n").to_ascii_uppercase();
+            assert!(
+                details.contains("AGENTURM_V5_ACTIVE_LOCATORS_BY_OWNER_TIME"),
+                "session={session:?} cursor={with_cursor}: {details}"
+            );
+            assert!(
+                !details.contains("TEMP B-TREE"),
+                "session={session:?} cursor={with_cursor}: {details}"
+            );
+        }
+    }
 }
 
 #[test]
