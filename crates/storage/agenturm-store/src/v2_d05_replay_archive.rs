@@ -99,6 +99,7 @@ fn admit_initial(
         true,
         true,
         matches!(format, FixtureFormat::V4),
+        false,
     )
     .expect("admit initial observation");
     let sequence = match outcome {
@@ -228,6 +229,7 @@ fn v2_d05_replay_archive_same_digest_is_zero_write_with_authoritative_receipt() 
             true,
             true,
             true,
+            false,
         )
         .expect("replay archived event"),
         CommitOutcome::Replay
@@ -283,6 +285,7 @@ fn v2_d05_replay_archive_different_digest_is_event_conflict() {
             true,
             true,
             true,
+            false,
         ),
         Err(AdmissionError::EventConflict { event_id }) if event_id == "d05-event"
     ));
@@ -303,6 +306,7 @@ fn v2_d05_replay_archive_hot_row_still_uses_existing_duplicate_path() {
             true,
             true,
             true,
+            false,
         )
         .expect("replay retained hot event"),
         CommitOutcome::Replay
@@ -338,6 +342,7 @@ fn v2_d05_replay_archive_missing_hot_row_with_hot_locator_fails_closed() {
             true,
             true,
             true,
+            false,
         ),
         Err(AdmissionError::Locator(
             evidence_locator::EvidenceLocatorError::CorruptState(_)
@@ -358,7 +363,7 @@ fn v2_d05_replay_archive_older_retired_revision_replays_original_receipt() {
     let initial_event = observation_at_revision(1, "original");
     let initial = batch(None, "cursor-one", initial_event.clone());
     let initial_sequence =
-        match admit_compact_batch_for_format(&mut connection, &initial, true, true, true)
+        match admit_compact_batch_for_format(&mut connection, &initial, true, true, true, false)
             .expect("admit expired revision one")
         {
             AdmissionOutcome::Committed { sequence, inserted } => {
@@ -374,7 +379,7 @@ fn v2_d05_replay_archive_older_retired_revision_replays_original_receipt() {
         observation_at_revision(2, "correction"),
     );
     assert!(matches!(
-        admit_compact_batch_for_format(&mut connection, &correction, true, true, true)
+        admit_compact_batch_for_format(&mut connection, &correction, true, true, true, false)
             .expect("admit expired correction at revision two"),
         AdmissionOutcome::Committed { inserted: 0, .. }
     ));
@@ -410,7 +415,7 @@ fn v2_d05_replay_archive_older_retired_revision_replays_original_receipt() {
     let counts_before_replay = admission_counts(&connection);
     let changes_before_replay = connection.total_changes();
     assert_eq!(
-        admit_compact_batch_for_format(&mut connection, &initial, true, true, true)
+        admit_compact_batch_for_format(&mut connection, &initial, true, true, true, false)
             .expect("replay original revision-one request"),
         AdmissionOutcome::Replay {
             sequence: initial_sequence
@@ -447,6 +452,7 @@ fn v2_d05_replay_archive_v3_without_locator_table_is_unaffected() {
             true,
             true,
             true,
+            false,
             false,
         )
         .expect("replay v3 hot event without v4 locator schema"),

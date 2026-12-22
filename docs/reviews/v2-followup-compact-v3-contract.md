@@ -1,40 +1,54 @@
 # Agenturm V2 Follow-up Storage Contract
 
-**Status:** Orchestrator proposal for D02, D06, E05 and E06
+**Status:** Implemented follow-up format family v3/v4/v5 (E06 rollups unadvertised opt-in); v6 proposal only
 **Base:** `89f6fd43f2c462ad16643825edb397c26f87e811` (C25 merged)
-**Scope:** Explicit compact-library format only; no application-store cutover
+**Scope:** Explicit compact-library formats only; no application-store cutover
 
 ## Decision
 
-The four follow-up tasks target the explicit SQLite `CompactStore`, not legacy
-`Store::open`, and share one new, fresh-only compact format contract: **format
-version 3**. The target SQLite `user_version` remains 36 and the existing
-compact format marker remains `agenturm.storage-v2.schema-36.compact`; the
-private `storage_format_version` becomes `3`.
+The follow-up tasks target the explicit SQLite `CompactStore`, not legacy
+`Store::open`, and use one fresh-only compact format family:
 
-This is a forward-only schema addition, not a migration:
+- **Format version 3** for D02, D06, E05 and E06 schema objects.
+- **Format version 4** for D03 exact evidence locators.
+- **Format version 5** for compact content and metadata grants.
 
-- Format-v1 and format-v2 object inventories remain exact and unchanged.
-- `open_existing` continues to open valid v1/v2 files without rewriting them.
+Every version keeps SQLite `user_version=36` and the existing compact format
+marker `agenturm.storage-v2.schema-36.compact`; the private
+`storage_format_version` is `3`, `4` or `5` respectively.
+
+This is a forward-only schema family, not a migration:
+
+- Format-v1 and format-v2 object inventories remain exact and unchanged, and
+  retain only their original advertised capabilities.
+- Format-v3 preserves v2 and adds the exact D02/D06/E05/E06 objects listed
+  below. Format-v4 preserves v3 and adds only the D03 exact evidence locator
+  ledger. Format-v5 preserves v4 and widens only the fresh content-grant
+  constraint to allow approved metadata kinds; compact content and metadata
+  grant APIs require format v5.
+- `open_existing` continues to open valid files of any supported format version
+  without rewriting them.
 - Existing `create_fresh` behavior remains v2 for source and behavior
-  compatibility. A distinct `create_fresh_v3` path creates the new shape.
-- No automatic v1/v2-to-v3 migration, `Store::open` switch, app-startup switch,
-  collector routing change, or v1 fallback is permitted.
-- A v1/v2 call to a v3-only operation returns the typed unsupported-capability
-  error before issuing SQL.
+  compatibility. Distinct `create_fresh_v3`, `create_fresh_v4` and
+  `create_fresh_v5` paths create the later shapes.
+- No automatic migration between compact format versions, `Store::open` switch,
+  app-startup switch, collector routing change, or v1 fallback is permitted.
+- A call to an operation gated to a format version not present in the opened
+  file returns the typed unsupported-capability error before issuing SQL.
 
-The v3 API is available only through the explicit `CompactStore` handle, after
-the current private database, writer-lease and owner-only permissions checks.
-The existing C24 zero-argument `CompactStore::supported_capabilities()` API is
-preserved. `available_capabilities(&self)` reports the opened file's actual
-version-specific capabilities.
+The v3/v4/v5 APIs are available only through the explicit `CompactStore` handle,
+after the current private database, writer-lease and owner-only permissions
+checks. The existing C24 zero-argument `CompactStore::supported_capabilities()`
+API is preserved. `available_capabilities(&self)` reports the opened file's
+exact version-specific capability set.
 
 There is currently no compact-aware backup/restore API: the existing backup
-surface is the legacy schema-35 `Store` path. Do not send format-v3 files
-through it. `BackupRestore` is not in the v3 capability set; backup/restore
-remains unavailable for explicit compact files until D07 adds a compact-aware
-path, per the Beads dependency graph. D07 must validate all v3 objects and
-payloads, and disable grants in the restored copy without changing the source.
+surface is the legacy schema-35 `Store` path. Do not send compact files through
+it. `BackupRestore` is not in any v1-v5 advertised capability set;
+backup/restore remains unavailable for explicit compact files until D07 adds a
+compact-aware path, per the Beads dependency graph. D07 must validate all
+compact schema objects and payloads, and disable grants in the restored copy
+without changing the source.
 
 ## Frozen schema, capabilities, and module interfaces
 
@@ -60,6 +74,13 @@ inventories:
   primary key. The five
   fragments are D02, D06, E05, and the two E06 reducer fragments. Never derive
   the v2 expected inventory from the v3 schema.
+- v4: exact v3 inventory plus only the D03 exact evidence locator ledger:
+  tables `agenturm_v4_observation_locators` and
+  `agenturm_v4_locator_manifest`, and index
+  `agenturm_v4_observation_locators_by_sequence`.
+- v5: exact v4 inventory with only the fresh content-grant constraint widened
+  to admit approved content and metadata kinds; compact content/metadata grant
+  operations require format v5.
 
 The replay lookup budget is normative: an overflow digest read is one exact
 `(source_id,event_id,revision)` primary-key probe; the surrounding replay lookup
@@ -100,35 +121,60 @@ The C24 `supported_capabilities()` method and
 `SUPPORTED_COMPACT_CAPABILITIES` remain the exact six-item v1 list. The
 instance-level `available_capabilities(&self)` sets are:
 
-| Version | Exact capability set |
-|---|---|
-| v1 | `BatchAdmission`, `ObservationHistory`, `TurnHistory`, `WorkerHistory`, `SessionRoster`, `UsageProjection` |
-| v2 | v1 plus `TelemetryAdmission`, `PushExport` |
-| v3 | v2 plus `EvidenceBlocks`, `ReplayIndex`, `WorkSummaries`, `UsageRollups`, `HostRollups` |
+| Version | Exact advertised capability set | Additional format-gated surface |
+|---|---|---|
+| v1 | `BatchAdmission`, `ObservationHistory`, `TurnHistory`, `WorkerHistory`, `SessionRoster`, `UsageProjection` | Baseline compact schema and APIs |
+| v2 | v1 plus `TelemetryAdmission`, `PushExport` | v2 telemetry admission and push export |
+| v3 | v2 plus `EvidenceBlocks` only | D02/D06/E05/E06 schema; D06 replay/index wiring, E05 test-only hooks, and unadvertised E06 opt-in rollup lifecycle |
+| v4 | v3 plus `ExactEvidenceLocators` | D03 exact locator ledger; unlocated evidence archival is disabled |
+| v5 | Same exact set as v4 | Compact content and metadata grants gated on format v5; `ContentGrants` is not advertised |
 
-Add these five capability variants without changing existing variant
-semantics. A capability is advertised only when its API and required hooks are
-integrated. Every v3-only operation calls `require_capability` before SQL. On
-v1/v2 it returns `StoreError::UnsupportedCompactCapability` and performs no
-write. Capability lists are not unions across file versions. This rule applies
-to production-facing operations.
+`ReplayIndex`, `WorkSummaries`, `UsageRollups`, `HostRollups` and
+`ContentGrants` remain unadvertised in every v1-v5 set. Existing capability
+variants keep their semantics; do not add unadvertised variants to an existing
+set. Advertising or enabling rollups on compact files requires the explicit v6
+contract below. Every version-gated operation calls `require_capability` or its
+format gate before SQL. It returns `StoreError::UnsupportedCompactCapability`
+and performs no write when the opened file lacks that version or capability.
+Capability lists are not unions across file versions. This rule applies to
+production-facing operations.
 
-**Integration status (2026-12-22):** the table above is the target contract,
-not a claim that every family is implemented. Fresh v3/v4/v5 files advertise
-`EvidenceBlocks` and `WorkSummaries` (v4/v5 also advertise
-`ExactEvidenceLocators`); `ReplayIndex`, `UsageRollups` and `HostRollups` are
-not advertised on this base. E05 work-summary admission, correction, bounded
-backfill, recheck and authorized snapshot-fenced read lifecycle are integrated
-production APIs re-exported from `agenturm_store`; no `#[cfg(test)]` E05
-facade helpers remain. The production compact retention-prune hook is **not**
-integrated on this base: E05 provides `recheck_work_summaries_in` and
-`recheck_work_summaries`, and tests use a bounded test-only retention-state
-helper; no compact `Retention` capability is advertised. Deferred production
-prune integration is tracked under F01/F03/F05 and remains required before
-claiming a complete E05 retention lifecycle. D06 replay/index validation is
-wired into admission and integrity orchestration but is not advertised as a
-standalone capability. The v1/v2 inventories and `create_fresh` behavior
-remain unchanged.
+E06 usage/host rollup tables exist in the v3 schema, but E06 lifecycle APIs are
+never advertised or activated by v1-v5 capabilities or default admission. They
+require explicit non-advertised opt-in on a fresh empty private v3+ store and an
+explicitly configured rollup calendar before admissions; the persisted
+`e06.rollup_lifecycle_opt_in` marker lets interrupted retention resume.
+Pre-existing v1-v5 histories remain gated and never report incomplete totals.
+Calendar configuration applies only to future admissions: reconfiguring does
+not reassign stored buckets, and corrections to an existing rollup locator
+resolve against its original target bucket identity. E06 locators bound each
+row's target count, byte size and identity lengths, but they are deliberately
+exempt from observation-retention deletion: bucket tombstones and expired-key
+indexes persist so a later moved correction is recognized and cannot double
+count folded evidence. Opt-in stores therefore accept `agenturm_store_meta`
+locator metadata growth proportional to admitted E06 events even after
+observations are pruned.
+
+**Integration status (2026-12-22):** the v3, v4 and v5 fresh stores validate
+their exact inventories. Fresh v3/v4/v5 files advertise `EvidenceBlocks` and
+`WorkSummaries` (v4/v5 also advertise `ExactEvidenceLocators`); `ReplayIndex`,
+`UsageRollups` and `HostRollups` are not advertised on this base. E05
+work-summary admission, correction, bounded backfill, recheck and authorized
+snapshot-fenced read lifecycle are integrated production APIs re-exported from
+`agenturm_store`; no `#[cfg(test)]` E05 facade helpers remain. The production
+compact retention-prune hook is **not** integrated on this base: E05 provides
+`recheck_work_summaries_in` and `recheck_work_summaries`, and tests use a
+bounded test-only retention-state helper; no compact `Retention` capability is
+advertised. Deferred production prune integration is tracked under F01/F03/F05
+and remains required before claiming a complete E05 retention lifecycle. D06
+replay/index validation is wired into admission and integrity orchestration but
+is not advertised as a standalone capability. Fresh-v4 adds
+`ExactEvidenceLocators` and disables unlocated evidence archival. Fresh-v5 adds
+compact content and metadata grant APIs gated on format v5. E06's admission,
+correction, reconfiguration, retention and authorized-read lifecycle is
+implemented behind its explicit fresh-empty opt-in above and remains
+unadvertised. The v1/v2 inventories and `create_fresh` behavior remain
+unchanged.
 The current `check_integrity()` validates SQLite structure and D06 replay
 consistency, but does not scan D02 evidence BLOBs; D02 headers and frames are
 validated when blocks are read. Do not treat this as whole-store payload
@@ -317,7 +363,43 @@ used by both fresh creation and exact-shape validation. Each worker defines
 one or (E06) two isolated module schema fragments and transaction-level helpers, but may not
 register DDL, change format markers, edit shared schema validators, or wire
 cross-module hooks. The orchestrator owns the final object inventory and
-coordinates all fragments before v3 is exposed.
+coordinates all fragments before v3 is exposed. Format v4 adds only the D03
+locator ledger fragment, and format v5 widens only the fresh content-grant
+constraint for approved metadata kinds.
+
+## Format v6 contract (proposal; not implemented)
+
+No compact format v6 is created or opened. Advertising or enabling E06 usage
+and host rollups requires a new explicit format v6 contract rather than
+changing v1-v5 inventories or treating pre-existing history as complete:
+
+- **Exact inventory and capabilities:** define the exact v6 schema inventory
+  and capability set by adding `UsageRollups` and `HostRollups` to the v5
+  capability set, while leaving v1-v5 inventories, advertised sets and
+  `create_fresh` behavior unchanged.
+- **Fresh-only lifecycle plus legacy handling:** provide a fresh-only v6 path
+  and either deterministic backfill of pre-existing observations into rollup
+  buckets under a persisted, explicitly configured calendar, or an explicit
+  incomplete legacy-history marker. Pre-existing histories must never report
+  incomplete totals as complete.
+- **Zero-timestamp policy:** document and enforce a zero-timestamp policy that
+  never silently buckets an unbucketable event at Unix epoch 1970.
+- **Bounded lifecycle:** preserve the per-event locator with bounded row size,
+  target count and identity lengths plus cursor-driven retention lifecycle
+  validated by the E06 implementation, including explicit calendar
+  reconfiguration, correction against original target bucket identity,
+  tombstoned revisions, derived partial-coverage reasons and resumable
+  retention. Retained locator rows are not bounded by retention count because
+  folded bucket evidence needs original target identities to prevent late
+  moved corrections from double counting.
+- **Validation and scope:** validate v6 creation/reopen/exact-shape checks,
+  authorized snapshot reads, rollback and corruption behavior, and prove v1-v5
+  files remain unchanged and gated. A v6 contract does not imply production
+  wiring, application cutover, provider-specific branches or C10 qualification.
+
+Until that contract is implemented, v1-v5 inventories, reopened historical
+stores, default admission and unopted fresh stores remain unchanged, and
+`UsageRollups`/`HostRollups` stay unadvertised.
 
 ## Ownership and integration
 

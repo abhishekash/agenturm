@@ -20,6 +20,27 @@
 //! It does not relabel or convert a schema-35 database, switch the legacy
 //! default, or fall back to V1 for unsupported compact capabilities.
 //!
+//! E06 usage/host rollup lifecycle APIs are unadvertised and never activated by
+//! the v1-v5 capability inventories or default admission. They require an
+//! explicit non-advertised opt-in on a fresh, empty, private v3+ store and an
+//! explicit rollup calendar before admission; that opt-in marker is persisted so
+//! an interrupted retention job can resume after a crash, while pre-existing
+//! v1-v5 histories remain gated and never report incomplete rollup totals. The
+//! calendar applies only to future admissions: reconfiguring it does not
+//! retroactively reassign stored buckets, which retain their original zone and
+//! label identity.
+//!
+//! Advertising or enabling these capabilities for existing formats requires a
+//! new explicit format version (v6) contract, not an inventory change to v1-v5:
+//! v6 must define an exact capability inventory adding `UsageRollups` and
+//! `HostRollups` to v5, a fresh-only creation path plus either deterministic
+//! backfill of pre-existing observations into rollup buckets under a persisted,
+//! explicitly configured calendar or an explicit incomplete legacy-history
+//! marker, a documented zero-timestamp policy that never silently assigns 1970,
+//! and the bounded per-event locator and cursor-driven retention lifecycle
+//! validated here. Until that contract is implemented, v1-v5 inventories,
+//! reopened historical stores, and unopted admission remain unchanged.
+//!
 //! C10's alternate hybrid-index and unbounded-usage probes remain
 //! `cfg(test)` diagnostics and are not part of this production contract.
 
@@ -31,9 +52,10 @@ use crate::evidence_blocks::{
     EvidenceArchiveReport, EvidenceBlockError, EvidenceOwner, EvidenceRecord, StoredEvidenceBlock,
 };
 use crate::evidence_locator;
-use crate::host_rollup;
+use crate::host_rollup::{self, HostRollupPage, HostRollupQuery};
 use crate::replay_index;
-use crate::usage_rollup;
+use crate::rollup_bucket::RollupCalendar;
+use crate::usage_rollup::{self, UsageRollupPage, UsageRollupQuery};
 use crate::v2_admission::{self, AdmissionError};
 use crate::v2_history;
 use crate::v2_identity;
@@ -195,6 +217,7 @@ const V4_COMPACT_CAPABILITIES: &[CompactCapability] = &[
 const FORMAT_V3: i64 = 3;
 const FORMAT_V4: i64 = 4;
 const FORMAT_V5: i64 = 5;
+const ROLLUP_LIFECYCLE_OPT_IN_KEY: &str = "e06.rollup_lifecycle_opt_in";
 
 const FORMAT_KEY: &str = "storage_format";
 const VERSION_KEY: &str = "storage_format_version";
@@ -258,6 +281,11 @@ impl std::error::Error for CandidateError {}
 pub struct CompactStore {
     connection: Connection,
     format_contract_version: i64,
+    /// Explicit non-advertised opt-in for the E06 rollup lifecycle. It is only
+    /// available on an empty fresh v3+ store so pre-existing histories cannot
+    /// silently report incomplete rollup totals.
+    rollup_lifecycle_enabled: bool,
+    created_fresh: bool,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     writer_lease: Option<WriterLease>,
 }
@@ -1299,9 +1327,13 @@ impl CompactStore {
                 .verify_admission()
                 .map_err(|error| CandidateError::WriterLease(error.to_string()))?;
 
+            let rollup_lifecycle_enabled =
+                metadata_value(&connection, ROLLUP_LIFECYCLE_OPT_IN_KEY)?.as_deref() == Some("1");
             Ok(Self {
                 connection,
                 format_contract_version,
+                rollup_lifecycle_enabled,
+                created_fresh: false,
                 writer_lease: Some(writer_lease),
             })
         }
@@ -1419,6 +1451,8 @@ impl CompactStore {
         Ok(Self {
             connection,
             format_contract_version,
+            rollup_lifecycle_enabled: false,
+            created_fresh: true,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             writer_lease: None,
         })
@@ -1433,6 +1467,7 @@ impl CompactStore {
             self.format_contract_version >= COMPACT_SCHEMA36_CONTRACT.format_contract_version,
             self.format_contract_version >= FORMAT_V3,
             self.format_contract_version >= FORMAT_V4,
+            self.rollup_lifecycle_enabled,
         )
         .map_err(map_admission_error)
     }
@@ -1458,6 +1493,7 @@ impl CompactStore {
             true,
             self.format_contract_version >= FORMAT_V3,
             self.format_contract_version >= FORMAT_V4,
+            self.rollup_lifecycle_enabled,
         )
         .map_err(map_admission_error)
     }
@@ -1482,6 +1518,7 @@ impl CompactStore {
             true,
             self.format_contract_version >= FORMAT_V3,
             self.format_contract_version >= FORMAT_V4,
+            self.rollup_lifecycle_enabled,
         )
         .map_err(map_admission_error)
     }
@@ -1499,6 +1536,7 @@ impl CompactStore {
             true,
             self.format_contract_version >= FORMAT_V3,
             self.format_contract_version >= FORMAT_V4,
+            self.rollup_lifecycle_enabled,
         )
         .map_err(map_admission_error)
     }
@@ -1632,6 +1670,149 @@ impl CompactStore {
         allowed_sources: Option<&std::collections::BTreeSet<ExtensionId>>,
     ) -> Result<UsageHistoryPage> {
         v2_projections::query_usage_history(&self.connection, query, allowed_sources)
+    }
+
+    fn require_rollup_lifecycle_opt_in(&self) -> Result<()> {
+        if self.rollup_lifecycle_enabled {
+            Ok(())
+        } else {
+            Err(StoreError::UnsupportedCompactCapability(
+                "unadvertised E06 rollup lifecycle",
+            ))
+        }
+    }
+
+    /// Explicit non-advertised test-only opt-in for the E06 lifecycle. It is
+    /// intentionally unavailable through capabilities: only a fresh, empty
+    /// v3+ store with private storage can enable it, so existing v1-v5
+    /// histories never silently report incomplete rollup totals and production
+    /// admission/rollup behavior remains unchanged. A fresh-format contract is
+    /// still required before this lifecycle can be advertised.
+    #[doc(hidden)]
+    pub fn enable_unadvertised_rollup_lifecycle_for_test(&mut self) -> Result<()> {
+        if !self.created_fresh || self.format_contract_version < FORMAT_V3 {
+            return Err(StoreError::Invalid(
+                "rollup lifecycle opt-in requires a fresh v3 or newer store",
+            ));
+        }
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        self.verify_private_telemetry_storage()?;
+        let has_history: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agenturm_history_batches)
+                 OR EXISTS(SELECT 1 FROM agenturm_observations)",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_history {
+            return Err(StoreError::Invalid(
+                "rollup lifecycle opt-in requires a fresh store with no admitted history",
+            ));
+        }
+        self.connection.execute(
+            "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [ROLLUP_LIFECYCLE_OPT_IN_KEY],
+        )?;
+        self.rollup_lifecycle_enabled = true;
+        Ok(())
+    }
+
+    /// Stores the explicit local-day calendar used to assign future usage and
+    /// host observations to bounded buckets. The caller supplies zone identity
+    /// and transitions; the store never guesses process timezone rules, and
+    /// admission fails until a calendar is configured. Reconfiguration changes
+    /// only subsequent admissions: existing buckets keep their original zone,
+    /// label and bounds and are never retroactively reassigned.
+    pub fn configure_rollup_calendar(&mut self, calendar: &RollupCalendar) -> Result<()> {
+        self.require_rollup_lifecycle_opt_in()?;
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        self.verify_private_telemetry_storage()?;
+        v2_admission::configure_compact_rollup_calendar(&mut self.connection, calendar)
+            .map_err(map_admission_error)
+    }
+
+    /// Reads authorized usage rollup buckets at an optional pinned snapshot.
+    /// Source authorization is enforced before resolving the snapshot; unknown
+    /// counters and incomplete coverage remain explicit in each bucket.
+    pub fn query_usage_rollups(
+        &self,
+        query: &UsageRollupQuery,
+        allowed_sources: &std::collections::BTreeSet<ExtensionId>,
+        snapshot: Option<ReadSnapshot>,
+    ) -> Result<UsageRollupPage> {
+        self.require_rollup_lifecycle_opt_in()?;
+        let source = ExtensionId::parse(query.scope.source_id.clone())
+            .map_err(|_| StoreError::Invalid("usage rollup source is invalid"))?;
+        if !allowed_sources.contains(&source) {
+            return Err(StoreError::Invalid(
+                "usage rollup source is outside the authorized query",
+            ));
+        }
+        self.verify_private_telemetry_storage()?;
+        let transaction = self.connection.unchecked_transaction()?;
+        let (canonical_snapshot, _) = v2_projections::resolve_snapshot(&transaction, snapshot)?;
+        let page = usage_rollup::query_usage_rollups_in(&transaction, query, canonical_snapshot)
+            .map_err(StoreError::CompactStore)?;
+        drop(transaction);
+        Ok(page)
+    }
+
+    /// Reads authorized hourly host rollup buckets at an optional pinned
+    /// snapshot. Only host sources and valid supported metrics are aggregated.
+    pub fn query_host_rollups(
+        &self,
+        query: &HostRollupQuery,
+        allowed_sources: &std::collections::BTreeSet<ExtensionId>,
+        snapshot: Option<ReadSnapshot>,
+    ) -> Result<HostRollupPage> {
+        self.require_rollup_lifecycle_opt_in()?;
+        let source = ExtensionId::parse(query.source_id.clone())
+            .map_err(|_| StoreError::Invalid("host rollup source is invalid"))?;
+        if !allowed_sources.contains(&source) {
+            return Err(StoreError::Invalid(
+                "host rollup source is outside the authorized query",
+            ));
+        }
+        self.verify_private_telemetry_storage()?;
+        let transaction = self.connection.unchecked_transaction()?;
+        let (canonical_snapshot, _) = v2_projections::resolve_snapshot(&transaction, snapshot)?;
+        let page = host_rollup::query_host_rollups_in(&transaction, query, canonical_snapshot)
+            .map_err(StoreError::CompactStore)?;
+        drop(transaction);
+        Ok(page)
+    }
+
+    /// Folds affected rollup details into bounded retained totals before
+    /// removing compact observations older than `cutoff_unix_ns`, then advances
+    /// the compact retention barrier and drops superseded rollup versions.
+    pub fn prune_observations_before(
+        &mut self,
+        cutoff_unix_ns: u64,
+    ) -> Result<crate::RetentionOutcome> {
+        self.require_rollup_lifecycle_opt_in()?;
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        self.verify_private_telemetry_storage()?;
+        v2_admission::prune_compact_observations_before(&mut self.connection, cutoff_unix_ns)
+            .map_err(map_admission_error)
+    }
+
+    /// Executes one bounded resumable compact-retention batch. This non-advertised
+    /// test hook lets interruption/recovery tests observe committed cursors.
+    #[doc(hidden)]
+    pub fn prune_observations_before_batch_for_test(
+        &mut self,
+        cutoff_unix_ns: u64,
+        limit: usize,
+    ) -> Result<(crate::RetentionOutcome, bool)> {
+        self.require_rollup_lifecycle_opt_in()?;
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        self.verify_private_telemetry_storage()?;
+        v2_admission::prune_compact_observations_batch_before(
+            &mut self.connection,
+            cutoff_unix_ns,
+            limit,
+        )
+        .map_err(map_admission_error)
     }
 
     /// Returns the history identity bound into compact snapshots.

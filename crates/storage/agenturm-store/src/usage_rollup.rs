@@ -10,6 +10,7 @@
 
 use super::rollup_bucket::{
     CoverageReason, RollupCoverage, RollupError, TimeBucket, TimeBucketSeries,
+    raw_history_watermark,
 };
 use agenturm_kernel::{ExtensionId, ReadSnapshot};
 use rusqlite::Transaction;
@@ -116,6 +117,9 @@ pub enum UsageEvidence {
         nanounits: u64,
         attribution: Option<UsageAttribution>,
     },
+    CreditUsage {
+        nanocredits: u64,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -125,6 +129,8 @@ pub struct UsageRecord {
     pub revision: u32,
     pub observed_at_unix_ns: u64,
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub unresolved_attribution: bool,
     pub evidence: UsageEvidence,
 }
 
@@ -252,6 +258,10 @@ struct UsageAccumulator {
 impl UsageAccumulator {
     fn add(&mut self, record: &UsageRecord, scope: &UsageScope) {
         self.coverage.records_seen = self.coverage.records_seen.saturating_add(1);
+        if record.unresolved_attribution {
+            self.coverage
+                .mark_partial(CoverageReason::UnresolvedAttribution);
+        }
         match &record.evidence {
             UsageEvidence::Native(values) => {
                 self.native.add(*values);
@@ -282,6 +292,10 @@ impl UsageAccumulator {
                 nanounits,
                 ..
             } => self.costs.add(currency, *nanounits, &mut self.coverage),
+            UsageEvidence::CreditUsage { .. } => {
+                self.coverage
+                    .mark_partial(CoverageReason::CreditUsageExcluded);
+            }
         }
     }
 
@@ -318,7 +332,10 @@ impl UsageAccumulator {
     }
 
     fn result(&self, window: &TimeBucket, coverage: RollupCoverage) -> UsageBucketRollup {
+        // Always combine the complete native counter first. Per-session native
+        // counters are only for overlap reporting and may be bounded separately.
         let mut combined = self.span.clone();
+        combined.absorb(&self.native);
         let mut possibly_overlapping_native_reports = 0usize;
         for (session, counters) in &self.native_by_session {
             if self.linked_span_sessions.contains(session) {
@@ -328,7 +345,6 @@ impl UsageAccumulator {
                 possibly_overlapping_native_reports =
                     possibly_overlapping_native_reports.saturating_add(counters.reports);
             }
-            combined.absorb(counters);
         }
         let mut coverage = coverage;
         if possibly_overlapping_native_reports > 0 {
@@ -495,7 +511,6 @@ impl UsageRollup {
                 && self.bucket.contains(record.observed_at_unix_ns)
             {
                 if self.details.len() >= MAX_USAGE_ROLLUP_DETAILS {
-                    self.coverage.mark_partial(CoverageReason::ScanLimit);
                     return Err("usage rollup detail limit exceeded");
                 }
                 self.tombstones.remove(&key);
@@ -527,12 +542,62 @@ impl UsageRollup {
             return Ok(false);
         }
         if self.details.len() >= MAX_USAGE_ROLLUP_DETAILS {
-            self.coverage.mark_partial(CoverageReason::ScanLimit);
             return Err("usage rollup detail limit exceeded");
         }
         self.details.insert(key, record);
         self.rebuild_detail_coverage();
         Ok(true)
+    }
+
+    /// Apply a correction whose earlier revision already folded in one of the
+    /// event's previous target buckets. Such a correction cannot contribute to
+    /// any target without risking a second contribution alongside folded
+    /// evidence, so it only checks indexed revision state and marks coverage
+    /// unverifiable. In particular, a tombstone is preserved and never
+    /// resurrected into a detail row.
+    pub fn apply_expired_correction(&mut self, record: UsageRecord) -> Result<bool, &'static str> {
+        validate_record(&record)?;
+        let key = record_key(&record.source_id, &record.event_id);
+        if let Some(current) = self.details.get(&key) {
+            if record.revision < current.revision {
+                return Ok(false);
+            }
+            if record.revision == current.revision {
+                if record == *current {
+                    return Ok(false);
+                }
+                return Err("usage event revision conflicts with retained contribution");
+            }
+            return Ok(self.mark_unverifiable_correction());
+        }
+        if let Some(current) = self.tombstones.get(&key) {
+            if record.revision < current.revision {
+                return Ok(false);
+            }
+            if record.revision == current.revision {
+                if record == *current {
+                    return Ok(false);
+                }
+                return Err("usage event revision conflicts with removed contribution");
+            }
+            // A tombstone stores a record outside this bucket and cannot be
+            // replaced by this in-bucket correction without violating that
+            // invariant. The advanced locator revision prevents a stale
+            // replay from reaching this path.
+            return Ok(self.mark_unverifiable_correction());
+        }
+        if let Some(expired_revision) = self.expired_keys.get(&key) {
+            if record.revision <= *expired_revision {
+                return Ok(false);
+            }
+            return Ok(self.mark_unverifiable_correction());
+        }
+        if (!self.expired_index_complete && self.coverage.details_expired > 0)
+            || !self.tombstone_index_complete
+        {
+            return Ok(self.mark_unverifiable_correction());
+        }
+        Ok(self.mark_unverifiable_correction())
     }
 
     /// Fold details strictly before the cutoff. The operation is idempotent:
@@ -563,7 +628,7 @@ impl UsageRollup {
         let detail = accumulate_records(self.details.values(), &self.scope);
         combined.absorb(&detail);
         let mut coverage = self.coverage.clone();
-        clear_derived_overlap(&mut coverage);
+        clear_derived_reasons(&mut coverage);
         coverage.details_retained = self.details.len();
         coverage.details_expired = coverage
             .details_expired
@@ -587,6 +652,16 @@ impl UsageRollup {
         self.coverage.details_retained = self.details.len();
     }
 
+    fn mark_unverifiable_correction(&mut self) -> bool {
+        let already_partial = self
+            .coverage
+            .partial_reasons
+            .contains(&CoverageReason::UnverifiableCorrection);
+        self.coverage
+            .mark_partial(CoverageReason::UnverifiableCorrection);
+        !already_partial
+    }
+
     fn remember_tombstone(&mut self, key: String, record: UsageRecord) {
         if self.tombstones.contains_key(&key) || self.tombstones.len() < MAX_USAGE_ROLLUP_IDENTITIES
         {
@@ -595,12 +670,25 @@ impl UsageRollup {
             self.tombstone_index_complete = false;
         }
     }
+
+    fn has_expired_contribution(&self, source_id: &str, event_id: &str) -> bool {
+        let key = record_key(source_id, event_id);
+        self.expired_keys.contains_key(&key)
+            || (!self.expired_index_complete && self.coverage.details_expired > 0)
+    }
 }
 
-fn clear_derived_overlap(coverage: &mut RollupCoverage) {
-    if coverage
+fn clear_derived_reasons(coverage: &mut RollupCoverage) {
+    let removed_ambig = coverage
         .partial_reasons
-        .remove(&CoverageReason::AmbiguousUsageOverlap)
+        .remove(&CoverageReason::AmbiguousUsageOverlap);
+    let removed_credit = coverage
+        .partial_reasons
+        .remove(&CoverageReason::CreditUsageExcluded);
+    let removed_unresolved = coverage
+        .partial_reasons
+        .remove(&CoverageReason::UnresolvedAttribution);
+    if (removed_ambig || removed_credit || removed_unresolved)
         && coverage.partial_reasons.is_empty()
     {
         coverage.complete = true;
@@ -641,7 +729,7 @@ fn validate_record(record: &UsageRecord) -> Result<(), &'static str> {
                         .is_some_and(|session| session.is_empty() || session.len() > 256)
             })
         }
-        UsageEvidence::Native(_) => false,
+        UsageEvidence::Native(_) | UsageEvidence::CreditUsage { .. } => false,
     };
     if attribution_is_invalid {
         return Err("usage rollup attribution is invalid");
@@ -675,7 +763,7 @@ fn record_in_scope(record: &UsageRecord, scope: &UsageScope) -> bool {
     let target = match &record.evidence {
         UsageEvidence::Span { attribution, .. }
         | UsageEvidence::ReportedCost { attribution, .. } => attribution.as_ref(),
-        UsageEvidence::Native(_) => None,
+        UsageEvidence::Native(_) | UsageEvidence::CreditUsage { .. } => None,
     };
     target.is_some_and(|target| {
         target.target_source_id == scope.source_id
@@ -746,6 +834,54 @@ pub(crate) fn apply_usage_rollup_in(
     Ok(())
 }
 
+/// No-contribution correction path for targets whose earlier revision has
+/// already folded in at least one previous target bucket.
+pub(crate) fn apply_expired_usage_rollup_correction_in(
+    tx: &Transaction<'_>,
+    update: &UsageRollupUpdate,
+) -> Result<(), RollupError> {
+    validate_storage_arguments(&update.scope, &update.bucket, update.history_sequence)?;
+    let current = load_latest_usage_state(tx, &update.scope, &update.bucket, None)?;
+    let mut rollup = match current {
+        Some((latest_sequence, state)) => {
+            if update.history_sequence < latest_sequence {
+                return Err("usage rollup watermark regressed".into());
+            }
+            state
+        }
+        None => {
+            UsageRollup::new(update.bucket.clone(), update.scope.clone()).map_err(str::to_owned)?
+        }
+    };
+    let before_state =
+        serde_json::to_string(&rollup).map_err(|_| "usage rollup serialization failed")?;
+    let contribution_changed = rollup
+        .apply_expired_correction(update.record.clone())
+        .map_err(str::to_owned)?;
+    let after_state =
+        serde_json::to_string(&rollup).map_err(|_| "usage rollup serialization failed")?;
+    if contribution_changed || before_state != after_state {
+        store_usage_state(tx, &rollup, update.history_sequence)?;
+    }
+    Ok(())
+}
+
+/// Whether this target bucket may already have folded an earlier revision of
+/// the event. Admission uses this before extending a moved correction into a
+/// new bucket so folded totals are not counted a second time.
+pub(crate) fn usage_rollup_target_expired_in(
+    tx: &Transaction<'_>,
+    scope: &UsageScope,
+    bucket: &TimeBucket,
+    source_id: &str,
+    event_id: &str,
+) -> Result<bool, RollupError> {
+    let Some((_, state)) = load_latest_usage_state(tx, scope, bucket, None)? else {
+        return Ok(false);
+    };
+    Ok(state.has_expired_contribution(source_id, event_id))
+}
+
 /// Read only the requested source/scope and bucket set at a pinned snapshot.
 /// Missing historical versions are reported as unavailable; current state is
 /// never substituted for an older watermark.
@@ -755,8 +891,7 @@ pub(crate) fn query_usage_rollups_in(
     snapshot: ReadSnapshot,
 ) -> Result<UsageRollupPage, RollupError> {
     query.validate().map_err(str::to_owned)?;
-    let watermark = i64::try_from(snapshot.watermark())
-        .map_err(|_| "usage rollup snapshot watermark is invalid".to_owned())?;
+    let watermark = raw_history_watermark(tx, snapshot.watermark())?;
     let mut buckets = Vec::with_capacity(query.buckets.len());
     for bucket in &query.buckets {
         let Some((_, state)) = load_latest_usage_state(tx, &query.scope, bucket, Some(watermark))?
@@ -839,6 +974,327 @@ pub fn mark_usage_rollup_partial_in(
     }
 }
 
+/// Cursor over the persisted usage bucket key in primary-key order.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct UsageBucketCursor {
+    pub source_id: String,
+    pub session_id: String,
+    pub timezone_id: String,
+    pub local_label: String,
+    pub bucket_start_unix_ns: i64,
+    pub bucket_end_unix_ns: i64,
+}
+
+impl UsageBucketCursor {
+    pub(crate) fn from_bucket(
+        scope: &UsageScope,
+        bucket: &TimeBucket,
+    ) -> Result<Self, RollupError> {
+        let start = i64::try_from(bucket.start_unix_ns())
+            .map_err(|_| "usage rollup bucket start exceeds SQLite INTEGER".to_owned())?;
+        let end = i64::try_from(bucket.end_unix_ns())
+            .map_err(|_| "usage rollup bucket end exceeds SQLite INTEGER".to_owned())?;
+        Ok(Self {
+            source_id: scope.source_id.clone(),
+            session_id: scope.session_id.clone().unwrap_or_default(),
+            timezone_id: bucket.timezone_id().to_owned(),
+            local_label: bucket.local_label().to_owned(),
+            bucket_start_unix_ns: start,
+            bucket_end_unix_ns: end,
+        })
+    }
+}
+
+/// List one bounded page of persisted usage buckets (latest row per bucket
+/// key) in primary-key order starting strictly after `cursor`.
+pub(crate) fn list_usage_rollup_buckets_batch_in(
+    tx: &Transaction<'_>,
+    cursor: Option<&UsageBucketCursor>,
+    limit: usize,
+) -> Result<Vec<(UsageScope, TimeBucket)>, RollupError> {
+    if limit == 0 {
+        return Err("usage rollup bucket page limit must be positive".into());
+    }
+    let limit = i64::try_from(limit).map_err(|_| "usage rollup bucket page limit is invalid")?;
+    let cursor_source = cursor.map(|value| value.source_id.as_str());
+    let cursor_session = cursor.map(|value| value.session_id.as_str());
+    let cursor_timezone = cursor.map(|value| value.timezone_id.as_str());
+    let cursor_label = cursor.map(|value| value.local_label.as_str());
+    let cursor_start = cursor.map(|value| value.bucket_start_unix_ns);
+    let cursor_end = cursor.map(|value| value.bucket_end_unix_ns);
+    let mut statement = tx
+        .prepare(
+            "SELECT source_id, session_id, timezone_id, local_label,
+                    bucket_start_unix_ns, bucket_end_unix_ns
+             FROM agenturm_e06_usage_rollups
+             WHERE (?1 IS NULL OR
+                    (source_id, session_id, timezone_id, local_label,
+                     bucket_start_unix_ns, bucket_end_unix_ns)
+                    > (?2, ?3, ?4, ?5, ?6, ?7))
+             GROUP BY source_id, session_id, timezone_id, local_label,
+                      bucket_start_unix_ns, bucket_end_unix_ns
+             ORDER BY source_id, session_id, timezone_id, local_label,
+                      bucket_start_unix_ns, bucket_end_unix_ns
+             LIMIT ?8",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map(
+            params![
+                cursor_source,
+                cursor_source,
+                cursor_session,
+                cursor_timezone,
+                cursor_label,
+                cursor_start,
+                cursor_end,
+                limit
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    let mut buckets = Vec::new();
+    for row in rows {
+        let (source_id, session_id, timezone_id, local_label, start, end) =
+            row.map_err(|error| error.to_string())?;
+        let scope = UsageScope::new(source_id, (!session_id.is_empty()).then_some(session_id))
+            .map_err(str::to_owned)?;
+        let start = u64::try_from(start).map_err(|_| "usage rollup bucket start is invalid")?;
+        let end = u64::try_from(end).map_err(|_| "usage rollup bucket end is invalid")?;
+        let bucket =
+            TimeBucket::new(timezone_id, local_label, start, end).map_err(str::to_owned)?;
+        buckets.push((scope, bucket));
+    }
+    Ok(buckets)
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct UsageRollupVersionCursor {
+    pub source_id: String,
+    pub session_id: String,
+    pub timezone_id: String,
+    pub local_label: String,
+    pub bucket_start_unix_ns: i64,
+    pub bucket_end_unix_ns: i64,
+    pub history_sequence: i64,
+}
+
+/// Drop one bounded page of superseded usage rollup versions. Cursor advances
+/// over the table's primary key even for retained latest rows so cleanup is
+/// resumable without an unbounded scan or delete.
+pub(crate) fn cleanup_usage_rollup_versions_batch_in(
+    tx: &Transaction<'_>,
+    raw_floor: i64,
+    cursor: Option<&UsageRollupVersionCursor>,
+    limit: usize,
+) -> Result<(Option<UsageRollupVersionCursor>, bool, usize), RollupError> {
+    if limit == 0 {
+        return Err("usage rollup version cleanup limit must be positive".into());
+    }
+    let limit =
+        i64::try_from(limit).map_err(|_| "usage rollup version cleanup limit is invalid")?;
+    let cursor_source = cursor.map(|value| value.source_id.as_str());
+    let cursor_session = cursor.map(|value| value.session_id.as_str());
+    let cursor_timezone = cursor.map(|value| value.timezone_id.as_str());
+    let cursor_label = cursor.map(|value| value.local_label.as_str());
+    let cursor_start = cursor.map(|value| value.bucket_start_unix_ns);
+    let cursor_end = cursor.map(|value| value.bucket_end_unix_ns);
+    let cursor_sequence = cursor.map(|value| value.history_sequence);
+    let rows = {
+        let mut statement = tx
+            .prepare(
+                "SELECT source_id, session_id, timezone_id, local_label,
+                        bucket_start_unix_ns, bucket_end_unix_ns, history_sequence
+                 FROM agenturm_e06_usage_rollups
+                 WHERE (?1 IS NULL OR
+                        (source_id, session_id, timezone_id, local_label,
+                         bucket_start_unix_ns, bucket_end_unix_ns, history_sequence)
+                        > (?2, ?3, ?4, ?5, ?6, ?7, ?8))
+                 ORDER BY source_id, session_id, timezone_id, local_label,
+                          bucket_start_unix_ns, bucket_end_unix_ns, history_sequence
+                 LIMIT ?9",
+            )
+            .map_err(|error| error.to_string())?;
+        let mapped = statement
+            .query_map(
+                params![
+                    cursor_source,
+                    cursor_source,
+                    cursor_session,
+                    cursor_timezone,
+                    cursor_label,
+                    cursor_start,
+                    cursor_end,
+                    cursor_sequence,
+                    limit
+                ],
+                |row| {
+                    Ok(UsageRollupVersionCursor {
+                        source_id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        timezone_id: row.get(2)?,
+                        local_label: row.get(3)?,
+                        bucket_start_unix_ns: row.get(4)?,
+                        bucket_end_unix_ns: row.get(5)?,
+                        history_sequence: row.get(6)?,
+                    })
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let mut collected = Vec::new();
+        for row in mapped {
+            collected.push(row.map_err(|error| error.to_string())?);
+        }
+        collected
+    };
+    let selected = rows.len();
+    let exhausted = selected < limit as usize;
+    let mut last = None;
+    for row in rows {
+        let latest: i64 = tx
+            .query_row(
+                "SELECT MAX(history_sequence) FROM agenturm_e06_usage_rollups
+                 WHERE source_id = ?1 AND session_id = ?2 AND timezone_id = ?3
+                   AND local_label = ?4 AND bucket_start_unix_ns = ?5
+                   AND bucket_end_unix_ns = ?6",
+                params![
+                    row.source_id,
+                    row.session_id,
+                    row.timezone_id,
+                    row.local_label,
+                    row.bucket_start_unix_ns,
+                    row.bucket_end_unix_ns
+                ],
+                |result| result.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if row.history_sequence < raw_floor && row.history_sequence < latest {
+            tx.execute(
+                "DELETE FROM agenturm_e06_usage_rollups
+                 WHERE source_id = ?1 AND session_id = ?2 AND timezone_id = ?3
+                   AND local_label = ?4 AND bucket_start_unix_ns = ?5
+                   AND bucket_end_unix_ns = ?6 AND history_sequence = ?7",
+                params![
+                    row.source_id,
+                    row.session_id,
+                    row.timezone_id,
+                    row.local_label,
+                    row.bucket_start_unix_ns,
+                    row.bucket_end_unix_ns,
+                    row.history_sequence
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        last = Some(row);
+    }
+    Ok((last, exhausted, selected))
+}
+
+const USAGE_LOCATOR_KEY_PREFIX: &str = "e06.usage_rollup_locator";
+const MAX_ROLLUP_LOCATOR_TARGETS: usize = 64;
+const MAX_ROLLUP_LOCATOR_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct UsageRollupLocator {
+    pub source_id: String,
+    pub event_id: String,
+    pub revision: u32,
+    pub targets: Vec<(UsageScope, TimeBucket)>,
+}
+
+pub(crate) fn usage_locator_key(source_id: &str, event_id: &str) -> String {
+    format!(
+        "{USAGE_LOCATOR_KEY_PREFIX}:{}:{source_id}:{event_id}",
+        source_id.len()
+    )
+}
+
+fn validate_locator_identity(source_id: &str, event_id: &str) -> Result<(), RollupError> {
+    if source_id.is_empty()
+        || source_id.len() > 128
+        || source_id.bytes().any(|byte| byte.is_ascii_control())
+        || event_id.is_empty()
+        || event_id.len() > 512
+        || event_id.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err("usage rollup locator identity is invalid".into());
+    }
+    Ok(())
+}
+
+fn validate_usage_locator(locator: &UsageRollupLocator) -> Result<(), RollupError> {
+    validate_locator_identity(&locator.source_id, &locator.event_id)?;
+    if locator.targets.len() > MAX_ROLLUP_LOCATOR_TARGETS {
+        return Err("usage rollup locator exceeds its target bound".into());
+    }
+    for (scope, bucket) in &locator.targets {
+        UsageScope::new(scope.source_id.clone(), scope.session_id.clone())
+            .map_err(str::to_owned)?;
+        bucket.validate().map_err(str::to_owned)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn load_usage_locator_in(
+    tx: &Transaction<'_>,
+    source_id: &str,
+    event_id: &str,
+) -> Result<Option<UsageRollupLocator>, RollupError> {
+    validate_locator_identity(source_id, event_id)?;
+    let key = usage_locator_key(source_id, event_id);
+    let value: Option<String> = tx
+        .query_row(
+            "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.len() > MAX_ROLLUP_LOCATOR_BYTES {
+        return Err("usage rollup locator exceeds its byte limit".into());
+    }
+    let locator: UsageRollupLocator =
+        serde_json::from_str(&value).map_err(|_| "usage rollup locator is invalid".to_owned())?;
+    validate_usage_locator(&locator)?;
+    if locator.source_id != source_id || locator.event_id != event_id {
+        return Err("usage rollup locator identity does not match its key".into());
+    }
+    Ok(Some(locator))
+}
+
+pub(crate) fn store_usage_locator_in(
+    tx: &Transaction<'_>,
+    locator: &UsageRollupLocator,
+) -> Result<(), RollupError> {
+    validate_usage_locator(locator)?;
+    let value = serde_json::to_string(locator)
+        .map_err(|_| "usage rollup locator serialization failed".to_owned())?;
+    if value.len() > MAX_ROLLUP_LOCATOR_BYTES {
+        return Err("usage rollup locator exceeds its byte limit".into());
+    }
+    let key = usage_locator_key(&locator.source_id, &locator.event_id);
+    tx.execute(
+        "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 fn validate_storage_arguments(
     scope: &UsageScope,
     bucket: &TimeBucket,
@@ -915,7 +1371,7 @@ fn store_usage_state(
     let public = state.query();
     let mut stored_state = state.clone();
     stored_state.coverage = public.coverage.clone();
-    clear_derived_overlap(&mut stored_state.coverage);
+    clear_derived_reasons(&mut stored_state.coverage);
     let state_json = serde_json::to_string(&stored_state)
         .map_err(|_| "usage rollup serialization failed".to_owned())?;
     if state_json.len() > MAX_ROLLUP_STATE_BYTES {

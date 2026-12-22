@@ -2467,6 +2467,7 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
             )
             .expect("admit fixture event");
             self.cursor = Some(next_cursor);

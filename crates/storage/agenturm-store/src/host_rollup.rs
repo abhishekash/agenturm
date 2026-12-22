@@ -8,6 +8,7 @@
 
 use super::rollup_bucket::{
     CoverageReason, RollupCoverage, RollupError, TimeBucket, TimeBucketSeries,
+    raw_history_watermark,
 };
 use agenturm_kernel::ReadSnapshot;
 use agenturm_kernel::{HostSample, is_host_source};
@@ -337,7 +338,6 @@ impl HostRollup {
                 && self.bucket.contains(record.observed_at_unix_ns)
             {
                 if self.details.len() >= MAX_HOST_ROLLUP_DETAILS {
-                    self.coverage.mark_partial(CoverageReason::ScanLimit);
                     return Err("host rollup detail limit exceeded");
                 }
                 self.tombstones.remove(&key);
@@ -367,12 +367,65 @@ impl HostRollup {
             return Ok(false);
         }
         if self.details.len() >= MAX_HOST_ROLLUP_DETAILS {
-            self.coverage.mark_partial(CoverageReason::ScanLimit);
             return Err("host rollup detail limit exceeded");
         }
         self.details.insert(key, record);
         self.coverage.details_retained = self.details.len();
         Ok(true)
+    }
+
+    /// Apply a correction whose earlier revision already folded in one of the
+    /// event's previous target buckets. Such a correction cannot contribute to
+    /// any target without risking a second contribution alongside folded
+    /// evidence, so it only checks indexed revision state and marks coverage
+    /// unverifiable. In particular, a tombstone is preserved and never
+    /// resurrected into a detail row.
+    pub fn apply_expired_correction(
+        &mut self,
+        record: HostSampleRecord,
+    ) -> Result<bool, &'static str> {
+        validate_record(&record)?;
+        let key = record_key(&record.source_id, &record.event_id);
+        if let Some(current) = self.details.get(&key) {
+            if record.revision < current.revision {
+                return Ok(false);
+            }
+            if record.revision == current.revision {
+                if record == *current {
+                    return Ok(false);
+                }
+                return Err("host event revision conflicts with retained contribution");
+            }
+            return Ok(self.mark_unverifiable_correction());
+        }
+        if let Some(current) = self.tombstones.get(&key) {
+            if record.revision < current.revision {
+                return Ok(false);
+            }
+            if record.revision == current.revision {
+                if record == *current {
+                    return Ok(false);
+                }
+                return Err("host event revision conflicts with removed contribution");
+            }
+            // A tombstone stores a record outside this bucket and cannot be
+            // replaced by this in-bucket correction without violating that
+            // invariant. The advanced locator revision prevents a stale
+            // replay from reaching this path.
+            return Ok(self.mark_unverifiable_correction());
+        }
+        if let Some(expired_revision) = self.expired_keys.get(&key) {
+            if record.revision <= *expired_revision {
+                return Ok(false);
+            }
+            return Ok(self.mark_unverifiable_correction());
+        }
+        if (!self.expired_index_complete && self.coverage.details_expired > 0)
+            || !self.tombstone_index_complete
+        {
+            return Ok(self.mark_unverifiable_correction());
+        }
+        Ok(self.mark_unverifiable_correction())
     }
 
     /// Fold the strictly expired prefix exactly once while retaining only a
@@ -415,6 +468,16 @@ impl HostRollup {
         }
     }
 
+    fn mark_unverifiable_correction(&mut self) -> bool {
+        let already_partial = self
+            .coverage
+            .partial_reasons
+            .contains(&CoverageReason::UnverifiableCorrection);
+        self.coverage
+            .mark_partial(CoverageReason::UnverifiableCorrection);
+        !already_partial
+    }
+
     fn remember_tombstone(&mut self, key: String, record: HostSampleRecord) {
         if self.tombstones.contains_key(&key) || self.tombstones.len() < MAX_HOST_ROLLUP_IDENTITIES
         {
@@ -422,6 +485,12 @@ impl HostRollup {
         } else {
             self.tombstone_index_complete = false;
         }
+    }
+
+    fn has_expired_contribution(&self, source_id: &str, event_id: &str) -> bool {
+        let key = record_key(source_id, event_id);
+        self.expired_keys.contains_key(&key)
+            || (!self.expired_index_complete && self.coverage.details_expired > 0)
     }
 }
 
@@ -481,6 +550,51 @@ pub(crate) fn apply_host_rollup_in(
     Ok(())
 }
 
+/// No-contribution correction path for buckets whose earlier revision has
+/// already folded in at least one previous target bucket.
+pub(crate) fn apply_expired_host_rollup_correction_in(
+    tx: &Transaction<'_>,
+    update: &HostRollupUpdate,
+) -> Result<(), RollupError> {
+    validate_storage_arguments(&update.source_id, &update.bucket, update.history_sequence)?;
+    let current = load_latest_host_state(tx, &update.source_id, &update.bucket, None)?;
+    let mut rollup = match current {
+        Some((latest_sequence, state)) => {
+            if update.history_sequence < latest_sequence {
+                return Err("host rollup watermark regressed".into());
+            }
+            state
+        }
+        None => HostRollup::new(&update.source_id, update.bucket.clone()).map_err(str::to_owned)?,
+    };
+    let before_state =
+        serde_json::to_string(&rollup).map_err(|_| "host rollup serialization failed")?;
+    let contribution_changed = rollup
+        .apply_expired_correction(update.record.clone())
+        .map_err(str::to_owned)?;
+    let after_state =
+        serde_json::to_string(&rollup).map_err(|_| "host rollup serialization failed")?;
+    if contribution_changed || before_state != after_state {
+        store_host_state(tx, &rollup, update.history_sequence)?;
+    }
+    Ok(())
+}
+
+/// Whether this target bucket may already have folded an earlier revision of
+/// the event. Admission uses this before extending a moved correction into a
+/// new bucket so folded totals are not counted a second time.
+pub(crate) fn host_rollup_target_expired_in(
+    tx: &Transaction<'_>,
+    source_id: &str,
+    bucket: &TimeBucket,
+    event_id: &str,
+) -> Result<bool, RollupError> {
+    let Some((_, state)) = load_latest_host_state(tx, source_id, bucket, None)? else {
+        return Ok(false);
+    };
+    Ok(state.has_expired_contribution(source_id, event_id))
+}
+
 /// Read only the requested source and bounded buckets at a pinned snapshot.
 /// Missing historical versions are reported as unavailable, never replaced by
 /// a current bucket value.
@@ -490,8 +604,7 @@ pub(crate) fn query_host_rollups_in(
     snapshot: ReadSnapshot,
 ) -> Result<HostRollupPage, RollupError> {
     query.validate().map_err(str::to_owned)?;
-    let watermark = i64::try_from(snapshot.watermark())
-        .map_err(|_| "host rollup snapshot watermark is invalid".to_owned())?;
+    let watermark = raw_history_watermark(tx, snapshot.watermark())?;
     let mut buckets = Vec::with_capacity(query.buckets.len());
     for bucket in &query.buckets {
         let Some((_, state)) =
@@ -573,6 +686,305 @@ pub fn mark_host_rollup_partial_in(
     } else {
         Ok(false)
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct HostBucketCursor {
+    pub source_id: String,
+    pub timezone_id: String,
+    pub local_label: String,
+    pub bucket_start_unix_ns: i64,
+    pub bucket_end_unix_ns: i64,
+}
+
+impl HostBucketCursor {
+    pub(crate) fn from_bucket(source_id: &str, bucket: &TimeBucket) -> Result<Self, RollupError> {
+        let start = i64::try_from(bucket.start_unix_ns())
+            .map_err(|_| "host rollup bucket start exceeds SQLite INTEGER".to_owned())?;
+        let end = i64::try_from(bucket.end_unix_ns())
+            .map_err(|_| "host rollup bucket end exceeds SQLite INTEGER".to_owned())?;
+        Ok(Self {
+            source_id: source_id.to_owned(),
+            timezone_id: bucket.timezone_id().to_owned(),
+            local_label: bucket.local_label().to_owned(),
+            bucket_start_unix_ns: start,
+            bucket_end_unix_ns: end,
+        })
+    }
+}
+
+/// List one bounded page of persisted host buckets in primary-key order
+/// starting strictly after `cursor`.
+pub(crate) fn list_host_rollup_buckets_batch_in(
+    tx: &Transaction<'_>,
+    cursor: Option<&HostBucketCursor>,
+    limit: usize,
+) -> Result<Vec<(String, TimeBucket)>, RollupError> {
+    if limit == 0 {
+        return Err("host rollup bucket page limit must be positive".into());
+    }
+    let limit = i64::try_from(limit).map_err(|_| "host rollup bucket page limit is invalid")?;
+    let cursor_source = cursor.map(|value| value.source_id.as_str());
+    let cursor_timezone = cursor.map(|value| value.timezone_id.as_str());
+    let cursor_label = cursor.map(|value| value.local_label.as_str());
+    let cursor_start = cursor.map(|value| value.bucket_start_unix_ns);
+    let cursor_end = cursor.map(|value| value.bucket_end_unix_ns);
+    let mut statement = tx
+        .prepare(
+            "SELECT source_id, timezone_id, local_label,
+                    bucket_start_unix_ns, bucket_end_unix_ns
+             FROM agenturm_e06_host_rollups
+             WHERE (?1 IS NULL OR
+                    (source_id, timezone_id, local_label,
+                     bucket_start_unix_ns, bucket_end_unix_ns)
+                    > (?2, ?3, ?4, ?5, ?6))
+             GROUP BY source_id, timezone_id, local_label,
+                      bucket_start_unix_ns, bucket_end_unix_ns
+             ORDER BY source_id, timezone_id, local_label,
+                      bucket_start_unix_ns, bucket_end_unix_ns
+             LIMIT ?7",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map(
+            params![
+                cursor_source,
+                cursor_source,
+                cursor_timezone,
+                cursor_label,
+                cursor_start,
+                cursor_end,
+                limit
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    let mut buckets = Vec::new();
+    for row in rows {
+        let (source_id, timezone_id, local_label, start, end) =
+            row.map_err(|error| error.to_string())?;
+        let start = u64::try_from(start).map_err(|_| "host rollup bucket start is invalid")?;
+        let end = u64::try_from(end).map_err(|_| "host rollup bucket end is invalid")?;
+        buckets.push((
+            source_id,
+            TimeBucket::new(timezone_id, local_label, start, end).map_err(str::to_owned)?,
+        ));
+    }
+    Ok(buckets)
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct HostRollupVersionCursor {
+    pub source_id: String,
+    pub timezone_id: String,
+    pub local_label: String,
+    pub bucket_start_unix_ns: i64,
+    pub bucket_end_unix_ns: i64,
+    pub history_sequence: i64,
+}
+
+/// Drop one bounded page of superseded host rollup versions.
+pub(crate) fn cleanup_host_rollup_versions_batch_in(
+    tx: &Transaction<'_>,
+    raw_floor: i64,
+    cursor: Option<&HostRollupVersionCursor>,
+    limit: usize,
+) -> Result<(Option<HostRollupVersionCursor>, bool, usize), RollupError> {
+    if limit == 0 {
+        return Err("host rollup version cleanup limit must be positive".into());
+    }
+    let limit = i64::try_from(limit).map_err(|_| "host rollup version cleanup limit is invalid")?;
+    let cursor_source = cursor.map(|value| value.source_id.as_str());
+    let cursor_timezone = cursor.map(|value| value.timezone_id.as_str());
+    let cursor_label = cursor.map(|value| value.local_label.as_str());
+    let cursor_start = cursor.map(|value| value.bucket_start_unix_ns);
+    let cursor_end = cursor.map(|value| value.bucket_end_unix_ns);
+    let cursor_sequence = cursor.map(|value| value.history_sequence);
+    let rows = {
+        let mut statement = tx
+            .prepare(
+                "SELECT source_id, timezone_id, local_label,
+                        bucket_start_unix_ns, bucket_end_unix_ns, history_sequence
+                 FROM agenturm_e06_host_rollups
+                 WHERE (?1 IS NULL OR
+                        (source_id, timezone_id, local_label,
+                         bucket_start_unix_ns, bucket_end_unix_ns, history_sequence)
+                        > (?2, ?3, ?4, ?5, ?6, ?7))
+                 ORDER BY source_id, timezone_id, local_label,
+                          bucket_start_unix_ns, bucket_end_unix_ns, history_sequence
+                 LIMIT ?8",
+            )
+            .map_err(|error| error.to_string())?;
+        let mapped = statement
+            .query_map(
+                params![
+                    cursor_source,
+                    cursor_source,
+                    cursor_timezone,
+                    cursor_label,
+                    cursor_start,
+                    cursor_end,
+                    cursor_sequence,
+                    limit
+                ],
+                |row| {
+                    Ok(HostRollupVersionCursor {
+                        source_id: row.get(0)?,
+                        timezone_id: row.get(1)?,
+                        local_label: row.get(2)?,
+                        bucket_start_unix_ns: row.get(3)?,
+                        bucket_end_unix_ns: row.get(4)?,
+                        history_sequence: row.get(5)?,
+                    })
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let mut collected = Vec::new();
+        for row in mapped {
+            collected.push(row.map_err(|error| error.to_string())?);
+        }
+        collected
+    };
+    let selected = rows.len();
+    let exhausted = selected < limit as usize;
+    let mut last = None;
+    for row in rows {
+        let latest: i64 = tx
+            .query_row(
+                "SELECT MAX(history_sequence) FROM agenturm_e06_host_rollups
+                 WHERE source_id = ?1 AND timezone_id = ?2 AND local_label = ?3
+                   AND bucket_start_unix_ns = ?4 AND bucket_end_unix_ns = ?5",
+                params![
+                    row.source_id,
+                    row.timezone_id,
+                    row.local_label,
+                    row.bucket_start_unix_ns,
+                    row.bucket_end_unix_ns
+                ],
+                |result| result.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if row.history_sequence < raw_floor && row.history_sequence < latest {
+            tx.execute(
+                "DELETE FROM agenturm_e06_host_rollups
+                 WHERE source_id = ?1 AND timezone_id = ?2 AND local_label = ?3
+                   AND bucket_start_unix_ns = ?4 AND bucket_end_unix_ns = ?5
+                   AND history_sequence = ?6",
+                params![
+                    row.source_id,
+                    row.timezone_id,
+                    row.local_label,
+                    row.bucket_start_unix_ns,
+                    row.bucket_end_unix_ns,
+                    row.history_sequence
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        last = Some(row);
+    }
+    Ok((last, exhausted, selected))
+}
+
+const HOST_LOCATOR_KEY_PREFIX: &str = "e06.host_rollup_locator";
+const MAX_ROLLUP_LOCATOR_TARGETS: usize = 64;
+const MAX_ROLLUP_LOCATOR_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct HostRollupLocator {
+    pub source_id: String,
+    pub event_id: String,
+    pub revision: u32,
+    pub targets: Vec<TimeBucket>,
+}
+
+pub(crate) fn host_locator_key(source_id: &str, event_id: &str) -> String {
+    format!(
+        "{HOST_LOCATOR_KEY_PREFIX}:{}:{source_id}:{event_id}",
+        source_id.len()
+    )
+}
+
+fn validate_locator_identity(source_id: &str, event_id: &str) -> Result<(), RollupError> {
+    if source_id.is_empty()
+        || source_id.len() > 128
+        || source_id.bytes().any(|byte| byte.is_ascii_control())
+        || event_id.is_empty()
+        || event_id.len() > 512
+        || event_id.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err("host rollup locator identity is invalid".into());
+    }
+    Ok(())
+}
+
+fn validate_host_locator(locator: &HostRollupLocator) -> Result<(), RollupError> {
+    validate_locator_identity(&locator.source_id, &locator.event_id)?;
+    if locator.targets.len() > MAX_ROLLUP_LOCATOR_TARGETS {
+        return Err("host rollup locator exceeds its target bound".into());
+    }
+    for bucket in &locator.targets {
+        bucket.validate().map_err(str::to_owned)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn load_host_locator_in(
+    tx: &Transaction<'_>,
+    source_id: &str,
+    event_id: &str,
+) -> Result<Option<HostRollupLocator>, RollupError> {
+    validate_locator_identity(source_id, event_id)?;
+    let key = host_locator_key(source_id, event_id);
+    let value: Option<String> = tx
+        .query_row(
+            "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.len() > MAX_ROLLUP_LOCATOR_BYTES {
+        return Err("host rollup locator exceeds its byte limit".into());
+    }
+    let locator: HostRollupLocator =
+        serde_json::from_str(&value).map_err(|_| "host rollup locator is invalid".to_owned())?;
+    validate_host_locator(&locator)?;
+    if locator.source_id != source_id || locator.event_id != event_id {
+        return Err("host rollup locator identity does not match its key".into());
+    }
+    Ok(Some(locator))
+}
+
+pub(crate) fn store_host_locator_in(
+    tx: &Transaction<'_>,
+    locator: &HostRollupLocator,
+) -> Result<(), RollupError> {
+    validate_host_locator(locator)?;
+    let value = serde_json::to_string(locator)
+        .map_err(|_| "host rollup locator serialization failed".to_owned())?;
+    if value.len() > MAX_ROLLUP_LOCATOR_BYTES {
+        return Err("host rollup locator exceeds its byte limit".into());
+    }
+    let key = host_locator_key(&locator.source_id, &locator.event_id);
+    tx.execute(
+        "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn validate_storage_arguments(
