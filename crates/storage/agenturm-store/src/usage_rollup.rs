@@ -563,6 +563,7 @@ impl UsageRollup {
         let detail = accumulate_records(self.details.values(), &self.scope);
         combined.absorb(&detail);
         let mut coverage = self.coverage.clone();
+        clear_derived_overlap(&mut coverage);
         coverage.details_retained = self.details.len();
         coverage.details_expired = coverage
             .details_expired
@@ -593,6 +594,16 @@ impl UsageRollup {
         } else {
             self.tombstone_index_complete = false;
         }
+    }
+}
+
+fn clear_derived_overlap(coverage: &mut RollupCoverage) {
+    if coverage
+        .partial_reasons
+        .remove(&CoverageReason::AmbiguousUsageOverlap)
+        && coverage.partial_reasons.is_empty()
+    {
+        coverage.complete = true;
     }
 }
 
@@ -899,12 +910,12 @@ fn store_usage_state(
     state: &UsageRollup,
     history_sequence: i64,
 ) -> Result<(), RollupError> {
-    // Persist the derived coverage alongside the contribution state. This
-    // keeps the SQL coverage header consistent with query results without
-    // rescanning all retained details after every individual update.
+    // Persist contribution-derived coverage, but not ambiguous-overlap
+    // coverage: that reason is recomputed from current contributions on read.
     let public = state.query();
     let mut stored_state = state.clone();
     stored_state.coverage = public.coverage.clone();
+    clear_derived_overlap(&mut stored_state.coverage);
     let state_json = serde_json::to_string(&stored_state)
         .map_err(|_| "usage rollup serialization failed".to_owned())?;
     if state_json.len() > MAX_ROLLUP_STATE_BYTES {
@@ -932,8 +943,8 @@ fn store_usage_state(
                 state.bucket.end_unix_ns() as i64,
                 history_sequence,
                 USAGE_ROLLUP_SCHEMA_VERSION,
-                i64::from(public.coverage.complete),
-                public.coverage.details_expired as i64,
+                i64::from(stored_state.coverage.complete),
+                stored_state.coverage.details_expired as i64,
                 state_json,
             ],
         )

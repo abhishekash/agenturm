@@ -12,21 +12,22 @@ mod usage_rollup;
 
 use agenturm_kernel::{HostPlatform, HostSample, ReadSnapshot};
 use host_rollup::{
-    HostBucketAvailability, HostMetric, HostRollupQuery, HostRollupUpdate, HostSampleRecord,
-    apply_host_rollup_in, expire_host_rollup_details_in, install_host_rollup_schema,
-    query_host_rollups_in,
+    HostBucketAvailability, HostMetric, HostRollup, HostRollupQuery, HostRollupUpdate,
+    HostSampleRecord, apply_host_rollup_in, expire_host_rollup_details_in,
+    install_host_rollup_schema, query_host_rollups_in,
 };
 use rollup_bucket::{BucketZoneIdentity, CoverageReason, TimeBucket, TimeBucketSeries};
 use rusqlite::Connection;
 use usage_rollup::{
-    UsageAttribution, UsageBucketAvailability, UsageEvidence, UsageRecord, UsageRollupQuery,
-    UsageRollupUpdate, UsageScope, UsageValues, apply_usage_rollup_in,
+    UsageAttribution, UsageBucketAvailability, UsageEvidence, UsageRecord, UsageRollup,
+    UsageRollupQuery, UsageRollupUpdate, UsageScope, UsageValues, apply_usage_rollup_in,
     expire_usage_rollup_details_in, install_usage_rollup_schema, mark_usage_rollup_partial_in,
     query_usage_rollups_in,
 };
 
 const HOUR_NS: u64 = 3_600_000_000_000;
 const DAY_NS: u64 = 86_400_000_000_000;
+const TOMBSTONE_CAPACITY: usize = 16_384;
 
 fn bucket(zone: &str, label: &str, start: u64, end: u64) -> TimeBucket {
     TimeBucket::new(zone, label, start, end).unwrap()
@@ -423,6 +424,100 @@ fn v2_e06_ambiguous_linked_usage_keeps_contributions_and_preserves_costs() {
     assert_eq!(totals.costs[0].currency, "USD");
     assert_eq!(totals.costs[0].nanounits, "123");
     assert_eq!(totals.costs[0].reports, 2);
+    tx.commit().unwrap();
+}
+
+#[test]
+fn v2_e06_ambiguous_usage_coverage_clears_after_attribution_correction() {
+    let connection = setup();
+    let window = bucket("UTC", "2030-01-03", 2 * DAY_NS, 3 * DAY_NS);
+    let scope = UsageScope::new("harness.fixture", None).unwrap();
+    let span = |revision, target_session: &str| {
+        usage_record(
+            "otlp.fixture",
+            "corrected-span",
+            revision,
+            2 * DAY_NS + 2,
+            Some("collector-session"),
+            UsageEvidence::Span {
+                values: UsageValues::new([Some(5), None, None, None, None, None]),
+                attribution: Some(UsageAttribution {
+                    target_source_id: "harness.fixture".into(),
+                    target_session_id: Some(target_session.into()),
+                }),
+            },
+        )
+    };
+    let tx = connection.unchecked_transaction().unwrap();
+    for record in [
+        native(
+            "harness.fixture",
+            "native-session-a",
+            2 * DAY_NS + 1,
+            "session-a",
+            Some(7),
+        ),
+        span(0, "session-a"),
+    ] {
+        apply_usage_rollup_in(
+            &tx,
+            &UsageRollupUpdate {
+                scope: scope.clone(),
+                bucket: window.clone(),
+                history_sequence: 1,
+                record,
+            },
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+
+    let query = usage_query(scope.clone(), vec![window.clone()]);
+    let tx = connection.unchecked_transaction().unwrap();
+    let overlapping = query_usage_rollups_in(&tx, &query, ReadSnapshot::new(1, None)).unwrap();
+    assert_eq!(
+        overlapping.buckets[0].availability,
+        UsageBucketAvailability::Partial
+    );
+    assert_eq!(
+        overlapping.buckets[0]
+            .totals
+            .as_ref()
+            .unwrap()
+            .possibly_overlapping_native_reports,
+        1
+    );
+    tx.commit().unwrap();
+
+    let tx = connection.unchecked_transaction().unwrap();
+    apply_usage_rollup_in(
+        &tx,
+        &UsageRollupUpdate {
+            scope: scope.clone(),
+            bucket: window,
+            history_sequence: 2,
+            record: span(1, "session-b"),
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let tx = connection.unchecked_transaction().unwrap();
+    let corrected = query_usage_rollups_in(&tx, &query, ReadSnapshot::new(2, None)).unwrap();
+    let totals = corrected.buckets[0].totals.as_ref().unwrap();
+    assert_eq!(
+        corrected.buckets[0].availability,
+        UsageBucketAvailability::Available
+    );
+    assert_eq!(totals.possibly_overlapping_native_reports, 0);
+    assert_eq!(totals.native.sums[0], Some(7));
+    assert_eq!(totals.span.sums[0], Some(5));
+    assert!(
+        !totals
+            .coverage
+            .partial_reasons
+            .contains(&CoverageReason::AmbiguousUsageOverlap)
+    );
     tx.commit().unwrap();
 }
 
@@ -842,6 +937,87 @@ fn v2_e06_host_moved_tombstone_rejects_stale_older_revision_replay() {
         Some("30")
     );
     tx.commit().unwrap();
+}
+
+#[test]
+fn v2_e06_usage_tombstone_overflow_fails_closed_on_stale_replay() {
+    let window = bucket("UTC", "2030-03-20", 20 * DAY_NS, 21 * DAY_NS);
+    let scope = UsageScope::new("harness.fixture", None).unwrap();
+    let mut rollup = UsageRollup::new(window, scope).unwrap();
+    let mut overflow_original = None;
+    for index in 0..=TOMBSTONE_CAPACITY {
+        let event = format!("tombstone-{index:05}");
+        let original = native(
+            "harness.fixture",
+            &event,
+            20 * DAY_NS + 1,
+            "session-a",
+            Some(1),
+        );
+        assert!(rollup.apply(original.clone()).unwrap());
+        assert!(
+            rollup
+                .apply(usage_record(
+                    "harness.fixture",
+                    &event,
+                    1,
+                    21 * DAY_NS + 1,
+                    Some("session-a"),
+                    UsageEvidence::Native(UsageValues::new([
+                        Some(2),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ])),
+                ))
+                .unwrap()
+        );
+        if index == TOMBSTONE_CAPACITY {
+            overflow_original = Some(original);
+        }
+    }
+
+    assert!(!rollup.apply(overflow_original.unwrap()).unwrap());
+    let totals = rollup.query();
+    assert_eq!(totals.native.reports, 0);
+    assert!(
+        totals
+            .coverage
+            .partial_reasons
+            .contains(&CoverageReason::UnverifiableCorrection)
+    );
+}
+
+#[test]
+fn v2_e06_host_tombstone_overflow_fails_closed_on_stale_replay() {
+    let window = bucket("UTC", "2030-03-20T10", 20 * HOUR_NS, 21 * HOUR_NS);
+    let mut rollup = HostRollup::new("host.fixture", window).unwrap();
+    let mut overflow_original = None;
+    for index in 0..=TOMBSTONE_CAPACITY {
+        let event = format!("tombstone-{index:05}");
+        let original = host_record(&event, 0, 20 * HOUR_NS + 1, Some(1));
+        assert!(rollup.apply(original.clone()).unwrap());
+        assert!(
+            rollup
+                .apply(host_record(&event, 1, 21 * HOUR_NS + 1, Some(2)))
+                .unwrap()
+        );
+        if index == TOMBSTONE_CAPACITY {
+            overflow_original = Some(original);
+        }
+    }
+
+    assert!(!rollup.apply(overflow_original.unwrap()).unwrap());
+    let totals = rollup.query();
+    assert_eq!(totals.sample_count, 0);
+    assert!(
+        totals
+            .coverage
+            .partial_reasons
+            .contains(&CoverageReason::UnverifiableCorrection)
+    );
 }
 
 #[test]
