@@ -137,9 +137,7 @@ contract below. Every version-gated operation calls `require_capability` or its
 format gate before SQL. It returns `StoreError::UnsupportedCompactCapability`
 and performs no write when the opened file lacks that version or capability.
 Capability lists are not unions across file versions. This rule applies to
-production-facing operations; `#[cfg(test)]` E05 facade helpers exist only to
-exercise transaction and snapshot behavior and are absent from production
-builds.
+production-facing operations.
 
 E06 usage/host rollup tables exist in the v3 schema, but E06 lifecycle APIs are
 never advertised or activated by v1-v5 capabilities or default admission. They
@@ -158,15 +156,25 @@ locator metadata growth proportional to admitted E06 events even after
 observations are pruned.
 
 **Integration status (2026-12-22):** the v3, v4 and v5 fresh stores validate
-their exact inventories. The fresh-v3 facade advertises only `EvidenceBlocks`;
-D06 replay/index validation is wired into admission and integrity orchestration
-but is not advertised as a standalone capability. E05 summary facade hooks
-exist only in unit-test builds. Fresh-v4 adds `ExactEvidenceLocators` and
-disables unlocated evidence archival. Fresh-v5 adds compact content and
-metadata grant APIs gated on format v5. E06's admission, correction,
-reconfiguration, retention and authorized-read lifecycle is implemented behind
-its explicit fresh-empty opt-in above and remains unadvertised. The v1/v2
-inventories and `create_fresh` behavior remain unchanged.
+their exact inventories. Fresh v3/v4/v5 files advertise `EvidenceBlocks` and
+`WorkSummaries` (v4/v5 also advertise `ExactEvidenceLocators`); `ReplayIndex`,
+`UsageRollups` and `HostRollups` are not advertised on this base. E05
+work-summary admission, correction, bounded backfill, recheck and authorized
+snapshot-fenced read lifecycle are integrated production APIs re-exported from
+`agenturm_store`; no `#[cfg(test)]` E05 facade helpers remain. The production
+compact retention-prune hook is **not** integrated on this base: E05 provides
+`recheck_work_summaries_in` and `recheck_work_summaries`, and tests use a
+bounded test-only retention-state helper; no compact `Retention` capability is
+advertised. Deferred production prune integration is tracked under F01/F03/F05
+and remains required before claiming a complete E05 retention lifecycle. D06
+replay/index validation is wired into admission and integrity orchestration but
+is not advertised as a standalone capability. Fresh-v4 adds
+`ExactEvidenceLocators` and disables unlocated evidence archival. Fresh-v5 adds
+compact content and metadata grant APIs gated on format v5. E06's admission,
+correction, reconfiguration, retention and authorized-read lifecycle is
+implemented behind its explicit fresh-empty opt-in above and remains
+unadvertised. The v1/v2 inventories and `create_fresh` behavior remain
+unchanged.
 The current `check_integrity()` validates SQLite structure and D06 replay
 consistency, but does not scan D02 evidence BLOBs; D02 headers and frames are
 validated when blocks are read. Do not treat this as whole-store payload

@@ -135,6 +135,10 @@ impl ArchiveGrantTarget {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Internal compaction authority assembled from the active history grant
+/// contract. It is not constructed from the public V5 `MetadataGrant` API;
+/// that API remains persistence-only until a separate activation task bridges
+/// the grant identities and proves the authentic compaction path.
 pub(crate) struct HistoryCompactionGrant {
     pub(crate) source_id: String,
     pub(crate) session_id: Option<String>,

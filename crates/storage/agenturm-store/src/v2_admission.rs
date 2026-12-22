@@ -1560,6 +1560,15 @@ fn record_admitted_locator_in(
     Ok(())
 }
 
+fn map_work_summary_admission_error(
+    error: crate::work_summary::WorkSummaryError,
+) -> AdmissionError {
+    match error {
+        crate::work_summary::WorkSummaryError::Sqlite(error) => AdmissionError::Sqlite(error),
+        _ => AdmissionError::CorruptState("work-summary refresh failed"),
+    }
+}
+
 impl Display for AdmissionError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
@@ -3118,6 +3127,7 @@ fn admit_compact_batch_in_with_policy(
     let mut inserted = 0usize;
     let mut deltas = BTreeMap::<String, SessionDelta>::new();
     let mut request_events = Vec::new();
+    let mut affected_summary_events = Vec::new();
     let mut retired_events = Vec::new();
     for prepared_index in prepared_order {
         let prepared_observation = &prepared[prepared_index];
@@ -3144,6 +3154,7 @@ fn admit_compact_batch_in_with_policy(
                 calendar,
             )?;
         }
+        affected_summary_events.push(observation.event_id.clone());
         if needs_request_index(observation) {
             request_events.push(observation.event_id.clone());
         }
@@ -3314,6 +3325,13 @@ fn admit_compact_batch_in_with_policy(
             )?;
         }
     }
+    crate::work_summary::refresh_work_summaries_for_events_in(
+        transaction,
+        &batch.source_id,
+        &affected_summary_events,
+        sequence.get(),
+    )
+    .map_err(map_work_summary_admission_error)?;
     if let Some(prior) = current_cursor.as_deref()
         && let Some((family, _)) = prior.split_once(':')
         && family.len() <= 16

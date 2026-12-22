@@ -4,9 +4,9 @@
 //! passes that resolved watermark into [`query_in`], keeping locator selection,
 //! hot hydration, archive hydration, and cursor construction inside the same
 //! SQLite read fence. The source/time ordering deliberately uses a bounded SQL
-//! result until the schema owner installs the per-source locator time index;
-//! this bounds candidate materialization and archive decoding, not SQLite's
-//! work to order the candidates.
+//! result for v4. Format v5 uses one indexed stream per authorized
+//! `(source_id, session_id)` owner and merges stream heads using source-ID
+//! bytes, so it avoids global temporary ordering storage.
 //!
 //! Authorization is tier-specific: hot observations require an exact source
 //! and session owner match; archived observations additionally require the
@@ -16,6 +16,7 @@
 
 use crate::evidence_blocks::{
     EvidenceBlockError, EvidenceOwner, StoredEvidenceBlock, read_evidence_block_by_id_in,
+    read_evidence_block_by_id_v5_in,
 };
 use crate::evidence_envelope::EvidenceEnvelopeV4;
 use crate::evidence_locator::{self, EvidenceLocatorError, LocatorState, ObservationLocator};
@@ -23,10 +24,11 @@ use agenturm_kernel::{
     ExtensionId, MAX_DURABLE_SNAPSHOT_OBSERVATIONS, Observation, ObservationIdentity,
     ObservationKind, ObservationPage, ObservationPosition, ObservationScope, ReadSnapshot,
 };
+use agenturm_sqlite_metrics::StatementVmBudget;
 use rusqlite::types::Value;
-use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 
 const MAX_SOURCE_ID_BYTES: usize = 96;
@@ -35,6 +37,7 @@ const MAX_SESSION_ID_BYTES: usize = 512;
 const MAX_IDENTITY_ID_BYTES: usize = 512;
 const MAX_KIND_JSON_BYTES: usize = 128 * 1024;
 const DEFAULT_CANDIDATE_KEYS: usize = 4096;
+/// Bound the caller-provided owner fan-out before any V5 stream is materialized.
 const MAX_AUTHORIZED_OWNERS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,6 +58,20 @@ pub(crate) struct ReadBudgets {
     pub(crate) max_block_reads: usize,
     /// Maximum ordered locator candidates materialized for one page.
     pub(crate) max_candidate_keys: usize,
+    /// Maximum ordered-stream locator read probes (including the terminal
+    /// no-row read), latest-revision probes and their raw locator visits, plus
+    /// candidate/archive locator revalidations. V5 callers must set this
+    /// explicitly; there is no unapproved default.
+    pub(crate) max_locator_work_units: Option<usize>,
+    /// Maximum exact SQLite VM opcodes for one V5 read across completed
+    /// statements. The reader stops after the first completed statement that
+    /// crosses this ceiling; that statement may itself exceed it, and no
+    /// further statement runs before returning incomplete coverage.
+    pub(crate) max_vm_steps: Option<u64>,
+    /// Maximum measured aggregate pager-cache hits plus misses for one V5
+    /// read. Progress sampling is not a strict runtime ceiling and this is not
+    /// physical disk I/O.
+    pub(crate) max_pager_page_acquisitions: Option<u64>,
 }
 
 impl Default for ReadBudgets {
@@ -64,6 +81,9 @@ impl Default for ReadBudgets {
             max_decoded_bytes: 1024 * 1024,
             max_block_reads: 8,
             max_candidate_keys: DEFAULT_CANDIDATE_KEYS,
+            max_locator_work_units: None,
+            max_vm_steps: None,
+            max_pager_page_acquisitions: None,
         }
     }
 }
@@ -90,10 +110,9 @@ pub(crate) struct TieredHistoryQuery<'a> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Coverage {
     Complete,
-    /// No row was returned because the bounded reader could not establish
-    /// complete coverage. Reissue at the same resolved snapshot, using this
-    /// exclusive cursor (or the original `before` when it is `None`) and a
-    /// larger budget.
+    /// The bounded reader could not establish complete coverage. Continue at
+    /// the same resolved snapshot, using this exclusive cursor (or the
+    /// original `before` when it is `None`) and a larger budget.
     Incomplete {
         snapshot_id: ReadSnapshot,
         before: Option<ObservationPosition>,
@@ -103,6 +122,26 @@ pub(crate) enum Coverage {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ReadWork {
     pub(crate) candidate_keys: usize,
+    /// Ordered locator stream reads and locator rows visited by latest-
+    /// revision probes. A stream-exhaustion read is counted because it is an
+    /// executed locator lookup, even when it returns no row.
+    pub(crate) locator_visits: usize,
+    pub(crate) latest_revision_probes: usize,
+    pub(crate) revalidation_probes: usize,
+    /// Sum of locator visits and the two probe classes above.
+    pub(crate) locator_work_units: usize,
+    /// Exact `SQLITE_STMTSTATUS_VM_STEP` totals for completed SQLite statements.
+    pub(crate) sqlite_vm_steps: u64,
+    /// Number of completed SQLite statements included in the exact VM total.
+    pub(crate) completed_sql_statements: u64,
+    /// Approximate SQLite progress callback count; not VM-step work.
+    pub(crate) progress_callbacks: u64,
+    /// Aggregate `SQLITE_DBSTATUS_CACHE_HIT + CACHE_MISS` deltas.
+    pub(crate) pager_page_acquisitions: u64,
+    pub(crate) pager_cache_misses: u64,
+    /// Observed amount over the measured pager ceiling, if any. This does not
+    /// bound the possible runtime overshoot within one VM opcode.
+    pub(crate) pager_page_acquisition_overshoot: u64,
     pub(crate) decoded_records: usize,
     pub(crate) decoded_bytes: usize,
     pub(crate) block_reads: usize,
@@ -119,8 +158,10 @@ pub(crate) struct TieredHistoryResult {
 pub(crate) enum TieredHistoryError {
     Invalid(&'static str),
     Corrupt(&'static str),
+    StatementBudgetExceeded,
     Sqlite(rusqlite::Error),
     Evidence(String),
+    Metrics(String),
     Serialization(serde_json::Error),
 }
 
@@ -129,8 +170,12 @@ impl Display for TieredHistoryError {
         match self {
             Self::Invalid(message) => write!(formatter, "invalid tiered history query: {message}"),
             Self::Corrupt(message) => write!(formatter, "corrupt tiered history: {message}"),
+            Self::StatementBudgetExceeded => {
+                formatter.write_str("tiered history read exceeded its statement VM budget")
+            }
             Self::Sqlite(error) => Display::fmt(error, formatter),
             Self::Evidence(message) => write!(formatter, "invalid archived evidence: {message}"),
+            Self::Metrics(message) => write!(formatter, "SQLite pager metrics failed: {message}"),
             Self::Serialization(error) => Display::fmt(error, formatter),
         }
     }
@@ -152,13 +197,21 @@ impl From<serde_json::Error> for TieredHistoryError {
 
 impl From<EvidenceBlockError> for TieredHistoryError {
     fn from(error: EvidenceBlockError) -> Self {
-        Self::Evidence(error.to_string())
+        match error {
+            EvidenceBlockError::StatementBudgetExceeded => Self::StatementBudgetExceeded,
+            EvidenceBlockError::Sqlite(error) => Self::Sqlite(error),
+            error => Self::Evidence(error.to_string()),
+        }
     }
 }
 
 impl From<EvidenceLocatorError> for TieredHistoryError {
     fn from(error: EvidenceLocatorError) -> Self {
-        Self::Evidence(error.to_string())
+        match error {
+            EvidenceLocatorError::StatementBudgetExceeded => Self::StatementBudgetExceeded,
+            EvidenceLocatorError::Sqlite(error) => Self::Sqlite(error),
+            error => Self::Evidence(error.to_string()),
+        }
     }
 }
 
@@ -169,6 +222,7 @@ struct Candidate {
     session_id: Option<String>,
     event_id: String,
     revision: u32,
+    history_sequence: Option<i64>,
     observed_at_unix_ns: u64,
     worker_id: Option<String>,
     turn_id: Option<String>,
@@ -203,6 +257,11 @@ pub(crate) fn query_in<F>(
 where
     F: Fn(&Observation) -> bool,
 {
+    if evidence_locator::validate_schema_v5(transaction).is_ok() {
+        return Err(TieredHistoryError::Invalid(
+            "format v5 requires the budgeted V5 tiered-history reader",
+        ));
+    }
     validate_query(query, snapshot)?;
     if query.authorized_owners.is_empty() {
         return Ok(empty_result(snapshot.snapshot_id));
@@ -235,7 +294,7 @@ where
                     last_processed = Some(position_for(&candidate, snapshot.snapshot_id));
                     continue;
                 }
-                hydrate_hot(transaction, &candidate, &locator)?
+                hydrate_hot(transaction, &candidate, &locator, None)?
             }
             CandidateState::Archive => {
                 let block_id = candidate.block_id.ok_or(TieredHistoryError::Corrupt(
@@ -255,7 +314,7 @@ where
                     block_cache.entry(block_id)
                 {
                     let (record_count, uncompressed_len) =
-                        read_block_budget_metadata(transaction, block_id)?;
+                        read_block_budget_metadata(transaction, block_id, None)?;
                     if record_count
                         > query
                             .budgets
@@ -342,6 +401,862 @@ where
     })
 }
 
+/// V5-only ordered locator reader. V4 callers keep using [`query_in`] and its
+/// exact V4 plan. The V5 path performs a lazy k-way merge over one ordered
+/// `(source_key, session_id)` stream per authorized owner.
+pub(crate) fn query_v5_in<F>(
+    transaction: &Transaction<'_>,
+    query: &TieredHistoryQuery<'_>,
+    snapshot: ResolvedCompactSnapshot,
+    project: F,
+) -> Result<TieredHistoryResult, TieredHistoryError>
+where
+    F: Fn(&Observation) -> bool,
+{
+    validate_query(query, snapshot)?;
+    let max_locator_work_units = query
+        .budgets
+        .max_locator_work_units
+        .filter(|value| *value > 0)
+        .ok_or(TieredHistoryError::Invalid(
+            "V5 locator work budget is zero or absent",
+        ))?;
+    let max_vm_steps = query
+        .budgets
+        .max_vm_steps
+        .filter(|value| *value > 0)
+        .ok_or(TieredHistoryError::Invalid(
+            "V5 VM-step budget is zero or absent",
+        ))?;
+    let max_pager_page_acquisitions = query
+        .budgets
+        .max_pager_page_acquisitions
+        .filter(|value| *value > 0)
+        .ok_or(TieredHistoryError::Invalid(
+            "V5 pager-page-acquisition budget is zero or absent",
+        ))?;
+    if query.authorized_owners.is_empty() {
+        return Ok(empty_result(snapshot.snapshot_id));
+    }
+
+    let connection: &Connection = transaction;
+    let pager_scope = agenturm_sqlite_metrics::PagerPageScope::start(connection)
+        .map_err(|error| TieredHistoryError::Metrics(error.to_string()))?;
+    let vm_scope = agenturm_sqlite_metrics::StatementVmScope::start(connection)
+        .map_err(|error| TieredHistoryError::Metrics(error.to_string()))?;
+    let budget = StatementVmBudget::new(&vm_scope, max_vm_steps);
+    let progress_guard = agenturm_sqlite_metrics::PagerProgressGuard::install(
+        connection,
+        max_pager_page_acquisitions,
+    )
+    .map_err(|error| TieredHistoryError::Metrics(error.to_string()))?;
+
+    let mut state = V5ReadState::default();
+    let run_result = run_v5_read(
+        transaction,
+        query,
+        snapshot,
+        max_locator_work_units,
+        max_pager_page_acquisitions,
+        &pager_scope,
+        budget,
+        &mut state,
+        project,
+    );
+    let progress = progress_guard
+        .snapshot()
+        .map_err(|error| TieredHistoryError::Metrics(error.to_string()))?;
+    let vm = vm_scope
+        .snapshot()
+        .map_err(|error| TieredHistoryError::Metrics(error.to_string()))?;
+    drop(progress_guard);
+    state.work.sqlite_vm_steps = vm.vm_steps;
+    state.work.completed_sql_statements = vm.completed_statements;
+    state.work.progress_callbacks = progress.progress_callbacks;
+
+    match run_result {
+        Ok(()) => {}
+        Err(TieredHistoryError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
+            if error.code == rusqlite::ErrorCode::OperationInterrupted
+                && progress.stopped.is_some() =>
+        {
+            state.budget_incomplete = true;
+        }
+        Err(error) => return Err(error),
+    }
+    state.budget_incomplete |= progress.stopped.is_some();
+
+    let pager = pager_scope
+        .snapshot()
+        .map_err(|error| TieredHistoryError::Metrics(error.to_string()))?;
+    state.work.pager_page_acquisitions = pager.page_acquisitions();
+    state.work.pager_cache_misses = pager.cache_misses;
+    state.work.pager_page_acquisition_overshoot = state
+        .work
+        .pager_page_acquisitions
+        .saturating_sub(max_pager_page_acquisitions);
+    if state.work.pager_page_acquisitions > max_pager_page_acquisitions
+        || state.work.sqlite_vm_steps > max_vm_steps
+    {
+        state.budget_incomplete = true;
+    }
+
+    let extra_row = state.observations.len() > query.limit;
+    state.observations.truncate(query.limit);
+    state.observations.reverse();
+    let coverage = if state.budget_incomplete {
+        let before = state
+            .observations
+            .first()
+            .map(|observation| position_for_observation(observation, snapshot.snapshot_id))
+            .or(state.last_processed)
+            .or_else(|| query.before.cloned());
+        Coverage::Incomplete {
+            snapshot_id: snapshot.snapshot_id,
+            before,
+        }
+    } else {
+        Coverage::Complete
+    };
+    Ok(TieredHistoryResult {
+        page: ObservationPage {
+            observations: state.observations,
+            has_more: extra_row || state.budget_incomplete,
+            snapshot_id: snapshot.snapshot_id,
+        },
+        coverage,
+        work: state.work,
+    })
+}
+
+#[derive(Default)]
+struct V5ReadState {
+    observations: Vec<Observation>,
+    last_processed: Option<ObservationPosition>,
+    work: ReadWork,
+    budget_incomplete: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_v5_read<F>(
+    transaction: &Transaction<'_>,
+    query: &TieredHistoryQuery<'_>,
+    snapshot: ResolvedCompactSnapshot,
+    max_locator_work_units: usize,
+    max_pager_page_acquisitions: u64,
+    pager_scope: &agenturm_sqlite_metrics::PagerPageScope<'_>,
+    budget: StatementVmBudget<'_, '_>,
+    state: &mut V5ReadState,
+    project: F,
+) -> Result<(), TieredHistoryError>
+where
+    F: Fn(&Observation) -> bool,
+{
+    let mut merge = CandidateMerge::new(
+        transaction,
+        query,
+        snapshot,
+        max_locator_work_units,
+        max_pager_page_acquisitions,
+        pager_scope,
+        budget,
+        &mut state.work,
+    )?;
+    if merge.stopped_budget {
+        state.budget_incomplete = true;
+        return Ok(());
+    }
+    let mut latest_revisions = BTreeMap::<(i64, String), u32>::new();
+    let mut block_cache = BTreeMap::<i64, DecodedArchive>::new();
+
+    loop {
+        if state.observations.len() > query.limit {
+            break;
+        }
+        if state.work.candidate_keys >= query.budgets.max_candidate_keys {
+            let extra = merge.next(&mut latest_revisions, &mut state.work, budget)?;
+            state.budget_incomplete = extra.is_some() || merge.stopped_budget;
+            break;
+        }
+        let Some(candidate) = merge.next(&mut latest_revisions, &mut state.work, budget)? else {
+            state.budget_incomplete |= merge.stopped_budget;
+            break;
+        };
+        state.work.candidate_keys += 1;
+        if !charge_probe(
+            &mut state.work,
+            max_locator_work_units,
+            ProbeKind::Revalidation,
+        ) {
+            state.budget_incomplete = true;
+            break;
+        }
+        let outcome = match resolve_v5_candidate(
+            transaction,
+            query,
+            snapshot,
+            &candidate,
+            max_locator_work_units,
+            max_pager_page_acquisitions,
+            pager_scope,
+            budget,
+            &mut state.work,
+            &mut block_cache,
+        ) {
+            Ok(outcome) => outcome,
+            Err(TieredHistoryError::StatementBudgetExceeded) => {
+                state.budget_incomplete = true;
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        match outcome {
+            V5CandidateOutcome::Observation(observation) => {
+                state.last_processed = Some(position_for(&candidate, snapshot.snapshot_id));
+                if project(&observation) {
+                    state.observations.push(*observation);
+                }
+            }
+            V5CandidateOutcome::Filtered => {
+                state.last_processed = Some(position_for(&candidate, snapshot.snapshot_id));
+            }
+            V5CandidateOutcome::BudgetIncomplete => {
+                state.budget_incomplete = true;
+                break;
+            }
+        }
+        if pager_limit_reached(pager_scope, max_pager_page_acquisitions, &mut state.work)? {
+            state.budget_incomplete = true;
+            break;
+        }
+    }
+    Ok(())
+}
+
+enum V5CandidateOutcome {
+    Observation(Box<Observation>),
+    Filtered,
+    BudgetIncomplete,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_v5_candidate(
+    transaction: &Transaction<'_>,
+    query: &TieredHistoryQuery<'_>,
+    snapshot: ResolvedCompactSnapshot,
+    candidate: &Candidate,
+    max_locator_work_units: usize,
+    max_pager_page_acquisitions: u64,
+    pager_scope: &agenturm_sqlite_metrics::PagerPageScope<'_>,
+    budget: StatementVmBudget<'_, '_>,
+    work: &mut ReadWork,
+    block_cache: &mut BTreeMap<i64, DecodedArchive>,
+) -> Result<V5CandidateOutcome, TieredHistoryError> {
+    let locator =
+        resolve_candidate_locator_v5(transaction, candidate, snapshot.history_watermark, budget)?;
+    if pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)? {
+        return Ok(V5CandidateOutcome::BudgetIncomplete);
+    }
+    let observation = match candidate.state {
+        CandidateState::Hot => {
+            if !hot_owner_is_authorized(candidate, query) {
+                return Ok(V5CandidateOutcome::Filtered);
+            }
+            hydrate_hot(transaction, candidate, &locator, Some(budget))?
+        }
+        CandidateState::Archive => {
+            let block_id = candidate.block_id.ok_or(TieredHistoryError::Corrupt(
+                "archived candidate has no block ID",
+            ))?;
+            let ordinal = candidate.record_ordinal.ok_or(TieredHistoryError::Corrupt(
+                "archived candidate has no record ordinal",
+            ))?;
+            let owner = match archive_owner_for_locator_v5(
+                transaction,
+                &locator,
+                query,
+                work,
+                max_locator_work_units,
+                max_pager_page_acquisitions,
+                pager_scope,
+                budget,
+            )? {
+                ArchiveOwnerLookup::Authorized(owner) => owner,
+                ArchiveOwnerLookup::Denied => return Ok(V5CandidateOutcome::Filtered),
+                ArchiveOwnerLookup::Budget => return Ok(V5CandidateOutcome::BudgetIncomplete),
+            };
+            if let std::collections::btree_map::Entry::Vacant(entry) = block_cache.entry(block_id) {
+                let (record_count, uncompressed_len) =
+                    read_block_budget_metadata(transaction, block_id, Some(budget))?;
+                if record_count
+                    > query
+                        .budgets
+                        .max_decoded_records
+                        .saturating_sub(work.decoded_records)
+                    || uncompressed_len
+                        > query
+                            .budgets
+                            .max_decoded_bytes
+                            .saturating_sub(work.decoded_bytes)
+                    || work.block_reads >= query.budgets.max_block_reads
+                {
+                    return Ok(V5CandidateOutcome::BudgetIncomplete);
+                }
+                work.block_reads += 1;
+                let block =
+                    match read_evidence_block_by_id_v5_in(transaction, &owner, block_id, budget) {
+                        Ok(block) => block,
+                        Err(EvidenceBlockError::StatementBudgetExceeded) => {
+                            return Ok(V5CandidateOutcome::BudgetIncomplete);
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                if block.record_count != record_count
+                    || block.uncompressed_len != uncompressed_len
+                    || block.records.len() != record_count
+                {
+                    return Err(TieredHistoryError::Corrupt(
+                        "decoded block count or byte metadata changed",
+                    ));
+                }
+                work.decoded_records = work.decoded_records.checked_add(block.record_count).ok_or(
+                    TieredHistoryError::Corrupt("decoded record work counter overflow"),
+                )?;
+                work.decoded_bytes = work
+                    .decoded_bytes
+                    .checked_add(block.uncompressed_len)
+                    .ok_or(TieredHistoryError::Corrupt(
+                        "decoded byte work counter overflow",
+                    ))?;
+                entry.insert(DecodedArchive {
+                    owner: owner.clone(),
+                    block,
+                });
+            }
+            let decoded = block_cache
+                .get(&block_id)
+                .ok_or(TieredHistoryError::Corrupt(
+                    "decoded archive block is missing from the bounded cache",
+                ))?;
+            if owner != decoded.owner {
+                return Err(TieredHistoryError::Corrupt(
+                    "one archive block was selected through conflicting access domains",
+                ));
+            }
+            hydrate_archive(&locator, decoded, ordinal)?
+        }
+    };
+    Ok(V5CandidateOutcome::Observation(Box::new(observation)))
+}
+
+#[derive(Clone)]
+struct StreamKey {
+    observed_at_unix_ns: i64,
+    event_id: String,
+    revision: i64,
+}
+
+#[derive(Clone)]
+enum InitialStreamBound {
+    None,
+    BeforeTime(i64),
+    ThroughTime(i64),
+    BeforeKey(StreamKey),
+}
+
+struct OwnerStream {
+    source_key: i64,
+    source_id: String,
+    session_id: Option<String>,
+    initial_bound: InitialStreamBound,
+    keyset: Option<StreamKey>,
+    exhausted: bool,
+}
+
+struct CandidateMerge<'a> {
+    streams: Vec<OwnerStream>,
+    heads: Vec<Option<Candidate>>,
+    transaction: &'a Transaction<'a>,
+    query: &'a TieredHistoryQuery<'a>,
+    watermark: i64,
+    max_locator_work_units: usize,
+    max_pager_page_acquisitions: u64,
+    pager_scope: &'a agenturm_sqlite_metrics::PagerPageScope<'a>,
+    stopped_budget: bool,
+}
+
+impl<'a> CandidateMerge<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        transaction: &'a Transaction<'a>,
+        query: &'a TieredHistoryQuery<'a>,
+        snapshot: ResolvedCompactSnapshot,
+        max_locator_work_units: usize,
+        max_pager_page_acquisitions: u64,
+        pager_scope: &'a agenturm_sqlite_metrics::PagerPageScope<'a>,
+        budget: StatementVmBudget<'_, '_>,
+        work: &mut ReadWork,
+    ) -> Result<Self, TieredHistoryError> {
+        let mut streams = Vec::new();
+        let mut unique_owners = BTreeSet::<(String, Option<String>)>::new();
+        for owner in query.authorized_owners {
+            if query
+                .source_id
+                .is_some_and(|source_id| source_id != owner.source_id())
+                || query
+                    .session_id
+                    .is_some_and(|session_id| owner.session_id() != Some(session_id))
+            {
+                continue;
+            }
+            let key = (
+                owner.source_id().to_owned(),
+                owner.session_id().map(str::to_owned),
+            );
+            if !unique_owners.insert(key.clone()) {
+                continue;
+            }
+            if pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)? {
+                return Ok(Self {
+                    heads: (0..streams.len()).map(|_| None).collect(),
+                    streams,
+                    transaction,
+                    query,
+                    watermark: snapshot.history_watermark,
+                    max_locator_work_units,
+                    max_pager_page_acquisitions,
+                    pager_scope,
+                    stopped_budget: true,
+                });
+            }
+            let source_key: Option<i64> = transaction
+                .query_row(
+                    "SELECT source_key FROM agenturm_v2_source_keys WHERE source_id=?1",
+                    [key.0.as_bytes()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if budget.exceeded() {
+                return Ok(Self {
+                    heads: (0..streams.len()).map(|_| None).collect(),
+                    streams,
+                    transaction,
+                    query,
+                    watermark: snapshot.history_watermark,
+                    max_locator_work_units,
+                    max_pager_page_acquisitions,
+                    pager_scope,
+                    stopped_budget: true,
+                });
+            }
+            if pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)? {
+                return Ok(Self {
+                    heads: (0..streams.len()).map(|_| None).collect(),
+                    streams,
+                    transaction,
+                    query,
+                    watermark: snapshot.history_watermark,
+                    max_locator_work_units,
+                    max_pager_page_acquisitions,
+                    pager_scope,
+                    stopped_budget: true,
+                });
+            }
+            let Some(source_key) = source_key else {
+                continue;
+            };
+            if source_key <= 0 {
+                return Err(TieredHistoryError::Corrupt(
+                    "stored owner source key is invalid",
+                ));
+            }
+            let initial_bound = match query.before {
+                None => InitialStreamBound::None,
+                Some(before) => {
+                    let ordering = key.0.as_bytes().cmp(before.harness_id.as_bytes());
+                    let time = i64::try_from(before.observed_at_unix_ns)
+                        .map_err(|_| TieredHistoryError::Invalid("cursor timestamp"))?;
+                    match ordering {
+                        Ordering::Less => InitialStreamBound::ThroughTime(time),
+                        Ordering::Equal => InitialStreamBound::BeforeKey(StreamKey {
+                            observed_at_unix_ns: time,
+                            event_id: before.event_id.clone(),
+                            revision: i64::from(before.revision),
+                        }),
+                        Ordering::Greater => InitialStreamBound::BeforeTime(time),
+                    }
+                }
+            };
+            streams.push(OwnerStream {
+                source_key,
+                source_id: key.0,
+                session_id: key.1,
+                initial_bound,
+                keyset: None,
+                exhausted: false,
+            });
+        }
+        Ok(Self {
+            heads: (0..streams.len()).map(|_| None).collect(),
+            streams,
+            transaction,
+            query,
+            watermark: snapshot.history_watermark,
+            max_locator_work_units,
+            max_pager_page_acquisitions,
+            pager_scope,
+            stopped_budget: false,
+        })
+    }
+
+    fn next(
+        &mut self,
+        latest_revisions: &mut BTreeMap<(i64, String), u32>,
+        work: &mut ReadWork,
+        budget: StatementVmBudget<'_, '_>,
+    ) -> Result<Option<Candidate>, TieredHistoryError> {
+        if self.stopped_budget {
+            return Ok(None);
+        }
+        for index in 0..self.streams.len() {
+            if self.heads[index].is_none() && !self.streams[index].exhausted {
+                let next = next_owner_candidate(
+                    self.transaction,
+                    self.query,
+                    self.watermark,
+                    &mut self.streams[index],
+                    latest_revisions,
+                    work,
+                    self.max_locator_work_units,
+                    self.max_pager_page_acquisitions,
+                    self.pager_scope,
+                    budget,
+                )?;
+                match next {
+                    Some(candidate) => self.heads[index] = Some(candidate),
+                    None if !self.streams[index].exhausted => {
+                        let _ = pager_limit_reached(
+                            self.pager_scope,
+                            self.max_pager_page_acquisitions,
+                            work,
+                        )?;
+                        self.stopped_budget = true;
+                        return Ok(None);
+                    }
+                    None => self.streams[index].exhausted = true,
+                }
+            }
+        }
+        let best = self
+            .heads
+            .iter()
+            .enumerate()
+            .filter_map(|(index, candidate)| candidate.as_ref().map(|row| (index, row)))
+            .max_by(|(_, left), (_, right)| compare_candidates(left, right))
+            .map(|(index, _)| index);
+        Ok(best.and_then(|index| self.heads[index].take()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn next_owner_candidate(
+    transaction: &Transaction<'_>,
+    query: &TieredHistoryQuery<'_>,
+    watermark: i64,
+    stream: &mut OwnerStream,
+    latest_revisions: &mut BTreeMap<(i64, String), u32>,
+    work: &mut ReadWork,
+    max_locator_work_units: usize,
+    max_pager_page_acquisitions: u64,
+    pager_scope: &agenturm_sqlite_metrics::PagerPageScope<'_>,
+    budget: StatementVmBudget<'_, '_>,
+) -> Result<Option<Candidate>, TieredHistoryError> {
+    loop {
+        if work.locator_work_units >= max_locator_work_units
+            || pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)?
+        {
+            return Ok(None);
+        }
+        if !charge_probe(work, max_locator_work_units, ProbeKind::LocatorVisit) {
+            return Ok(None);
+        }
+        let mut sql = String::from(
+            "SELECT locator.source_key, source.source_id, locator.session_id,
+                    locator.event_id, locator.revision, locator.history_sequence,
+                    locator.observed_at_unix_ns, locator.worker_id, locator.turn_id,
+                    locator.state, locator.block_id, locator.record_ordinal
+             FROM agenturm_v4_observation_locators AS locator
+             JOIN agenturm_v2_source_keys AS source
+               ON source.source_key=locator.source_key
+             WHERE locator.source_key=?1
+               AND locator.session_id IS ?2
+               AND locator.state IN ('hot', 'archive')",
+        );
+        let mut bindings = vec![
+            Value::Integer(stream.source_key),
+            stream
+                .session_id
+                .as_ref()
+                .map_or(Value::Null, |value| Value::Text(value.clone())),
+        ];
+        let bound = if let Some(keyset) = &stream.keyset {
+            Some(InitialStreamBound::BeforeKey(keyset.clone()))
+        } else {
+            match &stream.initial_bound {
+                InitialStreamBound::None => None,
+                bound => Some(bound.clone()),
+            }
+        };
+        match bound {
+            None => {}
+            Some(InitialStreamBound::BeforeTime(time)) => {
+                sql.push_str(" AND locator.observed_at_unix_ns < ?3");
+                bindings.push(Value::Integer(time));
+            }
+            Some(InitialStreamBound::ThroughTime(time)) => {
+                sql.push_str(" AND locator.observed_at_unix_ns <= ?3");
+                bindings.push(Value::Integer(time));
+            }
+            Some(InitialStreamBound::BeforeKey(key)) => {
+                sql.push_str(
+                    " AND (locator.observed_at_unix_ns, locator.event_id COLLATE BINARY,
+                           locator.revision) < (?3, ?4 COLLATE BINARY, ?5)",
+                );
+                bindings.extend([
+                    Value::Integer(key.observed_at_unix_ns),
+                    Value::Text(key.event_id),
+                    Value::Integer(key.revision),
+                ]);
+            }
+            Some(InitialStreamBound::None) => unreachable!("None bound is omitted above"),
+        }
+        sql.push_str(
+            " ORDER BY locator.observed_at_unix_ns DESC,
+                      locator.event_id COLLATE BINARY DESC,
+                      locator.revision DESC
+              LIMIT 1",
+        );
+        let raw: Option<Candidate> = transaction
+            .query_row(&sql, params_from_iter(bindings.iter().cloned()), |row| {
+                let source_bytes: Vec<u8> = row.get(1)?;
+                let source_id = String::from_utf8(source_bytes).map_err(|_| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Blob,
+                        Box::new(std::io::Error::other("stored source ID is not UTF-8")),
+                    )
+                })?;
+                let revision_value: i64 = row.get(4)?;
+                let revision = u32::try_from(revision_value)
+                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(4, revision_value))?;
+                let observed_value: i64 = row.get(6)?;
+                let observed_at_unix_ns = u64::try_from(observed_value)
+                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(6, observed_value))?;
+                let record_ordinal_value: Option<i64> = row.get(11)?;
+                let record_ordinal = record_ordinal_value
+                    .map(|value| {
+                        u8::try_from(value)
+                            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(11, value))
+                    })
+                    .transpose()?;
+                let state = match row.get::<_, String>(9)?.as_str() {
+                    "hot" => CandidateState::Hot,
+                    "archive" => CandidateState::Archive,
+                    _ => {
+                        return Err(rusqlite::Error::InvalidColumnType(
+                            9,
+                            "state".to_owned(),
+                            rusqlite::types::Type::Text,
+                        ));
+                    }
+                };
+                Ok(Candidate {
+                    source_key: row.get(0)?,
+                    source_id,
+                    session_id: row.get(2)?,
+                    event_id: row.get(3)?,
+                    revision,
+                    history_sequence: Some(row.get(5)?),
+                    observed_at_unix_ns,
+                    worker_id: row.get(7)?,
+                    turn_id: row.get(8)?,
+                    state,
+                    block_id: row.get(10)?,
+                    record_ordinal,
+                })
+            })
+            .optional()?;
+        if budget.exceeded() {
+            return Ok(None);
+        }
+        let Some(candidate) = raw else {
+            stream.exhausted = true;
+            return Ok(None);
+        };
+        stream.keyset = Some(StreamKey {
+            observed_at_unix_ns: i64::try_from(candidate.observed_at_unix_ns)
+                .map_err(|_| TieredHistoryError::Corrupt("stored timestamp is out of range"))?,
+            event_id: candidate.event_id.clone(),
+            revision: i64::from(candidate.revision),
+        });
+        if pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)? {
+            return Ok(None);
+        }
+        validate_source(&candidate.source_id)
+            .map_err(|_| TieredHistoryError::Corrupt("stored source ID is invalid"))?;
+        validate_id(&candidate.event_id, MAX_EVENT_ID_BYTES, "stored event ID")
+            .map_err(|_| TieredHistoryError::Corrupt("stored event ID is invalid"))?;
+        let history_sequence = candidate
+            .history_sequence
+            .ok_or(TieredHistoryError::Corrupt(
+                "V5 stream candidate has no history sequence",
+            ))?;
+        if history_sequence <= 0 {
+            return Err(TieredHistoryError::Corrupt(
+                "stored locator history sequence is invalid",
+            ));
+        }
+        if history_sequence > watermark
+            || query
+                .turn_id
+                .is_some_and(|turn| candidate.turn_id.as_deref() != Some(turn))
+            || query
+                .worker_filter
+                .is_some_and(|worker| candidate.worker_id.as_deref() != worker)
+        {
+            continue;
+        }
+        if candidate.state == CandidateState::Archive
+            && (candidate.block_id.is_none() || candidate.record_ordinal.is_none())
+        {
+            return Err(TieredHistoryError::Corrupt(
+                "archived locator target is incomplete",
+            ));
+        }
+        if query.latest_revision_only {
+            let key = (candidate.source_key, candidate.event_id.clone());
+            let latest = if let Some(revision) = latest_revisions.get(&key) {
+                *revision
+            } else {
+                if !charge_probe(work, max_locator_work_units, ProbeKind::LatestRevision) {
+                    return Ok(None);
+                }
+                let latest = latest_revision_at_watermark(
+                    transaction,
+                    candidate.source_key,
+                    &candidate.event_id,
+                    watermark,
+                    work,
+                    max_locator_work_units,
+                    max_pager_page_acquisitions,
+                    pager_scope,
+                    budget,
+                )?;
+                let Some(latest) = latest else {
+                    return Ok(None);
+                };
+                latest_revisions.insert(key, latest);
+                latest
+            };
+            if candidate.revision != latest {
+                continue;
+            }
+        }
+        return Ok(Some(candidate));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn latest_revision_at_watermark(
+    transaction: &Transaction<'_>,
+    source_key: i64,
+    event_id: &str,
+    watermark: i64,
+    work: &mut ReadWork,
+    max_locator_work_units: usize,
+    max_pager_page_acquisitions: u64,
+    pager_scope: &agenturm_sqlite_metrics::PagerPageScope<'_>,
+    budget: StatementVmBudget<'_, '_>,
+) -> Result<Option<u32>, TieredHistoryError> {
+    let found = {
+        let mut statement = transaction.prepare(
+            "SELECT revision, history_sequence
+             FROM agenturm_v4_observation_locators
+             WHERE source_key=?1 AND event_id=?2 COLLATE BINARY
+             ORDER BY revision DESC",
+        )?;
+        let mut rows = statement.query(params![source_key, event_id])?;
+        let mut found = None;
+        loop {
+            if work.locator_work_units >= max_locator_work_units
+                || pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)?
+            {
+                return Ok(None);
+            }
+            if !charge_probe(work, max_locator_work_units, ProbeKind::LocatorVisit) {
+                return Ok(None);
+            }
+            let Some(row) = rows.next()? else {
+                break;
+            };
+            let revision = row.get::<_, i64>(0)?;
+            let sequence = row.get::<_, i64>(1)?;
+            if sequence <= 0 {
+                return Err(TieredHistoryError::Corrupt(
+                    "latest-revision probe found an invalid sequence",
+                ));
+            }
+            if pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)? {
+                return Ok(None);
+            }
+            if sequence <= watermark {
+                found = Some(u32::try_from(revision).map_err(|_| {
+                    TieredHistoryError::Corrupt("latest locator revision is invalid")
+                })?);
+                break;
+            }
+        }
+        found
+    };
+    if budget.exceeded() {
+        return Ok(None);
+    }
+    Ok(found)
+}
+
+#[derive(Clone, Copy)]
+enum ProbeKind {
+    LocatorVisit,
+    LatestRevision,
+    Revalidation,
+}
+
+fn charge_probe(work: &mut ReadWork, maximum: usize, kind: ProbeKind) -> bool {
+    if work.locator_work_units >= maximum {
+        return false;
+    }
+    work.locator_work_units += 1;
+    match kind {
+        ProbeKind::LocatorVisit => work.locator_visits += 1,
+        ProbeKind::LatestRevision => work.latest_revision_probes += 1,
+        ProbeKind::Revalidation => work.revalidation_probes += 1,
+    }
+    true
+}
+
+fn pager_limit_reached(
+    pager_scope: &agenturm_sqlite_metrics::PagerPageScope<'_>,
+    maximum: u64,
+    work: &mut ReadWork,
+) -> Result<bool, TieredHistoryError> {
+    let counters = pager_scope
+        .snapshot()
+        .map_err(|error| TieredHistoryError::Metrics(error.to_string()))?;
+    work.pager_page_acquisitions = counters.page_acquisitions();
+    work.pager_cache_misses = counters.cache_misses;
+    Ok(work.pager_page_acquisitions >= maximum)
+}
+
 fn empty_result(snapshot_id: ReadSnapshot) -> TieredHistoryResult {
     TieredHistoryResult {
         page: ObservationPage {
@@ -351,6 +1266,19 @@ fn empty_result(snapshot_id: ReadSnapshot) -> TieredHistoryResult {
         },
         coverage: Coverage::Complete,
         work: ReadWork::default(),
+    }
+}
+
+fn position_for_observation(
+    observation: &Observation,
+    snapshot_id: ReadSnapshot,
+) -> ObservationPosition {
+    ObservationPosition {
+        observed_at_unix_ns: observation.observed_at_unix_ns,
+        harness_id: observation.harness_id.as_str().to_owned(),
+        event_id: observation.event_id.clone(),
+        revision: observation.revision,
+        snapshot_id,
     }
 }
 
@@ -610,6 +1538,7 @@ fn select_candidates(
             session_id,
             event_id,
             revision,
+            history_sequence: None,
             observed_at_unix_ns,
             worker_id,
             turn_id,
@@ -676,10 +1605,67 @@ fn resolve_candidate_locator(
     Ok(locator)
 }
 
+fn resolve_candidate_locator_v5(
+    transaction: &Transaction<'_>,
+    candidate: &Candidate,
+    watermark: i64,
+    budget: StatementVmBudget<'_, '_>,
+) -> Result<ObservationLocator, TieredHistoryError> {
+    let watermark = u64::try_from(watermark)
+        .map_err(|_| TieredHistoryError::Corrupt("snapshot watermark is invalid"))?;
+    let locator = evidence_locator::lookup_locator_v5_in(
+        transaction,
+        candidate.source_key,
+        candidate.session_id.as_deref(),
+        &candidate.event_id,
+        candidate.revision,
+        Some(watermark),
+        candidate.worker_id.as_deref(),
+        candidate.turn_id.as_deref(),
+        budget,
+    )?
+    .ok_or(TieredHistoryError::Corrupt(
+        "selected V5 locator disappeared inside the read snapshot",
+    ))?;
+    if locator.observed_at_unix_ns != candidate.observed_at_unix_ns
+        || locator.session_id != candidate.session_id
+        || locator.worker_id != candidate.worker_id
+        || locator.turn_id != candidate.turn_id
+    {
+        return Err(TieredHistoryError::Corrupt(
+            "selected V5 locator metadata changed inside the read snapshot",
+        ));
+    }
+    let state_matches = matches!(
+        (&locator.state, candidate.state),
+        (LocatorState::Hot, CandidateState::Hot)
+            | (LocatorState::Archive { .. }, CandidateState::Archive)
+    );
+    if !state_matches {
+        return Err(TieredHistoryError::Corrupt(
+            "selected V5 locator tier changed inside the read snapshot",
+        ));
+    }
+    if let LocatorState::Archive {
+        block_id,
+        record_ordinal,
+        ..
+    } = locator.state
+        && (Some(block_id) != candidate.block_id
+            || Some(record_ordinal) != candidate.record_ordinal)
+    {
+        return Err(TieredHistoryError::Corrupt(
+            "selected V5 locator archive target changed inside the read snapshot",
+        ));
+    }
+    Ok(locator)
+}
+
 fn hydrate_hot(
     transaction: &Transaction<'_>,
     candidate: &Candidate,
     locator: &ObservationLocator,
+    budget: Option<StatementVmBudget<'_, '_>>,
 ) -> Result<Observation, TieredHistoryError> {
     let row: Option<HotRow> = transaction
         .query_row(
@@ -723,6 +1709,9 @@ fn hydrate_hot(
             },
         )
         .optional()?;
+    if budget.is_some_and(|budget| budget.exceeded()) {
+        return Err(TieredHistoryError::StatementBudgetExceeded);
+    }
     let row = row.ok_or(TieredHistoryError::Corrupt(
         "selected hot locator has no retained observation row",
     ))?;
@@ -825,7 +1814,7 @@ fn archive_owner_for_locator(
     locator: &ObservationLocator,
     query: &TieredHistoryQuery<'_>,
 ) -> Result<Option<EvidenceOwner>, TieredHistoryError> {
-    let source_id = locator_source_id(transaction, locator)?;
+    let source_id = locator_source_id(transaction, locator, None)?;
     let mut saw_scope_mismatch = false;
     for owner in query.authorized_owners.iter().filter(|owner| {
         owner.source_id() == source_id && owner.session_id() == locator.session_id.as_deref()
@@ -850,6 +1839,55 @@ fn archive_owner_for_locator(
     ))
 }
 
+enum ArchiveOwnerLookup {
+    Authorized(EvidenceOwner),
+    Denied,
+    Budget,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn archive_owner_for_locator_v5(
+    transaction: &Transaction<'_>,
+    locator: &ObservationLocator,
+    query: &TieredHistoryQuery<'_>,
+    work: &mut ReadWork,
+    max_locator_work_units: usize,
+    max_pager_page_acquisitions: u64,
+    pager_scope: &agenturm_sqlite_metrics::PagerPageScope<'_>,
+    budget: StatementVmBudget<'_, '_>,
+) -> Result<ArchiveOwnerLookup, TieredHistoryError> {
+    let source_id = locator_source_id(transaction, locator, Some(budget))?;
+    let mut saw_scope_mismatch = false;
+    for owner in query.authorized_owners.iter().filter(|owner| {
+        owner.source_id() == source_id && owner.session_id() == locator.session_id.as_deref()
+    }) {
+        if work.locator_work_units >= max_locator_work_units
+            || pager_limit_reached(pager_scope, max_pager_page_acquisitions, work)?
+            || !charge_probe(work, max_locator_work_units, ProbeKind::Revalidation)
+        {
+            return Ok(ArchiveOwnerLookup::Budget);
+        }
+        match evidence_locator::validate_archive_scope_v5_in(
+            transaction,
+            locator,
+            owner.source_id(),
+            owner.session_id(),
+            owner.access_domain(),
+            budget,
+        ) {
+            Ok(()) => return Ok(ArchiveOwnerLookup::Authorized(owner.clone())),
+            Err(EvidenceLocatorError::ScopeMismatch) => saw_scope_mismatch = true,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if saw_scope_mismatch {
+        return Ok(ArchiveOwnerLookup::Denied);
+    }
+    Err(TieredHistoryError::Corrupt(
+        "archived V5 locator has no authorized exact owner",
+    ))
+}
+
 /// Hot rows are authorized by exact source and session; archived rows additionally require the access domain.
 fn hot_owner_is_authorized(candidate: &Candidate, query: &TieredHistoryQuery<'_>) -> bool {
     query.authorized_owners.iter().any(|owner| {
@@ -861,18 +1899,23 @@ fn hot_owner_is_authorized(candidate: &Candidate, query: &TieredHistoryQuery<'_>
 fn locator_source_id(
     transaction: &Transaction<'_>,
     locator: &ObservationLocator,
+    budget: Option<StatementVmBudget<'_, '_>>,
 ) -> Result<String, TieredHistoryError> {
     let bytes: Vec<u8> = transaction.query_row(
         "SELECT source_id FROM agenturm_v2_source_keys WHERE source_key=?1",
         [locator.source_key],
         |row| row.get(0),
     )?;
+    if budget.is_some_and(|budget| budget.exceeded()) {
+        return Err(TieredHistoryError::StatementBudgetExceeded);
+    }
     String::from_utf8(bytes).map_err(|_| TieredHistoryError::Corrupt("stored source ID is invalid"))
 }
 
 fn read_block_budget_metadata(
     transaction: &Transaction<'_>,
     block_id: i64,
+    budget: Option<StatementVmBudget<'_, '_>>,
 ) -> Result<(usize, usize), TieredHistoryError> {
     let row: Option<(i64, i64)> = transaction
         .query_row(
@@ -882,6 +1925,9 @@ fn read_block_budget_metadata(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
+    if budget.is_some_and(|budget| budget.exceeded()) {
+        return Err(TieredHistoryError::StatementBudgetExceeded);
+    }
     let (records, bytes) = row.ok_or(TieredHistoryError::Corrupt(
         "archived locator references a missing block",
     ))?;

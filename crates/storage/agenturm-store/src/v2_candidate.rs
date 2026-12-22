@@ -11,10 +11,10 @@
 //! The public compact surface includes C05 batch admission, C07 paged
 //! observation reads, C08 session/roster reads, C09 usage reads, C10 telemetry
 //! and push-export admission, source/history identity inspection, plus a fresh-
-//! only v3 D02 evidence-block facade. E05 summary hooks remain test-only, and
-//! D03 exact locator resolution plus complete admission-derived E05/E06
-//! lifecycle integration are not implied. It is not a full replacement for
-//! `Store`.
+//! only v3 D02 evidence-block facade and integrated E05 work-summary lifecycle
+//! on format v3+. D03 exact locator resolution, other v3 target capabilities,
+//! and complete admission-derived E06 lifecycle integration are not implied.
+//! It is not a full replacement for `Store`.
 //!
 //! The compact file uses SQLite `user_version` 36 and a distinct format marker.
 //! It does not relabel or convert a schema-35 database, switch the legacy
@@ -197,6 +197,7 @@ const V3_COMPACT_CAPABILITIES: &[CompactCapability] = &[
     CompactCapability::TelemetryAdmission,
     CompactCapability::PushExport,
     CompactCapability::EvidenceBlocks,
+    CompactCapability::WorkSummaries,
 ];
 
 const V4_COMPACT_CAPABILITIES: &[CompactCapability] = &[
@@ -209,6 +210,7 @@ const V4_COMPACT_CAPABILITIES: &[CompactCapability] = &[
     CompactCapability::TelemetryAdmission,
     CompactCapability::PushExport,
     CompactCapability::EvidenceBlocks,
+    CompactCapability::WorkSummaries,
     CompactCapability::ExactEvidenceLocators,
 ];
 
@@ -333,8 +335,9 @@ impl CompactStore {
     }
 
     /// Creates a new schema-36 compact database with the exact fresh-only
-    /// format-v5 inventory. V5 adds only the four approved metadata grant kinds;
-    /// existing v4 files are never migrated or relabeled.
+    /// format-v5 inventory. V5 adds the four approved metadata grant kinds and
+    /// the ordered V5 active-locator index used by bounded exact reads; existing
+    /// v4 files are never migrated or relabeled.
     pub fn create_fresh_v5(path: impl AsRef<Path>) -> Result<Self> {
         Self::create_new_disk_inner(path.as_ref(), None, None, FORMAT_V5)
             .map_err(map_candidate_error)
@@ -401,9 +404,14 @@ impl CompactStore {
         v2_projections::revoke_bound_content(&self.connection, scope)
     }
 
-    /// Creates or renews an exact metadata-only archive grant. This additive
-    /// API is available only on a fresh compact-V5 candidate; V4 and earlier
-    /// formats keep their exact original grant contract.
+    /// Creates or renews an exact metadata-only grant. This additive API is
+    /// available only on a fresh compact-V5 candidate; V4 and earlier formats
+    /// keep their exact original grant contract.
+    ///
+    /// D08G currently persists this grant but does not connect it to
+    /// [`HistoryCompactionGrant`] or authorize the internal compaction path.
+    /// It is not an operational archive-activation API until a separate
+    /// candidate-only bridge is implemented and qualified.
     pub fn grant_evidence_metadata(&mut self, scope: &MetadataGrantScope) -> Result<MetadataGrant> {
         self.require_metadata_grant_format()?;
         self.verify_write_admission().map_err(map_candidate_error)?;
@@ -411,7 +419,9 @@ impl CompactStore {
         v2_projections::grant_metadata(&self.connection, scope)
     }
 
-    /// Revokes exactly the named compact-V5 metadata grant binding.
+    /// Revokes exactly the named compact-V5 metadata grant binding. Revocation
+    /// currently affects persisted metadata-grant state only; it is not wired
+    /// to the internal history compactor.
     pub fn revoke_evidence_metadata(&mut self, scope: &MetadataGrantScope) -> Result<bool> {
         self.require_metadata_grant_format()?;
         self.verify_write_admission().map_err(map_candidate_error)?;
@@ -791,11 +801,11 @@ impl CompactStore {
     /// Atomically applies a batch of trusted, typed work-summary updates.
     /// Every cited fact is checked against admitted source/session/event
     /// identity and history at the update's pinned snapshot before storage.
-    #[cfg(test)]
     pub fn apply_work_summary_updates(
         &mut self,
         updates: &[crate::WorkSummaryUpdate],
     ) -> Result<()> {
+        self.require_capability(CompactCapability::WorkSummaries)?;
         self.verify_write_admission().map_err(map_candidate_error)?;
         self.verify_private_telemetry_storage()?;
         let transaction = self
@@ -820,16 +830,60 @@ impl CompactStore {
         Ok(())
     }
 
-    /// Reads only the exact pinned work-summary scope after checking the
-    /// caller's source allowlist and resolving the snapshot inside one stable
-    /// read transaction. No current/newer summary substitutes for a miss.
-    #[cfg(test)]
+    /// Projects one bounded, restartable page of historical scopes into
+    /// current work summaries. Until every captured scope has been visited,
+    /// current reads remain unavailable rather than exposing partial history.
+    pub fn backfill_work_summaries(
+        &mut self,
+        scope_budget: usize,
+    ) -> Result<crate::WorkSummaryBackfillProgress> {
+        self.require_capability(CompactCapability::WorkSummaries)?;
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        self.verify_private_telemetry_storage()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let progress = work_summary::backfill_work_summaries_in(&transaction, scope_budget)
+            .map_err(map_work_summary_error)?;
+        transaction.commit()?;
+        Ok(progress)
+    }
+
+    /// Re-evaluates one bounded, restartable page of current work summaries
+    /// inside one writer transaction against retention and surviving admitted
+    /// facts. Expired or superseded facts cannot survive a recheck even when no
+    /// new history arrived.
+    pub fn recheck_work_summaries(
+        &mut self,
+        scope_budget: usize,
+    ) -> Result<crate::WorkSummaryRecheckProgress> {
+        self.require_capability(CompactCapability::WorkSummaries)?;
+        self.verify_write_admission().map_err(map_candidate_error)?;
+        self.verify_private_telemetry_storage()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (_, history_watermark) = v2_projections::resolve_snapshot(&transaction, None)?;
+        let progress =
+            work_summary::recheck_work_summaries_in(&transaction, history_watermark, scope_budget)
+                .map_err(map_work_summary_error)?;
+        transaction.commit()?;
+        Ok(progress)
+    }
+
+    /// Reads one pinned work-summary scope after checking the caller's source
+    /// allowlist and resolving the requested snapshot inside one stable read
+    /// transaction. Exact pinned rows are validated for surviving facts; when
+    /// absent, the guarded historical fallback may return an older pinned
+    /// summary only if the exact scope stayed unchanged. Current summaries are
+    /// never substituted for a pinned historical request.
     pub fn query_work_summaries(
         &self,
         query: &crate::WorkSummaryQuery,
         allowed_sources: &std::collections::BTreeSet<ExtensionId>,
         snapshot: ReadSnapshot,
     ) -> Result<crate::WorkSummaryPage> {
+        self.require_capability(CompactCapability::WorkSummaries)?;
         if !allowed_sources.contains(&query.source_id) {
             return Err(StoreError::Invalid(
                 "work-summary source is outside the authorized query",
@@ -840,9 +894,73 @@ impl CompactStore {
             .connection
             .unchecked_transaction()
             .map_err(StoreError::Sqlite)?;
-        let (snapshot, _) = v2_projections::resolve_snapshot(&transaction, Some(snapshot))?;
-        let page = work_summary::query_work_summaries_in(&transaction, query, snapshot)
+        let (resolved, history_watermark) =
+            v2_projections::resolve_snapshot(&transaction, Some(snapshot))?;
+        let exact = work_summary::query_work_summaries_in(&transaction, query, resolved)
             .map_err(map_work_summary_error)?;
+        let page = if exact.history_watermark.is_some() {
+            if exact.summaries.first().is_some_and(|summary| {
+                !work_summary::pinned_work_summary_survives_in(
+                    &transaction,
+                    summary,
+                    history_watermark,
+                )
+                .unwrap_or(false)
+            }) {
+                work_summary::unknown_work_summary_page(resolved)
+            } else {
+                exact
+            }
+        } else {
+            let fallback =
+                work_summary::query_work_summaries_at_or_before_in(&transaction, query, resolved)
+                    .map_err(map_work_summary_error)?;
+            if fallback.summaries.first().is_some_and(|summary| {
+                !work_summary::pinned_work_summary_survives_in(
+                    &transaction,
+                    summary,
+                    history_watermark,
+                )
+                .unwrap_or(false)
+            }) {
+                work_summary::unknown_work_summary_page(resolved)
+            } else {
+                fallback
+            }
+        };
+        transaction.commit()?;
+        Ok(page)
+    }
+
+    /// Reads one exact scope of current incremental work summaries after
+    /// checking authorization and readiness. Until bounded backfill completes
+    /// for pre-existing history, current reads fail closed as unavailable.
+    /// Every cited fact is rechecked against retention and newer revisions
+    /// inside the same read transaction.
+    pub fn query_current_work_summaries(
+        &self,
+        query: &crate::WorkSummaryQuery,
+        allowed_sources: &std::collections::BTreeSet<ExtensionId>,
+    ) -> Result<crate::WorkSummaryPage> {
+        self.require_capability(CompactCapability::WorkSummaries)?;
+        if !allowed_sources.contains(&query.source_id) {
+            return Err(StoreError::Invalid(
+                "work-summary source is outside the authorized query",
+            ));
+        }
+        self.verify_private_telemetry_storage()?;
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .map_err(StoreError::Sqlite)?;
+        let (current, history_watermark) = v2_projections::resolve_snapshot(&transaction, None)?;
+        let page = work_summary::query_current_work_summaries_in(
+            &transaction,
+            query,
+            current,
+            history_watermark,
+        )
+        .map_err(map_work_summary_error)?;
         transaction.commit()?;
         Ok(page)
     }
@@ -876,8 +994,17 @@ impl CompactStore {
                 .map_err(|error| StoreError::CompactStore(error.to_string()))?;
         }
         if self.format_contract_version >= FORMAT_V4 {
-            evidence_locator::validate_source_integrity_in(&transaction)
-                .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+            if self.format_contract_version >= FORMAT_V5 {
+                evidence_locator::validate_source_integrity_v5_in(&transaction)
+                    .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+            } else {
+                evidence_locator::validate_source_integrity_in(&transaction)
+                    .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+            }
+            // Shared archived-envelope verification accepts the exact format-v4
+            // or exact combined format-v5 locator schema and decodes every
+            // archived frame against its locator, so V5 archive data is checked
+            // rather than rejected by the strict V4 locator validator.
             Self::validate_v4_archived_envelopes_in(&transaction)?;
         }
         transaction.commit()?;
@@ -1280,6 +1407,8 @@ impl CompactStore {
         if format_contract_version >= FORMAT_V5 {
             content_grant::create_fresh_v5_schema(&connection)
                 .map_err(|error| initialization_error("compact format-v5 grant schema", error))?;
+            crate::v5_locator_index::install_fresh_schema(&connection)
+                .map_err(|error| initialization_error("compact format-v5 locator index", error))?;
         }
         crate::initialize_history_identity(&connection)
             .map_err(|error| initialization_error("history identity", error))?;
@@ -1309,6 +1438,10 @@ impl CompactStore {
                 ],
             )
             .map_err(|error| initialization_error("compact schema marker", error))?;
+        if format_contract_version >= FORMAT_V3 {
+            work_summary::initialize_work_summary_state_in(&transaction)
+                .map_err(|error| initialization_error("work-summary backfill state", error))?;
+        }
         transaction
             .commit()
             .map_err(|error| initialization_error("compact format marker commit", error))?;
@@ -2144,7 +2277,6 @@ fn map_evidence_error(error: EvidenceBlockError) -> StoreError {
     StoreError::CompactStore(error.to_string())
 }
 
-#[cfg(test)]
 fn map_work_summary_error(error: work_summary::WorkSummaryError) -> StoreError {
     StoreError::CompactStore(error.to_string())
 }
@@ -2432,6 +2564,9 @@ fn expected_schema_object_inventory_for_format(
             content_grant::create_fresh_v5_schema(&expected).map_err(|_| {
                 CandidateError::SchemaMismatch("cannot build compact schema reference")
             })?;
+            crate::v5_locator_index::install_fresh_schema(&expected).map_err(|_| {
+                CandidateError::SchemaMismatch("cannot build compact schema reference")
+            })?;
         }
     }
     schema_object_inventory(&expected)
@@ -2473,8 +2608,9 @@ fn validate_auxiliary_schema(
 /// Validates the explicit schema-36 compact marker and one exact object
 /// inventory. Format v1 retains the C24 shape; v2 adds telemetry admission;
 /// v3 adds the D/E schema fragments; v4 adds only the D03 locator ledger; v5
-/// widens only the fresh content-grant CHECK for approved metadata. No version
-/// migrates or relabels a schema-35 source or C01's schema-36 wide clone.
+/// composes the approved metadata-grant CHECK with the ordered active-locator
+/// index. No version migrates or relabels a schema-35 source or C01's
+/// schema-36 wide clone.
 fn validate_candidate_shape(connection: &Connection) -> std::result::Result<i64, CandidateError> {
     let user_version = connection
         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
@@ -2530,8 +2666,17 @@ fn validate_candidate_shape(connection: &Connection) -> std::result::Result<i64,
             .map_err(|_| CandidateError::SchemaMismatch("D06 replay schema is invalid"))?;
     }
     if format_contract_version >= FORMAT_V4 {
-        evidence_locator::validate_schema(connection)
-            .map_err(|_| CandidateError::SchemaMismatch("D03 locator schema is invalid"))?;
+        if format_contract_version >= FORMAT_V5 {
+            evidence_locator::validate_schema_v5(connection)
+                .map_err(|_| CandidateError::SchemaMismatch("D03 V5 locator schema is invalid"))?;
+        } else {
+            evidence_locator::validate_schema(connection)
+                .map_err(|_| CandidateError::SchemaMismatch("D03 locator schema is invalid"))?;
+        }
+    }
+    if format_contract_version >= FORMAT_V5 {
+        crate::v5_locator_index::validate_schema(connection)
+            .map_err(|_| CandidateError::SchemaMismatch("V5 ordered locator index is invalid"))?;
     }
     if schema_object_inventory(connection)?
         != expected_schema_object_inventory_for_format(format_contract_version)?

@@ -2,11 +2,71 @@
 
 **Current result: BLOCKED.** The gate and synthetic controls are implemented,
 but this worktree contains no agreed A06 V1 baseline copies or D08 compressed
-V2 archive fixture copies. It therefore has no actual archive ratios. Safety
-also lacks candidate-bound Rust test results, and decode lacks Rust-side memory
-and page-read instrumentation plus approved numeric limits. Missing evidence is
-reported as `BLOCKED`; it is not treated as zero, and it cannot produce an
-overall `PASS`.
+V2 archive fixture copies. It therefore has no actual archive ratios. Safety,
+pager hard-bound, and grant-authority evidence also lack candidate-bound
+proofs. Owner-approved measured limits and test-only V5 sparse/continuous
+measurements are recorded below; they do not supply the missing archive inputs
+or prove a strict runtime pager cap. Missing evidence is `BLOCKED`, not zero,
+and cannot produce an overall `PASS`.
+
+The V5 reader is intentionally candidate/test-only for D08I. It is not wired
+into application or default store reads. The combined unmerged V5 contract is
+the only accepted V5 shape in this worktree: it contains both the additive
+metadata-grant schema and the ordered locator index. The earlier G-only
+intermediate (`e80c374a`) was not published or accepted, and no intermediate
+V5 shape is shipped. V4 DDL and behavior remain exact; no V6 is introduced.
+
+The public typed `MetadataGrant` grant/revoke APIs persist metadata grants, but
+the internal history compactor still accepts a separately constructed
+`HistoryCompactionGrant`. A public metadata grant therefore does not currently
+authorize archival. D08G's grant persistence tests do not establish an
+operational archive-authority path. `v2_d08_grant_authority` remains
+**BLOCKED** until a separate activation task adds and tests a candidate-only
+bridge through the authentic compaction path; no live compactor/reader wiring
+is part of D08I.
+
+## Candidate integration (2026-12-22)
+
+The reviewed D08I control commits were replayed without change onto the
+integrated D08G squash (#641, `aa3ea81e`) plus main `4a5d3242`: `4c0ee6bf`,
+`d80ece42`, `37817bee`. The candidate branch is `v2/D08I`; the preserved
+reviewed control is `94ea7c04` and the preserved runner is `e96312b6`. No
+per-event index or production wiring was added. Validation on candidate
+`37817bee`: `v2_d05_tiered_history` 44 passed; `agenturm-store` full suite 438
+passed / 4 pre-existing ignored (plus its remaining test binaries all passed);
+`agenturm-sqlite-metrics` 4 passed; Python gate tests 15 passed; `cargo fmt --all
+-- --check` passed; strict Clippy for `agenturm-store` and
+`agenturm-sqlite-metrics` passed; `git diff --check` passed.
+
+Independent review required a follow-up fix (`c4db4cca`) so the combined V5
+locator schema is accepted by shared admission, archive and archive-slot
+verification helpers while the strict V4 and V5 validators stay strict. That
+commit adds the V5 admission/archive/exact-read/integrity round trip and
+archived-frame corruption test (4 `d08g_tests` passed; full `agenturm-store`
+suite passed), plus a guard keeping the unbudgeted V4 reader from accepting a
+V5 schema. Independent re-review approved the fix. These test results do not
+change the gate status below: candidate-bound archive, pager hard-bound and
+grant-authority evidence remain BLOCKED.
+
+## D13 runtime pager and decode-memory evidence (2026-12-22)
+
+Full D13 evidence and the explicit D08R/D14 handoff are recorded in
+`docs/reviews/v2-archive-d13.md` (HTML: `docs/reviews/v2-archive-d13.html`).
+Base `6eaa1505`; implementation head `4d80c6a5` (`v2/D13`, PR #649).
+
+| Outcome | Status | Exact evidence |
+|---|---|---|
+| Measured V5 sparse/continuous work inside `owner-approval-2026-12-22` | PASS (measured) | Sparse 273 locator units / 21,561 VM steps / 1,703 pager acquisitions against ceilings 536 / 65,536 / 4,096; continuous 85 / 26,847 / 893 against 136 / 65,536 / 2,048; zero overshoot, complete coverage; 256 owners accepted and 257 rejected. |
+| Strict runtime pager hard bound | BLOCKED | Prepared-statement and fresh-schema sampling observe up to 1–2 page overshoot beyond the ceiling; progress callbacks sample after acquisition and cannot cap a VM opcode. |
+| Exact SQL statement/runtime accounting at a boundary | BLOCKED | Fresh connection schema preparation acquires 2 pager pages with 0 completed statements and 0 VM steps; no exact in-engine cap or preflight bound exists. |
+| Decode-memory proof including scratch, metadata, native workspace, and process peak | BLOCKED | Exact Rust heap (max-block peak 526,848 B / retained 264,704 B), codec stack scratch (16,384 B), isolated child process peak (7,712 KiB in one run), pre-decode rejection of malformed/oversize frames; no independently reviewed numeric decode-memory ceiling exists (`DecodeMemoryApproval::Missing`). |
+
+Validation on `4d80c6a5`: `agenturm-sqlite-metrics` 6 passed; focused
+`agenturm-store v2_d13_` 10 passed / 1 ignored (child probe); full
+`agenturm-store` 709 passed / 5 ignored; fmt, strict Clippy and `git diff
+--check` passed. D08R (`agenturm-acy.4.9`) and D14 (`agenturm-acy.4.18`) must
+carry the measured PASS and the three BLOCKED outcomes separately; measured
+pager ceilings are not hard bounds.
 
 ## Method
 
@@ -19,7 +79,7 @@ python3 scripts/storage_v2_archive_gate.py \
   --artifact-root /path/to/d08-artifacts
 ```
 
-The evidence schema is `agenturm-storage-v2-archive-evidence/1`. The required
+The evidence schema is `agenturm-storage-v2-archive-evidence/3`. The required
 set is the seven full A01 families from `storage_v2_baseline.py`: `tiny`,
 `standard`, `large`, `tool-heavy`, `telemetry-heavy`, `payload-heavy`, and
 `long-id`. Each family needs a V1 `baseline` layout and a compressed V2
@@ -73,14 +133,34 @@ checkpointed store from being measured as a smaller archive.
   Python substitutes: privacy (`v2_d07_access`), backup/restore parity
   (`v2_d07_mixed`), and corrupt archive rejection (`v2_d07_corrupt`). Any
   failed outcome fails this check. Missing candidate-bound results blocks it.
-- **`v2_d08_decode`** — requires measurements for sparse and continuous
-  workloads: peak decode memory, page reads, approved ceilings, and an approval
-  reference. Exceeding a ceiling fails; absent instrumentation or approved
-  limits blocks it. No bounds are inferred from timing or fixture size.
+- **`v2_d08_read_bounds`** — requires candidate-bound sparse and continuous
+  measurements for locator work, exact completed-statement VM steps from
+  `SQLITE_STMTSTATUS_VM_STEP`, approximate progress-callback counts, pager
+  acquisitions, cache misses, complete coverage, approved ceilings, and
+  `owner-approval-2026-12-22`. Locator work is the sum of raw locator read
+  probes (including the terminal no-row stream read), latest-revision probes,
+  and every locator revalidation read. Pager acquisitions are
+  `SQLITE_DBSTATUS_CACHE_HIT + SQLITE_DBSTATUS_CACHE_MISS` across the connection
+  and attached pagers. It also requires a passing candidate-bound test of the
+  256-authorized-owner limit and 257-owner rejection. Cache misses are not
+  physical I/O. Progress callbacks
+  are only an approximate interruption/sampling mechanism and are not VM steps.
+  Decoded-byte observations remain diagnostic; no decoded-byte ceiling is
+  approved or gated.
+- **`v2_d08_pager_hard_bound`** — requires candidate-bound proof of a strict
+  runtime pager-acquisition cap. SQLite only permits cache-counter sampling in
+  progress callbacks, so the current implementation can overshoot between
+  callbacks/within a VM opcode. It checks post-read deltas, reports measured
+  overshoot, marks exceeded reads incomplete, and fails measured-ceiling
+  overruns, but it does not prove a hard runtime ceiling. This check is
+  **BLOCKED** until a sound hard-bound mechanism and test exist.
+- **`v2_d08_grant_authority`** — requires candidate-bound evidence that a
+  persisted public metadata grant authorizes the authentic compaction path.
+  That bridge is not implemented and is **BLOCKED** as described above.
 
-The summary prints the per-fixture allocated-byte ratio and all four check
+The summary prints the per-fixture allocated-byte ratio and all six check
 statuses. Overall status is `FAIL` if any check fails, otherwise `BLOCKED` if
-any check is blocked, and only `PASS` if all four pass. The process exits 0,
+any check is blocked, and only `PASS` if all six pass. The process exits 0,
 1, or 2 for those respective outcomes.
 
 ## Results obtained
@@ -104,7 +184,60 @@ missing inputs for `v2_d08_size`:
 | `v2_d08_size` | BLOCKED | No baseline/archive layout, database path, quiescence record, or allocated-byte measurement for any agreed full fixture. |
 | `v2_d08_overhead` | BLOCKED | No V2 archive accounting for any fixture: `accounting.total_allocated_bytes` and `accounting.components.locator`, `.replay`, and `.blob` (bytes, inclusion, and main-database digest). |
 | `v2_d08_safety` | BLOCKED | No candidate SHA and no Rust outcomes for `v2_d07_access`, `v2_d07_mixed`, or `v2_d07_corrupt`. The Rust checks exist, but this gate run has no candidate-bound results. |
-| `v2_d08_decode` | BLOCKED | No Rust instrumentation reporting peak decode memory and page reads for sparse and continuous workloads, and no approved memory/page-read ceilings or approval reference. |
+| `v2_d08_read_bounds` | BLOCKED | Test-only measurements and owner-approved measured limits exist, but no final candidate-bound evidence bundle is present. |
+| `v2_d08_pager_hard_bound` | BLOCKED | Pager acquisitions are sampled by SQLite progress callbacks; strict runtime overshoot cannot be bounded by this mechanism. |
+| `v2_d08_grant_authority` | BLOCKED | Public typed metadata grants are not consumed by the internal compaction path; activation and candidate-bound proof are a separate task. |
+
+### Test-only V5 bounded-read measurements
+
+`cargo test -p agenturm-store --test v2_d05_tiered_history v2_d08_bounded_read
+-- --nocapture` runs the sparse and continuous cases against an independent
+file-backed synthetic archive. Each case opens a fresh connection after the
+archive is built. The sparse query returns four matching records while scanning
+256 locators; the continuous query returns the first 16 records plus one
+look-ahead record. The counters are connection-wide SQLite pager-cache
+acquisitions, not operating-system or device I/O.
+
+| Workload | Locator read probes | Latest-revision probes | Revalidation probes | Total locator work units | Exact VM steps | Completed SQL statements | Approx. progress callbacks | Pager page acquisitions (hits + misses) | Cache misses | Decoded bytes (diagnostic) | Approved locator ceiling | Approved VM ceiling | Approved measured pager ceiling |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Sparse | 261 | 4 | 8 | 273 | 21,561 | 324 | 29,279 | 1,696 | 32 | 41,472 | 536 | 65,536 | 4,096 |
+| Continuous | 34 | 17 | 34 | 85 | 26,847 | 276 | 27,995 | 877 | 19 | 20,736 | 136 | 65,536 | 2,048 |
+
+The measurements now charge every ordered-stream locator read before query
+execution, every raw locator row used by latest-revision probes, candidate
+revalidation, and the second locator read in archived-scope revalidation. The
+owner approved the three per-workload limits on 2026-12-22; evidence must use
+the exact reference `owner-approval-2026-12-22` and still bind measurements to
+the final candidate SHA. The approved pager limits are measured result
+ceilings, not hard runtime ceilings. A small-budget test with a limit of 1
+recorded 2 post-read acquisitions (observed overshoot: 1) and incomplete
+coverage. The D08 fixture measurements above observed no overrun, but neither
+result proves maximum possible overshoot. The reported
+decoded-byte values are diagnostic only; decoded-byte limits remain separately
+pending owner approval. These synthetic measurements do not establish
+production-device I/O or process peak memory.
+
+### Authorized-owner bound
+
+V5 rejects more than 256 authorized owners before stream construction or SQL
+work. Each owner is independently bounded to a 96-byte source ID, 512-byte
+session ID, and 128-byte access domain. The V5 merge can therefore hold at most
+256 deduplicated owner keys, streams, and stream heads; it performs no
+owner-fan-out allocation proportional to database size. Candidate reads are
+bounded by the query's configured `max_candidate_keys`. This is a fixed
+cardinality/text-size memory bound, not an RSS claim; SQLite allocations and
+allocator capacity are outside it. The D05 tiered target tests successful use
+at exactly 256 owners and rejection at 257 before materializing streams.
+
+### Grant authority boundary
+
+D08G currently proves typed grant persistence, idempotent grant/revoke, and V4
+compatibility. It does not prove that `MetadataGrant` authorizes compaction:
+the authentic internal compaction API still requires an independent
+`HistoryCompactionGrant`. No raw grant-table insertion is accepted as evidence.
+The gate therefore requires `grant_authority.candidate_sha`,
+`test=v2_d08g_metadata_compaction_authority`, and a passing outcome from a
+future candidate-only bridge test before `v2_d08_grant_authority` can pass.
 
 Synthetic test layouts exercise the inventory and gate controls only; they are
 not A06 or D08 fixture measurements and are not represented as archive savings.
@@ -117,10 +250,14 @@ controls. Those test values do not qualify a real store.
 ```sh
 python3 -m unittest discover -s scripts -p "test_v2_d08_*.py" -v
 python3 -m unittest discover -s scripts -p "test_benchmark_macos_cockpit.py" -v
+cargo test -p agenturm-store --test v2_d05_tiered_history
+cargo test -p agenturm-store --lib d08g_tests
 git diff --check
 ```
 
-The Rust integrity checks and any decode instrumentation must be run against
-the exact candidate and supplied as evidence before this review can move beyond
-BLOCKED. No operator data, provider histories, or production homes are needed
-or accepted by this gate.
+The Rust integrity checks and bounded-read instrumentation must be run against
+the exact candidate and supplied as evidence before their checks can pass. The
+strict pager hard-bound and public-grant compaction-authority checks remain
+BLOCKED until their separate implementation/proof requirements are satisfied.
+No operator data, provider histories, or production homes are needed or
+accepted by this gate.

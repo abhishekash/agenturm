@@ -7,13 +7,21 @@
 
 #![allow(dead_code)]
 
-use agenturm_kernel::ReadSnapshot;
 use agenturm_kernel::work_summary::{
-    ActionSummary, EvidenceCoverage, FactRef, RecordedLifecycle, ReportedChangesSummary,
-    SummaryValue, VerificationSummary, WORK_SUMMARY_CONTRACT_VERSION, WorkSummary,
+    ActionResult, ActionSummary, CheckResult, CoverageReason, CoverageState, EvidenceCoverage,
+    FactRef, OutcomeState, OutcomeSummary, PendingRequestSummary, RecordedLifecycle,
+    ReportedChangesSummary, SourceSessionSummary, SummaryValue, TaskOrigin, TurnWorkerSummary,
+    VerificationStatus, VerificationSummary, WORK_SUMMARY_CONTRACT_VERSION, WorkActionKind,
+    WorkSummary,
+};
+use agenturm_kernel::{
+    ExtensionId, Observation, ObservationIdentity, ObservationKind, ObservationScope, ReadSnapshot,
+    operation_lifecycle, verification_outcome,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::fmt::{self, Display, Formatter};
 
 pub(crate) const MAX_SOURCE_ID_BYTES: usize = 96;
@@ -323,33 +331,38 @@ pub(crate) fn query_work_summaries_at_or_before_in(
     };
     validate_scope(&scope)?;
 
-    let stored_rows = match stored_pinned_summaries(tx, &scope) {
-        Ok(rows) => rows,
+    let Ok(requested_watermark) = i64::try_from(requested_snapshot.watermark()) else {
+        return Ok(unknown_page(requested_snapshot));
+    };
+    let requested_text = requested_snapshot.to_string();
+    let digit_count = requested_text
+        .as_bytes()
+        .iter()
+        .rev()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let snapshot_prefix = &requested_text[..requested_text.len() - digit_count];
+    let candidate = match stored_pinned_summary_at_or_before(
+        tx,
+        &scope,
+        snapshot_prefix,
+        requested_watermark,
+    ) {
+        Ok(row) => row,
         Err(WorkSummaryError::Sqlite(_)) => return Ok(unknown_page(requested_snapshot)),
         Err(error) => return Err(error),
     };
-    let mut candidate = None;
-    for (snapshot_text, stored) in stored_rows {
-        let Ok(snapshot) = snapshot_text.parse::<ReadSnapshot>() else {
-            return Ok(unknown_page(requested_snapshot));
-        };
-        if snapshot.incarnation() != requested_snapshot.incarnation()
-            || snapshot.watermark() > requested_snapshot.watermark()
-        {
-            continue;
-        }
-        if candidate
-            .as_ref()
-            .is_none_or(|(latest, _): &(ReadSnapshot, StoredSummary)| {
-                snapshot.watermark() > latest.watermark()
-            })
-        {
-            candidate = Some((snapshot, stored));
-        }
-    }
-    let Some((summary_snapshot, stored)) = candidate else {
+    let Some((snapshot_text, stored)) = candidate else {
         return Ok(unknown_page(requested_snapshot));
     };
+    let Ok(summary_snapshot) = snapshot_text.parse::<ReadSnapshot>() else {
+        return Ok(unknown_page(requested_snapshot));
+    };
+    if summary_snapshot.incarnation() != requested_snapshot.incarnation()
+        || summary_snapshot.watermark() > requested_snapshot.watermark()
+    {
+        return Ok(unknown_page(requested_snapshot));
+    }
 
     let validity = scope_validity_in(tx, &scope, summary_snapshot, requested_snapshot)?;
     let ScopeValidity::Unchanged(proof) = validity else {
@@ -650,38 +663,49 @@ fn scope_changed_in_hot_observations(
     )?)
 }
 
-fn stored_pinned_summaries(
+fn stored_pinned_summary_at_or_before(
     tx: &Transaction<'_>,
     scope: &WorkSummaryScopeKey,
-) -> Result<Vec<(String, StoredSummary)>, WorkSummaryError> {
+    snapshot_prefix: &str,
+    requested_watermark: i64,
+) -> Result<Option<(String, StoredSummary)>, WorkSummaryError> {
     let mut statement = tx.prepare(
         "SELECT snapshot_id, history_watermark, summary_json, coverage_json,
                 summary_digest, contract_version
          FROM agenturm_work_summaries
          WHERE source_id = ?1 AND session_id = ?2 AND worker_id = ?3
-           AND turn_id = ?4 AND snapshot_id <> ''",
+           AND turn_id = ?4 AND snapshot_id <> ''
+           AND ((?5 = '' AND instr(snapshot_id, ':') = 0)
+                OR (?5 <> '' AND substr(snapshot_id, 1, length(?5)) = ?5))
+           AND CAST(substr(snapshot_id, length(?5) + 1) AS INTEGER) <= ?6
+         ORDER BY CAST(substr(snapshot_id, length(?5) + 1) AS INTEGER) DESC,
+                  snapshot_id DESC
+         LIMIT 1",
     )?;
-    let rows = statement.query_map(
-        params![
-            scope.source_id.as_str(),
-            scope.session_id,
-            scope.worker_id.as_deref().unwrap_or(""),
-            scope.turn_id.as_deref().unwrap_or("")
-        ],
-        |row| {
-            Ok((
-                row.get(0)?,
-                StoredSummary {
-                    watermark: row.get(1)?,
-                    summary_json: row.get(2)?,
-                    coverage_json: row.get(3)?,
-                    summary_digest: row.get(4)?,
-                    contract_version: row.get(5)?,
-                },
-            ))
-        },
-    )?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    Ok(statement
+        .query_row(
+            params![
+                scope.source_id.as_str(),
+                scope.session_id,
+                scope.worker_id.as_deref().unwrap_or(""),
+                scope.turn_id.as_deref().unwrap_or(""),
+                snapshot_prefix,
+                requested_watermark
+            ],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    StoredSummary {
+                        watermark: row.get(1)?,
+                        summary_json: row.get(2)?,
+                        coverage_json: row.get(3)?,
+                        summary_digest: row.get(4)?,
+                        contract_version: row.get(5)?,
+                    },
+                ))
+            },
+        )
+        .optional()?)
 }
 
 fn decode_pinned_summary(
@@ -1318,6 +1342,1384 @@ fn nonnegative(value: i64) -> Result<u64, WorkSummaryError> {
 
 fn nonnegative_i64(value: u64) -> Result<i64, WorkSummaryError> {
     i64::try_from(value).map_err(|_| WorkSummaryError::Invalid("history watermark"))
+}
+
+const WORK_SUMMARY_BACKFILL_KEY: &str = "work_summary_backfill_v1";
+const WORK_SUMMARY_RECHECK_KEY: &str = "work_summary_recheck_v1";
+const MAX_BACKFILL_SCOPES: usize = 1024;
+const MAX_RECHECK_SCOPES: usize = 1024;
+const MAX_IN_SCOPE_EVIDENCE: usize = 512;
+const MAX_PROJECTED_FACTS: usize = 32;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct WorkSummaryBackfillState {
+    ready: bool,
+    end_sequence: Option<i64>,
+    cursor: Option<WorkSummaryBackfillCursor>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct WorkSummaryBackfillCursor {
+    session_key: i64,
+    source_key: i64,
+    worker_id: String,
+    turn_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkSummaryBackfillProgress {
+    pub projected_scopes: usize,
+    pub complete: bool,
+    pub end_sequence: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct WorkSummaryRecheckState {
+    cursor: Option<WorkSummaryRecheckCursor>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct WorkSummaryRecheckCursor {
+    source_id: String,
+    session_id: String,
+    worker_id: String,
+    turn_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkSummaryRecheckProgress {
+    pub rechecked_scopes: usize,
+    pub complete: bool,
+}
+
+struct LoadedObservation {
+    observation: Observation,
+    history_sequence: i64,
+    admitted_at_unix_ns: i64,
+}
+
+fn read_retention_cutoff_in(tx: &Transaction<'_>) -> Result<u64, WorkSummaryError> {
+    let cutoff: Option<i64> = tx
+        .query_row(
+            "SELECT cutoff_unix_ns FROM agenturm_retention_state WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .or_else(|error| match error {
+            rusqlite::Error::SqliteFailure(_, _) => Ok(None),
+            other => Err(other),
+        })?;
+    let Some(cutoff) = cutoff else {
+        return Ok(0);
+    };
+    u64::try_from(cutoff).map_err(|_| WorkSummaryError::Invalid("retention cutoff"))
+}
+
+fn backfill_state_in(
+    tx: &Transaction<'_>,
+) -> Result<Option<WorkSummaryBackfillState>, WorkSummaryError> {
+    let value: Option<String> = tx
+        .query_row(
+            "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+            [WORK_SUMMARY_BACKFILL_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    value
+        .map(|json| {
+            serde_json::from_str(&json)
+                .map_err(|_| WorkSummaryError::Invalid("stored work-summary backfill state"))
+        })
+        .transpose()
+}
+
+fn write_backfill_state_in(
+    tx: &Transaction<'_>,
+    state: &WorkSummaryBackfillState,
+) -> Result<(), WorkSummaryError> {
+    let value = serde_json::to_string(state)?;
+    tx.execute(
+        "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![WORK_SUMMARY_BACKFILL_KEY, value],
+    )?;
+    Ok(())
+}
+
+fn recheck_state_in(
+    tx: &Transaction<'_>,
+) -> Result<Option<WorkSummaryRecheckState>, WorkSummaryError> {
+    let value: Option<String> = tx
+        .query_row(
+            "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+            [WORK_SUMMARY_RECHECK_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    value
+        .map(|json| {
+            serde_json::from_str(&json)
+                .map_err(|_| WorkSummaryError::Invalid("stored work-summary recheck state"))
+        })
+        .transpose()
+}
+
+fn write_recheck_state_in(
+    tx: &Transaction<'_>,
+    state: &WorkSummaryRecheckState,
+) -> Result<(), WorkSummaryError> {
+    let value = serde_json::to_string(state)?;
+    tx.execute(
+        "INSERT INTO agenturm_store_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![WORK_SUMMARY_RECHECK_KEY, value],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn initialize_work_summary_state_in(
+    tx: &Transaction<'_>,
+) -> Result<(), WorkSummaryError> {
+    if backfill_state_in(tx)?.is_some() {
+        return Ok(());
+    }
+    let end: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(sequence), 0) FROM agenturm_history_batches",
+        [],
+        |row| row.get(0),
+    )?;
+    write_backfill_state_in(
+        tx,
+        &WorkSummaryBackfillState {
+            ready: end == 0,
+            end_sequence: (end != 0).then_some(end),
+            cursor: None,
+        },
+    )
+}
+
+fn work_summary_schema_present_in(tx: &Transaction<'_>) -> Result<bool, WorkSummaryError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                           WHERE type = 'table' AND name = 'agenturm_work_summaries')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn observation_age_time(observation: &Observation, admitted_at_unix_ns: u64) -> u64 {
+    match &observation.kind {
+        ObservationKind::Activity { category }
+            if category == "session_discovered" && observation.observed_at_unix_ns == 0 =>
+        {
+            admitted_at_unix_ns
+        }
+        _ => observation.observed_at_unix_ns,
+    }
+}
+
+struct ObservationRow {
+    event_id: String,
+    revision: i64,
+    session_id: Option<Vec<u8>>,
+    worker_id: Option<String>,
+    turn_id: Option<String>,
+    operation_id: Option<String>,
+    observed_at_unix_ns: i64,
+    kind_json: String,
+    kind_code: i64,
+    state_code: Option<i64>,
+    history_sequence: i64,
+    admitted_at_unix_ns: i64,
+}
+
+fn decode_observation_row(
+    source_id: &str,
+    row: ObservationRow,
+) -> Result<LoadedObservation, WorkSummaryError> {
+    let harness_id =
+        ExtensionId::parse(source_id).map_err(|_| WorkSummaryError::Invalid("source ID"))?;
+    let session_id = row
+        .session_id
+        .map(|bytes| String::from_utf8(bytes).map_err(|_| WorkSummaryError::Invalid("session ID")))
+        .transpose()?;
+    let revision =
+        u32::try_from(row.revision).map_err(|_| WorkSummaryError::Invalid("revision"))?;
+    let observed_at_unix_ns = u64::try_from(row.observed_at_unix_ns)
+        .map_err(|_| WorkSummaryError::Invalid("observed time"))?;
+    let kind = crate::v2_kind::decode_kind_fields(row.kind_code, row.state_code, &row.kind_json)
+        .map_err(|_| WorkSummaryError::Invalid("observation kind"))?;
+    Ok(LoadedObservation {
+        observation: Observation {
+            harness_id,
+            event_id: row.event_id,
+            revision,
+            identity: ObservationIdentity {
+                scope: ObservationScope::Session,
+                session_id,
+                worker_id: row.worker_id,
+                turn_id: row.turn_id,
+                operation_id: row.operation_id,
+            },
+            observed_at_unix_ns,
+            kind,
+        },
+        history_sequence: row.history_sequence,
+        admitted_at_unix_ns: row.admitted_at_unix_ns,
+    })
+}
+
+fn load_visible_scope_observations_in(
+    tx: &Transaction<'_>,
+    scope: &WorkSummaryScopeKey,
+    watermark: i64,
+    cutoff: u64,
+) -> Result<(Vec<LoadedObservation>, bool, bool), WorkSummaryError> {
+    let mut statement = tx.prepare(
+        "SELECT o.event_id, o.revision, ss.session_id, o.worker_id, o.turn_id,
+                o.operation_id, o.observed_at_unix_ns, o.kind_json, o.kind_code,
+                o.state_code, o.history_sequence, h.admitted_at_unix_ns
+         FROM agenturm_observations AS o
+         JOIN agenturm_v2_source_keys AS s ON s.source_key = o.source_key
+         JOIN agenturm_history_batches AS h ON h.sequence = o.history_sequence
+         LEFT JOIN agenturm_v2_session_keys AS ss
+           ON ss.session_key = o.session_key AND ss.source_key = o.source_key
+         WHERE s.source_id = ?1 AND o.scope = 'session'
+           AND ss.session_id = ?2
+           AND COALESCE(o.worker_id, '') = ?3
+           AND COALESCE(o.turn_id, '') = ?4
+           AND o.history_sequence <= ?5
+           AND NOT EXISTS (
+               SELECT 1 FROM agenturm_observations AS newer
+               WHERE newer.source_key = o.source_key
+                 AND newer.event_id = o.event_id
+                 AND newer.revision > o.revision
+                 AND newer.history_sequence <= ?5
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM agenturm_retired_observations AS retired
+               WHERE retired.source_id = ?6
+                 AND retired.event_id = o.event_id
+                 AND retired.revision > o.revision
+           )
+         ORDER BY o.history_sequence DESC, o.event_id DESC, o.revision DESC
+         LIMIT ?7",
+    )?;
+    let fetch_limit = i64::try_from(MAX_IN_SCOPE_EVIDENCE + 1)
+        .map_err(|_| WorkSummaryError::Invalid("evidence limit"))?;
+    let source_text = scope.source_id.as_str();
+    let rows = statement
+        .query_map(
+            params![
+                source_text.as_bytes(),
+                scope.session_id.as_bytes(),
+                scope.worker_id.as_deref().unwrap_or(""),
+                scope.turn_id.as_deref().unwrap_or(""),
+                watermark,
+                source_text,
+                fetch_limit
+            ],
+            |row| {
+                Ok(ObservationRow {
+                    event_id: row.get(0)?,
+                    revision: row.get(1)?,
+                    session_id: row.get(2)?,
+                    worker_id: row.get(3)?,
+                    turn_id: row.get(4)?,
+                    operation_id: row.get(5)?,
+                    observed_at_unix_ns: row.get(6)?,
+                    kind_json: row.get(7)?,
+                    kind_code: row.get(8)?,
+                    state_code: row.get(9)?,
+                    history_sequence: row.get(10)?,
+                    admitted_at_unix_ns: row.get(11)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut observations = Vec::new();
+    let mut expired_seen = false;
+    let mut truncated = false;
+    for row in rows {
+        if observations.len() >= MAX_IN_SCOPE_EVIDENCE {
+            truncated = true;
+            break;
+        }
+        let loaded = decode_observation_row(source_text, row)?;
+        let admitted = u64::try_from(loaded.admitted_at_unix_ns)
+            .map_err(|_| WorkSummaryError::Invalid("admitted time"))?;
+        if observation_age_time(&loaded.observation, admitted) < cutoff {
+            expired_seen = true;
+            continue;
+        }
+        observations.push(loaded);
+    }
+    Ok((observations, expired_seen, truncated))
+}
+
+fn decode_current_summary(
+    scope: &WorkSummaryScopeKey,
+    stored: &StoredSummary,
+) -> Result<Option<WorkSummary>, WorkSummaryError> {
+    let Some(summary_json) = stored.summary_json.as_deref() else {
+        return Ok(None);
+    };
+    let coverage_json =
+        stored
+            .coverage_json
+            .as_deref()
+            .ok_or(WorkSummaryError::CorruptStoredSummary(
+                "current row is missing coverage",
+            ))?;
+    let summary_digest =
+        stored
+            .summary_digest
+            .as_deref()
+            .ok_or(WorkSummaryError::CorruptStoredSummary(
+                "current row is missing digest",
+            ))?;
+    let contract_version =
+        stored
+            .contract_version
+            .ok_or(WorkSummaryError::CorruptStoredSummary(
+                "current row is missing contract version",
+            ))?;
+    if contract_version != i64::from(WORK_SUMMARY_CONTRACT_VERSION) {
+        return Err(WorkSummaryError::CorruptStoredSummary(
+            "unsupported contract version",
+        ));
+    }
+    if summary_json.len() > MAX_SUMMARY_BYTES
+        || Sha256::digest(summary_json.as_bytes()).as_slice() != summary_digest
+    {
+        return Err(WorkSummaryError::CorruptStoredSummary(
+            "summary digest or size does not match",
+        ));
+    }
+    let summary: WorkSummary = serde_json::from_str(summary_json)
+        .map_err(|_| WorkSummaryError::CorruptStoredSummary("summary JSON is invalid"))?;
+    if summary.scope.snapshot_id.is_some() || summary.evidence_coverage.snapshot_id.is_some() {
+        return Err(WorkSummaryError::CorruptStoredSummary(
+            "current summary unexpectedly names a pinned snapshot",
+        ));
+    }
+    let encoded = encode_summary(&summary)?;
+    if encoded.scope != *scope
+        || encoded.snapshot_id.is_some()
+        || encoded.watermark != stored.watermark
+        || encoded.coverage_json.as_deref() != Some(coverage_json)
+        || encoded.summary_digest.as_deref() != Some(summary_digest)
+    {
+        return Err(WorkSummaryError::CorruptStoredSummary(
+            "stored scope, coverage, watermark or digest disagrees",
+        ));
+    }
+    Ok(Some(summary))
+}
+
+fn preserved_operator_task(
+    tx: &Transaction<'_>,
+    scope: &WorkSummaryScopeKey,
+) -> Result<Option<SummaryValue<agenturm_kernel::work_summary::WorkTask>>, WorkSummaryError> {
+    let Some(stored) = stored_summary(tx, scope, None)? else {
+        return Ok(None);
+    };
+    let Some(summary) = decode_current_summary(scope, &stored)? else {
+        return Ok(None);
+    };
+    match summary.task {
+        task @ (SummaryValue::Known(agenturm_kernel::work_summary::WorkTask {
+            origin: TaskOrigin::OperatorTask,
+            ..
+        })
+        | SummaryValue::Partial(agenturm_kernel::work_summary::WorkTask {
+            origin: TaskOrigin::OperatorTask,
+            ..
+        })) => Ok(Some(task)),
+        _ => Ok(None),
+    }
+}
+
+fn action_from_observation(
+    observation: &Observation,
+    snapshot_id: Option<ReadSnapshot>,
+) -> ActionSummary {
+    let (kind, result, label) = match &observation.kind {
+        ObservationKind::SessionStarted => (
+            WorkActionKind::Session,
+            ActionResult::Started,
+            "session started",
+        ),
+        ObservationKind::SessionEnded => (
+            WorkActionKind::Session,
+            ActionResult::Completed,
+            "session ended",
+        ),
+        ObservationKind::Lifecycle { state, .. } => (
+            WorkActionKind::Lifecycle,
+            match state.as_str() {
+                "running" => ActionResult::Started,
+                "completed" => ActionResult::Completed,
+                "failed" => ActionResult::Failed,
+                "interrupted" => ActionResult::Interrupted,
+                "paused" => ActionResult::Recorded,
+                _ => ActionResult::Unknown,
+            },
+            "lifecycle recorded",
+        ),
+        ObservationKind::Check { result, .. } => (
+            WorkActionKind::Verification,
+            match verification_outcome::parse_check_result(result) {
+                CheckResult::Passed => ActionResult::Passed,
+                CheckResult::Failed => ActionResult::Failed,
+                CheckResult::Unknown => ActionResult::Unknown,
+            },
+            "verification recorded",
+        ),
+        ObservationKind::FileEdit(_) => (
+            WorkActionKind::FileEdit,
+            ActionResult::Recorded,
+            "reported edit recorded",
+        ),
+        ObservationKind::FileChange(_) => (
+            WorkActionKind::FileChange,
+            ActionResult::Recorded,
+            "reported change recorded",
+        ),
+        ObservationKind::Tool { category, result } => (
+            match category.as_str() {
+                "shell" => WorkActionKind::Command,
+                "file" => WorkActionKind::FileOperation,
+                "mcp" => WorkActionKind::Mcp,
+                _ => WorkActionKind::Tool,
+            },
+            operation_lifecycle::parse_operation_result(result),
+            "tool operation recorded",
+        ),
+        ObservationKind::McpCall { result, .. } => (
+            WorkActionKind::Mcp,
+            operation_lifecycle::parse_operation_result(result),
+            "mcp operation recorded",
+        ),
+        ObservationKind::NativeRequest(_) => (
+            WorkActionKind::Permission,
+            ActionResult::Recorded,
+            "human request recorded",
+        ),
+        ObservationKind::PermissionDecision(_) => (
+            WorkActionKind::Permission,
+            ActionResult::Recorded,
+            "permission decision recorded",
+        ),
+        ObservationKind::Relationship { .. }
+        | ObservationKind::WorkerSpawn(_)
+        | ObservationKind::WorkerLaunch(_) => (
+            WorkActionKind::Delegation,
+            ActionResult::Recorded,
+            "delegation recorded",
+        ),
+        ObservationKind::Message { role } if role == "user" => (
+            WorkActionKind::UserRequest,
+            ActionResult::Recorded,
+            "user message recorded",
+        ),
+        ObservationKind::Diagnostic { severity, .. } => (
+            WorkActionKind::Diagnostic,
+            if severity == "error" {
+                ActionResult::Failed
+            } else {
+                ActionResult::Recorded
+            },
+            "diagnostic recorded",
+        ),
+        ObservationKind::PullRequestRaised { .. } => (
+            WorkActionKind::PullRequest,
+            ActionResult::Completed,
+            "pull request recorded",
+        ),
+        ObservationKind::Usage { .. }
+        | ObservationKind::CreditUsage { .. }
+        | ObservationKind::ReportedCost(_)
+        | ObservationKind::SpanTokenUsage(_)
+        | ObservationKind::Activity { .. }
+        | ObservationKind::Message { .. }
+        | ObservationKind::TraceSpan(_)
+        | ObservationKind::TraceProgress(_)
+        | ObservationKind::HostSample(_)
+        | ObservationKind::MetricPoint(_)
+        | ObservationKind::MetricDescriptor(_)
+        | ObservationKind::TraceSpanSummary(_)
+        | ObservationKind::OtlpActivityLog(_)
+        | ObservationKind::OtlpErrorLog(_)
+        | ObservationKind::InternalReview(_) => (
+            WorkActionKind::Activity,
+            ActionResult::Recorded,
+            "recorded activity",
+        ),
+    };
+    ActionSummary {
+        kind,
+        result,
+        label: label.to_owned(),
+        fact: FactRef::from_observation(observation, snapshot_id),
+    }
+}
+
+fn build_current_summary(
+    scope: &WorkSummaryScopeKey,
+    observations: &[LoadedObservation],
+    watermark: u64,
+    expired_seen: bool,
+    truncated: bool,
+    preserved_task: Option<SummaryValue<agenturm_kernel::work_summary::WorkTask>>,
+) -> WorkSummary {
+    let kernel_observations: Vec<Observation> = observations
+        .iter()
+        .map(|loaded| loaded.observation.clone())
+        .collect();
+    let evidence: Vec<&Observation> = kernel_observations.iter().collect();
+    let operation_reduction = operation_lifecycle::reduce_operations(&evidence, None);
+    let verification =
+        verification_outcome::reduce_verification_outcomes(&evidence, None, truncated);
+    let outcome_key = verification_outcome::OutcomeScopeKey {
+        source_id: scope.source_id.clone(),
+        session_id: scope.session_id.clone(),
+        worker_id: scope.worker_id.clone(),
+        turn_id: scope.turn_id.clone(),
+    };
+    let scoped = verification.scope(&outcome_key);
+
+    let latest_observation = observations
+        .iter()
+        .max_by(|left, right| {
+            (
+                left.observation.observed_at_unix_ns,
+                left.observation.event_id.as_str(),
+                left.observation.revision,
+            )
+                .cmp(&(
+                    right.observation.observed_at_unix_ns,
+                    right.observation.event_id.as_str(),
+                    right.observation.revision,
+                ))
+        })
+        .map(|loaded| &loaded.observation);
+
+    let latest_lifecycle = observations
+        .iter()
+        .filter_map(|loaded| match &loaded.observation.kind {
+            ObservationKind::Lifecycle { state, reason_code }
+                if agenturm_kernel::is_lifecycle_state(state) =>
+            {
+                Some((loaded, state.clone(), reason_code.clone()))
+            }
+            _ => None,
+        })
+        .max_by(|left, right| {
+            (
+                left.0.observation.observed_at_unix_ns,
+                left.0.observation.event_id.as_str(),
+                left.0.observation.revision,
+            )
+                .cmp(&(
+                    right.0.observation.observed_at_unix_ns,
+                    right.0.observation.event_id.as_str(),
+                    right.0.observation.revision,
+                ))
+        });
+
+    let recorded_lifecycle =
+        latest_lifecycle
+            .as_ref()
+            .map(|(_, state, reason)| RecordedLifecycle {
+                state: state.clone(),
+                reason_code: reason.clone(),
+            });
+    let latest_action =
+        latest_observation.map(|observation| action_from_observation(observation, None));
+    let outcome = if let Some(outcome) = scoped.and_then(|entry| entry.outcome.as_ref()) {
+        Some(OutcomeSummary {
+            state: outcome.state,
+            reason_code: outcome.reason_code.clone(),
+            fact: outcome.fact.clone(),
+        })
+    } else if let Some((loaded, state, reason_code)) = &latest_lifecycle {
+        Some(OutcomeSummary {
+            state: OutcomeState::from_recorded_state(state),
+            reason_code: reason_code.clone(),
+            fact: FactRef::from_observation(&loaded.observation, None),
+        })
+    } else {
+        None
+    };
+
+    let pending_request = scoped
+        .and_then(|entry| {
+            entry
+                .pending_requests
+                .iter()
+                .find(|request| request.is_pending())
+        })
+        .map(|request| PendingRequestSummary {
+            kind: Some(request.kind),
+            reason: request.reason,
+            seen: None,
+            fact: request.fact.clone(),
+        });
+
+    let reported_changes = if operation_reduction.reported_changes.is_empty() {
+        None
+    } else {
+        let all = operation_reduction.reported_changes;
+        let total = all.len();
+        let records_take = agenturm_kernel::work_summary::MAX_WORK_SUMMARY_CHANGES.min(total);
+        let records = all[total - records_take..].to_vec();
+        Some(ReportedChangesSummary {
+            records_total: SummaryValue::Known(u64::try_from(total).unwrap_or(u64::MAX)),
+            added: SummaryValue::Unknown,
+            updated: SummaryValue::Unknown,
+            deleted: SummaryValue::Unknown,
+            moved: SummaryValue::Unknown,
+            reported_targets: SummaryValue::Known(
+                u64::try_from(
+                    records
+                        .iter()
+                        .filter(|record| {
+                            record.evidence
+                                == agenturm_kernel::work_summary::ChangeEvidence::ReportedTarget
+                        })
+                        .count(),
+                )
+                .unwrap_or(u64::MAX),
+            ),
+            records,
+            records_truncated: total > records_take,
+        })
+    };
+
+    let verification_summary = scoped.and_then(|entry| {
+        if entry.checks.is_empty() && entry.verification_status == VerificationStatus::Unknown {
+            None
+        } else {
+            Some(VerificationSummary {
+                status: entry.verification_status,
+                checks_total: entry.checks_total.clone(),
+                failed_checks: entry.failed_checks.clone(),
+                checks: entry.checks.clone(),
+                checks_truncated: entry.checks_truncated,
+            })
+        }
+    });
+
+    let relationship = observations
+        .iter()
+        .filter_map(|loaded| match &loaded.observation.kind {
+            ObservationKind::Relationship {
+                relationship_kind,
+                parent_session_id,
+            } => Some(agenturm_kernel::work_summary::RelationshipSummary {
+                parent_session_id: parent_session_id.clone(),
+                kind: *relationship_kind,
+            }),
+            _ => None,
+        })
+        .next_back();
+
+    let mut facts = Vec::new();
+    let mut seen_facts = BTreeSet::new();
+    for loaded in observations {
+        let fact = FactRef::from_observation(&loaded.observation, None);
+        let key = (fact.event_id.clone(), fact.revision);
+        if seen_facts.insert(key) {
+            facts.push(fact);
+            if facts.len() == MAX_PROJECTED_FACTS {
+                break;
+            }
+        }
+    }
+
+    let coverage_state = if truncated || expired_seen {
+        CoverageState::Partial
+    } else {
+        CoverageState::Complete
+    };
+    let mut reasons = Vec::new();
+    if truncated {
+        reasons.push(CoverageReason::CollectionLimitReached);
+    }
+    if expired_seen {
+        reasons.push(CoverageReason::EarlierObservationsOmitted);
+    }
+    let mut summary = WorkSummary {
+        contract_version: WORK_SUMMARY_CONTRACT_VERSION,
+        scope: agenturm_kernel::work_summary::WorkSummaryScope {
+            source_session: agenturm_kernel::work_summary::SourceSessionKey {
+                source_id: scope.source_id.clone(),
+                session_id: scope.session_id.clone(),
+            },
+            turn_worker: (scope.worker_id.is_some() || scope.turn_id.is_some()).then(|| {
+                agenturm_kernel::work_summary::TurnWorkerKey {
+                    worker_id: scope.worker_id.clone(),
+                    turn_id: scope.turn_id.clone(),
+                }
+            }),
+            snapshot_id: None,
+        },
+        task: preserved_task.unwrap_or(SummaryValue::Unknown),
+        source_session: SourceSessionSummary {
+            recorded_state: recorded_lifecycle
+                .clone()
+                .map(SummaryValue::Known)
+                .unwrap_or(SummaryValue::Unknown),
+            relationship: relationship
+                .map(SummaryValue::Known)
+                .unwrap_or(SummaryValue::Unknown),
+            updated_at_unix_ns: observations
+                .iter()
+                .map(|loaded| loaded.observation.observed_at_unix_ns)
+                .filter(|time| *time != 0)
+                .max(),
+        },
+        turn_worker: if scope.worker_id.is_some() || scope.turn_id.is_some() {
+            SummaryValue::Known(TurnWorkerSummary {
+                worker_id: scope.worker_id.clone(),
+                turn_id: scope.turn_id.clone(),
+                recorded_turns: scope
+                    .turn_id
+                    .as_ref()
+                    .map(|_| SummaryValue::Known(1))
+                    .unwrap_or(SummaryValue::Unknown),
+                state: recorded_lifecycle
+                    .map(SummaryValue::Known)
+                    .unwrap_or(SummaryValue::Unknown),
+                latest_evidence: latest_action
+                    .as_ref()
+                    .map(|action| SummaryValue::Known(action.fact.clone()))
+                    .unwrap_or(SummaryValue::Unknown),
+            })
+        } else {
+            SummaryValue::Unknown
+        },
+        latest_action: latest_action
+            .map(SummaryValue::Known)
+            .unwrap_or(SummaryValue::Unknown),
+        pending_request: pending_request
+            .map(SummaryValue::Known)
+            .unwrap_or(SummaryValue::Unknown),
+        reported_changes: reported_changes
+            .map(SummaryValue::Known)
+            .unwrap_or(SummaryValue::Unknown),
+        verification: verification_summary
+            .map(SummaryValue::Known)
+            .unwrap_or(SummaryValue::Unknown),
+        outcome: outcome
+            .map(SummaryValue::Known)
+            .unwrap_or(SummaryValue::Unknown),
+        usage: SummaryValue::Unknown,
+        evidence_refs: facts,
+        evidence_coverage: EvidenceCoverage {
+            state: if observations.is_empty() {
+                CoverageState::Unknown
+            } else {
+                coverage_state
+            },
+            page_truncated: truncated,
+            collection_truncated: truncated,
+            retained_observations: u64::try_from(observations.len()).ok(),
+            receipt_sequence: Some(watermark),
+            snapshot_id: None,
+            reasons,
+        },
+    };
+    if observations.is_empty() {
+        // Keep only preserved human-authored task material when no surviving evidence exists.
+        summary.source_session = SourceSessionSummary {
+            recorded_state: SummaryValue::Unknown,
+            relationship: SummaryValue::Unknown,
+            updated_at_unix_ns: None,
+        };
+        summary.turn_worker = SummaryValue::Unknown;
+        summary.latest_action = SummaryValue::Unknown;
+        summary.pending_request = SummaryValue::Unknown;
+        summary.reported_changes = SummaryValue::Unknown;
+        summary.verification = SummaryValue::Unknown;
+        summary.outcome = SummaryValue::Unknown;
+        summary.evidence_refs.clear();
+    }
+    summary
+}
+
+fn refresh_scope_in(
+    tx: &Transaction<'_>,
+    scope: &WorkSummaryScopeKey,
+    watermark: i64,
+    cutoff: u64,
+) -> Result<bool, WorkSummaryError> {
+    if watermark < 0 {
+        return Err(WorkSummaryError::Invalid("history watermark"));
+    }
+    let existing = stored_summary(tx, scope, None)?;
+    if let Some(stored) = &existing
+        && stored.watermark > watermark
+    {
+        return Ok(false);
+    }
+    // Decode existing current content before replacing so corrupt state is
+    // surfaced and human task preservation is never silently discarded.
+    let preserved_task = preserved_operator_task(tx, scope)?;
+    let (observations, expired_seen, truncated) =
+        load_visible_scope_observations_in(tx, scope, watermark, cutoff)?;
+    let watermark_u64 =
+        u64::try_from(watermark).map_err(|_| WorkSummaryError::Invalid("history watermark"))?;
+    if observations.is_empty() && preserved_task.is_none() {
+        match apply_summary_update_in(
+            tx,
+            &WorkSummaryUpdate::Remove {
+                scope: scope.clone(),
+                history_watermark: watermark_u64,
+            },
+        ) {
+            Ok(()) => return Ok(true),
+            Err(WorkSummaryError::WatermarkConflict { .. }) => {}
+            Err(WorkSummaryError::StaleWatermark { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        if let Some(stored) = &existing {
+            if stored.watermark != watermark {
+                return Err(WorkSummaryError::CorruptStoredSummary(
+                    "unexpected watermark during recheck",
+                ));
+            }
+            tx.execute(
+                "DELETE FROM agenturm_work_summaries
+                 WHERE source_id=?1 AND session_id=?2 AND worker_id=?3
+                   AND turn_id=?4 AND snapshot_id=''",
+                params![
+                    scope.source_id.as_str(),
+                    scope.session_id,
+                    scope.worker_id.as_deref().unwrap_or(""),
+                    scope.turn_id.as_deref().unwrap_or("")
+                ],
+            )?;
+            apply_summary_update_in(
+                tx,
+                &WorkSummaryUpdate::Remove {
+                    scope: scope.clone(),
+                    history_watermark: watermark_u64,
+                },
+            )?;
+        }
+        return Ok(true);
+    }
+    let summary = build_current_summary(
+        scope,
+        &observations,
+        watermark_u64,
+        expired_seen,
+        truncated,
+        preserved_task,
+    );
+    match apply_summary_update_in(tx, &WorkSummaryUpdate::Upsert(summary.clone())) {
+        Ok(()) => Ok(true),
+        Err(WorkSummaryError::WatermarkConflict { .. }) => {
+            // Retention cutoff and redaction can invalidate facts without a new
+            // history sequence. Rewriting the same watermark inside this write
+            // transaction is the explicit retention recheck path.
+            let encoded = encode_summary(&summary)?;
+            if let Some(stored) = &existing
+                && stored.watermark != encoded.watermark
+            {
+                return Err(WorkSummaryError::CorruptStoredSummary(
+                    "conflicting watermark is not the existing current watermark",
+                ));
+            }
+            replace_summary(tx, &encoded)?;
+            Ok(true)
+        }
+        Err(WorkSummaryError::StaleWatermark { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn refresh_work_summaries_for_events_in(
+    tx: &Transaction<'_>,
+    source_id: &str,
+    event_ids: &[String],
+    history_watermark: i64,
+) -> Result<(), WorkSummaryError> {
+    if !work_summary_schema_present_in(tx)? || event_ids.is_empty() {
+        return Ok(());
+    }
+    let source_id =
+        ExtensionId::parse(source_id).map_err(|_| WorkSummaryError::Invalid("source ID"))?;
+    let cutoff = read_retention_cutoff_in(tx)?;
+    let mut scopes = BTreeSet::new();
+    for event_id in event_ids {
+        let mut statement = tx.prepare(
+            "SELECT ss.session_id, COALESCE(o.worker_id, ''), COALESCE(o.turn_id, '')
+             FROM agenturm_observations AS o
+             JOIN agenturm_v2_source_keys AS s ON s.source_key = o.source_key
+             JOIN agenturm_v2_session_keys AS ss
+               ON ss.session_key = o.session_key AND ss.source_key = o.source_key
+             WHERE s.source_id = ?1 AND o.event_id = ?2 AND o.scope = 'session'",
+        )?;
+        let rows = statement
+            .query_map(params![source_id.as_str().as_bytes(), event_id], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (session_id, worker_id, turn_id) in rows {
+            let session_id = String::from_utf8(session_id)
+                .map_err(|_| WorkSummaryError::Invalid("session ID"))?;
+            scopes.insert((
+                session_id,
+                (!worker_id.is_empty()).then_some(worker_id),
+                (!turn_id.is_empty()).then_some(turn_id),
+            ));
+        }
+    }
+    for (session_id, worker_id, turn_id) in scopes {
+        let scope = WorkSummaryScopeKey {
+            source_id: source_id.clone(),
+            session_id,
+            worker_id,
+            turn_id,
+        };
+        if validate_scope(&scope).is_ok() {
+            refresh_scope_in(tx, &scope, history_watermark, cutoff)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn recheck_work_summaries_in(
+    tx: &Transaction<'_>,
+    history_watermark: i64,
+    scope_budget: usize,
+) -> Result<WorkSummaryRecheckProgress, WorkSummaryError> {
+    if !(1..=MAX_RECHECK_SCOPES).contains(&scope_budget) {
+        return Err(WorkSummaryError::Invalid("recheck scope budget"));
+    }
+    if !work_summary_schema_present_in(tx)? {
+        return Ok(WorkSummaryRecheckProgress {
+            rechecked_scopes: 0,
+            complete: true,
+        });
+    }
+    let cutoff = read_retention_cutoff_in(tx)?;
+    let mut state = recheck_state_in(tx)?.unwrap_or(WorkSummaryRecheckState { cursor: None });
+    let cursor = state.cursor.as_ref();
+    let fetch_limit = i64::try_from(scope_budget + 1)
+        .map_err(|_| WorkSummaryError::Invalid("recheck scope budget"))?;
+    let rows = {
+        let mut statement = tx.prepare(
+            "SELECT source_id, session_id, worker_id, turn_id
+             FROM agenturm_work_summaries
+             WHERE snapshot_id = ''
+               AND summary_json IS NOT NULL
+               AND (?1 IS NULL OR
+                    source_id > ?1 OR
+                    (source_id = ?1 AND
+                     (session_id > ?2 OR
+                      (session_id = ?2 AND
+                       (worker_id > ?3 OR
+                        (worker_id = ?3 AND turn_id > ?4))))))
+             ORDER BY source_id, session_id, worker_id, turn_id
+             LIMIT ?5",
+        )?;
+        statement
+            .query_map(
+                params![
+                    cursor.map(|cursor| cursor.source_id.as_str()),
+                    cursor.map(|cursor| cursor.session_id.as_str()),
+                    cursor.map(|cursor| cursor.worker_id.as_str()),
+                    cursor.map(|cursor| cursor.turn_id.as_str()),
+                    fetch_limit
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let has_more = rows.len() > scope_budget;
+    let page = &rows[..rows.len().min(scope_budget)];
+    let mut last_cursor = None;
+    for (source_text, session_id, worker_id, turn_id) in page {
+        last_cursor = Some(WorkSummaryRecheckCursor {
+            source_id: source_text.clone(),
+            session_id: session_id.clone(),
+            worker_id: worker_id.clone(),
+            turn_id: turn_id.clone(),
+        });
+        let Ok(source_id) = ExtensionId::parse(source_text) else {
+            continue;
+        };
+        let scope = WorkSummaryScopeKey {
+            source_id,
+            session_id: session_id.clone(),
+            worker_id: (!worker_id.is_empty()).then(|| worker_id.clone()),
+            turn_id: (!turn_id.is_empty()).then(|| turn_id.clone()),
+        };
+        if validate_scope(&scope).is_ok() {
+            refresh_scope_in(tx, &scope, history_watermark, cutoff)?;
+        }
+    }
+    if has_more && last_cursor.is_some() {
+        state.cursor = last_cursor;
+    } else {
+        state.cursor = None;
+    }
+    write_recheck_state_in(tx, &state)?;
+    Ok(WorkSummaryRecheckProgress {
+        rechecked_scopes: page.len(),
+        complete: state.cursor.is_none(),
+    })
+}
+
+pub(crate) fn backfill_work_summaries_in(
+    tx: &Transaction<'_>,
+    scope_budget: usize,
+) -> Result<WorkSummaryBackfillProgress, WorkSummaryError> {
+    if !(1..=MAX_BACKFILL_SCOPES).contains(&scope_budget) {
+        return Err(WorkSummaryError::Invalid("backfill scope budget"));
+    }
+    let cutoff = read_retention_cutoff_in(tx)?;
+    let mut state = match backfill_state_in(tx)? {
+        Some(state) => state,
+        None => {
+            let end: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(sequence), 0) FROM agenturm_history_batches",
+                [],
+                |row| row.get(0),
+            )?;
+            WorkSummaryBackfillState {
+                ready: false,
+                end_sequence: Some(end),
+                cursor: None,
+            }
+        }
+    };
+    if state.ready {
+        return Ok(WorkSummaryBackfillProgress {
+            projected_scopes: 0,
+            complete: true,
+            end_sequence: state.end_sequence.and_then(|end| u64::try_from(end).ok()),
+        });
+    }
+    if state.end_sequence.is_none() {
+        state.end_sequence = Some(tx.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM agenturm_history_batches",
+            [],
+            |row| row.get(0),
+        )?);
+    }
+    let end = state.end_sequence.unwrap_or(0);
+    let cursor = state.cursor.clone();
+    let fetch_limit = i64::try_from(scope_budget + 1)
+        .map_err(|_| WorkSummaryError::Invalid("backfill scope budget"))?;
+    let mut statement = tx.prepare(
+        "SELECT o.session_key, o.source_key, COALESCE(o.worker_id, ''),
+                COALESCE(o.turn_id, ''), ss.session_id, s.source_id
+         FROM agenturm_observations AS o
+         JOIN agenturm_v2_source_keys AS s ON s.source_key = o.source_key
+         JOIN agenturm_v2_session_keys AS ss
+           ON ss.session_key = o.session_key AND ss.source_key = o.source_key
+         WHERE o.scope = 'session' AND o.history_sequence <= ?1
+           AND (?2 IS NULL OR
+                o.session_key > ?2 OR
+                (o.session_key = ?2 AND
+                 (o.source_key > ?3 OR
+                  (o.source_key = ?3 AND
+                   (COALESCE(o.worker_id, '') > ?4 OR
+                    (COALESCE(o.worker_id, '') = ?4 AND
+                     COALESCE(o.turn_id, '') > ?5))))))
+         GROUP BY o.session_key, o.source_key, COALESCE(o.worker_id, ''),
+                  COALESCE(o.turn_id, '')
+         ORDER BY o.session_key, o.source_key, COALESCE(o.worker_id, ''),
+                  COALESCE(o.turn_id, '')
+         LIMIT ?6",
+    )?;
+    let rows = statement
+        .query_map(
+            params![
+                end,
+                cursor.as_ref().map(|cursor| cursor.session_key),
+                cursor.as_ref().map(|cursor| cursor.source_key).unwrap_or(0),
+                cursor
+                    .as_ref()
+                    .map(|cursor| cursor.worker_id.as_str())
+                    .unwrap_or(""),
+                cursor
+                    .as_ref()
+                    .map(|cursor| cursor.turn_id.as_str())
+                    .unwrap_or(""),
+                fetch_limit
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, Vec<u8>>(5)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let has_more = rows.len() > scope_budget;
+    let page = &rows[..rows.len().min(scope_budget)];
+    let mut projected = 0usize;
+    let mut last_cursor = None;
+    for (session_key, source_key, worker_id, turn_id, session_bytes, source_bytes) in page {
+        let session_id = String::from_utf8(session_bytes.clone())
+            .map_err(|_| WorkSummaryError::Invalid("session ID"))?;
+        let source_text = String::from_utf8(source_bytes.clone())
+            .map_err(|_| WorkSummaryError::Invalid("source ID"))?;
+        let source_id =
+            ExtensionId::parse(&source_text).map_err(|_| WorkSummaryError::Invalid("source ID"))?;
+        let scope = WorkSummaryScopeKey {
+            source_id,
+            session_id,
+            worker_id: (!worker_id.is_empty()).then(|| worker_id.clone()),
+            turn_id: (!turn_id.is_empty()).then(|| turn_id.clone()),
+        };
+        if validate_scope(&scope).is_ok() && refresh_scope_in(tx, &scope, end, cutoff)? {
+            projected += 1;
+        }
+        last_cursor = Some(WorkSummaryBackfillCursor {
+            session_key: *session_key,
+            source_key: *source_key,
+            worker_id: worker_id.clone(),
+            turn_id: turn_id.clone(),
+        });
+    }
+    if has_more && last_cursor.is_some() {
+        state.cursor = last_cursor;
+        state.ready = false;
+    } else {
+        state.cursor = None;
+        state.ready = true;
+    }
+    write_backfill_state_in(tx, &state)?;
+    Ok(WorkSummaryBackfillProgress {
+        projected_scopes: projected,
+        complete: state.ready,
+        end_sequence: Some(
+            u64::try_from(end).map_err(|_| WorkSummaryError::Invalid("end sequence"))?,
+        ),
+    })
+}
+
+pub(crate) fn query_current_work_summaries_in(
+    tx: &Transaction<'_>,
+    query: &WorkSummaryQuery,
+    snapshot: ReadSnapshot,
+    history_watermark: i64,
+) -> Result<WorkSummaryPage, WorkSummaryError> {
+    if !work_summary_schema_present_in(tx)? {
+        return Ok(unknown_page(snapshot));
+    }
+    let state = backfill_state_in(tx)?;
+    if !state.is_some_and(|state| state.ready) {
+        return Ok(unknown_page(snapshot));
+    }
+    let scope = WorkSummaryScopeKey {
+        source_id: query.source_id.clone(),
+        session_id: query.session_id.clone(),
+        worker_id: query.worker_id.clone(),
+        turn_id: query.turn_id.clone(),
+    };
+    validate_scope(&scope)?;
+    let Some(stored) = stored_summary(tx, &scope, None)? else {
+        return Ok(unknown_page(snapshot));
+    };
+    let watermark = nonnegative(stored.watermark)?;
+    let Some(summary) = decode_current_summary(&scope, &stored)? else {
+        return Ok(WorkSummaryPage {
+            summaries: Vec::new(),
+            coverage: unknown_coverage(Some(snapshot)),
+            history_watermark: Some(watermark),
+            snapshot,
+        });
+    };
+    if !summary_fact_refs_survive_in(tx, &summary, history_watermark)? {
+        return Ok(unknown_page(snapshot));
+    }
+    Ok(WorkSummaryPage {
+        coverage: summary.evidence_coverage.clone(),
+        summaries: vec![summary],
+        history_watermark: Some(watermark),
+        snapshot,
+    })
+}
+
+fn summary_facts(summary: &WorkSummary) -> Vec<&FactRef> {
+    let mut facts = Vec::new();
+    if let SummaryValue::Known(action) | SummaryValue::Partial(action) = &summary.latest_action {
+        facts.push(&action.fact);
+    }
+    if let SummaryValue::Known(pending) | SummaryValue::Partial(pending) = &summary.pending_request
+    {
+        facts.push(&pending.fact);
+    }
+    if let SummaryValue::Known(changes) | SummaryValue::Partial(changes) = &summary.reported_changes
+    {
+        facts.extend(changes.records.iter().map(|record| &record.fact));
+    }
+    if let SummaryValue::Known(verification) | SummaryValue::Partial(verification) =
+        &summary.verification
+    {
+        facts.extend(verification.checks.iter().map(|check| &check.fact));
+    }
+    if let SummaryValue::Known(outcome) | SummaryValue::Partial(outcome) = &summary.outcome {
+        facts.push(&outcome.fact);
+    }
+    if let SummaryValue::Known(turn_worker) | SummaryValue::Partial(turn_worker) =
+        &summary.turn_worker
+        && let SummaryValue::Known(fact) | SummaryValue::Partial(fact) =
+            &turn_worker.latest_evidence
+    {
+        facts.push(fact);
+    }
+    facts.extend(summary.evidence_refs.iter());
+    facts
+}
+
+struct SurvivingFactRow {
+    history_sequence: i64,
+    observed_at_unix_ns: i64,
+    revision: i64,
+    kind_json: String,
+    kind_code: i64,
+    state_code: Option<i64>,
+    admitted_at_unix_ns: i64,
+}
+
+fn summary_fact_refs_survive_in(
+    tx: &Transaction<'_>,
+    summary: &WorkSummary,
+    history_watermark: i64,
+) -> Result<bool, WorkSummaryError> {
+    let cutoff = read_retention_cutoff_in(tx)?;
+    for fact in summary_facts(summary) {
+        let row: Option<SurvivingFactRow> = tx
+            .query_row(
+                "SELECT o.history_sequence, o.observed_at_unix_ns, o.revision,
+                        o.kind_json, o.kind_code, o.state_code, h.admitted_at_unix_ns
+                 FROM agenturm_observations AS o
+                 JOIN agenturm_v2_source_keys AS s ON s.source_key = o.source_key
+                 JOIN agenturm_history_batches AS h ON h.sequence = o.history_sequence
+                 WHERE s.source_id = ?1 AND o.event_id = ?2 AND o.revision = ?3
+                   AND o.scope = 'session'",
+                params![
+                    fact.source_id.as_str().as_bytes(),
+                    fact.event_id,
+                    i64::from(fact.revision)
+                ],
+                |row| {
+                    Ok(SurvivingFactRow {
+                        history_sequence: row.get(0)?,
+                        observed_at_unix_ns: row.get(1)?,
+                        revision: row.get(2)?,
+                        kind_json: row.get(3)?,
+                        kind_code: row.get(4)?,
+                        state_code: row.get(5)?,
+                        admitted_at_unix_ns: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        if row.history_sequence <= 0 || row.history_sequence > history_watermark {
+            return Ok(false);
+        }
+        let observed_at = u64::try_from(row.observed_at_unix_ns)
+            .map_err(|_| WorkSummaryError::Invalid("observed time"))?;
+        let admitted_at = u64::try_from(row.admitted_at_unix_ns)
+            .map_err(|_| WorkSummaryError::Invalid("admitted time"))?;
+        let kind =
+            crate::v2_kind::decode_kind_fields(row.kind_code, row.state_code, &row.kind_json)
+                .map_err(|_| WorkSummaryError::Invalid("observation kind"))?;
+        let age_time = match &kind {
+            ObservationKind::Activity { category }
+                if category == "session_discovered" && observed_at == 0 =>
+            {
+                admitted_at
+            }
+            _ => observed_at,
+        };
+        if age_time < cutoff {
+            return Ok(false);
+        }
+        let newer_visible: bool = tx.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM agenturm_observations AS newer
+                 JOIN agenturm_v2_source_keys AS s ON s.source_key = newer.source_key
+                 WHERE s.source_id = ?1 AND newer.event_id = ?2
+                   AND newer.revision > ?3 AND newer.history_sequence <= ?4
+             )",
+            params![
+                fact.source_id.as_str().as_bytes(),
+                fact.event_id,
+                row.revision,
+                history_watermark
+            ],
+            |row| row.get(0),
+        )?;
+        if newer_visible {
+            return Ok(false);
+        }
+        let newer_retired: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM agenturm_retired_observations
+                     WHERE source_id = ?1 AND event_id = ?2 AND revision > ?3
+                 )",
+                params![fact.source_id.as_str(), fact.event_id, row.revision],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if newer_retired {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn pinned_work_summary_survives_in(
+    tx: &Transaction<'_>,
+    summary: &WorkSummary,
+    history_watermark: i64,
+) -> Result<bool, WorkSummaryError> {
+    summary_fact_refs_survive_in(tx, summary, history_watermark)
+}
+
+pub(crate) fn work_summary_backfill_ready_in(
+    tx: &Transaction<'_>,
+) -> Result<bool, WorkSummaryError> {
+    if !work_summary_schema_present_in(tx)? {
+        return Ok(false);
+    }
+    Ok(backfill_state_in(tx)?.is_some_and(|state| state.ready))
+}
+
+pub(crate) fn unknown_work_summary_page(snapshot: ReadSnapshot) -> WorkSummaryPage {
+    unknown_page(snapshot)
 }
 
 #[cfg(test)]
