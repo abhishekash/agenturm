@@ -365,12 +365,43 @@ fn v2_g07_failure() {
             .foreground
             .wait_for_completion();
         assert!(workspace.accept_read(failure));
+        assert!(workspace.foreground_read.is_none());
+        assert!(workspace.pending.is_none());
         let message = workspace.message.as_deref().unwrap();
         assert_eq!(
             message,
             "Could not load the selected history or complete the action"
         );
         assert!(!message.contains(&"a".repeat(32)));
+    });
+}
+
+#[test]
+fn v2_g07_refresh_failure() {
+    std::thread::scope(|scope| {
+        let mut workspace = fixture_workspace_with_readers(
+            scope,
+            fixture_sessions(1),
+            |_, _| panic!("no foreground read expected"),
+            |request, _| {
+                assert!(matches!(request, WorkspaceRequest::Sessions(_)));
+                Err(format!("refresh lookup failed for {}", "f".repeat(32)))
+            },
+        );
+        let (sender, _) = mpsc::channel();
+        assert!(!press(&mut workspace, &sender, KeyCode::Char('R')));
+        assert!(workspace.roster_refresh.is_some());
+        let failure = workspace
+            .readers
+            .as_ref()
+            .unwrap()
+            .refresh
+            .wait_for_completion();
+        assert!(workspace.accept_refresh(failure));
+        assert!(workspace.roster_refresh.is_none());
+        let message = workspace.message.as_deref().unwrap();
+        assert_eq!(message, "Could not refresh sessions");
+        assert!(!message.contains(&"f".repeat(32)));
     });
 }
 
