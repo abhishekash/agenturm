@@ -48,6 +48,25 @@ const COMPACT_ARCHIVED_AT_UNIX_NS: u64 = 1_700_000_001_000_000_000;
 const DIR_CURSOR_PAGE: i64 = 1;
 const HOT_QUERY_PAGE: i64 = 8;
 
+/// Test-only process-kill checkpoint used by D08R A04 proofs. The hook is
+/// inert unless the test process sets AGENTURM_V2_D08R_FAULT_POINT and
+/// AGENTURM_V2_D08R_FAULT_MARKER; when active it writes the marker and pauses
+/// so the parent test can SIGKILL the process at the exact boundary.
+fn d08r_fault_point(point: &str) {
+    let Ok(expected) = std::env::var("AGENTURM_V2_D08R_FAULT_POINT") else {
+        return;
+    };
+    if expected != point {
+        return;
+    }
+    let marker = std::env::var("AGENTURM_V2_D08R_FAULT_MARKER")
+        .expect("AGENTURM_V2_D08R_FAULT_MARKER is required for a fault point");
+    std::fs::write(format!("{marker}.{point}"), b"paused").expect("write D08R fault marker");
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
 const COMMON_SCHEMA: &str = r#"
 CREATE TABLE d10_sources (
     source_key INTEGER NOT NULL PRIMARY KEY CHECK(typeof(source_key) = 'integer' AND source_key > 0),
@@ -642,9 +661,11 @@ impl CandidateStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("start candidate admission tx: {e}"))?;
         let outcome = Self::admit_batch_in(&transaction, batch).map_err(|e| e.to_string())?;
+        d08r_fault_point("admit-before-commit");
         transaction
             .commit()
             .map_err(|e| format!("commit candidate admission: {e}"))?;
+        d08r_fault_point("admit-after-commit");
         Ok(outcome)
     }
 
@@ -831,9 +852,11 @@ impl CandidateStore {
                     .map_err(|e| format!("insert telemetry payload row: {e}"))?;
             }
         }
+        d08r_fault_point("telemetry-before-commit");
         transaction
             .commit()
             .map_err(|e| format!("commit telemetry candidate tx: {e}"))?;
+        d08r_fault_point("telemetry-after-commit");
         Ok(outcome)
     }
 
@@ -1049,6 +1072,7 @@ impl CandidateStore {
                 .map_err(|e| format!("candidate compaction journal commit: {e}"))?;
             id
         };
+        d08r_fault_point("compact-after-journal");
         let write_result = archive_lab::write_compact_blocks(
             &mut self.connection,
             Arm::InlineReplay,
@@ -1057,6 +1081,7 @@ impl CandidateStore {
         );
         match write_result {
             Ok(written) => {
+                d08r_fault_point("compact-after-blocks");
                 report.blocks_written = written.inserted_blocks;
                 report.records_archived = written.inserted_records;
                 report.replayed_blocks = written.replayed_blocks;
@@ -1214,6 +1239,7 @@ impl CandidateStore {
                 "DELETE FROM d14_compaction_journal WHERE journal_id = ?1",
                 [journal_id],
             )?;
+            d08r_fault_point("recovery-before-commit");
             transaction.commit()?;
         }
     }

@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
 
-struct Scratch {
-    root: PathBuf,
+pub(super) struct Scratch {
+    pub(super) root: PathBuf,
 }
 
 impl Scratch {
-    fn new(label: &str) -> Self {
+    pub(super) fn new(label: &str) -> Self {
         let sequence = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
         let root = env::temp_dir().join(format!(
             "agenturm-d14-{label}-{}-{sequence}",
@@ -29,13 +29,13 @@ impl Drop for Scratch {
 }
 
 #[derive(Debug, Default)]
-struct WorkTotals {
-    block_reads: usize,
-    decoded_records: usize,
-    decoded_bytes: usize,
+pub(super) struct WorkTotals {
+    pub(super) block_reads: usize,
+    pub(super) decoded_records: usize,
+    pub(super) decoded_bytes: usize,
 }
 
-fn collect_v1(
+pub(super) fn collect_v1(
     store: &Store,
     source: &str,
     session: Option<&str>,
@@ -142,7 +142,7 @@ fn collect_d05(
     Ok((pages.into_iter().flatten().collect(), totals))
 }
 
-fn latest_only(mut rows: Vec<Observation>) -> Vec<Observation> {
+pub(super) fn latest_only(mut rows: Vec<Observation>) -> Vec<Observation> {
     let mut by_event = std::collections::BTreeMap::<(String, String), Observation>::new();
     for row in rows.drain(..) {
         let key = (row.harness_id.as_str().to_owned(), row.event_id.clone());
@@ -171,7 +171,7 @@ fn latest_only(mut rows: Vec<Observation>) -> Vec<Observation> {
     latest
 }
 
-fn assert_pages_equal(
+pub(super) fn assert_pages_equal(
     label: &str,
     expected: &[Observation],
     actual: &[Observation],
@@ -451,15 +451,15 @@ fn v2_d14_parity_matches_v1_mixed_tiers_restored_and_denies_wrong_scope() {
 }
 
 #[derive(Clone, Copy, Default)]
-struct CandidateFilter<'a> {
-    session: Option<&'a str>,
-    turn_id: Option<&'a str>,
-    worker_filter: Option<Option<&'a str>>,
-    latest_revision_only: bool,
-    limit: usize,
+pub(super) struct CandidateFilter<'a> {
+    pub(super) session: Option<&'a str>,
+    pub(super) turn_id: Option<&'a str>,
+    pub(super) worker_filter: Option<Option<&'a str>>,
+    pub(super) latest_revision_only: bool,
+    pub(super) limit: usize,
 }
 
-fn collect_candidate(
+pub(super) fn collect_candidate(
     archive: &CandidateStore,
     source: &str,
     session: Option<&str>,
@@ -480,7 +480,7 @@ fn collect_candidate(
     )
 }
 
-fn collect_candidate_filtered(
+pub(super) fn collect_candidate_filtered(
     archive: &CandidateStore,
     source: &str,
     owners: &[EvidenceOwner],
