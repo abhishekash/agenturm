@@ -115,14 +115,19 @@ def summarize(values):
         raise ValueError("cannot summarize an empty sample")
     ordered = sorted(values)
     count = len(ordered)
+    median = statistics.median(ordered)
     p95 = None
+    p99 = None
     if count >= 5:
         p95 = ordered[math.ceil(count * 0.95) - 1]
+        p99 = ordered[math.ceil(count * 0.99) - 1]
     return {
         "samples": count,
         "min": round(ordered[0], 3),
-        "median": round(statistics.median(ordered), 3),
+        "median": round(median, 3),
+        "p50": round(median, 3),
         "p95": round(p95, 3) if p95 is not None else None,
+        "p99": round(p99, 3) if p99 is not None else None,
         "max": round(ordered[-1], 3),
         "values": [round(value, 3) for value in values],
     }
@@ -1833,8 +1838,10 @@ def print_summary(report):
                     "arm": item["arm"],
                     "metric": item["metric"],
                     "samples": item["samples"],
+                    "p50": item.get("p50", item["median"]),
                     "median": item["median"],
                     "p95": item["p95"],
+                    "p99": item.get("p99"),
                     "unit": item["unit"],
                 },
                 separators=(",", ":"),
