@@ -45,11 +45,13 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const D14_EVIDENCE_SCHEMA: &str = "agenturm-storage-v2-d14-evidence/1";
 pub(crate) const D14_ATTESTATION_SCHEMA: &str = "agenturm-storage-v2-d14-attestation/1";
+const D08R_EVIDENCE_SCHEMA: &str = "agenturm-storage-v2-d08r-evidence/1";
 pub(crate) const D14_CANDIDATE_COMPACTION_API: &str =
     "archive_lab::encode_or_keep_hot+write_compact_blocks::InlineReplay";
 pub(crate) const D14_CANDIDATE_READ_API: &str =
@@ -156,9 +158,9 @@ pub(crate) fn v5_comparison_evidence(work_root: &Path) -> Result<Value, String> 
             "format_under_test": "V5-composed candidate (comparison only; not promoted)",
             "workload_order": D14_WORKLOAD_ORDER,
             "withheld_safety_proofs": [
-                "strict pager runtime hard bound: BLOCKED (measured ceilings are not a hard bound)",
-                "decode memory bounded runtime proof: BLOCKED",
-                "D08 named safety proof suite separately blocked by D13 handoff"
+                "strict pager runtime hard bound: BLOCKED for this preserved V5 comparison arm",
+                "decode-memory bounded runtime proof: BLOCKED for this preserved V5 comparison arm",
+                "D08R candidate-bound proofs are outside the frozen V5 comparison evidence"
             ]
         },
         "ratio_policy": {
@@ -2886,9 +2888,9 @@ pub(crate) fn candidate_qualification_evidence(work_root: &Path) -> Result<Value
             "comparison_arm": "V5-composed CompactStore evidence retained via v2_d14_v5_comparison_runner",
             "size_gate_basis": "physically_reclaimed_after_layout",
             "withheld_safety_proofs": [
-                "strict pager runtime hard bound: BLOCKED (measured ceilings are not a hard bound)",
-                "decode memory bounded runtime proof: BLOCKED",
-                "D08 named safety proof suite separately blocked by D13 handoff"
+                "production strict pager enforcement: BLOCKED; candidate-bound exact test proof is recorded separately",
+                "production decode-memory enforcement: BLOCKED; isolated candidate probe qualification is test-only",
+                "D08 production safety gate: BLOCKED; candidate-bound test proofs are not production safety approval"
             ]
         },
         "ratio_policy": {
@@ -2943,14 +2945,209 @@ pub(crate) fn candidate_qualification_evidence(work_root: &Path) -> Result<Value
     Ok(evidence)
 }
 
+const D08R_PROOF_TESTS: [&str; 16] = [
+    "v2_d08r_a03_candidate_scope_workerless_and_missing_rows_never_leak",
+    "v2_d08r_a03_candidate_unknown_incomplete_usage_and_batch_boundary_parity",
+    "v2_d08r_a04_candidate_disk_full_rolls_back_and_rejected_checkpoints_hold",
+    "v2_d08r_a04_candidate_kill_interruption_and_recovery_races",
+    "v2_d08r_d07_access_candidate_grant_revocation_backup_restore",
+    "v2_d08r_d07_concurrent_revocation_before_write_transaction",
+    "v2_d08r_d07_concurrent_revocation_compaction_recovery",
+    "v2_d08r_d07_corrupt_candidate_rejects_backup_reads_and_restore",
+    "v2_d08r_d07_inline_key_index_corruption_fails_closed",
+    "v2_d08r_d07_mixed_candidate_backup_restore_table_parity",
+    "v2_d08r_d07_revoked_grant_conflict_and_cross_source_isolation",
+    "v2_d08r_decode_memory_approval_controls",
+    "v2_d08r_decode_memory_negative_verdict_blocks_candidate_number",
+    "v2_d08r_decode_memory_proof_on_candidate",
+    "v2_d08r_empty_owner_pager_accounting_fails_closed",
+    "v2_d08r_strict_pager_runtime_proof_on_candidate",
+];
+
+const D08R_IGNORED_CHILD_PROBES: [&str; 3] = [
+    "v2_d08r_decode_memory_child_probe",
+    "v2_d08r_fault_child_action",
+    "v2_d08r_strict_pager_child_probe",
+];
+
+fn parse_d08r_test_statuses(stdout: &str) -> BTreeMap<String, String> {
+    stdout
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("test "))
+        .filter_map(|line| line.rsplit_once(" ... "))
+        .filter_map(|(qualified_name, status)| {
+            let name = qualified_name.rsplit("::").next()?;
+            matches!(status, "ok" | "FAILED" | "ignored")
+                .then(|| (name.to_owned(), status.to_owned()))
+        })
+        .collect()
+}
+
+fn d08r_marker_fields(stdout: &str, marker: &str) -> Option<(String, BTreeMap<String, String>)> {
+    let line = stdout.lines().find(|line| line.contains(marker))?;
+    let marker_start = line.find(marker)?;
+    let raw = line[marker_start..].to_owned();
+    let fields = line[marker_start + marker.len()..]
+        .split_whitespace()
+        .filter_map(|field| field.split_once('='))
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+    Some((raw, fields))
+}
+
+fn d08r_test_group_status(statuses: &BTreeMap<String, String>, tests: &[&str]) -> &'static str {
+    if tests
+        .iter()
+        .all(|test| statuses.get(*test).map(String::as_str) == Some("ok"))
+    {
+        "PASS"
+    } else {
+        "BLOCKED"
+    }
+}
+
+fn candidate_bound_d08r_evidence(candidate_sha: &str, d14_evidence: &Value) -> Value {
+    let output = Command::new(std::env::current_exe().expect("current test executable"))
+        .args(["v2_d08r_", "--nocapture", "--test-threads=1"])
+        .output();
+    let (process_succeeded, stdout, stderr) = match output {
+        Ok(output) => (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ),
+        Err(error) => (
+            false,
+            String::new(),
+            format!("could not run D08R proof test suite: {error}"),
+        ),
+    };
+    let statuses = parse_d08r_test_statuses(&stdout);
+    let all_proofs_present = D08R_PROOF_TESTS
+        .iter()
+        .all(|test| statuses.contains_key(*test))
+        && D08R_IGNORED_CHILD_PROBES
+            .iter()
+            .all(|test| statuses.contains_key(*test))
+        && statuses.len() == D08R_PROOF_TESTS.len() + D08R_IGNORED_CHILD_PROBES.len();
+    let proof_tests_passed = D08R_PROOF_TESTS
+        .iter()
+        .all(|test| statuses.get(*test).map(String::as_str) == Some("ok"));
+    let ignored_probes_held = D08R_IGNORED_CHILD_PROBES
+        .iter()
+        .all(|test| statuses.get(*test).map(String::as_str) == Some("ignored"));
+    let suite_passes =
+        process_succeeded && all_proofs_present && proof_tests_passed && ignored_probes_held;
+    let (pager_raw, pager_fields) =
+        d08r_marker_fields(&stdout, "D08R_PAGER_RUNTIME_VERDICT ").unwrap_or_default();
+    let pager_passes = pager_fields.get("strict_pager_runtime_bound_status")
+        == Some(&"PASS".to_owned())
+        && pager_fields.get("baseline_exact_verdict") == Some(&"Pass".to_owned())
+        && pager_fields.get("exact_hard_bound_verdict") == Some(&"Pass".to_owned())
+        && pager_fields.get("exact_runtime_verdict") == Some(&"Pass".to_owned())
+        && pager_fields.get("fresh_exact_verdict") == Some(&"Blocked".to_owned())
+        && pager_fields.get("sampled_hard_verdict") == Some(&"Blocked".to_owned())
+        && pager_fields.get("sampled_runtime_verdict") == Some(&"Blocked".to_owned());
+    let (decode_raw, decode_fields) =
+        d08r_marker_fields(&stdout, "D08R_DECODE_MEMORY_VERDICT ").unwrap_or_default();
+    let decode_passes = decode_fields.get("strict_decode_memory_bound_status")
+        == Some(&"PASS".to_owned())
+        && decode_fields.get("owner_decision") == Some(&"2026-12-23".to_owned())
+        && decode_fields.get("production_safety") == Some(&"false".to_owned())
+        && decode_fields.get("measured_is_approved_ceiling") == Some(&"false".to_owned());
+    let tests = statuses
+        .iter()
+        .map(|(name, status)| json!({"name": name, "status": status}))
+        .collect::<Vec<_>>();
+    let workloads = d14_evidence["workloads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|workload| {
+            json!({
+                "workload": workload["workload"],
+                "candidate_sha": workload["candidate_sha"],
+                "status": workload["status"],
+                "size_gate_status": workload["size_gate"]["status"],
+                "size_gate_ratio_basis_points": workload["size_gate"]["archive_fraction_of_baseline_basis_points"],
+                "payload_blocker": workload["payload_blocker"]
+            })
+        })
+        .collect::<Vec<_>>();
+    let passed_count = statuses
+        .values()
+        .filter(|status| status.as_str() == "ok")
+        .count();
+    let failed_count = statuses
+        .values()
+        .filter(|status| status.as_str() == "FAILED")
+        .count();
+    let ignored_count = statuses
+        .values()
+        .filter(|status| status.as_str() == "ignored")
+        .count();
+    let suite_status = if suite_passes { "PASS" } else { "BLOCKED" };
+    json!({
+        "schema": D08R_EVIDENCE_SCHEMA,
+        "candidate_sha": candidate_sha,
+        "seed": D14_SEED,
+        "scope": "test-only candidate-bound synthetic proof suite; no production safety inference",
+        "proof_suite": {
+            "test_filter": "v2_d08r_",
+            "test_threads": 1,
+            "status": suite_status,
+            "passed": passed_count,
+            "failed": failed_count,
+            "ignored_child_probes": ignored_count,
+            "expected_proofs": D08R_PROOF_TESTS,
+            "expected_ignored_child_probes": D08R_IGNORED_CHILD_PROBES,
+            "tests": tests,
+            "process_succeeded": process_succeeded,
+            "all_expected_tests_present": all_proofs_present,
+            "stderr": stderr
+        },
+        "candidate_bound_proofs": {
+            "a03_parity": d08r_test_group_status(&statuses, &D08R_PROOF_TESTS[0..2]),
+            "a04_fault_recovery": d08r_test_group_status(&statuses, &D08R_PROOF_TESTS[2..4]),
+            "d07_access_revocation_backup_restore": d08r_test_group_status(&statuses, &D08R_PROOF_TESTS[4..11]),
+            "strict_pager_runtime_accounting_and_exact_cap": if pager_passes { "PASS" } else { "BLOCKED" },
+            "strict_pager_marker": pager_raw,
+            "decode_memory_probe_qualification": if decode_passes { "PASS" } else { "BLOCKED" },
+            "decode_memory_marker": decode_raw,
+            "overall_test_suite": suite_status,
+            "production_safety": false
+        },
+        "synthetic_profiles": {
+            "candidate_sha": candidate_sha,
+            "evidence_path": "d14-evidence.json",
+            "attempted_count": workloads.len(),
+            "workloads": workloads,
+            "overall_size_gate_status": d14_evidence["overall_size_gate_status"],
+            "ratio_rule": "archive_allocated_bytes * 100 <= baseline_allocated_bytes * 30; no averages, pruning, or free-page savings"
+        },
+        "d14_gate_status": {
+            "strict_pager_runtime_bound": "BLOCKED",
+            "decode_memory_bound": "BLOCKED",
+            "safety_proof_status": "BLOCKED",
+            "promotion": "DO_NOT_PROMOTE"
+        },
+        "blockers": [
+            "D08R proofs qualify the isolated test-only candidate only; production safety and runtime enforcement remain BLOCKED",
+            "the attached telemetry payload ownership/retention path remains unresolved and no payload grant behavior is implemented"
+        ]
+    })
+}
+
 pub(crate) fn write_d14_runner_output(output_root: &Path) -> Result<(), String> {
     let candidate_sha = d08::current_candidate_sha()
         .ok_or_else(|| "runner output requires a clean committed candidate worktree".to_owned())?;
     let work_root = output_root.join("work");
     create_private_dir(&work_root)?;
     let evidence = candidate_qualification_evidence(&work_root)?;
+    let d08r_evidence = candidate_bound_d08r_evidence(&candidate_sha, &evidence);
     let evidence_path = output_root.join("d14-evidence.json");
     d08::write_json(&evidence_path, &evidence);
+    d08::write_json(&output_root.join("d08r-evidence.json"), &d08r_evidence);
     let attestation = json!({
         "schema": D14_ATTESTATION_SCHEMA,
         "candidate_sha": candidate_sha,
@@ -2967,6 +3164,12 @@ pub(crate) fn write_d14_runner_output(output_root: &Path) -> Result<(), String> 
             "strict_pager_runtime_bound": "BLOCKED",
             "decode_memory_bound": "BLOCKED",
             "safety_proofs": "BLOCKED"
+        },
+        "d08r_candidate_bound_evidence": {
+            "path": "d08r-evidence.json",
+            "candidate_sha": candidate_sha,
+            "status": d08r_evidence["proof_suite"]["status"],
+            "production_safety": false
         },
         "evidence_path": "d14-evidence.json",
         "checksums_path": "checksums.json"
@@ -3118,9 +3321,29 @@ fn issue_candidate_replay_grant(archive: &mut CandidateStore) -> Result<Candidat
 }
 
 fn checkpoint_truncate(connection: &Connection, context: &str) -> Result<(), String> {
-    connection
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-        .map_err(|e| format!("WAL checkpoint {context}: {e}"))
+    let status: (i64, i64, i64) = connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| format!("WAL checkpoint {context}: {e}"))?;
+    validate_checkpoint_truncate_status(context, status)
+}
+
+fn validate_checkpoint_truncate_status(
+    context: &str,
+    (busy, log_frames, checkpointed_frames): (i64, i64, i64),
+) -> Result<(), String> {
+    if busy != 0 {
+        return Err(format!(
+            "WAL checkpoint {context} was busy (busy={busy}, log_frames={log_frames}, checkpointed_frames={checkpointed_frames})"
+        ));
+    }
+    if log_frames != 0 || checkpointed_frames != 0 {
+        return Err(format!(
+            "WAL checkpoint {context} was incomplete (busy={busy}, log_frames={log_frames}, checkpointed_frames={checkpointed_frames})"
+        ));
+    }
+    Ok(())
 }
 
 fn admit_candidate_tool_heavy(
@@ -4976,7 +5199,7 @@ fn v2_d14_v5_comparison_runner() {
 }
 
 #[test]
-#[ignore = "full D14 research-candidate qualification runs all seven unpruned A01 workloads and supported reclamation; set AGENTURM_D14_OUTPUT_DIR to a new directory outside HOME"]
+#[ignore = "full D14 qualification runs all seven unpruned workloads plus the candidate-bound D08R proof suite; set AGENTURM_D14_OUTPUT_DIR to a new directory outside HOME"]
 fn v2_d14_full_qualification_runner() {
     let output_root = reserve_d14_output_root().expect("reserve isolated D14 qualification output");
     write_d14_runner_output(&output_root).expect("D14 full qualification");
@@ -4992,6 +5215,9 @@ mod v2_d08r_safety;
 #[cfg(test)]
 #[path = "v2_d14_atomic.rs"]
 mod v2_d14_atomic;
+#[cfg(test)]
+#[path = "v2_d14_checkpoint.rs"]
+mod v2_d14_checkpoint;
 #[cfg(test)]
 #[path = "v2_d14_cost.rs"]
 mod v2_d14_cost;
