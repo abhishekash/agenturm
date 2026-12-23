@@ -450,6 +450,15 @@ fn v2_d14_parity_matches_v1_mixed_tiers_restored_and_denies_wrong_scope() {
     assert_eq!(restored_denied_work.decoded_records, 0);
 }
 
+#[derive(Clone, Copy, Default)]
+struct CandidateFilter<'a> {
+    session: Option<&'a str>,
+    turn_id: Option<&'a str>,
+    worker_filter: Option<Option<&'a str>>,
+    latest_revision_only: bool,
+    limit: usize,
+}
+
 fn collect_candidate(
     archive: &CandidateStore,
     source: &str,
@@ -458,29 +467,54 @@ fn collect_candidate(
     latest_revision_only: bool,
     limit: usize,
 ) -> Result<(Vec<Observation>, WorkTotals), String> {
+    collect_candidate_filtered(
+        archive,
+        source,
+        owners,
+        CandidateFilter {
+            session,
+            latest_revision_only,
+            limit,
+            ..CandidateFilter::default()
+        },
+    )
+}
+
+fn collect_candidate_filtered(
+    archive: &CandidateStore,
+    source: &str,
+    owners: &[EvidenceOwner],
+    filter: CandidateFilter<'_>,
+) -> Result<(Vec<Observation>, WorkTotals), String> {
     let snapshot = archive.snapshot().map_err(|error| error.to_string())?;
     let mut pages = Vec::new();
     let mut before: Option<ObservationPosition> = None;
     let mut totals = WorkTotals::default();
     loop {
         let query = RangeHistoryQuery {
-            limit,
+            limit: filter.limit,
             snapshot_id: Some(snapshot.snapshot_id),
             source_id: Some(source),
-            session_id: session,
-            turn_id: None,
-            worker_filter: None,
+            session_id: filter.session,
+            turn_id: filter.turn_id,
+            worker_filter: filter.worker_filter,
             before: before.as_ref(),
             authorized_owners: owners,
-            latest_revision_only,
+            latest_revision_only: filter.latest_revision_only,
             budgets: RangeReadBudgets::sparse(),
         };
         let result = archive
             .query_candidate_in(&query, snapshot.clone(), |_| true)
-            .map_err(|error| format!("candidate parity query {source}/{session:?}: {error:?}"))?;
+            .map_err(|error| {
+                format!(
+                    "candidate parity query {source}/{:?}: {error:?}",
+                    filter.session
+                )
+            })?;
         if !matches!(result.coverage, RangeCoverage::Complete) {
             return Err(format!(
-                "candidate parity query {source}/{session:?} returned incomplete coverage"
+                "candidate parity query {source}/{:?} returned incomplete coverage",
+                filter.session
             ));
         }
         totals.block_reads += result.work.block_reads;
@@ -712,4 +746,246 @@ fn v2_d14_parity_candidate_matches_v1_mixed_tiers_restored_and_denies_wrong_scop
             || restored_denied_error.contains("authorization denied"),
         "unexpected restored denied candidate error: {restored_denied_error}"
     );
+}
+
+#[test]
+fn v2_d14_parity_candidate_latest_revision_ignores_page_filter_and_timestamp_order() {
+    let scratch = Scratch::new("candidate-latest-edge");
+    let archive_dir = scratch.root.join("archive");
+    create_private_dir(&archive_dir).expect("archive dir");
+    let archive_db = archive_dir.join("history.sqlite");
+    let mut archive =
+        CandidateStore::create_fresh(&archive_db).expect("create fresh candidate edge archive");
+    let source = "fixture.parity-edge";
+    let session = "session-edge";
+    let base = 1_700_000_000_000_000_000u64 + 35_035;
+    struct EdgeRow<'a> {
+        event_id: &'a str,
+        revision: u32,
+        observed_at_unix_ns: u64,
+        worker_id: Option<&'a str>,
+        turn_id: Option<&'a str>,
+        tokens: u64,
+    }
+    let rows: [EdgeRow<'_>; 8] = [
+        EdgeRow {
+            event_id: "event-filtered",
+            revision: 1,
+            observed_at_unix_ns: base + 100,
+            worker_id: Some("worker-b"),
+            turn_id: None,
+            tokens: 12,
+        },
+        EdgeRow {
+            event_id: "event-filtered",
+            revision: 0,
+            observed_at_unix_ns: base + 100,
+            worker_id: Some("worker-a"),
+            turn_id: None,
+            tokens: 10,
+        },
+        EdgeRow {
+            event_id: "event-timestamp",
+            revision: 1,
+            observed_at_unix_ns: base + 10,
+            worker_id: Some("worker-a"),
+            turn_id: None,
+            tokens: 21,
+        },
+        EdgeRow {
+            event_id: "event-timestamp",
+            revision: 0,
+            observed_at_unix_ns: base + 200,
+            worker_id: Some("worker-a"),
+            turn_id: None,
+            tokens: 20,
+        },
+        EdgeRow {
+            event_id: "event-turn",
+            revision: 1,
+            observed_at_unix_ns: base + 100,
+            worker_id: Some("worker-a"),
+            turn_id: Some("turn-b"),
+            tokens: 31,
+        },
+        EdgeRow {
+            event_id: "event-turn",
+            revision: 0,
+            observed_at_unix_ns: base + 100,
+            worker_id: Some("worker-a"),
+            turn_id: Some("turn-a"),
+            tokens: 30,
+        },
+        EdgeRow {
+            event_id: "event-page",
+            revision: 1,
+            observed_at_unix_ns: base + 120,
+            worker_id: Some("worker-a"),
+            turn_id: None,
+            tokens: 41,
+        },
+        EdgeRow {
+            event_id: "event-page",
+            revision: 0,
+            observed_at_unix_ns: base + 120,
+            worker_id: Some("worker-a"),
+            turn_id: None,
+            tokens: 40,
+        },
+    ];
+    let observations: Vec<StoredObservation> = rows
+        .iter()
+        .map(|row| StoredObservation {
+            event_id: row.event_id.to_owned(),
+            revision: row.revision,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some(session.to_owned()),
+                worker_id: row.worker_id.map(str::to_owned),
+                turn_id: row.turn_id.map(str::to_owned),
+                operation_id: None,
+            },
+            observed_at_unix_ns: row.observed_at_unix_ns,
+            kind: ObservationKind::Usage {
+                input_tokens: Some(row.tokens),
+                output_tokens: Some(1),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                total_tokens: Some(row.tokens + 1),
+            },
+        })
+        .collect();
+    let batch = ObservationBatch::new_deterministic(
+        source,
+        None,
+        "candidate-latest-edge-cursor",
+        observations,
+    )
+    .expect("construct candidate edge batch");
+    archive
+        .admit_batch(&batch)
+        .expect("admit candidate edge batch");
+    let scope = MetadataGrantScope::new(
+        ExtensionId::parse(source).expect("parse edge source"),
+        MetadataGrantKind::Usage,
+        [0x71; 32],
+    );
+    let handle = archive
+        .persist_metadata_grant(&scope, 1, [0x72; 16])
+        .expect("persist edge candidate grant");
+    let grant = CandidateGrant {
+        handle,
+        sessions: vec![Some(session.to_owned())],
+    };
+    let owner = grant
+        .owner(&archive, Some(session.to_owned()))
+        .expect("derive edge candidate owner");
+    let owners = std::slice::from_ref(&owner);
+    archive
+        .check_integrity()
+        .expect("edge candidate passes integrity");
+
+    let (latest_paged, _) = collect_candidate_filtered(
+        &archive,
+        source,
+        owners,
+        CandidateFilter {
+            session: Some(session),
+            latest_revision_only: true,
+            limit: 1,
+            ..CandidateFilter::default()
+        },
+    )
+    .expect("candidate latest pages");
+    let latest_pairs: Vec<(&str, u32)> = latest_paged
+        .iter()
+        .map(|row| (row.event_id.as_str(), row.revision))
+        .collect();
+    assert_eq!(
+        latest_pairs,
+        vec![
+            ("event-timestamp", 1),
+            ("event-filtered", 1),
+            ("event-turn", 1),
+            ("event-page", 1),
+        ],
+        "latest revision must be global per event across page, timestamp and filter boundaries"
+    );
+
+    let (worker_a_latest, _) = collect_candidate_filtered(
+        &archive,
+        source,
+        owners,
+        CandidateFilter {
+            session: Some(session),
+            worker_filter: Some(Some("worker-a")),
+            latest_revision_only: true,
+            limit: 1,
+            ..CandidateFilter::default()
+        },
+    )
+    .expect("candidate worker-a latest pages");
+    let worker_a_pairs: Vec<(&str, u32)> = worker_a_latest
+        .iter()
+        .map(|row| (row.event_id.as_str(), row.revision))
+        .collect();
+    assert_eq!(
+        worker_a_pairs,
+        vec![("event-timestamp", 1), ("event-turn", 1), ("event-page", 1)],
+        "a newer revision hidden by worker filter must suppress the older matching revision"
+    );
+
+    let (worker_b_latest, _) = collect_candidate_filtered(
+        &archive,
+        source,
+        owners,
+        CandidateFilter {
+            session: Some(session),
+            worker_filter: Some(Some("worker-b")),
+            latest_revision_only: true,
+            limit: 1,
+            ..CandidateFilter::default()
+        },
+    )
+    .expect("candidate worker-b latest pages");
+    let worker_b_pairs: Vec<(&str, u32)> = worker_b_latest
+        .iter()
+        .map(|row| (row.event_id.as_str(), row.revision))
+        .collect();
+    assert_eq!(worker_b_pairs, vec![("event-filtered", 1)]);
+
+    let (turn_a_latest, _) = collect_candidate_filtered(
+        &archive,
+        source,
+        owners,
+        CandidateFilter {
+            session: Some(session),
+            turn_id: Some("turn-a"),
+            latest_revision_only: true,
+            limit: 1,
+            ..CandidateFilter::default()
+        },
+    )
+    .expect("candidate turn-a latest pages");
+    assert!(
+        turn_a_latest.is_empty(),
+        "newer revision hidden by turn filter must suppress matching older revision"
+    );
+
+    let (turn_a_all, _) = collect_candidate_filtered(
+        &archive,
+        source,
+        owners,
+        CandidateFilter {
+            session: Some(session),
+            turn_id: Some("turn-a"),
+            latest_revision_only: false,
+            limit: 7,
+            ..CandidateFilter::default()
+        },
+    )
+    .expect("candidate turn-a all pages");
+    assert_eq!(turn_a_all.len(), 1);
+    assert_eq!(turn_a_all[0].event_id, "event-turn");
+    assert_eq!(turn_a_all[0].revision, 0);
 }

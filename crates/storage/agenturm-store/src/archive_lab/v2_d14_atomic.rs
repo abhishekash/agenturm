@@ -652,3 +652,267 @@ fn v2_d14_atomic_process_kills_at_reclamation_and_publication_recover() {
     verify_archive_data(&publication_db, Some(filler_bytes))
         .expect("recovery after publication kill must preserve data");
 }
+
+fn candidate_edge_usage_batch(
+    source: &str,
+    session: &str,
+    cursor_suffix: &str,
+    tokens: u64,
+) -> ObservationBatch {
+    ObservationBatch::new_deterministic(
+        source,
+        None,
+        format!("d14-candidate-edge-{cursor_suffix}"),
+        vec![StoredObservation {
+            event_id: "shared-event".to_owned(),
+            revision: 0,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some(session.to_owned()),
+                worker_id: None,
+                turn_id: None,
+                operation_id: None,
+            },
+            observed_at_unix_ns: BASE_TIME_NS + D14_SEED + 71,
+            kind: ObservationKind::Usage {
+                input_tokens: Some(tokens),
+                output_tokens: Some(1),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                total_tokens: Some(tokens + 1),
+            },
+        }],
+    )
+    .expect("construct candidate edge usage batch")
+}
+
+fn candidate_source_key(archive: &CandidateStore, source: &str) -> i64 {
+    archive
+        .diagnostic_connection()
+        .query_row(
+            "SELECT source_key FROM d10_sources WHERE source_id = ?1",
+            [source],
+            |row| row.get(0),
+        )
+        .expect("lookup candidate source key")
+}
+
+fn candidate_usage_grant(
+    archive: &mut CandidateStore,
+    source: &str,
+    session: &str,
+    fingerprint: [u8; 32],
+    nonce: [u8; 16],
+) -> GrantHandle {
+    let scope = MetadataGrantScope::new(
+        ExtensionId::parse(source).expect("parse candidate edge source"),
+        MetadataGrantKind::Usage,
+        fingerprint,
+    );
+    let base = archive
+        .persist_metadata_grant(&scope, 1, nonce)
+        .expect("persist candidate edge grant");
+    CandidateGrant {
+        handle: base,
+        sessions: vec![Some(session.to_owned())],
+    }
+    .session_handle(Some(session.to_owned()))
+}
+
+#[test]
+fn v2_d14_atomic_candidate_check_integrity_binds_hot_rows_to_source_and_rejects_corrupt_exact_replay()
+ {
+    let scratch = AtomicScratch::new("candidate-hot-source");
+    let archive_dir = scratch.root.join("archive");
+    create_private_dir(&archive_dir).expect("candidate archive dir");
+    let database = archive_dir.join("history.sqlite");
+    let mut archive =
+        CandidateStore::create_fresh(&database).expect("create candidate edge archive");
+    let session = "session-atomic-candidate";
+    let source_a = "fixture.candidate-a";
+    let source_b = "fixture.candidate-b";
+
+    for (source, tokens, suffix) in [(source_a, 10u64, "a"), (source_b, 99u64, "b")] {
+        let batch = candidate_edge_usage_batch(source, session, suffix, tokens);
+        match archive
+            .admit_batch(&batch)
+            .expect("admit candidate edge batch")
+        {
+            AdmissionOutcome::Committed { inserted: 1, .. } => {}
+            other => panic!("candidate edge admission did not commit: {other:?}"),
+        }
+    }
+    let source_key_a = candidate_source_key(&archive, source_a);
+    let source_key_b = candidate_source_key(&archive, source_b);
+    assert_ne!(source_key_a, source_key_b);
+    archive
+        .check_integrity()
+        .expect("candidate integrity must bind hot payload lookups to source_key");
+    let handle = candidate_usage_grant(&mut archive, source_a, session, [0x61; 32], [0x62; 16]);
+    match archive
+        .exact_replay(&handle, source_key_a, "shared-event", 0)
+        .expect("hot exact replay before corruption")
+    {
+        Some(CandidateReplay::Hot { observation }) => {
+            assert_eq!(observation.event_id, "shared-event");
+            assert_eq!(observation.revision, 0);
+        }
+        other => panic!("expected hot exact replay observation, got {other:?}"),
+    }
+
+    // Replace source-a's hot payload with source-b's valid JSON payload. The
+    // stored digest still belongs to source-a, so replay must verify the digest
+    // before deserializing or returning it.
+    archive
+        .diagnostic_connection()
+        .execute(
+            "UPDATE d14_hot_rows
+             SET payload = (
+                 SELECT payload FROM d14_hot_rows
+                 WHERE source_key = ?2 AND event_id = 'shared-event' AND revision = 0
+             )
+             WHERE source_key = ?1 AND event_id = 'shared-event' AND revision = 0",
+            rusqlite::params![source_key_a, source_key_b],
+        )
+        .expect("tamper candidate hot payload");
+    let error = archive
+        .exact_replay(&handle, source_key_a, "shared-event", 0)
+        .expect_err("tampered hot exact replay must be rejected");
+    match error {
+        CandidateError::Corrupt(message) => {
+            assert!(
+                message.contains("hot exact replay payload digest mismatch"),
+                "unexpected corrupt error: {message}"
+            );
+        }
+        other => panic!("expected corrupt digest error, got {other:?}"),
+    }
+}
+
+#[test]
+fn v2_d14_atomic_candidate_open_existing_recovers_compaction_journal() {
+    let scratch = AtomicScratch::new("candidate-open-recovery");
+    let archive_dir = scratch.root.join("archive");
+    create_private_dir(&archive_dir).expect("candidate recovery archive dir");
+    let database = archive_dir.join("history.sqlite");
+    let mut archive =
+        CandidateStore::create_fresh(&database).expect("create candidate recovery archive");
+    let session = "session-atomic-recovery";
+    let source = "fixture.candidate-recovery";
+    let observations: Vec<StoredObservation> = (0..3)
+        .map(|index| StoredObservation {
+            event_id: format!("recovery-event-{index}"),
+            revision: 0,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some(session.to_owned()),
+                worker_id: None,
+                turn_id: None,
+                operation_id: None,
+            },
+            observed_at_unix_ns: BASE_TIME_NS + D14_SEED + 100 + index as u64,
+            kind: ObservationKind::Usage {
+                input_tokens: Some(11 + index as u64),
+                output_tokens: Some(2),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                total_tokens: Some(13 + index as u64),
+            },
+        })
+        .collect();
+    let batch = ObservationBatch::new_deterministic(
+        source,
+        None,
+        "candidate-recovery-cursor",
+        observations,
+    )
+    .expect("construct candidate recovery batch");
+    archive
+        .admit_batch(&batch)
+        .expect("admit candidate recovery batch");
+    let scope = MetadataGrantScope::new(
+        ExtensionId::parse(source).expect("parse recovery source"),
+        MetadataGrantKind::Usage,
+        [0x73; 32],
+    );
+    let base = archive
+        .persist_metadata_grant(&scope, 1, [0x74; 16])
+        .expect("persist recovery grant");
+    let report = archive
+        .compact_grant(&base, &[Some(session.to_owned())])
+        .expect("compact candidate recovery session");
+    assert_eq!(report.records_archived, 3);
+    assert_eq!(report.blocks_written, 1);
+    let source_key = candidate_source_key(&archive, source);
+    let session_handle = CandidateGrant {
+        handle: base,
+        sessions: vec![Some(session.to_owned())],
+    }
+    .session_handle(Some(session.to_owned()));
+
+    let (block_id, access_domain, grant_binding): (i64, String, Vec<u8>) = archive
+        .diagnostic_connection()
+        .query_row(
+            "SELECT block_id, access_domain, grant_binding FROM d14_directory LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("load candidate directory row");
+    archive
+        .diagnostic_connection()
+        .execute("DELETE FROM d14_directory", [])
+        .expect("simulate interrupted directory write");
+    archive
+        .diagnostic_connection()
+        .execute(
+            "INSERT INTO d14_compaction_journal
+             (source_key, source_id, access_domain, grant_binding, block_ids_json, created_at_unix_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+            rusqlite::params![
+                source_key,
+                source,
+                access_domain,
+                grant_binding,
+                serde_json::to_string(&vec![block_id]).expect("encode journal block ids")
+            ],
+        )
+        .expect("insert interrupted candidate journal");
+    checkpoint_truncate(
+        archive.diagnostic_connection(),
+        "candidate recovery before reopen",
+    )
+    .expect("checkpoint candidate recovery archive");
+    drop(archive);
+
+    let restored =
+        CandidateStore::open_existing(&database).expect("open existing candidate recovers journal");
+    restored
+        .check_integrity()
+        .expect("reopened candidate recovery archive passes integrity");
+    let journal_count: i64 = restored
+        .diagnostic_connection()
+        .query_row("SELECT COUNT(*) FROM d14_compaction_journal", [], |row| {
+            row.get(0)
+        })
+        .expect("count candidate journals after recovery");
+    let directory_count: i64 = restored
+        .diagnostic_connection()
+        .query_row("SELECT COUNT(*) FROM d14_directory", [], |row| row.get(0))
+        .expect("count candidate directory rows after recovery");
+    assert_eq!(journal_count, 0);
+    assert_eq!(directory_count, 1);
+    match restored
+        .exact_replay(&session_handle, source_key, "recovery-event-0", 0)
+        .expect("archived exact replay after open recovery")
+    {
+        Some(CandidateReplay::Archived {
+            observation,
+            block_id: replay_block,
+            ..
+        }) => {
+            assert_eq!(observation.event_id, "recovery-event-0");
+            assert_eq!(replay_block, block_id);
+        }
+        other => panic!("expected archived exact replay after recovery, got {other:?}"),
+    }
+}

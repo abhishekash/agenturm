@@ -12,7 +12,7 @@ All runs used isolated synthetic homes only.
 ## Candidate and scope
 
 - Ticket: `agenturm-acy.4.18` (D14).
-- Base SHA: `2a9af1cabb5fd524985c44841bca1ebf5b55a439`.
+- Base SHA: `3210add0cfbd7c5c70f8c3f2bc166c2998177eda`.
 - Branch: `v2/D14` in `/tmp/opencode/wt-v2-d14`.
 - Evidence implementation head: `16c173c4ad6d49dd3aa878528d67018874d873cb`
   (`fix(storage): clean D14 research candidate clippy and D04 fixture compatibility`).

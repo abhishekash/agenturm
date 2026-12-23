@@ -11,7 +11,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -167,6 +167,15 @@ CREATE TABLE d14_hot_rows (
     PRIMARY KEY(source_key, event_id, revision)
 ) WITHOUT ROWID;
 
+CREATE TABLE d14_event_revisions (
+    source_key INTEGER NOT NULL REFERENCES d10_sources(source_key),
+    event_id TEXT NOT NULL COLLATE BINARY
+        CHECK(length(CAST(event_id AS BLOB)) BETWEEN 1 AND 256),
+    revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 4294967295),
+    history_sequence INTEGER NOT NULL CHECK(history_sequence > 0),
+    PRIMARY KEY(source_key, event_id, revision)
+) WITHOUT ROWID;
+
 CREATE TABLE d14_directory (
     block_id INTEGER NOT NULL PRIMARY KEY
         REFERENCES d10_compact_blocks(block_id)
@@ -284,20 +293,21 @@ impl From<serde_json::Error> for CandidateError {
 impl From<CandidateError> for D11Error {
     fn from(error: CandidateError) -> Self {
         match error {
-            CandidateError::Invalid(m) => Self::Invalid(leak_error(m)),
-            CandidateError::Corrupt(m) => Self::Corrupt(leak_error(m)),
-            CandidateError::Denied(m) => Self::Denied(leak_error(m)),
+            CandidateError::Invalid(_) => Self::Invalid("D14 candidate input failed validation"),
+            CandidateError::Corrupt(_) => Self::Corrupt("D14 candidate persisted state is corrupt"),
+            CandidateError::Denied(_) => Self::Denied("D14 candidate authorization denied"),
             CandidateError::GrantChanged => Self::GrantChanged,
             CandidateError::BudgetIncomplete => Self::BudgetIncomplete,
             CandidateError::Sqlite(e) => Self::Sqlite(e),
             CandidateError::Serialization(e) => Self::Serialization(e),
-            other => Self::Corrupt(format!("candidate error: {other}").leak()),
+            CandidateError::Busy(message) => {
+                Self::Evidence(format!("D14 candidate busy: {message}"))
+            }
+            CandidateError::D10(error) => {
+                Self::Evidence(format!("D14 candidate D10 failure: {error}"))
+            }
         }
     }
-}
-
-fn leak_error(message: String) -> &'static str {
-    Box::leak(message.into_boxed_str())
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -425,7 +435,7 @@ impl CandidateStore {
         )
         .map_err(|e| format!("open candidate existing: {e}"))?;
         enforce_owner_only_database_files(path)?;
-        let store = Self {
+        let mut store = Self {
             connection,
             path: path.to_path_buf(),
         };
@@ -436,6 +446,9 @@ impl CandidateStore {
         if version != CANDIDATE_SCHEMA_VERSION {
             return Err(format!("unexpected candidate user_version {version}"));
         }
+        store
+            .recover_compaction_journals()
+            .map_err(|error| format!("recover candidate compaction journal on open: {error}"))?;
         Ok(store)
     }
 
@@ -752,6 +765,19 @@ impl CandidateStore {
                     payload,
                 ],
             )?;
+            if observation.revision > 0 {
+                connection.execute(
+                    "INSERT INTO d14_event_revisions
+                     (source_key, event_id, revision, history_sequence)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        source_key,
+                        observation.event_id,
+                        i64::from(observation.revision),
+                        sequence,
+                    ],
+                )?;
+            }
         }
         connection.execute(
             "UPDATE d14_meta SET history_watermark = ?1,
@@ -1215,7 +1241,12 @@ impl CandidateStore {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        if let Some((_stored_session, _observed, _digest, payload)) = hot {
+        if let Some((_stored_session, _observed, digest, payload)) = hot {
+            if digest.len() != 32 || sha256(&payload).as_slice() != digest.as_slice() {
+                return Err(CandidateError::Corrupt(
+                    "hot exact replay payload digest mismatch".into(),
+                ));
+            }
             let observation: StoredObservation = serde_json::from_slice(&payload)?;
             if observation.event_id != event_id || observation.revision != revision {
                 return Err(CandidateError::Corrupt(
@@ -1334,6 +1365,7 @@ impl CandidateStore {
             })?;
             mapped.collect::<Result<Vec<_>, _>>()?
         };
+        let mut expected_revisions = BTreeSet::new();
         for (block_id, access_domain, session_id) in block_rows {
             let block = archive_lab::verify_compact_block_persisted(&self.connection, block_id)?;
             if block.owner.access_domain() != access_domain
@@ -1351,6 +1383,18 @@ impl CandidateStore {
                 return Err(CandidateError::Corrupt(format!(
                     "block {block_id} directory metadata mismatch"
                 )));
+            }
+            for entry in &block.entries {
+                if entry.locator.revision > 0 {
+                    expected_revisions.insert((
+                        entry.locator.source_key,
+                        entry.locator.event_id.clone(),
+                        i64::from(entry.locator.revision),
+                        i64::try_from(entry.locator.history_sequence).map_err(|_| {
+                            CandidateError::Corrupt("revision index sequence overflow".into())
+                        })?,
+                    ));
+                }
             }
         }
         let directory_orphans: i64 = self.connection.query_row(
@@ -1395,30 +1439,51 @@ impl CandidateStore {
                 "candidate hot row counter mismatch".into(),
             ));
         }
-        let hot_rows: Vec<(String, i64, Vec<u8>)> = {
+        let hot_rows: Vec<(i64, String, i64, Vec<u8>, i64)> = {
             let mut statement = self.connection.prepare(
-                "SELECT event_id, revision, event_digest FROM d14_hot_rows ORDER BY source_key,event_id,revision",
+                "SELECT source_key, event_id, revision, event_digest, history_sequence
+                 FROM d14_hot_rows ORDER BY source_key,event_id,revision",
             )?;
             let mapped = statement.query_map([], |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             })?;
             mapped.collect::<Result<Vec<_>, _>>()?
         };
-        let mut hot_payloads = self
-            .connection
-            .prepare("SELECT payload FROM d14_hot_rows WHERE event_id = ?1 AND revision = ?2")?;
-        for (event_id, revision, digest) in hot_rows {
-            let payload: Vec<u8> =
-                hot_payloads.query_row(params![event_id, revision], |row| row.get(0))?;
-            if sha256(&payload).as_slice() != digest.as_slice() {
+        let mut hot_payloads = self.connection.prepare(
+            "SELECT payload FROM d14_hot_rows WHERE source_key = ?1 AND event_id = ?2 AND revision = ?3",
+        )?;
+        for (source_key, event_id, revision, digest, sequence) in hot_rows {
+            let payload: Vec<u8> = hot_payloads
+                .query_row(params![source_key, event_id, revision], |row| row.get(0))?;
+            if digest.len() != 32 || sha256(&payload).as_slice() != digest.as_slice() {
                 return Err(CandidateError::Corrupt(
                     "hot row payload digest mismatch".into(),
                 ));
             }
+            if revision > 0 {
+                expected_revisions.insert((source_key, event_id, revision, sequence));
+            }
+        }
+        let indexed_revisions: BTreeSet<(i64, String, i64, i64)> = {
+            let mut statement = self.connection.prepare(
+                "SELECT source_key, event_id, revision, history_sequence
+                 FROM d14_event_revisions",
+            )?;
+            let mapped = statement.query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            mapped.collect::<Result<BTreeSet<_>, _>>()?
+        };
+        if indexed_revisions != expected_revisions {
+            return Err(CandidateError::Corrupt(
+                "candidate revision index differs from persisted revisions".into(),
+            ));
         }
         let journal_count: i64 = self.connection.query_row(
             "SELECT COUNT(*) FROM d14_compaction_journal",
@@ -2566,11 +2631,81 @@ struct CandidateQueryEngine<'a> {
     observations: Vec<Observation>,
     last_processed: Option<ObservationPosition>,
     budget_incomplete: bool,
-    seen_latest: BTreeSet<(i64, String)>,
+    latest_cache: BTreeMap<(i64, String), u32>,
     has_hot: bool,
 }
 
 impl<'a> CandidateQueryEngine<'a> {
+    fn latest_visible_revision(
+        &mut self,
+        connection: &Connection,
+        source_key: i64,
+        event_id: &str,
+    ) -> Result<u32, CandidateError> {
+        let cache_key = (source_key, event_id.to_owned());
+        if let Some(revision) = self.latest_cache.get(&cache_key) {
+            return Ok(*revision);
+        }
+        if !charge(&mut self.work, self.budgets.max_locator_work_units) {
+            self.budget_incomplete = true;
+            return Err(CandidateError::BudgetIncomplete);
+        }
+        self.work.latest_revision_probes += 1;
+        let max_rows = self.budgets.max_latest_revision_rows;
+        if max_rows == 0 {
+            self.budget_incomplete = true;
+            return Err(CandidateError::BudgetIncomplete);
+        }
+        let limit = max_rows
+            .checked_add(1)
+            .ok_or_else(|| CandidateError::Invalid("latest revision budget overflow".into()))?;
+        let rows: Vec<(i64, i64)> = {
+            let mut statement = connection.prepare(
+                "SELECT revision, history_sequence FROM d14_event_revisions
+                 WHERE source_key = ?1 AND event_id = ?2
+                 ORDER BY revision DESC LIMIT ?3",
+            )?;
+            let mapped = statement.query_map(
+                params![
+                    source_key,
+                    event_id,
+                    i64::try_from(limit)
+                        .map_err(|_| CandidateError::Invalid("latest limit overflow".into()))?
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        let watermark = self.snapshot.history_watermark as u64;
+        for (index, (revision, sequence)) in rows.iter().enumerate() {
+            if !charge(&mut self.work, self.budgets.max_locator_work_units) {
+                self.budget_incomplete = true;
+                return Err(CandidateError::BudgetIncomplete);
+            }
+            self.work.latest_revision_rows += 1;
+            if *sequence <= 0 || *revision <= 0 || *revision > i64::from(u32::MAX) {
+                return Err(CandidateError::Corrupt(
+                    "revision index row is invalid".into(),
+                ));
+            }
+            if index >= max_rows {
+                self.budget_incomplete = true;
+                return Err(CandidateError::BudgetIncomplete);
+            }
+            if *sequence as u64 <= watermark {
+                let revision = *revision as u32;
+                self.latest_cache.insert(cache_key, revision);
+                return Ok(revision);
+            }
+        }
+        if rows.len() > max_rows {
+            self.budget_incomplete = true;
+            return Err(CandidateError::BudgetIncomplete);
+        }
+        self.latest_cache.insert(cache_key, 0);
+        Ok(0)
+    }
+
     fn run<F>(
         &mut self,
         connection: &Connection,
@@ -2654,16 +2789,22 @@ impl<'a> CandidateQueryEngine<'a> {
                 revision: item.revision,
                 snapshot_id: self.snapshot.snapshot_id,
             };
-            if !worker_matches || !turn_matches {
-                self.last_processed = Some(position);
-                continue;
-            }
             if self.query.latest_revision_only {
-                let event_key = (item.source_key, item.event_id.clone());
-                if !self.seen_latest.insert(event_key) {
+                let latest =
+                    self.latest_visible_revision(connection, item.source_key, &item.event_id)?;
+                if item.revision > 0 && latest < item.revision {
+                    return Err(CandidateError::Corrupt(
+                        "visible candidate revision is missing from revision index".into(),
+                    ));
+                }
+                if item.revision != latest {
                     self.last_processed = Some(position);
                     continue;
                 }
+            }
+            if !worker_matches || !turn_matches {
+                self.last_processed = Some(position);
+                continue;
             }
             let observation = item_observation(&item)?;
             self.last_processed = Some(position);
@@ -2701,6 +2842,7 @@ where
         || query.budgets.max_decoded_records == 0
         || query.budgets.max_decoded_bytes == 0
         || query.budgets.max_block_reads == 0
+        || query.budgets.max_latest_revision_rows == 0
     {
         return Err(D11Error::Invalid("candidate read budget is zero"));
     }
@@ -2791,7 +2933,7 @@ where
         observations: Vec::new(),
         last_processed: None,
         budget_incomplete: false,
-        seen_latest: BTreeSet::new(),
+        latest_cache: BTreeMap::new(),
         has_hot,
     };
     let mut streams = Vec::new();

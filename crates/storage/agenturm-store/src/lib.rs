@@ -23,11 +23,6 @@ extern crate self as agenturm_store;
 mod history_compactor;
 
 #[cfg(test)]
-#[path = "tiered_history.rs"]
-#[allow(clippy::duplicate_mod)]
-mod tiered_history;
-
-#[cfg(test)]
 #[path = "v2_d08_disk.rs"]
 mod v2_d08_disk;
 
