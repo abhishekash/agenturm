@@ -39,8 +39,14 @@ ALL_SCENARIOS = (
     "sleep-resume",
     "watch-modes",
 )
+MILLION_EVENT_SCENARIO = "million-event"
+REQUIRED_SCENARIOS = ALL_SCENARIOS + (MILLION_EVENT_SCENARIO,)
 REQUIRED_SEED = 35035
 REQUIRED_OBSERVATIONS = 20000
+MILLION_EVENT_OBSERVATIONS = 1_000_000
+MILLION_EVENT_MIN_SESSIONS = 201
+MILLION_EVENT_METRIC = "million_event_roster_refresh_ms"
+IDLE_CPU_MAX_PERCENT = 1.0
 MIN_WARM_LAUNCHES = 12
 MIN_POST_WARMUP_INTERACTIONS = 200
 MIN_IDLE_DURATION_S = 60.0
@@ -58,6 +64,7 @@ HARD_BUDGETS_MS = {
     "prompt_reveal_ms": (150.0, "cockpit-performance-plan.md local prompt text target"),
     "prompt_page_ms": (150.0, "cockpit-performance-plan.md local prompt text target"),
     "prompt_back_ms": (16.0, "cockpit-performance-plan.md back target"),
+    MILLION_EVENT_METRIC: (1000.0, "cockpit-performance-plan.md million-event refresh target"),
 }
 MEASUREMENT_TOLERANCES = {
     "first_roster_cold_ms": (0.25, 50.0),
@@ -107,7 +114,13 @@ REQUIRED_LIFECYCLES = (
 REQUIRED_MEASUREMENTS = (
     ("large-history", "ui", "cold", "first_roster_cold_ms"),
     ("large-history", "ui", "warm", "first_roster_warm_ms"),
+    ("prompt-rename", "ui", "warm", "roster_selection_ms"),
+    ("prompt-rename", "ui", "warm", "prompt_reader_ms"),
+    ("prompt-rename", "ui", "warm", "prompt_reveal_ms"),
+    ("prompt-rename", "ui", "warm", "prompt_page_ms"),
+    ("prompt-rename", "ui", "warm", "prompt_back_ms"),
     ("prompt-rename", "ui", "warm", "rename_refresh_ms"),
+    (MILLION_EVENT_SCENARIO, "ui", "warm", MILLION_EVENT_METRIC),
     ("idle", "ui", "idle", "idle_post_wake_selection_ms"),
     ("missing-source", "ui", "warm", "prompt_missing_source_ms"),
     ("high-rate", "collector", "event", "drain_ms"),
@@ -463,6 +476,44 @@ def _validate_fixture_fields(manifest, check, path):
         _failure(check, f"{path}.history_db_bytes must be positive")
 
 
+def _million_event_manifest(report, check, path):
+    metadata = _get_dict(report, "metadata", check, f"{path}.metadata")
+    if metadata is None:
+        return None
+    return _get_dict(metadata, "million_event", check, f"{path}.metadata.million_event")
+
+
+def _validate_million_event_fields(manifest, check, path):
+    if manifest is None:
+        return
+    if manifest.get("seed") != REQUIRED_SEED:
+        _failure(check, f"{path}.seed must be {REQUIRED_SEED}")
+    for key in ("observations_requested", "observations_retained"):
+        value = manifest.get(key)
+        if not _is_positive_int(value):
+            if key not in manifest or value is None:
+                _missing(check, f"{path}.{key}")
+            else:
+                _failure(check, f"{path}.{key} must be a positive integer")
+        elif value != MILLION_EVENT_OBSERVATIONS:
+            _failure(check, f"{path}.{key} must be {MILLION_EVENT_OBSERVATIONS}")
+    sessions = manifest.get("sessions_retained")
+    if not _is_positive_int(sessions):
+        if "sessions_retained" not in manifest or sessions is None:
+            _missing(check, f"{path}.sessions_retained")
+        else:
+            _failure(check, f"{path}.sessions_retained must be a positive integer")
+    elif sessions < MILLION_EVENT_MIN_SESSIONS:
+        _failure(check, f"{path}.sessions_retained must be at least {MILLION_EVENT_MIN_SESSIONS}")
+    if not _is_sha256(manifest.get("fixture_digest")):
+        if "fixture_digest" not in manifest or manifest.get("fixture_digest") is None:
+            _missing(check, f"{path}.fixture_digest")
+        else:
+            _failure(check, f"{path}.fixture_digest must be a SHA-256 digest")
+    if manifest.get("seed_exit_code") != 0:
+        _failure(check, f"{path}.seed_exit_code must be 0")
+
+
 def _validate_platform(evidence, check):
     for platform_name, pair in _arm_pairs(evidence, check):
         snapshots = {}
@@ -478,6 +529,18 @@ def _validate_platform(evidence, check):
             _validate_platform_environment(platform_name, env, check, path)
             fixture = _fixture_manifest(report, check, arm_path)
             _validate_fixture_fields(fixture, check, f"{path}.fixture")
+            metadata = _get_dict(report, "metadata", check, f"{arm_path}.report.metadata")
+            parameters = (
+                _get_dict(metadata, "parameters", check, f"{arm_path}.report.metadata.parameters")
+                if metadata is not None
+                else None
+            )
+            million_event = (
+                _get_dict(metadata, "million_event", check, f"{arm_path}.report.metadata.million_event")
+                if metadata is not None
+                else None
+            )
+            _validate_million_event_fields(million_event, check, f"{arm_path}.report.metadata.million_event")
             build = _get_dict(env, "build", check, f"{path}.build")
             os_info = env.get("os") if isinstance(env.get("os"), dict) else {}
             power = env.get("power") if isinstance(env.get("power"), dict) else {}
@@ -492,11 +555,13 @@ def _validate_platform(evidence, check):
                 if isinstance(build, dict)
                 else {},
                 "fixture": dict(fixture) if isinstance(fixture, dict) else {},
+                "parameters": dict(parameters) if isinstance(parameters, dict) else {},
+                "million_event": dict(million_event) if isinstance(million_event, dict) else {},
             }
         if len(snapshots) == 2:
             baseline = snapshots["baseline"]
             candidate = snapshots["candidate"]
-            for field in ("os", "environment", "power", "build", "fixture"):
+            for field in ("os", "environment", "power", "build", "fixture", "parameters", "million_event"):
                 if baseline[field] != candidate[field]:
                     _failure(
                         check,
@@ -653,6 +718,11 @@ def _validate_resource_summary(item, check, path, *, idle=False):
     ):
         if key in item and not _is_nonnegative_number(item.get(key)):
             _failure(check, f"{path}.{key} is missing resource evidence")
+    if idle:
+        for key in ("cpu_percent", "cpu_percent_first_half", "cpu_percent_second_half"):
+            value = item.get(key)
+            if _is_number(value) and value > IDLE_CPU_MAX_PERCENT:
+                _failure(check, f"{path}.{key} must be <= {IDLE_CPU_MAX_PERCENT:g}% idle CPU per process")
     for key in ("wakeups_source", "disk_source"):
         if not _is_text(item.get(key)):
             _failure(check, f"{path}.{key} must identify the counter source")
@@ -718,8 +788,11 @@ def _validate_parameters(report, check, path):
     scenarios = parameters.get("scenario_list")
     if not isinstance(scenarios, list):
         _missing(check, f"{path}.metadata.parameters.scenario_list")
-    elif set(scenarios) != set(ALL_SCENARIOS):
-        _failure(check, f"{path}.metadata.parameters.scenario_list must include all benchmark scenarios")
+    elif set(scenarios) != set(REQUIRED_SCENARIOS):
+        _failure(
+            check,
+            f"{path}.metadata.parameters.scenario_list must include all benchmark and million-event scenarios",
+        )
     return parameters
 
 
@@ -733,14 +806,20 @@ def _validate_samples(report, check, path):
     parameters = _validate_parameters(report, check, path)
     manifest = _fixture_manifest(report, check, path)
     _validate_fixture_fields(manifest, check, f"{path}.metadata.environment.fixture")
+    million_event = _million_event_manifest(report, check, path)
+    _validate_million_event_fields(million_event, check, f"{path}.metadata.million_event")
     measurements = _measurement_map(report, check, path)
     resources = _resource_map(report, check, path)
     _drain_map(report, check, path)
     if measurements is not None:
         _require_indexed(measurements, REQUIRED_MEASUREMENTS, check, path, "measurement")
         runs = parameters.get("runs") if isinstance(parameters, dict) else None
-        for metric in ("first_roster_warm_ms", "rename_refresh_ms"):
-            item = measurements.get(("large-history" if metric == "first_roster_warm_ms" else "prompt-rename", "ui", "warm", metric))
+        for scenario, metric in (
+            ("large-history", "first_roster_warm_ms"),
+            ("prompt-rename", "rename_refresh_ms"),
+            (MILLION_EVENT_SCENARIO, MILLION_EVENT_METRIC),
+        ):
+            item = measurements.get((scenario, "ui", "warm", metric))
             if item is not None:
                 samples = item.get("samples")
                 if not _is_int(samples) or samples < MIN_WARM_LAUNCHES:
@@ -755,6 +834,7 @@ def _validate_samples(report, check, path):
         for metric in INTERACTION_METRICS:
             item = measurements.get(("prompt-rename", "ui", "warm", metric))
             if item is None:
+                _failure(check, f"{path} missing required interaction measurement {metric}")
                 continue
             samples = item.get("samples")
             if not _is_int(samples) or samples < MIN_POST_WARMUP_INTERACTIONS:
@@ -840,6 +920,11 @@ def _validate_metrics(evidence, check):
                     f"{arm_path}.resource[{key}]",
                     idle=key[0] == "idle",
                 )
+            _require_indexed(measurements, REQUIRED_MEASUREMENTS, check, arm_path, "measurement")
+            # Missing required measurements must fail metrics as well as samples.
+            for key in REQUIRED_MEASUREMENTS:
+                if key not in measurements:
+                    _failure(check, f"{arm_path}: missing required measurement {key}")
             _require_indexed(resources, REQUIRED_RESOURCES, check, arm_path, "resource")
             # Missing required resource entries must fail metrics as well as samples.
             for key in REQUIRED_RESOURCES:
@@ -1128,6 +1213,13 @@ def _validate_checkpoint_consistency(recovery, check, path):
     )
     expected_accepted = {cid for cid, disposition in dispositions.items() if disposition == "accepted"}
     expected_rejected = {cid for cid, disposition in dispositions.items() if disposition == "rejected"}
+    if not checkpoints:
+        _failure(check, f"{path}.checkpoints must record accepted and rejected checkpoints")
+    else:
+        if not expected_accepted:
+            _failure(check, f"{path}.checkpoints must include at least one accepted checkpoint")
+        if not expected_rejected:
+            _failure(check, f"{path}.checkpoints must include at least one rejected checkpoint")
     if accepted is not None and accepted != expected_accepted:
         _failure(check, f"{path}.accepted_checkpoint_ids must match accepted checkpoints")
     if rejected is not None and rejected != expected_rejected:

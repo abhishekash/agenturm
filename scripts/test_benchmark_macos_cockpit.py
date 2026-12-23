@@ -25,10 +25,12 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(one["samples"], 1)
         self.assertEqual(one["median"], 12.5)
         self.assertIsNone(one["p95"])
+        self.assertIsNone(one["p99"])
         many = bench.summarize(list(range(1, 21)))
         self.assertEqual(many["samples"], 20)
         self.assertEqual(many["median"], 10.5)
         self.assertEqual(many["p95"], 19)
+        self.assertEqual(many["p99"], 20)
         self.assertEqual(many["max"], 20)
 
     def test_resource_summary_distinguishes_counters_and_leak_check(self):

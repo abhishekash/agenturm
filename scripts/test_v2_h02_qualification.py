@@ -193,6 +193,7 @@ def report(platform_name, role, source_tag):
         "back": [1.0 + (index % 4) * 0.1 for index in range(200)],
         "warm": [100.0 + index * 0.1 for index in range(12)],
         "rename": [20.0 + index * 0.1 for index in range(12)],
+        "million_event": [450.0 + index * 5.0 for index in range(12)],
     }
     measurements = [
         measurement("large-history", "ui", "cold", "first_roster_cold_ms", [40.0]),
@@ -203,6 +204,13 @@ def report(platform_name, role, source_tag):
         measurement("prompt-rename", "ui", "warm", "prompt_page_ms", values["page"]),
         measurement("prompt-rename", "ui", "warm", "prompt_back_ms", values["back"]),
         measurement("prompt-rename", "ui", "warm", "rename_refresh_ms", values["rename"]),
+        measurement(
+            qual.MILLION_EVENT_SCENARIO,
+            "ui",
+            "warm",
+            qual.MILLION_EVENT_METRIC,
+            values["million_event"],
+        ),
         measurement("idle", "ui", "idle", "idle_post_wake_selection_ms", [2.0]),
         measurement("missing-source", "ui", "warm", "prompt_missing_source_ms", [15.0]),
         measurement("high-rate", "collector", "event", "drain_ms", [30.0]),
@@ -270,7 +278,7 @@ def report(platform_name, role, source_tag):
             "generated_at": "2026-12-23T00:00:00Z",
             "environment": env,
             "parameters": {
-                "scenario_list": list(qual.ALL_SCENARIOS),
+                "scenario_list": list(qual.REQUIRED_SCENARIOS),
                 "seed": qual.REQUIRED_SEED,
                 "observations": qual.REQUIRED_OBSERVATIONS,
                 "runs": 12,
@@ -283,6 +291,14 @@ def report(platform_name, role, source_tag):
                 "sample_interval_s": 0.25,
                 "width": 120,
                 "height": 32,
+            },
+            "million_event": {
+                "seed": qual.REQUIRED_SEED,
+                "observations_requested": qual.MILLION_EVENT_OBSERVATIONS,
+                "observations_retained": qual.MILLION_EVENT_OBSERVATIONS,
+                "sessions_retained": 1001,
+                "fixture_digest": "1" * 64,
+                "seed_exit_code": 0,
             },
             "limitations": [
                 "sleep-resume uses SIGSTOP/SIGCONT process suspension as a proxy, not OS sleep.",
@@ -498,6 +514,24 @@ class QualificationTests(unittest.TestCase):
         self.assertTrue(any("Apple Silicon" in message for message in failures))
 
         evidence = valid_evidence()
+        params = arm_of(evidence, "macos-arm64", "candidate")["report"]["metadata"]["parameters"]
+        params["duration_s"] = 61.0
+        params["burst_rate"] = 250.0
+        result = qual.evaluate_evidence(evidence)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["checks"]["v2_h02_platform"]["status"], "FAIL")
+        failures = result["checks"]["v2_h02_platform"]["failures"]
+        self.assertTrue(any("parameters evidence must match" in message for message in failures))
+
+        evidence = valid_evidence()
+        manifest = arm_of(evidence, "linux-x86_64", "candidate")["report"]["metadata"]["million_event"]
+        manifest["fixture_digest"] = "9" * 64
+        result = qual.evaluate_evidence(evidence)
+        self.assertEqual(result["checks"]["v2_h02_platform"]["status"], "FAIL")
+        failures = result["checks"]["v2_h02_platform"]["failures"]
+        self.assertTrue(any("million_event evidence must match" in message for message in failures))
+
+        evidence = valid_evidence()
         del evidence["platforms"]["macos-arm64"]
         result = qual.evaluate_evidence(evidence)
         self.assertEqual(result["status"], "BLOCKED")
@@ -516,6 +550,49 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(result["status"], "FAIL")
         self.assertEqual(result["checks"]["v2_h02_samples"]["status"], "FAIL")
         self.assertTrue(any("200 post-warmup interactions" in message for message in result["checks"]["v2_h02_samples"]["failures"]))
+
+        evidence = valid_evidence()
+        report_obj = arm_of(evidence, "macos-arm64", "candidate")["report"]
+        report_obj["measurements"] = [
+            item for item in report_obj["measurements"] if item["metric"] != "prompt_page_ms"
+        ]
+        result = qual.evaluate_evidence(evidence)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["checks"]["v2_h02_samples"]["status"], "FAIL")
+        self.assertTrue(
+            any(
+                "missing required interaction measurement prompt_page_ms" in message
+                for message in result["checks"]["v2_h02_samples"]["failures"]
+            )
+        )
+        metrics_failures = result["checks"]["v2_h02_metrics"]["failures"]
+        self.assertTrue(any("missing required measurement" in message and "prompt_page_ms" in message for message in metrics_failures))
+
+        evidence = valid_evidence()
+        report_obj = arm_of(evidence, "linux-x86_64", "candidate")["report"]
+        report_obj["measurements"] = [
+            item for item in report_obj["measurements"] if item["metric"] != qual.MILLION_EVENT_METRIC
+        ]
+        result = qual.evaluate_evidence(evidence)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["checks"]["v2_h02_metrics"]["status"], "FAIL")
+        metrics_failures = result["checks"]["v2_h02_metrics"]["failures"]
+        self.assertTrue(any("missing required measurement" in message and qual.MILLION_EVENT_METRIC in message for message in metrics_failures))
+        self.assertTrue(any(qual.MILLION_EVENT_METRIC in message for message in result["checks"]["v2_h02_samples"]["missing"]))
+
+        evidence = valid_evidence()
+        report_obj = arm_of(evidence, "macos-arm64", "candidate")["report"]
+        report_obj["metadata"]["million_event"]["observations_retained"] = 20000
+        result = qual.evaluate_evidence(evidence)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["checks"]["v2_h02_samples"]["status"], "FAIL")
+        self.assertTrue(
+            any(
+                "observations_retained must be 1000000" in message
+                for message in result["checks"]["v2_h02_samples"]["failures"]
+            )
+        )
+        self.assertEqual(result["checks"]["v2_h02_platform"]["status"], "FAIL")
 
         evidence = valid_evidence()
         report_obj = arm_of(evidence, "macos-arm64", "baseline")["report"]
@@ -577,6 +654,19 @@ class QualificationTests(unittest.TestCase):
         self.assertTrue(any("p99" in message for message in result["checks"]["v2_h02_metrics"]["missing"]))
 
         evidence = valid_evidence()
+        report_obj = arm_of(evidence, "macos-arm64", "candidate")["report"]
+        for item in report_obj["measurements"]:
+            if item["metric"] == qual.MILLION_EVENT_METRIC:
+                item["values"] = [400.0] * 11 + [1001.0]
+                item.update(summarize_measurement(item["values"]))
+                self.assertLess(item["median"], 1000.0)
+                self.assertGreater(item["p95"], 1000.0)
+                break
+        result = qual.evaluate_evidence(evidence)
+        self.assertEqual(result["checks"]["v2_h02_metrics"]["status"], "FAIL")
+        self.assertTrue(any("exceeds budget 1000.0" in message for message in result["checks"]["v2_h02_metrics"]["failures"]))
+
+        evidence = valid_evidence()
         for platform_name in qual.REQUIRED_PLATFORMS:
             report_obj = arm_of(evidence, platform_name, "candidate")["report"]
             for entry in report_obj["resources"]:
@@ -585,6 +675,41 @@ class QualificationTests(unittest.TestCase):
         result = qual.evaluate_evidence(evidence)
         self.assertEqual(result["checks"]["v2_h02_metrics"]["status"], "FAIL")
         self.assertTrue(any("cpu_percent" in message for message in result["checks"]["v2_h02_metrics"]["failures"]))
+
+    def test_v2_h02_metrics_enforces_absolute_idle_cpu_budget(self):
+        evidence = valid_evidence()
+        for platform_name in qual.REQUIRED_PLATFORMS:
+            for role in qual.ROLES:
+                report_obj = arm_of(evidence, platform_name, role)["report"]
+                for entry in report_obj["resources"]:
+                    if entry["scenario"] == "idle":
+                        entry["cpu_percent"] = qual.IDLE_CPU_MAX_PERCENT
+                        entry["cpu_percent_first_half"] = qual.IDLE_CPU_MAX_PERCENT
+                        entry["cpu_percent_second_half"] = qual.IDLE_CPU_MAX_PERCENT
+        result = qual.evaluate_evidence(evidence)
+        self.assertEqual(result["status"], "PASS", result)
+
+        for process_role in ("ui", "collector"):
+            evidence = valid_evidence()
+            report_obj = arm_of(evidence, "linux-x86_64", "candidate")["report"]
+            matches = [
+                entry
+                for entry in report_obj["resources"]
+                if entry["scenario"] == "idle" and entry["role"] == process_role
+            ]
+            self.assertTrue(matches)
+            for entry in matches:
+                entry["cpu_percent"] = qual.IDLE_CPU_MAX_PERCENT + 0.01
+                entry["cpu_percent_first_half"] = qual.IDLE_CPU_MAX_PERCENT + 0.01
+                entry["cpu_percent_second_half"] = qual.IDLE_CPU_MAX_PERCENT + 0.01
+            result = qual.evaluate_evidence(evidence)
+            self.assertEqual(result["checks"]["v2_h02_metrics"]["status"], "FAIL")
+            self.assertTrue(
+                any(
+                    "idle CPU" in message
+                    for message in result["checks"]["v2_h02_metrics"]["failures"]
+                )
+            )
 
     def test_v2_h02_storage_rejects_non_equivalent_accounting_and_missing_days(self):
         evidence = valid_evidence()
@@ -666,6 +791,36 @@ class QualificationTests(unittest.TestCase):
         failures = result["checks"]["v2_h02_recovery"]["failures"]
         self.assertTrue(any("rejected checkpoint" in message for message in failures))
         self.assertTrue(any("rejected checkpoint was applied" in message for message in failures))
+
+        evidence = valid_evidence()
+        recovery_obj = arm_of(evidence, "macos-arm64", "candidate")["recovery"]
+        recovery_obj["checkpoints"] = []
+        recovery_obj["accepted_checkpoint_ids"] = []
+        recovery_obj["rejected_checkpoint_ids"] = []
+        recovery_obj["applied_checkpoint_ids"] = []
+        result = qual.evaluate_evidence(evidence)
+        self.assertEqual(result["checks"]["v2_h02_recovery"]["status"], "FAIL")
+        self.assertTrue(
+            any(
+                "must record accepted and rejected checkpoints" in message
+                for message in result["checks"]["v2_h02_recovery"]["failures"]
+            )
+        )
+
+        evidence = valid_evidence()
+        recovery_obj = arm_of(evidence, "linux-x86_64", "candidate")["recovery"]
+        recovery_obj["checkpoints"] = [recovery_obj["checkpoints"][0]]
+        recovery_obj["accepted_checkpoint_ids"] = ["ckpt-1"]
+        recovery_obj["rejected_checkpoint_ids"] = []
+        recovery_obj["applied_checkpoint_ids"] = ["ckpt-1"]
+        result = qual.evaluate_evidence(evidence)
+        self.assertEqual(result["checks"]["v2_h02_recovery"]["status"], "FAIL")
+        self.assertTrue(
+            any(
+                "must include at least one rejected checkpoint" in message
+                for message in result["checks"]["v2_h02_recovery"]["failures"]
+            )
+        )
 
         evidence = valid_evidence()
         report_obj = arm_of(evidence, "macos-arm64", "baseline")["report"]
