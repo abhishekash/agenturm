@@ -19,6 +19,7 @@ pub(crate) const MAX_SESSION_ID_BYTES: usize = 512;
 pub(crate) const MAX_ACCESS_DOMAIN_BYTES: usize = 128;
 pub(crate) const MAX_ARCHIVE_INPUT_RECORDS: usize = 4096;
 pub(crate) const MAX_LOOKUP_BLOCKS: usize = 8;
+const INTEGRITY_BLOCK_PAGE_SIZE: i64 = 64;
 
 /// Schema fragment for block storage in the same private SQLite database.
 ///
@@ -683,6 +684,89 @@ pub(crate) fn read_evidence_blocks_in(
     }
     blocks.reverse();
     Ok(blocks)
+}
+
+/// Scans every stored block in bounded pages, decoding one frame at a time
+/// and verifying its row metadata and header digest. Keyset pagination keeps
+/// statement work and memory bounded by the page and codec frame limits.
+pub(crate) fn validate_all_blocks_in(
+    transaction: &Transaction<'_>,
+) -> Result<(), EvidenceBlockError> {
+    let mut after_block_id: Option<i64> = None;
+    loop {
+        let headers = {
+            let mut statement = transaction.prepare(
+                "SELECT block_id, source_id, session_id, access_domain,
+                        frame_version, codec_id,
+                        CASE WHEN typeof(checksum) = 'blob' AND length(checksum) = 32
+                             THEN checksum END,
+                        CASE WHEN typeof(header_digest) = 'blob' AND length(header_digest) = 32
+                             THEN header_digest END,
+                        record_count,
+                        uncompressed_len, compressed_len,
+                        first_observed_at_unix_ns, last_observed_at_unix_ns,
+                        archived_at_unix_ns, length(frame)
+                 FROM agenturm_evidence_blocks
+                 WHERE (?1 IS NULL OR block_id > ?1)
+                 ORDER BY block_id
+                 LIMIT ?2",
+            )?;
+            statement
+                .query_map(params![after_block_id, INTEGRITY_BLOCK_PAGE_SIZE], |row| {
+                    Ok(StoredHeader {
+                        block_id: row.get(0)?,
+                        owner: EvidenceOwner {
+                            source_id: row.get(1)?,
+                            session_id: row.get(2)?,
+                            access_domain: row.get(3)?,
+                        },
+                        frame_version: row.get(4)?,
+                        codec_id: row.get(5)?,
+                        checksum: row.get(6)?,
+                        header_digest: row.get(7)?,
+                        record_count: row.get(8)?,
+                        uncompressed_len: row.get(9)?,
+                        compressed_len: row.get(10)?,
+                        first_observed_at_unix_ns: row.get(11)?,
+                        last_observed_at_unix_ns: row.get(12)?,
+                        archived_at_unix_ns: row.get(13)?,
+                        frame_len: row.get(14)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if headers.is_empty() {
+            return Ok(());
+        }
+        let page_len = headers.len();
+        for header in headers {
+            header.owner.validate()?;
+            let frame_len = admitted_frame_len(header.frame_len).ok_or(
+                EvidenceBlockError::CorruptStoredBlock("frame BLOB length exceeds codec bounds"),
+            )?;
+            let frame: Vec<u8> = transaction
+                .query_row(
+                    "SELECT frame FROM agenturm_evidence_blocks WHERE block_id = ?1",
+                    [header.block_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(EvidenceBlockError::CorruptStoredBlock(
+                    "selected block disappeared",
+                ))?;
+            if frame.len() != frame_len {
+                return Err(EvidenceBlockError::CorruptStoredBlock(
+                    "frame length changed during integrity scan",
+                ));
+            }
+            let decoded = evidence_codec::decode_block(&frame)?;
+            validate_header(&header, &decoded, &frame)?;
+            after_block_id = Some(header.block_id);
+        }
+        if page_len < INTEGRITY_BLOCK_PAGE_SIZE as usize {
+            return Ok(());
+        }
+    }
 }
 
 /// Reads one exact block ID after checking its metadata owner and BLOB length.

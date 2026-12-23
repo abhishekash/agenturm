@@ -3933,6 +3933,145 @@ fn compact_v3_d02_facade_binds_archive_and_read_to_current_grant() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn compact_v3_integrity_rejects_corrupt_d02_evidence_frames() {
+    let root = temp_directory();
+    let database = root.join("compact-v3-evidence-integrity.sqlite");
+    let mut compact = CompactStore::create_fresh_v3(&database).expect("create fresh compact v3");
+    let scope = crate::ContentGrantScope::new(
+        ExtensionId::parse("fixture.d02-integrity").expect("valid synthetic source"),
+        crate::ContentKind::CodexUserText,
+        [0x4c; 32],
+    );
+    let grant = compact
+        .grant_evidence_content(&scope)
+        .expect("grant exact D02 source content");
+    let access_domain: String = grant
+        .binding_fingerprint()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let owner = EvidenceOwner::new(
+        "fixture.d02-integrity",
+        Some("session-integrity".to_owned()),
+        access_domain,
+    )
+    .expect("valid exact D02 owner");
+    let batch = ObservationBatch::new_deterministic(
+        "fixture.d02-integrity",
+        None,
+        "cursor-integrity",
+        vec![StoredObservation {
+            event_id: "event-d02-integrity".to_owned(),
+            revision: 0,
+            identity: ObservationIdentity {
+                scope: StoredScope::Session,
+                session_id: Some("session-integrity".to_owned()),
+                worker_id: None,
+                turn_id: None,
+                operation_id: None,
+            },
+            observed_at_unix_ns: 42,
+            kind: ObservationKind::Activity {
+                category: "synthetic".to_owned(),
+            },
+        }],
+    )
+    .expect("construct synthetic admitted owner history");
+    compact
+        .admit_batch(&batch)
+        .expect("admit exact source/session owner");
+    // Store more blocks than one 64-block integrity scan page so the test
+    // proves keyset pagination reaches every stored frame.
+    for index in 0..65 {
+        let report = compact
+            .archive_evidence_records(
+                &scope,
+                &grant,
+                &[EvidenceRecord::new(
+                    owner.clone(),
+                    42,
+                    format!("synthetic integrity evidence {index}").into_bytes(),
+                )],
+                99,
+            )
+            .expect("archive evidence under current grant");
+        assert_eq!(report.stored_blocks, 1);
+    }
+    compact
+        .check_integrity()
+        .expect("untampered v3 evidence blocks pass integrity");
+
+    let (block_id, original_frame, original_header_digest): (i64, Vec<u8>, Vec<u8>) = compact
+        .connection
+        .query_row(
+            "SELECT block_id, frame, header_digest FROM agenturm_evidence_blocks
+             ORDER BY block_id DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read stored evidence frame metadata");
+    assert_eq!(
+        block_id, 65,
+        "corrupted block lies beyond the first scan page"
+    );
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_evidence_blocks SET frame = ?1 WHERE block_id = ?2",
+            rusqlite::params![vec![0u8; original_frame.len()], block_id],
+        )
+        .expect("corrupt stored evidence frame bytes");
+    let error = compact
+        .check_integrity()
+        .expect_err("corrupt D02 evidence frame fails v3 integrity");
+    assert!(
+        matches!(error, StoreError::CompactStore(_))
+            && error.to_string().contains("invalid evidence block"),
+        "unexpected integrity error: {error}"
+    );
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_evidence_blocks SET frame = ?1 WHERE block_id = ?2",
+            rusqlite::params![original_frame, block_id],
+        )
+        .expect("restore original evidence frame");
+    compact
+        .check_integrity()
+        .expect("restored evidence frame passes integrity");
+
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_evidence_blocks SET header_digest = zeroblob(32)
+             WHERE block_id = ?1",
+            [block_id],
+        )
+        .expect("corrupt stored evidence header digest");
+    let error = compact
+        .check_integrity()
+        .expect_err("mismatched D02 header digest fails v3 integrity");
+    assert!(
+        matches!(error, StoreError::CompactStore(_))
+            && error.to_string().contains("metadata digest"),
+        "unexpected integrity error: {error}"
+    );
+    compact
+        .connection
+        .execute(
+            "UPDATE agenturm_evidence_blocks SET header_digest = ?1 WHERE block_id = ?2",
+            rusqlite::params![original_header_digest, block_id],
+        )
+        .expect("restore original evidence header digest");
+    compact
+        .check_integrity()
+        .expect("restored evidence header passes integrity");
+    drop(compact);
+    fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn compact_v3_work_summary_query_requires_authorized_exact_snapshot() {
     let root = temp_directory();
     let database = root.join("compact-v3-work-summary.sqlite");
