@@ -345,3 +345,270 @@ fn ordinary_open_keeps_unknown_and_malformed_schema36_fail_closed() {
         Err(StoreError::CompactStore(_))
     ));
 }
+
+fn host_observation(event_id: &str, observed_at_unix_ns: u64) -> StoredObservation {
+    StoredObservation {
+        event_id: event_id.to_owned(),
+        revision: 0,
+        identity: ObservationIdentity {
+            scope: StoredScope::Source,
+            session_id: None,
+            worker_id: None,
+            turn_id: None,
+            operation_id: None,
+        },
+        observed_at_unix_ns,
+        kind: ObservationKind::HostSample(agenturm_kernel::HostSample {
+            hostname: Some("h01-host".to_owned()),
+            platform: None,
+            boot_id: "12345678-1234-1234-1234-123456789abc".to_owned(),
+            clock_ticks_per_second: Some(100),
+            cpu: None,
+            load_1m_milli: Some(0),
+            load_5m_milli: None,
+            load_15m_milli: None,
+            memory_total_bytes: Some(1024),
+            memory_available_bytes: None,
+            processes: vec![agenturm_kernel::HostProcess {
+                pid: 42,
+                parent_pid: Some(1),
+                start_ticks: 10,
+                runtime: agenturm_kernel::HostRuntime::Codex,
+                state: None,
+                resident_bytes: Some(4096),
+                user_ticks: None,
+                system_ticks: None,
+                working_directory_name: Some("h01-project".to_owned()),
+            }],
+            processes_partial: false,
+        }),
+    }
+}
+
+#[test]
+fn schema36_compact_host_history_dispatches_ordinary_open() {
+    const HOST_SOURCE: &str = "host.h01-dispatch";
+    let scratch = Scratch::new("compact-host-history");
+    let database = scratch.root.join("compact-host.sqlite");
+    let mut compact = CompactStore::create_fresh_v4(&database).expect("create compact fixture");
+    let batch = ObservationBatch::new_deterministic(
+        HOST_SOURCE,
+        None,
+        "host-cursor-1",
+        vec![
+            host_observation("host-1", 10),
+            host_observation("host-2", 20),
+        ],
+    )
+    .expect("build host batch");
+    assert!(matches!(
+        compact.admit_batch(&batch).expect("admit host batch"),
+        AdmissionOutcome::Committed { .. }
+    ));
+    drop(compact);
+
+    let store = Store::open(&database).expect("ordinary open dispatches compact host history");
+    assert!(
+        store
+            .query_observations(&ObservationQuery::latest(10))
+            .expect("ordinary query excludes host samples")
+            .observations
+            .is_empty()
+    );
+    let page = store
+        .query_host_history(&ObservationQuery::latest(10), None)
+        .expect("ordinary-open compact host history dispatch");
+    assert_page_invariants(&page, &["host-1", "host-2"]);
+    let agenturm_kernel::ObservationKind::HostSample(sample) = &page.observations[1].kind else {
+        panic!("expected host sample observation");
+    };
+    assert_eq!(sample.hostname.as_deref(), Some("h01-host"));
+
+    let allowed = BTreeSet::from([ExtensionId::parse(HOST_SOURCE).expect("valid host source")]);
+    let granted = store
+        .query_host_history(&ObservationQuery::latest(10), Some(&allowed))
+        .expect("allowlisted compact host history dispatch");
+    assert_page_invariants(&granted, &["host-1", "host-2"]);
+    assert!(
+        store
+            .query_host_history(&ObservationQuery::latest(10), Some(&BTreeSet::new()))
+            .expect("empty allowlist compact host history dispatch")
+            .observations
+            .is_empty()
+    );
+    drop(store);
+
+    let reader = Store::open_read_only(&database).expect("read-only compact host history open");
+    let read_page = reader
+        .query_host_history(&ObservationQuery::latest(10), None)
+        .expect("read-only compact host history dispatch");
+    assert_page_invariants(&read_page, &["host-1", "host-2"]);
+}
+
+#[test]
+fn schema36_compact_linked_traces_dispatch_through_ordinary_store() {
+    let scratch = Scratch::new("compact-linked-traces");
+    let database = scratch.root.join("compact-linked.sqlite");
+    seed_compact(
+        &database,
+        4,
+        vec![
+            observation("event-1", 10, Some(WORKER)),
+            observation("event-2", 20, None),
+        ],
+    );
+    let store = Store::open(&database).expect("ordinary open dispatches compact linked traces");
+    let query = ObservationQuery {
+        harness_id: Some(SOURCE.to_owned()),
+        session_id: Some(SESSION.to_owned()),
+        ..ObservationQuery::latest(10)
+    };
+    let allowed = BTreeSet::from([
+        ExtensionId::parse(SOURCE).expect("valid native source"),
+        ExtensionId::parse("otlp.h01-dispatch").expect("valid telemetry source"),
+    ]);
+    for page in [
+        store
+            .query_linked_traces(&query)
+            .expect("plain compact linked traces dispatch"),
+        store
+            .query_linked_traces_from_sources(&query, &allowed)
+            .expect("allowlisted compact linked traces dispatch"),
+        store
+            .query_linked_turn_traces(&query, TURN, Some(WORKER))
+            .expect("compact linked turn traces dispatch"),
+        store
+            .query_linked_turn_traces_from_sources(&query, TURN, None, &allowed)
+            .expect("allowlisted compact linked turn traces dispatch"),
+    ] {
+        assert!(
+            page.observations.is_empty(),
+            "fixture has no linked OTLP spans"
+        );
+        assert!(!page.has_more);
+    }
+    let otlp_query = ObservationQuery {
+        harness_id: Some("otlp.h01-dispatch".to_owned()),
+        session_id: Some(SESSION.to_owned()),
+        ..ObservationQuery::latest(10)
+    };
+    assert!(matches!(
+        store.query_linked_traces(&otlp_query),
+        Err(StoreError::Invalid(
+            "linked traces require a harness source and session"
+        ))
+    ));
+    let missing_session = ObservationQuery {
+        harness_id: Some(SOURCE.to_owned()),
+        session_id: None,
+        ..ObservationQuery::latest(10)
+    };
+    assert!(matches!(
+        store.query_linked_traces(&missing_session),
+        Err(StoreError::Invalid(
+            "linked traces require a harness source and session"
+        ))
+    ));
+}
+
+#[test]
+fn schema36_compact_store_write_surfaces_fail_closed_with_typed_error() {
+    use agenturm_store::{TelemetryBinding, TelemetryLogTextBinding};
+
+    let scratch = Scratch::new("compact-write-guards");
+    let database = scratch.root.join("compact-writes.sqlite");
+    seed_compact(&database, 4, vec![observation("event-1", 10, Some(WORKER))]);
+    let mut store = Store::open(&database).expect("ordinary open dispatches compact");
+    let write_batch = ObservationBatch::new_deterministic(
+        SOURCE,
+        Some("h01-cursor-1".to_owned()),
+        "h01-cursor-2",
+        vec![observation("event-write", 20, None)],
+    )
+    .expect("build write-guard batch");
+    let binding = TelemetryBinding {
+        source_id: ExtensionId::parse("otlp.h01-dispatch").expect("valid telemetry source"),
+        native_source_id: None,
+    };
+    let log_binding = TelemetryLogTextBinding::from(&binding);
+
+    assert!(matches!(
+        store.commit_batch(&write_batch),
+        Err(StoreError::CompactStore(_))
+    ));
+    assert!(matches!(
+        store.commit_push_export(&write_batch),
+        Err(StoreError::CompactStore(_))
+    ));
+    assert!(matches!(
+        store.commit_telemetry_batch(&write_batch, &binding, &[]),
+        Err(StoreError::CompactStore(_))
+    ));
+    assert!(matches!(
+        store.commit_telemetry_log_batch(&write_batch, &log_binding, &[]),
+        Err(StoreError::CompactStore(_))
+    ));
+    assert_eq!(
+        store.source_cursor(SOURCE).expect("cursor remains intact"),
+        Some("h01-cursor-1".to_owned())
+    );
+    assert_eq!(
+        store.observations().expect("history remains intact").len(),
+        1
+    );
+}
+
+#[test]
+fn schema36_compact_observations_pages_through_multiple_snapshot_pages() {
+    const BATCH_EVENTS: usize = 2_048;
+    const TOTAL: usize = 16_384 + 1;
+    const ZERO_NS: u64 = 1_000_000;
+
+    let scratch = Scratch::new("compact-multipage");
+    let database = scratch.root.join("compact-multipage.sqlite");
+    let mut compact = CompactStore::create_fresh_v4(&database).expect("create compact fixture");
+    let mut expected_ids = Vec::with_capacity(TOTAL);
+    let mut previous_cursor: Option<String> = None;
+    let mut inserted = 0usize;
+    let mut batch_index = 0usize;
+    while inserted < TOTAL {
+        let count = BATCH_EVENTS.min(TOTAL - inserted);
+        let observations = (0..count)
+            .map(|offset| {
+                let index = inserted + offset;
+                let event_id = format!("event-{index:05}");
+                expected_ids.push(event_id.clone());
+                observation(&event_id, ZERO_NS + index as u64, None)
+            })
+            .collect();
+        let next_cursor = format!("h01-cursor-{batch_index}");
+        let batch = ObservationBatch::new_deterministic(
+            SOURCE,
+            previous_cursor,
+            &next_cursor,
+            observations,
+        )
+        .expect("build paged synthetic batch");
+        assert!(matches!(
+            compact
+                .admit_batch(&batch)
+                .expect("admit paged synthetic batch"),
+            AdmissionOutcome::Committed { .. }
+        ));
+        previous_cursor = Some(next_cursor);
+        inserted += count;
+        batch_index += 1;
+    }
+    drop(compact);
+
+    let store =
+        Store::open(&database).expect("ordinary open dispatches compact multi-page history");
+    let rows = store
+        .observations()
+        .expect("multi-page compact observations dispatch");
+    assert_eq!(rows.len(), TOTAL);
+    assert!(rows.iter().all(|(source_id, _)| source_id == SOURCE));
+    let actual_ids: Vec<&str> = rows.iter().map(|(_, row)| row.event_id.as_str()).collect();
+    let expected_ids: Vec<&str> = expected_ids.iter().map(String::as_str).collect();
+    assert_eq!(actual_ids, expected_ids);
+}
