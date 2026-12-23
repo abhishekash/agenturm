@@ -565,8 +565,9 @@ fn v2_h01_sixth_synthetic_sixth_provider_uses_ordinary_registration() {
     );
     drop(reader);
 
-    // Content preview source resolution is still provider-name bound on the
-    // current base (recorded as a separate production blocker ticket).
+    // Configured content resolves through the generic provider contract
+    // without provider-name branches: listing returns the sixth prompt's
+    // metadata row and never echoes its private prompt sentinel.
     let content = run_isolated(
         &home,
         &[
@@ -582,19 +583,19 @@ fn v2_h01_sixth_synthetic_sixth_provider_uses_ordinary_registration() {
             SIXTH_SESSION_ID,
         ],
     );
-    assert_denied(
-        content,
-        &[
-            "Prompt preview requires a supported pinned source",
-            "supported pinned source",
-        ],
-        &[SIXTH_SENTINEL],
-        "sixth content preview",
-    );
-    eprintln!(
-        "H01 BLOCKER: sixths configured source resolves collection but agenturm-content \
-         resolve_source remains provider-name bound, so prompt preview denies for the \
-         synthetic sixth plugin."
+    let content_stderr = String::from_utf8_lossy(&content.stderr).into_owned();
+    let content_stdout = checked(content);
+    assert!(!content_stdout.contains(SIXTH_SENTINEL), "{content_stdout}");
+    assert!(!content_stderr.contains(SIXTH_SENTINEL), "{content_stderr}");
+    let rows: Value = serde_json::from_str(&content_stdout).expect("sixth content list JSON");
+    let rows = rows.as_array().expect("sixth content list rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["event_id"], "sixth-event-1");
+    assert_eq!(rows[0]["revision"], 0);
+    assert_eq!(rows[0]["turn_id"], "");
+    assert_eq!(
+        rows[0]["observed_at_unix_ns"],
+        json!(1_795_190_000_000_000_000_u64)
     );
 
     // A missing configured source is a hard source failure, never an empty
