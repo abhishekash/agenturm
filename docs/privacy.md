@@ -32,8 +32,8 @@ On Linux and macOS, opening Prompts reads user text from the existing native
 source when requested. It does not create an additional transcript copy or send
 prompt text off the machine. Prompt text may contain private project data or
 secrets; the reader enforces size limits and sanitizes terminal controls, but
-does not guess which text is sensitive. Native prompt reading is available on
-Linux and macOS.
+does not guess which text is sensitive. Native and configured third-party provider prompt readings are available on
+Linux and macOS under the same grant-free, bounded and sanitized rules.
 
 Prompt reading does not depend on content grants, including grants explicitly
 revoked earlier. `agenturm content revoke --db <history.sqlite> --source-id

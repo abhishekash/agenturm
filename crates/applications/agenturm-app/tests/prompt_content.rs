@@ -3913,3 +3913,118 @@ fn scratch_directories_are_unique_across_concurrent_threads() {
         );
     }
 }
+
+#[test]
+fn configured_generic_source_investigates_and_reveals_without_bundled_denial() {
+    use agenturm_kernel::{
+        ExtensionId, Observation, ObservationIdentity, ObservationKind, ObservationStore,
+    };
+    use agenturm_store::Store;
+
+    let scratch = Scratch::new();
+    let source_id = "harness.v2-h01-sixth";
+    let plugin_id = "fixture.v2-h01-sixth";
+    let source_root = scratch.0.join("sixth-source");
+    fs::create_dir(&source_root).unwrap();
+    let prompt = "synthetic sixth private prompt\n";
+    fs::write(
+        source_root.join("source.txt"),
+        format!("{prompt}\u{0007}\u{202e}"),
+    )
+    .unwrap();
+    let adapter = scratch.0.join("sixth_adapter.py");
+    fs::write(&adapter, b"fixture adapter\n").unwrap();
+    let artifact_sha256 = format!("{:x}", Sha256::digest(fs::read(&adapter).unwrap()));
+    let catalog = scratch.0.join("catalog.json");
+    fs::write(
+        &catalog,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "plugins": [{
+                "plugin_id": plugin_id,
+                "adapter": adapter,
+                "sha256": artifact_sha256,
+                "protocol": 1,
+                "features": ["source-adapter/1", "configured-root/1"],
+                "observation_format": "agenturm-observations/1",
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let config = scratch.0.join("config.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({
+            "version": 2,
+            "plugin_host": scratch.0.join("plugin-host"),
+            "plugin_catalog": catalog,
+            "sources": [{
+                "plugin_id": plugin_id,
+                "source_id": source_id,
+                "source_root": source_root,
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let db = scratch.0.join("sixth-history.sqlite");
+    let source = ExtensionId::parse(source_id).unwrap();
+    let mut store = Store::open(&db).unwrap();
+    let mut identity = ObservationIdentity::session("sixth-session-003");
+    identity.turn_id = Some("sixth-turn".into());
+    ObservationStore::commit(
+        &mut store,
+        source_id,
+        None,
+        "sixth-cursor-1",
+        &[Observation {
+            harness_id: source,
+            event_id: "sixth-event-1".into(),
+            revision: 0,
+            identity,
+            observed_at_unix_ns: 1_000_000_000,
+            kind: ObservationKind::Message {
+                role: "user".into(),
+            },
+        }],
+    )
+    .unwrap();
+    drop(store);
+    let (db_arg, config_arg) = (db.to_str().unwrap(), config.to_str().unwrap());
+    let found = records(run(&[
+        "investigate",
+        "instruction",
+        "synthetic sixth private prompt",
+        "--db",
+        db_arg,
+        "--config",
+        config_arg,
+        "--source-id",
+        source_id,
+        "--session-id",
+        "sixth-session-003",
+        "--turn-id",
+        "sixth-turn",
+    ]));
+    assert_eq!(found[0]["type"], "match");
+    assert_eq!(found[0]["excerpt"], prompt);
+    let reference = found[0]["source_reference"].as_str().unwrap();
+    assert!(!found[0].to_string().contains("\u{0007}"));
+    assert!(!found[0].to_string().contains("\u{202e}"));
+    let revealed: Value = serde_json::from_str(&checked(run(&[
+        "investigate",
+        "source",
+        "sixth-event-1",
+        "--reference",
+        reference,
+        "--db",
+        db_arg,
+        "--config",
+        config_arg,
+    ])))
+    .unwrap();
+    assert_eq!(revealed["type"], "source");
+    assert_eq!(revealed["scope"]["turn_id"], "sixth-turn");
+    assert_eq!(revealed["evidence"]["text"], prompt);
+}

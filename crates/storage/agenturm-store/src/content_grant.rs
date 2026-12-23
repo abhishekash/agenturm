@@ -29,6 +29,8 @@ pub enum ContentKind {
     KiroUserText,
     #[serde(rename = "opencode.user_text")]
     OpenCodeUserText,
+    #[serde(rename = "generic.user_text")]
+    GenericUserText,
     #[serde(rename = "codex.mcp_payload")]
     CodexMcpPayload,
     #[serde(rename = "codex.edit_detail")]
@@ -58,6 +60,7 @@ impl ContentKind {
             Self::ClaudeUserText => "claude.user_text",
             Self::KiroUserText => "kiro.user_text",
             Self::OpenCodeUserText => "opencode.user_text",
+            Self::GenericUserText => "generic.user_text",
             Self::CodexMcpPayload => "codex.mcp_payload",
             Self::CodexEditDetail => "codex.edit_detail",
             Self::ClaudeEditDetail => "claude.edit_detail",
@@ -79,7 +82,8 @@ impl ContentKind {
             | Self::CodexUserText
             | Self::ClaudeUserText
             | Self::KiroUserText
-            | Self::OpenCodeUserText => Some("message"),
+            | Self::OpenCodeUserText
+            | Self::GenericUserText => Some("message"),
             Self::CodexMcpPayload | Self::ClaudeMcpPayload => Some("mcp_call"),
             Self::CodexEditDetail | Self::ClaudeEditDetail => Some("file_edit"),
             Self::PiEditDetail | Self::OpenCodeEditDetail => Some("file_change"),
@@ -429,10 +433,10 @@ fn create_schema_with_archive_grants(
             "kind IN ('pi.user_text', 'pi.edit_detail', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text')"
         }
         27..=SCHEMA_VERSION if include_archive_grants => {
-            "kind IN ('pi.user_text', 'pi.edit_detail', 'pi.mcp_payload', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text', 'usage', 'trace_span', 'metric_point', 'trace_span_summary')"
+            "kind IN ('pi.user_text', 'pi.edit_detail', 'pi.mcp_payload', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'generic.user_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text', 'usage', 'trace_span', 'metric_point', 'trace_span_summary')"
         }
         27..=SCHEMA_VERSION => {
-            "kind IN ('pi.user_text', 'pi.edit_detail', 'pi.mcp_payload', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text')"
+            "kind IN ('pi.user_text', 'pi.edit_detail', 'pi.mcp_payload', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'generic.user_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text')"
         }
         _ => return Err(StoreError::UnsupportedSchema(version)),
     };
@@ -545,6 +549,27 @@ pub(super) fn migrate_grant_schema(connection: &Connection, version: i64) -> Res
              FROM agenturm_prior_content_grants;
          DROP TABLE agenturm_prior_content_grants;",
     )?;
+    Ok(())
+}
+
+/// Pre-release schema-35 databases kept the schema version but were created
+/// before `generic.user_text` was admitted by the grant CHECK constraint.
+pub(super) fn legacy_grant_schema_needs_rebuild(connection: &Connection) -> Result<bool> {
+    let sql: Option<String> = connection
+        .query_row(
+            "SELECT sql FROM sqlite_schema
+             WHERE type = 'table' AND name = 'agenturm_content_grants'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(sql.is_some_and(|sql| !sql.contains("generic.user_text")))
+}
+
+pub(super) fn ensure_generic_grant_schema(connection: &Connection) -> Result<()> {
+    if legacy_grant_schema_needs_rebuild(connection)? {
+        migrate_grant_schema(connection, SCHEMA_VERSION)?;
+    }
     Ok(())
 }
 
@@ -884,6 +909,7 @@ impl Store {
                 | ContentKind::ClaudeUserText
                 | ContentKind::KiroUserText
                 | ContentKind::OpenCodeUserText
+                | ContentKind::GenericUserText
         ) {
             return Err(StoreError::StaleContentGrant);
         }
@@ -894,10 +920,12 @@ impl Store {
             return Err(StoreError::UnsupportedSchema(version));
         }
         let opencode = scope.kind == ContentKind::OpenCodeUserText;
+        let generic = scope.kind == ContentKind::GenericUserText;
         let (snapshot_id, watermark) =
             crate::retention::resolve_read_snapshot(&self.connection, None)?;
         let mut statement = self.connection.prepare(
-            "SELECT o.event_id, state.cursor, o.session_id, o.worker_id, o.turn_id,
+            "SELECT o.event_id, state.cursor, o.session_id, o.worker_id,
+                    CASE WHEN ?9 THEN COALESCE(o.turn_id, '') ELSE o.turn_id END,
                     o.observed_at_unix_ns, o.revision, proof.cursor
              FROM agenturm_observations AS o
              JOIN agenturm_source_state AS state ON state.source_id = o.source_id
@@ -907,7 +935,7 @@ impl Store {
              WHERE o.source_id = ?1 AND (?2 IS NULL OR o.event_id = ?2) AND (?3 IS NULL OR o.revision = ?3)
                AND (?4 IS NULL OR o.session_id = ?4 OR (?5 IS NOT NULL AND o.session_id = ?5))
                AND ((?5 IS NULL AND o.worker_id IS NULL) OR o.worker_id = ?5)
-               AND o.scope = 'session' AND o.turn_id IS NOT NULL AND o.operation_id IS NULL
+               AND o.scope = 'session' AND (?9 OR o.turn_id IS NOT NULL) AND o.operation_id IS NULL
                AND json_extract(o.kind_json, '$.kind') = 'message'
                AND json_extract(o.kind_json, '$.role') = 'user'
                AND admission.sequence <= ?8
@@ -939,6 +967,7 @@ impl Store {
                 MAX_PROMPT_REFERENCES,
                 opencode,
                 watermark,
+                generic,
             ],
             |row| {
                 let evidence = UserTextEvidence {
@@ -979,6 +1008,7 @@ mod tests {
                 ContentKind::ClaudeUserText => "claude.user_text",
                 ContentKind::KiroUserText => "kiro.user_text",
                 ContentKind::OpenCodeUserText => "opencode.user_text",
+                ContentKind::GenericUserText => "generic.user_text",
                 ContentKind::CodexMcpPayload => "codex.mcp_payload",
                 ContentKind::CodexEditDetail => "codex.edit_detail",
                 ContentKind::ClaudeEditDetail => "claude.edit_detail",

@@ -1,6 +1,9 @@
 //! Broker-side source resolution and private display delivery.
 
-use agenturm_content::{OperationDetailKind, PromptReference, ResolvedSource};
+use agenturm_content::{
+    ContentProviderContract, ContentProviderDescriptor, ContentProviderRegistry,
+    OperationDetailKind, PromptReference, ResolvedSource,
+};
 use agenturm_kernel::ExtensionId;
 use agenturm_kernel::ReadSnapshot;
 use agenturm_storage_service_contract::native;
@@ -218,6 +221,30 @@ impl PrivateConfig {
         Ok(config.sources)
     }
 
+    fn provider_registry(
+        &self,
+        allowed: &BTreeSet<ExtensionId>,
+    ) -> Result<ContentProviderRegistry, PrivateEvidenceFailure> {
+        let sources = self
+            .read(allowed)
+            .map_err(|_| PrivateEvidenceFailure::Unavailable)?;
+        let mut registry = ContentProviderRegistry::bundled();
+        for source in sources {
+            if registry.provider(&source.plugin_id).is_some() {
+                continue;
+            }
+            let plugin_id = ExtensionId::parse(&source.plugin_id)
+                .map_err(|_| PrivateEvidenceFailure::Unavailable)?;
+            registry
+                .register(ContentProviderDescriptor::new(
+                    plugin_id,
+                    ContentProviderContract::Generic,
+                ))
+                .map_err(|_| PrivateEvidenceFailure::Unavailable)?;
+        }
+        Ok(registry)
+    }
+
     fn resolver<'a>(
         &'a self,
         allowed: &'a BTreeSet<ExtensionId>,
@@ -326,7 +353,9 @@ pub(crate) fn list(
     worker_id: Option<&str>,
 ) -> Result<Vec<PromptReference>, PrivateEvidenceFailure> {
     let config = config.ok_or(PrivateEvidenceFailure::Unavailable)?;
-    agenturm_content::list_for_worker(
+    let registry = config.provider_registry(allowed)?;
+    agenturm_content::list_for_worker_with_registry(
+        &registry,
         store,
         &config.resolver(allowed),
         source_id,
@@ -351,13 +380,15 @@ pub(crate) fn disclose(
         return Err(PrivateEvidenceFailure::Unavailable);
     }
     let config = config.ok_or(PrivateEvidenceFailure::Unavailable)?;
+    let registry = config.provider_registry(allowed)?;
     let resolve = config.resolver(allowed);
     if let PrivateEvidenceKind::UserText {
         snapshot_id,
         history_identity,
     } = &selection.kind
     {
-        return agenturm_content::reveal_selected_prompt(
+        return agenturm_content::reveal_selected_prompt_with_registry(
+            &registry,
             store,
             &resolve,
             &selection.source_id,
@@ -376,7 +407,8 @@ pub(crate) fn disclose(
     let (kind, operation) = selection
         .operation()
         .ok_or(PrivateEvidenceFailure::Unavailable)?;
-    agenturm_content::reveal_operation_fenced(
+    agenturm_content::reveal_operation_fenced_with_registry(
+        &registry,
         store,
         &resolve,
         &selection.source_id,
@@ -396,7 +428,9 @@ pub(crate) fn verify_prompt(
     output: &mut Disclosure<'_>,
 ) -> Result<(), PrivateEvidenceFailure> {
     let config = config.ok_or(PrivateEvidenceFailure::Unavailable)?;
-    let staged = agenturm_content::with_verified_prompt(
+    let registry = config.provider_registry(allowed)?;
+    let staged = agenturm_content::with_verified_prompt_with_registry(
+        &registry,
         store,
         &config.resolver(allowed),
         &selection.source_id,
@@ -436,6 +470,7 @@ pub(crate) fn verify_operation(
     let (kind, operation) = selection
         .operation()
         .ok_or(PrivateEvidenceFailure::Unavailable)?;
+    let registry = config.provider_registry(allowed)?;
     let resolver = config.resolver(allowed);
     let occurrence = (
         &selection.source_id,
@@ -443,7 +478,8 @@ pub(crate) fn verify_operation(
         selection.revision,
     );
     match kind {
-        OperationDetailKind::Edit => agenturm_content::with_verified_edit(
+        OperationDetailKind::Edit => agenturm_content::with_verified_edit_with_registry(
+            &registry,
             store,
             &resolver,
             &selection.source_id,
@@ -455,11 +491,12 @@ pub(crate) fn verify_operation(
                 selection.kind,
                 PrivateEvidenceKind::CodexFailedCommandDetail { .. }
             ) {
-                agenturm_content::with_verified_failed_command
+                agenturm_content::with_verified_failed_command_with_registry
             } else {
-                agenturm_content::with_verified_command
+                agenturm_content::with_verified_command_with_registry
             };
             verify(
+                &registry,
                 store,
                 &resolver,
                 &selection.source_id,
@@ -469,14 +506,16 @@ pub(crate) fn verify_operation(
                 },
             )
         }
-        OperationDetailKind::Mcp => agenturm_content::with_verified_mcp(
+        OperationDetailKind::Mcp => agenturm_content::with_verified_mcp_with_registry(
+            &registry,
             store,
             &resolver,
             &selection.source_id,
             &operation,
             |payload| Ok(output.publish_proof(store, Some(snapshot_id), occurrence, payload)),
         ),
-        OperationDetailKind::PiMcp => agenturm_content::with_verified_pi_mcp(
+        OperationDetailKind::PiMcp => agenturm_content::with_verified_pi_mcp_with_registry(
+            &registry,
             store,
             &resolver,
             &selection.source_id,
@@ -1175,5 +1214,221 @@ mod tests {
             Err(PrivateEvidenceFailure::Unavailable)
         );
         assert!(output.is_empty());
+    }
+
+    struct GenericFixture {
+        root: PathBuf,
+        config: PrivateConfig,
+        sources: BTreeSet<ExtensionId>,
+        event_id: String,
+    }
+
+    impl GenericFixture {
+        fn new() -> Self {
+            let root = crate::unix::test_support::temp_root("private-broker-generic");
+            let source_root = root.join("sixth-source");
+            fs::create_dir(&source_root).unwrap();
+            let prompt = "synthetic sixth private prompt\n";
+            fs::write(
+                source_root.join("source.txt"),
+                format!("{prompt}\u{0007}\u{202e}"),
+            )
+            .unwrap();
+            let adapter = root.join("adapter");
+            fs::write(&adapter, ARTIFACT).unwrap();
+            let config_path = root.join("sources.json");
+            let source_id = ExtensionId::parse("harness.v2-h01-sixth").unwrap();
+            let sources = BTreeSet::from([source_id.clone()]);
+            fs::write(
+                &config_path,
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "sources": [{
+                        "source_id": source_id,
+                        "plugin_id": "fixture.v2-h01-sixth",
+                        "plugin_host": root.join("host"),
+                        "adapter": adapter,
+                        "artifact_sha256": hash(ARTIFACT),
+                        "features": ["source-adapter/1", "configured-root/1"],
+                        "source_root": source_root,
+                    }],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+            // SAFETY: geteuid accepts no arguments.
+            let uid = unsafe { libc::geteuid() };
+            let config = PrivateConfig::validate(config_path, uid, &sources).unwrap();
+            let registry = config.provider_registry(&sources).unwrap();
+            let scope = agenturm_content::bind_with_registry(
+                &registry,
+                &config.resolver(&sources),
+                &source_id,
+                None,
+            )
+            .unwrap()
+            .scope()
+            .clone();
+            let event_id = "sixth-event-1".to_owned();
+            let batch = ObservationBatch::new_deterministic(
+                source_id.as_str(),
+                None,
+                "sixth-cursor-1",
+                vec![StoredObservation {
+                    event_id: event_id.clone(),
+                    revision: 0,
+                    identity: ObservationIdentity {
+                        scope: StoredScope::Session,
+                        session_id: Some("sixth-session-003".into()),
+                        worker_id: None,
+                        turn_id: None,
+                        operation_id: None,
+                    },
+                    observed_at_unix_ns: 1_000_000_000,
+                    kind: ObservationKind::Message {
+                        role: "user".into(),
+                    },
+                }],
+            )
+            .unwrap();
+            let mut store = Store::open_collector(root.join("history.sqlite")).unwrap();
+            store.commit_batch(&batch).unwrap();
+            store.grant_content(&scope).unwrap();
+            Self {
+                root,
+                config,
+                sources,
+                event_id,
+            }
+        }
+
+        fn open_store(&self) -> Store {
+            Store::open_collector(self.root.join("history.sqlite")).unwrap()
+        }
+
+        fn selection(&self) -> PrivateEvidenceSelection {
+            PrivateEvidenceSelection {
+                source_id: ExtensionId::parse("harness.v2-h01-sixth").unwrap(),
+                session_id: "sixth-session-003".into(),
+                worker_id: None,
+                event_id: self.event_id.clone(),
+                revision: 0,
+                kind: PrivateEvidenceKind::UserText {
+                    snapshot_id: None,
+                    history_identity: None,
+                },
+            }
+        }
+    }
+
+    impl Drop for GenericFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn configured_generic_source_lists_discloses_and_verifies_through_broker() {
+        let fixture = GenericFixture::new();
+        let mut store = fixture.open_store();
+        let selection = fixture.selection();
+        let references = list(
+            &store,
+            Some(&fixture.config),
+            &fixture.sources,
+            &selection.source_id,
+            "sixth-session-003",
+            None,
+        )
+        .unwrap();
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0].event_id, fixture.event_id);
+        assert_eq!(references[0].turn_id, "");
+        let mut output = Vec::new();
+        disclose(
+            &store,
+            Some(&fixture.config),
+            &fixture.sources,
+            &selection,
+            true,
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<String>(&output).unwrap(),
+            "synthetic sixth private prompt\n"
+        );
+        store.ensure_history_identity().unwrap();
+        let identity: native::ReplyIdentity = serde_json::from_value(json!({
+            "version": 1, "request_id": "0123456789abcdef0123456789abcdef",
+            "receiver_id": "receiver:test", "request_sha256": vec![0; 32],
+        }))
+        .unwrap();
+        let (mut service, mut client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let proof_selection = PrivatePromptSelection {
+            source_id: selection.source_id.clone(),
+            session_id: selection.session_id.clone(),
+            worker_id: None,
+            event_id: selection.event_id.clone(),
+            revision: selection.revision,
+            snapshot_id: None,
+        };
+        let verifier = fixture.open_store();
+        thread::scope(|threads| {
+            let fixture = &fixture;
+            let delivery = threads.spawn(move || {
+                let mut output = Disclosure::new(&mut service, &identity);
+                let result = verify_prompt(
+                    &verifier,
+                    Some(&fixture.config),
+                    &fixture.sources,
+                    &proof_selection,
+                    &mut output,
+                );
+                output.complete(result);
+                result
+            });
+            let frame = read_fixture_frame(&mut client);
+            let prompt: agenturm_content::VerifiedPrompt =
+                serde_json::from_value(frame["result"]["Ok"]["payload"].clone()).unwrap();
+            assert_eq!(prompt.text, "synthetic sixth private prompt\n");
+            assert_eq!(prompt.session_id, "sixth-session-003");
+            assert_eq!(prompt.turn_id, "");
+            let ack = serde_json::to_vec(&json!({
+                "identity": frame["identity"], "challenge": frame["result"]["Ok"]["challenge"],
+            }))
+            .unwrap();
+            client.write_all(&(ack.len() as u32).to_be_bytes()).unwrap();
+            client.write_all(&ack).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(read_fixture_frame(&mut client)["result"], "acknowledged");
+            assert_eq!(delivery.join().unwrap(), Ok(()));
+        });
+        let mut revoker = fixture.open_store();
+        assert!(
+            revoker
+                .revoke_content(
+                    &selection.source_id,
+                    agenturm_store::ContentKind::GenericUserText,
+                )
+                .unwrap()
+        );
+        let registry = fixture.config.provider_registry(&fixture.sources).unwrap();
+        let scope = agenturm_content::bind_with_registry(
+            &registry,
+            &fixture.config.resolver(&fixture.sources),
+            &selection.source_id,
+            None,
+        )
+        .unwrap()
+        .scope()
+        .clone();
+        assert_eq!(revoker.current_content_grant(&scope).unwrap(), None);
+        revoker.grant_content(&scope).unwrap();
+        assert!(revoker.current_content_grant(&scope).unwrap().is_some());
     }
 }

@@ -359,7 +359,8 @@ fn grant_observation_kind(kind: GrantKind) -> Option<&'static str> {
             | ContentKind::CodexCommandDetail
             | ContentKind::TelemetrySpanPayload
             | ContentKind::EvalResultDetail
-            | ContentKind::TelemetryLogText,
+            | ContentKind::TelemetryLogText
+            | ContentKind::GenericUserText,
         ) => None,
         GrantKind::Metadata(MetadataGrantKind::Usage) => Some("usage"),
         GrantKind::Metadata(MetadataGrantKind::TraceSpan) => Some("trace_span"),

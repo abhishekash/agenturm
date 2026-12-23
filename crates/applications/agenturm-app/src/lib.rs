@@ -4285,6 +4285,19 @@ impl content_preview::ContentSourceConfig for ConfiguredCollector {
             .ok_or("The active collector has no follow source configuration")?
             .content_source(&self.plugin_host, id)
     }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn content_provider_registry(&self) -> agenturm_content::ContentProviderRegistry {
+        let explicit = self
+            .explicit_sources
+            .iter()
+            .map(|source| source.plugin_id.as_str());
+        let catalog = self
+            .follow
+            .iter()
+            .flat_map(|follow| follow.catalog.keys().map(String::as_str));
+        content_provider_registry_for_plugins(explicit.chain(catalog))
+    }
 }
 
 impl ConfiguredCollector {
@@ -5491,7 +5504,36 @@ struct ValidatedCollectionConfig {
     host_capture: Option<host_cli::HostCaptureSchedule>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn content_provider_registry_for_plugins<'a>(
+    plugin_ids: impl IntoIterator<Item = &'a str>,
+) -> agenturm_content::ContentProviderRegistry {
+    let mut registry = agenturm_content::ContentProviderRegistry::bundled();
+    for plugin_id in plugin_ids {
+        if registry.provider(plugin_id).is_some() {
+            continue;
+        }
+        if let Ok(plugin_id) = ExtensionId::parse(plugin_id) {
+            let _ = registry.register(agenturm_content::ContentProviderDescriptor::new(
+                plugin_id,
+                agenturm_content::ContentProviderContract::Generic,
+            ));
+        }
+    }
+    registry
+}
+
 impl ValidatedCollectionConfig {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn content_provider_registry(&self) -> agenturm_content::ContentProviderRegistry {
+        let explicit = self.sources.iter().map(|source| source.plugin_id.as_str());
+        let catalog = self
+            .follow
+            .iter()
+            .flat_map(|follow| follow.catalog.keys().map(String::as_str));
+        content_provider_registry_for_plugins(explicit.chain(catalog))
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn content_source(
         &self,

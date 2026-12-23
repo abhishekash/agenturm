@@ -1261,3 +1261,180 @@ fn cli_content_list_and_preview_share_the_verified_prompt_callback() {
     assert!(error.contains("Privileged content preview"), "{error}");
     assert!(!error.contains(prompt), "{error}");
 }
+
+#[test]
+fn configured_generic_source_previews_binds_grants_and_revokes() {
+    let root = std::env::temp_dir().join(format!(
+        "agenturm-generic-content-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let plugin_id = "fixture.v2-h01-sixth";
+    let source_id = "harness.v2-h01-sixth";
+    let session_id = "sixth-session-003";
+    let sentinel = "SIXTH_PRIVATE_SENTINEL_4d2b";
+    let prompt = format!("synthetic sixth private prompt {sentinel}\n");
+    let source_root = root.join("sixth-source");
+    fs::create_dir(&source_root).unwrap();
+    fs::write(
+        source_root.join("source.txt"),
+        format!("{prompt}\u{0007}\u{202e}"),
+    )
+    .unwrap();
+    let adapter = root.join("sixth_adapter.py");
+    fs::write(&adapter, b"fixture adapter\n").unwrap();
+    let artifact_sha256 = format!("{:x}", Sha256::digest(fs::read(&adapter).unwrap()));
+    let catalog = root.join("catalog.json");
+    fs::write(
+        &catalog,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "plugins": [{
+                "plugin_id": plugin_id,
+                "adapter": adapter,
+                "sha256": artifact_sha256,
+                "protocol": 1,
+                "features": ["source-adapter/1", "configured-root/1"],
+                "observation_format": "agenturm-observations/1",
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let config = root.join("config.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({
+            "version": 2,
+            "plugin_host": root.join("plugin-host"),
+            "plugin_catalog": catalog,
+            "sources": [{
+                "plugin_id": plugin_id,
+                "source_id": source_id,
+                "source_root": source_root,
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let db = root.join("sixth-history.sqlite");
+    let source = ExtensionId::parse(source_id).unwrap();
+    let mut store = Store::open_collector(&db).unwrap();
+    ObservationStore::commit(
+        &mut store,
+        source_id,
+        None,
+        "sixth-cursor-1",
+        &[Observation {
+            harness_id: source.clone(),
+            event_id: "sixth-event-1".into(),
+            revision: 0,
+            identity: ObservationIdentity::session(session_id),
+            observed_at_unix_ns: 1_795_190_000_000_000_000,
+            kind: ObservationKind::Message {
+                role: "user".into(),
+            },
+        }],
+    )
+    .unwrap();
+    drop(store);
+
+    let references = list_user_prompts(&db, &config, &source, session_id, None, None).unwrap();
+    assert_eq!(references.len(), 1);
+    assert_eq!(references[0].event_id, "sixth-event-1");
+    assert_eq!(references[0].turn_id, "");
+    assert!(
+        !serde_json::to_string(&references)
+            .unwrap()
+            .contains(sentinel)
+    );
+    let reference = &references[0];
+    let mut output = Vec::new();
+    reveal_user_prompt(
+        &db,
+        &config,
+        &source,
+        PromptSelection {
+            session_id,
+            worker_id: None,
+            event_id: &reference.event_id,
+            revision: reference.revision,
+            snapshot_id: reference.snapshot_id,
+            history_identity: reference.history_identity.as_deref(),
+        },
+        &mut output,
+        None,
+    )
+    .unwrap();
+    assert_eq!(serde_json::from_slice::<String>(&output).unwrap(), prompt);
+
+    let binding = ContentOptions {
+        action: Action::Binding {
+            config: config.clone(),
+            kind: None,
+        },
+        db: db.clone(),
+        source_id: source.clone(),
+    };
+    let mut output = Vec::new();
+    operations::execute(&binding, &mut output).unwrap();
+    let binding: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(binding["kind"], "generic.user_text");
+    assert!(!String::from_utf8_lossy(&output).contains(sentinel));
+
+    let grant = ContentOptions {
+        action: Action::Grant {
+            config: config.clone(),
+            kind: None,
+        },
+        db: db.clone(),
+        source_id: source.clone(),
+    };
+    let mut output = Vec::new();
+    operations::execute(&grant, &mut output).unwrap();
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "Approved Configured source user-text preview for this source.\n"
+    );
+    let scope = agenturm_content::bind_with_registry(
+        &config.content_provider_registry(),
+        &super::source_resolver(&config),
+        &source,
+        None,
+    )
+    .unwrap()
+    .scope()
+    .clone();
+    let grant = Store::open_read_only(&db)
+        .unwrap()
+        .current_content_grant(&scope)
+        .unwrap();
+    assert!(grant.is_some());
+
+    let revoke = ContentOptions {
+        action: Action::Revoke { kind: None },
+        db: db.clone(),
+        source_id: source.clone(),
+    };
+    let mut output = Vec::new();
+    operations::execute(&revoke, &mut output).unwrap();
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "Content preview approval is revoked.\n"
+    );
+    let grant = Store::open_read_only(&db)
+        .unwrap()
+        .current_content_grant(&scope)
+        .unwrap();
+    assert!(grant.is_none());
+
+    fs::remove_file(source_root.join("source.txt")).unwrap();
+    let error = list_user_prompts(&db, &config, &source, session_id, None, None).unwrap_err();
+    assert!(!error.contains(sentinel));
+    fs::remove_dir_all(root).unwrap();
+}

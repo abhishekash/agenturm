@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agenturm H01 Synthetic Sixth-Provider Compatibility and Proof Limits</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f7fb;--fg:#172033;--muted:#526079;--card:#fff;--line:#d5dce8;--accent:#2459a6;--code:#edf1f7}
+@media(prefers-color-scheme:dark){:root{--bg:#111722;--fg:#e5eaf2;--muted:#a9b5c8;--card:#192231;--line:#303d50;--accent:#91baff;--code:#222e3e}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:980px;margin:0 auto;padding:clamp(1rem,4vw,3rem)}header,section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:clamp(1rem,3vw,2rem);margin:0 0 1.2rem}
+h1,h2,h3{line-height:1.25}h1{font-size:clamp(1.8rem,4vw,2.7rem);margin:.2rem 0 .7rem}h2{font-size:1.45rem;margin-top:0}p,li{max-width:82ch}a{color:var(--accent)}code{background:var(--code);padding:.12em .35em;border-radius:4px;overflow-wrap:anywhere}
+.meta{color:var(--muted)}.callout{border-left:4px solid var(--accent);padding:.6rem 1rem;background:var(--code);border-radius:4px}
+</style>
+</head>
+<body>
+<main>
+<header>
+<p class="meta">H01 compatibility and proof limits · Base <code>a8fdbc9c9ddaf8ada07c9ff78740e098f931db84</code></p>
+<h1>H01 Synthetic Sixth-Provider Compatibility and Proof Limits</h1>
+<p>A configured plugin that is not one of the five bundled providers (<code>Pi</code>, <code>Codex</code>, <code>Claude</code>, <code>Kiro</code>, <code>OpenCode</code>) registers as <code>Generic</code> and reads the plain UTF-8 prompt file <code>&lt;source_root&gt;/source.txt</code>. Unregistered or bundled-only registries continue to reject it fail-closed. The five existing provider contracts, native JSONL parsing, proof rules and operation-detail kinds are unchanged; generic content adds prompt preview only, plus the <code>generic.user_text</code> store grant kind.</p>
+<p class="callout"><strong>Summary only:</strong> the adjacent <a href="v2-h01-compatibility.md">Markdown notes</a> record exact errors, bounds, sanitization characters, schema compatibility and test evidence.</p>
+</header>
+<section>
+<h2>Schema 35 stays compatible</h2>
+<p>Legacy history remains schema 35 and the v2 candidate remains schema 36 / source schema 35; no history rows are migrated. Fresh schema-35 databases include <code>generic.user_text</code> in the content-grant CHECK constraint. On first writable <code>Store::open</code>, a pre-change schema-35 grant table whose CHECK lacks that kind is rebuilt in place in one immediate transaction through the existing grant migration path, preserving all existing grant rows. Read-only opens never rewrite the file. Old binaries cannot grant <code>generic.user_text</code> on an upgraded store, so keep a backup before rolling back across that boundary. <a href="../install.md">Install notes</a> document the upgrade behavior.</p>
+</section>
+<section>
+<h2>Prompt proof limits</h2>
+<ul>
+<li><strong>Presence:</strong> proof requires exactly one committed user message in the selected scope. No messages yields empty list and unavailable reveal; multiple messages make list fail with <code>Generic prompt preview requires one committed user message</code>; revealing an exact selected event succeeds when that event resolves to exactly one evidence row, even if the scope contains multiple messages.</li>
+<li><strong>Bounds:</strong> files are read with a bound of <code>MAX_TEXT_BYTES + 1</code> where <code>MAX_TEXT_BYTES = 2048</code> bytes. Larger files, empty files, control-only files and invalid UTF-8 fail with <code>Content is unavailable within the preview text limit</code>; exactly 2048 valid bytes are accepted.</li>
+<li><strong>Sanitization:</strong> <code>bounded_local_prompt</code> removes C0/C1 controls and U+061C, U+200E, U+200F, U+2028..U+202E and U+2066..U+2069 while retaining newlines and tabs. It retains credential-looking local prompt text rather than applying heuristic secret filtering.</li>
+<li><strong>No historical byte binding:</strong> proof checks current file identity/metadata self-consistency during open, read and recheck, and closes fail-open checks against current bounds. It does not compare the current file or stamp against evidence recorded at observation time, and does not use a prior-commit cursor, per-event header or checkpoint. Changing <code>source.txt</code> after committing the observation can change a later reveal while current-stamp self-consistency still passes; the file is mutable local state, not immutable historical evidence.</li>
+<li><strong>Native boundaries:</strong> <code>verified_prefix</code> rejects generic sources; <code>verify_additional_checkpoint</code> applies only to OpenCode. Prompt preview is ungranted; grant/revoke checks cover store scopes and operation details.</li>
+</ul>
+</section>
+<section>
+<h2>Evidence</h2>
+<p>Tests cover registry deny/allow and grant/revoke, the pre-generic schema-35 CHECK rebuild preserving prior approvals, >2048/2048-byte bounds, empty/control-only/invalid-UTF-8 input, no/multiple messages, exact-event reveal, prior-commit file mutations, configured broker list/disclose/verified delivery, configured app preview/grants, and CLI investigate proof through the configured registry. See the adjacent Markdown notes for test names and exact boundaries.</p>
+</section>
+</main>
+</body>
+</html>
