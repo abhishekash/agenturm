@@ -12,7 +12,8 @@
 //! implements the kernel's atomic admission port; IDs remain source-scoped and
 //! must never be synthesized from timestamps or session keys.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(test), forbid(unsafe_code))]
+#![cfg_attr(test, deny(unsafe_code))]
 
 #[cfg(test)]
 extern crate self as agenturm_store;
@@ -29,6 +30,14 @@ mod v2_d08_disk;
 #[cfg(test)]
 #[path = "archive_lab/composition.rs"]
 mod archive_lab_composition;
+
+#[cfg(test)]
+#[path = "archive_lab/v2_d08r_alloc.rs"]
+mod v2_d08r_alloc;
+
+#[cfg(test)]
+#[path = "archive_lab/v2_d08r_pcache.rs"]
+mod v2_d08r_pcache;
 
 #[cfg(test)]
 #[path = "v2_d14_candidate.rs"]

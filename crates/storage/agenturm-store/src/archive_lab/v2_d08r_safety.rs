@@ -1,0 +1,2920 @@
+//! D08R safety proofs bound to the D14 candidate schema (1401).
+//!
+//! Test-only code: candidate-bound A03 parity, A04 fault/recovery races,
+//! D07 access/mixed/corruption, grant revocation, backup/restore, strict
+//! runtime pager evidence and decode-memory evidence. No production schema,
+//! migration, wiring, or V5 promotion is introduced.
+
+use super::v2_d14_parity::{
+    CandidateFilter, Scratch, WorkTotals, assert_pages_equal, collect_candidate,
+    collect_candidate_filtered, collect_v1,
+};
+use super::*;
+use crate::archive_lab_ranges::{D11Error, RangeHistoryResult};
+use crate::evidence_codec::{
+    DECOMPRESS_STACK_SCRATCH_BYTES, HEADER_BYTES, MAX_BLOCK_FRAME_BYTES, MAX_BLOCK_RECORDS,
+    MAX_BLOCK_UNCOMPRESSED_BYTES,
+};
+use crate::v2_d08r_alloc as alloc;
+use crate::v2_d08r_pcache as pcache;
+use crate::v2_d14_candidate::{CandidateError, CandidateStore, query_candidate};
+use crate::{TelemetryBinding, TelemetryPayload, TelemetryPayloadRecord};
+use agenturm_kernel::{Observation, ObservationKind as KernelObservationKind};
+use agenturm_sqlite_metrics::PagerPageScope;
+use rusqlite::types::Value;
+use std::collections::BTreeSet;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+const D08R_SOURCE_A: &str = SOURCE_IDS[0];
+const D08R_SOURCE_B: &str = SOURCE_IDS[1];
+const FAULT_CHILD_FILTER: &str = "v2_d08r_fault_child_action";
+const FAULT_ACTION_ENV: &str = "AGENTURM_V2_D08R_FAULT_ACTION";
+const FAULT_DB_ENV: &str = "AGENTURM_V2_D08R_FAULT_DB";
+const PAGER_CHILD_ENV: &str = "AGENTURM_V2_D08R_PAGER_CHILD";
+const PAGER_CHILD_FILTER: &str = "v2_d08r_strict_pager_child_probe";
+const PAGER_EVIDENCE_MARKER: &str = "D08R_PAGER_RUNTIME_VERDICT ";
+const MEMORY_CHILD_ENV: &str = "AGENTURM_V2_D08R_MEMORY_CHILD";
+const MEMORY_CHILD_FILTER: &str = "v2_d08r_decode_memory_child_probe";
+const MEMORY_CHILD_MARKER: &str = "D08R_MEMORY_CHILD_PEAK ";
+const MEMORY_EVIDENCE_MARKER: &str = "D08R_DECODE_MEMORY_VERDICT ";
+
+fn usage_row(
+    event_id: &str,
+    revision: u32,
+    session: &str,
+    worker: Option<&str>,
+    observed_at_unix_ns: u64,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+) -> StoredObservation {
+    StoredObservation {
+        event_id: event_id.to_owned(),
+        revision,
+        identity: ObservationIdentity {
+            scope: StoredScope::Session,
+            session_id: Some(session.to_owned()),
+            worker_id: worker.map(str::to_owned),
+            turn_id: None,
+            operation_id: None,
+        },
+        observed_at_unix_ns,
+        kind: ObservationKind::Usage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            total_tokens: None,
+        },
+    }
+}
+
+fn tool_row(
+    event_id: &str,
+    revision: u32,
+    session: &str,
+    observed_at_unix_ns: u64,
+    _result: &str,
+) -> StoredObservation {
+    StoredObservation {
+        event_id: event_id.to_owned(),
+        revision,
+        identity: ObservationIdentity {
+            scope: StoredScope::Session,
+            session_id: Some(session.to_owned()),
+            worker_id: None,
+            turn_id: None,
+            operation_id: None,
+        },
+        observed_at_unix_ns,
+        kind: ObservationKind::Tool {
+            category: "other".into(),
+            result: "succeeded".into(),
+        },
+    }
+}
+
+fn make_batch(
+    source: &str,
+    expected_cursor: Option<&str>,
+    next_cursor: &str,
+    rows: Vec<StoredObservation>,
+) -> ObservationBatch {
+    ObservationBatch::new_deterministic(
+        source,
+        expected_cursor.map(str::to_owned),
+        next_cursor.to_owned(),
+        rows,
+    )
+    .expect("construct deterministic candidate batch")
+}
+
+fn persist_usage_grant(
+    archive: &mut CandidateStore,
+    source: &str,
+    label: &str,
+    sessions: &[&str],
+) -> Result<CandidateGrant, String> {
+    let scope = MetadataGrantScope::new(
+        ExtensionId::parse(source).map_err(|e| format!("{source}: {e}"))?,
+        MetadataGrantKind::Usage,
+        fingerprint(label),
+    );
+    let handle = archive.persist_metadata_grant(&scope, 1, candidate_grant_nonce(label))?;
+    Ok(CandidateGrant {
+        handle,
+        sessions: sessions
+            .iter()
+            .map(|session| Some((*session).to_owned()))
+            .collect(),
+    })
+}
+
+fn persist_tool_grant(
+    archive: &mut CandidateStore,
+    source: &str,
+    label: &str,
+    sessions: &[&str],
+) -> Result<CandidateGrant, String> {
+    let scope = ContentGrantScope::new(
+        ExtensionId::parse(source).map_err(|e| format!("{source}: {e}"))?,
+        ContentKind::PiMcpDetail,
+        fingerprint(label),
+    );
+    let handle = archive.persist_content_grant(&scope, 1, candidate_grant_nonce(label))?;
+    Ok(CandidateGrant {
+        handle,
+        sessions: sessions
+            .iter()
+            .map(|session| Some((*session).to_owned()))
+            .collect(),
+    })
+}
+
+fn admit_committed(archive: &mut CandidateStore, batch: &ObservationBatch) -> Result<(), String> {
+    match archive.admit_batch(batch)? {
+        AdmissionOutcome::Committed { inserted, .. } => {
+            assert_eq!(inserted, batch.observations.len());
+            Ok(())
+        }
+        AdmissionOutcome::Replay { .. } => Err("unexpected candidate replay".into()),
+    }
+}
+
+fn candidate_source_key(archive: &CandidateStore, source: &str) -> Result<i64, String> {
+    archive
+        .diagnostic_connection()
+        .query_row(
+            "SELECT source_key FROM d10_sources WHERE source_id = ?1",
+            [source],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("candidate source key {source}: {e}"))
+}
+
+fn candidate_counts(archive: &CandidateStore) -> Result<(i64, i64, i64, i64), String> {
+    let connection = archive.diagnostic_connection();
+    let admitted: i64 = connection
+        .query_row("SELECT COUNT(*) FROM d14_admitted_batches", [], |row| {
+            row.get(0)
+        })
+        .map_err(|e| format!("admitted count: {e}"))?;
+    let hot: i64 = connection
+        .query_row("SELECT COUNT(*) FROM d14_hot_rows", [], |row| row.get(0))
+        .map_err(|e| format!("hot count: {e}"))?;
+    let payloads: i64 = connection
+        .query_row("SELECT COUNT(*) FROM d14_payloads", [], |row| row.get(0))
+        .map_err(|e| format!("payload count: {e}"))?;
+    let blocks: i64 = connection
+        .query_row("SELECT COUNT(*) FROM d10_compact_blocks", [], |row| {
+            row.get(0)
+        })
+        .map_err(|e| format!("block count: {e}"))?;
+    Ok((admitted, hot, payloads, blocks))
+}
+
+fn table_fingerprint(connection: &Connection) -> Result<Vec<String>, String> {
+    let tables: Vec<String> = {
+        let mut statement = connection
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .map_err(|e| format!("prepare table list: {e}"))?;
+        statement
+            .query_map([], |row| row.get(0))
+            .map_err(|e| format!("query table list: {e}"))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| format!("collect table list: {e}"))?
+    };
+    let mut lines = Vec::new();
+    for table in tables {
+        lines.push(format!("--table {table}--"));
+        let sql = format!("SELECT * FROM \"{table}\"");
+        let mut statement = connection
+            .prepare(&sql)
+            .map_err(|e| format!("prepare table {table}: {e}"))?;
+        let columns = statement.column_count();
+        let mut rows = statement
+            .query([])
+            .map_err(|e| format!("query table {table}: {e}"))?;
+        let mut table_lines = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("read table {table}: {e}"))?
+        {
+            let mut line = String::new();
+            for index in 0..columns {
+                let value: Value = row.get(index).map_err(|e| format!("column {index}: {e}"))?;
+                line.push_str(&format!("{value:?}|"));
+            }
+            table_lines.push(line);
+        }
+        table_lines.sort();
+        lines.extend(table_lines);
+    }
+    Ok(lines)
+}
+
+fn candidate_state(archive: &CandidateStore) -> Result<Vec<String>, String> {
+    table_fingerprint(archive.diagnostic_connection())
+}
+
+fn candidate_backup_preflight(archive_path: &Path, dest: &Path) -> Result<(), String> {
+    let archive = CandidateStore::open_existing(archive_path)?;
+    archive.check_integrity()?;
+    checkpoint_truncate(archive.diagnostic_connection(), "D08R backup")?;
+    drop(archive);
+    d08::copy_sqlite_family(archive_path, dest);
+    d08::assert_quiescent_sqlite_copy(dest);
+    let restored = CandidateStore::open_existing(dest)?;
+    restored.check_integrity()?;
+    Ok(())
+}
+
+fn query_candidate_rows(
+    archive: &CandidateStore,
+    source: &str,
+    session: Option<&str>,
+    owners: &[EvidenceOwner],
+    latest_revision_only: bool,
+    limit: usize,
+) -> Result<(Vec<Observation>, WorkTotals), String> {
+    collect_candidate(
+        archive,
+        source,
+        session,
+        owners,
+        latest_revision_only,
+        limit,
+    )
+}
+
+fn run_query_against(
+    archive: &CandidateStore,
+    source: &str,
+    session: Option<&str>,
+    owners: &[EvidenceOwner],
+) -> Result<Vec<Observation>, String> {
+    let snapshot = archive.snapshot().map_err(|e| e.to_string())?;
+    let query = RangeHistoryQuery {
+        limit: 64,
+        snapshot_id: Some(snapshot.snapshot_id),
+        source_id: Some(source),
+        session_id: session,
+        turn_id: None,
+        worker_filter: None,
+        before: None,
+        authorized_owners: owners,
+        latest_revision_only: false,
+        budgets: RangeReadBudgets::sparse(),
+    };
+    let result = archive
+        .query_candidate_in(&query, snapshot, |_| true)
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(result.page.observations)
+}
+
+// ---------------------------------------------------------------------------
+// A03 candidate-bound parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v2_d08r_a03_candidate_unknown_incomplete_usage_and_batch_boundary_parity() {
+    let scratch = Scratch::new("d08r-a03-unknown");
+    let left_db = scratch.root.join("left.sqlite");
+    let right_db = scratch.root.join("right.sqlite");
+    let mut left = CandidateStore::create_fresh(&left_db).expect("create left candidate");
+    let mut right = CandidateStore::create_fresh(&right_db).expect("create right candidate");
+    let left_grant = persist_usage_grant(
+        &mut left,
+        D08R_SOURCE_A,
+        "d08r:a03:left",
+        &["session-unknown"],
+    )
+    .expect("left grant");
+    let right_grant = persist_usage_grant(
+        &mut right,
+        D08R_SOURCE_A,
+        "d08r:a03:right",
+        &["session-unknown"],
+    )
+    .expect("right grant");
+
+    let left_batch = make_batch(
+        D08R_SOURCE_A,
+        None,
+        "unknown-left",
+        vec![usage_row(
+            "fixture-event-usage-unknown",
+            0,
+            "session-unknown",
+            None,
+            BASE_TIME_NS + 1_000,
+            None,
+            Some(5),
+        )],
+    );
+    let right_batch = make_batch(
+        D08R_SOURCE_A,
+        None,
+        "unknown-right",
+        vec![usage_row(
+            "fixture-event-usage-unknown",
+            0,
+            "session-unknown",
+            None,
+            BASE_TIME_NS + 1_000,
+            Some(0),
+            Some(5),
+        )],
+    );
+    admit_committed(&mut left, &left_batch).expect("left admit");
+    admit_committed(&mut right, &right_batch).expect("right admit");
+
+    let left_owner = left_grant
+        .owner(&left, Some("session-unknown".into()))
+        .expect("left owner");
+    let right_owner = right_grant
+        .owner(&right, Some("session-unknown".into()))
+        .expect("right owner");
+    let (left_rows, _) = query_candidate_rows(
+        &left,
+        D08R_SOURCE_A,
+        Some("session-unknown"),
+        &[left_owner],
+        false,
+        16,
+    )
+    .expect("left candidate query");
+    let (right_rows, _) = query_candidate_rows(
+        &right,
+        D08R_SOURCE_A,
+        Some("session-unknown"),
+        &[right_owner],
+        false,
+        16,
+    )
+    .expect("right candidate query");
+    assert_eq!(left_rows.len(), 1);
+    assert_eq!(right_rows.len(), 1);
+    assert_ne!(
+        left_rows[0], right_rows[0],
+        "unknown usage must not compare equal to explicit zero"
+    );
+    match &left_rows[0].kind {
+        KernelObservationKind::Usage {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            ..
+        } => {
+            assert_eq!(input_tokens, &None);
+            assert_eq!(output_tokens, &Some(5));
+            assert_eq!(total_tokens, &None);
+        }
+        other => panic!("unexpected left kind {other:?}"),
+    }
+    match &right_rows[0].kind {
+        KernelObservationKind::Usage {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            ..
+        } => {
+            assert_eq!(input_tokens, &Some(0));
+            assert_eq!(output_tokens, &Some(5));
+            assert_eq!(total_tokens, &None);
+        }
+        other => panic!("unexpected right kind {other:?}"),
+    }
+    left.check_integrity().expect("left integrity");
+    right.check_integrity().expect("right integrity");
+
+    // Same observations admitted under fine versus coarse batch boundaries
+    // must match each other and the V1 baseline.
+    let v1_path = scratch.root.join("v1.sqlite");
+    let mut v1 = Store::open_fresh_with_page_size(&v1_path, 4096).expect("open V1 baseline");
+    let fine_db = scratch.root.join("fine.sqlite");
+    let coarse_db = scratch.root.join("coarse.sqlite");
+    let mut fine = CandidateStore::create_fresh(&fine_db).expect("create fine candidate");
+    let mut coarse = CandidateStore::create_fresh(&coarse_db).expect("create coarse candidate");
+    let fine_grant = persist_usage_grant(
+        &mut fine,
+        D08R_SOURCE_A,
+        "d08r:a03:fine",
+        &["session-1", "session-2"],
+    )
+    .expect("fine grant");
+    let coarse_grant = persist_usage_grant(
+        &mut coarse,
+        D08R_SOURCE_A,
+        "d08r:a03:coarse",
+        &["session-1", "session-2"],
+    )
+    .expect("coarse grant");
+
+    let row_a = usage_row(
+        "batch-a",
+        0,
+        "session-1",
+        None,
+        BASE_TIME_NS + 10,
+        Some(1),
+        Some(2),
+    );
+    let row_b = usage_row(
+        "batch-b",
+        0,
+        "session-1",
+        None,
+        BASE_TIME_NS + 20,
+        Some(3),
+        Some(4),
+    );
+    let row_c = usage_row(
+        "batch-c",
+        0,
+        "session-2",
+        None,
+        BASE_TIME_NS + 30,
+        Some(5),
+        Some(6),
+    );
+    let row_d = usage_row(
+        "batch-d",
+        1,
+        "session-2",
+        None,
+        BASE_TIME_NS + 40,
+        Some(0),
+        Some(7),
+    );
+    let fine_batches = vec![
+        make_batch(D08R_SOURCE_A, None, "1", vec![row_a.clone()]),
+        make_batch(
+            D08R_SOURCE_A,
+            Some("1"),
+            "2",
+            vec![row_b.clone(), row_c.clone(), row_d.clone()],
+        ),
+    ];
+    let coarse_batch = make_batch(
+        D08R_SOURCE_A,
+        None,
+        "coarse-1",
+        vec![row_a.clone(), row_b.clone(), row_c.clone(), row_d.clone()],
+    );
+    for batch in &fine_batches {
+        admit_committed(&mut fine, batch).expect("fine candidate admit");
+        v1.commit_batch(batch).expect("V1 baseline admit");
+    }
+    admit_committed(&mut coarse, &coarse_batch).expect("coarse candidate admit");
+    assert_eq!(
+        fine.fixture_cursor(D08R_SOURCE_A).expect("fine cursor"),
+        Some("2".to_owned())
+    );
+    assert_eq!(
+        coarse.fixture_cursor(D08R_SOURCE_A).expect("coarse cursor"),
+        Some("coarse-1".to_owned())
+    );
+    let fine_owners = vec![
+        fine_grant
+            .owner(&fine, Some("session-1".into()))
+            .expect("fine owner 1"),
+        fine_grant
+            .owner(&fine, Some("session-2".into()))
+            .expect("fine owner 2"),
+    ];
+    let coarse_owners = vec![
+        coarse_grant
+            .owner(&coarse, Some("session-1".into()))
+            .expect("coarse owner 1"),
+        coarse_grant
+            .owner(&coarse, Some("session-2".into()))
+            .expect("coarse owner 2"),
+    ];
+    let (fine_rows, _) = query_candidate_rows(&fine, D08R_SOURCE_A, None, &fine_owners, false, 64)
+        .expect("fine query");
+    let (coarse_rows, _) =
+        query_candidate_rows(&coarse, D08R_SOURCE_A, None, &coarse_owners, false, 64)
+            .expect("coarse query");
+    let v1_rows = collect_v1(&v1, D08R_SOURCE_A, None, 2).expect("V1 query");
+    assert_eq!(fine_rows.len(), 4);
+    assert_pages_equal(
+        "fine candidate vs V1 split boundaries",
+        &v1_rows,
+        &fine_rows,
+    )
+    .expect("fine vs V1 parity");
+    assert_pages_equal(
+        "fine vs coarse candidate batch boundaries",
+        &fine_rows,
+        &coarse_rows,
+    )
+    .expect("fine vs coarse parity");
+    fine.check_integrity().expect("fine integrity");
+    coarse.check_integrity().expect("coarse integrity");
+}
+
+#[test]
+fn v2_d08r_a03_candidate_scope_workerless_and_missing_rows_never_leak() {
+    let scratch = Scratch::new("d08r-a03-scope");
+    let db = scratch.root.join("scope.sqlite");
+    let mut archive = CandidateStore::create_fresh(&db).expect("create scope candidate");
+    let grant_a = persist_usage_grant(
+        &mut archive,
+        D08R_SOURCE_A,
+        "d08r:a03:scope",
+        &["session-a"],
+    )
+    .expect("scope grant A");
+    let grant_b = persist_usage_grant(
+        &mut archive,
+        D08R_SOURCE_B,
+        "d08r:a03:scope-b",
+        &["session-b"],
+    )
+    .expect("scope grant B");
+    let batch_a = make_batch(
+        D08R_SOURCE_A,
+        None,
+        "scope-a-1",
+        vec![usage_row(
+            "scope-event-a",
+            0,
+            "session-a",
+            None,
+            BASE_TIME_NS + 100,
+            Some(1),
+            None,
+        )],
+    );
+    let batch_b = make_batch(
+        D08R_SOURCE_B,
+        None,
+        "scope-b-1",
+        vec![usage_row(
+            "scope-event-b",
+            0,
+            "session-b",
+            Some("worker-b"),
+            BASE_TIME_NS + 200,
+            Some(2),
+            None,
+        )],
+    );
+    admit_committed(&mut archive, &batch_a).expect("admit A");
+    admit_committed(&mut archive, &batch_b).expect("admit B");
+
+    let owner_a = grant_a
+        .owner(&archive, Some("session-a".into()))
+        .expect("owner A");
+    let owner_b = grant_b
+        .owner(&archive, Some("session-b".into()))
+        .expect("owner B");
+
+    // Wrong-source authorization owner cannot see source A rows or produce an
+    // authorization error path that leaks data.
+    let cross = query_candidate_rows(
+        &archive,
+        D08R_SOURCE_A,
+        None,
+        std::slice::from_ref(&owner_b),
+        false,
+        64,
+    )
+    .expect("cross-source query returns empty");
+    assert!(
+        cross.0.is_empty(),
+        "source B owner must not see source A rows"
+    );
+
+    // Session-specific query for an owner in another session returns empty.
+    let wrong_session = query_candidate_rows(
+        &archive,
+        D08R_SOURCE_A,
+        Some("session-other"),
+        std::slice::from_ref(&owner_a),
+        false,
+        64,
+    )
+    .expect("wrong-session query returns empty");
+    assert!(wrong_session.0.is_empty());
+
+    // Fabricated access domain is denied, not silently treated as authorized.
+    let fabricated = EvidenceOwner::new(
+        D08R_SOURCE_A,
+        Some("session-a".into()),
+        "synthetic-missing-access-domain",
+    )
+    .expect("construct synthetic denied owner");
+    let denied = query_candidate_rows(
+        &archive,
+        D08R_SOURCE_A,
+        Some("session-a"),
+        &[fabricated],
+        false,
+        64,
+    )
+    .expect_err("fabricated owner must be denied");
+    assert!(
+        denied.contains("no persisted grant") || denied.contains("authorization denied"),
+        "unexpected fabricated-owner error: {denied}"
+    );
+
+    // Workerless result is visible without a worker filter and hidden by a
+    // worker filter demanding a worker identity.
+    let worker_less = query_candidate_rows(
+        &archive,
+        D08R_SOURCE_A,
+        Some("session-a"),
+        std::slice::from_ref(&owner_a),
+        false,
+        64,
+    )
+    .expect("workerless query");
+    assert_eq!(worker_less.0.len(), 1);
+    let filtered = collect_candidate_filtered(
+        &archive,
+        D08R_SOURCE_A,
+        std::slice::from_ref(&owner_a),
+        CandidateFilter {
+            session: Some("session-a"),
+            worker_filter: Some(Some("worker-a")),
+            limit: 64,
+            ..CandidateFilter::default()
+        },
+    )
+    .expect("worker-filter query");
+    assert!(
+        filtered.0.is_empty(),
+        "workerless row must not match worker filter"
+    );
+
+    // Missing rows are not synthesized: source B has only its own one event.
+    let rows_b = query_candidate_rows(
+        &archive,
+        D08R_SOURCE_B,
+        Some("session-b"),
+        &[owner_b],
+        false,
+        64,
+    )
+    .expect("source B query");
+    assert_eq!(rows_b.0.len(), 1);
+    assert_eq!(rows_b.0[0].event_id, "scope-event-b");
+    archive.check_integrity().expect("scope integrity");
+}
+
+// ---------------------------------------------------------------------------
+// A04 candidate-bound faults: kill, disk-full, interruption/recovery
+// ---------------------------------------------------------------------------
+
+fn fault_admit_batch() -> ObservationBatch {
+    make_batch(
+        D08R_SOURCE_A,
+        None,
+        "fault-cursor",
+        vec![usage_row(
+            "fault-admit-event",
+            0,
+            "session-fault",
+            None,
+            BASE_TIME_NS + 50_000,
+            Some(11),
+            Some(13),
+        )],
+    )
+}
+
+fn fault_telemetry_batch() -> ObservationBatch {
+    make_batch(
+        "otlp.fixture-d08r",
+        None,
+        "telemetry-cursor",
+        vec![usage_row(
+            "fault-telemetry-event",
+            0,
+            "session-telemetry",
+            None,
+            BASE_TIME_NS + 60_000,
+            Some(17),
+            Some(19),
+        )],
+    )
+}
+
+fn fault_telemetry_binding() -> TelemetryBinding {
+    TelemetryBinding {
+        source_id: ExtensionId::parse("otlp.fixture-d08r").expect("telemetry source"),
+        native_source_id: None,
+    }
+}
+
+fn fault_telemetry_payloads() -> Vec<TelemetryPayloadRecord> {
+    vec![TelemetryPayloadRecord {
+        event_id: "fault-telemetry-event".into(),
+        payload: TelemetryPayload {
+            input: Some("fault-telemetry-input".into()),
+            output: Some("fault-telemetry-output".into()),
+        },
+    }]
+}
+
+fn fault_compact_rows() -> Vec<StoredObservation> {
+    vec![
+        usage_row(
+            "fault-compact-1",
+            0,
+            "session-fault",
+            None,
+            BASE_TIME_NS + 70_000,
+            Some(1),
+            Some(2),
+        ),
+        usage_row(
+            "fault-compact-2",
+            0,
+            "session-fault",
+            None,
+            BASE_TIME_NS + 70_100,
+            Some(3),
+            Some(4),
+        ),
+        usage_row(
+            "fault-compact-3",
+            0,
+            "session-fault",
+            None,
+            BASE_TIME_NS + 70_200,
+            Some(5),
+            Some(6),
+        ),
+        usage_row(
+            "fault-compact-4",
+            0,
+            "session-fault",
+            None,
+            BASE_TIME_NS + 70_300,
+            Some(7),
+            Some(8),
+        ),
+    ]
+}
+
+#[test]
+#[ignore]
+fn v2_d08r_fault_child_action() {
+    let Ok(action) = env::var(FAULT_ACTION_ENV) else {
+        return;
+    };
+    let db = PathBuf::from(env::var(FAULT_DB_ENV).expect("fault db path"));
+    let mut archive = CandidateStore::open_existing(&db).expect("fault child open candidate");
+    match action.as_str() {
+        "admit" => {
+            let batch = fault_admit_batch();
+            let _ = archive.admit_batch(&batch);
+            panic!("admit fault point did not pause");
+        }
+        "telemetry" => {
+            let batch = fault_telemetry_batch();
+            let binding = fault_telemetry_binding();
+            let payloads = fault_telemetry_payloads();
+            let _ = archive.admit_telemetry_batch(&batch, &binding, &payloads);
+            panic!("telemetry fault point did not pause");
+        }
+        "compact" => {
+            let grant = persist_usage_grant(
+                &mut archive,
+                D08R_SOURCE_A,
+                "d08r:fault:compact",
+                &["session-fault"],
+            )
+            .expect("fault compact grant");
+            let result = archive.compact_grant(&grant.handle, &[Some("session-fault".to_owned())]);
+            panic!("compact fault point did not pause: {result:?}");
+        }
+        other => panic!("unknown fault action {other}"),
+    }
+}
+
+fn spawn_fault_child(
+    point: &str,
+    action: &str,
+    db: &Path,
+    marker_base: &Path,
+) -> Result<std::process::ExitStatus, String> {
+    let _ = fs::remove_file(format!("{}.{point}", marker_base.display()));
+    let child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+        .args([
+            "--ignored",
+            FAULT_CHILD_FILTER,
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FAULT_ACTION_ENV, action)
+        .env(FAULT_DB_ENV, db)
+        .env("AGENTURM_V2_D08R_FAULT_POINT", point)
+        .env("AGENTURM_V2_D08R_FAULT_MARKER", marker_base)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("spawn fault child {point}: {e}"))?;
+    let mut child = child;
+    let marker = format!("{}.{point}", marker_base.display());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if Path::new(&marker).exists() {
+            break;
+        }
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("wait fault child early {point}: {e}"))?
+        {
+            return Err(format!(
+                "fault child {point} exited before marker with status {status:?}"
+            ));
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("timed out waiting for fault marker {point}"));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    child
+        .kill()
+        .map_err(|e| format!("kill fault child {point}: {e}"))?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("wait killed fault child {point}: {e}"))?;
+    Ok(status)
+}
+
+fn assert_killed_after_marker(
+    point: &str,
+    action: &str,
+    db: &Path,
+    marker_base: &Path,
+) -> Result<(), String> {
+    let status = spawn_fault_child(point, action, db, marker_base)?;
+    if status.signal() != Some(9) {
+        return Err(format!(
+            "fault child {point} was not SIGKILLed: status={status:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn assert_compacted_rows_once(
+    archive: &CandidateStore,
+    owners: &[EvidenceOwner],
+) -> Result<(), String> {
+    let (rows, _) = query_candidate_rows(
+        archive,
+        D08R_SOURCE_A,
+        Some("session-fault"),
+        owners,
+        false,
+        64,
+    )?;
+    let expected: BTreeSet<String> = (1..=4)
+        .map(|index| format!("fault-compact-{index}"))
+        .collect();
+    let actual: BTreeSet<String> = rows.iter().map(|row| row.event_id.clone()).collect();
+    if rows.len() != 4 || actual != expected {
+        return Err(format!(
+            "compacted rows mismatch: len={} actual={actual:?}",
+            rows.len()
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn v2_d08r_a04_candidate_kill_interruption_and_recovery_races() {
+    // Admission kill before commit: no accepted checkpoint, retry commits once.
+    for point in ["admit-before-commit", "admit-after-commit"] {
+        let scratch = Scratch::new("d08r-a04-admit-kill");
+        let db = scratch.root.join("candidate.sqlite");
+        let marker = scratch.root.join("marker");
+        let mut archive = CandidateStore::create_fresh(&db).expect("create admit kill candidate");
+        let grant = persist_usage_grant(
+            &mut archive,
+            D08R_SOURCE_A,
+            "d08r:fault:admit",
+            &["session-fault"],
+        )
+        .expect("admit kill grant");
+        checkpoint_truncate(archive.diagnostic_connection(), "admit fault setup")
+            .expect("checkpoint");
+        drop(archive);
+        assert_killed_after_marker(point, "admit", &db, &marker).expect("kill admit child");
+
+        let mut reopened = CandidateStore::open_existing(&db).expect("reopen after admit kill");
+        reopened
+            .check_integrity()
+            .expect("integrity after admit kill");
+        let batch = fault_admit_batch();
+        if point == "admit-before-commit" {
+            assert_eq!(
+                reopened.fixture_cursor(D08R_SOURCE_A).expect("cursor"),
+                None,
+                "pre-commit kill must not advance cursor"
+            );
+            assert_eq!(
+                candidate_counts(&reopened).expect("counts"),
+                (0, 0, 0, 0),
+                "pre-commit kill must not persist batches or rows"
+            );
+            admit_committed(&mut reopened, &batch).expect("retry commit once");
+        } else {
+            assert_eq!(
+                reopened.fixture_cursor(D08R_SOURCE_A).expect("cursor"),
+                Some("fault-cursor".to_owned()),
+                "post-commit kill must preserve committed cursor"
+            );
+            assert_eq!(
+                candidate_counts(&reopened).expect("counts"),
+                (1, 1, 0, 0),
+                "post-commit kill must preserve exactly one admitted batch"
+            );
+            assert!(matches!(
+                reopened.admit_batch(&batch).expect("replay after kill"),
+                AdmissionOutcome::Replay { .. }
+            ));
+        }
+        assert_eq!(
+            reopened.fixture_cursor(D08R_SOURCE_A).expect("cursor"),
+            Some("fault-cursor".to_owned())
+        );
+        let counts = candidate_counts(&reopened).expect("counts");
+        assert_eq!(counts.0, 1, "exactly one admitted batch");
+        assert_eq!(counts.1, 1, "exactly one hot row");
+        assert!(matches!(
+            reopened.admit_batch(&batch).expect("second replay"),
+            AdmissionOutcome::Replay { .. }
+        ));
+        assert_eq!(candidate_counts(&reopened).expect("counts"), counts);
+        let owner = grant
+            .owner(&reopened, Some("session-fault".into()))
+            .expect("owner");
+        let (rows, _) = query_candidate_rows(
+            &reopened,
+            D08R_SOURCE_A,
+            Some("session-fault"),
+            &[owner],
+            false,
+            16,
+        )
+        .expect("query admitted row");
+        assert_eq!(rows.len(), 1);
+        reopened
+            .check_integrity()
+            .expect("admit kill final integrity");
+    }
+
+    // Telemetry admission kill before/after commit: no duplicated payload rows.
+    for point in ["telemetry-before-commit", "telemetry-after-commit"] {
+        let scratch = Scratch::new("d08r-a04-telemetry-kill");
+        let db = scratch.root.join("candidate.sqlite");
+        let marker = scratch.root.join("marker");
+        let archive = CandidateStore::create_fresh(&db).expect("create telemetry kill candidate");
+        checkpoint_truncate(archive.diagnostic_connection(), "telemetry fault setup")
+            .expect("checkpoint");
+        drop(archive);
+        assert_killed_after_marker(point, "telemetry", &db, &marker).expect("kill telemetry child");
+
+        let mut reopened = CandidateStore::open_existing(&db).expect("reopen telemetry kill");
+        reopened
+            .check_integrity()
+            .expect("telemetry kill integrity");
+        let batch = fault_telemetry_batch();
+        let binding = fault_telemetry_binding();
+        let payloads = fault_telemetry_payloads();
+        let counts_before_retry = candidate_counts(&reopened).expect("telemetry counts");
+        if point == "telemetry-before-commit" {
+            assert_eq!(counts_before_retry, (0, 0, 0, 0));
+            assert!(
+                matches!(
+                    reopened
+                        .admit_telemetry_batch(&batch, &binding, &payloads)
+                        .expect("retry telemetry commit"),
+                    AdmissionOutcome::Committed { inserted: 1, .. }
+                ),
+                "retry must commit telemetry batch once"
+            );
+        } else {
+            assert_eq!(counts_before_retry, (1, 1, 1, 0));
+            assert!(
+                matches!(
+                    reopened
+                        .admit_telemetry_batch(&batch, &binding, &payloads)
+                        .expect("replay telemetry after commit"),
+                    AdmissionOutcome::Replay { .. }
+                ),
+                "retry after committed telemetry must replay"
+            );
+        }
+        let counts_after = candidate_counts(&reopened).expect("telemetry counts after");
+        assert_eq!(counts_after, (1, 1, 1, 0));
+        assert!(matches!(
+            reopened
+                .admit_telemetry_batch(&batch, &binding, &payloads)
+                .expect("second telemetry replay"),
+            AdmissionOutcome::Replay { .. }
+        ));
+        assert_eq!(candidate_counts(&reopened).expect("counts"), counts_after);
+        reopened
+            .check_integrity()
+            .expect("telemetry final integrity");
+    }
+
+    // Compaction/recovery kill points: journal before blocks, blocks before
+    // recovery, and recovery before commit. Each reopen must preserve the
+    // four events exactly once with no journal residue.
+    for point in [
+        "compact-after-journal",
+        "compact-after-blocks",
+        "recovery-before-commit",
+    ] {
+        let scratch = Scratch::new("d08r-a04-compact-kill");
+        let db = scratch.root.join("candidate.sqlite");
+        let marker = scratch.root.join("marker");
+        let mut archive = CandidateStore::create_fresh(&db).expect("create compact kill candidate");
+        let grant = persist_usage_grant(
+            &mut archive,
+            D08R_SOURCE_A,
+            "d08r:fault:compact",
+            &["session-fault"],
+        )
+        .expect("compact kill grant");
+        let batch = make_batch(D08R_SOURCE_A, None, "compact-cursor", fault_compact_rows());
+        admit_committed(&mut archive, &batch).expect("admit compact rows");
+        checkpoint_truncate(archive.diagnostic_connection(), "compact fault setup")
+            .expect("checkpoint");
+        drop(archive);
+        assert_killed_after_marker(point, "compact", &db, &marker).expect("kill compact child");
+
+        let mut reopened = CandidateStore::open_existing(&db).expect("reopen compact kill");
+        reopened.check_integrity().expect("compact kill integrity");
+        let owner = grant
+            .owner(&reopened, Some("session-fault".into()))
+            .expect("compact owner");
+        assert_compacted_rows_once(&reopened, std::slice::from_ref(&owner))
+            .expect("rows exactly once after compact kill");
+        let journal_count: i64 = reopened
+            .diagnostic_connection()
+            .query_row("SELECT COUNT(*) FROM d14_compaction_journal", [], |row| {
+                row.get(0)
+            })
+            .expect("journal count");
+        assert_eq!(journal_count, 0, "journal must be consumed on reopen");
+
+        // Retry compaction and reopen again: idempotent, no duplication or
+        // missed events.
+        let grant_on_reopen = persist_usage_grant(
+            &mut reopened,
+            D08R_SOURCE_A,
+            "d08r:fault:compact",
+            &["session-fault"],
+        )
+        .expect("grant handle after reopen");
+        let retry = reopened
+            .compact_grant(&grant_on_reopen.handle, &[Some("session-fault".to_owned())])
+            .expect("retry compaction after recovery");
+        let _ = retry;
+        reopened.check_integrity().expect("retry compact integrity");
+        assert_compacted_rows_once(&reopened, std::slice::from_ref(&owner))
+            .expect("rows exactly once after retry compact");
+        drop(reopened);
+        let reopened_again = CandidateStore::open_existing(&db).expect("second reopen");
+        reopened_again
+            .check_integrity()
+            .expect("second reopen integrity");
+        let owner_again = grant
+            .owner(&reopened_again, Some("session-fault".into()))
+            .expect("owner second reopen");
+        assert_compacted_rows_once(&reopened_again, &[owner_again])
+            .expect("rows exactly once after second reopen");
+    }
+}
+
+#[test]
+fn v2_d08r_a04_candidate_disk_full_rolls_back_and_rejected_checkpoints_hold() {
+    let scratch = Scratch::new("d08r-a04-diskfull");
+    let db = scratch.root.join("candidate.sqlite");
+    let mut archive = CandidateStore::create_fresh(&db).expect("create disk-full candidate");
+    let grant = persist_usage_grant(
+        &mut archive,
+        D08R_SOURCE_A,
+        "d08r:diskfull:usage",
+        &["session-disk"],
+    )
+    .expect("disk-full grant");
+    let seed_batch = make_batch(
+        D08R_SOURCE_A,
+        None,
+        "seed-1",
+        vec![usage_row(
+            "seed-event",
+            0,
+            "session-disk",
+            None,
+            BASE_TIME_NS + 80_000,
+            Some(1),
+            Some(2),
+        )],
+    );
+    admit_committed(&mut archive, &seed_batch).expect("seed admission");
+    checkpoint_truncate(archive.diagnostic_connection(), "disk-full seed").expect("checkpoint");
+
+    // Rejected checkpoints: wrong cursor and duplicate key leave persisted
+    // state byte-for-byte unchanged and do not advance cursor or receipts.
+    let baseline_fingerprint = candidate_state(&archive).expect("baseline state");
+    let cursor_batch = make_batch(
+        D08R_SOURCE_A,
+        Some("wrong-cursor"),
+        "rejected-cursor",
+        vec![usage_row(
+            "rejected-cursor-event",
+            0,
+            "session-disk",
+            None,
+            BASE_TIME_NS + 80_100,
+            Some(3),
+            Some(4),
+        )],
+    );
+    let cursor_error = archive
+        .admit_batch(&cursor_batch)
+        .expect_err("wrong cursor must be rejected");
+    assert!(
+        cursor_error.contains("source cursor mismatch"),
+        "unexpected cursor rejection: {cursor_error}"
+    );
+    assert_eq!(
+        candidate_state(&archive).expect("state"),
+        baseline_fingerprint
+    );
+
+    let duplicate_batch = ObservationBatch {
+        request_id: "rejected-duplicate-request".into(),
+        source_id: D08R_SOURCE_A.into(),
+        expected_cursor: Some("seed-1".into()),
+        next_cursor: "rejected-duplicate".into(),
+        observations: vec![
+            usage_row(
+                "duplicate-event",
+                0,
+                "session-disk",
+                None,
+                BASE_TIME_NS + 80_200,
+                Some(5),
+                Some(6),
+            ),
+            usage_row(
+                "duplicate-event",
+                0,
+                "session-disk",
+                None,
+                BASE_TIME_NS + 80_201,
+                Some(7),
+                Some(8),
+            ),
+        ],
+    };
+    let duplicate_error = archive
+        .admit_batch(&duplicate_batch)
+        .expect_err("duplicate event/revision must be rejected");
+    assert!(
+        duplicate_error.contains("duplicate event/revision"),
+        "unexpected duplicate rejection: {duplicate_error}"
+    );
+    assert_eq!(
+        candidate_state(&archive).expect("state"),
+        baseline_fingerprint
+    );
+    assert_eq!(
+        archive.fixture_cursor(D08R_SOURCE_A).expect("cursor"),
+        Some("seed-1".to_owned())
+    );
+
+    // Disk-full admission: force SQLITE_FULL via max_page_count, verify full
+    // rollback and exactly-once retry after the limit is lifted.
+    let page_count: i64 = archive
+        .diagnostic_connection()
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .expect("page count");
+    archive
+        .diagnostic_connection()
+        .execute_batch(&format!("PRAGMA max_page_count = {page_count};"))
+        .expect("cap pages");
+    let before_disk_full = candidate_state(&archive).expect("state before disk full");
+    let disk_rows: Vec<StoredObservation> = (0..2048)
+        .map(|index| {
+            usage_row(
+                &format!("diskfull-{index:04}"),
+                0,
+                "session-disk",
+                None,
+                BASE_TIME_NS + 81_000 + index as u64,
+                Some(index as u64),
+                Some(index as u64 + 1),
+            )
+        })
+        .collect();
+    let disk_batch = make_batch(D08R_SOURCE_A, Some("seed-1"), "disk-cursor", disk_rows);
+    let disk_error = archive
+        .admit_batch(&disk_batch)
+        .expect_err("disk-full admission must fail");
+    assert!(
+        disk_error.to_lowercase().contains("full")
+            || disk_error.to_lowercase().contains("disk")
+            || disk_error.contains("SQLITE_FULL"),
+        "unexpected disk-full error: {disk_error}"
+    );
+    drop(archive);
+
+    let mut reopened = CandidateStore::open_existing(&db).expect("reopen after disk full");
+    reopened
+        .check_integrity()
+        .expect("integrity after disk full");
+    assert_eq!(
+        candidate_state(&reopened).expect("state after disk full"),
+        before_disk_full,
+        "disk-full admission must roll back every write"
+    );
+    assert_eq!(
+        reopened.fixture_cursor(D08R_SOURCE_A).expect("cursor"),
+        Some("seed-1".to_owned()),
+        "disk-full admission must not advance cursor"
+    );
+    admit_committed(&mut reopened, &disk_batch).expect("retry disk-full batch once");
+    assert_eq!(
+        reopened.fixture_cursor(D08R_SOURCE_A).expect("cursor"),
+        Some("disk-cursor".to_owned())
+    );
+    let after_commit = candidate_state(&reopened).expect("state after retry");
+    assert!(matches!(
+        reopened
+            .admit_batch(&disk_batch)
+            .expect("replay disk batch"),
+        AdmissionOutcome::Replay { .. }
+    ));
+    assert_eq!(
+        candidate_state(&reopened).expect("state after replay"),
+        after_commit,
+        "replayed disk-full retry must not duplicate actions"
+    );
+    let owner = grant
+        .owner(&reopened, Some("session-disk".into()))
+        .expect("disk-full owner");
+    let snapshot = reopened.snapshot().expect("disk-full snapshot");
+    let mut budgets = RangeReadBudgets::sparse();
+    budgets.max_locator_work_units = 100_000;
+    budgets.max_vm_steps = 10_000_000;
+    budgets.max_pager_page_acquisitions = 10_000_000;
+    let query = RangeHistoryQuery {
+        limit: 64,
+        snapshot_id: Some(snapshot.snapshot_id),
+        source_id: Some(D08R_SOURCE_A),
+        session_id: Some("session-disk"),
+        turn_id: None,
+        worker_filter: None,
+        before: None,
+        authorized_owners: &[owner],
+        latest_revision_only: false,
+        budgets,
+    };
+    let page_result = reopened
+        .query_candidate_in(&query, snapshot, |_| true)
+        .expect("query disk-full rows");
+    assert!(matches!(page_result.coverage, RangeCoverage::Complete));
+    assert_eq!(
+        page_result.page.observations.len(),
+        64,
+        "disk-full page capped at requested limit"
+    );
+    assert!(page_result.page.has_more);
+    let hot_count: i64 = reopened
+        .diagnostic_connection()
+        .query_row("SELECT COUNT(*) FROM d14_hot_rows", [], |row| row.get(0))
+        .expect("hot count after disk full retry");
+    assert_eq!(hot_count, 2049, "seed plus 2048 retried rows exactly once");
+    eprintln!(
+        "D08R_DISK_FULL_EVIDENCE page_rows=64 hot_count={hot_count} cursor={:?}",
+        reopened.fixture_cursor(D08R_SOURCE_A).expect("cursor")
+    );
+    reopened
+        .check_integrity()
+        .expect("final disk-full integrity");
+}
+
+// ---------------------------------------------------------------------------
+// D07 access, revocation, mixed backup/restore, corruption
+// ---------------------------------------------------------------------------
+
+fn setup_d07_archive(
+    root: &Path,
+    label: &str,
+) -> Result<(PathBuf, CandidateGrant, String, i64), String> {
+    let db = root.join(format!("{label}.sqlite"));
+    let mut archive = CandidateStore::create_fresh(&db)?;
+    let grant = persist_usage_grant(
+        &mut archive,
+        D08R_SOURCE_A,
+        &format!("d08r:d07:{label}"),
+        &["session-1", "session-2", "session-3"],
+    )?;
+    let domain = archive
+        .access_domain_for(&grant.handle)
+        .map_err(|e| e.to_string())?;
+    let batch1 = make_batch(
+        D08R_SOURCE_A,
+        None,
+        "mixed-1",
+        vec![
+            usage_row(
+                "mixed-a-1",
+                0,
+                "session-1",
+                None,
+                BASE_TIME_NS + 90_000,
+                Some(1),
+                Some(2),
+            ),
+            usage_row(
+                "mixed-a-2",
+                0,
+                "session-1",
+                None,
+                BASE_TIME_NS + 90_100,
+                Some(3),
+                Some(4),
+            ),
+        ],
+    );
+    let batch2 = make_batch(
+        D08R_SOURCE_A,
+        Some("mixed-1"),
+        "mixed-2",
+        vec![
+            usage_row(
+                "mixed-b-1",
+                0,
+                "session-2",
+                None,
+                BASE_TIME_NS + 90_200,
+                Some(5),
+                Some(6),
+            ),
+            usage_row(
+                "mixed-b-2",
+                1,
+                "session-2",
+                None,
+                BASE_TIME_NS + 90_300,
+                Some(0),
+                None,
+            ),
+        ],
+    );
+    admit_committed(&mut archive, &batch1)?;
+    admit_committed(&mut archive, &batch2)?;
+    let source_key = candidate_source_key(&archive, D08R_SOURCE_A)?;
+    archive.compact_grant(&grant.handle, &[Some("session-1".to_owned())])?;
+    checkpoint_truncate(archive.diagnostic_connection(), "D07 setup")?;
+    archive.check_integrity()?;
+    Ok((db, grant, domain, source_key))
+}
+
+#[test]
+fn v2_d08r_d07_access_candidate_grant_revocation_backup_restore() {
+    let scratch = Scratch::new("d08r-d07-access");
+    let (db, grant_a, domain_a, source_key) =
+        setup_d07_archive(&scratch.root, "access").expect("setup access archive");
+    let restored_db = scratch.root.join("access-restored.sqlite");
+    let mut archive = CandidateStore::open_existing(&db).expect("open access archive");
+
+    // Fresh distinct grant B archives its own evidence before grant A is
+    // revoked. Candidate InlineReplay compaction reads every existing block to
+    // build its key index, so revoking a prior block's grant blocks later
+    // compaction writes (fail-closed). Grant B therefore archives while A is
+    // active, and its archived evidence must remain readable after restore.
+    let grant_b = persist_usage_grant(
+        &mut archive,
+        D08R_SOURCE_A,
+        "d08r:d07:access-b",
+        &["session-3"],
+    )
+    .expect("fresh grant B");
+    let domain_b = archive
+        .access_domain_for(&grant_b.handle)
+        .map_err(|e| e.to_string())
+        .expect("domain B");
+    assert_ne!(domain_a, domain_b);
+    let batch_b = make_batch(
+        D08R_SOURCE_A,
+        Some("mixed-2"),
+        "mixed-3",
+        vec![usage_row(
+            "fresh-b-1",
+            0,
+            "session-3",
+            None,
+            BASE_TIME_NS + 91_000,
+            Some(9),
+            Some(10),
+        )],
+    );
+    admit_committed(&mut archive, &batch_b).expect("admit fresh B evidence");
+    archive
+        .compact_grant(&grant_b.handle, &[Some("session-3".to_owned())])
+        .expect("compact fresh B evidence");
+    let owner_b = grant_b
+        .owner(&archive, Some("session-3".into()))
+        .expect("owner B");
+    let replay_handle_b = grant_b.session_handle(Some("session-3".to_owned()));
+    assert!(
+        matches!(
+            archive
+                .exact_replay(&replay_handle_b, source_key, "fresh-b-1", 0)
+                .expect("pre-revoke B replay"),
+            Some(CandidateReplay::Archived { .. })
+        ),
+        "B archived replay must work once archived"
+    );
+
+    let owner_a1 = grant_a
+        .owner(&archive, Some("session-1".into()))
+        .expect("owner a1");
+    let replay_handle_a1 = grant_a.session_handle(Some("session-1".to_owned()));
+    assert!(
+        matches!(
+            archive
+                .exact_replay(&replay_handle_a1, source_key, "mixed-a-1", 0)
+                .expect("pre-revoke replay"),
+            Some(CandidateReplay::Archived { .. })
+        ),
+        "archived replay must work before revocation"
+    );
+    let pre_rows = query_candidate_rows(
+        &archive,
+        D08R_SOURCE_A,
+        Some("session-1"),
+        std::slice::from_ref(&owner_a1),
+        false,
+        64,
+    )
+    .expect("pre-revoke read")
+    .0;
+    assert_eq!(pre_rows.len(), 2);
+
+    // Revoke grant A: authenticate, query (even with pre-captured owner),
+    // archive compaction, and exact replay all reject.
+    assert!(grant_a.revoke(&mut archive).expect("revoke grant A"));
+    assert!(matches!(
+        archive.authenticate_session(&grant_a.handle, None),
+        Err(CandidateError::GrantChanged)
+    ));
+    let query_error = query_candidate_rows(
+        &archive,
+        D08R_SOURCE_A,
+        Some("session-1"),
+        std::slice::from_ref(&owner_a1),
+        false,
+        64,
+    )
+    .expect_err("revoked owner query must fail");
+    assert!(
+        query_error.contains("GrantChanged")
+            || query_error.contains("grant changed")
+            || query_error.contains("revoked"),
+        "unexpected revoked query error: {query_error}"
+    );
+    let compact_error = archive
+        .compact_grant(&grant_a.handle, &[Some("session-2".to_owned())])
+        .expect_err("revoked grant compaction must fail");
+    assert!(
+        compact_error.contains("grant changed") || compact_error.contains("revoked"),
+        "unexpected revoked compaction error: {compact_error}"
+    );
+    assert!(matches!(
+        archive.exact_replay(&replay_handle_a1, source_key, "mixed-a-1", 0),
+        Err(CandidateError::GrantChanged)
+    ));
+    archive
+        .check_integrity()
+        .expect("revoked archive integrity");
+
+    // Backup and restore preserve the revocation and mixed-tier rows.
+    checkpoint_truncate(archive.diagnostic_connection(), "access backup").expect("checkpoint");
+    drop(archive);
+    d08::copy_sqlite_family(&db, &restored_db);
+    d08::assert_quiescent_sqlite_copy(&restored_db);
+    let mut restored = CandidateStore::open_existing(&restored_db).expect("open restored access");
+    restored
+        .check_integrity()
+        .expect("restored access integrity");
+    assert!(matches!(
+        restored.authenticate_session(&grant_a.handle, None),
+        Err(CandidateError::GrantChanged)
+    ));
+    let restored_error = query_candidate_rows(
+        &restored,
+        D08R_SOURCE_A,
+        Some("session-1"),
+        std::slice::from_ref(&owner_a1),
+        false,
+        64,
+    )
+    .expect_err("restored revoked owner query must fail");
+    assert!(
+        restored_error.contains("GrantChanged")
+            || restored_error.contains("grant changed")
+            || restored_error.contains("revoked"),
+        "unexpected restored revoked query error: {restored_error}"
+    );
+    assert!(matches!(
+        restored.exact_replay(&replay_handle_a1, source_key, "mixed-a-1", 0),
+        Err(CandidateError::GrantChanged)
+    ));
+    let restored_compact_error = restored
+        .compact_grant(&grant_a.handle, &[Some("session-2".to_owned())])
+        .expect_err("restored revoked compaction must fail");
+    assert!(
+        restored_compact_error.contains("grant changed")
+            || restored_compact_error.contains("revoked"),
+        "unexpected restored revoked compaction error: {restored_compact_error}"
+    );
+
+    // Fresh grant B remains active across backup/restore and authorizes only
+    // its own domain/session; old granted rows and archived block A stay
+    // isolated to domain A.
+    assert!(restored.authenticate_session(&grant_b.handle, None).is_ok());
+    let restored_b = query_candidate_rows(
+        &restored,
+        D08R_SOURCE_A,
+        Some("session-3"),
+        std::slice::from_ref(&owner_b),
+        false,
+        64,
+    )
+    .expect("restored grant B archived read")
+    .0;
+    assert_eq!(restored_b.len(), 1);
+    assert_eq!(restored_b[0].event_id, "fresh-b-1");
+    assert_eq!(
+        restored_b[0].identity.session_id.as_deref(),
+        Some("session-3")
+    );
+    assert!(
+        matches!(
+            restored
+                .exact_replay(&replay_handle_b, source_key, "fresh-b-1", 0)
+                .expect("restored B replay"),
+            Some(CandidateReplay::Archived { .. })
+        ),
+        "grant B archived replay must survive restore"
+    );
+    let old_visibility = query_candidate_rows(
+        &restored,
+        D08R_SOURCE_A,
+        Some("session-1"),
+        std::slice::from_ref(&owner_b),
+        false,
+        64,
+    )
+    .expect("wrong session B query");
+    assert!(old_visibility.0.is_empty());
+
+    let after_restore = make_batch(
+        D08R_SOURCE_A,
+        Some("mixed-3"),
+        "mixed-4",
+        vec![usage_row(
+            "fresh-b-2",
+            0,
+            "session-3",
+            None,
+            BASE_TIME_NS + 91_100,
+            Some(11),
+            Some(12),
+        )],
+    );
+    admit_committed(&mut restored, &after_restore)
+        .expect("admit fresh hot B evidence after restore");
+    let rows_b = query_candidate_rows(
+        &restored,
+        D08R_SOURCE_A,
+        Some("session-3"),
+        &[owner_b],
+        false,
+        64,
+    )
+    .expect("fresh grant B mixed-tier read")
+    .0;
+    assert_eq!(rows_b.len(), 2, "archived B plus fresh hot B evidence");
+    let event_ids: BTreeSet<&str> = rows_b.iter().map(|row| row.event_id.as_str()).collect();
+    assert_eq!(event_ids, BTreeSet::from(["fresh-b-1", "fresh-b-2"]));
+    assert!(
+        rows_b
+            .iter()
+            .all(|row| row.identity.session_id.as_deref() == Some("session-3"))
+    );
+
+    let domains: Vec<String> = {
+        let mut statement = restored
+            .diagnostic_connection()
+            .prepare("SELECT DISTINCT access_domain FROM d14_directory ORDER BY access_domain")
+            .expect("prepare domains");
+        statement
+            .query_map([], |row| row.get(0))
+            .expect("query domains")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect domains")
+    };
+    assert!(domains.contains(&domain_a), "old archived domain retained");
+    assert!(domains.contains(&domain_b), "fresh archived domain present");
+    restored.check_integrity().expect("final access integrity");
+}
+
+#[test]
+fn v2_d08r_d07_mixed_candidate_backup_restore_table_parity() {
+    let scratch = Scratch::new("d08r-d07-mixed");
+    let (db, grant, _domain, _source_key) =
+        setup_d07_archive(&scratch.root, "mixed").expect("setup mixed archive");
+    let restored_db = scratch.root.join("mixed-restored.sqlite");
+    let v1_path = scratch.root.join("mixed-v1.sqlite");
+    let mut v1 = Store::open_fresh_with_page_size(&v1_path, 4096).expect("V1 mixed baseline");
+    let batch1 = make_batch(
+        D08R_SOURCE_A,
+        None,
+        "mixed-1",
+        vec![
+            usage_row(
+                "mixed-a-1",
+                0,
+                "session-1",
+                None,
+                BASE_TIME_NS + 90_000,
+                Some(1),
+                Some(2),
+            ),
+            usage_row(
+                "mixed-a-2",
+                0,
+                "session-1",
+                None,
+                BASE_TIME_NS + 90_100,
+                Some(3),
+                Some(4),
+            ),
+        ],
+    );
+    let batch2 = make_batch(
+        D08R_SOURCE_A,
+        Some("mixed-1"),
+        "mixed-2",
+        vec![
+            usage_row(
+                "mixed-b-1",
+                0,
+                "session-2",
+                None,
+                BASE_TIME_NS + 90_200,
+                Some(5),
+                Some(6),
+            ),
+            usage_row(
+                "mixed-b-2",
+                1,
+                "session-2",
+                None,
+                BASE_TIME_NS + 90_300,
+                Some(0),
+                None,
+            ),
+        ],
+    );
+    v1.commit_batch(&batch1).expect("V1 admit batch1");
+    v1.commit_batch(&batch2).expect("V1 admit batch2");
+
+    let archive = CandidateStore::open_existing(&db).expect("open mixed archive");
+    let owner_a1 = grant
+        .owner(&archive, Some("session-1".into()))
+        .expect("mixed owner 1");
+    let owner_a2 = grant
+        .owner(&archive, Some("session-2".into()))
+        .expect("mixed owner 2");
+    let owners = vec![owner_a1, owner_a2];
+    let (source_rows, source_work) =
+        query_candidate_rows(&archive, D08R_SOURCE_A, None, &owners, false, 64)
+            .expect("source mixed query");
+    assert_eq!(source_rows.len(), 4);
+    assert!(
+        source_work.block_reads >= 1,
+        "mixed archive must read a block"
+    );
+    let v1_all = collect_v1(&v1, D08R_SOURCE_A, None, 2).expect("V1 mixed all query");
+    assert_pages_equal("mixed source candidate vs V1", &v1_all, &source_rows)
+        .expect("mixed source vs V1 parity");
+
+    checkpoint_truncate(archive.diagnostic_connection(), "mixed backup").expect("checkpoint");
+    assert_eq!(
+        archive
+            .fixture_cursor(D08R_SOURCE_A)
+            .expect("source cursor"),
+        Some("mixed-2".to_owned())
+    );
+    let source_tables = candidate_state(&archive).expect("source tables");
+    drop(archive);
+    d08::copy_sqlite_family(&db, &restored_db);
+    d08::assert_quiescent_sqlite_copy(&restored_db);
+    let restored = CandidateStore::open_existing(&restored_db).expect("open mixed restored");
+    restored
+        .check_integrity()
+        .expect("mixed restored integrity");
+    assert_eq!(
+        candidate_state(&restored).expect("restored tables"),
+        source_tables,
+        "restored candidate table rows must match source row by row"
+    );
+    assert_eq!(
+        restored
+            .fixture_cursor(D08R_SOURCE_A)
+            .expect("restored cursor"),
+        Some("mixed-2".to_owned())
+    );
+    let owners_restored = vec![
+        grant
+            .owner(&restored, Some("session-1".into()))
+            .expect("restored owner 1"),
+        grant
+            .owner(&restored, Some("session-2".into()))
+            .expect("restored owner 2"),
+    ];
+    let (restored_rows, restored_work) =
+        query_candidate_rows(&restored, D08R_SOURCE_A, None, &owners_restored, false, 64)
+            .expect("restored mixed query");
+    assert_pages_equal("mixed restored candidate vs V1", &v1_all, &restored_rows)
+        .expect("mixed restored vs V1 parity");
+    assert_pages_equal("mixed source vs restored", &source_rows, &restored_rows)
+        .expect("mixed source vs restored parity");
+    assert_eq!(source_work.block_reads, restored_work.block_reads);
+    assert_eq!(source_work.decoded_records, restored_work.decoded_records);
+    assert_eq!(source_work.decoded_bytes, restored_work.decoded_bytes);
+}
+
+fn copy_family(src: &Path, dst: &Path) -> Result<(), String> {
+    d08::copy_sqlite_family(src, dst);
+    d08::assert_quiescent_sqlite_copy(dst);
+    Ok(())
+}
+
+fn query_corrupt_path(path: &Path, grant: &CandidateGrant, session: &str) -> Result<usize, String> {
+    let archive = CandidateStore::open_existing(path)?;
+    let owner = grant.owner(&archive, Some(session.to_owned()))?;
+    let rows = run_query_against(&archive, D08R_SOURCE_A, Some(session), &[owner])?;
+    Ok(rows.len())
+}
+
+#[test]
+fn v2_d08r_d07_corrupt_candidate_rejects_backup_reads_and_restore() {
+    let scratch = Scratch::new("d08r-d07-corrupt");
+    let (db, grant, _domain, source_key) =
+        setup_d07_archive(&scratch.root, "corrupt").expect("setup corrupt archive");
+    let valid_backup = scratch.root.join("valid-backup.sqlite");
+    candidate_backup_preflight(&db, &valid_backup).expect("valid backup preflight");
+    assert!(valid_backup.exists());
+
+    // 1. Block frame zeroed: D14 helper and direct read/integrity reject.
+    let corrupt_block = scratch.root.join("corrupt-block.sqlite");
+    assert!(
+        corrupt_candidate_block_is_rejected(&db, &corrupt_block),
+        "zeroed compact block must be rejected"
+    );
+    let corrupt_store = CandidateStore::open_existing(&corrupt_block).expect("open corrupt block");
+    assert!(corrupt_store.check_integrity().is_err());
+    let block_query_error = query_corrupt_path(&corrupt_block, &grant, "session-1")
+        .expect_err("corrupt block read must fail");
+    assert!(
+        block_query_error.contains("corrupt") || block_query_error.contains("Corrupt"),
+        "unexpected corrupt block read error: {block_query_error}"
+    );
+    let corrupt_backup_dest = scratch.root.join("corrupt-block-backup.sqlite");
+    assert!(
+        candidate_backup_preflight(&corrupt_block, &corrupt_backup_dest).is_err(),
+        "corrupt block backup preflight must fail"
+    );
+    assert!(
+        !corrupt_backup_dest.exists(),
+        "failed backup must leave no destination"
+    );
+
+    // 2. Directory metadata tampered: integrity, read, and backup reject.
+    let corrupt_dir = scratch.root.join("corrupt-dir.sqlite");
+    copy_family(&db, &corrupt_dir).expect("copy dir corruption");
+    {
+        let connection = Connection::open(&corrupt_dir).expect("open dir corruption db");
+        let changed = connection
+            .execute(
+                "UPDATE d14_directory SET record_count = record_count + 1
+                 WHERE block_id = (SELECT MIN(block_id) FROM d14_directory)",
+                [],
+            )
+            .expect("tamper directory record count");
+        assert_eq!(changed, 1);
+        checkpoint_truncate(&connection, "dir corruption").expect("checkpoint dir corruption");
+    }
+    let dir_store = CandidateStore::open_existing(&corrupt_dir).expect("open dir corrupt");
+    let dir_integrity_error = dir_store
+        .check_integrity()
+        .expect_err("tampered directory must fail integrity");
+    assert!(
+        dir_integrity_error.contains("directory") || dir_integrity_error.contains("block"),
+        "unexpected directory integrity error: {dir_integrity_error}"
+    );
+    let dir_query_error = query_corrupt_path(&corrupt_dir, &grant, "session-1")
+        .expect_err("tampered directory read must fail");
+    assert!(
+        dir_query_error.contains("corrupt") || dir_query_error.contains("Corrupt"),
+        "unexpected directory read error: {dir_query_error}"
+    );
+    let dir_backup_dest = scratch.root.join("corrupt-dir-backup.sqlite");
+    assert!(candidate_backup_preflight(&corrupt_dir, &dir_backup_dest).is_err());
+    assert!(!dir_backup_dest.exists());
+
+    // 3. Hot payload tampered: integrity, hot read, exact replay, backup reject.
+    let corrupt_hot = scratch.root.join("corrupt-hot.sqlite");
+    copy_family(&db, &corrupt_hot).expect("copy hot corruption");
+    {
+        let connection = Connection::open(&corrupt_hot).expect("open hot corruption db");
+        let changed = connection
+            .execute(
+                "UPDATE d14_hot_rows SET payload = CAST('{\"kind\":\"usage\"}' AS BLOB)
+                 WHERE session_id = 'session-2' AND event_id = 'mixed-b-1'
+                   AND revision = 0",
+                [],
+            )
+            .expect("tamper hot payload");
+        assert_eq!(changed, 1);
+        checkpoint_truncate(&connection, "hot corruption").expect("checkpoint hot corruption");
+    }
+    let hot_store = CandidateStore::open_existing(&corrupt_hot).expect("open hot corrupt");
+    let hot_integrity_error = hot_store
+        .check_integrity()
+        .expect_err("tampered hot payload must fail integrity");
+    assert!(
+        hot_integrity_error.contains("hot row payload digest mismatch"),
+        "unexpected hot integrity error: {hot_integrity_error}"
+    );
+    let hot_query_error = query_corrupt_path(&corrupt_hot, &grant, "session-2")
+        .expect_err("tampered hot read must fail");
+    assert!(
+        hot_query_error.contains("corrupt") || hot_query_error.contains("Corrupt"),
+        "unexpected hot read error: {hot_query_error}"
+    );
+    let replay_handle_b = grant.session_handle(Some("session-2".to_owned()));
+    assert!(
+        matches!(
+            hot_store.exact_replay(&replay_handle_b, source_key, "mixed-b-1", 0),
+            Err(CandidateError::Corrupt(_))
+        ),
+        "tampered hot exact replay must return Corrupt"
+    );
+    let hot_backup_dest = scratch.root.join("corrupt-hot-backup.sqlite");
+    assert!(candidate_backup_preflight(&corrupt_hot, &hot_backup_dest).is_err());
+    assert!(!hot_backup_dest.exists());
+
+    // 4. Missing directory row and revision index tamper: integrity and backup
+    // preflight reject (open_existing alone does not certify integrity).
+    let corrupt_missing_dir = scratch.root.join("missing-dir.sqlite");
+    copy_family(&db, &corrupt_missing_dir).expect("copy missing dir");
+    {
+        let connection = Connection::open(&corrupt_missing_dir).expect("open missing dir db");
+        connection
+            .execute("DELETE FROM d14_directory", [])
+            .expect("delete directory rows");
+        checkpoint_truncate(&connection, "missing dir").expect("checkpoint missing dir");
+    }
+    let missing_store = CandidateStore::open_existing(&corrupt_missing_dir)
+        .expect("missing directory opens before integrity check");
+    assert!(
+        missing_store
+            .check_integrity()
+            .expect_err("missing directory must fail integrity")
+            .contains("missing directory"),
+        "unexpected missing directory error"
+    );
+    let missing_backup_dest = scratch.root.join("missing-dir-backup.sqlite");
+    assert!(candidate_backup_preflight(&corrupt_missing_dir, &missing_backup_dest).is_err());
+    assert!(!missing_backup_dest.exists());
+
+    let corrupt_revisions = scratch.root.join("corrupt-revisions.sqlite");
+    copy_family(&db, &corrupt_revisions).expect("copy revision corruption");
+    {
+        let connection = Connection::open(&corrupt_revisions).expect("open revision db");
+        let changed = connection
+            .execute(
+                "DELETE FROM d14_event_revisions WHERE event_id = 'mixed-b-2' AND revision = 1",
+                [],
+            )
+            .expect("tamper revision index");
+        assert_eq!(changed, 1);
+        checkpoint_truncate(&connection, "revision corruption").expect("checkpoint revisions");
+    }
+    let revision_store = CandidateStore::open_existing(&corrupt_revisions)
+        .expect("revision corruption opens before integrity check");
+    assert!(
+        revision_store
+            .check_integrity()
+            .expect_err("tampered revision index must fail integrity")
+            .contains("revision index"),
+        "unexpected revision integrity error"
+    );
+    let revision_backup_dest = scratch.root.join("corrupt-revisions-backup.sqlite");
+    assert!(candidate_backup_preflight(&corrupt_revisions, &revision_backup_dest).is_err());
+    assert!(!revision_backup_dest.exists());
+
+    // An uncorrupted source still passes the same backup preflight after
+    // all corruption cases, proving the rejection is tied to corruption.
+    let valid_again = scratch.root.join("valid-backup-again.sqlite");
+    candidate_backup_preflight(&db, &valid_again).expect("valid backup remains accepted");
+}
+
+// ---------------------------------------------------------------------------
+// Strict runtime pager evidence on the candidate SHA
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PagerEnforcement {
+    SampledSqliteProgress,
+    ExactInEngineAcquisitionCap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProofVerdict {
+    Pass,
+    Blocked(&'static str),
+}
+
+impl ProofVerdict {
+    fn is_pass(self) -> bool {
+        matches!(self, Self::Pass)
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "Pass",
+            Self::Blocked(_) => "Blocked",
+        }
+    }
+}
+
+fn hard_pager_bound_verdict(
+    enforcement: PagerEnforcement,
+    maximum: u64,
+    observed: u64,
+    overshoot: u64,
+) -> ProofVerdict {
+    match enforcement {
+        PagerEnforcement::ExactInEngineAcquisitionCap if observed <= maximum && overshoot == 0 => {
+            ProofVerdict::Pass
+        }
+        PagerEnforcement::ExactInEngineAcquisitionCap => {
+            ProofVerdict::Blocked("exact acquisition cap was exceeded")
+        }
+        PagerEnforcement::SampledSqliteProgress => ProofVerdict::Blocked(
+            "SQLite progress sampling reads cache counters after acquisition; one VM opcode can overshoot the ceiling",
+        ),
+    }
+}
+
+fn runtime_sql_accounting_closes(
+    pager_acquisitions: u64,
+    progress_callbacks: u64,
+    completed_statements: u64,
+    sqlite_vm_steps: u64,
+    overshoot: u64,
+    enforcement: PagerEnforcement,
+) -> ProofVerdict {
+    let pager_work = pager_acquisitions > 0 || progress_callbacks > 0;
+    if pager_work && (completed_statements == 0 || sqlite_vm_steps == 0) {
+        return ProofVerdict::Blocked(
+            "SQL work occurred without exact completed-statement VM accounting",
+        );
+    }
+    if overshoot > 0 {
+        return ProofVerdict::Blocked("observed pager acquisition overshoot");
+    }
+    match enforcement {
+        PagerEnforcement::SampledSqliteProgress => ProofVerdict::Blocked(
+            "sampled SQLite progress cannot prove no unaccounted work inside a VM opcode",
+        ),
+        PagerEnforcement::ExactInEngineAcquisitionCap => ProofVerdict::Pass,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExactRuntimeSqlAccounting {
+    schema_prewarmed: bool,
+    engine_fetch_attempts: u64,
+    engine_page_grants: u64,
+    engine_fetch_denials: u64,
+    attached_page_grants: u64,
+    attached_lookup_grants: u64,
+    detached_grants: u64,
+    caches_created: u64,
+    caches_destroyed: u64,
+    pager_acquisitions: u64,
+    progress_callbacks: u64,
+    completed_statements: u64,
+    sqlite_vm_steps: u64,
+    overshoot: u64,
+    enforcement: PagerEnforcement,
+}
+
+fn exact_runtime_sql_accounting_verdict(accounting: ExactRuntimeSqlAccounting) -> ProofVerdict {
+    match accounting.enforcement {
+        PagerEnforcement::SampledSqliteProgress => {
+            return ProofVerdict::Blocked(
+                "sampled SQLite progress cannot prove no unaccounted work inside a VM opcode",
+            );
+        }
+        PagerEnforcement::ExactInEngineAcquisitionCap => {}
+    }
+    if !accounting.schema_prewarmed {
+        return ProofVerdict::Blocked(
+            "SQLite schema initialization runs internal SQL before trace/profile accounting",
+        );
+    }
+    if accounting.engine_fetch_denials > 0 {
+        return ProofVerdict::Blocked("exact pager cap denied a page fetch");
+    }
+    if accounting.engine_fetch_attempts
+        != accounting.engine_page_grants + accounting.engine_fetch_denials
+    {
+        return ProofVerdict::Blocked(
+            "engine page-fetch attempts were not classified as grants or denials",
+        );
+    }
+    if accounting.engine_page_grants
+        != accounting.attached_page_grants
+            + accounting.attached_lookup_grants
+            + accounting.detached_grants
+    {
+        return ProofVerdict::Blocked(
+            "engine page grants were not fully attributed to attached or transient caches",
+        );
+    }
+    if accounting.pager_acquisitions != accounting.attached_page_grants {
+        return ProofVerdict::Blocked(
+            "DBSTATUS pager acquisitions do not match exact attached page grants",
+        );
+    }
+    if accounting.caches_created != accounting.caches_destroyed {
+        return ProofVerdict::Blocked(
+            "transient SQLite page-cache lifecycle did not close within the window",
+        );
+    }
+    if accounting.detached_grants > 0 && accounting.caches_created == 0 {
+        return ProofVerdict::Blocked(
+            "detached page grants occurred without a transient page cache",
+        );
+    }
+    let pager_work = accounting.engine_page_grants > 0
+        || accounting.pager_acquisitions > 0
+        || accounting.progress_callbacks > 0;
+    if pager_work && (accounting.completed_statements == 0 || accounting.sqlite_vm_steps == 0) {
+        return ProofVerdict::Blocked(
+            "SQL work occurred without exact completed-statement VM accounting",
+        );
+    }
+    if accounting.engine_page_grants > 0 && accounting.progress_callbacks == 0 {
+        return ProofVerdict::Blocked("pager work occurred without runtime progress callbacks");
+    }
+    if accounting.overshoot > 0 {
+        return ProofVerdict::Blocked("observed pager acquisition overshoot");
+    }
+    ProofVerdict::Pass
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DecodeMemoryApproval {
+    Missing,
+    Approved {
+        max_peak_requested_bytes: u64,
+        max_retained_requested_bytes: u64,
+        max_stack_scratch_bytes: u64,
+        max_process_peak_kib: u64,
+    },
+}
+
+const DECODE_MEMORY_APPROVAL: DecodeMemoryApproval = DecodeMemoryApproval::Missing;
+const DECODE_MEMORY_OWNER_DECISION_REQUIRED: &str = "owner approval of numeric limits for four decoder units: max_peak_requested_bytes, max_retained_requested_bytes, max_stack_scratch_bytes, max_process_peak_kib";
+
+fn decode_memory_verdict(
+    approval: DecodeMemoryApproval,
+    measured_peak_requested_bytes: u64,
+    measured_retained_requested_bytes: u64,
+    measured_stack_scratch_bytes: u64,
+    measured_process_peak_kib: u64,
+) -> ProofVerdict {
+    match approval {
+        DecodeMemoryApproval::Missing => ProofVerdict::Blocked(
+            "no independently reviewed numeric decode-memory limit; measured allocation is not an approved ceiling",
+        ),
+        DecodeMemoryApproval::Approved {
+            max_peak_requested_bytes,
+            max_retained_requested_bytes,
+            max_stack_scratch_bytes,
+            max_process_peak_kib,
+        } => {
+            if measured_peak_requested_bytes <= max_peak_requested_bytes
+                && measured_retained_requested_bytes <= max_retained_requested_bytes
+                && measured_stack_scratch_bytes <= max_stack_scratch_bytes
+                && measured_process_peak_kib <= max_process_peak_kib
+            {
+                ProofVerdict::Pass
+            } else {
+                ProofVerdict::Blocked(
+                    "decoder allocation, stack scratch, or process peak exceeded the approved numeric limit",
+                )
+            }
+        }
+    }
+}
+
+fn pager_budgets(pager_limit: u64) -> RangeReadBudgets {
+    let mut budgets = RangeReadBudgets::sparse();
+    budgets.max_candidate_keys = 4096;
+    budgets.max_directory_entries = 1024;
+    budgets.max_decoded_records = 512;
+    budgets.max_decoded_bytes = 4 * 1024 * 1024;
+    budgets.max_block_reads = 32;
+    budgets.max_latest_revision_rows = 16;
+    budgets.max_locator_work_units = 1_000_000;
+    budgets.max_vm_steps = 100_000_000;
+    budgets.max_pager_page_acquisitions = pager_limit;
+    budgets
+}
+
+struct PagerRun {
+    outcome: Result<RangeHistoryResult, D11Error>,
+    pager: agenturm_sqlite_metrics::PagerPageAcquisitions,
+    engine: pcache::CapSnapshot,
+}
+
+fn run_candidate_pager_read(
+    path: &Path,
+    grant: &GrantHandle,
+    prewarm_schema: bool,
+    cap: u64,
+    pager_limit: u64,
+) -> Result<PagerRun, String> {
+    pcache::reset(u64::MAX);
+    let archive = CandidateStore::open_existing(path)?;
+    if prewarm_schema {
+        let tables: i64 = archive
+            .diagnostic_connection()
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+            .map_err(|e| format!("prewarm schema: {e}"))?;
+        assert!(tables > 0, "schema prewarm must load candidate schema");
+        let _: (i64, i64) = archive
+            .diagnostic_connection()
+            .query_row(
+                "SELECT history_watermark, hot_row_count FROM d14_meta WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| format!("prewarm meta: {e}"))?;
+    }
+    let mut owners = Vec::new();
+    for session in ["session-pager-0", "session-pager-1"] {
+        owners.push(
+            archive
+                .authenticate_session(grant, Some(session.to_owned()))
+                .map_err(|e| format!("pager owner {session}: {e}"))?
+                .owner,
+        );
+    }
+    let snapshot = archive.snapshot().map_err(|e| e.to_string())?;
+    let connection = archive.diagnostic_connection();
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|e| format!("begin pager tx: {e}"))?;
+    let outer_pager =
+        PagerPageScope::start(connection).map_err(|e| format!("start outer pager: {e}"))?;
+    pcache::reset(cap);
+    let query = RangeHistoryQuery {
+        limit: 64,
+        snapshot_id: Some(snapshot.snapshot_id),
+        source_id: Some(D08R_SOURCE_A),
+        session_id: None,
+        turn_id: None,
+        worker_filter: None,
+        before: None,
+        authorized_owners: &owners,
+        latest_revision_only: false,
+        budgets: pager_budgets(pager_limit),
+    };
+    let outcome = query_candidate(&transaction, &query, snapshot, |_| true);
+    let engine = pcache::snapshot();
+    let pager = outer_pager
+        .snapshot()
+        .map_err(|e| format!("snapshot outer pager: {e}"))?;
+    let _ = transaction.rollback();
+    Ok(PagerRun {
+        outcome,
+        pager,
+        engine,
+    })
+}
+
+fn pager_exact_accounting(
+    prewarmed: bool,
+    pager: agenturm_sqlite_metrics::PagerPageAcquisitions,
+    engine: pcache::CapSnapshot,
+    result: &RangeHistoryResult,
+) -> ExactRuntimeSqlAccounting {
+    ExactRuntimeSqlAccounting {
+        schema_prewarmed: prewarmed,
+        engine_fetch_attempts: engine.attempts,
+        engine_page_grants: engine.granted,
+        engine_fetch_denials: engine.denied,
+        attached_page_grants: engine.attached_page_grants,
+        attached_lookup_grants: engine.attached_lookup_grants,
+        detached_grants: engine.detached_grants,
+        caches_created: engine.caches_created,
+        caches_destroyed: engine.caches_destroyed,
+        pager_acquisitions: pager.page_acquisitions(),
+        progress_callbacks: result.work.progress_callbacks,
+        completed_statements: result.work.completed_sql_statements,
+        sqlite_vm_steps: result.work.sqlite_vm_steps,
+        overshoot: result.work.pager_page_acquisition_overshoot,
+        enforcement: PagerEnforcement::ExactInEngineAcquisitionCap,
+    }
+}
+
+fn seed_pager_candidate(path: &Path) -> Result<GrantHandle, String> {
+    let mut archive = CandidateStore::create_fresh(path)?;
+    let grant = persist_usage_grant(
+        &mut archive,
+        D08R_SOURCE_A,
+        "d08r:pager:strict",
+        &["session-pager-0", "session-pager-1"],
+    )?;
+    let rows = vec![
+        usage_row(
+            "pager-p0-1",
+            0,
+            "session-pager-0",
+            None,
+            BASE_TIME_NS + 100_000,
+            Some(1),
+            Some(2),
+        ),
+        usage_row(
+            "pager-p0-2",
+            0,
+            "session-pager-0",
+            None,
+            BASE_TIME_NS + 100_100,
+            Some(3),
+            Some(4),
+        ),
+        usage_row(
+            "pager-p0-3",
+            0,
+            "session-pager-0",
+            None,
+            BASE_TIME_NS + 100_200,
+            Some(5),
+            Some(6),
+        ),
+        usage_row(
+            "pager-p0-4",
+            0,
+            "session-pager-0",
+            None,
+            BASE_TIME_NS + 100_300,
+            Some(7),
+            Some(8),
+        ),
+        usage_row(
+            "pager-p1-1",
+            0,
+            "session-pager-1",
+            None,
+            BASE_TIME_NS + 100_400,
+            Some(9),
+            Some(10),
+        ),
+        usage_row(
+            "pager-p1-2",
+            0,
+            "session-pager-1",
+            None,
+            BASE_TIME_NS + 100_500,
+            Some(11),
+            Some(12),
+        ),
+        usage_row(
+            "pager-p1-3",
+            0,
+            "session-pager-1",
+            None,
+            BASE_TIME_NS + 100_600,
+            Some(13),
+            Some(14),
+        ),
+        usage_row(
+            "pager-p1-4",
+            0,
+            "session-pager-1",
+            None,
+            BASE_TIME_NS + 100_700,
+            Some(15),
+            Some(16),
+        ),
+    ];
+    let batch = make_batch(D08R_SOURCE_A, None, "pager-1", rows);
+    admit_committed(&mut archive, &batch)?;
+    archive.compact_grant(&grant.handle, &[Some("session-pager-0".to_owned())])?;
+    checkpoint_truncate(archive.diagnostic_connection(), "pager seed")?;
+    archive.check_integrity()?;
+    Ok(grant.handle)
+}
+
+#[test]
+#[ignore]
+fn v2_d08r_strict_pager_child_probe() {
+    if env::var_os(PAGER_CHILD_ENV).is_none() {
+        return;
+    }
+    pcache::install();
+    let scratch = Scratch::new("d08r-pager-child");
+    let path = scratch.root.join("pager.sqlite");
+    let grant = seed_pager_candidate(&path).expect("seed pager candidate");
+
+    let baseline_run = run_candidate_pager_read(&path, &grant, true, u64::MAX, 10_000_000)
+        .expect("baseline pager run");
+    let baseline = match &baseline_run.outcome {
+        Ok(result) => {
+            assert!(
+                matches!(result.coverage, RangeCoverage::Complete),
+                "baseline candidate read must be Complete"
+            );
+            assert_eq!(result.page.observations.len(), 8);
+            result
+        }
+        Err(error) => panic!("baseline candidate read failed: {error:?}"),
+    };
+    let baseline_engine = baseline_run.engine;
+    let baseline_pager = baseline_run.pager.page_acquisitions();
+    assert!(baseline_pager > 0, "baseline must acquire SQLite pages");
+    assert_eq!(baseline_engine.denied, 0);
+    assert_eq!(
+        baseline_engine.granted,
+        baseline_engine.attached_page_grants
+            + baseline_engine.attached_lookup_grants
+            + baseline_engine.detached_grants
+    );
+    assert_eq!(baseline_engine.attempts, baseline_engine.granted);
+    assert_eq!(
+        baseline_engine.caches_created, baseline_engine.caches_destroyed,
+        "transient candidate caches must close"
+    );
+    let baseline_accounting =
+        pager_exact_accounting(true, baseline_run.pager, baseline_engine, baseline);
+    let baseline_exact_verdict = exact_runtime_sql_accounting_verdict(baseline_accounting);
+
+    let exact_cap = baseline_engine.granted;
+    let exact_run = run_candidate_pager_read(&path, &grant, true, exact_cap, 10_000_000)
+        .expect("exact cap run");
+    let exact_result = match &exact_run.outcome {
+        Ok(result) => {
+            assert!(matches!(result.coverage, RangeCoverage::Complete));
+            assert_eq!(result.page.observations.len(), 8);
+            result
+        }
+        Err(error) => panic!("exact cap run failed: {error:?}"),
+    };
+    assert_eq!(exact_run.engine.granted, exact_cap);
+    assert_eq!(exact_run.engine.denied, 0);
+    assert_eq!(exact_run.engine.attempts, exact_cap);
+    assert_eq!(exact_run.pager.page_acquisitions(), baseline_pager);
+    let exact_accounting =
+        pager_exact_accounting(true, exact_run.pager, exact_run.engine, exact_result);
+    let exact_verdict = exact_runtime_sql_accounting_verdict(exact_accounting);
+    let exact_hard_verdict = hard_pager_bound_verdict(
+        PagerEnforcement::ExactInEngineAcquisitionCap,
+        exact_cap,
+        exact_run.engine.granted,
+        exact_result.work.pager_page_acquisition_overshoot,
+    );
+
+    let under_cap = baseline_engine.granted - 1;
+    let under_run = run_candidate_pager_read(&path, &grant, true, under_cap, 10_000_000)
+        .expect("under cap run");
+    assert!(
+        under_run.outcome.is_err(),
+        "cap one below baseline must fail closed"
+    );
+    assert!(under_run.engine.denied > 0);
+    assert!(under_run.engine.granted <= under_cap);
+    assert_eq!(
+        under_run.engine.attempts,
+        under_run.engine.granted + under_run.engine.denied
+    );
+    assert!(under_run.pager.page_acquisitions() <= under_cap);
+
+    let tiny_cap = 1;
+    let tiny_run =
+        run_candidate_pager_read(&path, &grant, true, tiny_cap, 10_000_000).expect("tiny cap run");
+    assert!(tiny_run.outcome.is_err());
+    assert_eq!(tiny_run.engine.granted, tiny_cap);
+    assert!(tiny_run.engine.denied > 0);
+    assert!(tiny_run.pager.page_acquisitions() <= tiny_cap);
+
+    let fresh_run = run_candidate_pager_read(&path, &grant, false, u64::MAX, 10_000_000)
+        .expect("fresh unpreamed run");
+    let fresh_result = match &fresh_run.outcome {
+        Ok(result) => result,
+        Err(error) => panic!("fresh unpreamed candidate read failed: {error:?}"),
+    };
+    let fresh_accounting =
+        pager_exact_accounting(false, fresh_run.pager, fresh_run.engine, fresh_result);
+    let fresh_verdict = exact_runtime_sql_accounting_verdict(fresh_accounting);
+    assert!(
+        !fresh_verdict.is_pass(),
+        "fresh unpreamed candidate accounting must remain BLOCKED"
+    );
+
+    let sampled_run =
+        run_candidate_pager_read(&path, &grant, true, u64::MAX, 1).expect("sampled budget run");
+    let (
+        sampled_outcome,
+        sampled_pager,
+        sampled_overshoot,
+        sampled_statements,
+        sampled_vm_steps,
+        sampled_callbacks,
+    ) = match &sampled_run.outcome {
+        Ok(result) => {
+            assert!(
+                matches!(result.coverage, RangeCoverage::Incomplete { .. }),
+                "sampled pager budget must return incomplete coverage"
+            );
+            assert!(
+                result.work.pager_page_acquisitions > 1,
+                "sampled pager accounting must overshoot budget 1"
+            );
+            assert!(result.work.pager_page_acquisition_overshoot >= 1);
+            (
+                "incomplete",
+                result.work.pager_page_acquisitions,
+                result.work.pager_page_acquisition_overshoot,
+                result.work.completed_sql_statements,
+                result.work.sqlite_vm_steps,
+                result.work.progress_callbacks,
+            )
+        }
+        Err(error) => {
+            // Candidate lease validation runs under the pager progress guard,
+            // so a budget of one can interrupt during setup instead of
+            // yielding Incomplete coverage. Fail-closed interruption still
+            // cannot prove a hard runtime pager bound.
+            let message = format!("{error:?}");
+            assert!(
+                message.contains("interrupted") || message.contains("BudgetIncomplete"),
+                "sampled pager budget must fail closed: {message}"
+            );
+            let pager = sampled_run.pager.page_acquisitions();
+            assert!(pager > 1, "interrupted sampled run observed pager work");
+            ("interrupted_fail_closed", pager, pager - 1, 0, 0, 0)
+        }
+    };
+    let sampled_hard_verdict = hard_pager_bound_verdict(
+        PagerEnforcement::SampledSqliteProgress,
+        1,
+        sampled_pager,
+        sampled_overshoot,
+    );
+    let sampled_runtime_verdict = runtime_sql_accounting_closes(
+        sampled_pager,
+        sampled_callbacks,
+        sampled_statements,
+        sampled_vm_steps,
+        sampled_overshoot,
+        PagerEnforcement::SampledSqliteProgress,
+    );
+    assert!(!sampled_hard_verdict.is_pass());
+    assert!(!sampled_runtime_verdict.is_pass());
+
+    println!(
+        "{PAGER_EVIDENCE_MARKER}strict_pager_runtime_bound_status=BLOCKED baseline_pager={baseline_pager} baseline_engine_grants={} attached_grants={} attached_lookup_grants={} detached_grants={} detached_caches={} baseline_work_pager={} baseline_statements={} baseline_vm_steps={} baseline_callbacks={} baseline_overshoot={} baseline_exact_verdict={} exact_cap={exact_cap} exact_cap_completed=1 exact_denied={} exact_pager={} exact_work_pager={} exact_work_statements={} exact_work_vm_steps={} exact_work_callbacks={} exact_work_overshoot={} exact_hard_bound_verdict={} exact_runtime_verdict={} under_cap_granted={} under_cap_denied={} under_cap_pager={} tiny_cap_granted={} tiny_cap_denied={} tiny_cap_pager={} fresh_pager={} fresh_engine_grants={} fresh_exact_verdict={} sampled_outcome={} sampled_pager={} sampled_work_pager={} sampled_engine_grants={} sampled_overshoot={} sampled_hard_verdict={} sampled_runtime_verdict={}",
+        baseline_engine.granted,
+        baseline_engine.attached_page_grants,
+        baseline_engine.attached_lookup_grants,
+        baseline_engine.detached_grants,
+        baseline_engine.caches_created,
+        baseline.work.pager_page_acquisitions,
+        baseline.work.completed_sql_statements,
+        baseline.work.sqlite_vm_steps,
+        baseline.work.progress_callbacks,
+        baseline.work.pager_page_acquisition_overshoot,
+        baseline_exact_verdict.label(),
+        exact_run.engine.denied,
+        exact_run.pager.page_acquisitions(),
+        exact_result.work.pager_page_acquisitions,
+        exact_result.work.completed_sql_statements,
+        exact_result.work.sqlite_vm_steps,
+        exact_result.work.progress_callbacks,
+        exact_result.work.pager_page_acquisition_overshoot,
+        exact_hard_verdict.label(),
+        exact_verdict.label(),
+        under_run.engine.granted,
+        under_run.engine.denied,
+        under_run.pager.page_acquisitions(),
+        tiny_run.engine.granted,
+        tiny_run.engine.denied,
+        tiny_run.pager.page_acquisitions(),
+        fresh_run.pager.page_acquisitions(),
+        fresh_run.engine.granted,
+        fresh_verdict.label(),
+        sampled_outcome,
+        sampled_pager,
+        sampled_pager,
+        sampled_run.engine.granted,
+        sampled_overshoot,
+        sampled_hard_verdict.label(),
+        sampled_runtime_verdict.label(),
+    );
+}
+
+#[test]
+fn v2_d08r_strict_pager_runtime_proof_on_candidate() {
+    let executable = std::env::current_exe().expect("current test executable");
+    let output = Command::new(executable)
+        .args([
+            "--ignored",
+            PAGER_CHILD_FILTER,
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(PAGER_CHILD_ENV, "1")
+        .output()
+        .expect("run isolated candidate pager child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "candidate pager child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let evidence = stdout
+        .lines()
+        .find_map(|line| line.find(PAGER_EVIDENCE_MARKER).map(|index| &line[index..]))
+        .unwrap_or_else(|| panic!("missing {PAGER_EVIDENCE_MARKER} in child output:\n{stdout}"));
+    assert!(
+        evidence.contains("strict_pager_runtime_bound_status=BLOCKED"),
+        "strict pager runtime bound must stay BLOCKED: {evidence}"
+    );
+    assert!(
+        evidence.contains("fresh_exact_verdict=Blocked"),
+        "fresh unpreamed exact accounting must remain BLOCKED: {evidence}"
+    );
+    assert!(
+        evidence.contains("sampled_hard_verdict=Blocked"),
+        "sampled pager evidence must remain BLOCKED: {evidence}"
+    );
+    println!("{evidence}");
+}
+
+// ---------------------------------------------------------------------------
+// Strict decode-memory evidence on the candidate SHA
+// ---------------------------------------------------------------------------
+
+fn seed_decode_candidate(path: &Path) -> Result<(GrantHandle, String), String> {
+    let mut archive = CandidateStore::create_fresh(path)?;
+    let grant = persist_tool_grant(
+        &mut archive,
+        D08R_SOURCE_A,
+        "d08r:decode-memory",
+        &["session-decode"],
+    )?;
+    let rows: Vec<StoredObservation> = (0..64)
+        .map(|index| {
+            tool_row(
+                &format!("decode-event-{index:03}"),
+                0,
+                "session-decode",
+                BASE_TIME_NS + 110_000 + index as u64,
+                &"d".repeat(1024),
+            )
+        })
+        .collect();
+    let batch = make_batch(D08R_SOURCE_A, None, "decode-1", rows);
+    admit_committed(&mut archive, &batch)?;
+    archive.compact_grant(&grant.handle, &[Some("session-decode".to_owned())])?;
+    checkpoint_truncate(archive.diagnostic_connection(), "decode seed")?;
+    archive.check_integrity()?;
+    Ok((grant.handle, "session-decode".to_owned()))
+}
+
+fn decode_read_measurement(
+    archive: &CandidateStore,
+    grant: &GrantHandle,
+    session: &str,
+) -> (u64, alloc::AllocationMeasurement, WorkTotals) {
+    let owner = archive
+        .authenticate_session(grant, Some(session.to_owned()))
+        .expect("decode owner")
+        .owner;
+    let (result, measurement) = alloc::measure(|| {
+        query_candidate_rows(archive, D08R_SOURCE_A, Some(session), &[owner], false, 128)
+    });
+    let (rows, work) = result.expect("decode candidate query");
+    assert_eq!(rows.len(), 64, "decode query must return all archived rows");
+    assert!(
+        work.block_reads >= 1,
+        "decode query must read archived block"
+    );
+    assert!(work.decoded_records >= 64);
+    assert!(work.decoded_bytes > 0);
+    (work.decoded_bytes as u64, measurement, work)
+}
+
+#[test]
+#[ignore]
+fn v2_d08r_decode_memory_child_probe() {
+    if env::var_os(MEMORY_CHILD_ENV).is_none() {
+        return;
+    }
+    let scratch = Scratch::new("d08r-memory-child");
+    let path = scratch.root.join("decode.sqlite");
+    let (grant, session) = seed_decode_candidate(&path).expect("seed decode child");
+    let archive = CandidateStore::open_existing(&path).expect("reopen decode child");
+    // Warm one read before measuring process peak.
+    let (_, warm, _) = decode_read_measurement(&archive, &grant, &session);
+    let (_, hwm_before) = alloc::process_memory_kib();
+    let mut max_peak = 0_u64;
+    let mut max_retained = 0_u64;
+    let mut max_alloc_calls = 0_u64;
+    let mut decoded_records = 0_u64;
+    for _ in 0..32 {
+        let (decoded_bytes, measurement, work) =
+            decode_read_measurement(&archive, &grant, &session);
+        max_peak = max_peak.max(measurement.peak_delta_bytes.max(decoded_bytes));
+        max_retained = max_retained.max(measurement.retained_delta_bytes);
+        max_alloc_calls = max_alloc_calls.max(measurement.alloc_calls);
+        decoded_records += work.decoded_records as u64;
+    }
+    let (_, hwm_after) = alloc::process_memory_kib();
+    let process_peak = hwm_before.max(hwm_after);
+    let _ = warm;
+    println!(
+        "{MEMORY_CHILD_MARKER}process_peak_kib={process_peak} child_heap_peak_bytes={max_peak} child_heap_retained_bytes={max_retained} child_alloc_calls={max_alloc_calls} decoded_records={decoded_records} iterations=32"
+    );
+}
+
+fn parse_memory_child_peak(stdout: &str) -> (u64, u64, u64, u64, u64) {
+    let marker_line = stdout
+        .lines()
+        .find_map(|line| line.find(MEMORY_CHILD_MARKER).map(|offset| &line[offset..]))
+        .expect("memory child peak marker");
+    let fields: BTreeMap<&str, u64> = marker_line[MEMORY_CHILD_MARKER.len()..]
+        .split_whitespace()
+        .filter_map(|part| part.split_once('='))
+        .map(|(key, value)| {
+            (
+                key,
+                value.parse::<u64>().expect("numeric memory child field"),
+            )
+        })
+        .collect();
+    (
+        fields["process_peak_kib"],
+        fields["child_heap_peak_bytes"],
+        fields["child_heap_retained_bytes"],
+        fields["child_alloc_calls"],
+        fields["decoded_records"],
+    )
+}
+
+fn run_memory_child() -> (u64, u64, u64, u64, u64) {
+    let executable = std::env::current_exe().expect("current test executable");
+    let output = Command::new(executable)
+        .args([
+            "--ignored",
+            MEMORY_CHILD_FILTER,
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(MEMORY_CHILD_ENV, "1")
+        .output()
+        .expect("run isolated candidate memory child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "candidate memory child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    parse_memory_child_peak(&stdout)
+}
+
+#[test]
+fn v2_d08r_decode_memory_proof_on_candidate() {
+    let scratch = Scratch::new("d08r-memory");
+    let path = scratch.root.join("decode.sqlite");
+    let (grant, session) = seed_decode_candidate(&path).expect("seed decode candidate");
+    let archive = CandidateStore::open_existing(&path).expect("reopen decode candidate");
+    let (decoded_bytes, measurement, work) = decode_read_measurement(&archive, &grant, &session);
+    let stack_scratch = DECOMPRESS_STACK_SCRATCH_BYTES as u64;
+    assert!(stack_scratch > 0);
+    assert!(
+        measurement.peak_delta_bytes >= decoded_bytes,
+        "decode peak must cover decoded block bytes: {measurement:?} decoded={decoded_bytes}"
+    );
+    assert!(measurement.retained_delta_bytes > 0);
+    assert!(measurement.alloc_calls > 0);
+    println!(
+        "D08R_DECODE_MEMORY case=candidate_block frame_limit_bytes={MAX_BLOCK_FRAME_BYTES} max_records={MAX_BLOCK_RECORDS} max_uncompressed_bytes={MAX_BLOCK_UNCOMPRESSED_BYTES} header_bytes={HEADER_BYTES} block_reads={} decoded_records={} decoded_bytes={decoded_bytes} peak_requested_bytes={} retained_requested_bytes={} bytes_allocated={} alloc_calls={} dealloc_calls={} realloc_calls={} stack_scratch_bytes={stack_scratch}",
+        work.block_reads,
+        work.decoded_records,
+        measurement.peak_delta_bytes,
+        measurement.retained_delta_bytes,
+        measurement.bytes_allocated,
+        measurement.alloc_calls,
+        measurement.dealloc_calls,
+        measurement.realloc_calls,
+    );
+
+    // Oversize stored frame negative control: SQLite frame length precheck must
+    // reject before loading the oversized BLOB into Rust memory.
+    let oversize_path = scratch.root.join("decode-oversize.sqlite");
+    checkpoint_truncate(archive.diagnostic_connection(), "oversize setup").expect("checkpoint");
+    drop(archive);
+    copy_family(&path, &oversize_path).expect("copy oversize candidate");
+    let oversize_len = MAX_BLOCK_FRAME_BYTES + 1;
+    {
+        let connection = Connection::open(&oversize_path).expect("open oversize db");
+        connection
+            .execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .expect("allow oversize synthetic row");
+        let changed = connection
+            .execute(
+                "UPDATE d10_compact_blocks
+                 SET header_len = 1112, compressed_len = 524288, frame = zeroblob(?1)
+                 WHERE block_id = (SELECT MIN(block_id) FROM d10_compact_blocks)",
+                [oversize_len as i64],
+            )
+            .expect("store oversize frame");
+        assert_eq!(changed, 1);
+        connection
+            .execute_batch("PRAGMA ignore_check_constraints = OFF;")
+            .expect("restore constraints");
+        checkpoint_truncate(&connection, "oversize corruption").expect("checkpoint oversize");
+    }
+    let oversize_archive = CandidateStore::open_existing(&oversize_path)
+        .expect("open oversize candidate for direct read");
+    let owner = oversize_archive
+        .authenticate_session(&grant, Some(session.clone()))
+        .expect("oversize owner")
+        .owner;
+    let (oversize_result, oversize_measurement) = alloc::measure(|| {
+        run_query_against(&oversize_archive, D08R_SOURCE_A, Some(&session), &[owner])
+    });
+    let oversize_error = oversize_result.expect_err("oversize stored frame must be rejected");
+    assert!(
+        oversize_error.contains("frame length") || oversize_error.contains("frame BLOB"),
+        "unexpected oversize error: {oversize_error}"
+    );
+    assert!(
+        oversize_measurement.bytes_allocated < oversize_len as u64,
+        "oversized BLOB must not be loaded: {oversize_measurement:?}"
+    );
+    assert!(
+        oversize_measurement.peak_delta_bytes < oversize_len as u64,
+        "oversized BLOB must not contribute to peak allocation: {oversize_measurement:?}"
+    );
+    println!(
+        "D08R_DECODE_MEMORY case=oversize_frame frame_len={oversize_len} limit={MAX_BLOCK_FRAME_BYTES} error={oversize_error} bytes_allocated={} peak_delta_bytes={} alloc_calls={}",
+        oversize_measurement.bytes_allocated,
+        oversize_measurement.peak_delta_bytes,
+        oversize_measurement.alloc_calls,
+    );
+
+    let (process_peak_kib, child_peak, child_retained, child_alloc_calls, child_decoded_records) =
+        run_memory_child();
+    assert!(process_peak_kib > 0);
+    assert!(child_peak > 0);
+    assert!(child_decoded_records >= 64 * 32);
+    let measured_peak = measurement.peak_delta_bytes.max(child_peak);
+    let measured_retained = measurement.retained_delta_bytes.max(child_retained);
+    let verdict = decode_memory_verdict(
+        DECODE_MEMORY_APPROVAL,
+        measured_peak,
+        measured_retained,
+        stack_scratch,
+        process_peak_kib,
+    );
+    assert!(
+        !verdict.is_pass(),
+        "missing decode-memory approval must remain BLOCKED"
+    );
+    println!(
+        "{MEMORY_EVIDENCE_MARKER}strict_decode_memory_bound_status=BLOCKED approval=Missing approval_status={DECODE_MEMORY_APPROVAL:?} status={} measured_peak_requested_bytes={measured_peak} measured_retained_requested_bytes={measured_retained} measured_stack_scratch_bytes={stack_scratch} measured_process_peak_kib={process_peak_kib} child_heap_peak_bytes={child_peak} child_heap_retained_bytes={child_retained} child_alloc_calls={child_alloc_calls} child_decoded_records={child_decoded_records} measured_is_approved_ceiling=false owner_decision_needed={DECODE_MEMORY_OWNER_DECISION_REQUIRED}",
+        verdict.label(),
+    );
+}
+
+#[test]
+fn v2_d08r_decode_memory_approval_controls() {
+    let measured_peak = 512 * 1024;
+    let measured_retained = 384 * 1024;
+    let measured_stack_scratch = DECOMPRESS_STACK_SCRATCH_BYTES as u64;
+    let measured_process_peak_kib = 8 * 1024;
+    let approval = DecodeMemoryApproval::Approved {
+        max_peak_requested_bytes: measured_peak,
+        max_retained_requested_bytes: measured_retained,
+        max_stack_scratch_bytes: measured_stack_scratch,
+        max_process_peak_kib: measured_process_peak_kib,
+    };
+    assert!(
+        decode_memory_verdict(
+            approval,
+            measured_peak,
+            measured_retained,
+            measured_stack_scratch,
+            measured_process_peak_kib,
+        )
+        .is_pass()
+    );
+    for over in [
+        (
+            measured_peak + 1,
+            measured_retained,
+            measured_stack_scratch,
+            measured_process_peak_kib,
+        ),
+        (
+            measured_peak,
+            measured_retained + 1,
+            measured_stack_scratch,
+            measured_process_peak_kib,
+        ),
+        (
+            measured_peak,
+            measured_retained,
+            measured_stack_scratch + 1,
+            measured_process_peak_kib,
+        ),
+        (
+            measured_peak,
+            measured_retained,
+            measured_stack_scratch,
+            measured_process_peak_kib + 1,
+        ),
+    ] {
+        assert!(!decode_memory_verdict(approval, over.0, over.1, over.2, over.3).is_pass());
+    }
+}
+
+#[test]
+fn v2_d08r_decode_memory_negative_verdict_blocks_candidate_number() {
+    // Record explicitly that raw measured candidate numbers without owner
+    // approval cannot become a PASS.
+    let verdict = decode_memory_verdict(
+        DECODE_MEMORY_APPROVAL,
+        512 * 1024,
+        384 * 1024,
+        DECOMPRESS_STACK_SCRATCH_BYTES as u64,
+        8 * 1024,
+    );
+    assert!(matches!(verdict, ProofVerdict::Blocked(_)));
+    assert!(!verdict.is_pass());
+}

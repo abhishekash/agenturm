@@ -4987,6 +4987,9 @@ fn v2_d14_full_qualification_runner() {
 }
 
 #[cfg(test)]
+#[path = "v2_d08r_safety.rs"]
+mod v2_d08r_safety;
+#[cfg(test)]
 #[path = "v2_d14_atomic.rs"]
 mod v2_d14_atomic;
 #[cfg(test)]
