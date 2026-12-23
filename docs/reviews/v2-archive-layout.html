@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>D14 archive layout decision: D10/D11 research candidate</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f7fb;
+      --surface: #fff;
+      --text: #172033;
+      --muted: #526078;
+      --border: #d7deea;
+      --accent: #2056a8;
+      --warn-bg: #fff1d6;
+      --warn-text: #673d00;
+      --code-bg: #edf1f7;
+      font: 16px/1.65 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #10141d;
+        --surface: #191f2b;
+        --text: #e8edf6;
+        --muted: #b0bbcd;
+        --border: #354052;
+        --accent: #8db9ff;
+        --warn-bg: #3a2a12;
+        --warn-text: #ffe0a6;
+        --code-bg: #242d3b;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: clamp(1rem, 4vw, 3rem);
+      background: var(--bg);
+      color: var(--text);
+    }
+    main {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: clamp(1.25rem, 4vw, 3rem);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 1rem;
+      box-shadow: 0 1rem 3rem rgb(20 35 60 / 8%);
+    }
+    h1, h2, h3 { line-height: 1.2; }
+    h1 { font-size: clamp(1.8rem, 5vw, 2.6rem); }
+    h2 {
+      margin-top: 2rem;
+      padding-bottom: .45rem;
+      border-bottom: 1px solid var(--border);
+      font-size: 1.35rem;
+    }
+    p, li { max-width: 88ch; }
+    code { background: var(--code-bg); padding: .1em .35em; border-radius: .25rem; overflow-wrap: anywhere; }
+    a { color: var(--accent); }
+    .status {
+      background: var(--warn-bg);
+      color: var(--warn-text);
+      border-left: .25rem solid currentColor;
+      padding: .75rem 1rem;
+      border-radius: .35rem;
+    }
+    .table-wrap { overflow-x: auto; margin: 1rem 0; }
+    table { width: 100%; border-collapse: collapse; min-width: 700px; }
+    th, td { border: 1px solid var(--border); padding: .45rem .6rem; text-align: left; vertical-align: top; }
+    th { background: var(--code-bg); }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    pre {
+      background: var(--code-bg);
+      padding: 1rem;
+      border-radius: .5rem;
+      overflow-x: auto;
+    }
+    .muted { color: var(--muted); }
+  </style>
+</head>
+<body>
+<main>
+  <h1>D14 archive layout decision: D10/D11 research candidate</h1>
+  <p class="status"><strong>Status: seven unpruned workloads attempted; six pass the 30% physical reclamation size gate, payload-heavy fails honestly, and format promotion is DO_NOT_PROMOTE.</strong> Strict pager runtime bounds, decode-memory proof, and the separately blocked D08 safety proof suite remain <strong>BLOCKED</strong>. The frozen V5 <code>CompactStore</code> comparison arm is preserved, but V5 is not the archive candidate. This work is test-only/prototype; it adds no production schema, migration, format allocation, public API, or permission change and does not promote V5. All runs used isolated synthetic homes only.</p>
+
+  <h2>Candidate and scope</h2>
+  <ul>
+    <li>Ticket: <code>agenturm-acy.4.18</code> (D14).</li>
+    <li>Base SHA: <code>2a9af1cabb5fd524985c44841bca1ebf5b55a439</code>.</li>
+    <li>Branch: <code>v2/D14</code> in <code>/tmp/opencode/wt-v2-d14</code>.</li>
+    <li>Evidence implementation head: <code>16c173c4ad6d49dd3aa878528d67018874d873cb</code> (<code>fix(storage): clean D14 research candidate clippy and D04 fixture compatibility</code>).</li>
+    <li>Candidate format: D10 compressed block frames with <code>InlineReplay</code> exact replay protection composed with the D11 sparse owner-time directory, hot rows, metadata/content grant adapters, transactional admission, D06 exact replay, D07 integrity checks, and supported bounded restartable reclamation.</li>
+    <li>Candidate schema version: test-only <code>1401</code> in <code>v2_d14_candidate.rs</code>; no production migration or format version was added.</li>
+    <li>Largest frame/codec block: 128 records and 262,144 uncompressed bytes.</li>
+    <li>Comparison arm: the V5-composed runner/evidence path remains in <code>composition.rs</code> as <code>v2_d14_v5_comparison_runner</code>; it is not the candidate measured by this gate.</li>
+    <li>Evidence artifacts: <code>/tmp/opencode/d14-out-16c173c4/d14-evidence.json</code>, <code>d14-attestation.json</code>, <code>checksums.json</code>, and the sealed/reclaimed <code>work/</code> layouts. The evidence binds seed <code>35035</code>, candidate SHA <code>16c173c4...</code>, and every workload to one SHA.</li>
+  </ul>
+
+  <h2>Transactional lifecycle exercised</h2>
+  <p>Every workload uses real admission and reader APIs, not fixture tables assembled offline:</p>
+  <ol>
+    <li>A fresh V1 baseline store and a fresh D14 candidate store admit every A01 fixture batch through real <code>commit_batch</code>/<code>admit_batch</code> transactions.</li>
+    <li>Content or metadata grants are persisted (D10/D11-compatible grant rows) for the fixture sources, sessions, and observation kinds, plus a separate replay-probe grant.</li>
+    <li>Candidate compaction encodes and writes <code>InlineReplay</code> blocks, records the owner-time directory, deletes only blocks already represented in the directory, and uses a WAL-truncating checkpoint hygiene during/after compaction.</li>
+    <li>D06 exact replay resolves an archived probe block; the probe batch and the fixture's last batch replay through admission. Revoking the replay grant takes effect (<code>GrantChanged</code>/denied exact replay), while remaining grants still work.</li>
+    <li>D07 integrity checks decode the candidate blocks, verify directory/block agreement, hot-row digests, payload digests, schema/version, and an empty compaction journal. A corrupt-block probe is rejected and removed.</li>
+    <li>Baseline and sealed candidate stores are quiesced and copied by a sealed family copy. Layouts and attribution are measured from the sealed files.</li>
+    <li>Supported bounded restartable reclamation runs on a copy of the sealed archive using an owner-only <code>0700</code> staging directory with a <code>0600</code> marker, free-space preflight, verified candidate projection, fault-injected and process-kill restart boundaries, cutover, post-verification, and active reader exclusion. Offline <code>VACUUM INTO</code> is <strong>not</strong> used as a supported lifecycle substitute.</li>
+  </ol>
+  <p>The 30% gate is evaluated only on the physically reclaimed after layout: <code>archive_allocated_bytes * 100 &lt;= baseline_allocated_bytes * 30</code>. No averages, no workload pruning, no threshold changes, and free SQLite pages are never counted as savings. The sealed-before layout is recorded diagnostically; its allocated bytes are deliberately larger than the reclaimed layout.</p>
+
+  <h2>Gate measurements</h2>
+  <p>All byte counts are filesystem allocated bytes unless marked raw. Baseline raw and allocated differ only where filesystem block allocation rounds the file. Final reclaimed layouts contain exactly three counted entries: the main <code>history.sqlite</code>, its <code>032768</code>-byte <code>-shm</code> sidecar, and a zero-byte owner lock file. WAL and journal are zero in final layouts; the candidate uses WAL during the lifecycle. The allocation attribution reports main/locator/replay/blob components within the sealed/reclaimed main database.</p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Workload</th><th>Status</th><th class="num">Elapsed ms</th>
+          <th class="num">Baseline alloc (raw)</th><th class="num">Sealed archive alloc (raw)</th>
+          <th class="num">Reclaimed alloc (raw)</th><th class="num">Reclaimed / baseline</th>
+          <th class="num">Peak disk bytes</th><th class="num">Conservative writes</th>
+          <th class="num">Reclaimed bytes</th><th class="num">Free-space preflight</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>tool-heavy</td><td>PASS</td><td class="num">5,382</td><td class="num">12,857,344 (12,857,344)</td><td class="num">13,029,376 (13,029,376)</td><td class="num">2,707,456 (2,707,456)</td><td class="num">21.06%</td><td class="num">28,781,912</td><td class="num">23,743,832</td><td class="num">10,354,688</td><td class="num">40,749,568</td></tr>
+        <tr><td>tiny</td><td>PASS</td><td class="num">437</td><td class="num">983,040 (983,040)</td><td class="num">806,912 (806,912)</td><td class="num">249,856 (249,856)</td><td class="num">25.42%</td><td class="num">1,864,984</td><td class="num">1,676,568</td><td class="num">589,824</td><td class="num">3,502,080</td></tr>
+        <tr><td>standard</td><td>PASS</td><td class="num">4,925</td><td class="num">15,273,984 (15,273,984)</td><td class="num">14,475,264 (14,475,264)</td><td class="num">2,678,784 (2,678,784)</td><td class="num">17.54%</td><td class="num">31,644,848</td><td class="num">25,074,864</td><td class="num">11,829,248</td><td class="num">45,267,968</td></tr>
+        <tr><td>large</td><td>PASS</td><td class="num">392,168</td><td class="num">765,059,072 (765,050,880)</td><td class="num">715,120,640 (715,112,448)</td><td class="num">120,348,672 (120,344,576)</td><td class="num">15.73%</td><td class="num">1,551,274,456</td><td class="num">1,197,064,664</td><td class="num">594,796,544</td><td class="num">2,234,759,168</td></tr>
+        <tr><td>telemetry-heavy</td><td>PASS</td><td class="num">63,239</td><td class="num">189,624,320 (189,624,320)</td><td class="num">335,933,440 (335,933,440)</td><td class="num">19,398,656 (19,394,560)</td><td class="num">10.23%</td><td class="num">691,374,920</td><td class="num">413,494,088</td><td class="num">316,567,552</td><td class="num">1,049,824,768</td></tr>
+        <tr><td>payload-heavy</td><td>FAIL</td><td class="num">11,694</td><td class="num">27,291,648 (27,291,648)</td><td class="num">27,238,400 (27,238,400)</td><td class="num">20,541,440 (20,537,344)</td><td class="num">75.27%</td><td class="num">75,134,320</td><td class="num">109,376,880</td><td class="num">6,729,728</td><td class="num">85,152,768</td></tr>
+        <tr><td>long-id</td><td>PASS</td><td class="num">13,949</td><td class="num">82,382,848 (82,382,848)</td><td class="num">111,509,504 (111,509,504)</td><td class="num">3,391,488 (3,391,488)</td><td class="num">4.12%</td><td class="num">226,430,208</td><td class="num">124,964,096</td><td class="num">108,150,784</td><td class="num">348,499,968</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Workload observations: tool-heavy 20,000 (A01 projection digest <code>dcc4c3f5c2007dc2bcb97f2fcc932023d751c0092ddbf691a64cc09df58c1f37</code>); tiny 1,000; standard 20,000; large 1,000,000; telemetry-heavy 150,000; payload-heavy 8,000 (4,000 payloads, 16,382,400 payload text bytes / 16,480,000 stored payload bytes); long-id 20,000.</p>
+
+  <p>Compaction and replay inventory for the completed candidate runs:</p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Workload</th><th class="num">Blocks written</th><th class="num">Records archived</th>
+          <th class="num">Archived block bytes</th><th class="num">Directory rows</th>
+          <th class="num">Final hot rows</th><th class="num">Batches</th>
+          <th>Last-batch replay</th><th>Exact archived replay</th><th>Grant revocation denied</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>tool-heavy</td><td class="num">201</td><td class="num">20,001</td><td class="num">2,326,608</td><td class="num">201</td><td class="num">0</td><td class="num">81</td><td>replay</td><td>yes</td><td>yes</td></tr>
+        <tr><td>tiny</td><td class="num">11</td><td class="num">1,001</td><td class="num">106,870</td><td class="num">11</td><td class="num">0</td><td class="num">3</td><td>replay</td><td>yes</td><td>yes</td></tr>
+        <tr><td>standard</td><td class="num">201</td><td class="num">20,001</td><td class="num">2,146,804</td><td class="num">201</td><td class="num">0</td><td class="num">11</td><td>replay</td><td>yes</td><td>yes</td></tr>
+        <tr><td>large</td><td class="num">8,001</td><td class="num">1,000,001</td><td class="num">109,475,852</td><td class="num">8,001</td><td class="num">0</td><td class="num">491</td><td>replay</td><td>yes</td><td>yes</td></tr>
+        <tr><td>telemetry-heavy</td><td class="num">1,193</td><td class="num">150,001</td><td class="num">16,665,486</td><td class="num">1,193</td><td class="num">0</td><td class="num">149</td><td>replay</td><td>yes</td><td>yes</td></tr>
+        <tr><td>payload-heavy</td><td class="num">401</td><td class="num">8,001</td><td class="num">1,124,475</td><td class="num">401</td><td class="num">0</td><td class="num">251</td><td>replay</td><td>yes</td><td>yes</td></tr>
+        <tr><td>long-id</td><td class="num">201</td><td class="num">20,001</td><td class="num">2,330,266</td><td class="num">201</td><td class="num">0</td><td class="num">11</td><td>replay</td><td>yes</td><td>yes</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>The extra archived record per workload is the replay probe. All seven workloads passed integrity, corrupt-block rejection, exact archived replay, fixture last-batch replay, grant revocation, owner-only database files, and final WAL truncation. <code>payload-heavy</code> fails <strong>only</strong> the size gate and reports an honest unsupported attached-payload blocker: 4,000 rows / 16,480,000 stored raw bytes remain in the candidate <code>d14_payloads</code> table because D04/D10 metadata archiving does not archive attached telemetry payload text. Its 30% budget is 8,187,494 bytes; remaining unsupported payload bytes alone exceed that budget. This failed evidence is preserved, not pruned or hidden.</p>
+
+  <h2>Supported reclamation accounting</h2>
+  <p>Reclamation is the test-only <code>archive_lab_composition::d14_supported_reclamation</code> lifecycle on a copied sealed archive. It reported <code>supported_lifecycle=true</code>, <code>offline_vacuum_into_substitute=false</code>, <code>sidecars_once=true</code>, <code>all_files_in_final_layout_counted=3</code>, <code>reader_interference_accounted=true</code>, owner-only permissions, verified logical equivalence and integrity, and active-reader rejection with bytes unchanged. Every final file (main, SHM, lock sidecar) is counted once; WAL/journal are included when present and are zero at rest after truncation. Peak disk and write cost are conservative sums including the sealed before layout, candidate projection copy, WAL/sidecar traffic, and cutover; they are lifecycle cost, not just the final file size. Large's peak is 1,551,274,456 bytes and conservative writes are 1,197,064,664 bytes — roughly 2.03× and 1.56× its baseline allocated size — because the supported path holds the baseline plus candidate projection concurrently. That cost is a material limitation for rollout, even where final reclamation fits.</p>
+
+  <h2>Bounded reads and limits</h2>
+  <p>Pinned D13 limits were not relaxed: sparse locator work 536, SQLite VM steps 65,536, measured pager ceiling 4,096, max decoded records 512, max decoded bytes 4,194,304, max block reads 32, max candidate keys 4,096, directory page 8, directory entries 1,024, overlap blocks 16, latest-revision rows 16, authorized owners 256; continuous locator 136, pager 2,048, block reads 16 (other limits shared). The approved page shape is <code>limit=16</code>, <code>latest_revision_only=true</code>; no variant may silently replace it.</p>
+  <p>Every candidate read page completed (<code>coverage=complete</code>) and stayed within the pinned limits. The worst observed page was telemetry-heavy <code>session-0000</code> with 2 block reads, 244 decoded records, 194,518 decoded bytes, 48 pager acquisitions, 30 locator work units, and 464 VM steps. Large was 1 block read, 116 decoded records, 77,841 decoded bytes, 25 pager acquisitions, 23 locator work units, 242 VM steps. Payload-heavy's metric owner has zero fixture rows and returned zero observations with zero block reads while the span owner returned the approved 16-row page. All sparse/continuous pages passed.</p>
+
+  <h2>Named test evidence and failing controls</h2>
+  <p>Commands ran in <code>/tmp/opencode/wt-v2-d14</code> with <code>CARGO_TARGET_DIR=/tmp/opencode/target-d14</code> unless noted. Exact captured counts from the final code head:</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Command</th><th>Result</th><th>Captured summary</th></tr></thead>
+      <tbody>
+        <tr><td><code>cargo test --locked -p agenturm-store --lib v2_d14_ -- --nocapture</code></td><td>PASS</td><td>20 passed, 0 failed, 2 ignored (the two ignored tests are the full research-candidate runner and preserved V5 comparison runner), 496 filtered. Includes all four named D14 groups: <code>v2_d14_atomic</code>, <code>v2_d14_parity</code>, <code>v2_d14_cost</code>, <code>v2_d14_decision</code>.</td></tr>
+        <tr><td><code>cargo test --locked -p agenturm-store --test v2_d04_compactor</code></td><td>PASS</td><td>28 passed, 0 failed.</td></tr>
+        <tr><td><code>cargo test --locked -p agenturm-store</code></td><td>PASS</td><td>808 passed, 0 failed, 10 ignored across 22 test binaries; 0 doc-tests.</td></tr>
+        <tr><td><code>python3 -m unittest scripts/test_v2_d08_archive_gate.py</code></td><td>PASS</td><td>21 tests passed (15 existing D08 tests + 6 D14 gate tests).</td></tr>
+        <tr><td><code>cargo fmt --all -- --check</code></td><td>PASS</td><td>Formatting clean.</td></tr>
+        <tr><td><code>cargo clippy --workspace --all-targets --locked -- -D warnings</code></td><td>PASS</td><td>Strict workspace Clippy clean.</td></tr>
+        <tr><td><code>git diff --check</code></td><td>PASS</td><td>No whitespace errors.</td></tr>
+        <tr><td><code>python3 scripts/storage_v2_archive_gate.py --d14-evidence /tmp/opencode/d14-out-16c173c4/d14-evidence.json --artifact-root /tmp/opencode/d14-out-16c173c4</code></td><td>expected FAIL</td><td>Structure/artifacts accepted; overall FAIL because payload-heavy fails and bounds remain BLOCKED.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>Named test coverage:</p>
+  <ul>
+    <li><strong><code>v2_d14_atomic</code></strong> (6 tests including child-process helpers): real child-process kills at D04 block insert, locator update, hot delete, and post-commit boundaries recover exact rollback or commit; reclamation fault injection (<code>BeforeCutover</code>, <code>AfterCutoverCommit</code>), insufficient-space preflight with unchanged bytes, and process kills during reclamation staging and WAL-growing publication recover on retry and verify. Failing controls assert rejected reclamation preserves the sealed archive.</li>
+    <li><strong><code>v2_d14_parity</code></strong> (2 tests): V1 pages equal the archived candidate for all revisions, latest-only revisions, archived-only sessions, mixed hot/archived states, checkpoint/copy/reopen restored stores, and denied wrong access-domain scopes (denied before block reads, zero block/decoded work). The preserved V5 parity test still passes.</li>
+    <li><strong><code>v2_d14_cost</code></strong> (8 tests): accepts complete evidence and rejects missing sidecar roles, skipped fixtures, incomplete accounting, mixed candidate SHAs, omitted payload failure, skipped reclamation fields, missing work-summary separation evidence, unapproved read page shape, and missing/wrong fixture row expectations. The D04 linear compaction control measures progress ticks in the bounded four-digit range on the tiny fixture (<code>v2_d14_cost_compaction_progress_ticks</code> printed 5,509 before the final clippy-only head; behavior unchanged).</li>
+    <li><strong><code>v2_d14_decision</code></strong> (4 tests): promotion is rejected when safety proof or supported bounds are blocked, when measured evidence has blocked safety and bounds, when pager/decode bounds are only measured ceilings, or when the size gate fails/workloads are incomplete. Synthetic promotable controls demonstrate the decision path can only promote with complete proofs and passing size.</li>
+    <li>Python D14 gate tests reject missing sidecar roles/skipped workload, mixed candidate SHAs, omitted payload failure/overclaims, wrong fixture row expectations, tampered/missing artifacts, and accept structurally honest failing evidence while reporting overall FAIL.</li>
+  </ul>
+  <p>Earlier failed V5-candidate and pre-fix execution evidence under <code>/tmp/opencode/d14-out-*</code> and qualification logs was preserved locally during iteration; none of it was substituted for the current SHA-bound evidence.</p>
+
+  <h2>Decision and handoff</h2>
+  <p><code>format_decision.decision = DO_NOT_PROMOTE</code>: <code>size_gate_status = FAIL</code>, <code>safety_proof_status = BLOCKED</code>, <code>strict_pager_runtime_bound = BLOCKED</code>, <code>decode_memory_bound = BLOCKED</code>. The overall D14 gate is <strong>FAIL</strong> because the payload-heavy workload fails and because measured pager/decode ceilings are not hard runtime proofs. No format promotion, production wiring, migration, public API, or permission change is proposed.</p>
+
+  <h3>Limitations and unresolved risks</h3>
+  <ul>
+    <li>Payload-heavy remains blocked by unsupported hot attached telemetry payload bytes; archiving payload text is a future format/ownership decision and is not faked or pruned here.</li>
+    <li>Supported reclamation temporarily needs roughly the baseline + candidate projection on disk (large peak 1.55 GB, writes 1.20 GB); free-space preflight rejects unsafe runs but this is a real rollout cost.</li>
+    <li>D10 <code>InlineReplay</code> exact lookup scans at most 256 owner blocks; this is a candidate bound, not a production format guarantee. Large currently has 8,001 owner blocks across sessions, and the exact replay probe only targets its owner's block.</li>
+    <li>Pager/D13 ceilings and decode-memory bounds are measured, not hard runtime bounds; D08 named safety proofs remain separately blocked.</li>
+    <li>Candidate work-summary tables are omitted from the research schema; the V5 comparison arm retains its historical work-summary separation behavior.</li>
+    <li>Reclamation helper is in the test-only <code>archive_lab</code> composition; the existing production <code>physical_compaction</code> path intentionally rejects candidate schema version <code>36</code> (not supported by production <code>SCHEMA_VERSION=35</code>) and was not changed.</li>
+  </ul>
+  <p><strong>Next step:</strong> accept this honest D14 evidence decision (no format promotion), then address attached payload archival ownership and hard runtime-bound proof gaps in follow-up tickets before any candidate can be promoted.</p>
+</main>
+</body>
+</html>
