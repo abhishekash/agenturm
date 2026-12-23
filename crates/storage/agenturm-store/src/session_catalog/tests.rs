@@ -985,6 +985,7 @@ fn benchmark_million_observation_roster() {
 
     let compact_base = fixture.0.join("compact-base.sqlite");
     let compact_trial = fixture.0.join("compact-trial.sqlite");
+    let hybrid_trial = fixture.0.join("hybrid-trial.sqlite");
     let compact_seed_start = Instant::now();
     let compact_cursor = seed_compact(&compact_base, 1_000_000);
     eprintln!("compact_seed_ms={:.3}", ms(compact_seed_start.elapsed()));
@@ -997,21 +998,38 @@ fn benchmark_million_observation_roster() {
         (Vec::new(), Vec::new()),
         (Vec::new(), Vec::new()),
         (Vec::new(), Vec::new()),
+        (Vec::new(), Vec::new()),
     ];
     let query = SessionQuery::latest(200);
     let event = append();
     let compact_event = compact_append(&compact_cursor);
+    let mut diagnostics = serde_json::Map::new();
     for round in 0..repeats {
-        let order = match round % 3 {
-            0 => [0, 1, 2],
-            1 => [1, 2, 0],
-            _ => [2, 0, 1],
+        let order = match round % 4 {
+            0 => [0, 1, 2, 3],
+            1 => [1, 2, 3, 0],
+            2 => [2, 3, 0, 1],
+            _ => [3, 0, 1, 2],
         };
         for arm in order {
-            if arm == 2 {
-                remove_sqlite_trial(&compact_trial);
-                std::fs::copy(&compact_base, &compact_trial).unwrap();
-                let mut writer = CompactStore::open_existing(&compact_trial).unwrap();
+            if arm == 2 || arm == 3 {
+                let trial = if arm == 2 {
+                    &compact_trial
+                } else {
+                    &hybrid_trial
+                };
+                let arm_name = if arm == 2 { "compact" } else { "hybrid" };
+                remove_sqlite_trial(trial);
+                std::fs::copy(&compact_base, trial).unwrap();
+                let mut writer = CompactStore::open_existing(trial).unwrap();
+                if arm == 3 {
+                    writer.configure_hybrid_session_index_for_test().unwrap();
+                }
+                let _hybrid_guard = if arm == 3 {
+                    Some(crate::v2_history::use_hybrid_session_index_for_test())
+                } else {
+                    None
+                };
                 writer
                     .diagnostic_connection()
                     .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -1025,14 +1043,31 @@ fn benchmark_million_observation_roster() {
                 let refresh = start.elapsed();
                 assert_eq!(outcome.inserted(), 1);
                 assert_eq!(page.sessions[0].observed_at_unix_ns, 100_000);
-                result[2].0.push(ms(commit));
-                result[2].1.push(ms(refresh));
+                result[arm].0.push(ms(commit));
+                result[arm].1.push(ms(refresh));
+                if round == 0 {
+                    let guard = crate::v2_roster::roster_work::trace_guard();
+                    let trace_start = Instant::now();
+                    let traced = writer.query_sessions(&query).unwrap();
+                    let trace_elapsed = trace_start.elapsed();
+                    let work = crate::v2_roster::roster_work::snapshot();
+                    drop(guard);
+                    assert_eq!(traced.sessions.len(), 200);
+                    diagnostics.insert(
+                        arm_name.to_owned(),
+                        serde_json::json!({
+                            "elapsed_ms": ms(trace_elapsed),
+                            "roster_rows": traced.sessions.len(),
+                            "work": work.to_json(),
+                        }),
+                    );
+                }
                 writer
                     .diagnostic_connection()
                     .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
                     .unwrap();
                 drop(writer);
-                remove_sqlite_trial(&compact_trial);
+                remove_sqlite_trial(trial);
                 continue;
             }
             std::fs::copy(if arm == 0 { &baseline } else { &indexed }, &trial).unwrap();
@@ -1058,6 +1093,38 @@ fn benchmark_million_observation_roster() {
             assert_eq!(page.sessions[0].observed_at_unix_ns, 100_000);
             result[arm].0.push(ms(commit));
             result[arm].1.push(ms(refresh));
+            if round == 0 && arm == 1 {
+                let allowed_sources = (0..4)
+                    .map(|source| ExtensionId::parse(format!("harness.fixture{source}")).unwrap())
+                    .collect();
+                let trace_start = Instant::now();
+                let traced = reader
+                    .query_sessions_from_sources(&query, &allowed_sources)
+                    .unwrap();
+                let trace_elapsed = trace_start.elapsed();
+                let (used_catalog, list, fact) = ROSTER_WORK.get();
+                assert_eq!(traced.sessions.len(), 200);
+                diagnostics.insert(
+                    "indexed".to_owned(),
+                    serde_json::json!({
+                        "elapsed_ms": ms(trace_elapsed),
+                        "roster_rows": traced.sessions.len(),
+                        "legacy_work": {
+                            "used_catalog": used_catalog,
+                            "list": {
+                                "fullscan": list.fullscan,
+                                "sorts": list.sorts,
+                                "vm": list.vm,
+                            },
+                            "fact": {
+                                "fullscan": fact.fullscan,
+                                "sorts": fact.sorts,
+                                "vm": fact.vm,
+                            },
+                        },
+                    }),
+                );
+            }
             // Close the reader first so a writable connection can remove the
             // WAL before this filename is reused for the next seeded copy.
             drop(reader);
@@ -1074,7 +1141,9 @@ fn benchmark_million_observation_roster() {
                 "aggregate": {"commit_ms": result[0].0, "roster_refresh_ms": result[0].1},
                 "indexed": {"commit_ms": result[1].0, "roster_refresh_ms": result[1].1},
                 "compact": {"commit_ms": result[2].0, "roster_refresh_ms": result[2].1},
-            }
+                "hybrid": {"commit_ms": result[3].0, "roster_refresh_ms": result[3].1},
+            },
+            "diagnostics": diagnostics,
         })
     );
     for (arm, (commits, refreshes)) in result.iter_mut().enumerate() {
@@ -1083,7 +1152,7 @@ fn benchmark_million_observation_roster() {
         let p95 = (repeats * 95).div_ceil(100) - 1;
         eprintln!(
             "arm={} repeats={repeats} commit_p50_ms={:.4} commit_p95_ms={:.4} refresh_p50_ms={:.4} refresh_p95_ms={:.4}",
-            ["aggregate", "indexed", "compact"][arm],
+            ["aggregate", "indexed", "compact", "hybrid"][arm],
             median(commits),
             commits[p95],
             median(refreshes),
