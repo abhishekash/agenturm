@@ -14,8 +14,10 @@ All runs used isolated synthetic homes only.
 - Ticket: `agenturm-acy.4.18` (D14).
 - Base SHA: `3210add0cfbd7c5c70f8c3f2bc166c2998177eda`.
 - Branch: `v2/D14` in `/tmp/opencode/wt-v2-d14`.
-- Evidence implementation head: `16c173c4ad6d49dd3aa878528d67018874d873cb`
-  (`fix(storage): clean D14 research candidate clippy and D04 fixture compatibility`).
+- Evidence implementation head: `eb92b05656fb5489ba3c35c3bb13dc34138a4507`
+  (`fix(storage): correct D14 candidate latest-revision, replay and recovery semantics`).
+  Evidence was rerun on this head after PR review fixes; the earlier
+  `16c173c4` evidence and failed runs remain preserved at `/tmp/opencode/d14-out-*`.
 - Candidate format: D10 compressed block frames with `InlineReplay` exact replay
   protection composed with the D11 sparse owner-time directory, hot rows,
   metadata/content grant adapters, transactional admission, D06 exact replay,
@@ -26,9 +28,9 @@ All runs used isolated synthetic homes only.
 - Comparison arm: the V5-composed runner/evidence path remains in
   `composition.rs` as `v2_d14_v5_comparison_runner`; it is not the candidate
   measured by this gate.
-- Evidence artifacts: `/tmp/opencode/d14-out-16c173c4/d14-evidence.json`,
+- Evidence artifacts: `/tmp/opencode/d14-out-eb92b056/d14-evidence.json`,
   `d14-attestation.json`, `checksums.json`, and the sealed/reclaimed `work/`
-  layouts. The evidence binds seed `35035`, candidate SHA `16c173c4...`, and
+  layouts. The evidence binds seed `35035`, candidate SHA `eb92b056...`, and
   every workload to one SHA.
 
 ## Transactional lifecycle exercised
@@ -79,13 +81,13 @@ components within the sealed/reclaimed main database.
 
 | Workload | Status | Elapsed ms | Baseline alloc (raw) | Sealed archive alloc (raw) | Reclaimed alloc (raw) | Reclaimed / baseline | Peak disk bytes | Conservative writes | Reclaimed bytes | Free-space preflight |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| tool-heavy | PASS | 5,382 | 12,857,344 (12,857,344) | 13,029,376 (13,029,376) | 2,707,456 (2,707,456) | 21.06% | 28,781,912 | 23,743,832 | 10,354,688 | 40,749,568 |
-| tiny | PASS | 437 | 983,040 (983,040) | 806,912 (806,912) | 249,856 (249,856) | 25.42% | 1,864,984 | 1,676,568 | 589,824 | 3,502,080 |
-| standard | PASS | 4,925 | 15,273,984 (15,273,984) | 14,475,264 (14,475,264) | 2,678,784 (2,678,784) | 17.54% | 31,644,848 | 25,074,864 | 11,829,248 | 45,267,968 |
-| large | PASS | 392,168 | 765,059,072 (765,050,880) | 715,120,640 (715,112,448) | 120,348,672 (120,344,576) | 15.73% | 1,551,274,456 | 1,197,064,664 | 594,796,544 | 2,234,759,168 |
-| telemetry-heavy | PASS | 63,239 | 189,624,320 (189,624,320) | 335,933,440 (335,933,440) | 19,398,656 (19,394,560) | 10.23% | 691,374,920 | 413,494,088 | 316,567,552 | 1,049,824,768 |
-| payload-heavy | FAIL | 11,694 | 27,291,648 (27,291,648) | 27,238,400 (27,238,400) | 20,541,440 (20,537,344) | 75.27% | 75,134,320 | 109,376,880 | 6,729,728 | 85,152,768 |
-| long-id | PASS | 13,949 | 82,382,848 (82,382,848) | 111,509,504 (111,509,504) | 3,391,488 (3,391,488) | 4.12% | 226,430,208 | 124,964,096 | 108,150,784 | 348,499,968 |
+| tool-heavy | PASS | 4,904 | 12,857,344 (12,857,344) | 13,033,472 (13,033,472) | 2,711,552 (2,711,552) | 21.08% | 28,794,224 | 23,764,336 | 10,354,688 | 40,762,368 |
+| tiny | PASS | 281 | 983,040 (983,040) | 811,008 (811,008) | 253,952 (253,952) | 25.83% | 1,877,296 | 1,697,072 | 589,824 | 3,514,368 |
+| standard | PASS | 4,564 | 15,273,984 (15,273,984) | 14,479,360 (14,479,360) | 2,682,880 (2,682,880) | 17.56% | 31,657,160 | 25,095,368 | 11,829,248 | 45,280,768 |
+| large | PASS | 402,604 | 765,063,168 (765,050,880) | 715,272,192 (715,264,000) | 120,483,840 (120,479,744) | 15.74% | 1,551,713,520 | 1,197,757,680 | 594,817,024 | 2,235,232,768 |
+| telemetry-heavy | PASS | 73,006 | 189,624,320 (189,624,320) | 335,937,536 (335,937,536) | 19,402,752 (19,398,656) | 10.23% | 691,387,232 | 413,514,592 | 316,571,648 | 1,049,837,568 |
+| payload-heavy | FAIL | 17,905 | 27,291,648 (27,291,648) | 27,242,496 (27,242,496) | 20,545,536 (20,541,440) | 75.28% | 75,146,632 | 109,397,384 | 6,733,824 | 85,165,568 |
+| long-id | PASS | 17,290 | 82,382,848 (82,382,848) | 111,513,600 (111,513,600) | 3,395,584 (3,395,584) | 4.12% | 226,442,520 | 124,984,600 | 108,150,784 | 348,512,768 |
 
 Workload observations: tool-heavy 20,000 (A01 projection digest
 `dcc4c3f5c2007dc2bcb97f2fcc932023d751c0092ddbf691a64cc09df58c1f37`); tiny
@@ -127,8 +129,8 @@ lock sidecar) is counted once; WAL/journal are included when present and are
 zero at rest after truncation. Peak disk and write cost are conservative sums
 including the sealed before layout, candidate projection copy, WAL/sidecar
 traffic, and cutover; they are lifecycle cost, not just the final file size.
-Large's peak is 1,551,274,456 bytes and conservative writes are 1,197,064,664
-bytes — roughly 2.03× and 1.56× its baseline allocated size — because the
+Large's peak is 1,551,713,520 bytes and conservative writes are 1,197,757,680
+bytes — roughly 2.03× and 1.57× its baseline allocated size — because the
 supported path holds the baseline plus candidate projection concurrently. That
 cost is a material limitation for rollout, even where final reclamation fits.
 
@@ -143,13 +145,20 @@ limits shared). The approved page shape is `limit=16`,
 `latest_revision_only=true`; no variant may silently replace it.
 
 Every candidate read page completed (`coverage=complete`) and stayed within the
-pinned limits. The worst observed page was telemetry-heavy `session-0000` with
-2 block reads, 244 decoded records, 194,518 decoded bytes, 48 pager
-acquisitions, 30 locator work units, and 464 VM steps. Large was 1 block read,
-116 decoded records, 77,841 decoded bytes, 25 pager acquisitions, 23 locator
-work units, 242 VM steps. Payload-heavy's metric owner has zero fixture rows
-and returned zero observations with zero block reads while the span owner
-returned the approved 16-row page. All sparse/continuous pages passed.
+pinned limits. The worst observed page by block reads and decoded records was
+telemetry-heavy `session-0000`: 2 block reads, 244 decoded records, 194,518
+decoded bytes, 65 pager acquisitions, 47 locator work units (including 17
+latest-revision probes with 0 extra index rows), and 685 VM steps. The
+long-id session page had the largest decoded bytes, 210,636 across 1 block
+(100 records, 50 pager acquisitions, 39 locator work units, 427 VM steps). The
+highest VM steps observed was telemetry-heavy's metric-owner page: 1,423 VM
+steps, 1 block read, 40 decoded records, 45,740 decoded bytes, 45 pager
+acquisitions, and 40 locator work units. Large was 1 block read, 116 decoded
+records, 77,841 decoded bytes, 59 pager acquisitions, 40 locator work units,
+and 463 VM steps. Payload-heavy's metric owner has zero fixture rows and
+returned zero observations with zero block reads while the span owner returned
+the approved 16-row page (2 block reads, 40 decoded records, 32,576 decoded
+bytes). All sparse/continuous pages passed.
 
 ## Named test evidence and failing controls
 
@@ -159,36 +168,43 @@ counts from the final code head:
 
 | Command | Result | Captured summary |
 |---|---|---|
-| `cargo test --locked -p agenturm-store --lib v2_d14_ -- --nocapture` | PASS | 20 passed, 0 failed, 2 ignored (the two ignored tests are the full research-candidate runner and preserved V5 comparison runner), 496 filtered. Includes all four named D14 groups: `v2_d14_atomic`, `v2_d14_parity`, `v2_d14_cost`, `v2_d14_decision`. |
+| `cargo test --locked -p agenturm-store --lib v2_d14_ -- --nocapture` | PASS | 23 passed, 0 failed, 2 ignored (the two ignored tests are the full research-candidate runner and preserved V5 comparison runner), 502 filtered. Includes all four named D14 groups: `v2_d14_atomic`, `v2_d14_parity`, `v2_d14_cost`, `v2_d14_decision`. |
 | `cargo test --locked -p agenturm-store --test v2_d04_compactor` | PASS | 28 passed, 0 failed. |
-| `cargo test --locked -p agenturm-store` | PASS | 808 passed, 0 failed, 10 ignored across 22 test binaries; 0 doc-tests. |
+| `cargo test --locked -p agenturm-store` | PASS | 852 passed, 0 failed, 11 ignored across 22 test binaries and 0 doc-tests. |
 | `python3 -m unittest scripts/test_v2_d08_archive_gate.py` | PASS | 21 tests passed (15 existing D08 tests + 6 D14 gate tests). |
 | `cargo fmt --all -- --check` | PASS | Formatting clean. |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS | Strict workspace Clippy clean. |
 | `git diff --check` | PASS | No whitespace errors. |
-| `python3 scripts/storage_v2_archive_gate.py --d14-evidence /tmp/opencode/d14-out-16c173c4/d14-evidence.json --artifact-root /tmp/opencode/d14-out-16c173c4` | expected FAIL | Structure/artifacts accepted; overall FAIL because payload-heavy fails and bounds remain BLOCKED. |
+| `cargo test --release --locked -p agenturm-store --lib archive_lab_composition::v2_d14_full_qualification_runner -- --ignored --nocapture` | PASS (runner) | All seven unpruned workloads ran on `eb92b056` with seed `35035`; 6 PASS, payload-heavy honest FAIL; evidence written to `/tmp/opencode/d14-out-eb92b056` (536.71 s). |
+| `python3 scripts/storage_v2_archive_gate.py --d14-evidence /tmp/opencode/d14-out-eb92b056/d14-evidence.json --artifact-root /tmp/opencode/d14-out-eb92b056` | expected FAIL | Structure/artifacts accepted; overall FAIL because payload-heavy fails and bounds remain BLOCKED. |
 
 Named test coverage:
 
-- **`v2_d14_atomic`** (6 tests including child-process helpers): real
+- **`v2_d14_atomic`** (8 tests including child-process helpers): real
   child-process kills at D04 block insert, locator update, hot delete, and
   post-commit boundaries recover exact rollback or commit; reclamation fault
   injection (`BeforeCutover`, `AfterCutoverCommit`), insufficient-space
   preflight with unchanged bytes, and process kills during reclamation staging
-  and WAL-growing publication recover on retry and verify. Failing controls
-  assert rejected reclamation preserves the sealed archive.
-- **`v2_d14_parity`** (2 tests): V1 pages equal the archived candidate for all
+  and WAL-growing publication recover on retry and verify. Candidate controls
+  verify hot-payload attributes and source-key binding in integrity, reject a
+  tampered hot exact-replay payload by digest before deserialization, and
+  recover an interrupted compaction journal on `CandidateStore::open_existing`.
+  Failing controls assert rejected reclamation preserves the sealed archive.
+- **`v2_d14_parity`** (3 tests): V1 pages equal the archived candidate for all
   revisions, latest-only revisions, archived-only sessions, mixed hot/archived
   states, checkpoint/copy/reopen restored stores, and denied wrong access-domain
-  scopes (denied before block reads, zero block/decoded work). The preserved V5
-  parity test still passes.
+  scopes (denied before block reads, zero block/decoded work). The new
+  latest-revision edge test forces page size 1 across corrections, varying
+  timestamps, and worker/turn filters and requires global visible-max-revision
+  semantics independent of filtering and timestamp encounter order. The
+  preserved V5 parity test still passes.
 - **`v2_d14_cost`** (8 tests): accepts complete evidence and rejects missing
   sidecar roles, skipped fixtures, incomplete accounting, mixed candidate SHAs,
   omitted payload failure, skipped reclamation fields, missing work-summary
   separation evidence, unapproved read page shape, and missing/wrong fixture row
   expectations. The D04 linear compaction control measures progress ticks in
   the bounded four-digit range on the tiny fixture (`v2_d14_cost_compaction_progress_ticks`
-  printed 5,509 before the final clippy-only head; behavior unchanged).
+  printed 5,509 on the final head).
 - **`v2_d14_decision`** (4 tests): promotion is rejected when safety proof or
   supported bounds are blocked, when measured evidence has blocked safety and
   bounds, when pager/decode bounds are only measured ceilings, or when the size
