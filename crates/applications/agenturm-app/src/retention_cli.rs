@@ -313,6 +313,53 @@ mod v2_b05_tests {
             .unwrap();
     }
 
+    fn install_empty_protection_schema(db: &Path) {
+        let store = Store::open_collector(db).unwrap();
+        let history_identity = store.history_identity().unwrap();
+        drop(store);
+
+        let workspace = WorkspaceLedger::open(db).unwrap();
+        let task = workspace
+            .create_task(None, "Synthetic fixture initialization", "fixture only")
+            .unwrap();
+        assert!(workspace.delete_task(task.id).unwrap());
+        drop(workspace);
+
+        let sidecar = PathBuf::from(format!("{}.workspace.sqlite", db.display()));
+        let connection = rusqlite::Connection::open(sidecar).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE agenturm_e07_protection_meta (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    history_identity TEXT NOT NULL CHECK (typeof(history_identity) = 'text' AND length(history_identity) = 32),
+                    schema_version INTEGER NOT NULL CHECK (schema_version = 1)
+                 );
+                 CREATE TABLE agenturm_e07_evidence_pins (
+                    pin_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    history_identity TEXT NOT NULL CHECK (typeof(history_identity) = 'text' AND length(history_identity) = 32),
+                    source_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    worker_key TEXT NOT NULL,
+                    turn_key TEXT NOT NULL,
+                    event_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL CHECK (revision >= 0 AND revision <= 4294967295),
+                    history_sequence INTEGER NOT NULL CHECK (history_sequence > 0),
+                    event_digest BLOB NOT NULL CHECK (typeof(event_digest) = 'blob' AND length(event_digest) = 32),
+                    created_at_unix_ns INTEGER NOT NULL CHECK (created_at_unix_ns > 0),
+                    UNIQUE(history_identity, source_id, session_id, worker_key, turn_key, event_id, revision)
+                 );
+                 CREATE INDEX agenturm_e07_evidence_pins_by_scope
+                    ON agenturm_e07_evidence_pins(history_identity, source_id, session_id, worker_key, turn_key);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO agenturm_e07_protection_meta VALUES (1, ?1, 1)",
+                [history_identity],
+            )
+            .unwrap();
+    }
+
     fn run_options(db: &Path) -> super::RetentionOptions {
         parse(
             &[
@@ -330,6 +377,7 @@ mod v2_b05_tests {
         let scratch = Scratch::new();
         let db = scratch.0.join("history.sqlite");
         seed_old(&db, 1201, "run-session", now_ns());
+        install_empty_protection_schema(&db);
         let options = run_options(&db);
 
         let first: serde_json::Value =
@@ -405,6 +453,7 @@ mod v2_b05_tests {
         let scratch = Scratch::new();
         let db = scratch.0.join("history.sqlite");
         seed_old(&db, 1201, "broker-run-session", now_ns());
+        install_empty_protection_schema(&db);
         let socket = scratch.0.join("broker.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let history = db.clone();

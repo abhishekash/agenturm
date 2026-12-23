@@ -56,6 +56,7 @@ fn v2_b07_policy() {
         );
         drop(store);
     }
+    install_empty_pin_schema(&db);
 
     let set = json(run_ok(
         &scratch,
@@ -455,7 +456,8 @@ fn v2_b07_preview() {
         ProfileState::LegacyUnmanaged
     );
     assert_eq!(legacy_report.logical_estimate.eligible_records, 0);
-    assert_eq!(legacy_report.logical_estimate.retained_records, 2);
+    assert_eq!(legacy_report.logical_estimate.unknown_protection_records, 2);
+    assert_eq!(legacy_report.logical_estimate.retained_records, 0);
     {
         let mut store = Store::open_collector(&legacy).unwrap();
         let step = store.advance_retention_maintenance(eval).unwrap();
@@ -885,7 +887,8 @@ fn v2_b07_compatibility() {
     assert_eq!(preview["policy"]["profile_state"], "legacy_unmanaged");
     assert_eq!(preview["policy"]["managed"], false);
     assert_eq!(preview["logical_estimate"]["eligible_records"], 0);
-    assert_eq!(preview["logical_estimate"]["retained_records"], 2);
+    assert_eq!(preview["logical_estimate"]["unknown_protection_records"], 2);
+    assert_eq!(preview["logical_estimate"]["retained_records"], 0);
     assert!(preview["physical_savings_bytes"].is_null());
     assert_eq!(tree_hashes(&ro_dir), ro_hashes_before);
     assert_eq!(entries(&ro_dir), ro_entries_before);
@@ -1184,6 +1187,12 @@ fn install_empty_pin_schema(db: &Path) {
     let store = Store::open(db).unwrap();
     let identity = store.history_identity().unwrap();
     drop(store);
+    let workspace = WorkspaceLedger::open(db).unwrap();
+    let task = workspace
+        .create_task(None, "Synthetic fixture initialization", "fixture only")
+        .unwrap();
+    assert!(workspace.delete_task(task.id).unwrap());
+    drop(workspace);
     let connection = rusqlite::Connection::open(sidecar(db, ".workspace.sqlite")).unwrap();
     connection.execute_batch(
         "CREATE TABLE agenturm_e07_protection_meta (

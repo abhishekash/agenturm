@@ -300,11 +300,55 @@ mod tests {
         }
     }
 
+    fn install_empty_protection_schema(db: &std::path::Path, store: &Store) {
+        let workspace = agenturm_store::WorkspaceLedger::open(db).unwrap();
+        let task = workspace
+            .create_task(None, "Synthetic fixture initialization", "fixture only")
+            .unwrap();
+        assert!(workspace.delete_task(task.id).unwrap());
+        drop(workspace);
+        let identity = store.history_identity().unwrap();
+        let sidecar = std::path::PathBuf::from(format!("{}.workspace.sqlite", db.display()));
+        let connection = rusqlite::Connection::open(sidecar).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE agenturm_e07_protection_meta (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    history_identity TEXT NOT NULL CHECK (typeof(history_identity) = 'text' AND length(history_identity) = 32),
+                    schema_version INTEGER NOT NULL CHECK (schema_version = 1)
+                 );
+                 CREATE TABLE agenturm_e07_evidence_pins (
+                    pin_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    history_identity TEXT NOT NULL CHECK (typeof(history_identity) = 'text' AND length(history_identity) = 32),
+                    source_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    worker_key TEXT NOT NULL,
+                    turn_key TEXT NOT NULL,
+                    event_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL CHECK (revision >= 0 AND revision <= 4294967295),
+                    history_sequence INTEGER NOT NULL CHECK (history_sequence > 0),
+                    event_digest BLOB NOT NULL CHECK (typeof(event_digest) = 'blob' AND length(event_digest) = 32),
+                    created_at_unix_ns INTEGER NOT NULL CHECK (created_at_unix_ns > 0),
+                    UNIQUE(history_identity, source_id, session_id, worker_key, turn_key, event_id, revision)
+                 );
+                 CREATE INDEX agenturm_e07_evidence_pins_by_scope
+                    ON agenturm_e07_evidence_pins(history_identity, source_id, session_id, worker_key, turn_key);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO agenturm_e07_protection_meta VALUES (1, ?1, 1)",
+                [identity],
+            )
+            .unwrap();
+    }
+
     #[test]
     fn automatic_retention_reads_are_separate_from_maintenance_authority() {
         let fixture = Fixture::new();
         let history = fixture.0.join("history.sqlite");
         let mut store = Store::open_collector(&history).unwrap();
+        install_empty_protection_schema(&history, &store);
         let allowed = BTreeSet::from([ExtensionId::parse("harness.pi").unwrap()]);
         let policy = AutomaticRetentionPolicy {
             max_age_ns: Some(1_000),
@@ -397,6 +441,7 @@ mod tests {
         let fixture = Fixture::new();
         let history = fixture.0.join("history.sqlite");
         let mut store = Store::open_collector(&history).unwrap();
+        install_empty_protection_schema(&history, &store);
         let allowed = BTreeSet::from([ExtensionId::parse("harness.pi").unwrap()]);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
