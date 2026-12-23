@@ -1354,6 +1354,49 @@ while True:
         history_identity
     }
 
+    fn b05_install_empty_protection_schema(db: &Path, history_identity: &str) {
+        let workspace = WorkspaceLedger::open(db).unwrap();
+        let task = workspace
+            .create_task(None, "Synthetic fixture initialization", "fixture only")
+            .unwrap();
+        assert!(workspace.delete_task(task.id).unwrap());
+        drop(workspace);
+
+        let sidecar = PathBuf::from(format!("{}.workspace.sqlite", db.display()));
+        let connection = rusqlite::Connection::open(sidecar).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE agenturm_e07_protection_meta (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    history_identity TEXT NOT NULL CHECK (typeof(history_identity) = 'text' AND length(history_identity) = 32),
+                    schema_version INTEGER NOT NULL CHECK (schema_version = 1)
+                 );
+                 CREATE TABLE agenturm_e07_evidence_pins (
+                    pin_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    history_identity TEXT NOT NULL CHECK (typeof(history_identity) = 'text' AND length(history_identity) = 32),
+                    source_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    worker_key TEXT NOT NULL,
+                    turn_key TEXT NOT NULL,
+                    event_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL CHECK (revision >= 0 AND revision <= 4294967295),
+                    history_sequence INTEGER NOT NULL CHECK (history_sequence > 0),
+                    event_digest BLOB NOT NULL CHECK (typeof(event_digest) = 'blob' AND length(event_digest) = 32),
+                    created_at_unix_ns INTEGER NOT NULL CHECK (created_at_unix_ns > 0),
+                    UNIQUE(history_identity, source_id, session_id, worker_key, turn_key, event_id, revision)
+                 );
+                 CREATE INDEX agenturm_e07_evidence_pins_by_scope
+                    ON agenturm_e07_evidence_pins(history_identity, source_id, session_id, worker_key, turn_key);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO agenturm_e07_protection_meta VALUES (1, ?1, 1)",
+                [history_identity],
+            )
+            .unwrap();
+    }
+
     #[test]
     fn v2_b05_collector_tick_is_disabled_without_opt_in() {
         let _env = B05EnvGuard::set(false);
@@ -1398,7 +1441,8 @@ while True:
         let scratch = Scratch::new("b05-batch");
         let db = scratch.path().join("history.sqlite");
         let now = b05_now_ns();
-        b05_prepare_policy_store(&db, 1201, "batch-session", now);
+        let history_identity = b05_prepare_policy_store(&db, 1201, "batch-session", now);
+        b05_install_empty_protection_schema(&db, &history_identity);
         {
             let mut store = Store::open_collector(&db).unwrap();
             b05_seed_observations(&mut store, 1, "recent-session", now - 3_600_000_000_000);
@@ -1461,7 +1505,8 @@ while True:
         let scratch = Scratch::new("b05-pressure");
         let db = scratch.path().join("history.sqlite");
         let now = b05_now_ns();
-        b05_prepare_policy_store(&db, 1201, "pressure-session", now);
+        let history_identity = b05_prepare_policy_store(&db, 1201, "pressure-session", now);
+        b05_install_empty_protection_schema(&db, &history_identity);
         let stop = Arc::new(AtomicBool::new(false));
         let mut collector = b05_open_collector(&db, scratch.path(), &stop);
         let pressure_source = ExtensionId::parse("harness.pressure").unwrap();
@@ -1502,7 +1547,8 @@ while True:
         let scratch = Scratch::new("b05-index-pressure");
         let db = scratch.path().join("history.sqlite");
         let now = b05_now_ns();
-        b05_prepare_policy_store(&db, 1201, "index-pressure-session", now);
+        let history_identity = b05_prepare_policy_store(&db, 1201, "index-pressure-session", now);
+        b05_install_empty_protection_schema(&db, &history_identity);
         let stop = Arc::new(AtomicBool::new(false));
         let mut collector = b05_open_collector(&db, scratch.path(), &stop);
         collector.catalog_maintenance = Some(|_| Ok(false));
@@ -1545,7 +1591,9 @@ while True:
         let scratch = Scratch::new("b05-real-index-pressure");
         let db = scratch.path().join("history.sqlite");
         let now = b05_now_ns();
-        b05_prepare_policy_store(&db, 4097, "real-index-pressure-session", now);
+        let history_identity =
+            b05_prepare_policy_store(&db, 4097, "real-index-pressure-session", now);
+        b05_install_empty_protection_schema(&db, &history_identity);
         let connection = rusqlite::Connection::open(&db).unwrap();
         let session_end: String = connection
             .query_row(
@@ -2064,7 +2112,8 @@ while True:
         let scratch = Scratch::new("b05-restart");
         let db = scratch.path().join("history.sqlite");
         let now = b05_now_ns();
-        b05_prepare_policy_store(&db, 1201, "restart-session", now);
+        let history_identity = b05_prepare_policy_store(&db, 1201, "restart-session", now);
+        b05_install_empty_protection_schema(&db, &history_identity);
         let stop = Arc::new(AtomicBool::new(false));
         {
             let mut first = b05_open_collector(&db, scratch.path(), &stop);
