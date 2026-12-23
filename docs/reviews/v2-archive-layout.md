@@ -1,8 +1,9 @@
 # D14 archive layout decision: D10/D11 research candidate
 
 **Status: seven unpruned workloads attempted; six pass the 30% physical
-reclamation size gate, payload-heavy fails honestly, and format promotion is
-DO_NOT_PROMOTE.** Strict pager runtime bounds, decode-memory proof, and the
+reclamation size gate, payload-heavy fails honestly with an owner/architecture
+decision blocker for attached telemetry payload ownership, and format promotion
+is DO_NOT_PROMOTE.** Strict pager runtime bounds, decode-memory proof, and the
 separately blocked D08 safety proof suite remain **BLOCKED**. The frozen V5
 `CompactStore` comparison arm is preserved, but V5 is not the archive candidate.
 This work is test-only/prototype; it adds no production schema, migration,
@@ -92,7 +93,7 @@ components within the sealed/reclaimed main database.
 Workload observations: tool-heavy 20,000 (A01 projection digest
 `dcc4c3f5c2007dc2bcb97f2fcc932023d751c0092ddbf691a64cc09df58c1f37`); tiny
 1,000; standard 20,000; large 1,000,000; telemetry-heavy 150,000;
-payload-heavy 8,000 (4,000 payloads, 16,382,400 payload text bytes / 16,480,000
+payload-heavy 8,000 (4,000 payloads, 16,384,000 payload text bytes / 16,480,000
 stored payload bytes); long-id 20,000.
 
 Compaction and replay inventory for the completed candidate runs:
@@ -116,6 +117,74 @@ remain in the candidate `d14_payloads` table because D04/D10 metadata archiving
 does not archive attached telemetry payload text. Its 30% budget is 8,187,494
 bytes; remaining unsupported payload bytes alone exceed that budget. This failed
 evidence is preserved, not pruned or hidden.
+
+## Attached telemetry payload ownership blocker (agenturm-acy.4.9.1)
+
+Ticket `agenturm-acy.4.9.1` ([D08R-blocker], branch `v2/d08r-payload`, base
+`cba82457b1782ebf7124de620917e136e08c332b`) investigated whether a test-only
+research candidate can archive the attached telemetry payload rows under the
+A06 compact SQLite + bounded in-store Zstd block model while preserving
+source/event/revision/digest/grant/slot/correction semantics, exact replay,
+bounded reads, backup/restore, and supported reclamation. The result is a
+blocked owner/architecture decision, not an implementation: no candidate format,
+compaction behavior, threshold, fixture, schema, or evidence was changed in this
+ticket.
+
+Measured facts from the preserved payload-heavy evidence and baseline database
+(`/tmp/opencode/d14-out-eb92b056/`):
+
+- The baseline has 4,000 attached payload rows (2,000 each for
+  `otlp.storage-a` and `otlp.storage-b`). Each row stores 4,096 payload text
+  bytes as JSON (`input` and `output` are each 2,048 lowercase hex characters)
+  in a 4,120-byte `payload_json` value. Total payload text is 16,384,000 bytes;
+  stored JSON is 16,480,000 bytes.
+- The fixture generates each field from `shake256(..., 1024)` hex-encoded,
+  which has 4 bits of entropy per hex character. A lossless representation of
+  one row therefore needs at least 2,048 bytes (1,024 bytes per field), and
+  retaining all 4,000 source-scoped rows needs at least **8,192,000 payload
+  bytes** before any block frame, directory, mapping, metadata observation, or
+  SQLite page overhead. Zstd or any other lossless codec cannot compress below
+  that entropy bound; framing only adds bytes.
+- The baseline allocated size is 27,291,648 bytes, so the fixed 30% budget is
+  `floor(27,291,648 * 30 / 100) = 8,187,494` bytes. The per-source payload
+  entropy floor alone exceeds the budget by 4,506 bytes. In addition, the
+  existing mandatory metadata observations and candidate tables occupy about
+  2,068,480 raw bytes in the reclaimed payload-heavy database (excluding
+  `d14_payloads`): `d10_compact_blocks` is 1,642,496 bytes and
+  directory/admission/schema pages account for 425,984 bytes. With that
+  metadata representation, retaining payload content per source needs at least
+  **10,260,480 raw bytes** (~37.6% of baseline) before any payload-block headers
+  or mapping indexes, making the 30% gate unattainable for the current ownership
+  model.
+- The 4,000 rows contain only 2,000 distinct `(input, output)` pairs because
+  both OTLP sources carry identical payload text for the same fixture index.
+  Cross-source content sharing would collapse unique payload entropy to
+  4,096,000 bytes (2,000 x 2,048), giving a provisional shared lower bound near
+  6,164,480 raw bytes plus payload mapping/index and frame overhead, which could
+  plausibly fit under 8,187,494. However, the current D10/D11 grant model binds
+  each compact block to one `source_id`, `access_domain`, `grant_binding`, and
+  owner. Sharing payload content across source grants changes block ownership,
+  grant isolation and revocation, exact-replay lookup, reclamation reference
+  accounting, and backup/restore integrity semantics. The candidate also has no
+  payload archival read path or payload content-observation kind mapping; a
+  test-only payload format would have to define these contracts explicitly.
+
+Decision requested from the format/security owner:
+
+1. Approve (or reject) cross-source shared payload content storage for a
+   test-only research candidate, specifying the grant-isolation rule for a
+   shared content block and the ownership/reference-counting rules for
+   revocation, reclamation, exact replay, and backup/restore; or
+2. Confirm that per-source lossless payload retention is mandatory and that the
+   30% gate must therefore remain honestly FAIL/blocked for payload-heavy,
+   reporting overage/backpressure without dropping records or advancing
+   rejected checkpoints.
+
+Changing the threshold, pruning payload rows, changing the fixture's shared
+payload values, or treating unarchived payload bytes as reclaimed would be
+invalid evidence and was not done. This ticket intentionally leaves the
+candidate code and the preserved payload-heavy failure unchanged pending that
+decision.
 
 ## Supported reclamation accounting
 
@@ -231,8 +300,10 @@ API, or permission change is proposed.
 Limitations and unresolved risks:
 
 - Payload-heavy remains blocked by unsupported hot attached telemetry payload
-  bytes; archiving payload text is a future format/ownership decision and is not
-  faked or pruned here.
+  bytes. As quantified in the ownership blocker section, per-source lossless
+  retention has an 8,192,000-byte payload entropy floor, already above the
+  8,187,494-byte budget; only cross-source sharing or an explicit acceptance of
+  the overage can satisfy the 30% gate, and that decision is not approved here.
 - Supported reclamation temporarily needs roughly the baseline + candidate
   projection on disk (large peak 1.55 GB, writes 1.20 GB); free-space preflight
   rejects unsafe runs but this is a real rollout cost.
@@ -250,5 +321,7 @@ Limitations and unresolved risks:
   changed.
 
 Next step: accept this honest D14 evidence decision (no format promotion), then
-address attached payload archival ownership and hard runtime-bound proof gaps
-in follow-up tickets before any candidate can be promoted.
+obtain the format/security owner decision on cross-source attached payload
+storage versus mandatory per-source overage (agenturm-acy.4.9.1), and address
+hard runtime-bound proof gaps in follow-up tickets before any candidate can be
+promoted.
