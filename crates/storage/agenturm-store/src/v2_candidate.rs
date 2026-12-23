@@ -966,10 +966,12 @@ impl CompactStore {
     }
 
     /// Validates the exact compact schema and SQLite structure. Format v3 also
-    /// scans D06 replay frames and their SQL-visible latest-revision projection
-    /// in a stable read transaction. This is not a whole-store logical check:
-    /// D02 blocks and E05/E06 payloads are not covered. Ordinary open and replay
-    /// lookups do not run the source-wide scan.
+    /// scans D06 replay frames, their SQL-visible latest-revision projection,
+    /// and D02 evidence block frames in a stable read transaction. Formats v4
+    /// and v5 verify archived locators and decode every archived evidence frame
+    /// against its locator. This is not a whole-store logical check: E05/E06
+    /// payloads are not covered. Ordinary open and replay lookups do not run
+    /// the source-wide scan.
     pub fn check_integrity(&self) -> Result<()> {
         let transaction = self
             .connection
@@ -992,6 +994,10 @@ impl CompactStore {
         if self.format_contract_version >= FORMAT_V3 {
             v3_integrity::validate_replay_index_in(&transaction)
                 .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+            if self.format_contract_version == FORMAT_V3 {
+                v3_integrity::validate_evidence_blocks_in(&transaction)
+                    .map_err(map_evidence_error)?;
+            }
         }
         if self.format_contract_version >= FORMAT_V4 {
             if self.format_contract_version >= FORMAT_V5 {

@@ -1,4 +1,6 @@
 import copy
+import hashlib
+import json
 import sys
 import tempfile
 import unittest
@@ -361,6 +363,439 @@ class ArchiveGateTests(unittest.TestCase):
         rendered = gate.render_summary(report)
         self.assertIn("OVERALL: BLOCKED", rendered)
         self.assertNotIn("OVERALL: PASS", rendered)
+
+
+class D14ArchiveGateTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.evidence = self._build_evidence()
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def _sha(self, data):
+        return hashlib.sha256(data).hexdigest()
+
+    def _layout(self, relative, size, label):
+        directory = self.root / relative
+        directory.mkdir(parents=True, exist_ok=True)
+        payload = (label.encode("utf-8") * ((size // max(1, len(label))) + 2))[:size]
+        path = directory / "history.sqlite"
+        path.write_bytes(payload)
+        digest = self._sha(payload)
+        roles = {role: {"bytes": 0, "allocated_bytes": 0} for role in gate.D14_LAYOUT_ROLES}
+        roles["main"] = {"bytes": len(payload), "allocated_bytes": len(payload)}
+        return {
+            "raw_bytes": len(payload),
+            "allocated_bytes": len(payload),
+            "files": [
+                {
+                    "path": "history.sqlite",
+                    "role": "main",
+                    "bytes": len(payload),
+                    "allocated_bytes": len(payload),
+                    "sha256": digest,
+                }
+            ],
+            "role_bytes": roles,
+        }, digest
+
+    def _attribution(self, digest, size):
+        components = {}
+        for index, component in enumerate(gate.COMPONENTS):
+            components[component] = {
+                "bytes": index + 1,
+                "included_in_total": True,
+                "database_sha256": digest,
+            }
+        return {
+            "database_sha256": digest,
+            "page_size": 4096,
+            "page_count": max(1, (size + 4095) // 4096),
+            "free_pages": 0,
+            "main_raw_bytes": size,
+            "components": components,
+        }
+
+    def _reclamation(self, name, candidate_sha, sealed_size, reclaimed_size):
+        before_layout, before_sha = self._layout(
+            f"work/work-{name}/unused-before", sealed_size, f"{name}-before"
+        )
+        after_layout, after_sha = self._layout(
+            f"work/work-{name}/reclaim", reclaimed_size, f"{name}-after"
+        )
+        before_attr = self._attribution(before_sha, before_layout["raw_bytes"])
+        after_attr = self._attribution(after_sha, after_layout["raw_bytes"])
+        return {
+            "candidate_sha": candidate_sha,
+            "api": "archive_lab_composition::d14_supported_reclamation",
+            "supported_lifecycle": True,
+            "offline_vacuum_into_substitute": False,
+            "staging_policy": "owner-only 0700 staging directory in destination parent with verified cutover",
+            "before": {
+                "layout": before_layout,
+                "attribution": before_attr,
+                "allocated_bytes": before_layout["allocated_bytes"],
+                "main_sha256": before_sha,
+            },
+            "after": {
+                "layout": after_layout,
+                "attribution": after_attr,
+                "allocated_bytes": after_layout["allocated_bytes"],
+                "main_sha256": after_sha,
+            },
+            "report": {
+                "schema": "agenturm-storage-v2-compaction/1",
+                "status": "ok",
+                "supported_local_mode": True,
+                "active_exclusion_verified": True,
+                "owner_only_permissions": True,
+                "integrity_verified": True,
+                "logical_equivalence_verified": True,
+                "free_space": {"required_bytes": 1, "available_bytes": 2, "sufficient": True, "reason": "ok"},
+                "before": {"total_bytes": before_layout["raw_bytes"]},
+                "after": {"total_bytes": after_layout["raw_bytes"]},
+            },
+            "reclaimed_allocated_bytes": before_layout["allocated_bytes"] - after_layout["allocated_bytes"],
+            "all_files_in_final_layout_counted": 1,
+            "sidecars_once": True,
+            "reader_interference_accounted": True,
+            "active_reader_interference": {
+                "attempted": True,
+                "rejected": True,
+                "bytes_unchanged": True,
+                "status": "error",
+                "reason": "database is busy: active reader could not be excluded",
+            },
+            "peak_and_write_cost": {
+                "conservative_peak_disk_bytes": before_layout["allocated_bytes"] + 5000,
+                "conservative_write_bytes": 6000,
+            },
+        }
+
+    def _build_evidence(self):
+        candidate_sha = "b" * 40
+        workloads = []
+        for name in gate.D14_WORKLOAD_ORDER:
+            baseline_size = 12000
+            sealed_size = 9000
+            archive_size = 8800 if name == "payload-heavy" else 2500
+            baseline_layout, baseline_sha = self._layout(
+                f"work/work-{name}/sealed-baseline", baseline_size, f"{name}-baseline"
+            )
+            archive_layout, archive_sha = self._layout(
+                f"work/work-{name}/sealed-archive", sealed_size, f"{name}-archive"
+            )
+            passes = archive_size * gate.D14_RATIO_DENOMINATOR <= baseline_size * gate.D14_RATIO_NUMERATOR
+            blocker = (
+                "attached telemetry payload bytes are not archived by D04 metadata compaction"
+                if name == "payload-heavy"
+                else None
+            )
+            status = "PASS" if passes and blocker is None else "FAIL"
+            pages = []
+            for read_workload in ("sparse", "continuous"):
+                approved = gate.D14_APPROVED_READ_LIMITS[read_workload]
+                pages.append(
+                    {
+                        "workload": read_workload,
+                        "source_id": "fixture.storage-a",
+                        "session_id": "session-0000",
+                        "limit": gate.D14_BOUNDED_READ_LIMIT,
+                        "latest_revision_only": True,
+                        "expected_non_empty": True,
+                        "result_count": 1,
+                        "has_more": False,
+                        "coverage": "complete",
+                        "first_event_id": "event-0",
+                        "last_event_id": "event-0",
+                        "work": {"decoded_records": 1, "sqlite_vm_steps": 10},
+                        "budgets": dict(approved),
+                    }
+                )
+            workloads.append(
+                {
+                    "workload": name,
+                    "seed": gate.D14_SEED,
+                    "candidate_sha": candidate_sha,
+                    "status": status,
+                    "fixture_digest": self._sha(name.encode("utf-8")),
+                    "admission": {"admitted": True},
+                    "compaction": {
+                        "api": gate.D14_CANDIDATE_COMPACTION_API,
+                        "archived_records": 100,
+                        "max_records_per_block": 128,
+                        "max_block_uncompressed_bytes": 262144,
+                    },
+                    "grants": {
+                        "grant_count": 1,
+                        "revocation_denied_grant_changed": True,
+                        "revocation_denied_exact_replay": True,
+                    },
+                    "replay": {
+                        "api": gate.D14_CANDIDATE_REPLAY_API,
+                        "exact_lookup_archived": True,
+                        "probe_replayed": True,
+                        "fixture_last_batch": "replayed",
+                        "inventory": {"batches": 1, "receipts": 1},
+                    },
+                    "integrity": {
+                        "check_integrity": True,
+                        "corrupt_block_rejected": True,
+                    },
+                    "reads": {
+                        "workload": name,
+                        "candidate_sha": candidate_sha,
+                        "api": gate.D14_CANDIDATE_READ_API,
+                        "pages": pages,
+                        "max_authorized_owners": 256,
+                    },
+                    "layout": {
+                        "baseline": baseline_layout,
+                        "archive": archive_layout,
+                        "sealed_archive_allocated_bytes": archive_layout["allocated_bytes"],
+                        "baseline_attribution": self._attribution(
+                            baseline_sha, baseline_layout["raw_bytes"]
+                        ),
+                        "archive_attribution": self._attribution(
+                            archive_sha, archive_layout["raw_bytes"]
+                        ),
+                    },
+                    "work_summary_separation": {
+                        "candidate_schema_omits_work_summary_tables": True,
+                        "v5_comparison_arm_preserved": True,
+                        "included_in_historical_size_gate": False,
+                        "bytes_in_historical_size_gate": 0,
+                    },
+                    "size_gate": {
+                        "basis": "physically_reclaimed_after",
+                        "baseline_allocated_bytes": baseline_layout["allocated_bytes"],
+                        "sealed_before_archive_allocated_bytes": archive_layout["allocated_bytes"],
+                        "archive_allocated_bytes": archive_size,
+                        "rule": "archive_allocated_bytes * 100 <= baseline_allocated_bytes * 30",
+                        "status": "PASS" if passes else "FAIL",
+                    },
+                    "payload_blocker": blocker,
+                    "payload_table": {
+                        "rows": 4000 if name == "payload-heavy" else 0,
+                        "raw_bytes": 16384000 if name == "payload-heavy" else 0,
+                    },
+                    "reclamation": self._reclamation(
+                        name, candidate_sha, sealed_size, archive_size
+                    ),
+                }
+            )
+        evidence = {
+            "schema": gate.D14_SCHEMA,
+            "seed": gate.D14_SEED,
+            "candidate_sha": candidate_sha,
+            "binding": {
+                "candidate_sha": candidate_sha,
+                "seed": gate.D14_SEED,
+                "format_under_test": gate.D14_CANDIDATE_FORMAT_UNDER_TEST,
+                "candidate_archive_arm": gate.D14_CANDIDATE_READ_API,
+                "candidate_compaction_api": gate.D14_CANDIDATE_COMPACTION_API,
+                "comparison_arm_preserved": True,
+                "size_gate_basis": "physically_reclaimed_after_layout",
+            },
+            "ratio_policy": {
+                "numerator": gate.D14_RATIO_NUMERATOR,
+                "denominator": gate.D14_RATIO_DENOMINATOR,
+                "average_used": False,
+                "pruning_used": False,
+                "free_pages_are_savings": False,
+            },
+            "approved_read_limits": copy.deepcopy(gate.D14_APPROVED_READ_LIMITS),
+            "workloads": workloads,
+            "overall_size_gate_status": "FAIL",
+            "blockers": ["payload-heavy: attached telemetry payload bytes remain hot"],
+            "bounds_support": {
+                "measured_pager_ceiling_is_hard_bound": False,
+                "strict_pager_runtime_bound_status": "BLOCKED",
+                "decode_memory_bound_status": "BLOCKED",
+                "safety_proof_status": "BLOCKED",
+                "supported_bounds_complete": False,
+            },
+            "format_decision": {
+                "decision": "DO_NOT_PROMOTE",
+                "safety_proof_status": "BLOCKED",
+                "strict_pager_runtime_bound": "BLOCKED",
+                "decode_memory_bound": "BLOCKED",
+                "size_gate_status": "FAIL",
+            },
+        }
+        evidence_path = self.root / "d14-evidence.json"
+        evidence_path.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+        (self.root / "d14-attestation.json").write_text(
+            json.dumps(
+                {
+                    "schema": gate.D14_ATTESTATION_SCHEMA,
+                    "candidate_sha": candidate_sha,
+                    "seed": gate.D14_SEED,
+                    "status": "FAIL",
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+        entries = []
+        for path in sorted(self.root.rglob("*")):
+            if path.is_file() and path.name != "checksums.json":
+                data = path.read_bytes()
+                entries.append(
+                    {
+                        "path": path.relative_to(self.root).as_posix(),
+                        "bytes": len(data),
+                        "allocated_bytes": len(data),
+                        "sha256": self._sha(data),
+                    }
+                )
+        (self.root / "checksums.json").write_text(
+            json.dumps(
+                {"schema": gate.D14_CHECKSUM_SCHEMA, "files": entries},
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+        return evidence
+
+    def _evaluate(self, evidence=None, artifact_root=None):
+        return gate.evaluate_d14_evidence(
+            self.evidence if evidence is None else evidence,
+            artifact_root=str(self.root) if artifact_root == "default" else artifact_root,
+        )
+
+    def test_d14_gate_accepts_structurally_honest_evidence_and_reports_size_failure(self):
+        report = self._evaluate(artifact_root="default")
+        self.assertEqual(report["checks"]["v2_d14_structure"]["status"], "PASS")
+        self.assertEqual(report["checks"]["v2_d14_size"]["status"], "FAIL")
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["workloads"]["payload-heavy"], "FAIL")
+        self.assertIn(
+            "D14 size gate failed: per-workload ratio failures or unsupported payload blockers remain",
+            report["failures"],
+        )
+        rendered = gate.render_d14_summary(report)
+        self.assertIn("OVERALL: FAIL", rendered)
+        self.assertIn("v2_d14_bounds BLOCKED", rendered)
+
+    def test_d14_gate_rejects_missing_sidecar_role_and_skipped_workload(self):
+        evidence = copy.deepcopy(self.evidence)
+        del evidence["workloads"][1]["reclamation"]["after"]["layout"]["role_bytes"]["shm"]
+        report = self._evaluate(evidence)
+        self.assertEqual(report["checks"]["v2_d14_structure"]["status"], "FAIL")
+        self.assertTrue(
+            any("missing sidecar role shm" in item for item in report["failures"])
+        )
+        evidence = copy.deepcopy(self.evidence)
+        evidence["workloads"].pop()
+        report = self._evaluate(evidence)
+        self.assertTrue(
+            any("all seven unpruned A01 workloads" in item for item in report["failures"])
+        )
+
+    def test_d14_gate_rejects_mixed_candidate_sha_bindings(self):
+        for path in (
+            ("workload", lambda item: item.__setitem__("candidate_sha", "c" * 40)),
+            ("reads", lambda item: item["reads"].__setitem__("candidate_sha", "c" * 40)),
+            (
+                "reclamation",
+                lambda item: item["reclamation"].__setitem__("candidate_sha", "c" * 40),
+            ),
+        ):
+            evidence = copy.deepcopy(self.evidence)
+            _, mutate = path
+            mutate(evidence["workloads"][2])
+            report = self._evaluate(evidence)
+            self.assertEqual(report["checks"]["v2_d14_structure"]["status"], "FAIL")
+            self.assertTrue(
+                any("candidate_sha" in item or "sha" in item for item in report["failures"]),
+                report["failures"],
+            )
+
+    def test_d14_gate_rejects_omitted_payload_failure_and_overclaims(self):
+        evidence = copy.deepcopy(self.evidence)
+        payload = evidence["workloads"][5]
+        payload["payload_blocker"] = None
+        payload["status"] = "PASS"
+        report = self._evaluate(evidence)
+        self.assertTrue(
+            any("unsupported hot payload blocker" in item for item in report["failures"])
+        )
+        evidence = copy.deepcopy(self.evidence)
+        evidence["workloads"][5]["payload_table"]["rows"] = 0
+        report = self._evaluate(evidence)
+        self.assertTrue(
+            any("retained attached payload rows/bytes" in item for item in report["failures"])
+        )
+        evidence = copy.deepcopy(self.evidence)
+        evidence["bounds_support"]["measured_pager_ceiling_is_hard_bound"] = True
+        report = self._evaluate(evidence)
+        self.assertTrue(
+            any("bounds support overclaims" in item for item in report["failures"])
+        )
+        evidence = copy.deepcopy(self.evidence)
+        evidence["format_decision"]["decision"] = "PROMOTE"
+        report = self._evaluate(evidence)
+        self.assertTrue(
+            any("format decision overclaims promotion" in item for item in report["failures"])
+        )
+        evidence = copy.deepcopy(self.evidence)
+        evidence["workloads"][0]["work_summary_separation"]["included_in_historical_size_gate"] = True
+        report = self._evaluate(evidence)
+        self.assertTrue(
+            any("work-summary separation evidence incomplete" in item for item in report["failures"])
+        )
+        evidence = copy.deepcopy(self.evidence)
+        evidence["workloads"][0]["size_gate"]["basis"] = "sealed_archive_before_reclamation"
+        report = self._evaluate(evidence)
+        self.assertTrue(
+            any("physically reclaimed layout" in item for item in report["failures"])
+        )
+
+    def test_d14_gate_validates_fixture_row_expectation(self):
+        evidence = copy.deepcopy(self.evidence)
+        payload_pages = evidence["workloads"][5]["reads"]["pages"]
+        for page in payload_pages:
+            page["expected_non_empty"] = False
+            page["result_count"] = 0
+        report = self._evaluate(evidence)
+        self.assertEqual(report["checks"]["v2_d14_structure"]["status"], "PASS", report["failures"])
+
+        evidence = copy.deepcopy(self.evidence)
+        del evidence["workloads"][0]["reads"]["pages"][0]["expected_non_empty"]
+        report = self._evaluate(evidence)
+        self.assertTrue(any("missing fixture row expectation" in item for item in report["failures"]))
+
+        evidence = copy.deepcopy(self.evidence)
+        evidence["workloads"][0]["reads"]["pages"][0]["result_count"] = 0
+        report = self._evaluate(evidence)
+        self.assertTrue(any("bounded read returned no observations" in item for item in report["failures"]))
+
+        evidence = copy.deepcopy(self.evidence)
+        evidence["workloads"][5]["reads"]["pages"][0]["expected_non_empty"] = False
+        report = self._evaluate(evidence)
+        self.assertTrue(any("observed rows for a zero-row fixture owner" in item for item in report["failures"]))
+
+    def test_d14_gate_rejects_tampered_or_missing_artifacts(self):
+        self.root.joinpath("work/work-tiny/sealed-archive/history.sqlite").write_bytes(b"tampered")
+        report = self._evaluate(artifact_root="default")
+        self.assertEqual(report["checks"]["v2_d14_structure"]["status"], "FAIL")
+        self.assertEqual(report["status"], "FAIL")
+        self.assertTrue(
+            any("D14 artifact" in item for item in report["failures"]),
+            report["failures"],
+        )
+        (self.root / "checksums.json").unlink()
+        report = self._evaluate(artifact_root="default")
+        self.assertEqual(report["checks"]["v2_d14_structure"]["status"], "BLOCKED")
+        self.assertTrue(
+            any("checksum manifest" in item for item in report["missing"]),
+            report["missing"],
+        )
 
 
 if __name__ == "__main__":

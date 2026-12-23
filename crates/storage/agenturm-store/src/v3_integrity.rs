@@ -1,9 +1,11 @@
 //! Orchestrator-owned logical integrity checks for explicit compact format v3.
 //!
 //! Ordinary replay lookups stay indexed and bounded. This separate, stable-read
-//! scan validates source-wide replay-index locator/frame consistency and the
-//! one-row-per-event latest-revision projection consumed by compact readers.
+//! scan validates source-wide replay-index locator/frame consistency, the
+//! one-row-per-event latest-revision projection consumed by compact readers,
+//! and stored D02 evidence frames against their row metadata.
 
+use crate::evidence_blocks::{self, EvidenceBlockError};
 use crate::replay_index::{self, ReplayIndexError};
 use rusqlite::{Transaction, params};
 
@@ -48,6 +50,14 @@ pub(crate) fn validate_replay_index_in(
             return Ok(());
         }
     }
+}
+
+/// Decodes every stored D02 evidence frame and verifies its SQL-visible
+/// metadata and owner/time-bound digest in bounded keyset pages.
+pub(crate) fn validate_evidence_blocks_in(
+    transaction: &Transaction<'_>,
+) -> Result<(), EvidenceBlockError> {
+    evidence_blocks::validate_all_blocks_in(transaction)
 }
 
 fn validate_latest_retired_projection_in(

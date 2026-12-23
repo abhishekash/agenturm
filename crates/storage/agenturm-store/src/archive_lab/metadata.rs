@@ -10,7 +10,7 @@
 
 #![allow(dead_code)]
 
-use crate::content_grant::{ContentGrantScope, ContentKind};
+use crate::content_grant::{ContentGrantScope, ContentKind, MetadataGrantKind, MetadataGrantScope};
 use crate::evidence_blocks::EvidenceOwner;
 use crate::evidence_codec::{
     self, MAX_BLOCK_COMPRESSED_BYTES, MAX_BLOCK_RECORDS, MAX_BLOCK_UNCOMPRESSED_BYTES,
@@ -226,11 +226,17 @@ fn sha256_update_field(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GrantKind {
+    Content(ContentKind),
+    Metadata(MetadataGrantKind),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct GrantHandle {
     pub(crate) source_id: String,
     pub(crate) session_id: Option<String>,
-    pub(crate) kind: ContentKind,
+    pub(crate) kind: GrantKind,
     pub(crate) source_fingerprint: [u8; 32],
     pub(crate) epoch: i64,
     pub(crate) nonce: [u8; 16],
@@ -273,6 +279,13 @@ fn content_kind_name(kind: ContentKind) -> Result<String, D10Error> {
         .ok_or(D10Error::InvalidInput(
             "content kind serialization is not a string",
         ))
+}
+
+fn grant_kind_name(kind: GrantKind) -> Result<String, D10Error> {
+    match kind {
+        GrantKind::Content(kind) => content_kind_name(kind),
+        GrantKind::Metadata(kind) => Ok(kind.as_str().to_owned()),
+    }
 }
 
 fn derive_access_domain(source_fingerprint: [u8; 32], epoch: i64, nonce: [u8; 16]) -> String {
@@ -411,7 +424,68 @@ pub(crate) fn persist_grant(
     Ok(GrantHandle {
         source_id,
         session_id,
-        kind,
+        kind: GrantKind::Content(kind),
+        source_fingerprint,
+        epoch,
+        nonce,
+    })
+}
+
+/// Persist a metadata-only grant scope through the same D10 grant row and
+/// authentication path used by content grants.  This keeps metadata kinds
+/// (`usage`, `trace_span`, `metric_point`, `trace_span_summary`) distinct from
+/// the content-kind vocabulary while preserving exact fingerprint/epoch/nonce
+/// and revocation semantics.
+pub(crate) fn persist_metadata_grant(
+    connection: &Connection,
+    scope: &MetadataGrantScope,
+    session_id: Option<String>,
+    epoch: i64,
+    nonce: [u8; 16],
+) -> Result<GrantHandle, D10Error> {
+    if epoch <= 0 {
+        return Err(D10Error::InvalidInput("grant epoch is not positive"));
+    }
+    if let Some(session) = session_id.as_deref() {
+        validate_text_field("session_id", session, MAX_SESSION_BYTES, true)?;
+    }
+    let source_id = scope.source_id().as_str().to_owned();
+    validate_text_field("source_id", &source_id, MAX_SOURCE_BYTES, true)?;
+    let kind = scope.kind();
+    let kind_name = kind.as_str().to_owned();
+    let source_fingerprint = scope.source_fingerprint();
+    let access_domain = derive_access_domain(source_fingerprint, epoch, nonce);
+    let grant_binding =
+        derive_grant_binding(&kind_name, source_fingerprint, epoch, nonce, &access_domain);
+    let source_key: i64 = connection
+        .query_row(
+            "SELECT source_key FROM d10_sources WHERE source_id = ?1",
+            [&source_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(D10Error::InvalidInput("grant source is not registered"))?;
+    connection.execute(
+        "INSERT INTO d10_grants
+         (access_domain, source_key, source_id, kind, source_fingerprint, epoch, nonce,
+          grant_binding, enabled)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)
+         ON CONFLICT(access_domain) DO UPDATE SET enabled = 1",
+        params![
+            access_domain,
+            source_key,
+            source_id,
+            kind_name,
+            source_fingerprint.as_slice(),
+            epoch,
+            nonce.as_slice(),
+            grant_binding.as_slice(),
+        ],
+    )?;
+    Ok(GrantHandle {
+        source_id,
+        session_id,
+        kind: GrantKind::Metadata(kind),
         source_fingerprint,
         epoch,
         nonce,
@@ -438,7 +512,7 @@ pub(crate) fn authenticate_grant(
     if handle.epoch <= 0 {
         return Err(D10Error::InvalidInput("grant epoch is not positive"));
     }
-    let kind_name = content_kind_name(handle.kind)?;
+    let kind_name = grant_kind_name(handle.kind)?;
     let access_domain = derive_access_domain(handle.source_fingerprint, handle.epoch, handle.nonce);
     let expected_binding = derive_grant_binding(
         &kind_name,
@@ -500,6 +574,24 @@ fn authenticate_persisted_block(
     access_domain: &str,
     expected_binding: [u8; 32],
 ) -> Result<AuthenticatedGrant, D10Error> {
+    authenticate_persisted_block_with_enabled(
+        connection,
+        block_source_id,
+        session_id,
+        access_domain,
+        expected_binding,
+        true,
+    )
+}
+
+fn authenticate_persisted_block_with_enabled(
+    connection: &Connection,
+    block_source_id: &str,
+    session_id: Option<&str>,
+    access_domain: &str,
+    expected_binding: [u8; 32],
+    require_enabled: bool,
+) -> Result<AuthenticatedGrant, D10Error> {
     type StoredPersistedGrantRow = (i64, String, String, Vec<u8>, i64, Vec<u8>, Vec<u8>, i64);
     let stored: Option<StoredPersistedGrantRow> = connection
         .query_row(
@@ -525,7 +617,7 @@ fn authenticate_persisted_block(
     else {
         return Err(D10Error::GrantChanged);
     };
-    if enabled != 1 || source_id != block_source_id {
+    if (require_enabled && enabled != 1) || source_id != block_source_id {
         return Err(D10Error::GrantChanged);
     }
     let fingerprint: [u8; 32] = fingerprint
@@ -2246,6 +2338,25 @@ fn read_compact_block_persisted(
     connection: &Connection,
     block_id: i64,
 ) -> Result<DecodedCompactBlock, D10Error> {
+    read_compact_block_persisted_with_enabled(connection, block_id, true)
+}
+
+/// Verify a persisted compact block against its stored grant binding even
+/// after that grant has been revoked.  Revoked grants still cannot read or
+/// replay blocks through authenticated paths; this path exists only for
+/// whole-store integrity checks.
+pub(crate) fn verify_compact_block_persisted(
+    connection: &Connection,
+    block_id: i64,
+) -> Result<DecodedCompactBlock, D10Error> {
+    read_compact_block_persisted_with_enabled(connection, block_id, false)
+}
+
+fn read_compact_block_persisted_with_enabled(
+    connection: &Connection,
+    block_id: i64,
+    require_enabled: bool,
+) -> Result<DecodedCompactBlock, D10Error> {
     let (source_id, session_id, access_domain, binding): (String, Option<String>, String, Vec<u8>) =
         connection
             .query_row(
@@ -2259,12 +2370,13 @@ fn read_compact_block_persisted(
     let binding: [u8; 32] = binding
         .try_into()
         .map_err(|_| D10Error::Corrupt("block grant binding length"))?;
-    let auth = authenticate_persisted_block(
+    let auth = authenticate_persisted_block_with_enabled(
         connection,
         &source_id,
         session_id.as_deref(),
         &access_domain,
         binding,
+        require_enabled,
     )?;
     read_compact_block_by_id_auth(connection, &auth, block_id)
 }

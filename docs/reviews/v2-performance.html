@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>H02 native performance qualification gate</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f7f7f4;
+  --fg: #1d2320;
+  --muted: #56615a;
+  --border: #c9d1cb;
+  --panel: #ffffff;
+  --accent: #0b6b4f;
+  --warn: #8a4b00;
+  --code: #eff3ee;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #121714;
+    --fg: #e7eee9;
+    --muted: #a4b0a8;
+    --border: #34423a;
+    --panel: #1b241f;
+    --accent: #61d3aa;
+    --warn: #f2b35f;
+    --code: #243029;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+main { max-width: 1080px; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+h1 { line-height: 1.2; margin-bottom: 0.4rem; }
+h2 { margin-top: 2rem; border-bottom: 1px solid var(--border); padding-bottom: 0.25rem; }
+p, li { max-width: 90ch; }
+.subtitle, .meta { color: var(--muted); }
+.banner {
+  margin: 1.25rem 0;
+  padding: 0.9rem 1rem;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-left: 5px solid var(--warn);
+}
+code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+code { background: var(--code); padding: 0.1rem 0.25rem; border-radius: 3px; }
+pre {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  padding: 0.9rem;
+  overflow-x: auto;
+}
+table { width: 100%; border-collapse: collapse; background: var(--panel); }
+th, td { border: 1px solid var(--border); padding: 0.55rem 0.65rem; vertical-align: top; text-align: left; }
+th { background: var(--code); }
+a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+<h1>H02 native performance qualification gate</h1>
+<p class="meta">23 December 2026 · Linux x86-64 and native Apple Silicon · evidence gate only</p>
+<p><a href="v2-performance.md">Markdown version</a></p>
+
+<div class="banner">
+<strong>Gate defined; qualification not yet claimed.</strong>
+This change defines the fail-closed H02 qualification validator and synthetic
+unit controls. It does not attach or manufacture native qualification
+measurements. Qualification remains open until an actual distinct baseline and
+candidate release pair is measured on equivalent Linux x86-64 and native arm64
+macOS runners and the resulting evidence bundle passes
+<code>scripts/storage_v2_qualification.py</code>.
+</div>
+
+<p>
+<code>scripts/storage_v2_qualification.py</code> accepts one explicit JSON
+evidence document with schema
+<code>agenturm-storage-v2-performance-evidence/1</code>. It prints a JSON result
+with schema <code>agenturm-storage-v2-performance-qualification/1</code>,
+<code>status</code> of <code>PASS</code>, <code>FAIL</code>, or
+<code>BLOCKED</code>, <code>qualified</code>, per-case details under
+<code>checks</code>, and flattened <code>failures</code> and
+<code>missing</code> lists. The CLI exits 0 for <code>PASS</code>, 1 for
+<code>FAIL</code>, and 2 for <code>BLOCKED</code>; absent, malformed, or
+incomplete evidence never passes and absent measurements are never treated as
+zero. Trailing <code>--pretty</code> or <code>--summary</code> controls output
+formatting.
+</p>
+
+<p>
+The evidence document contains <code>platforms.linux-x86_64</code> and
+<code>platforms.macos-arm64</code>, each with <code>baseline</code> and
+<code>candidate</code> arms. Every arm contains a D-035 benchmark
+<code>report</code> (<code>agenturm-macos-benchmark/1</code>), a
+<code>storage</code> record, and a <code>recovery</code> record.
+<code>scripts/benchmark-macos-cockpit.py</code> now emits p50 and p99 alongside
+median and p95; p95 and p99 remain <code>null</code> for fewer than five
+samples. No existing budget or tolerance was changed.
+</p>
+
+<h2>Named cases</h2>
+<table>
+<thead>
+<tr><th>Named case</th><th>Rejection and acceptance rules</th></tr>
+</thead>
+<tbody>
+<tr>
+<td><code>v2_h02_identity</code></td>
+<td>Baseline and candidate must be clean, release-profile builds with distinct source SHAs and distinct executable SHA-256 digests on each platform. The validator records and checks binary version/size, plugin host and Pi adapter digests, compiler version, <code>RUSTFLAGS</code>, Cargo release profile flags, and dirty state. An explicit <code>null</code> <code>rustflags</code> is accepted as an unset value, while a missing <code>rustflags</code> key, missing or non-object <code>cargo_profile_release</code>, or empty profile map without <code>build_flags_note</code> fails. Same executable digest, debug/custom profile, dirty tree, or missing compiler fails.</td>
+</tr>
+<tr>
+<td><code>v2_h02_platform</code></td>
+<td>Both required runners must exist: Linux x86-64 and native Darwin arm64 with Apple Silicon hardware. A Linux report or environment placed under the macOS key fails; the macOS arm also requires AC power, normal power mode, low-power mode off, and a pmset source. Baseline and candidate must match on OS, architecture, chip, memory, compiler, flags, power, fixture seed/retained counts/digest, workload <code>metadata.parameters</code> (scenario list, runs, duration, seed, observations, burst rate/seconds, intervals, width/height, mode repeats, sample interval), and the <code>metadata.million_event</code> manifest (seed, 1,000,000 requested/retained observations, at least 201 sessions, fixture digest, seed exit code). Standard fixture seed is 35035 with 20,000 requested and retained observations.</td>
+</tr>
+<tr>
+<td><code>v2_h02_samples</code></td>
+<td>Each arm needs at least 12 warm launch samples for the first roster, rename refresh, and million-event roster refresh, plus at least 200 post-warmup interactions for each required UI interaction type: roster selection, prompt reader, prompt reveal, prompt page, and prompt back. All seven standard scenarios plus the million-event scenario, all required measurements, drains, resource summaries, and parameter records must be present; omitting a required measurement or interaction fails. The million-event manifest must record 1,000,000 requested and retained observations across at least 201 sessions. Idle evidence and the recorded duration must cover at least 60 seconds. Missing or short samples fail closed.</td>
+</tr>
+<tr>
+<td><code>v2_h02_metrics</code></td>
+<td>Every measurement summary is reconciled against its recorded samples for p50/p95/p99, min, median, max, and unit. The documented warm p95 budgets remain 500 ms first roster, 16 ms selection/back, 50 ms reader, 150 ms reveal/page, and 1000 ms million-event roster refresh. Idle resource evidence must also stay at or below 1% of one CPU core per quiet process (<code>cpu_percent</code> and both halves). Candidate measurements and resources must stay within the existing baseline tolerances: 25%+50 ms for cold/rename/missing-refusal/drain, 25%+1 pp CPU, 15%+16 MiB peak RSS, 50%+4 KiB/s disk read, 25%+1/s wakeups, and 0%+2 open descriptors. Missing peak RSS, CPU, disk, wakeup, descriptor, or leak evidence fails.</td>
+</tr>
+<tr>
+<td><code>v2_h02_storage</code></td>
+<td>Baseline and candidate must use identical whole-store accounting metadata, the same component set (main, WAL, shm, sidecars), and the same quiescent WAL/journal state. Component logical and physical byte sums must equal their totals and <code>whole_store_bytes</code> must equal physical allocation. Logical and physical read/write bytes must be recorded. Maintenance stalls require p50/p95/p99 samples. Simulated retention must record exactly 1, 7, 30, and 90 days with whole-store bytes, WAL state, retained observations, and checkpoint success.</td>
+</tr>
+<tr>
+<td><code>v2_h02_recovery</code></td>
+<td>Every benchmark drain must have matching expected, observed, and distinct event counts, a final cursor equal to the expected sequence, zero missed events, zero duplicates, and <code>passed: true</code>. Missing-source must fabricate zero events, sleep-resume must record the SIGSTOP/SIGCONT proxy and 20 suspended events, watch modes must use the native macOS backend or the honest Linux <code>fallback-no-native-backend</code> label, and collector processes must exit 0. Recovery checkpoints must be a non-empty list containing at least one accepted and one rejected checkpoint; a rejected checkpoint that is applied or listed as accepted fails. Action identities must be unique with no missed or duplicated actions. Recovery timing requires p50/p95/p99 and the recovered store must pass integrity, state-match, and checkpointed-WAL checks.</td>
+</tr>
+</tbody>
+</table>
+
+<h2>Current blockers and honest status</h2>
+<ul>
+<li>No native Linux plus Apple Silicon H02 evidence bundle is attached here. The tests use synthetic records only to exercise the validator and cannot qualify a release. Existing Linux PTY and four-repeat store measurements in <code>docs/cockpit-performance-results.md</code> and <code>docs/reviews/v2-compact.md</code> are not a substitute for the required paired native runners.</li>
+<li>The default D-035 <code>prompt-rename</code> scenario records 72 selection samples over 12 launches and a 5-second default duration, and the default harness does not emit the required million-event scenario or 1,000,000-observation manifest, so its current output does not satisfy H02's 200-interaction-per-type, 60-second idle, or million-event requirements. The validator intentionally rejects such a report as H02 evidence; no sample count or threshold was lowered to admit it.</li>
+<li>The compact roster-refresh p95 regression against the indexed legacy arm recorded in the C10 review remains an open measured blocker, and no native Apple Silicon H02 evidence exists for that path.</li>
+<li>C10/D08 storage savings remain owned by their separate gates; this validator requires equivalent accounting and complete long-running storage evidence but does not invent missing savings numbers or claim production acceptance.</li>
+</ul>
+
+<h2>Validation</h2>
+<pre><code>python3 -m unittest discover -s scripts -p "test_v2_h02_*.py" -v
+python3 -m unittest discover -s scripts -p "test_benchmark_macos_cockpit.py" -v
+python3 -m py_compile scripts/storage_v2_qualification.py scripts/benchmark-macos-cockpit.py
+git diff --check</code></pre>
+
+<p>Run the gate against a real evidence bundle with:</p>
+<pre><code>python3 scripts/storage_v2_qualification.py \
+  --evidence /path/to/h02-evidence.json \
+  --pretty</code></pre>
+
+<p>A non-passing result must identify the named case and its failures or
+missing fields; it must not be edited into a pass.</p>
+</main>
+</body>
+</html>
