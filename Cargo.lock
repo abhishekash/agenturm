@@ -343,6 +343,7 @@ dependencies = [
  "agenturm-storage-service-contract",
  "agenturm-store",
  "libc",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

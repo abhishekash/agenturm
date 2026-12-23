@@ -84,6 +84,7 @@ mod request_index;
 pub mod request_index_page;
 pub mod request_projection;
 mod retention;
+pub mod retention_plan;
 mod review_ledger;
 mod rollup_bucket;
 mod session_catalog;

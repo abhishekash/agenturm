@@ -545,6 +545,36 @@ fn load_pins(
     Ok(pins)
 }
 
+/// Reads pins from a read-only snapshot of the workspace sidecar. An absent
+/// E07 schema cannot prove that no pins exist and therefore fails closed; only
+/// a recognized pin schema with a successful empty query establishes clear.
+pub(crate) fn read_snapshot_evidence_pins(
+    connection: &Connection,
+    expected_identity: &str,
+) -> Result<Vec<PinnedEvidence>, ProtectionError> {
+    if protection_table_names(connection)?.is_empty() {
+        return Err(ProtectionError::UnrecognizedLedger(
+            "evidence protection schema is missing",
+        ));
+    }
+    read_protection_meta(connection, expected_identity)?;
+    let pins = load_pins(connection, expected_identity)?;
+    Ok(pins
+        .into_iter()
+        .map(|pin| PinnedEvidence {
+            pin_id: pin.pin_id,
+            anchor: pin.anchor,
+            event_id: pin.event_id,
+            revision: pin.revision,
+            identity: ProvenEventIdentity {
+                history_sequence: pin.history_sequence,
+                event_digest: pin.event_digest,
+            },
+            created_at_unix_ns: pin.created_at_unix_ns,
+        })
+        .collect())
+}
+
 fn reference_anchor(
     source_id: String,
     session_id: String,

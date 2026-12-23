@@ -44,6 +44,7 @@ fn v2_b04_boundary() {
             .unwrap();
     }
     set_profile(&db, StorageProfile::balanced().to_json().unwrap());
+    install_empty_pin_schema(&db);
 
     let caller_before = directory_snapshot(&scratch.root);
     let report = inspect_cleanup_preview_at(&db, eval);
@@ -128,6 +129,7 @@ fn v2_b04_boundary() {
             )
             .unwrap();
     }
+    install_empty_pin_schema(&legacy_db);
     let legacy = inspect_cleanup_preview_at(&legacy_db, eval);
     assert_eq!(legacy.status, CleanupPreviewStatus::Ok);
     assert_eq!(legacy.policy.profile_state, ProfileState::LegacyUnmanaged);
@@ -136,6 +138,50 @@ fn v2_b04_boundary() {
     assert_eq!(legacy.categories["operations"].eligible_records, 0);
     assert_eq!(legacy.categories["operations"].retained_records, 1);
     assert_eq!(legacy.logical_estimate.eligible_records, 0);
+}
+
+#[test]
+fn v2_f01_missing_workspace_sidecar_is_unknown_in_preview() {
+    let scratch = Scratch::new("missing-workspace-sidecar");
+    let db = scratch.root.join("history.sqlite");
+    let eval = 10 * DAY_NS;
+    {
+        let mut store = Store::open(&db).unwrap();
+        store
+            .commit(
+                "harness.fixture",
+                None,
+                "cursor-missing-workspace",
+                &[observation("old-without-workspace", "ops", 1)],
+            )
+            .unwrap();
+    }
+    set_profile(&db, StorageProfile::balanced().to_json().unwrap());
+    let workspace_sidecar = sidecar(&db, ".workspace.sqlite");
+    assert!(!workspace_sidecar.exists());
+    let caller_before = directory_snapshot(&scratch.root);
+
+    let report = inspect_cleanup_preview_at(&db, eval);
+    assert_eq!(report.status, CleanupPreviewStatus::Ok);
+    assert_eq!(
+        report.protection.pinned_evidence.state,
+        ProtectionState::Unknown
+    );
+    assert!(!report.protection.pinned_evidence.verified);
+    assert!(!report.protection.pinned_evidence.eligible);
+    assert!(!report.protection.complete);
+    assert!(!report.protection.record_protection_verified);
+    assert_eq!(report.categories["operations"].eligible_records, 0);
+    assert_eq!(
+        report.categories["operations"].unknown_protection_records,
+        1
+    );
+    assert!(
+        !workspace_sidecar.exists(),
+        "preview must not create protection state"
+    );
+    assert_eq!(directory_snapshot(&scratch.root), caller_before);
+    assert_temp_clean(&scratch);
 }
 
 #[test]
@@ -238,6 +284,7 @@ fn v2_b04_neutral() {
         set_admitted_at(&db, "neutral-turn", cutoff + 100);
     }
     set_profile(&db, StorageProfile::balanced().to_json().unwrap());
+    install_empty_pin_schema(&db);
 
     let report = inspect_cleanup_preview_at(&db, eval);
     assert_eq!(report.status, CleanupPreviewStatus::Ok);
@@ -295,6 +342,7 @@ fn v2_b04_protected() {
         )
         .unwrap();
     assert_eq!(task.id, 1);
+    install_empty_pin_schema(&db);
     insert_pending_request(&db, "harness.fixture", "pending-session", "pending-event");
 
     let report = inspect_cleanup_preview_at(&db, eval);
@@ -325,31 +373,18 @@ fn v2_b04_protected() {
     assert_eq!(report.protection.unresolved.matched_records, 1);
     assert_eq!(
         report.protection.pinned_evidence.state,
-        ProtectionState::Unknown
+        ProtectionState::VerifiedClear
     );
-    assert!(!report.protection.pinned_evidence.verified);
-    assert!(!report.protection.pinned_evidence.eligible);
-    assert!(
-        report
-            .protection
-            .pinned_evidence
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("pin"))
-    );
-    assert!(!report.protection.complete);
+    assert!(report.protection.pinned_evidence.verified);
+    assert!(report.protection.pinned_evidence.eligible);
+    assert_eq!(report.protection.pinned_evidence.observed_objects, Some(0));
+    assert!(report.protection.complete);
     assert!(report.protection.record_protection_verified);
-    assert!(!report.coverage.protection_complete);
+    assert!(report.coverage.protection_complete);
     assert!(!report.policy.limits["saved_tasks"].policy_applies);
     assert!(!report.policy.limits["pinned_evidence"].policy_applies);
     assert_eq!(report.categories["saved_tasks"].eligible_records, 0);
     assert_eq!(report.categories["pinned_evidence"].eligible_records, 0);
-    assert!(
-        report.categories["pinned_evidence"]
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("unknown"))
-    );
 
     // Negative control: unreadable saved-task protection marks records unknown
     // and ineligible rather than assuming they are unprotected.
@@ -598,6 +633,7 @@ fn v2_b04_estimate() {
             .unwrap();
     }
     set_profile(&db, StorageProfile::balanced().to_json().unwrap());
+    install_empty_pin_schema(&db);
 
     let report = inspect_cleanup_preview_at(&db, eval);
     assert_eq!(report.status, CleanupPreviewStatus::Ok);
@@ -673,6 +709,7 @@ fn v2_b04_estimate() {
             .unwrap();
     }
     set_profile(&small_db, StorageProfile::balanced().to_json().unwrap());
+    install_empty_pin_schema(&small_db);
     let small = inspect_cleanup_preview_at(&small_db, eval);
     assert_eq!(small.status, CleanupPreviewStatus::Ok);
     assert!(small.coverage.scan_complete);
@@ -932,6 +969,48 @@ fn set_admitted_at(db: &Path, event_id: &str, admitted_at: u64) {
                  SELECT request_id FROM agenturm_observations WHERE event_id = ?2 LIMIT 1
              )",
             params![admitted_at as i64, event_id],
+        )
+        .unwrap();
+}
+
+fn install_empty_pin_schema(db: &Path) {
+    let workspace = WorkspaceLedger::open(db).unwrap();
+    let task = workspace
+        .create_task(None, "Synthetic fixture initialization", "fixture only")
+        .unwrap();
+    assert!(workspace.delete_task(task.id).unwrap());
+    drop(workspace);
+    let store = Store::open(db).unwrap();
+    let identity = store.history_identity().unwrap();
+    drop(store);
+    let connection = rusqlite::Connection::open(sidecar(db, ".workspace.sqlite")).unwrap();
+    connection.execute_batch(
+        "CREATE TABLE agenturm_e07_protection_meta (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            history_identity TEXT NOT NULL CHECK (typeof(history_identity) = 'text' AND length(history_identity) = 32),
+            schema_version INTEGER NOT NULL CHECK (schema_version = 1)
+         );
+         CREATE TABLE agenturm_e07_evidence_pins (
+            pin_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            history_identity TEXT NOT NULL CHECK (typeof(history_identity) = 'text' AND length(history_identity) = 32),
+            source_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            worker_key TEXT NOT NULL,
+            turn_key TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            revision INTEGER NOT NULL CHECK (revision >= 0 AND revision <= 4294967295),
+            history_sequence INTEGER NOT NULL CHECK (history_sequence > 0),
+            event_digest BLOB NOT NULL CHECK (typeof(event_digest) = 'blob' AND length(event_digest) = 32),
+            created_at_unix_ns INTEGER NOT NULL CHECK (created_at_unix_ns > 0),
+            UNIQUE(history_identity, source_id, session_id, worker_key, turn_key, event_id, revision)
+         );
+         CREATE INDEX agenturm_e07_evidence_pins_by_scope
+            ON agenturm_e07_evidence_pins(history_identity, source_id, session_id, worker_key, turn_key);",
+    ).unwrap();
+    connection
+        .execute(
+            "INSERT INTO agenturm_e07_protection_meta VALUES (1, ?1, 1)",
+            [identity],
         )
         .unwrap();
 }

@@ -23,6 +23,7 @@ serde_json = "1.0"
 test-transport = ["agenturm-storage-service-contract/test-transport"]
 
 [dev-dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
 sha2 = "0.10"
 
 [[bin]]
