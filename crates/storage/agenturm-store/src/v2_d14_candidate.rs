@@ -2894,56 +2894,6 @@ where
             ));
         }
     }
-    let coverage_watermark: Option<i64> = connection
-        .query_row(
-            "SELECT history_watermark FROM d14_meta WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(D11Error::Sqlite)?;
-    let coverage_watermark =
-        coverage_watermark.ok_or(D11Error::Corrupt("candidate meta missing"))?;
-    if snapshot.history_watermark < 0 || snapshot.history_watermark > coverage_watermark {
-        return Err(D11Error::SnapshotNotCovered(
-            "candidate snapshot exceeds meta watermark",
-        ));
-    }
-    let has_hot = connection
-        .query_row(
-            "SELECT hot_row_count > 0 FROM d14_meta WHERE singleton = 1",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()
-        .map_err(D11Error::Sqlite)?
-        .unwrap_or(0)
-        != 0;
-    let mut owners = BTreeSet::new();
-    for owner in query.authorized_owners {
-        if let Some(source) = query.source_id
-            && owner.source_id() != source
-        {
-            continue;
-        }
-        if let Some(session) = query.session_id
-            && owner.session_id() != Some(session)
-        {
-            continue;
-        }
-        owners.insert(owner.clone());
-    }
-    if owners.is_empty() {
-        return Ok(RangeHistoryResult {
-            page: ObservationPage {
-                observations: Vec::new(),
-                has_more: false,
-                snapshot_id: snapshot.snapshot_id,
-            },
-            coverage: RangeCoverage::Complete,
-            work: RangeWork::default(),
-        });
-    }
     let pager_scope =
         PagerPageScope::start(connection).map_err(|error| D11Error::Metrics(error.to_string()))?;
     let vm_scope = StatementVmScope::start(connection)
@@ -2961,58 +2911,85 @@ where
         last_processed: None,
         budget_incomplete: false,
         latest_cache: BTreeMap::new(),
-        has_hot,
+        has_hot: false,
     };
-    let mut streams = Vec::new();
-    let mut setup_error = None;
-    for owner in owners {
-        match lease_is_active(connection, &owner) {
-            Ok((source_key, binding, grant_handle, kind_name)) => {
-                if !charge(&mut engine.work, query.budgets.max_locator_work_units) {
-                    engine.budget_incomplete = true;
-                    break;
-                }
-                engine.work.revalidation_probes += 1;
-                streams.push(OwnerStream {
-                    owner: owner.clone(),
-                    grant_handle,
-                    source_key,
-                    grant_binding: binding,
-                    kind_name,
-                    bound: Bound::from_before(owner.source_id(), query.before),
-                    dir_cursor: None,
-                    dir_exhausted: false,
-                    dir_buffer: VecDeque::new(),
-                    blocks: Vec::new(),
-                    hot_page: VecDeque::new(),
-                    hot_cursor: None,
-                    hot_exhausted: !has_hot,
-                    pending: None,
-                });
+    let mut owners_empty = false;
+    let run_result: Result<(), D11Error> = (|| {
+        let coverage_watermark: Option<i64> = connection
+            .query_row(
+                "SELECT history_watermark FROM d14_meta WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(D11Error::Sqlite)?;
+        let coverage_watermark =
+            coverage_watermark.ok_or(D11Error::Corrupt("candidate meta missing"))?;
+        if snapshot.history_watermark < 0 || snapshot.history_watermark > coverage_watermark {
+            return Err(D11Error::SnapshotNotCovered(
+                "candidate snapshot exceeds meta watermark",
+            ));
+        }
+        let has_hot = connection
+            .query_row(
+                "SELECT hot_row_count > 0 FROM d14_meta WHERE singleton = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(D11Error::Sqlite)?
+            .unwrap_or(0)
+            != 0;
+        engine.has_hot = has_hot;
+        let mut owners = BTreeSet::new();
+        for owner in query.authorized_owners {
+            if let Some(source) = query.source_id
+                && owner.source_id() != source
+            {
+                continue;
             }
-            Err(error) => {
-                setup_error = Some(error.into());
+            if let Some(session) = query.session_id
+                && owner.session_id() != Some(session)
+            {
+                continue;
+            }
+            owners.insert(owner.clone());
+        }
+        if owners.is_empty() {
+            owners_empty = true;
+            return Ok(());
+        }
+        let mut streams = Vec::new();
+        for owner in owners {
+            let (source_key, binding, grant_handle, kind_name) =
+                lease_is_active(connection, &owner).map_err(D11Error::from)?;
+            if !charge(&mut engine.work, query.budgets.max_locator_work_units) {
+                engine.budget_incomplete = true;
                 break;
             }
+            engine.work.revalidation_probes += 1;
+            streams.push(OwnerStream {
+                owner: owner.clone(),
+                grant_handle,
+                source_key,
+                grant_binding: binding,
+                kind_name,
+                bound: Bound::from_before(owner.source_id(), query.before),
+                dir_cursor: None,
+                dir_exhausted: false,
+                dir_buffer: VecDeque::new(),
+                blocks: Vec::new(),
+                hot_page: VecDeque::new(),
+                hot_cursor: None,
+                hot_exhausted: !has_hot,
+                pending: None,
+            });
         }
-    }
-    let mut fatal_error = setup_error;
-    if fatal_error.is_none() {
-        match engine.run(connection, &mut streams, &mut project) {
-            Ok(()) => {}
-            Err(CandidateError::BudgetIncomplete) => {
-                engine.budget_incomplete = true;
-                fatal_error = None;
-            }
-            Err(CandidateError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
-                if error.code == rusqlite::ErrorCode::OperationInterrupted =>
-            {
-                engine.budget_incomplete = true;
-                fatal_error = None;
-            }
-            Err(error) => fatal_error = Some(error.into()),
-        }
-    }
+        engine
+            .run(connection, &mut streams, &mut project)
+            .map_err(D11Error::from)?;
+        Ok(())
+    })();
     let progress = progress_guard
         .snapshot()
         .map_err(|error| D11Error::Metrics(error.to_string()))?;
@@ -3020,8 +2997,29 @@ where
         .snapshot()
         .map_err(|error| D11Error::Metrics(error.to_string()))?;
     drop(progress_guard);
-    if let Some(error) = fatal_error {
-        return Err(error);
+    if owners_empty {
+        return Ok(RangeHistoryResult {
+            page: ObservationPage {
+                observations: Vec::new(),
+                has_more: false,
+                snapshot_id: snapshot.snapshot_id,
+            },
+            coverage: RangeCoverage::Complete,
+            work: RangeWork::default(),
+        });
+    }
+    match run_result {
+        Ok(()) => {}
+        Err(D11Error::BudgetIncomplete) => {
+            engine.budget_incomplete = true;
+        }
+        Err(D11Error::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
+            if error.code == rusqlite::ErrorCode::OperationInterrupted
+                && progress.stopped.is_some() =>
+        {
+            engine.budget_incomplete = true;
+        }
+        Err(error) => return Err(error),
     }
     engine.work.sqlite_vm_steps = vm_snapshot.vm_steps;
     engine.work.completed_sql_statements = vm_snapshot.completed_statements;
@@ -3062,15 +3060,11 @@ where
                 revision: observation.revision,
                 snapshot_id: snapshot.snapshot_id,
             })
-            .or(engine.last_processed);
-        let Some(before) = before else {
-            return Err(D11Error::UnsafeResume(
-                "candidate bounded read stopped before advancing a cursor",
-            ));
-        };
+            .or(engine.last_processed)
+            .or_else(|| query.before.cloned());
         RangeCoverage::Incomplete {
             snapshot_id: snapshot.snapshot_id,
-            before: Some(before),
+            before,
         }
     } else {
         RangeCoverage::Complete

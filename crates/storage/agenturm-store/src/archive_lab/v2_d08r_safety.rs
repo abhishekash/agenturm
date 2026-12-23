@@ -2233,6 +2233,23 @@ struct PagerRun {
     engine: pcache::CapSnapshot,
 }
 
+fn strict_pager_runtime_status(
+    baseline_exact: bool,
+    exact_hard: bool,
+    exact_runtime: bool,
+    fresh_unpreamed: bool,
+    sampled_hard: bool,
+    sampled_runtime: bool,
+) -> &'static str {
+    let positive_proof = baseline_exact && exact_hard && exact_runtime;
+    let negative_controls = !fresh_unpreamed && !sampled_hard && !sampled_runtime;
+    if positive_proof && negative_controls {
+        "PASS"
+    } else {
+        "BLOCKED"
+    }
+}
+
 fn run_candidate_pager_read(
     path: &Path,
     grant: &GrantHandle,
@@ -2241,15 +2258,28 @@ fn run_candidate_pager_read(
     pager_limit: u64,
 ) -> Result<PagerRun, String> {
     pcache::reset(u64::MAX);
-    let archive = CandidateStore::open_existing(path)?;
+    let setup = CandidateStore::open_existing(path)?;
+    let mut owners = Vec::new();
+    for session in ["session-pager-0", "session-pager-1"] {
+        owners.push(
+            setup
+                .authenticate_session(grant, Some(session.to_owned()))
+                .map_err(|e| format!("pager owner {session}: {e}"))?
+                .owner,
+        );
+    }
+    let snapshot = setup.snapshot().map_err(|e| e.to_string())?;
+    drop(setup);
+
+    pcache::reset(u64::MAX);
+    let connection =
+        Connection::open(path).map_err(|e| format!("open pager measurement connection: {e}"))?;
     if prewarm_schema {
-        let tables: i64 = archive
-            .diagnostic_connection()
+        let tables: i64 = connection
             .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
             .map_err(|e| format!("prewarm schema: {e}"))?;
         assert!(tables > 0, "schema prewarm must load candidate schema");
-        let _: (i64, i64) = archive
-            .diagnostic_connection()
+        let _: (i64, i64) = connection
             .query_row(
                 "SELECT history_watermark, hot_row_count FROM d14_meta WHERE singleton = 1",
                 [],
@@ -2257,22 +2287,11 @@ fn run_candidate_pager_read(
             )
             .map_err(|e| format!("prewarm meta: {e}"))?;
     }
-    let mut owners = Vec::new();
-    for session in ["session-pager-0", "session-pager-1"] {
-        owners.push(
-            archive
-                .authenticate_session(grant, Some(session.to_owned()))
-                .map_err(|e| format!("pager owner {session}: {e}"))?
-                .owner,
-        );
-    }
-    let snapshot = archive.snapshot().map_err(|e| e.to_string())?;
-    let connection = archive.diagnostic_connection();
     let transaction = connection
         .unchecked_transaction()
         .map_err(|e| format!("begin pager tx: {e}"))?;
     let outer_pager =
-        PagerPageScope::start(connection).map_err(|e| format!("start outer pager: {e}"))?;
+        PagerPageScope::start(&connection).map_err(|e| format!("start outer pager: {e}"))?;
     pcache::reset(cap);
     let query = RangeHistoryQuery {
         limit: 64,
@@ -2515,6 +2534,30 @@ fn v2_d08r_strict_pager_child_probe() {
         pager_exact_accounting(false, fresh_run.pager, fresh_run.engine, fresh_result);
     let fresh_verdict = exact_runtime_sql_accounting_verdict(fresh_accounting);
     assert!(
+        fresh_run.pager.page_acquisitions() > baseline_pager,
+        "fresh unpreamed run must acquire schema pages absent from the prewarmed baseline: {}",
+        fresh_run.pager.page_acquisitions()
+    );
+    assert!(
+        fresh_run.engine.granted > baseline_engine.granted,
+        "fresh unpreamed run must grant more engine fetches than baseline: {}",
+        fresh_run.engine.granted
+    );
+    assert_eq!(
+        fresh_result.work.completed_sql_statements, baseline.work.completed_sql_statements,
+        "schema loading must not change traced completed statements"
+    );
+    assert_eq!(
+        fresh_result.work.sqlite_vm_steps, baseline.work.sqlite_vm_steps,
+        "schema loading must not change traced VM steps"
+    );
+    assert!(
+        fresh_run.pager.page_acquisitions() == fresh_run.engine.attached_page_grants,
+        "fresh run DBSTATUS pager acquisitions ({}) must equal PCache attached grants ({})",
+        fresh_run.pager.page_acquisitions(),
+        fresh_run.engine.attached_page_grants
+    );
+    assert!(
         !fresh_verdict.is_pass(),
         "fresh unpreamed candidate accounting must remain BLOCKED"
     );
@@ -2548,20 +2591,7 @@ fn v2_d08r_strict_pager_child_probe() {
                 result.work.progress_callbacks,
             )
         }
-        Err(error) => {
-            // Candidate lease validation runs under the pager progress guard,
-            // so a budget of one can interrupt during setup instead of
-            // yielding Incomplete coverage. Fail-closed interruption still
-            // cannot prove a hard runtime pager bound.
-            let message = format!("{error:?}");
-            assert!(
-                message.contains("interrupted") || message.contains("BudgetIncomplete"),
-                "sampled pager budget must fail closed: {message}"
-            );
-            let pager = sampled_run.pager.page_acquisitions();
-            assert!(pager > 1, "interrupted sampled run observed pager work");
-            ("interrupted_fail_closed", pager, pager - 1, 0, 0, 0)
-        }
+        Err(error) => panic!("sampled pager budget must return Incomplete coverage: {error:?}"),
     };
     let sampled_hard_verdict = hard_pager_bound_verdict(
         PagerEnforcement::SampledSqliteProgress,
@@ -2580,33 +2610,28 @@ fn v2_d08r_strict_pager_child_probe() {
     assert!(!sampled_hard_verdict.is_pass());
     assert!(!sampled_runtime_verdict.is_pass());
     assert!(
-        !baseline_exact_verdict.is_pass(),
-        "baseline exact runtime accounting must remain BLOCKED"
+        baseline_exact_verdict.is_pass(),
+        "baseline exact runtime accounting must close: {baseline_exact_verdict:?}"
     );
     assert!(
         exact_hard_verdict.is_pass(),
         "exact PCache cap mechanism must close at the measured grant count"
     );
     assert!(
-        !exact_verdict.is_pass(),
-        "exact runtime accounting must remain BLOCKED"
+        exact_verdict.is_pass(),
+        "exact runtime accounting must close: {exact_verdict:?}"
     );
-    let verdicts = [
-        baseline_exact_verdict,
-        exact_hard_verdict,
-        exact_verdict,
-        fresh_verdict,
-        sampled_hard_verdict,
-        sampled_runtime_verdict,
-    ];
-    let strict_pager_runtime_bound_status = if verdicts.iter().all(|verdict| verdict.is_pass()) {
-        "PASS"
-    } else {
-        "BLOCKED"
-    };
+    let strict_pager_runtime_bound_status = strict_pager_runtime_status(
+        baseline_exact_verdict.is_pass(),
+        exact_hard_verdict.is_pass(),
+        exact_verdict.is_pass(),
+        fresh_verdict.is_pass(),
+        sampled_hard_verdict.is_pass(),
+        sampled_runtime_verdict.is_pass(),
+    );
     assert_eq!(
-        strict_pager_runtime_bound_status, "BLOCKED",
-        "strict pager runtime bound must remain BLOCKED"
+        strict_pager_runtime_bound_status, "PASS",
+        "strict pager runtime bound must close with both negative controls blocked"
     );
 
     println!(
@@ -2677,9 +2702,9 @@ fn v2_d08r_strict_pager_runtime_proof_on_candidate() {
         .filter_map(|part| part.split_once('='))
         .collect();
     let expected_verdicts = [
-        ("baseline_exact_verdict", "Blocked"),
+        ("baseline_exact_verdict", "Pass"),
         ("exact_hard_bound_verdict", "Pass"),
-        ("exact_runtime_verdict", "Blocked"),
+        ("exact_runtime_verdict", "Pass"),
         ("fresh_exact_verdict", "Blocked"),
         ("sampled_hard_verdict", "Blocked"),
         ("sampled_runtime_verdict", "Blocked"),
@@ -2691,18 +2716,22 @@ fn v2_d08r_strict_pager_runtime_proof_on_candidate() {
             .unwrap_or_else(|| panic!("missing {key} in child evidence: {evidence}"));
         assert_eq!(actual, expected, "unexpected {key}: {evidence}");
     }
-    let all_verdicts_pass = expected_verdicts
-        .iter()
-        .all(|(key, _)| fields.get(key).copied() == Some("Pass"));
-    let computed_status = if all_verdicts_pass { "PASS" } else { "BLOCKED" };
+    let computed_status = strict_pager_runtime_status(
+        fields.get("baseline_exact_verdict").copied() == Some("Pass"),
+        fields.get("exact_hard_bound_verdict").copied() == Some("Pass"),
+        fields.get("exact_runtime_verdict").copied() == Some("Pass"),
+        fields.get("fresh_exact_verdict").copied() == Some("Pass"),
+        fields.get("sampled_hard_verdict").copied() == Some("Pass"),
+        fields.get("sampled_runtime_verdict").copied() == Some("Pass"),
+    );
     assert_eq!(
         fields.get("strict_pager_runtime_bound_status").copied(),
         Some(computed_status),
         "printed status must equal the status computed from verdicts: {evidence}"
     );
     assert_eq!(
-        computed_status, "BLOCKED",
-        "strict pager runtime bound must remain BLOCKED: {evidence}"
+        computed_status, "PASS",
+        "strict pager runtime bound must close with both negative controls blocked: {evidence}"
     );
     println!("{evidence}");
 }

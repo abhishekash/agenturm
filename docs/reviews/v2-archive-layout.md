@@ -3,8 +3,11 @@
 **Status: seven unpruned workloads attempted; six pass the 30% physical
 reclamation size gate, payload-heavy fails honestly with an owner/architecture
 decision blocker for attached telemetry payload ownership, and format promotion
-is DO_NOT_PROMOTE.** Strict pager runtime bounds, decode-memory proof, and the
-separately blocked D08 safety proof suite remain **BLOCKED**. The frozen V5
+is DO_NOT_PROMOTE.** The D14 evidence gate records strict pager runtime
+bounds, decode-memory proof, and the separately blocked D08 safety proof suite
+as **BLOCKED**; the isolated D08R follow-up below closes the test-only
+candidate-bound pager runtime accounting proof, while decode-memory proof and
+the D08 safety proof suite remain **BLOCKED**. The frozen V5
 `CompactStore` comparison arm is preserved, but V5 is not the archive candidate.
 This work is test-only/prototype; it adds no production schema, migration,
 format allocation, public API, or permission change and does not promote V5.
@@ -14,9 +17,11 @@ All runs used isolated synthetic homes only.
 composed D14 candidate base `cba82457b1782ebf7124de620917e136e08c332b`, the
 test-only candidate-bound A03 parity, A04 kill/disk-full/interruption/recovery,
 D07 access/mixed/corruption, grant-revocation, and backup/restore proofs pass;
-strict pager runtime bound, decode-memory bound, and the D08 safety proof remain
-**BLOCKED** for the reasons recorded below. No threshold, schema, production
-wiring, or promotion change was made.
+follow-up `agenturm-acy.4.9.2.1` closes the candidate-bound strict pager
+runtime accounting and exact hard-cap proof, while the decode-memory bound and
+the D08 safety proof remain **BLOCKED** for the reasons recorded below. No
+threshold, schema, production wiring, decode-memory approval, or promotion
+change was made.
 
 ## Candidate and scope
 
@@ -299,9 +304,10 @@ iteration; none of it was substituted for the current SHA-bound evidence.
 ## D08R candidate-bound safety evidence (`agenturm-acy.4.9.2`)
 
 **Status: candidate-bound A03/A04/D07/grant-revocation/backup-restore proofs
-pass; strict pager runtime bound, decode-memory bound, and D08 safety proof
-remain BLOCKED.** This is test-only evidence on the composed D14 candidate; it
-does not promote V5 or any candidate format.
+pass; the candidate-bound strict pager runtime accounting proof closes in the
+4.9.2.1 follow-up; decode-memory bound and D08 safety proof remain BLOCKED.**
+This is test-only evidence on the composed D14 candidate; it does not promote
+V5 or any candidate format.
 
 ### Candidate and scope
 
@@ -312,6 +318,12 @@ does not promote V5 or any candidate format.
 - Branch/worktree: `v2/d08r-safety` in `/tmp/opencode/wt-v2-d08r-safety`.
   Candidate schema remains test-only `1401`; seed `35035` and pinned D13 limits
   are unchanged.
+- Follow-up ticket: `agenturm-acy.4.9.2.1` (D08R-safety-followup), branch
+  `v2/d08r-pager` in `/tmp/opencode/wt-v2-d08r-pager`, base
+  `f47b9879cd6b1155128406de2932ed7291b27d79`. It changes only test-only candidate
+  query measurement scopes and the isolated pager proof; no threshold, schema,
+  production wiring, public API, decode-memory approval, or promotion change
+  was made.
 - Added test-only code: `archive_lab/v2_d08r_safety.rs` (candidate-bound
   proofs), `archive_lab/v2_d08r_pcache.rs` (isolated-child SQLite PCache
   wrapper copied from D13), `archive_lab/v2_d08r_alloc.rs` (tracking allocator
@@ -364,36 +376,41 @@ does not promote V5 or any candidate format.
 - **Strict pager runtime evidence** (isolated child
   `v2_d08r_strict_pager_child_probe`, parent
   `v2_d08r_strict_pager_runtime_proof_on_candidate`):
-  `strict_pager_runtime_bound_status=BLOCKED` (computed by the child from the
-  six verdicts; both child and parent assert the computed verdicts). Raw
-  marker:
-  `baseline_pager=16 baseline_engine_grants=22 attached_grants=19
+  `strict_pager_runtime_bound_status=PASS` (computed by the child from the
+  positive baseline/exact-cap/exact-runtime verdicts and both negative
+  controls; both child and parent assert the parsed verdicts). Raw marker:
+  `baseline_pager=19 baseline_engine_grants=22 attached_grants=19
   attached_lookup_grants=0 detached_grants=3 detached_caches=1
-  baseline_work_pager=16 baseline_statements=13 baseline_vm_steps=366
-  baseline_callbacks=632 baseline_overshoot=0 baseline_exact_verdict=Blocked`.
-  The test-only exact PCache cap mechanism closes at `exact_cap=22`
-  (`exact_cap_completed=1 exact_denied=0 exact_pager=16
-  exact_work_pager=16 exact_work_statements=13 exact_work_vm_steps=366
-  exact_work_callbacks=632 exact_work_overshoot=0
-  exact_hard_bound_verdict=Pass exact_runtime_verdict=Blocked`) and fails
-  closed below it (`under_cap_granted=21 under_cap_denied=1
-  under_cap_pager=15`, `tiny_cap_granted=1 tiny_cap_denied=1
-  tiny_cap_pager=1`). Overall strict runtime accounting remains **Blocked**:
-  DBSTATUS pager acquisitions (`16`) do not equal PCache attached page grants
-  (`19`), so exact runtime SQL accounting does not close; the fresh-flag case
-  is also Blocked (`fresh_pager=16 fresh_engine_grants=22
-  fresh_exact_verdict=Blocked`) because candidate `open_existing` performs
-  version/journal recovery before the measurement reset window; sampled budget
-  `1` yields `sampled_outcome=interrupted_fail_closed` (`sampled_pager=2`
-  outer pager acquisitions; `sampled_engine_grants=5 sampled_overshoot=1
-  sampled_hard_verdict=Blocked sampled_runtime_verdict=Blocked`) rather than
-  `Incomplete`. The parent asserts `baseline_exact_verdict=Blocked`,
-  `exact_hard_bound_verdict=Pass`, `exact_runtime_verdict=Blocked`,
-  `fresh_exact_verdict=Blocked`, and both sampled verdicts as `Blocked`, then
-  recomputes the status from the parsed verdicts. The exact cap is a test proof
-  mechanism, not a product
-  threshold; D13 measured pager ceilings (4096/2048) are not hard runtime
-  bounds.
+  baseline_work_pager=19 baseline_statements=15 baseline_vm_steps=385
+  baseline_callbacks=651 baseline_overshoot=0 baseline_exact_verdict=Pass`.
+  DBSTATUS attached pager acquisitions now equal PCache attached page grants
+  (`19 = 19`); detached fetches (`3`) are real engine fetches and are not
+  counted by attached DBSTATUS. Candidate `query_candidate` installs the
+  pager/VM/progress scopes before all candidate SQL (including coverage and
+  metadata queries), and the proof isolates setup/snapshot/authentication in
+  a separate store, then runs the measured query through a fresh connection
+  after resetting the PCache counters. The test-only exact PCache cap
+  mechanism closes at `exact_cap=22` (`exact_cap_completed=1 exact_denied=0
+  exact_pager=19 exact_work_pager=19 exact_work_statements=15
+  exact_work_vm_steps=385 exact_work_callbacks=651 exact_work_overshoot=0
+  exact_hard_bound_verdict=Pass exact_runtime_verdict=Pass`) and fails closed
+  below it (`under_cap_granted=21 under_cap_denied=1 under_cap_pager=18`,
+  `tiny_cap_granted=1 tiny_cap_denied=1 tiny_cap_pager=1`). The fresh unpreamed
+  negative control acquires more pager pages and engine grants than baseline
+  (`fresh_pager=25 fresh_engine_grants=28`), keeps the same traced completed
+  statements (`15`) and VM steps (`385`), matches DBSTATUS pager acquisitions
+  to PCache attached grants, and remains `fresh_exact_verdict=Blocked` because
+  schema was not prewarmed. Sampled budget `1` returns
+  `sampled_outcome=incomplete` (`sampled_pager=2 sampled_engine_grants=2
+  sampled_overshoot=1 sampled_hard_verdict=Blocked
+  sampled_runtime_verdict=Blocked`), matching D13's Incomplete coverage path
+  rather than an interrupted error. The parent asserts
+  `baseline_exact_verdict=Pass`, `exact_hard_bound_verdict=Pass`,
+  `exact_runtime_verdict=Pass`, `fresh_exact_verdict=Blocked`, and both sampled
+  verdicts as `Blocked`, then recomputes the status from the parsed verdicts.
+  The exact cap is a test proof mechanism, not a product threshold; D13
+  measured pager ceilings (4096/2048) are not hard runtime bounds, and no
+  production enforcement or promotion is claimed.
 - **Strict decode-memory evidence** (isolated child
   `v2_d08r_decode_memory_child_probe`, parents
   `v2_d08r_decode_memory_proof_on_candidate`,
@@ -434,13 +451,26 @@ Ran in `/tmp/opencode/wt-v2-d08r-safety` on the final code head:
 The D14 qualification evidence at `/tmp/opencode/d14-out-eb92b056` and its failed
 `payload-heavy` run remain preserved; D08R does not replace or promote it.
 
+Follow-up (`agenturm-acy.4.9.2.1`) validation in
+`/tmp/opencode/wt-v2-d08r-pager` on the final code head:
+
+| Command | Result | Captured summary |
+|---|---|---|
+| `cargo test --locked -p agenturm-store --lib v2_d08r_ -- --test-threads=1` | PASS | 11 passed, 0 failed, 3 ignored (14 total; 529 filtered). |
+| `cargo test --locked -p agenturm-store --lib v2_d14_ -- --nocapture` | PASS | 23 passed, 0 failed, 2 ignored (25 total; 518 filtered). |
+| `cargo test --locked -p agenturm-store` | PASS | 873 passed, 0 failed, 14 ignored across 23 test binaries and 0 doc-tests (log `/tmp/opencode/d08r-pager-full-store-test.log`). |
+| `cargo fmt --all -- --check` | PASS | Formatting clean. |
+| `cargo clippy --locked -p agenturm-store --all-targets -- -D warnings` | PASS | Strict Clippy clean. |
+| `git diff --check` | PASS | No whitespace errors. |
+
 ### Blockers and residual risks
 
-- **Strict pager runtime bound: BLOCKED.** Exact PCache cap fails closed below
-  the measured grant count, but exact runtime SQL accounting does not close
-  (DBSTATUS pager acquisitions 16 vs PCache attached grants 19), the fresh
-  candidate open prewarms schema before the reset window, and sampled budget-1
-  enforcement takes an interrupted fail-closed path instead of `Incomplete`.
+- **Strict pager runtime bound: candidate-bound proof PASS; no production
+  enforcement claimed.** The isolated test-only exact PCache proof closes
+  runtime SQL accounting (DBSTATUS pager acquisitions 19 = PCache attached
+  grants 19) and the exact cap completes at 22 grants and fails closed below
+  it. The fresh unpreamed and sampled negative controls remain Blocked as
+  expected; the exact cap is a test proof mechanism, not a product threshold.
 - **Decode-memory bound: BLOCKED.** Approval is `Missing`; no independent
   numeric limits are approved for the four decoder units, and the measured
   candidate number is not an approved ceiling.
@@ -459,11 +489,11 @@ The D14 qualification evidence at `/tmp/opencode/d14-out-eb92b056` and its faile
 
 ### Handoff
 
-Accept the D08R test-only candidate-bound safety evidence without promotion;
-keep all three formats/bounds claims BLOCKED until owner decisions on numeric
-decode limits, pager runtime accounting/fresh-schema proof closure, payload
-archival ownership, inline-replay revocation semantics, and independent
-hard-bound review are recorded.
+Accept the D08R test-only candidate-bound safety evidence and the 4.9.2.1
+pager runtime accounting closure without promotion; keep promotion, decode
+memory, and D08 safety claims BLOCKED until owner decisions on numeric decode
+limits, production pager enforcement, payload archival ownership, inline-replay
+revocation semantics, and independent hard-bound review are recorded.
 
 ## Decision and handoff
 
@@ -489,7 +519,9 @@ Limitations and unresolved risks:
   8,001 owner blocks across sessions, and the exact replay probe only targets
   its owner's block.
 - Pager/D13 ceilings and decode-memory bounds are measured, not hard runtime
-  bounds; D08 named safety proofs remain separately blocked.
+  bounds; the isolated D08R candidate-bound exact-pager proof closes runtime
+  SQL accounting, while D08 named safety proofs and decode-memory approval
+  remain separately blocked.
 - Candidate work-summary tables are omitted from the research schema; the V5
   comparison arm retains its historical work-summary separation behavior.
 - Reclamation helper is in the test-only `archive_lab` composition; the existing
