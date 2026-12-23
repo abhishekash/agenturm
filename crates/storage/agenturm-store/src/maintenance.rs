@@ -824,6 +824,41 @@ mod tests {
         seed_observations(store, count, eligible_observation)
     }
 
+    fn install_empty_protection_schema(db: &std::path::Path, store: &Store) {
+        let identity = store.history_identity().unwrap();
+        let sidecar = std::path::PathBuf::from(format!("{}.workspace.sqlite", db.display()));
+        let connection = Connection::open(sidecar).unwrap();
+        connection.execute_batch(
+            "CREATE TABLE agenturm_e07_protection_meta (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                history_identity TEXT NOT NULL CHECK (typeof(history_identity) = 'text' AND length(history_identity) = 32),
+                schema_version INTEGER NOT NULL CHECK (schema_version = 1)
+             );
+             CREATE TABLE agenturm_e07_evidence_pins (
+                pin_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                history_identity TEXT NOT NULL CHECK (typeof(history_identity) = 'text' AND length(history_identity) = 32),
+                source_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                worker_key TEXT NOT NULL,
+                turn_key TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK (revision >= 0 AND revision <= 4294967295),
+                history_sequence INTEGER NOT NULL CHECK (history_sequence > 0),
+                event_digest BLOB NOT NULL CHECK (typeof(event_digest) = 'blob' AND length(event_digest) = 32),
+                created_at_unix_ns INTEGER NOT NULL CHECK (created_at_unix_ns > 0),
+                UNIQUE(history_identity, source_id, session_id, worker_key, turn_key, event_id, revision)
+             );
+             CREATE INDEX agenturm_e07_evidence_pins_by_scope
+                ON agenturm_e07_evidence_pins(history_identity, source_id, session_id, worker_key, turn_key);",
+        ).unwrap();
+        connection
+            .execute(
+                "INSERT INTO agenturm_e07_protection_meta VALUES (1, ?1, 1)",
+                [identity],
+            )
+            .unwrap();
+    }
+
     fn seed_native_attention_fixture(store: &mut Store) -> [String; 3] {
         let identity = store.history_identity().unwrap();
         let binding = match store.read_incarnation().unwrap() {
@@ -1601,21 +1636,72 @@ mod tests {
     }
 
     #[test]
+    fn v2_f01_writer_missing_or_unrecognized_protection_does_not_advance_or_delete() {
+        for malformed in [false, true] {
+            let scratch = Scratch::new(if malformed {
+                "f01-malformed"
+            } else {
+                "f01-missing"
+            });
+            let db = scratch.db();
+            let mut store = Store::open_collector(&db).unwrap();
+            seed_observations(&mut store, 2, eligible_observation);
+            enable_age_policy(&mut store);
+            crate::WorkspaceLedger::open(&db)
+                .unwrap()
+                .create_task(
+                    Some(&crate::WorkspaceAnchor {
+                        harness_id: agenturm_kernel::ExtensionId::parse(SOURCE).unwrap(),
+                        session_id: "session-0".into(),
+                        worker_id: None,
+                        turn_id: None,
+                    }),
+                    "Synthetic saved task",
+                    "Synthetic saved note",
+                )
+                .unwrap();
+            if malformed {
+                let sidecar =
+                    std::path::PathBuf::from(format!("{}.workspace.sqlite", db.display()));
+                Connection::open(sidecar).unwrap().execute_batch(
+                    "CREATE TABLE agenturm_e07_protection_meta (singleton INTEGER PRIMARY KEY, history_identity TEXT, schema_version INTEGER);",
+                ).unwrap();
+            }
+            let before = observation_count(&store);
+            assert!(store.advance_retention_maintenance(POLICY_NOW).is_err());
+            assert_eq!(observation_count(&store), before);
+            assert_eq!(retired_count(&store), 0);
+            assert!(store.retention_maintenance_status().unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn v2_f01_writer_classifier_protects_old_rows_and_clamps_rollback() {
         let scratch = Scratch::new("v2-f01-writer");
         let db = scratch.db();
         let mut store = Store::open_collector(&db).unwrap();
-        seed_observations(&mut store, 6, |index| match index {
+        seed_observations(&mut store, 7, |index| match index {
             3 => observation("writer-saved", "session-saved", 60_000),
             4 => {
                 let mut row = observation("writer-active", "session-active", 70_000);
                 row.kind = ObservationKind::Lifecycle {
-                    state: "running".into(),
+                    state: "claimed".into(),
                     reason_code: None,
                 };
                 row
             }
             5 => observation("writer-boundary", "session-boundary", TARGET_CUTOFF),
+            6 => {
+                let mut row =
+                    observation("writer-worker-turn-active", "session-worker-turn", 70_000);
+                row.identity.worker_id = Some("worker-1".into());
+                row.identity.turn_id = Some("turn-1".into());
+                row.kind = ObservationKind::Lifecycle {
+                    state: "claimed".into(),
+                    reason_code: None,
+                };
+                row
+            }
             _ => observation(
                 &format!("writer-old-{index}"),
                 &format!("session-{index}"),
@@ -1636,11 +1722,12 @@ mod tests {
                 "Synthetic saved note",
             )
             .unwrap();
+        install_empty_protection_schema(&db, &store);
 
         let step = store.advance_retention_maintenance(POLICY_NOW).unwrap();
         assert!(step.processed_batch && step.completed);
         assert_eq!(step.removed_observations, 3);
-        assert_eq!(observation_count(&store), 3);
+        assert_eq!(observation_count(&store), 4);
         assert_eq!(retired_count(&store), 3);
         assert_eq!(
             store.automatic_retention_status().unwrap().cutoff_unix_ns,
@@ -1659,7 +1746,8 @@ mod tests {
             vec![
                 "writer-active".to_owned(),
                 "writer-boundary".to_owned(),
-                "writer-saved".to_owned()
+                "writer-saved".to_owned(),
+                "writer-worker-turn-active".to_owned()
             ]
         );
 
@@ -1669,7 +1757,7 @@ mod tests {
             .unwrap();
         assert!(!rollback.processed_batch);
         assert_eq!(rollback.removed_observations, 0);
-        assert_eq!(observation_count(&store), 3);
+        assert_eq!(observation_count(&store), 4);
         assert_eq!(
             store.automatic_retention_status().unwrap().cutoff_unix_ns,
             TARGET_CUTOFF

@@ -314,6 +314,7 @@ fn v2_b07_preview() {
             "Synthetic preview note",
         )
         .unwrap();
+    install_empty_pin_schema(&db);
     insert_pending_request(&db, SOURCE, "preview-pending-session", "preview-pending");
     remove_writer_lock(&db);
 
@@ -521,6 +522,7 @@ fn v2_b07_preview_symlink_temp() {
             "Synthetic symlink temp note",
         )
         .unwrap();
+    install_empty_pin_schema(&db);
     insert_pending_request(&db, SOURCE, "symlink-pending-session", "symlink-pending");
     remove_writer_lock(&db);
 
@@ -623,6 +625,7 @@ fn v2_b07_compact() {
             "Synthetic compacted note",
         )
         .unwrap();
+    install_empty_pin_schema(&db);
     remove_writer_lock(&db);
 
     let mut batches = 0usize;
@@ -1173,6 +1176,42 @@ fn write_unmarked_policy(db: &Path, policy: AutomaticRetentionPolicy) {
             "INSERT INTO agenturm_store_meta(key, value) VALUES ('automatic_retention', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [serde_json::to_string(&policy).unwrap()],
+        )
+        .unwrap();
+}
+
+fn install_empty_pin_schema(db: &Path) {
+    let store = Store::open(db).unwrap();
+    let identity = store.history_identity().unwrap();
+    drop(store);
+    let connection = rusqlite::Connection::open(sidecar(db, ".workspace.sqlite")).unwrap();
+    connection.execute_batch(
+        "CREATE TABLE agenturm_e07_protection_meta (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            history_identity TEXT NOT NULL CHECK (typeof(history_identity) = 'text' AND length(history_identity) = 32),
+            schema_version INTEGER NOT NULL CHECK (schema_version = 1)
+         );
+         CREATE TABLE agenturm_e07_evidence_pins (
+            pin_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            history_identity TEXT NOT NULL CHECK (typeof(history_identity) = 'text' AND length(history_identity) = 32),
+            source_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            worker_key TEXT NOT NULL,
+            turn_key TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            revision INTEGER NOT NULL CHECK (revision >= 0 AND revision <= 4294967295),
+            history_sequence INTEGER NOT NULL CHECK (history_sequence > 0),
+            event_digest BLOB NOT NULL CHECK (typeof(event_digest) = 'blob' AND length(event_digest) = 32),
+            created_at_unix_ns INTEGER NOT NULL CHECK (created_at_unix_ns > 0),
+            UNIQUE(history_identity, source_id, session_id, worker_key, turn_key, event_id, revision)
+         );
+         CREATE INDEX agenturm_e07_evidence_pins_by_scope
+            ON agenturm_e07_evidence_pins(history_identity, source_id, session_id, worker_key, turn_key);",
+    ).unwrap();
+    connection
+        .execute(
+            "INSERT INTO agenturm_e07_protection_meta VALUES (1, ?1, 1)",
+            [identity],
         )
         .unwrap();
 }

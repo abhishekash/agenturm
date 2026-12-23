@@ -305,7 +305,7 @@ pub enum ObservationKind {
 pub fn is_lifecycle_state(state: &str) -> bool {
     matches!(
         state,
-        "running" | "completed" | "interrupted" | "failed" | "paused"
+        "running" | "claimed" | "completed" | "interrupted" | "failed" | "paused"
     )
 }
 

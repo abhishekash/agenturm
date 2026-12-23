@@ -234,6 +234,7 @@ pub(crate) fn read_retention_fact_snapshot(
                SELECT 1 FROM agenturm_observations o2
                LEFT JOIN agenturm_history_batches h2 ON h2.request_id = o2.request_id
                WHERE o2.source_id = o.source_id AND o2.session_id = o.session_id
+                 AND o2.worker_id IS o.worker_id AND o2.turn_id IS o.turn_id
                  AND json_extract(o2.kind_json, '$.kind') = 'lifecycle'
                  AND (COALESCE(h2.sequence, -1), o2.revision, o2.event_id)
                    > (COALESCE(h.sequence, -1), o.revision, o.event_id)
@@ -262,7 +263,7 @@ pub(crate) fn read_retention_fact_snapshot(
                 "session lifecycle retention facts are malformed",
             ));
         };
-        if matches!(state.as_str(), "running" | "paused") {
+        if matches!(state.as_str(), "running" | "claimed" | "paused") {
             facts.active_sessions.insert((source_id, session_id));
         }
     }

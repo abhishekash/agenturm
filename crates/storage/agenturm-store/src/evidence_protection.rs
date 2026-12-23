@@ -545,15 +545,17 @@ fn load_pins(
     Ok(pins)
 }
 
-/// Reads pins from a read-only snapshot of the workspace sidecar. A snapshot
-/// without any E07 tables is an explicitly tracked clear state; any partial,
-/// malformed, or identity-mismatched sidecar fails closed.
+/// Reads pins from a read-only snapshot of the workspace sidecar. An absent
+/// E07 schema cannot prove that no pins exist and therefore fails closed; only
+/// a recognized pin schema with a successful empty query establishes clear.
 pub(crate) fn read_snapshot_evidence_pins(
     connection: &Connection,
     expected_identity: &str,
 ) -> Result<Vec<PinnedEvidence>, ProtectionError> {
     if protection_table_names(connection)?.is_empty() {
-        return Ok(Vec::new());
+        return Err(ProtectionError::UnrecognizedLedger(
+            "evidence protection schema is missing",
+        ));
     }
     read_protection_meta(connection, expected_identity)?;
     let pins = load_pins(connection, expected_identity)?;
