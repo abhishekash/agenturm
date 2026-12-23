@@ -393,7 +393,9 @@ impl CandidateStore {
             std::fs::create_dir_all(parent).map_err(|e| format!("create candidate parent: {e}"))?;
         }
         let connection = Connection::open(path).map_err(|e| format!("open candidate: {e}"))?;
+        enforce_owner_only_database_files(path)?;
         configure_connection(&connection)?;
+        enforce_owner_only_database_files(path)?;
         connection
             .execute_batch(COMMON_SCHEMA)
             .map_err(|e| format!("install D10 common schema: {e}"))?;
@@ -422,6 +424,7 @@ impl CandidateStore {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|e| format!("open candidate existing: {e}"))?;
+        enforce_owner_only_database_files(path)?;
         let store = Self {
             connection,
             path: path.to_path_buf(),
@@ -1463,6 +1466,43 @@ impl CandidateStore {
         transaction.commit().map_err(D11Error::Sqlite)?;
         Ok(result)
     }
+}
+
+fn enforce_owner_only_database_files(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut paths = vec![path.to_path_buf()];
+        for suffix in ["-wal", "-shm", "-journal"] {
+            paths.push(PathBuf::from(format!("{}{suffix}", path.display())));
+        }
+        for candidate in paths {
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                    std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600))
+                        .map_err(|e| {
+                            format!("set owner-only permissions on {}: {e}", candidate.display())
+                        })?;
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "candidate database path is not a regular file: {}",
+                        candidate.display()
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "inspect candidate database file {}: {error}",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 fn configure_connection(connection: &Connection) -> Result<(), String> {
