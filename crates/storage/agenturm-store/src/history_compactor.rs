@@ -312,6 +312,7 @@ struct CandidateHeader {
     kind_code: i64,
     state_code: Option<i64>,
     kind_json_bytes: usize,
+    kind_json: String,
 }
 
 #[derive(Clone, Debug)]
@@ -409,7 +410,7 @@ pub(crate) fn compact_one_batch_with_hook(
             }) {
                 continue;
             }
-            let payload = read_candidate_kind_json(&transaction, &header)?;
+            let payload = header.kind_json.clone();
             let envelope = make_envelope(&header, &payload)?;
             let encoded_envelope = envelope.encode()?;
             let bytes = encoded_envelope.len();
@@ -491,6 +492,9 @@ pub(crate) fn compact_one_batch_with_hook(
     }) {
         return Err(HistoryCompactionError::StaleCandidate);
     }
+    if owner_has_active_lifecycle(&transaction, source_key, session_key)? {
+        return Err(HistoryCompactionError::StaleCandidate);
+    }
     for item in &selected {
         let current = read_exact_candidate(
             &transaction,
@@ -541,19 +545,8 @@ pub(crate) fn compact_one_batch_with_hook(
         test_faults::pause_if_requested(Phase::BlockInsert, &transaction);
     }
 
-    for EvidenceArchiveAssignment {
-        input_index,
-        block_id,
-        slot,
-    } in &archived.assignments
     {
-        let Some(item) = selected.get(*input_index) else {
-            return Err(HistoryCompactionError::InvalidStoredState(
-                "D02 returned an assignment outside the selected input",
-            ));
-        };
-        let record_digest: [u8; 32] = Sha256::digest(&item.envelope).into();
-        let updated = transaction.execute(
+        let mut update = transaction.prepare_cached(
             "UPDATE agenturm_v4_observation_locators
              SET state='archive', block_id=?4, record_ordinal=?5, record_digest=?6
              WHERE source_key=?1 AND event_id=?2 COLLATE BINARY AND revision=?3
@@ -561,7 +554,20 @@ pub(crate) fn compact_one_batch_with_hook(
                AND session_id IS ?9 AND operation_id IS ?10
                AND observed_at_unix_ns=?11 AND worker_id IS ?12 AND turn_id IS ?13
                AND block_id IS NULL AND record_ordinal IS NULL AND record_digest IS NULL",
-            params![
+        )?;
+        for EvidenceArchiveAssignment {
+            input_index,
+            block_id,
+            slot,
+        } in &archived.assignments
+        {
+            let Some(item) = selected.get(*input_index) else {
+                return Err(HistoryCompactionError::InvalidStoredState(
+                    "D02 returned an assignment outside the selected input",
+                ));
+            };
+            let record_digest: [u8; 32] = Sha256::digest(&item.envelope).into();
+            let updated = update.execute(params![
                 item.candidate.source_key,
                 item.candidate.event_id,
                 i64::from(item.candidate.revision),
@@ -585,10 +591,10 @@ pub(crate) fn compact_one_batch_with_hook(
                 })?,
                 item.candidate.worker_id,
                 item.candidate.turn_id,
-            ],
-        )?;
-        if updated != 1 {
-            return Err(HistoryCompactionError::StaleCandidate);
+            ])?;
+            if updated != 1 {
+                return Err(HistoryCompactionError::StaleCandidate);
+            }
         }
     }
     hook(Phase::LocatorUpdate);
@@ -598,20 +604,22 @@ pub(crate) fn compact_one_batch_with_hook(
         test_faults::pause_if_requested(Phase::LocatorUpdate, &transaction);
     }
 
-    for assignment in &archived.assignments {
-        let item = selected.get(assignment.input_index).ok_or(
-            HistoryCompactionError::InvalidStoredState(
-                "D02 assignment is outside the selected input",
-            ),
-        )?;
-        let deleted = transaction.execute(
+    {
+        let mut delete = transaction.prepare_cached(
             "DELETE FROM agenturm_observations
              WHERE source_key=?1 AND event_id=?2 COLLATE BINARY AND revision=?3
                AND history_sequence=?4 AND event_digest=?5 AND scope=?6
                AND session_key IS ?7 AND worker_id IS ?8 AND turn_id IS ?9
                AND operation_id IS ?10 AND observed_at_unix_ns=?11
                AND kind_code=?12 AND state_code IS ?13 AND kind_json=?14 COLLATE BINARY",
-            params![
+        )?;
+        for assignment in &archived.assignments {
+            let item = selected.get(assignment.input_index).ok_or(
+                HistoryCompactionError::InvalidStoredState(
+                    "D02 assignment is outside the selected input",
+                ),
+            )?;
+            let deleted = delete.execute(params![
                 item.candidate.source_key,
                 item.candidate.event_id,
                 i64::from(item.candidate.revision),
@@ -634,10 +642,10 @@ pub(crate) fn compact_one_batch_with_hook(
                 item.candidate.kind_code,
                 item.candidate.state_code,
                 item.candidate.kind_json,
-            ],
-        )?;
-        if deleted != 1 {
-            return Err(HistoryCompactionError::StaleCandidate);
+            ])?;
+            if deleted != 1 {
+                return Err(HistoryCompactionError::StaleCandidate);
+            }
         }
     }
     hook(Phase::HotDelete);
@@ -896,12 +904,56 @@ fn select_headers(
     cold_before_unix_ns: i64,
     watermark: i64,
 ) -> Result<Vec<CandidateHeader>, HistoryCompactionError> {
-    let mut statement = connection.prepare(
+    // The active-lifecycle guard only depends on the requested exact owner, not
+    // on any candidate row. Evaluate it once using the sparse lifecycle index
+    // instead of rescanning every source observation for each candidate.
+    let active_owner_exists: bool = if session_key.is_some() {
+        connection.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM agenturm_observations AS active
+                 WHERE active.source_key=?1 AND active.session_key=?2
+                   AND active.kind_code IN (9, 19) AND active.kind_code=9
+                   AND active.state_code IN (1, 5)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agenturm_v4_observation_locators AS active_newer
+                       WHERE active_newer.source_key=active.source_key
+                         AND active_newer.event_id=active.event_id COLLATE BINARY
+                         AND active_newer.revision > active.revision
+                   )
+             )",
+            params![source_key, session_key],
+            |row| row.get(0),
+        )?
+    } else {
+        connection.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM agenturm_observations AS active
+                 WHERE active.source_key=?1 AND active.session_key IS NULL
+                   AND active.kind_code=9 AND active.state_code IN (1, 5)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agenturm_v4_observation_locators AS active_newer
+                       WHERE active_newer.source_key=active.source_key
+                         AND active_newer.event_id=active.event_id COLLATE BINARY
+                         AND active_newer.revision > active.revision
+                   )
+             )",
+            params![source_key],
+            |row| row.get(0),
+        )?
+    };
+    if active_owner_exists {
+        return Ok(Vec::new());
+    }
+
+    // Session owners use the narrow session index instead of scanning the
+    // source-time index for every batch. Source owners have no session rows to
+    // narrow and retain the source-time index.
+    let sql = if session_key.is_some() {
         "SELECT o.source_key, o.session_key, o.scope,
                 CAST(session.session_id AS TEXT),
                 o.event_id, o.revision, o.history_sequence, o.event_digest,
                 o.operation_id, o.observed_at_unix_ns, o.worker_id, o.turn_id,
-                o.kind_code, o.state_code, length(CAST(o.kind_json AS BLOB)),
+                o.kind_code, o.state_code, length(CAST(o.kind_json AS BLOB)), o.kind_json,
                 l.session_id, l.history_sequence, l.event_digest, l.operation_id,
                 l.observed_at_unix_ns, l.worker_id, l.turn_id,
                 l.block_id, l.record_ordinal, l.record_digest
@@ -911,7 +963,7 @@ fn select_headers(
           AND l.revision=o.revision
          LEFT JOIN agenturm_v2_session_keys AS session
            ON session.source_key=o.source_key AND session.session_key=o.session_key
-         WHERE o.source_key=?1 AND o.session_key IS ?2
+         WHERE o.session_key=?2 AND o.source_key=?1
            AND o.observed_at_unix_ns <= ?3 AND o.history_sequence <= ?4
            AND o.kind_code=?5
            AND o.kind_json IS NOT NULL
@@ -924,21 +976,40 @@ fn select_headers(
                  AND newer.event_id=o.event_id COLLATE BINARY
                  AND newer.revision > o.revision
            )
-            AND NOT EXISTS (
-                SELECT 1 FROM agenturm_observations AS active
-                WHERE active.source_key=o.source_key
-                  AND active.session_key IS o.session_key
-                  AND active.kind_code=9 AND active.state_code IN (1, 5)
-                  AND NOT EXISTS (
-                      SELECT 1 FROM agenturm_v4_observation_locators AS active_newer
-                      WHERE active_newer.source_key=active.source_key
-                        AND active_newer.event_id=active.event_id COLLATE BINARY
-                        AND active_newer.revision > active.revision
-                  )
-            )
          ORDER BY o.history_sequence, o.event_id COLLATE BINARY, o.revision
-         LIMIT ?7",
-    )?;
+         LIMIT ?7"
+    } else {
+        "SELECT o.source_key, o.session_key, o.scope,
+                CAST(session.session_id AS TEXT),
+                o.event_id, o.revision, o.history_sequence, o.event_digest,
+                o.operation_id, o.observed_at_unix_ns, o.worker_id, o.turn_id,
+                o.kind_code, o.state_code, length(CAST(o.kind_json AS BLOB)), o.kind_json,
+                l.session_id, l.history_sequence, l.event_digest, l.operation_id,
+                l.observed_at_unix_ns, l.worker_id, l.turn_id,
+                l.block_id, l.record_ordinal, l.record_digest
+         FROM agenturm_observations AS o
+         JOIN agenturm_v4_observation_locators AS l
+           ON l.source_key=o.source_key AND l.event_id=o.event_id COLLATE BINARY
+          AND l.revision=o.revision
+         LEFT JOIN agenturm_v2_session_keys AS session
+           ON session.source_key=o.source_key AND session.session_key=o.session_key
+         WHERE o.source_key=?1 AND o.session_key IS NULL
+           AND o.observed_at_unix_ns <= ?3 AND o.history_sequence <= ?4
+           AND o.kind_code=?5
+           AND o.kind_json IS NOT NULL
+           AND length(CAST(o.kind_json AS BLOB)) BETWEEN 1 AND ?6
+           AND l.state='hot'
+           AND l.block_id IS NULL AND l.record_ordinal IS NULL AND l.record_digest IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM agenturm_v4_observation_locators AS newer
+               WHERE newer.source_key=o.source_key
+                 AND newer.event_id=o.event_id COLLATE BINARY
+                 AND newer.revision > o.revision
+           )
+         ORDER BY o.history_sequence, o.event_id COLLATE BINARY, o.revision
+         LIMIT ?7"
+    };
+    let mut statement = connection.prepare_cached(sql)?;
     let raw = statement
         .query_map(
             params![
@@ -977,36 +1048,8 @@ fn select_headers(
             continue;
         }
         // The locator is an immutable exact revision marker while hot.
-        let candidate_matches_locator: bool = connection.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM agenturm_v4_observation_locators AS locator
-                 JOIN agenturm_observations AS observation
-                   ON observation.source_key=locator.source_key
-                  AND observation.event_id=locator.event_id COLLATE BINARY
-                  AND observation.revision=locator.revision
-                 WHERE locator.source_key=?1 AND locator.event_id=?2 COLLATE BINARY
-                   AND locator.revision=?3 AND locator.state='hot'
-                   AND locator.session_id IS ?4
-                   AND locator.history_sequence=observation.history_sequence
-                   AND locator.event_digest=observation.event_digest
-                   AND locator.operation_id IS observation.operation_id
-                   AND locator.observed_at_unix_ns=observation.observed_at_unix_ns
-                   AND locator.worker_id IS observation.worker_id
-                   AND locator.turn_id IS observation.turn_id
-             )",
-            params![
-                header.source_key,
-                header.event_id,
-                i64::from(header.revision),
-                header.session_id
-            ],
-            |row| row.get(0),
-        )?;
-        if !candidate_matches_locator {
-            return Err(HistoryCompactionError::InvalidStoredState(
-                "hot locator does not exactly match its observation",
-            ));
-        }
+        // decode_candidate_header compares every selected locator column to
+        // the observation, so no second query per candidate is needed.
         headers.push(header);
     }
     Ok(headers)
@@ -1031,6 +1074,7 @@ fn raw_candidate_header(
     i64,
     Option<i64>,
     i64,
+    String,
     Option<String>,
     i64,
     Vec<u8>,
@@ -1068,6 +1112,7 @@ fn raw_candidate_header(
         row.get(22)?,
         row.get(23)?,
         row.get(24)?,
+        row.get(25)?,
     ))
 }
 
@@ -1089,6 +1134,7 @@ fn decode_candidate_header(
         i64,
         Option<i64>,
         i64,
+        String,
         Option<String>,
         i64,
         Vec<u8>,
@@ -1117,6 +1163,7 @@ fn decode_candidate_header(
         kind_code,
         state_code,
         kind_json_bytes,
+        kind_json,
         locator_session,
         locator_sequence,
         locator_digest,
@@ -1143,6 +1190,11 @@ fn decode_candidate_header(
     let kind_json_bytes = usize::try_from(kind_json_bytes).map_err(|_| {
         HistoryCompactionError::InvalidStoredState("candidate kind payload length is invalid")
     })?;
+    if kind_json.len() != kind_json_bytes {
+        return Err(HistoryCompactionError::InvalidStoredState(
+            "candidate kind payload length does not match selected bytes",
+        ));
+    }
     if source_key <= 0
         || history_sequence == 0
         || locator_session != session_id
@@ -1176,27 +1228,8 @@ fn decode_candidate_header(
         kind_code,
         state_code,
         kind_json_bytes,
+        kind_json,
     })
-}
-
-fn read_candidate_kind_json(
-    connection: &Connection,
-    header: &CandidateHeader,
-) -> Result<String, HistoryCompactionError> {
-    let payload: String = connection.query_row(
-        "SELECT kind_json FROM agenturm_observations
-         WHERE source_key=?1 AND event_id=?2 COLLATE BINARY AND revision=?3",
-        params![
-            header.source_key,
-            header.event_id,
-            i64::from(header.revision)
-        ],
-        |row| row.get(0),
-    )?;
-    if payload.len() != header.kind_json_bytes {
-        return Err(HistoryCompactionError::StaleCandidate);
-    }
-    Ok(payload)
 }
 
 #[allow(clippy::type_complexity)]
@@ -1232,8 +1265,9 @@ fn read_exact_candidate(
         Option<i64>,
         Option<i64>,
         Option<Vec<u8>>,
-    )> = connection
-        .query_row(
+    )>;
+    {
+        let mut statement = connection.prepare_cached(
             "SELECT o.session_key, o.scope, CAST(session.session_id AS TEXT),
                     o.history_sequence, o.event_digest, o.operation_id,
                     o.observed_at_unix_ns, o.worker_id, o.turn_id, o.kind_code,
@@ -1250,42 +1284,46 @@ fn read_exact_candidate(
              WHERE o.source_key=?1 AND o.session_key IS ?2
                AND o.event_id=?3 COLLATE BINARY AND o.revision=?4
                AND l.state='hot' AND o.kind_code=?5",
-            params![
-                source_key,
-                session_key,
-                event_id,
-                i64::from(revision),
-                expected_kind_code,
-            ],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                    row.get(10)?,
-                    row.get(11)?,
-                    row.get(12)?,
-                    row.get(13)?,
-                    row.get(14)?,
-                    row.get(15)?,
-                    row.get(16)?,
-                    row.get(17)?,
-                    row.get(18)?,
-                    row.get(19)?,
-                    row.get(20)?,
-                    row.get(21)?,
-                    row.get(22)?,
-                ))
-            },
-        )
-        .optional()?;
+        )?;
+        raw = statement
+            .query_row(
+                params![
+                    source_key,
+                    session_key,
+                    event_id,
+                    i64::from(revision),
+                    expected_kind_code,
+                ],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
+                        row.get(11)?,
+                        row.get(12)?,
+                        row.get(13)?,
+                        row.get(14)?,
+                        row.get(15)?,
+                        row.get(16)?,
+                        row.get(17)?,
+                        row.get(18)?,
+                        row.get(19)?,
+                        row.get(20)?,
+                        row.get(21)?,
+                        row.get(22)?,
+                    ))
+                },
+            )
+            .optional()?;
+    }
     let Some((
         stored_session_key,
         scope,
@@ -1391,10 +1429,15 @@ fn is_still_eligible(
         ],
         |row| row.get(0),
     )?;
-    if has_newer {
-        return Ok(false);
-    }
-    let in_flight: bool = connection.query_row(
+    Ok(!has_newer)
+}
+
+fn owner_has_active_lifecycle(
+    connection: &Connection,
+    source_key: i64,
+    session_key: Option<i64>,
+) -> Result<bool, HistoryCompactionError> {
+    let mut statement = connection.prepare_cached(
         "SELECT EXISTS(
              SELECT 1 FROM agenturm_observations AS active
              WHERE active.source_key=?1 AND active.session_key IS ?2
@@ -1406,10 +1449,10 @@ fn is_still_eligible(
                      AND active_newer.revision > active.revision
                )
          )",
-        params![candidate.source_key, candidate.session_key],
-        |row| row.get(0),
     )?;
-    Ok(!in_flight)
+    let in_flight: bool =
+        statement.query_row(params![source_key, session_key], |row| row.get(0))?;
+    Ok(in_flight)
 }
 
 #[cfg(test)]

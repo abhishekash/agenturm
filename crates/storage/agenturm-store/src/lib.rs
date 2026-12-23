@@ -18,6 +18,23 @@
 extern crate self as agenturm_store;
 
 #[cfg(test)]
+#[path = "history_compactor.rs"]
+#[allow(dead_code, clippy::duplicate_mod)]
+mod history_compactor;
+
+#[cfg(test)]
+#[path = "v2_d08_disk.rs"]
+mod v2_d08_disk;
+
+#[cfg(test)]
+#[path = "archive_lab/composition.rs"]
+mod archive_lab_composition;
+
+#[cfg(test)]
+#[path = "v2_d14_candidate.rs"]
+mod v2_d14_candidate;
+
+#[cfg(test)]
 #[path = "archive_lab/usage_fixtures.rs"]
 mod archive_lab_usage_fixtures;
 

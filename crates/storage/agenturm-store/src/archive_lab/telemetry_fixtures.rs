@@ -1015,7 +1015,7 @@ fn oracle_for_plan(plan: &FixturePlan) -> Result<TelemetryFixtureOracle, String>
     })
 }
 
-trait TelemetryFixtureWriter {
+pub(crate) trait TelemetryFixtureWriter {
     fn fixture_cursor(&self, source: &str) -> Result<Option<String>, String>;
     fn admit_fixture_batch(
         &mut self,
@@ -1161,6 +1161,17 @@ pub(crate) fn populate_candidate_profile(
 ) -> Result<TelemetryFixtureOracle, String> {
     let plan = canonical_fixture_plan(profile)?;
     populate_plan(candidate, &plan)?;
+    oracle_for_plan(&plan)
+}
+
+/// Run the canonical D12T fixture plan through a test-only archive candidate
+/// implementing the same streaming writer contract as the V1/V5 fixtures.
+pub(crate) fn populate_writer_profile<W: TelemetryFixtureWriter>(
+    profile: &TelemetryFixtureProfile,
+    writer: &mut W,
+) -> Result<TelemetryFixtureOracle, String> {
+    let plan = canonical_fixture_plan(profile)?;
+    populate_plan(writer, &plan)?;
     oracle_for_plan(&plan)
 }
 

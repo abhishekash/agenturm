@@ -742,6 +742,688 @@ def evaluate_evidence(evidence, *, artifact_root=None, input_error=None):
     }
 
 
+
+D14_SCHEMA = "agenturm-storage-v2-d14-evidence/1"
+D14_CHECKSUM_SCHEMA = "agenturm-storage-v2-d14-checksums/1"
+D14_ATTESTATION_SCHEMA = "agenturm-storage-v2-d14-attestation/1"
+D14_SEED = 35035
+D14_BOUNDED_READ_LIMIT = 16
+D14_WORKLOAD_ORDER = (
+    "tool-heavy",
+    "tiny",
+    "standard",
+    "large",
+    "telemetry-heavy",
+    "payload-heavy",
+    "long-id",
+)
+D14_RATIO_NUMERATOR = 30
+D14_RATIO_DENOMINATOR = 100
+D14_APPROVED_READ_LIMITS = {
+    "approval_ref": "owner-approval-2026-12-22",
+    "sparse": {
+        "max_locator_work_units": 536,
+        "max_sqlite_vm_steps": 65536,
+        "max_pager_page_acquisitions": 4096,
+        "max_decoded_records": 512,
+        "max_decoded_bytes": 4194304,
+        "max_block_reads": 32,
+        "max_candidate_keys": 4096,
+    },
+    "continuous": {
+        "max_locator_work_units": 136,
+        "max_sqlite_vm_steps": 65536,
+        "max_pager_page_acquisitions": 2048,
+        "max_decoded_records": 512,
+        "max_decoded_bytes": 4194304,
+        "max_block_reads": 16,
+        "max_candidate_keys": 4096,
+    },
+    "max_authorized_owners": 256,
+}
+D14_CANDIDATE_READ_API = "v2_d14_candidate::CandidateStore::query_candidate_in"
+D14_CANDIDATE_COMPACTION_API = (
+    "archive_lab::encode_or_keep_hot+write_compact_blocks::InlineReplay"
+)
+D14_CANDIDATE_REPLAY_API = "archive_lab::exact_lookup::InlineReplay"
+D14_CANDIDATE_FORMAT_UNDER_TEST = (
+    "D10/D11-composed block-index research candidate (archive arm); "
+    "frozen V5 comparison arm preserved"
+)
+D14_LAYOUT_ROLES = (
+    "main",
+    "wal",
+    "shm",
+    "journal",
+    "index",
+    "auxiliary",
+    "replay",
+    "blocks",
+    "other",
+)
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _d14_fail(failures, message):
+    _add_once(failures, message)
+
+
+def _d14_int(value, key, label, failures, *, positive=False):
+    item = value.get(key) if isinstance(value, dict) else None
+    if not _is_int(item) or item < 0 or (positive and item == 0):
+        _d14_fail(failures, f"{label}: {key} must be a valid nonnegative integer")
+        return None
+    return item
+
+
+def _d14_sha(value, key, label, failures):
+    item = value.get(key) if isinstance(value, dict) else None
+    if not isinstance(item, str) or not HEX64.fullmatch(item):
+        _d14_fail(failures, f"{label}: {key} must be a lowercase sha256")
+        return None
+    return item
+
+
+def _d14_layout(value, label, failures):
+    if not isinstance(value, dict):
+        _d14_fail(failures, f"{label}: layout must be an object")
+        return None
+    files = value.get("files")
+    if not isinstance(files, list) or not files:
+        _d14_fail(failures, f"{label}: missing file inventory")
+        return None
+    raw_sum = 0
+    allocated_sum = 0
+    seen = set()
+    role_raw = {role: 0 for role in D14_LAYOUT_ROLES}
+    role_allocated = {role: 0 for role in D14_LAYOUT_ROLES}
+    has_main = False
+    for entry in files:
+        if not isinstance(entry, dict):
+            _d14_fail(failures, f"{label}: file entry is not an object")
+            return None
+        path = entry.get("path")
+        if not _valid_relative(path):
+            _d14_fail(failures, f"{label}: file path is invalid")
+            return None
+        if path in seen:
+            _d14_fail(failures, f"{label}: duplicate file path {path}")
+            return None
+        seen.add(path)
+        role = entry.get("role")
+        if role not in D14_LAYOUT_ROLES:
+            _d14_fail(failures, f"{label}: unknown sidecar role accounting for {path}")
+            return None
+        size = _d14_int(entry, "bytes", f"{label} {path}", failures)
+        allocated = _d14_int(entry, "allocated_bytes", f"{label} {path}", failures)
+        _d14_sha(entry, "sha256", f"{label} {path}", failures)
+        if size is None or allocated is None:
+            return None
+        raw_sum += size
+        allocated_sum += allocated
+        role_raw[role] += size
+        role_allocated[role] += allocated
+        if role == "main":
+            has_main = True
+    if not has_main:
+        _d14_fail(failures, f"{label}: missing main database file")
+    raw_total = _d14_int(value, "raw_bytes", label, failures)
+    allocated_total = _d14_int(value, "allocated_bytes", label, failures)
+    if raw_total is not None and raw_total != raw_sum:
+        _d14_fail(failures, f"{label}: raw_bytes differs from file inventory sum")
+    if allocated_total is not None and allocated_total != allocated_sum:
+        _d14_fail(failures, f"{label}: allocated_bytes differs from file inventory sum")
+    roles = value.get("role_bytes")
+    if not isinstance(roles, dict):
+        _d14_fail(failures, f"{label}: missing sidecar role accounting")
+        return None
+    for role in D14_LAYOUT_ROLES:
+        entry = roles.get(role)
+        if not isinstance(entry, dict):
+            _d14_fail(failures, f"{label}: missing sidecar role {role} accounting")
+            continue
+        size = _d14_int(entry, "bytes", f"{label} role {role}", failures)
+        allocated = _d14_int(entry, "allocated_bytes", f"{label} role {role}", failures)
+        if size is not None and size != role_raw[role]:
+            _d14_fail(failures, f"{label}: role {role} bytes mismatch")
+        if allocated is not None and allocated != role_allocated[role]:
+            _d14_fail(failures, f"{label}: role {role} allocated bytes mismatch")
+    return {
+        "raw_bytes": raw_sum,
+        "allocated_bytes": allocated_sum,
+        "files": {entry["path"]: entry for entry in files if isinstance(entry, dict) and isinstance(entry.get("path"), str)},
+    }
+
+
+def _d14_attribution(value, label, failures):
+    if not isinstance(value, dict):
+        _d14_fail(failures, f"{label}: attribution must be an object")
+        return None
+    database_sha = _d14_sha(value, "database_sha256", label, failures)
+    page_size = _d14_int(value, "page_size", label, failures, positive=True)
+    page_count = _d14_int(value, "page_count", label, failures, positive=True)
+    free_pages = _d14_int(value, "free_pages", label, failures)
+    _d14_int(value, "main_raw_bytes", label, failures)
+    if page_size is not None and page_size == 0:
+        _d14_fail(failures, f"{label}: page_size must be positive")
+    if page_count is not None and free_pages is not None and free_pages > page_count:
+        _d14_fail(failures, f"{label}: free pages exceed page count")
+    components = value.get("components")
+    if not isinstance(components, dict):
+        _d14_fail(failures, f"{label}: missing component attribution")
+        return database_sha
+    for component in COMPONENTS:
+        entry = components.get(component)
+        if not isinstance(entry, dict):
+            _d14_fail(failures, f"{label}: missing component {component}")
+            continue
+        bytes_value = entry.get("bytes")
+        included = entry.get("included_in_total")
+        if bytes_value is not None and (not _is_int(bytes_value) or bytes_value < 0):
+            _d14_fail(failures, f"{label}: component {component} bytes invalid")
+        if not isinstance(included, bool) or included != _is_int(bytes_value):
+            _d14_fail(failures, f"{label}: component {component} inclusion disagrees with bytes")
+        sha = _d14_sha(entry, "database_sha256", f"{label} component {component}", failures)
+        if sha is not None and database_sha is not None and sha != database_sha:
+            _d14_fail(failures, f"{label}: component {component} database digest mismatch")
+    return database_sha
+
+
+def _d14_read_pages(value, label, failures):
+    if not isinstance(value, dict):
+        _d14_fail(failures, f"{label}: read evidence must be an object")
+        return
+    if value.get("candidate_sha") is None or not HEX40.fullmatch(str(value.get("candidate_sha", ""))):
+        _d14_fail(failures, f"{label}: read evidence candidate_sha invalid")
+    if value.get("api") != D14_CANDIDATE_READ_API:
+        _d14_fail(failures, f"{label}: read evidence must come from {D14_CANDIDATE_READ_API}")
+    pages = value.get("pages")
+    if not isinstance(pages, list) or len(pages) < 2:
+        _d14_fail(failures, f"{label}: expected sparse and continuous bounded reads")
+        return
+    seen = set()
+    for page in pages:
+        if not isinstance(page, dict):
+            _d14_fail(failures, f"{label}: read page is not an object")
+            continue
+        workload = page.get("workload")
+        if workload not in ("sparse", "continuous"):
+            _d14_fail(failures, f"{label}: unexpected read workload {workload!r}")
+            continue
+        seen.add(workload)
+        expected = D14_APPROVED_READ_LIMITS[workload]
+        budgets = page.get("budgets")
+        if not isinstance(budgets, dict):
+            _d14_fail(failures, f"{label}: {workload} read lacks budgets")
+        else:
+            for key, value_limit in expected.items():
+                if budgets.get(key) != value_limit:
+                    _d14_fail(failures, f"{label}: {workload} read budget {key} differs from pinned approval")
+        if page.get("limit") != D14_BOUNDED_READ_LIMIT or page.get("latest_revision_only") is not True:
+            _d14_fail(failures, f"{label}: {workload} bounded read does not use the approved page shape")
+        if page.get("coverage") != "complete":
+            _d14_fail(failures, f"{label}: {workload} bounded read did not complete")
+        work = page.get("work")
+        if not isinstance(work, dict) or not work:
+            _d14_fail(failures, f"{label}: {workload} read lacks measured work")
+        expected_non_empty = page.get("expected_non_empty")
+        result_count = page.get("result_count")
+        if not isinstance(expected_non_empty, bool):
+            _d14_fail(failures, f"{label}: {workload} bounded read missing fixture row expectation")
+        elif expected_non_empty and (not _is_int(result_count) or result_count <= 0):
+            _d14_fail(failures, f"{label}: {workload} bounded read returned no observations")
+        elif expected_non_empty is False and (not _is_int(result_count) or result_count != 0):
+            _d14_fail(failures, f"{label}: {workload} bounded read observed rows for a zero-row fixture owner")
+    if seen != {"sparse", "continuous"}:
+        _d14_fail(failures, f"{label}: missing sparse or continuous read page")
+    if value.get("max_authorized_owners") != 256:
+        _d14_fail(failures, f"{label}: owner cap differs from 256")
+
+
+def _d14_reclamation(value, candidate_sha, label, failures):
+    if not isinstance(value, dict):
+        _d14_fail(failures, f"{label}: missing supported reclamation evidence")
+        return
+    if value.get("candidate_sha") != candidate_sha:
+        _d14_fail(failures, f"{label}: reclamation candidate_sha mismatch")
+    if value.get("supported_lifecycle") is not True or value.get("offline_vacuum_into_substitute") is not False:
+        _d14_fail(failures, f"{label}: reclamation is not supported bounded lifecycle")
+    if not isinstance(value.get("staging_policy"), str) or not value["staging_policy"].strip():
+        _d14_fail(failures, f"{label}: reclamation missing owner-only staging policy")
+    before = value.get("before")
+    after = value.get("after")
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        _d14_fail(failures, f"{label}: reclamation missing before/after layouts")
+        return
+    before_layout = _d14_layout(before.get("layout"), f"{label} before layout", failures)
+    after_layout = _d14_layout(after.get("layout"), f"{label} after layout", failures)
+    before_sha = _d14_sha(before, "main_sha256", f"{label} before", failures)
+    after_sha = _d14_sha(after, "main_sha256", f"{label} after", failures)
+    before_attr = _d14_attribution(before.get("attribution"), f"{label} before attribution", failures)
+    after_attr = _d14_attribution(after.get("attribution"), f"{label} after attribution", failures)
+    if before_sha and before_attr and before_sha != before_attr:
+        _d14_fail(failures, f"{label}: reclamation before attribution digest mismatch")
+    if after_sha and after_attr and after_sha != after_attr:
+        _d14_fail(failures, f"{label}: reclamation after attribution digest mismatch")
+    before_allocated = _d14_int(before, "allocated_bytes", f"{label} before", failures)
+    after_allocated = _d14_int(after, "allocated_bytes", f"{label} after", failures)
+    if before_layout and before_allocated is not None and before_allocated != before_layout["allocated_bytes"]:
+        _d14_fail(failures, f"{label}: before allocated bytes differ from layout inventory")
+    if after_layout and after_allocated is not None and after_allocated != after_layout["allocated_bytes"]:
+        _d14_fail(failures, f"{label}: after allocated bytes differ from layout inventory")
+    if before_allocated is not None and after_allocated is not None:
+        if value.get("reclaimed_allocated_bytes") != max(0, before_allocated - after_allocated):
+            _d14_fail(failures, f"{label}: reclaimed allocated bytes mismatch")
+    if not _is_int(value.get("all_files_in_final_layout_counted")) or value.get("all_files_in_final_layout_counted") <= 0:
+        _d14_fail(failures, f"{label}: reclamation does not count every final file")
+    if value.get("sidecars_once") is not True or value.get("reader_interference_accounted") is not True:
+        _d14_fail(failures, f"{label}: reclamation does not account sidecars and readers once")
+    interference = value.get("active_reader_interference")
+    if (
+        not isinstance(interference, dict)
+        or interference.get("attempted") is not True
+        or interference.get("rejected") is not True
+        or interference.get("bytes_unchanged") is not True
+        or interference.get("status") != "error"
+        or not isinstance(interference.get("reason"), str)
+        or not interference["reason"].strip()
+    ):
+        _d14_fail(failures, f"{label}: active reader interference not honestly accounted")
+    report = value.get("report")
+    if not isinstance(report, dict):
+        _d14_fail(failures, f"{label}: reclamation report missing")
+        return
+    if (
+        report.get("schema") != "agenturm-storage-v2-compaction/1"
+        or report.get("status") != "ok"
+        or report.get("supported_local_mode") is not True
+        or report.get("active_exclusion_verified") is not True
+        or report.get("owner_only_permissions") is not True
+        or report.get("integrity_verified") is not True
+        or report.get("logical_equivalence_verified") is not True
+    ):
+        _d14_fail(failures, f"{label}: reclamation report lacks required verification")
+    free_space = report.get("free_space")
+    if not isinstance(free_space, dict) or free_space.get("sufficient") is not True:
+        _d14_fail(failures, f"{label}: reclamation lacks successful free-space preflight")
+    for key, layout in (("before", before_layout), ("after", after_layout)):
+        footprint = report.get(key)
+        if not isinstance(footprint, dict):
+            _d14_fail(failures, f"{label}: report {key} footprint missing")
+        elif layout is not None and footprint.get("total_bytes") != layout["raw_bytes"]:
+            _d14_fail(failures, f"{label}: report {key} footprint does not match final file inventory")
+    peak = value.get("peak_and_write_cost")
+    if not isinstance(peak, dict):
+        _d14_fail(failures, f"{label}: reclamation peak/write cost missing")
+    else:
+        peak_disk = _d14_int(peak, "conservative_peak_disk_bytes", label, failures)
+        _d14_int(peak, "conservative_write_bytes", label, failures)
+        if peak_disk is not None and before_allocated is not None and peak_disk < before_allocated:
+            _d14_fail(failures, f"{label}: peak disk undercounts pre-reclamation bytes")
+
+
+def _d14_verify_artifacts(evidence, artifact_root, failures, missing):
+    root = Path(artifact_root)
+    manifest_path = root / "checksums.json"
+    try:
+        manifest = _read_evidence(manifest_path)
+    except FileNotFoundError:
+        _add_once(missing, f"artifact checksum manifest: {manifest_path}")
+        return
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+        _d14_fail(failures, f"D14 artifact checksum manifest invalid: {error}")
+        return
+    if not isinstance(manifest, dict) or manifest.get("schema") != D14_CHECKSUM_SCHEMA:
+        _d14_fail(failures, "D14 artifact checksum manifest schema mismatch")
+        return
+    entries = manifest.get("files")
+    if not isinstance(entries, list) or not entries:
+        _d14_fail(failures, "D14 artifact checksum manifest has no files")
+        return
+    manifest_map = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or not _valid_relative(entry.get("path")):
+            _d14_fail(failures, "D14 artifact checksum manifest has invalid file path")
+            continue
+        rel = entry["path"]
+        if rel in manifest_map:
+            _d14_fail(failures, f"D14 artifact checksum manifest duplicates {rel}")
+            continue
+        if not _is_int(entry.get("bytes")) or not _is_int(entry.get("allocated_bytes")):
+            _d14_fail(failures, f"D14 artifact checksum manifest invalid size for {rel}")
+            continue
+        if not isinstance(entry.get("sha256"), str) or not HEX64.fullmatch(entry["sha256"]):
+            _d14_fail(failures, f"D14 artifact checksum manifest invalid sha for {rel}")
+            continue
+        resolved = _resolve(root, rel, f"artifact {rel}", directory=False, missing=missing, failures=failures)
+        if resolved is None:
+            continue
+        info = os.lstat(resolved)
+        if info.st_size != entry["bytes"]:
+            _d14_fail(failures, f"D14 artifact byte count mismatch for {rel}")
+        digest = compare.sha256_file(resolved) if hasattr(compare, "sha256_file") else None
+        if digest is None:
+            import hashlib
+            with open(resolved, "rb") as stream:
+                digest = hashlib.sha256(stream.read()).hexdigest()
+        if digest != entry["sha256"]:
+            _d14_fail(failures, f"D14 artifact checksum mismatch for {rel}")
+        manifest_map[rel] = entry
+    # Require every regular non-checksums file under the artifact root to be listed.
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        for dirname in dirnames:
+            candidate = Path(dirpath) / dirname
+            if os.path.islink(candidate):
+                _d14_fail(failures, f"D14 artifact root contains symlink {candidate.relative_to(root)}")
+        for filename in filenames:
+            candidate = Path(dirpath) / filename
+            rel = candidate.relative_to(root).as_posix()
+            if rel == "checksums.json":
+                continue
+            if os.path.islink(candidate) or not os.path.isfile(candidate):
+                _d14_fail(failures, f"D14 artifact root contains non-regular file {rel}")
+                continue
+            if rel not in manifest_map:
+                _d14_fail(failures, f"D14 artifact root contains unlisted file {rel}")
+    # Bind sealed baseline/archive and final reclamation files to evidence hashes.
+    workloads = evidence.get("workloads") if isinstance(evidence, dict) else None
+    if isinstance(workloads, list):
+        for workload in workloads:
+            if not isinstance(workload, dict):
+                continue
+            name = workload.get("workload")
+            if name not in D14_WORKLOAD_ORDER:
+                continue
+            layout = workload.get("layout", {})
+            for arm, layout_key in (("sealed-baseline", "baseline"), ("sealed-archive", "archive")):
+                arm_layout = layout.get(layout_key)
+                if not isinstance(arm_layout, dict) or not isinstance(arm_layout.get("files"), list):
+                    continue
+                for item in arm_layout["files"]:
+                    if not isinstance(item, dict) or not _valid_relative(item.get("path")):
+                        continue
+                    rel = f"work/work-{name}/{arm}/{item['path']}"
+                    entry = manifest_map.get(rel)
+                    if entry is None:
+                        _d14_fail(failures, f"D14 sealed layout file missing from artifact manifest: {rel}")
+                    elif entry.get("sha256") != item.get("sha256") or entry.get("bytes") != item.get("bytes"):
+                        _d14_fail(failures, f"D14 sealed layout binding mismatch for {rel}")
+            reclamation = workload.get("reclamation")
+            if isinstance(reclamation, dict) and isinstance(reclamation.get("after"), dict):
+                after_layout = reclamation["after"].get("layout")
+                if isinstance(after_layout, dict) and isinstance(after_layout.get("files"), list):
+                    for item in after_layout["files"]:
+                        if not isinstance(item, dict) or not _valid_relative(item.get("path")):
+                            continue
+                        rel = f"work/work-{name}/reclaim/{item['path']}"
+                        entry = manifest_map.get(rel)
+                        if entry is None:
+                            _d14_fail(failures, f"D14 reclaimed layout file missing from artifact manifest: {rel}")
+                        elif entry.get("sha256") != item.get("sha256") or entry.get("bytes") != item.get("bytes"):
+                            _d14_fail(failures, f"D14 reclaimed layout binding mismatch for {rel}")
+    # Attestation and evidence must themselves be present in the manifest.
+    for rel in ("d14-evidence.json", "d14-attestation.json"):
+        if rel not in manifest_map:
+            _d14_fail(failures, f"D14 artifact manifest omits {rel}")
+
+
+def evaluate_d14_evidence(evidence, artifact_root=None):
+    failures = []
+    missing = []
+    if not isinstance(evidence, dict):
+        _d14_fail(failures, "D14 evidence bundle must be a JSON object")
+        return {"status": "FAIL", "failures": failures, "missing": missing, "workloads": {}}
+    if evidence.get("schema") != D14_SCHEMA:
+        _d14_fail(failures, "D14 evidence schema mismatch")
+    if evidence.get("seed") != D14_SEED:
+        _d14_fail(failures, "D14 seed differs from pinned 35035")
+    candidate_sha = evidence.get("candidate_sha")
+    if not isinstance(candidate_sha, str) or not HEX40.fullmatch(candidate_sha):
+        _d14_fail(failures, "D14 candidate_sha is not a 40-hex commit")
+    binding = evidence.get("binding")
+    if (
+        not isinstance(binding, dict)
+        or binding.get("candidate_sha") != candidate_sha
+        or binding.get("seed") != D14_SEED
+        or binding.get("format_under_test") != D14_CANDIDATE_FORMAT_UNDER_TEST
+        or binding.get("candidate_archive_arm") != D14_CANDIDATE_READ_API
+        or binding.get("candidate_compaction_api") != D14_CANDIDATE_COMPACTION_API
+        or binding.get("comparison_arm_preserved") is not True
+        or binding.get("size_gate_basis") != "physically_reclaimed_after_layout"
+    ):
+        _d14_fail(
+            failures,
+            "D14 binding does not identify the composed research candidate with preserved V5 comparison arm",
+        )
+    expected_ratio = {
+        "numerator": D14_RATIO_NUMERATOR,
+        "denominator": D14_RATIO_DENOMINATOR,
+        "average_used": False,
+        "pruning_used": False,
+        "free_pages_are_savings": False,
+    }
+    if evidence.get("ratio_policy") != expected_ratio:
+        _d14_fail(failures, "D14 ratio policy changed or uses averages/pruning/free pages")
+    if evidence.get("approved_read_limits") != D14_APPROVED_READ_LIMITS:
+        _d14_fail(failures, "D14 approved read limits differ from pinned owner approval")
+    workloads = evidence.get("workloads")
+    if not isinstance(workloads, list):
+        _d14_fail(failures, "D14 workloads list is missing")
+        workloads = []
+    names = [item.get("workload") for item in workloads if isinstance(item, dict)]
+    if tuple(names) != D14_WORKLOAD_ORDER:
+        _d14_fail(failures, "D14 evidence must contain all seven unpruned A01 workloads in pinned order")
+    workload_statuses = {}
+    for workload in workloads:
+        if not isinstance(workload, dict):
+            _d14_fail(failures, "D14 workload entry is not an object")
+            continue
+        name = workload.get("workload")
+        label = f"D14 workload {name}"
+        if workload.get("seed") != D14_SEED or workload.get("candidate_sha") != candidate_sha:
+            _d14_fail(failures, f"{label}: mixed candidate_sha or seed binding")
+        _d14_sha(workload, "fixture_digest", label, failures)
+        if not isinstance(workload.get("admission"), dict):
+            _d14_fail(failures, f"{label}: admission evidence missing")
+        compaction = workload.get("compaction")
+        if (
+            not isinstance(compaction, dict)
+            or compaction.get("api") != D14_CANDIDATE_COMPACTION_API
+            or not _is_int(compaction.get("archived_records"))
+            or compaction.get("archived_records") <= 0
+            or compaction.get("max_records_per_block") != 128
+            or compaction.get("max_block_uncompressed_bytes") != 262144
+        ):
+            _d14_fail(failures, f"{label}: research candidate D10 block compaction evidence incomplete")
+        grants = workload.get("grants")
+        if (
+            not isinstance(grants, dict)
+            or not _is_int(grants.get("grant_count"))
+            or grants.get("grant_count") <= 0
+            or grants.get("revocation_denied_grant_changed") is not True
+            or grants.get("revocation_denied_exact_replay") is not True
+        ):
+            _d14_fail(failures, f"{label}: typed grant and revocation evidence missing")
+        replay = workload.get("replay")
+        if (
+            not isinstance(replay, dict)
+            or replay.get("probe_replayed") is not True
+            or replay.get("exact_lookup_archived") is not True
+            or replay.get("fixture_last_batch") != "replayed"
+            or not isinstance(replay.get("inventory"), dict)
+            or not replay["inventory"]
+        ):
+            _d14_fail(failures, f"{label}: D06 exact replay evidence missing or skipped")
+        integrity = workload.get("integrity")
+        if (
+            not isinstance(integrity, dict)
+            or integrity.get("check_integrity") is not True
+            or integrity.get("corrupt_block_rejected") is not True
+        ):
+            _d14_fail(failures, f"{label}: D07 integrity/corruption evidence missing")
+        reads = workload.get("reads")
+        _d14_read_pages(reads, f"{label} reads", failures)
+        if isinstance(reads, dict) and reads.get("candidate_sha") != candidate_sha:
+            _d14_fail(failures, f"{label}: mixed candidate_sha in D05 read evidence")
+        layout = workload.get("layout")
+        if not isinstance(layout, dict):
+            _d14_fail(failures, f"{label}: baseline/archive layout missing")
+            baseline_layout = archive_layout = None
+            baseline_attr = archive_attr = None
+        else:
+            baseline_layout = _d14_layout(layout.get("baseline"), f"{label} baseline layout", failures)
+            archive_layout = _d14_layout(layout.get("archive"), f"{label} archive layout", failures)
+            baseline_attr = _d14_attribution(layout.get("baseline_attribution"), f"{label} baseline attribution", failures)
+            archive_attr = _d14_attribution(layout.get("archive_attribution"), f"{label} archive attribution", failures)
+            if baseline_layout and baseline_attr:
+                main = baseline_layout["files"].get("history.sqlite")
+                if main is None or main.get("sha256") != baseline_attr:
+                    _d14_fail(failures, f"{label}: baseline layout main digest disagrees with attribution")
+            if archive_layout and archive_attr:
+                main = archive_layout["files"].get("history.sqlite")
+                if main is None or main.get("sha256") != archive_attr:
+                    _d14_fail(failures, f"{label}: archive layout main digest disagrees with attribution")
+            if (
+                archive_layout
+                and layout.get("sealed_archive_allocated_bytes") != archive_layout["allocated_bytes"]
+            ):
+                _d14_fail(failures, f"{label}: sealed archive layout bytes disagree with size gate")
+        separation = workload.get("work_summary_separation")
+        if (
+            not isinstance(separation, dict)
+            or separation.get("candidate_schema_omits_work_summary_tables") is not True
+            or separation.get("v5_comparison_arm_preserved") is not True
+            or separation.get("included_in_historical_size_gate") is not False
+            or separation.get("bytes_in_historical_size_gate") != 0
+        ):
+            _d14_fail(failures, f"{label}: work-summary separation evidence incomplete")
+        gate = workload.get("size_gate")
+        baseline_allocated = archive_allocated = None
+        computed_passes = False
+        if not isinstance(gate, dict):
+            _d14_fail(failures, f"{label}: size gate missing")
+        else:
+            baseline_allocated = _d14_int(gate, "baseline_allocated_bytes", f"{label} size gate", failures, positive=True)
+            archive_allocated = _d14_int(gate, "archive_allocated_bytes", f"{label} size gate", failures, positive=True)
+            sealed_before = _d14_int(
+                gate, "sealed_before_archive_allocated_bytes", f"{label} size gate", failures, positive=True
+            )
+            if gate.get("rule") != "archive_allocated_bytes * 100 <= baseline_allocated_bytes * 30":
+                _d14_fail(failures, f"{label}: size gate threshold/rule changed")
+            if gate.get("basis") != "physically_reclaimed_after":
+                _d14_fail(failures, f"{label}: size gate does not gate on physically reclaimed layout")
+            if baseline_layout and baseline_allocated is not None and baseline_allocated != baseline_layout["allocated_bytes"]:
+                _d14_fail(failures, f"{label}: baseline allocated bytes differ from layout")
+            if archive_layout and sealed_before is not None and sealed_before != archive_layout["allocated_bytes"]:
+                _d14_fail(failures, f"{label}: size gate sealed bytes disagree with layout")
+            reclamation = workload.get("reclamation")
+            if (
+                isinstance(reclamation, dict)
+                and isinstance(reclamation.get("after"), dict)
+                and archive_allocated is not None
+                and reclamation["after"].get("allocated_bytes") != archive_allocated
+            ):
+                _d14_fail(
+                    failures,
+                    f"{label}: size gate archive allocated bytes disagree with reclaimed layout",
+                )
+            if baseline_allocated is not None and archive_allocated is not None:
+                computed_passes = archive_allocated * D14_RATIO_DENOMINATOR <= baseline_allocated * D14_RATIO_NUMERATOR
+                expected_status = "PASS" if computed_passes else "FAIL"
+                if gate.get("status") != expected_status:
+                    _d14_fail(failures, f"{label}: size gate status disagrees with 30% ratio rule")
+        blocker = workload.get("payload_blocker")
+        if blocker is not None and (not isinstance(blocker, str) or not blocker.strip()):
+            _d14_fail(failures, f"{label}: payload blocker must be a non-empty string")
+        elif isinstance(blocker, str) and computed_passes:
+            _d14_fail(failures, f"{label}: payload blocker present despite passing computed size gate")
+        status = workload.get("status")
+        if status not in ("PASS", "FAIL"):
+            _d14_fail(failures, f"{label}: status must be PASS or FAIL")
+        if status == "PASS" and (not computed_passes or blocker is not None):
+            _d14_fail(failures, f"{label}: status PASS contradicts computed size/blocker facts")
+        if status == "FAIL" and computed_passes and blocker is None:
+            _d14_fail(failures, f"{label}: status FAIL without failed ratio or blocker")
+        if name == "payload-heavy":
+            table = workload.get("payload_table")
+            if not isinstance(table, dict) or not _is_int(table.get("rows")) or table.get("rows", 0) <= 0 or not _is_int(table.get("raw_bytes")) or table.get("raw_bytes", 0) <= 0:
+                _d14_fail(failures, f"{label}: omits retained attached payload rows/bytes")
+            if not isinstance(blocker, str) or not blocker.strip():
+                _d14_fail(failures, f"{label}: omits unsupported hot payload blocker")
+            if status != "FAIL" or computed_passes:
+                _d14_fail(failures, f"{label}: must report unsuccessful unsupported payload failure")
+        _d14_reclamation(workload.get("reclamation"), candidate_sha, f"{label} reclamation", failures)
+        workload_statuses[name] = status
+    computed_overall = "PASS" if len(workload_statuses) == 7 and all(value == "PASS" for value in workload_statuses.values()) else "FAIL"
+    if evidence.get("overall_size_gate_status") != computed_overall:
+        _d14_fail(failures, "D14 overall size gate status disagrees with per-workload results")
+    blockers = evidence.get("blockers")
+    if not isinstance(blockers, list) or (computed_overall == "FAIL" and not blockers):
+        _d14_fail(failures, "D14 failed qualification must preserve non-empty blockers")
+    bounds = evidence.get("bounds_support")
+    expected_bounds = {
+        "measured_pager_ceiling_is_hard_bound": False,
+        "strict_pager_runtime_bound_status": "BLOCKED",
+        "decode_memory_bound_status": "BLOCKED",
+        "safety_proof_status": "BLOCKED",
+        "supported_bounds_complete": False,
+    }
+    if bounds != expected_bounds:
+        _d14_fail(failures, "D14 bounds support overclaims blocked proofs or measured ceilings")
+    decision = evidence.get("format_decision")
+    if not isinstance(decision, dict):
+        _d14_fail(failures, "D14 format decision missing")
+    else:
+        if decision.get("decision") != "DO_NOT_PROMOTE":
+            _d14_fail(failures, "D14 format decision overclaims promotion eligibility")
+        if (
+            decision.get("safety_proof_status") != "BLOCKED"
+            or decision.get("strict_pager_runtime_bound") != "BLOCKED"
+            or decision.get("decode_memory_bound") != "BLOCKED"
+            or decision.get("size_gate_status") != computed_overall
+        ):
+            _d14_fail(failures, "D14 format decision disagrees with blocked proof or size status")
+    if artifact_root is not None:
+        _d14_verify_artifacts(evidence, artifact_root, failures, missing)
+    size_failures = []
+    if computed_overall != "PASS":
+        size_failures.append("D14 size gate failed: per-workload ratio failures or unsupported payload blockers remain")
+    structure_failures = list(failures)
+    combined_failures = structure_failures + [item for item in size_failures if item not in structure_failures]
+    if combined_failures:
+        status_value = "FAIL"
+    elif missing:
+        status_value = "BLOCKED"
+    else:
+        status_value = "PASS"
+    return {
+        "status": status_value,
+        "failures": combined_failures,
+        "missing": missing,
+        "workloads": workload_statuses,
+        "checks": {
+            "v2_d14_structure": {"status": "FAIL" if structure_failures else ("BLOCKED" if missing else "PASS"), "failures": structure_failures, "missing": list(missing)},
+            "v2_d14_size": {"status": "FAIL" if computed_overall != "PASS" else ("BLOCKED" if missing else "PASS"), "failures": size_failures, "missing": []},
+            "v2_d14_bounds": {"status": "BLOCKED", "failures": [], "missing": ["strict pager runtime hard bound: BLOCKED", "decode memory bound: BLOCKED", "safety proof: BLOCKED"]},
+        },
+    }
+
+
+def render_d14_summary(report):
+    lines = ["D14 composed portfolio gate", "", "Workload              Status", "--------------------  -------"]
+    for name in D14_WORKLOAD_ORDER:
+        lines.append(f"{name:<20}  {report.get('workloads', {}).get(name, 'MISSING')}")
+    lines.extend(["", f"OVERALL: {report['status']}"])
+    for item in report.get("missing", []):
+        lines.append(f"BLOCKED: {item}")
+    for item in report.get("failures", []):
+        lines.append(f"FAIL: {item}")
+    lines.append("v2_d14_bounds BLOCKED: measured pager ceilings are not hard bounds; decode-memory and D08 safety proofs remain blocked")
+    return "\n".join(lines)
+
+
 def _format_bytes(value):
     return "—" if value is None else str(value)
 
@@ -799,13 +1481,30 @@ def _read_evidence(path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--evidence", required=True, help="D08 evidence JSON bundle")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--evidence", help="D08 evidence JSON bundle")
+    group.add_argument("--d14-evidence", help="D14 composed evidence JSON bundle")
     parser.add_argument(
         "--artifact-root",
         required=True,
-        help="root containing disposable V1 baseline and V2 archive fixture layouts",
+        help="root containing disposable baseline/archive fixture layouts and artifact checksums",
     )
     args = parser.parse_args(argv)
+    if args.d14_evidence:
+        try:
+            evidence = _read_evidence(args.d14_evidence)
+            report = evaluate_d14_evidence(evidence, artifact_root=args.artifact_root)
+        except FileNotFoundError:
+            report = evaluate_d14_evidence(None, artifact_root=None)
+            report["status"] = "BLOCKED"
+            report["missing"] = [f"evidence file: {args.d14_evidence}"]
+            report["failures"] = []
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+            report = evaluate_d14_evidence(None, artifact_root=None)
+            report["failures"] = [f"invalid D14 evidence: {error}"]
+            report["status"] = "FAIL"
+        print(render_d14_summary(report))
+        return {"PASS": 0, "FAIL": 1, "BLOCKED": 2}[report["status"]]
     try:
         evidence = _read_evidence(args.evidence)
         report = evaluate_evidence(evidence, artifact_root=args.artifact_root)
