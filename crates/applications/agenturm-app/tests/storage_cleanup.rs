@@ -44,6 +44,7 @@ fn v2_b04_boundary() {
             .unwrap();
     }
     set_profile(&db, StorageProfile::balanced().to_json().unwrap());
+    install_empty_pin_schema(&db);
 
     let caller_before = directory_snapshot(&scratch.root);
     let report = inspect_cleanup_preview_at(&db, eval);
@@ -128,6 +129,7 @@ fn v2_b04_boundary() {
             )
             .unwrap();
     }
+    install_empty_pin_schema(&legacy_db);
     let legacy = inspect_cleanup_preview_at(&legacy_db, eval);
     assert_eq!(legacy.status, CleanupPreviewStatus::Ok);
     assert_eq!(legacy.policy.profile_state, ProfileState::LegacyUnmanaged);
@@ -136,6 +138,50 @@ fn v2_b04_boundary() {
     assert_eq!(legacy.categories["operations"].eligible_records, 0);
     assert_eq!(legacy.categories["operations"].retained_records, 1);
     assert_eq!(legacy.logical_estimate.eligible_records, 0);
+}
+
+#[test]
+fn v2_f01_missing_workspace_sidecar_is_unknown_in_preview() {
+    let scratch = Scratch::new("missing-workspace-sidecar");
+    let db = scratch.root.join("history.sqlite");
+    let eval = 10 * DAY_NS;
+    {
+        let mut store = Store::open(&db).unwrap();
+        store
+            .commit(
+                "harness.fixture",
+                None,
+                "cursor-missing-workspace",
+                &[observation("old-without-workspace", "ops", 1)],
+            )
+            .unwrap();
+    }
+    set_profile(&db, StorageProfile::balanced().to_json().unwrap());
+    let workspace_sidecar = sidecar(&db, ".workspace.sqlite");
+    assert!(!workspace_sidecar.exists());
+    let caller_before = directory_snapshot(&scratch.root);
+
+    let report = inspect_cleanup_preview_at(&db, eval);
+    assert_eq!(report.status, CleanupPreviewStatus::Ok);
+    assert_eq!(
+        report.protection.pinned_evidence.state,
+        ProtectionState::Unknown
+    );
+    assert!(!report.protection.pinned_evidence.verified);
+    assert!(!report.protection.pinned_evidence.eligible);
+    assert!(!report.protection.complete);
+    assert!(!report.protection.record_protection_verified);
+    assert_eq!(report.categories["operations"].eligible_records, 0);
+    assert_eq!(
+        report.categories["operations"].unknown_protection_records,
+        1
+    );
+    assert!(
+        !workspace_sidecar.exists(),
+        "preview must not create protection state"
+    );
+    assert_eq!(directory_snapshot(&scratch.root), caller_before);
+    assert_temp_clean(&scratch);
 }
 
 #[test]
@@ -238,6 +284,7 @@ fn v2_b04_neutral() {
         set_admitted_at(&db, "neutral-turn", cutoff + 100);
     }
     set_profile(&db, StorageProfile::balanced().to_json().unwrap());
+    install_empty_pin_schema(&db);
 
     let report = inspect_cleanup_preview_at(&db, eval);
     assert_eq!(report.status, CleanupPreviewStatus::Ok);
@@ -586,6 +633,7 @@ fn v2_b04_estimate() {
             .unwrap();
     }
     set_profile(&db, StorageProfile::balanced().to_json().unwrap());
+    install_empty_pin_schema(&db);
 
     let report = inspect_cleanup_preview_at(&db, eval);
     assert_eq!(report.status, CleanupPreviewStatus::Ok);
@@ -661,6 +709,7 @@ fn v2_b04_estimate() {
             .unwrap();
     }
     set_profile(&small_db, StorageProfile::balanced().to_json().unwrap());
+    install_empty_pin_schema(&small_db);
     let small = inspect_cleanup_preview_at(&small_db, eval);
     assert_eq!(small.status, CleanupPreviewStatus::Ok);
     assert!(small.coverage.scan_complete);
@@ -925,6 +974,12 @@ fn set_admitted_at(db: &Path, event_id: &str, admitted_at: u64) {
 }
 
 fn install_empty_pin_schema(db: &Path) {
+    let workspace = WorkspaceLedger::open(db).unwrap();
+    let task = workspace
+        .create_task(None, "Synthetic fixture initialization", "fixture only")
+        .unwrap();
+    assert!(workspace.delete_task(task.id).unwrap());
+    drop(workspace);
     let store = Store::open(db).unwrap();
     let identity = store.history_identity().unwrap();
     drop(store);

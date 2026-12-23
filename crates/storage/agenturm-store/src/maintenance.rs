@@ -825,6 +825,14 @@ mod tests {
     }
 
     fn install_empty_protection_schema(db: &std::path::Path, store: &Store) {
+        // Initialize the recognized workspace-ledger envelope and saved-task
+        // tables before adding a valid empty E07 protection schema.
+        let workspace = crate::WorkspaceLedger::open(db).unwrap();
+        let task = workspace
+            .create_task(None, "Synthetic fixture initialization", "fixture only")
+            .unwrap();
+        assert!(workspace.delete_task(task.id).unwrap());
+        drop(workspace);
         let identity = store.history_identity().unwrap();
         let sidecar = std::path::PathBuf::from(format!("{}.workspace.sqlite", db.display()));
         let connection = Connection::open(sidecar).unwrap();
@@ -1077,6 +1085,7 @@ mod tests {
         let db = scratch.db();
         let mut store = Store::open_collector(&db).unwrap();
         seed_eligible_rows(&mut store, 1201);
+        install_empty_protection_schema(&db, &store);
         let reader = Store::open_read_only(&db).unwrap();
         let initial_version = reader.data_version().unwrap();
 
@@ -1175,6 +1184,7 @@ mod tests {
         let mut control = Store::open_collector(control_scratch.db()).unwrap();
         seed_eligible_rows(&mut control, 1201);
         enable_age_policy(&mut control);
+        install_empty_protection_schema(control_scratch.db().as_path(), &control);
         let mut control_steps = 0;
         loop {
             let step = control.advance_retention_maintenance(POLICY_NOW).unwrap();
@@ -1192,6 +1202,7 @@ mod tests {
         let mut store = Store::open_collector(&db).unwrap();
         seed_eligible_rows(&mut store, 1201);
         enable_age_policy(&mut store);
+        install_empty_protection_schema(&db, &store);
         let first = store.advance_retention_maintenance(POLICY_NOW).unwrap();
         assert!(first.processed_batch && !first.completed);
         assert_eq!(first.removed_observations, 500);
@@ -1247,6 +1258,7 @@ mod tests {
         let mut writer = Store::open_collector(&db).unwrap();
         let seed_cursor = seed_eligible_rows(&mut writer, 1001);
         enable_age_policy(&mut writer);
+        install_empty_protection_schema(&db, &writer);
         let first = writer.advance_retention_maintenance(POLICY_NOW).unwrap();
         assert!(first.processed_batch && !first.completed);
         assert_eq!(first.removed_observations, 500);
@@ -1322,6 +1334,7 @@ mod tests {
         let mut writer = Store::open_collector(&db).unwrap();
         let seed_cursor = seed_eligible_rows(&mut writer, 701);
         enable_age_policy(&mut writer);
+        install_empty_protection_schema(&db, &writer);
         let mut racer = Store::open_collector(&db).unwrap();
 
         let first = writer.advance_retention_maintenance(POLICY_NOW).unwrap();
@@ -1430,6 +1443,7 @@ mod tests {
         let mut writer = Store::open_collector(&db).unwrap();
         seed_eligible_rows(&mut writer, 1201);
         enable_age_policy(&mut writer);
+        install_empty_protection_schema(&db, &writer);
         let old_snapshot = writer.observation_page(1).unwrap().snapshot_id;
 
         let first = writer.advance_retention_maintenance(POLICY_NOW).unwrap();
@@ -1546,6 +1560,7 @@ mod tests {
                 .all(|metadata| metadata.0.is_some() && metadata.2.is_some())
         );
         enable_age_policy(&mut writer);
+        install_empty_protection_schema(&db, &writer);
 
         let first = writer.advance_retention_maintenance(POLICY_NOW).unwrap();
         assert!(first.processed_batch && !first.completed);
@@ -1606,6 +1621,7 @@ mod tests {
         let mut control = Store::open_collector(control_scratch.db()).unwrap();
         let control_ids = seed_native_attention_fixture(&mut control);
         enable_age_policy(&mut control);
+        install_empty_protection_schema(control_scratch.db().as_path(), &control);
         let mut steps = 0usize;
         let mut removed = 0usize;
         loop {
@@ -1673,6 +1689,37 @@ mod tests {
             assert_eq!(retired_count(&store), 0);
             assert!(store.retention_maintenance_status().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn v2_f01_writer_missing_workspace_sidecar_does_not_advance_or_delete() {
+        let scratch = Scratch::new("f01-missing-workspace-sidecar");
+        let db = scratch.db();
+        let mut store = Store::open_collector(&db).unwrap();
+        seed_observations(&mut store, 2, eligible_observation);
+        enable_age_policy(&mut store);
+        let sidecar = std::path::PathBuf::from(format!("{}.workspace.sqlite", db.display()));
+        assert!(!sidecar.exists());
+
+        let before = observation_count(&store);
+        let error = store
+            .advance_retention_maintenance(POLICY_NOW)
+            .expect_err("missing workspace sidecar must fail closed");
+        assert!(matches!(
+            error,
+            StoreError::Invalid("saved-task or pinned-evidence protection could not be verified")
+        ));
+        assert_eq!(observation_count(&store), before);
+        assert_eq!(retired_count(&store), 0);
+        assert!(store.retention_maintenance_status().unwrap().is_none());
+        assert_eq!(
+            store.automatic_retention_status().unwrap().cutoff_unix_ns,
+            0
+        );
+        assert!(
+            !sidecar.exists(),
+            "writer must not create missing protection state"
+        );
     }
 
     #[test]

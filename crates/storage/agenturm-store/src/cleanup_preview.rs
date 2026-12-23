@@ -12,6 +12,10 @@
 //! cannot be verified, scanned candidate records are marked unknown and
 //! ineligible instead of being assumed unprotected.
 
+#[cfg(test)]
+#[path = "cleanup_preview_missing_sidecar_tests.rs"]
+mod missing_sidecar_tests;
+
 use crate::evidence_protection::PinnedEvidence;
 use crate::request_index_page::RequestQuery;
 use crate::retention_plan::{
@@ -1100,14 +1104,6 @@ fn load_saved_task_protection(
     binding: [u8; 32],
     expected_history_identity: Option<&str>,
 ) -> SavedTaskLoad {
-    let clear_pinned = ProtectionDimensionStatus {
-        state: ProtectionState::VerifiedClear,
-        verified: true,
-        eligible: true,
-        matched_records: 0,
-        observed_objects: Some(0),
-        reason: None,
-    };
     let mut snapshot_path = None;
     for attempt in 0..SNAPSHOT_ATTEMPTS {
         let inspected = inspect_source(source_sidecar);
@@ -1123,7 +1119,7 @@ fn load_saved_task_protection(
                         reason: None,
                     },
                     anchors: Vec::new(),
-                    pinned_dimension: clear_pinned,
+                    pinned_dimension: unknown_dimension(PINNED_EVIDENCE_REASON),
                     pins: Vec::new(),
                 };
             }
