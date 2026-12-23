@@ -532,14 +532,20 @@ migration, format allocation, or public API change.**
   integrity-only `enabled=false` verification path.
 - New and updated safety proofs in `archive_lab/v2_d08r_safety.rs`:
   `v2_d08r_d07_access_candidate_grant_revocation_backup_restore` (A revoked
-  after archival; stale handles and restored A denied; B still compacts, reads,
-  replays, accepts post-restore hot rows; re-persisting revoked scope denied),
-  `v2_d08r_d07_revoked_grant_conflict_and_cross_source_isolation` (unrelated
-  source B compacts after A revocation; same-key different-content archival on
-  A is rejected as a conflict without leaking event content),
+  after archival; stale handles and restored A denied; a fresh same-source,
+  same-session active grant on the restored copy sees no revoked A directory
+  row or block; B still compacts, reads, replays, accepts post-restore hot
+  rows; re-persisting revoked scope denied), `v2_d08r_d07_revoked_grant_conflict_and_cross_source_isolation`
+  (unrelated source B compacts after A revocation; same-key different-content
+  archival on A is rejected as a conflict without leaking event content;
+  persisted A and B access domains are asserted distinct),
   `v2_d08r_d07_concurrent_revocation_compaction_recovery` (SIGKILL at
   `compact-after-journal` and `compact-after-blocks` followed by revocation
   during the pause; recovery completes and B compacts/reads/replays),
+  `v2_d08r_d07_concurrent_revocation_before_write_transaction` (test-only
+  pause seam immediately before `transaction_with_behavior`; a second
+  connection revokes A while the writer is paused, the resumed writer fails
+  with `GrantChanged` and commits zero new blocks or journal rows),
   and `v2_d08r_d07_inline_key_index_corruption_fails_closed` (missing key-index
   row fails integrity and compaction as corrupt; absent table falls back to
   fail-closed grant validation).
@@ -548,10 +554,10 @@ Validation in `/tmp/opencode/wt-v2-revocation` on the final code head:
 
 | Command | Result | Captured summary |
 |---|---|---|
-| `cargo test --locked -p agenturm-store --lib v2_d08r_ -- --nocapture --test-threads=1` | PASS | 15 passed, 0 failed, 3 ignored (546 filtered). |
+| `cargo test --locked -p agenturm-store --lib v2_d08r_ -- --nocapture --test-threads=1` | PASS | 16 passed, 0 failed, 3 ignored (529 filtered). |
 | `cargo test --locked -p agenturm-store --lib v2_d14_ -- --nocapture --test-threads=1` | PASS | 23 passed, 0 failed, 2 ignored. |
 | `cargo test --locked -p agenturm-store --lib v2_d10_ -- --nocapture --test-threads=1` | PASS | 10 passed, 0 failed, 0 ignored. |
-| `cargo test --locked -p agenturm-store` | PASS | 877 passed, 0 failed, 14 ignored across 23 test binaries and 0 doc-tests (log `/tmp/opencode/revocation-full-store-test.log`). |
+| `cargo test --locked -p agenturm-store` | PASS | 878 passed, 0 failed, 14 ignored across 24 test binaries and 0 doc-tests (log `/tmp/opencode/revocation-full-store-test.log`). |
 | `cargo fmt --all -- --check` | PASS | Formatting clean. |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS | Strict workspace Clippy clean (log `/tmp/opencode/revocation-clippy.log`). |
 | `git diff --check` | PASS | No whitespace errors. |

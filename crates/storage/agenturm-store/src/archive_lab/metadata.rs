@@ -3357,6 +3357,9 @@ pub(crate) fn write_compact_blocks(
             ));
         }
     }
+    // Test-only pause seam after preflight auth, before the Immediate write
+    // transaction takes the lock and re-authenticates the grant.
+    crate::v2_d14_candidate::d08r_fault_point("compact-before-transaction");
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Revocation can race between the preflight authentication and the writer
     // transaction. Re-authenticate after taking the write lock so revocation

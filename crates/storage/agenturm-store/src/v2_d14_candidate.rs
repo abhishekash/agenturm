@@ -48,11 +48,13 @@ const COMPACT_ARCHIVED_AT_UNIX_NS: u64 = 1_700_000_001_000_000_000;
 const DIR_CURSOR_PAGE: i64 = 1;
 const HOT_QUERY_PAGE: i64 = 8;
 
-/// Test-only process-kill checkpoint used by D08R A04 proofs. The hook is
+/// Test-only process-kill or pause checkpoint used by D08R proofs. The hook is
 /// inert unless the test process sets AGENTURM_V2_D08R_FAULT_POINT and
 /// AGENTURM_V2_D08R_FAULT_MARKER; when active it writes the marker and pauses
-/// so the parent test can SIGKILL the process at the exact boundary.
-fn d08r_fault_point(point: &str) {
+/// so the parent test can SIGKILL the process, or resume it by creating
+/// `{AGENTURM_V2_D08R_FAULT_RELEASE}.{point}.release` when the release env var
+/// is set.
+pub(crate) fn d08r_fault_point(point: &str) {
     let Ok(expected) = std::env::var("AGENTURM_V2_D08R_FAULT_POINT") else {
         return;
     };
@@ -62,6 +64,13 @@ fn d08r_fault_point(point: &str) {
     let marker = std::env::var("AGENTURM_V2_D08R_FAULT_MARKER")
         .expect("AGENTURM_V2_D08R_FAULT_MARKER is required for a fault point");
     std::fs::write(format!("{marker}.{point}"), b"paused").expect("write D08R fault marker");
+    if let Ok(release_base) = std::env::var("AGENTURM_V2_D08R_FAULT_RELEASE") {
+        let release = format!("{release_base}.{point}.release");
+        while !std::path::Path::new(&release).exists() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        return;
+    }
     loop {
         std::thread::sleep(Duration::from_secs(60));
     }
