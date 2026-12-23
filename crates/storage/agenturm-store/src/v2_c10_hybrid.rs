@@ -354,11 +354,15 @@ fn evaluate_hybrid_profile(
     let hybrid_migrated_snapshot = output_root
         .join(profile.name)
         .join("hybrid-migrated-compact");
+    let hybrid_migrated_checkpointed_snapshot = output_root
+        .join(profile.name)
+        .join("hybrid-migrated-checkpointed-compact");
     create_private_dir(&output_root.join(profile.name));
     create_private_dir(&v1_snapshot);
     create_private_dir(&default_snapshot);
     create_private_dir(&hybrid_snapshot);
     create_private_dir(&hybrid_migrated_snapshot);
+    create_private_dir(&hybrid_migrated_checkpointed_snapshot);
     let default_roster_digest = default_read_equivalence["c08_session_roster"]["logical_sha256"]
         .as_str()
         .expect("default roster digest")
@@ -456,6 +460,160 @@ fn evaluate_hybrid_profile(
     };
     seal_sqlite_files(&migrated_path, &hybrid_migrated_snapshot);
     drop(hybrid_migrated);
+
+    // Keep the existing in-place conversion above as the uncheckpointed
+    // control. The checkpoint experiment starts from a second pristine copy
+    // of the same sealed default compact history for each profile.
+    let checkpointed_migrated_work = work.join("hybrid-migrated-checkpointed");
+    let checkpointed_migrated_path =
+        restore_sealed_files(&default_snapshot, &checkpointed_migrated_work);
+    let mut hybrid_migrated_checkpointed =
+        SyntheticCandidateFixture::open_existing_disk(&checkpointed_migrated_path)
+            .expect("checkpoint arm must reopen its default compact source through validation");
+    let checkpointed_pre_migration_inventory =
+        database_inventory(hybrid_migrated_checkpointed.diagnostic_connection());
+    let checkpointed_pre_migration_roster_digest = value_sha256(
+        &hybrid_migrated_checkpointed
+            .query_sessions(&SessionQuery::latest(256))
+            .expect("read checkpoint arm pre-migration default roster"),
+    );
+    let checkpointed_pre_migration_roster_matched =
+        checkpointed_pre_migration_roster_digest == default_roster_digest;
+    let mut checkpoint_experiment_blockers = Vec::new();
+    if !checkpointed_pre_migration_roster_matched {
+        checkpoint_experiment_blockers.push(
+            "checkpoint arm pre-migration default roster digest differs from the untouched default snapshot"
+                .to_owned(),
+        );
+    }
+    hybrid_migrated_checkpointed
+        .configure_hybrid_session_index_for_test()
+        .expect("install test-only hybrid session index on checkpoint arm copy");
+    let checkpointed_conversion_inventory =
+        database_inventory(hybrid_migrated_checkpointed.diagnostic_connection());
+
+    // This is the only open connection to the checkpoint-arm database, all
+    // query helpers/statements above have returned, and there is no active
+    // conversion transaction when SQLite truncates its WAL.
+    let wal_checkpoint =
+        wal_checkpoint_truncate(hybrid_migrated_checkpointed.diagnostic_connection());
+    if wal_checkpoint["strictly_validated"] != true {
+        checkpoint_experiment_blockers.push(format!(
+            "PRAGMA wal_checkpoint(TRUNCATE) did not return the required (0, 0, 0) tuple: {wal_checkpoint}"
+        ));
+    }
+    let checkpointed_inventory =
+        database_inventory(hybrid_migrated_checkpointed.diagnostic_connection());
+    let checkpointed_sqlite_checks =
+        check_hybrid_sqlite_integrity(hybrid_migrated_checkpointed.diagnostic_connection());
+    if checkpointed_sqlite_checks["passed"] != true {
+        checkpoint_experiment_blockers.push(format!(
+            "checkpointed hybrid SQLite integrity/object checks failed: {checkpointed_sqlite_checks}"
+        ));
+    }
+    seal_sqlite_files(
+        &checkpointed_migrated_path,
+        &hybrid_migrated_checkpointed_snapshot,
+    );
+    drop(hybrid_migrated_checkpointed);
+
+    // The test-only reopen seam keeps the production candidate-shape validator
+    // unchanged and unavailable for this deliberately non-production schema.
+    let hybrid_migrated_checkpointed =
+        SyntheticCandidateFixture::open_hybrid_c10_for_test(&checkpointed_migrated_path)
+            .expect("reopen checkpointed C10 hybrid copy through the narrow test-only seam");
+    let hybrid_migrated_checkpointed_inventory =
+        database_inventory(hybrid_migrated_checkpointed.diagnostic_connection());
+    audit_engine_inventory(
+        "hybrid migrated checkpointed compact",
+        &hybrid_migrated_checkpointed_inventory,
+        profile,
+        batches,
+        &mut checkpoint_experiment_blockers,
+    );
+    if v1_inventory["retention_state"] != hybrid_migrated_checkpointed_inventory["retention_state"]
+    {
+        checkpoint_experiment_blockers
+            .push("V1 and checkpointed hybrid compact retention states differ".to_owned());
+    }
+    let (
+        hybrid_migrated_checkpointed_index_accounting,
+        hybrid_migrated_checkpointed_read_equivalence,
+        hybrid_migrated_checkpointed_standard_usage_diagnostic,
+    ) = {
+        let _hybrid_query = crate::v2_history::use_hybrid_session_index_for_test();
+        let history_hybrid_checkpointed =
+            verify_observation_pages(&v1, &hybrid_migrated_checkpointed, profile.observations);
+        let session_history_hybrid_checkpointed = verify_session_observation_pages(
+            &v1,
+            &hybrid_migrated_checkpointed,
+            profile.observations,
+        );
+        let sessions_hybrid_checkpointed =
+            verify_sessions(&v1, &hybrid_migrated_checkpointed, profile.sessions);
+        let usage_hybrid_checkpointed =
+            verify_usage(&v1, &hybrid_migrated_checkpointed, &usage_query);
+        let standard_usage_diagnostic_hybrid_checkpointed = (profile.name == "standard"
+            && std::env::var_os("AGENTURM_C10_STANDARD_USAGE_DIAGNOSTIC").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+        .then(|| measure_standard_usage(&v1, &hybrid_migrated_checkpointed, &usage_query));
+        append_check_blockers(
+            "checkpointed hybrid C07 history",
+            &history_hybrid_checkpointed,
+            &mut checkpoint_experiment_blockers,
+        );
+        append_check_blockers(
+            "checkpointed hybrid C07 session-scoped history",
+            &session_history_hybrid_checkpointed,
+            &mut checkpoint_experiment_blockers,
+        );
+        append_check_blockers(
+            "checkpointed hybrid C08 roster",
+            &sessions_hybrid_checkpointed,
+            &mut checkpoint_experiment_blockers,
+        );
+        append_check_blockers(
+            "checkpointed hybrid C09 usage",
+            &usage_hybrid_checkpointed,
+            &mut checkpoint_experiment_blockers,
+        );
+        let index_accounting = session_index_accounting(
+            hybrid_migrated_checkpointed.diagnostic_connection(),
+            SessionIndexPath::HybridPromoted,
+        );
+        let read_equivalence = json!({
+            "all_surfaces_matched": history_hybrid_checkpointed["matched"] == true
+                && session_history_hybrid_checkpointed["matched"] == true
+                && sessions_hybrid_checkpointed["matched"] == true
+                && usage_hybrid_checkpointed["matched"] == true,
+            "all_surfaces_complete": history_hybrid_checkpointed["complete"] == true
+                && session_history_hybrid_checkpointed["complete"] == true
+                && sessions_hybrid_checkpointed["complete"] == true
+                && usage_hybrid_checkpointed["complete"] == true,
+            "c07_observation_history": history_hybrid_checkpointed,
+            "c07_session_scoped_observation_history": session_history_hybrid_checkpointed,
+            "c08_session_roster": sessions_hybrid_checkpointed,
+            "c09_usage_projection": usage_hybrid_checkpointed,
+        });
+        (
+            index_accounting,
+            read_equivalence,
+            standard_usage_diagnostic_hybrid_checkpointed,
+        )
+    };
+    let checkpointed_roster_digest =
+        hybrid_migrated_checkpointed_read_equivalence["c08_session_roster"]["logical_sha256"]
+            .as_str()
+            .expect("checkpointed C08 roster digest")
+            .to_owned();
+    let checkpointed_roster_matches_default = checkpointed_roster_digest == default_roster_digest;
+    if !checkpointed_roster_matches_default {
+        checkpoint_experiment_blockers.push(
+            "post-checkpoint typed C08 roster digest differs from the untouched default roster"
+                .to_owned(),
+        );
+    }
+    drop(hybrid_migrated_checkpointed);
     drop(v1);
 
     let v1_sealed_rows = verify_sealed_snapshot(&v1_snapshot.join("history.sqlite"));
@@ -463,11 +621,17 @@ fn evaluate_hybrid_profile(
     let hybrid_sealed_rows = verify_sealed_snapshot(&hybrid_snapshot.join("history.sqlite"));
     let hybrid_migrated_sealed_rows =
         verify_sealed_snapshot(&hybrid_migrated_snapshot.join("history.sqlite"));
+    let hybrid_migrated_checkpointed_sealed_rows =
+        verify_sealed_snapshot(&hybrid_migrated_checkpointed_snapshot.join("history.sqlite"));
     for (engine, rows) in [
         ("V1", &v1_sealed_rows),
         ("default compact", &default_sealed_rows),
         ("hybrid compact", &hybrid_sealed_rows),
         ("hybrid migrated compact", &hybrid_migrated_sealed_rows),
+        (
+            "hybrid migrated checkpointed compact",
+            &hybrid_migrated_checkpointed_sealed_rows,
+        ),
     ] {
         if rows["observations"].as_u64() != Some(profile.observations as u64) {
             blockers.push(format!(
@@ -501,13 +665,19 @@ fn evaluate_hybrid_profile(
     let default_storage = snapshot_file_inventory(&default_snapshot);
     let hybrid_storage = snapshot_file_inventory(&hybrid_snapshot);
     let hybrid_migrated_storage = snapshot_file_inventory(&hybrid_migrated_snapshot);
+    let hybrid_migrated_checkpointed_storage =
+        snapshot_file_inventory(&hybrid_migrated_checkpointed_snapshot);
     let v1_wal_frames = wal_frame_count(&v1_storage, page_size);
     let default_wal_frames = wal_frame_count(&default_storage, page_size);
     let hybrid_wal_frames = wal_frame_count(&hybrid_storage, page_size);
     let hybrid_migrated_wal_frames = wal_frame_count(&hybrid_migrated_storage, page_size);
+    let hybrid_migrated_checkpointed_wal_frames =
+        checkpointed_wal_frame_count(&hybrid_migrated_checkpointed_storage, page_size);
     let default_comparison = compare_storage(&v1_storage, &default_storage);
     let hybrid_comparison = compare_storage(&v1_storage, &hybrid_storage);
     let hybrid_migrated_comparison = compare_storage(&v1_storage, &hybrid_migrated_storage);
+    let hybrid_migrated_checkpointed_comparison =
+        compare_storage(&v1_storage, &hybrid_migrated_checkpointed_storage);
     let target_raw_ceiling_bytes = v1_storage["logical_bytes"]
         .as_u64()
         .and_then(maximum_bytes_for_strict_40_percent_reduction);
@@ -560,6 +730,32 @@ fn evaluate_hybrid_profile(
         });
     let hybrid_migrated_target_met =
         hybrid_migrated_raw_target_met && hybrid_migrated_allocated_target_met;
+    let hybrid_migrated_checkpointed_raw_target_met = v1_storage["logical_bytes"]
+        .as_u64()
+        .zip(hybrid_migrated_checkpointed_storage["logical_bytes"].as_u64())
+        .is_some_and(|(baseline, candidate)| {
+            storage_reduction_exceeds_40_percent(baseline, candidate)
+        });
+    let hybrid_migrated_checkpointed_allocated_target_met = v1_storage["allocated_bytes"]
+        .as_u64()
+        .zip(hybrid_migrated_checkpointed_storage["allocated_bytes"].as_u64())
+        .is_some_and(|(baseline, candidate)| {
+            storage_reduction_exceeds_40_percent(baseline, candidate)
+        });
+    let hybrid_migrated_checkpointed_target_met = hybrid_migrated_checkpointed_raw_target_met
+        && hybrid_migrated_checkpointed_allocated_target_met;
+    if !hybrid_migrated_checkpointed_raw_target_met {
+        checkpoint_experiment_blockers.push(format!(
+            "checkpointed conversion raw DB/WAL/SHM reduction did not strictly exceed 40%: {} basis points",
+            hybrid_migrated_checkpointed_comparison["logical_savings_basis_points"]
+        ));
+    }
+    if !hybrid_migrated_checkpointed_allocated_target_met {
+        checkpoint_experiment_blockers.push(format!(
+            "checkpointed conversion allocated DB/WAL/SHM reduction did not strictly exceed 40%: {} basis points",
+            hybrid_migrated_checkpointed_comparison["allocated_savings_basis_points"]
+        ));
+    }
     if !hybrid_raw_target_met {
         blockers.push(format!(
             "fresh hybrid raw DB/WAL/SHM reduction must strictly exceed 40%: {} basis points",
@@ -602,6 +798,10 @@ fn evaluate_hybrid_profile(
     let hybrid_complete = hybrid_read_equivalence["all_surfaces_complete"] == true;
     let hybrid_migrated_complete =
         hybrid_migrated_read_equivalence["all_surfaces_complete"] == true;
+    let hybrid_migrated_checkpointed_matched =
+        hybrid_migrated_checkpointed_read_equivalence["all_surfaces_matched"] == true;
+    let hybrid_migrated_checkpointed_complete =
+        hybrid_migrated_checkpointed_read_equivalence["all_surfaces_complete"] == true;
     let fixture_contract_matched = expected_projection
         .iter()
         .all(|projection| projection["matched"] == true)
@@ -609,7 +809,7 @@ fn evaluate_hybrid_profile(
     blockers.push("C10 production Store::open, migration, admission and reader dispatch integration is not implemented (F04/H01); this hybrid configuration is test-only".to_owned());
     blockers.push("H02 distinct baseline/candidate release builds, native arm64 workloads, collector opt-in switch and production rollback procedure are pending".to_owned());
     blockers.push("C10 four-repeat performance gate evidence is measured separately by benchmark_million_observation_roster and is not accepted by scripts/storage_v2_compact_gate.py for a diagnostic-only hybrid schema".to_owned());
-    blockers.push("the test-only hybrid schema, trigger and thread-local reader guard deliberately fail normal CompactStore shape validation and cannot reopen through the production lifecycle".to_owned());
+    blockers.push("the test-only hybrid schema, trigger and thread-local reader guard deliberately fail normal CompactStore shape validation; checkpoint parity uses a narrow cfg(test) format-marker/object preflight, not production shape validation".to_owned());
     blockers.push("C10 repeated production default-profile performance runs and orchestrator integration evidence remain pending".to_owned());
 
     let storage_and_parity_clear = hybrid_target_met && hybrid_matched && fixture_contract_matched;
@@ -639,6 +839,39 @@ fn evaluate_hybrid_profile(
     } else {
         vec!["tool lifecycle facts are absent from this workload"]
     };
+    let wal_checkpoint_experiment = json!({
+        "diagnostic_only_not_part_of_c10_owner_gate": true,
+        "uncheckpointed_conversion_control": "hybrid_migrated_compact",
+        "checkpointed_arm": "hybrid_migrated_checkpointed_compact",
+        "uses_second_disposable_copy_of_same_sealed_default_snapshot": true,
+        "checkpoint_connection_count_for_target": 1,
+        "prepared_conversion_statements_closed_before_checkpoint": true,
+        "checkpoint": wal_checkpoint,
+        "strict_tuple_requirement": { "busy": 0, "log": 0, "checkpointed": 0 },
+        "pre_migration_default_validated_open": true,
+        "pre_migration_inventory": checkpointed_pre_migration_inventory,
+        "pre_migration_roster_digest": checkpointed_pre_migration_roster_digest,
+        "pre_migration_roster_matches_untouched_default": checkpointed_pre_migration_roster_matched,
+        "post_conversion_pre_checkpoint_inventory": checkpointed_conversion_inventory,
+        "post_checkpoint_inventory": checkpointed_inventory,
+        "post_checkpoint_typed_reopen_through_cfg_test_seam": true,
+        "post_checkpoint_reopen_limitation": "the production CompactStore exact-shape validator still rejects the deliberate C10 test schema; this cfg(test) seam checks format markers and expected C10 object names only",
+        "post_checkpoint_roster_digest": checkpointed_roster_digest,
+        "post_checkpoint_roster_matches_untouched_default": checkpointed_roster_matches_default,
+        "sqlite_integrity_and_object_checks": checkpointed_sqlite_checks,
+        "c07_c08_c09_read_equivalence": hybrid_migrated_checkpointed_read_equivalence,
+        "storage": {
+            "same_v1_reference": true,
+            "raw_target_met": hybrid_migrated_checkpointed_raw_target_met,
+            "allocated_target_met": hybrid_migrated_checkpointed_allocated_target_met,
+            "target_met": hybrid_migrated_checkpointed_target_met,
+            "comparison": hybrid_migrated_checkpointed_comparison,
+            "raw_and_allocated_inventory": hybrid_migrated_checkpointed_storage,
+            "wal_frames": hybrid_migrated_checkpointed_wal_frames,
+        },
+        "passed": checkpoint_experiment_blockers.is_empty(),
+        "blockers": checkpoint_experiment_blockers,
+    });
 
     json!({
         "schema": HYBRID_EVALUATION_SCHEMA,
@@ -687,7 +920,8 @@ fn evaluate_hybrid_profile(
             "retention_actions": 0,
             "retention_state_equivalent": v1_inventory["retention_state"] == default_inventory["retention_state"]
                 && v1_inventory["retention_state"] == hybrid_inventory["retention_state"]
-                && v1_inventory["retention_state"] == hybrid_migrated_inventory["retention_state"],
+                && v1_inventory["retention_state"] == hybrid_migrated_inventory["retention_state"]
+                && v1_inventory["retention_state"] == hybrid_migrated_checkpointed_inventory["retention_state"],
             "default_and_fresh_hybrid_receive_identical_a01_batches": true,
         },
         "engines": {
@@ -718,22 +952,38 @@ fn evaluate_hybrid_profile(
                 "wal_frames": hybrid_migrated_wal_frames,
                 "session_index_accounting": hybrid_migrated_index_accounting,
             },
+            "hybrid_migrated_checkpointed_compact": {
+                "inventory": hybrid_migrated_checkpointed_inventory,
+                "sealed_query_row_counts": hybrid_migrated_checkpointed_sealed_rows,
+                "storage": hybrid_migrated_checkpointed_storage,
+                "wal_frames": hybrid_migrated_checkpointed_wal_frames,
+                "session_index_accounting": hybrid_migrated_checkpointed_index_accounting,
+            },
         },
         "read_equivalence": {
             "default_compact": default_read_equivalence,
             "hybrid_compact": hybrid_read_equivalence,
             "hybrid_migrated_compact": hybrid_migrated_read_equivalence,
-            "all_engines_match": default_matched && hybrid_matched && hybrid_migrated_matched,
-            "all_surfaces_complete_default_and_hybrids": default_complete && hybrid_complete && hybrid_migrated_complete,
+            "hybrid_migrated_checkpointed_compact": hybrid_migrated_checkpointed_read_equivalence,
+            "all_engines_match": default_matched
+                && hybrid_matched
+                && hybrid_migrated_matched
+                && hybrid_migrated_checkpointed_matched,
+            "all_surfaces_complete_default_and_hybrids": default_complete
+                && hybrid_complete
+                && hybrid_migrated_complete
+                && hybrid_migrated_checkpointed_complete,
             "exact_parity_scope": "C07 observation and session-scoped history, C08 roster and C09 usage query matched page equality against indexed legacy V1; completeness reflects bounded production scan limits",
         },
         "standard_usage_diagnostic": {
             "default_compact": standard_usage_diagnostic,
             "hybrid_compact": hybrid_standard_usage_diagnostic,
             "hybrid_migrated_compact": hybrid_migrated_standard_usage_diagnostic,
+            "hybrid_migrated_checkpointed_compact": hybrid_migrated_checkpointed_standard_usage_diagnostic,
         },
+        "wal_checkpoint_experiment": wal_checkpoint_experiment,
         "migration": {
-            "method": "test-only: restore sealed default compact DB/WAL/SHM copy, reopen through validated CompactStore lifecycle, then install the hybrid schema/trigger/index in place without checkpointing the inherited WAL",
+            "method": "test-only: convert an untouched sealed default compact copy in place; hybrid_migrated_compact is the uncheckpointed control and wal_checkpoint_experiment uses a second disposable default copy",
             "pre_migration_default_validated_open": true,
             "pre_migration_roster_digest_matches_default": pre_migration_roster_digest == default_roster_digest,
             "pre_migration_inventory": pre_migration_inventory,
@@ -774,6 +1024,12 @@ fn evaluate_hybrid_profile(
                 "allocated_target_met": hybrid_migrated_allocated_target_met,
                 "target_met": hybrid_migrated_target_met,
                 "comparison": hybrid_migrated_comparison,
+            },
+            "hybrid_migrated_checkpointed_compact": {
+                "raw_target_met": hybrid_migrated_checkpointed_raw_target_met,
+                "allocated_target_met": hybrid_migrated_checkpointed_allocated_target_met,
+                "target_met": hybrid_migrated_checkpointed_target_met,
+                "comparison": hybrid_migrated_checkpointed_comparison,
             },
         },
         "qualified": false,
@@ -861,6 +1117,124 @@ fn restore_sealed_files(snapshot: &Path, destination: &Path) -> PathBuf {
         }
     }
     database
+}
+
+fn checkpointed_wal_frame_count(storage: &Value, page_size: u32) -> u64 {
+    if storage["files"]["history.sqlite-wal"]["logical_bytes"].as_u64() == Some(0) {
+        0
+    } else {
+        wal_frame_count(storage, page_size)
+    }
+}
+
+fn wal_checkpoint_truncate(connection: &Connection) -> Value {
+    match connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    }) {
+        Ok((busy, log, checkpointed)) => json!({
+            "mode": "TRUNCATE",
+            "busy": busy,
+            "log": log,
+            "checkpointed": checkpointed,
+            "strictly_validated": busy == 0 && log == 0 && checkpointed == 0,
+            "expected": { "busy": 0, "log": 0, "checkpointed": 0 },
+        }),
+        Err(error) => json!({
+            "mode": "TRUNCATE",
+            "busy": null,
+            "log": null,
+            "checkpointed": null,
+            "strictly_validated": false,
+            "expected": { "busy": 0, "log": 0, "checkpointed": 0 },
+            "error": error.to_string(),
+        }),
+    }
+}
+
+fn check_hybrid_sqlite_integrity(connection: &Connection) -> Value {
+    let integrity = {
+        let mut statement = connection
+            .prepare("PRAGMA integrity_check")
+            .expect("prepare checkpointed SQLite integrity check");
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query checkpointed SQLite integrity check")
+            .map(|row| row.expect("read checkpointed SQLite integrity result"))
+            .collect::<Vec<_>>()
+    };
+    let foreign_key_violations = {
+        let mut statement = connection
+            .prepare("PRAGMA foreign_key_check")
+            .expect("prepare checkpointed SQLite foreign-key check");
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .expect("query checkpointed SQLite foreign-key check")
+            .map(|row| row.expect("read checkpointed SQLite foreign-key violation"))
+            .collect::<Vec<_>>()
+    };
+    let actual_hybrid_objects = {
+        let mut statement = connection
+            .prepare(
+                "SELECT type, name FROM sqlite_schema
+                 WHERE name LIKE 'agenturm_c10_%'
+                    OR name = 'agenturm_observations_by_dense_session'
+                 ORDER BY type, name",
+            )
+            .expect("prepare checkpointed C10 object inventory");
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .expect("query checkpointed C10 object inventory")
+            .map(|row| row.expect("read checkpointed C10 object"))
+            .collect::<Vec<_>>()
+    };
+    let expected_hybrid_objects = vec![
+        (
+            "index".to_owned(),
+            "agenturm_observations_by_dense_session".to_owned(),
+        ),
+        (
+            "table".to_owned(),
+            "agenturm_c10_dense_session_groups".to_owned(),
+        ),
+        (
+            "trigger".to_owned(),
+            "agenturm_c10_test_promote_dense_session_groups".to_owned(),
+        ),
+    ];
+    let promoted_column_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('agenturm_observations')
+             WHERE name = 'c10_test_order_promoted'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("inspect checkpointed C10 promoted column");
+    let objects_matched =
+        actual_hybrid_objects == expected_hybrid_objects && promoted_column_count == 1;
+    let passed =
+        integrity.as_slice() == ["ok"] && foreign_key_violations.is_empty() && objects_matched;
+    json!({
+        "passed": passed,
+        "integrity_check": integrity,
+        "foreign_key_violations": foreign_key_violations,
+        "hybrid_objects": actual_hybrid_objects,
+        "expected_hybrid_objects": expected_hybrid_objects,
+        "promoted_column_count": promoted_column_count,
+        "objects_matched": objects_matched,
+    })
 }
 
 fn rollback_check(default_snapshot: &Path, work: &Path, expected_roster_digest: &str) -> Value {

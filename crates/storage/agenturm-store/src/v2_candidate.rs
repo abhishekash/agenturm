@@ -1296,9 +1296,30 @@ impl CompactStore {
     /// migrates an input database. Disk access fails closed on platforms
     /// without the writer-lease implementation.
     fn open_existing_inner(path: &Path) -> std::result::Result<Self, CandidateError> {
+        Self::open_existing_inner_with_validation(
+            path,
+            preflight_existing_candidate,
+            validate_candidate_shape,
+        )
+    }
+
+    #[cfg(test)]
+    fn open_existing_hybrid_c10_for_test(path: &Path) -> std::result::Result<Self, CandidateError> {
+        Self::open_existing_inner_with_validation(
+            path,
+            preflight_hybrid_c10_candidate_for_test,
+            validate_hybrid_c10_shape_for_test,
+        )
+    }
+
+    fn open_existing_inner_with_validation(
+        path: &Path,
+        preflight: fn(&Path) -> std::result::Result<(), CandidateError>,
+        validate_shape: fn(&Connection) -> std::result::Result<i64, CandidateError>,
+    ) -> std::result::Result<Self, CandidateError> {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = path;
+            let _ = (path, preflight, validate_shape);
             return Err(CandidateError::Initialization {
                 stage: "compact writer lease",
                 detail: "disk compact stores require the supported Linux/macOS writer lease"
@@ -1309,7 +1330,7 @@ impl CompactStore {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let path = absolute_database_path(path)?;
-            preflight_existing_candidate(&path)?;
+            preflight(&path)?;
 
             let writer_lease = WriterLease::acquire(&path)
                 .map_err(|error| CandidateError::WriterLease(error.to_string()))?;
@@ -1323,7 +1344,7 @@ impl CompactStore {
                 let transaction = connection.unchecked_transaction().map_err(|error| {
                     initialization_error("validate reopened compact candidate", error)
                 })?;
-                let format_contract_version = validate_candidate_shape(&transaction)?;
+                let format_contract_version = validate_shape(&transaction)?;
                 transaction.commit().map_err(|error| {
                     initialization_error("finish compact candidate validation", error)
                 })?;
@@ -1350,6 +1371,13 @@ impl CompactStore {
     #[cfg(test)]
     pub(crate) fn open_existing_disk(path: &Path) -> std::result::Result<Self, CandidateError> {
         Self::open_existing_inner(path)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_hybrid_c10_for_test(
+        path: &Path,
+    ) -> std::result::Result<Self, CandidateError> {
+        Self::open_existing_hybrid_c10_for_test(path)
     }
 
     fn initialize_connection(
@@ -2285,6 +2313,106 @@ fn preflight_existing_candidate(path: &Path) -> std::result::Result<(), Candidat
     transaction
         .commit()
         .map_err(|error| initialization_error("finish compact candidate preflight", error))
+}
+
+/// The C10 experiment's hybrid schema deliberately fails the production
+/// candidate validator. This narrow test-only preflight accepts only its
+/// format markers and three expected C10 schema objects; it is not a reusable
+/// or production reopen path.
+#[cfg(test)]
+fn preflight_hybrid_c10_candidate_for_test(path: &Path) -> std::result::Result<(), CandidateError> {
+    let connection = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| initialization_error("preflight C10 hybrid test candidate", error))?;
+    validate_hybrid_c10_shape_for_test(&connection).map(|_| ())
+}
+
+/// Reopens only a locally generated C10 hybrid fixture for typed parity reads.
+/// The test seam checks schema identity and the expected C10 objects, but
+/// intentionally does not claim production exact-shape validation.
+#[cfg(test)]
+fn validate_hybrid_c10_shape_for_test(
+    connection: &Connection,
+) -> std::result::Result<i64, CandidateError> {
+    let user_version = connection
+        .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        .map_err(|_| CandidateError::SchemaMismatch("SQLite user_version is unreadable"))?;
+    let application_id = connection
+        .pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0))
+        .map_err(|_| CandidateError::SchemaMismatch("SQLite application_id is unreadable"))?;
+    let format_marker = metadata_value(connection, FORMAT_KEY)?;
+    let format_contract_version = metadata_value(connection, VERSION_KEY)?
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or(CandidateError::SchemaMismatch(
+            "compact schema-36 format contract marker is invalid",
+        ))?;
+    let target_schema_version =
+        metadata_value(connection, TARGET_VERSION_KEY)?.and_then(|value| value.parse::<i64>().ok());
+    if user_version != COMPACT_SCHEMA36_CONTRACT.target_schema_version
+        || application_id != 0
+        || format_marker.as_deref() != Some(COMPACT_SCHEMA36_CONTRACT.format_marker)
+        || ![
+            COMPACT_SCHEMA36_V1_CONTRACT.format_contract_version,
+            COMPACT_SCHEMA36_CONTRACT.format_contract_version,
+            FORMAT_V3,
+            FORMAT_V4,
+            FORMAT_V5,
+        ]
+        .contains(&format_contract_version)
+        || target_schema_version != Some(COMPACT_SCHEMA36_CONTRACT.target_schema_version)
+    {
+        return Err(CandidateError::SchemaMismatch(
+            "C10 hybrid compact format markers are invalid",
+        ));
+    }
+
+    let objects = schema_object_inventory(connection)?;
+    let actual_hybrid_objects = objects
+        .keys()
+        .filter(|(_, name)| {
+            name.starts_with("agenturm_c10_") || name == "agenturm_observations_by_dense_session"
+        })
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    let expected_hybrid_objects = [
+        (
+            "index".to_owned(),
+            "agenturm_observations_by_dense_session".to_owned(),
+        ),
+        (
+            "table".to_owned(),
+            "agenturm_c10_dense_session_groups".to_owned(),
+        ),
+        (
+            "trigger".to_owned(),
+            "agenturm_c10_test_promote_dense_session_groups".to_owned(),
+        ),
+    ]
+    .into_iter()
+    .collect::<std::collections::BTreeSet<_>>();
+    if actual_hybrid_objects != expected_hybrid_objects {
+        return Err(CandidateError::SchemaMismatch(
+            "C10 hybrid schema objects are missing, unexpected, or drifted",
+        ));
+    }
+    let promoted_column: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('agenturm_observations')
+             WHERE name = 'c10_test_order_promoted'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| {
+            CandidateError::SchemaMismatch("C10 hybrid observation column is unreadable")
+        })?;
+    if promoted_column != 1 {
+        return Err(CandidateError::SchemaMismatch(
+            "C10 hybrid observation column is missing",
+        ));
+    }
+    Ok(format_contract_version)
 }
 
 fn configure_reopened_candidate_connection(
