@@ -574,6 +574,24 @@ fn authenticate_persisted_block(
     access_domain: &str,
     expected_binding: [u8; 32],
 ) -> Result<AuthenticatedGrant, D10Error> {
+    authenticate_persisted_block_with_enabled(
+        connection,
+        block_source_id,
+        session_id,
+        access_domain,
+        expected_binding,
+        true,
+    )
+}
+
+fn authenticate_persisted_block_with_enabled(
+    connection: &Connection,
+    block_source_id: &str,
+    session_id: Option<&str>,
+    access_domain: &str,
+    expected_binding: [u8; 32],
+    require_enabled: bool,
+) -> Result<AuthenticatedGrant, D10Error> {
     type StoredPersistedGrantRow = (i64, String, String, Vec<u8>, i64, Vec<u8>, Vec<u8>, i64);
     let stored: Option<StoredPersistedGrantRow> = connection
         .query_row(
@@ -599,7 +617,7 @@ fn authenticate_persisted_block(
     else {
         return Err(D10Error::GrantChanged);
     };
-    if enabled != 1 || source_id != block_source_id {
+    if (require_enabled && enabled != 1) || source_id != block_source_id {
         return Err(D10Error::GrantChanged);
     }
     let fingerprint: [u8; 32] = fingerprint
@@ -2320,6 +2338,25 @@ fn read_compact_block_persisted(
     connection: &Connection,
     block_id: i64,
 ) -> Result<DecodedCompactBlock, D10Error> {
+    read_compact_block_persisted_with_enabled(connection, block_id, true)
+}
+
+/// Verify a persisted compact block against its stored grant binding even
+/// after that grant has been revoked.  Revoked grants still cannot read or
+/// replay blocks through authenticated paths; this path exists only for
+/// whole-store integrity checks.
+pub(crate) fn verify_compact_block_persisted(
+    connection: &Connection,
+    block_id: i64,
+) -> Result<DecodedCompactBlock, D10Error> {
+    read_compact_block_persisted_with_enabled(connection, block_id, false)
+}
+
+fn read_compact_block_persisted_with_enabled(
+    connection: &Connection,
+    block_id: i64,
+    require_enabled: bool,
+) -> Result<DecodedCompactBlock, D10Error> {
     let (source_id, session_id, access_domain, binding): (String, Option<String>, String, Vec<u8>) =
         connection
             .query_row(
@@ -2333,12 +2370,13 @@ fn read_compact_block_persisted(
     let binding: [u8; 32] = binding
         .try_into()
         .map_err(|_| D10Error::Corrupt("block grant binding length"))?;
-    let auth = authenticate_persisted_block(
+    let auth = authenticate_persisted_block_with_enabled(
         connection,
         &source_id,
         session_id.as_deref(),
         &access_domain,
         binding,
+        require_enabled,
     )?;
     read_compact_block_by_id_auth(connection, &auth, block_id)
 }

@@ -1333,24 +1333,14 @@ impl CandidateStore {
             mapped.collect::<Result<Vec<_>, _>>()?
         };
         for (block_id, access_domain, session_id) in block_rows {
-            let handle = Self::grant_handle_from_access_domain(
-                &self.connection,
-                &access_domain,
-                session_id,
-            )?;
-            let after = if block_id > 1 {
-                Some(block_id - 1)
-            } else {
-                None
-            };
-            let page = archive_lab::bounded_block_iterator(&self.connection, &handle, after, 1)?;
-            let block = page
-                .blocks
-                .into_iter()
-                .find(|block| block.block_id == block_id)
-                .ok_or_else(|| {
-                    CandidateError::Corrupt(format!("block {block_id} missing in owner iterator"))
-                })?;
+            let block = archive_lab::verify_compact_block_persisted(&self.connection, block_id)?;
+            if block.owner.access_domain() != access_domain
+                || block.owner.session_id() != session_id.as_deref()
+            {
+                return Err(CandidateError::Corrupt(format!(
+                    "block {block_id} metadata differs from persisted columns"
+                )));
+            }
             let expected = directory_row_from_decoded(&block)?;
             let directory = self.directory_row(block_id)?.ok_or_else(|| {
                 CandidateError::Corrupt(format!("block {block_id} missing directory row"))
