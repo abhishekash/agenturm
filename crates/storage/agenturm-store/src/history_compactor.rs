@@ -911,7 +911,6 @@ fn select_headers(
         connection.query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM agenturm_observations AS active
-                   INDEXED BY agenturm_session_facts_by_kind
                  WHERE active.source_key=?1 AND active.session_key=?2
                    AND active.kind_code IN (9, 19) AND active.kind_code=9
                    AND active.state_code IN (1, 5)
@@ -929,7 +928,6 @@ fn select_headers(
         connection.query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM agenturm_observations AS active
-                   INDEXED BY agenturm_observations_by_source_time
                  WHERE active.source_key=?1 AND active.session_key IS NULL
                    AND active.kind_code=9 AND active.state_code IN (1, 5)
                    AND NOT EXISTS (
@@ -959,7 +957,7 @@ fn select_headers(
                 l.session_id, l.history_sequence, l.event_digest, l.operation_id,
                 l.observed_at_unix_ns, l.worker_id, l.turn_id,
                 l.block_id, l.record_ordinal, l.record_digest
-         FROM agenturm_observations AS o INDEXED BY agenturm_observations_by_session
+         FROM agenturm_observations AS o
          JOIN agenturm_v4_observation_locators AS l
            ON l.source_key=o.source_key AND l.event_id=o.event_id COLLATE BINARY
           AND l.revision=o.revision

@@ -812,8 +812,7 @@ impl CandidateStore {
     }
 
     pub(crate) fn fixture_cursor(&self, source_id: &str) -> Result<Option<String>, String> {
-        Ok(self
-            .connection
+        self.connection
             .query_row(
                 "SELECT b.next_cursor
                  FROM d14_admitted_batches AS b
@@ -824,7 +823,7 @@ impl CandidateStore {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|e| format!("candidate cursor query: {e}"))?)
+            .map_err(|e| format!("candidate cursor query: {e}"))
     }
 
     pub(crate) fn compact_grant(
@@ -2081,7 +2080,7 @@ fn fetch_hot_page(
         " ORDER BY observed_at_unix_ns DESC, event_id COLLATE BINARY DESC, revision DESC LIMIT ?",
     );
     params.push(Value::Integer(HOT_QUERY_PAGE));
-    let rows: Vec<(
+    type HotRow = (
         String,
         i64,
         i64,
@@ -2091,7 +2090,8 @@ fn fetch_hot_page(
         Option<String>,
         Vec<u8>,
         Vec<u8>,
-    )> = {
+    );
+    let rows: Vec<HotRow> = {
         let mut statement = connection.prepare(&sql)?;
         let mapped = statement.query_map(rusqlite::params_from_iter(params.iter()), |row| {
             Ok((
@@ -2204,8 +2204,8 @@ fn load_directory_block(
             ))
         })?;
     work.block_reads += 1;
-    work.decoded_records += block.record_count as usize;
-    work.decoded_bytes += block.uncompressed_len as usize;
+    work.decoded_records += block.record_count;
+    work.decoded_bytes += block.uncompressed_len;
     if work.decoded_bytes > budgets.max_decoded_bytes {
         return Err(CandidateError::BudgetIncomplete);
     }
@@ -2427,10 +2427,7 @@ fn prepare_owner(
             stream.pending = None;
             return Ok(());
         };
-        if let Some(hot) = stream.hot_page.front()
-            && hot.key() == key
-        {
-            let hot = stream.hot_page.pop_front().expect("hot front exists");
+        if let Some(hot) = stream.hot_page.pop_front_if(|hot| hot.key() == key) {
             stream.pending = Some(CandidateItem {
                 source_id: hot.source_id.clone(),
                 source_key: hot.source_key,
@@ -2735,7 +2732,7 @@ where
             |row| row.get(0),
         )
         .optional()
-        .map_err(|e| D11Error::Sqlite(e))?;
+        .map_err(D11Error::Sqlite)?;
     let coverage_watermark =
         coverage_watermark.ok_or(D11Error::Corrupt("candidate meta missing"))?;
     if snapshot.history_watermark < 0 || snapshot.history_watermark > coverage_watermark {

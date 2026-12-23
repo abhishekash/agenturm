@@ -3165,7 +3165,7 @@ fn admit_candidate_tool_heavy(
                 return Err("fresh tool candidate batch unexpectedly replayed".to_owned());
             }
             batch_count += 1;
-            if batch_count % 16 == 0 {
+            if batch_count.is_multiple_of(16) {
                 checkpoint_truncate(archive.diagnostic_connection(), "tool admission")?;
             }
             cursor = Some(end.to_string());
@@ -3450,7 +3450,7 @@ fn admit_candidate_fixture(
                 }
                 baseline_batches += 1;
                 archive_batches += 1;
-                if archive_batches % 32 == 0 {
+                if archive_batches.is_multiple_of(32) {
                     checkpoint_truncate(archive.diagnostic_connection(), name)?;
                 }
                 last_batch = Some(batch);
@@ -3589,6 +3589,7 @@ fn candidate_range_work_json(work: &RangeWork) -> Value {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_candidate_one_page(
     archive: &CandidateStore,
     source_id: &str,
