@@ -4138,8 +4138,7 @@ fn collect_candidate_counts(archive: &CandidateStore) -> Result<Value, String> {
     let directory_rows = scalar("SELECT COUNT(*) FROM d14_directory")?;
     let hot_rows = scalar("SELECT COUNT(*) FROM d14_hot_rows")?;
     let payload_rows = scalar("SELECT COUNT(*) FROM d14_payloads")?;
-    let payload_bytes =
-        scalar("SELECT COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) FROM d14_payloads")?;
+    let payload_bytes = scalar("SELECT COALESCE(SUM(uncompressed_len),0) FROM d14_payloads")?;
     let grants = scalar("SELECT COUNT(*) FROM d10_grants WHERE enabled = 1")?;
     let journal = scalar("SELECT COUNT(*) FROM d14_compaction_journal")?;
     Ok(json!({

@@ -1213,6 +1213,49 @@ fn v2_d08r_telemetry_payload_replay_correction_tamper_and_restore() {
 }
 
 #[test]
+fn v2_d14_candidate_counts_report_uncompressed_telemetry_payload_bytes() {
+    let scratch = Scratch::new("d14-candidate-payload-count");
+    let db = scratch.root.join("candidate.sqlite");
+    let source = "otlp.fixture-d08r";
+    let binding = candidate_payload_binding(source);
+    let batch = candidate_payload_batch(source, None, "payload-count-cursor", 0);
+    let payload = TelemetryPayloadRecord {
+        event_id: "otlp:0123456789abcdef0123456789abcdef:0123456789abcdef".into(),
+        payload: TelemetryPayload {
+            input: Some("compressible-payload".repeat(102)),
+            output: Some("compressible-payload".repeat(102)),
+        },
+    };
+    let mut archive = CandidateStore::create_fresh(&db).expect("create payload count candidate");
+    let grant = candidate_payload_grant(&mut archive, &binding, "d14:payload-count");
+    archive
+        .admit_telemetry_batch(
+            &batch,
+            &binding,
+            std::slice::from_ref(&payload),
+            Some(&grant),
+        )
+        .expect("admit compressed telemetry payload");
+
+    let (uncompressed_len, frame_len): (i64, i64) = archive
+        .diagnostic_connection()
+        .query_row(
+            "SELECT uncompressed_len, length(payload_frame) FROM d14_payloads",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read candidate payload lengths");
+    assert!(
+        frame_len < uncompressed_len,
+        "fixture must exercise a compressed frame"
+    );
+
+    let counts = super::collect_candidate_counts(&archive).expect("collect candidate counts");
+    assert_eq!(counts["payload_rows"].as_i64(), Some(1));
+    assert_eq!(counts["payload_raw_bytes"].as_i64(), Some(uncompressed_len));
+}
+
+#[test]
 fn v2_d08r_telemetry_payload_decode_limit_is_inclusive_and_bounded() {
     let exact = vec![b'x'; MAX_TELEMETRY_PAYLOAD_UNCOMPRESSED_BYTES];
     let frame = encode_telemetry_payload_frame(&exact).expect("encode exact decode limit");
