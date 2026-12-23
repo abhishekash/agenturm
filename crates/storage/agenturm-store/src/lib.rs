@@ -12,7 +12,8 @@
 //! implements the kernel's atomic admission port; IDs remain source-scoped and
 //! must never be synthesized from timestamps or session keys.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(test), forbid(unsafe_code))]
+#![cfg_attr(test, deny(unsafe_code))]
 
 #[cfg(test)]
 extern crate self as agenturm_store;
@@ -29,6 +30,14 @@ mod v2_d08_disk;
 #[cfg(test)]
 #[path = "archive_lab/composition.rs"]
 mod archive_lab_composition;
+
+#[cfg(test)]
+#[path = "archive_lab/v2_d08r_alloc.rs"]
+mod v2_d08r_alloc;
+
+#[cfg(test)]
+#[path = "archive_lab/v2_d08r_pcache.rs"]
+mod v2_d08r_pcache;
 
 #[cfg(test)]
 #[path = "v2_d14_candidate.rs"]
@@ -1144,6 +1153,12 @@ fn migrate_v7_to_v8(connection: &mut Connection) -> Result<()> {
     validate_marked_shape(connection, 8)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StoreFormat {
+    Legacy,
+    Compact,
+}
+
 /// One SQLite connection owned by the caller. On Linux and macOS, writable
 /// filesystem connections to the same database share one process lease and
 /// SQLite serializes their transactions. Read-only connections and in-memory
@@ -1152,6 +1167,7 @@ fn migrate_v7_to_v8(connection: &mut Connection) -> Result<()> {
 /// writers (D-020/D-024).
 pub struct Store {
     connection: Connection,
+    format: StoreFormat,
     latest_session_page: std::cell::RefCell<Option<session_catalog::CachedSessionPage>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     writer_lease: Option<agenturm_storage_lease::WriterLease>,
@@ -1166,10 +1182,12 @@ impl Store {
     }
 
     /// Opens or creates a store at `path`. A new database receives the current
-    /// schema; an unknown or unrelated database is rejected without changing
-    /// its journal mode or schema. On Linux and macOS the lease is acquired
-    /// before any SQLite writes, including schema initialization and
-    /// migration. The lease stays with the writable connection for its
+    /// legacy schema and an existing schema-36 compact store dispatches through
+    /// compact shape validation; an unknown or unrelated database is rejected
+    /// without changing its journal mode or schema. On Linux and macOS the
+    /// lease is acquired before any SQLite writes, including schema
+    /// initialization and migration. The lease stays with the writable
+    /// connection for its
     /// lifetime, so a replacement or rename of the bound database invalidates
     /// later admission checks and a competing process fails with a contention
     /// `WouldBlock` or identity `PermissionDenied` error instead of silently
@@ -1198,11 +1216,12 @@ impl Store {
             let lease = agenturm_storage_lease::WriterLease::acquire(&path)
                 .map_err(StoreError::WriterLease)?;
             let connection = Self::open_leased_connection(&lease)?;
-            let connection = Self::initialize_writable_connection(connection)?;
+            let (connection, format) = Self::initialize_writable_connection(connection)?;
             lease.verify_admission().map_err(StoreError::WriterLease)?;
             return Ok(Self {
                 latest_session_page: Default::default(),
                 connection,
+                format,
                 writer_lease: Some(lease),
             });
         }
@@ -1210,9 +1229,11 @@ impl Store {
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
+        let (connection, format) = Self::initialize_writable_connection(connection)?;
         Ok(Self {
             latest_session_page: Default::default(),
-            connection: Self::initialize_writable_connection(connection)?,
+            connection,
+            format,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             writer_lease: None,
         })
@@ -1246,11 +1267,12 @@ impl Store {
                 .map_err(StoreError::WriterLease)?;
             let connection = Self::open_leased_connection(&lease)?;
             Self::set_test_page_size(&connection, page_size)?;
-            let connection = Self::initialize_writable_connection(connection)?;
+            let (connection, format) = Self::initialize_writable_connection(connection)?;
             lease.verify_admission().map_err(StoreError::WriterLease)?;
             Ok(Self {
                 latest_session_page: Default::default(),
                 connection,
+                format,
                 writer_lease: Some(lease),
             })
         }
@@ -1267,10 +1289,11 @@ impl Store {
                 .map_err(StoreError::WriterLease)?;
             let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
             Self::set_test_page_size(&connection, page_size)?;
-            let connection = Self::initialize_writable_connection(connection)?;
+            let (connection, format) = Self::initialize_writable_connection(connection)?;
             Ok(Self {
                 latest_session_page: Default::default(),
                 connection,
+                format,
             })
         }
     }
@@ -1327,19 +1350,26 @@ impl Store {
 
     /// Opens a supported Rust store through a read-only connection. This path
     /// never initializes, migrates, changes journal mode, or creates a DB.
+    /// Schema-36 compact stores dispatch through compact shape validation.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let transaction = connection.unchecked_transaction()?;
         let schema_version: i64 =
             transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if !matches!(schema_version, 8..=SCHEMA_VERSION) {
+        let format = if schema_version == 36 {
+            v2_candidate::validate_compact_schema(&transaction)?;
+            StoreFormat::Compact
+        } else if matches!(schema_version, 8..=SCHEMA_VERSION) {
+            validate_marked_shape(&transaction, schema_version)?;
+            StoreFormat::Legacy
+        } else {
             return Err(StoreError::UnsupportedSchema(schema_version));
-        }
-        validate_marked_shape(&transaction, schema_version)?;
+        };
         transaction.commit()?;
         Ok(Self {
             latest_session_page: Default::default(),
             connection,
+            format,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             writer_lease: None,
         })
@@ -1375,18 +1405,30 @@ impl Store {
         Ok(connection)
     }
 
-    fn initialize_writable_connection(mut connection: Connection) -> Result<Connection> {
-        let schema_version: i64 = {
+    fn initialize_writable_connection(
+        mut connection: Connection,
+    ) -> Result<(Connection, StoreFormat)> {
+        let (schema_version, format): (i64, StoreFormat) = {
             // Validate the marked shape at the same schema snapshot as the
             // version read, including when another leased connection upgrades.
             let transaction = connection.transaction()?;
             let version = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            if (8..=SCHEMA_VERSION).contains(&version) {
-                validate_marked_shape(&transaction, version)?;
-            }
+            let format = if version == 36 {
+                v2_candidate::validate_compact_schema(&transaction)?;
+                StoreFormat::Compact
+            } else {
+                if (8..=SCHEMA_VERSION).contains(&version) {
+                    validate_marked_shape(&transaction, version)?;
+                }
+                StoreFormat::Legacy
+            };
             transaction.commit()?;
-            version
+            (version, format)
         };
+        if format == StoreFormat::Compact {
+            v2_candidate::configure_dispatched_compact_connection(&connection)?;
+            return Ok((connection, format));
+        }
         if schema_version == 0 {
             let user_objects: i64 = connection.query_row(
                 "SELECT COUNT(*) FROM sqlite_schema
@@ -1930,7 +1972,7 @@ impl Store {
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "secure_delete", "ON")?;
-        Ok(connection)
+        Ok((connection, StoreFormat::Legacy))
     }
 
     fn verify_write_admission(&self) -> Result<()> {
@@ -1941,10 +1983,20 @@ impl Store {
         Ok(())
     }
 
+    fn require_legacy_write_format(&self) -> Result<()> {
+        if self.format == StoreFormat::Compact {
+            return Err(StoreError::CompactStore(
+                "compact stores must be written through CompactStore".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Atomically records one source batch and its replay receipt. Repeating
     /// the same request returns `Replay`; changing content under a request or
     /// existing source/event identity fails without partial writes.
     pub fn commit_batch(&mut self, batch: &ObservationBatch) -> Result<CommitOutcome> {
+        self.require_legacy_write_format()?;
         self.commit_batch_inner(
             batch,
             None,
@@ -1959,6 +2011,7 @@ impl Store {
     /// event was already admitted, keep the latest cursor and receipt instead
     /// of moving them back when an older export is retried.
     pub fn commit_push_export(&mut self, batch: &ObservationBatch) -> Result<CommitOutcome> {
+        self.require_legacy_write_format()?;
         self.commit_batch_inner(
             batch,
             None,
@@ -1975,6 +2028,7 @@ impl Store {
         binding: &TelemetryBinding,
         payloads: &[TelemetryPayloadRecord],
     ) -> Result<CommitOutcome> {
+        self.require_legacy_write_format()?;
         self.verify_telemetry_storage()?;
         self.commit_batch_inner(
             batch,
@@ -1992,6 +2046,7 @@ impl Store {
         binding: &TelemetryLogTextBinding,
         records: &[TelemetryPayloadRecord],
     ) -> Result<CommitOutcome> {
+        self.require_legacy_write_format()?;
         self.verify_telemetry_storage()?;
         self.commit_batch_inner(
             batch,
@@ -2246,6 +2301,9 @@ impl Store {
 
     /// Returns all observations in stable chronological/source/event order.
     pub fn observations(&self) -> Result<Vec<(String, StoredObservation)>> {
+        if self.format == StoreFormat::Compact {
+            return v2_history::observations(&self.connection);
+        }
         let mut statement = self.connection.prepare(
             "SELECT source_id, event_id, revision, scope, session_id, worker_id, turn_id,
                     operation_id, observed_at_unix_ns, kind_json
@@ -2334,6 +2392,9 @@ impl Store {
         query: &ObservationQuery,
         allowed_sources: Option<&BTreeSet<ExtensionId>>,
     ) -> Result<ObservationPage> {
+        if self.format == StoreFormat::Compact {
+            return v2_history::query_host_history(&self.connection, query, allowed_sources);
+        }
         if query.limit > MAX_HOST_HISTORY_PAGE
             || query.session_id.is_some()
             || query
@@ -2438,6 +2499,32 @@ impl Store {
         turn: Option<(&str, Option<&str>)>,
         allowed_sources: Option<&BTreeSet<ExtensionId>>,
     ) -> Result<ObservationPage> {
+        if self.format == StoreFormat::Compact {
+            return match (turn, allowed_sources) {
+                (Some((turn_id, worker_id)), None) => v2_projections::query_linked_turn_traces(
+                    &self.connection,
+                    query,
+                    turn_id,
+                    worker_id,
+                    None,
+                ),
+                (Some((turn_id, worker_id)), Some(allowed_sources)) => {
+                    v2_projections::query_linked_turn_traces_from_sources(
+                        &self.connection,
+                        query,
+                        turn_id,
+                        worker_id,
+                        allowed_sources,
+                    )
+                }
+                (None, None) => v2_projections::query_linked_traces(&self.connection, query, None),
+                (None, Some(allowed_sources)) => v2_projections::query_linked_traces_from_sources(
+                    &self.connection,
+                    query,
+                    allowed_sources,
+                ),
+            };
+        }
         if query
             .harness_id
             .as_deref()
@@ -2465,6 +2552,30 @@ impl Store {
         linked_traces: bool,
         allowed_sources: Option<&BTreeSet<ExtensionId>>,
     ) -> Result<ObservationPage> {
+        if self.format == StoreFormat::Compact && !linked_traces {
+            return match (turn_id, worker_filter) {
+                (Some(turn_id), Some(worker_id)) => v2_history::query_worker_turn_observations(
+                    &self.connection,
+                    query,
+                    turn_id,
+                    worker_id,
+                ),
+                (Some(turn_id), None) => {
+                    v2_history::query_turn_observations(&self.connection, query, turn_id)
+                }
+                (None, Some(worker_id)) => {
+                    v2_history::query_worker_observations(&self.connection, query, worker_id)
+                }
+                (None, None) => match allowed_sources {
+                    Some(allowed_sources) => v2_history::query_observations_from_sources(
+                        &self.connection,
+                        query,
+                        allowed_sources,
+                    ),
+                    None => v2_history::query_observations(&self.connection, query),
+                },
+            };
+        }
         let transaction = self.connection.unchecked_transaction()?;
         Self::query_history_in(
             &transaction,
@@ -2879,6 +2990,9 @@ impl Store {
 
     /// Returns a source's opaque durable cursor, if any batch has committed.
     pub fn source_cursor(&self, source_id: &str) -> Result<Option<String>> {
+        if self.format == StoreFormat::Compact {
+            return v2_history::source_cursor(&self.connection, source_id);
+        }
         self.connection
             .query_row(
                 "SELECT cursor FROM agenturm_source_state WHERE source_id = ?1",

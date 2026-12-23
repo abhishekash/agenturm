@@ -90,6 +90,7 @@ class DarwinResourceTests(unittest.TestCase):
                 "cpu_s": 4.0,
                 "rss_bytes": 123_456,
                 "disk_read_bytes": 40_960,
+                "disk_write_bytes": 8_192,
                 "wakeups": 7,
             },
         )
@@ -157,6 +158,7 @@ class DarwinResourceTests(unittest.TestCase):
                 "cpu_s": 3.0,
                 "rss_bytes": 4096,
                 "disk_read_bytes": 8192,
+                "disk_write_bytes": 8193,
                 "wakeups": 11,
             },
         )

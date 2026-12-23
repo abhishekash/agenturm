@@ -2485,10 +2485,16 @@ fn compact_store_public_entrypoint_is_explicit_and_never_uses_legacy_dispatch() 
     );
     drop(reopened);
 
-    assert!(matches!(
-        Store::open(&database),
-        Err(StoreError::UnsupportedSchema(36))
-    ));
+    let ordinary = Store::open(&database).expect("ordinary Store dispatches compact schema 36");
+    assert_eq!(
+        ordinary
+            .query_observations(&ObservationQuery::latest(10))
+            .expect("history through ordinary compact dispatch")
+            .observations
+            .len(),
+        1
+    );
+    drop(ordinary);
     fs::remove_dir_all(root).expect("remove only test-owned temporary directory");
 }
 
