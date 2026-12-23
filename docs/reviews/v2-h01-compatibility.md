@@ -56,9 +56,9 @@ providers:
   message in the selected session/worker scope. No user messages returns an
   empty `list` and `reveal` returns `selected revision is unavailable in the
   current source commit`. More than one user message makes `list` fail with
-  `Generic prompt preview requires one committed user message`; revealing a
-  single exact event still proves that selected event when its snapshot has
-  exactly one message.
+  `Generic prompt preview requires one committed user message`; revealing an
+  exact selected event still succeeds when that selected event resolves to
+  exactly one evidence row, even if the scope contains multiple messages.
 - **Bounds:** the file is read with a bound of `MAX_TEXT_BYTES + 1`, where
   `MAX_TEXT_BYTES = 2048` bytes. Files larger than 2048 UTF-8 bytes, empty
   files, files that become empty after sanitization, and invalid UTF-8 fail
@@ -70,16 +70,18 @@ providers:
   withhold credential-looking text, so a configured generic prompt may contain
   text that a tool-payload preview would reject. That is intentional: this is
   local user-authored prompt text, not a native tool payload.
-- **Freshness:** proof checks that the source stamp (`history_sha256`, file
-  identity and metadata) matches the evidence recorded at observation time,
-  and that the file currently exists and passes the bound/sanitization/UTF-8
-  rules. It does not bind the current file bytes to a prior committed cursor,
-  native checkpoint or per-event header. Mutating `source.txt` without
-  re-committing the observation can therefore change what a later
-  `reveal`/`with_verified_prompt` returns as long as the stamp check still
-  passes; tests explicitly document that prior-commit file changes are not
-  detected as stale bytes. Treat the source file as mutable local state, not
-  immutable historical evidence.
+- **Freshness:** proof builds a current source stamp from the current file and
+  checks that the stamp remains self-consistent with file identity and
+  metadata during open, read and recheck, and that the file currently exists
+  and passes the bound/sanitization/UTF-8 rules. It does not compare the
+  current file or stamp against evidence recorded at observation time, and it
+  does not bind current file bytes to a prior committed cursor, native
+  checkpoint or per-event header. Mutating `source.txt` without re-committing
+  the observation can therefore change what a later
+  `reveal`/`with_verified_prompt` returns as long as current-stamp
+  self-consistency still passes; tests explicitly document that prior-commit
+  file changes are not detected as stale bytes. Treat the source file as
+  mutable local state, not immutable historical evidence.
 - **Native proof boundaries:** `verified_prefix` rejects generic sources with
   the source-changed error because there is no native cursor prefix proof.
   `verify_additional_checkpoint` only applies the OpenCode native checkpoint;
@@ -94,8 +96,11 @@ Focused tests added with this change:
 
 - `agenturm-store`: `pre_generic_schema35_grants_upgrade_in_place_and_keep_prior_approvals`
   constructs the exact pre-generic narrow CHECK table with an existing native
-  approval, opens the writable store, verifies the old grant survives,
-  grants/revokes `GenericUserText`, and reopens without losing prior state.
+  approval, opens it read-only first and asserts the schema SQL still lacks
+  `generic.user_text`, the existing approval is unchanged and the database
+  bytes are unchanged, then opens the writable store, verifies the old grant
+  survives, grants/revokes `GenericUserText`, checks the widened CHECK, and
+  reopens without losing prior state.
 - `agenturm-content`: `registered_generic_provider_lists_reveals_and_revokes_through_registry`
   and `generic_prompt_bounds_encoding_evidence_and_prior_commit_changes_are_explicit`
   cover registry deny/allow, >2048 bytes, 2048-byte acceptance, empty and

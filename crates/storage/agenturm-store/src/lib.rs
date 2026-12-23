@@ -3792,8 +3792,38 @@ mod tests {
         assert!(store.grant_content(&generic).is_err());
         drop(store);
 
+        let before_read_only = std::fs::read(&db.0).unwrap();
+        let mut read_only = Store::open_read_only(&db.0).unwrap();
+        let sql: String = read_only
+            .connection
+            .query_row(
+                "SELECT sql FROM sqlite_schema
+                 WHERE type = 'table' AND name = 'agenturm_content_grants'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!sql.contains("generic.user_text"));
+        assert_eq!(
+            read_only.current_content_grant(&native).unwrap(),
+            Some(grant.clone())
+        );
+        assert!(read_only.grant_content(&generic).is_err());
+        drop(read_only);
+        assert_eq!(std::fs::read(&db.0).unwrap(), before_read_only);
+
         let mut upgraded = Store::open(&db.0).unwrap();
         validate_marked_shape(&upgraded.connection, SCHEMA_VERSION).unwrap();
+        let sql: String = upgraded
+            .connection
+            .query_row(
+                "SELECT sql FROM sqlite_schema
+                 WHERE type = 'table' AND name = 'agenturm_content_grants'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(sql.contains("generic.user_text"));
         upgraded.verify_content_grant(&native, &grant).unwrap();
         let granted = upgraded.grant_content(&generic).unwrap();
         upgraded.verify_content_grant(&generic, &granted).unwrap();
