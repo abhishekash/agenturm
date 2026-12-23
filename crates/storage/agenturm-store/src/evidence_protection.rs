@@ -545,6 +545,34 @@ fn load_pins(
     Ok(pins)
 }
 
+/// Reads pins from a read-only snapshot of the workspace sidecar. A snapshot
+/// without any E07 tables is an explicitly tracked clear state; any partial,
+/// malformed, or identity-mismatched sidecar fails closed.
+pub(crate) fn read_snapshot_evidence_pins(
+    connection: &Connection,
+    expected_identity: &str,
+) -> Result<Vec<PinnedEvidence>, ProtectionError> {
+    if protection_table_names(connection)?.is_empty() {
+        return Ok(Vec::new());
+    }
+    read_protection_meta(connection, expected_identity)?;
+    let pins = load_pins(connection, expected_identity)?;
+    Ok(pins
+        .into_iter()
+        .map(|pin| PinnedEvidence {
+            pin_id: pin.pin_id,
+            anchor: pin.anchor,
+            event_id: pin.event_id,
+            revision: pin.revision,
+            identity: ProvenEventIdentity {
+                history_sequence: pin.history_sequence,
+                event_digest: pin.event_digest,
+            },
+            created_at_unix_ns: pin.created_at_unix_ns,
+        })
+        .collect())
+}
+
 fn reference_anchor(
     source_id: String,
     session_id: String,

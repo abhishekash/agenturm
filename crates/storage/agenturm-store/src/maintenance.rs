@@ -7,10 +7,19 @@
 //! the batch so a crash resumes from the last committed cursor and an explicit
 //! cancellation stops only at a batch boundary.
 
+use crate::retention_plan::{
+    RetentionFactSnapshot, RetentionPlanContext, RetentionProtectionSnapshot,
+    load_writer_pending_sessions, read_retention_fact_snapshot,
+};
+use crate::storage_profile::{
+    STORAGE_PROFILE_METADATA_KEY, StorageCategory, StorageProfile, StoreLifecycle,
+};
 use crate::{AutomaticRetentionPolicy, Result, Store, StoreError, retention};
 use agenturm_kernel::{ReadIncarnation, ReadSnapshot};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum eligible observation records removed by one maintenance batch.
@@ -275,9 +284,83 @@ fn no_write_step(
     })
 }
 
+fn writer_plan_context(
+    transaction: &Transaction<'_>,
+    job_cutoff_unix_ns: u64,
+    now_unix_ns: u64,
+) -> Result<RetentionPlanContext> {
+    let state = retention::read_state(transaction)?;
+    let incarnation = retention::read_incarnation(transaction)?;
+    let read_watermark = ReadSnapshot::new(state.minimum_snapshot_id.max(0) as u64, incarnation);
+    let profile_metadata: Option<String> = transaction
+        .query_row(
+            "SELECT value FROM agenturm_store_meta WHERE key = ?1",
+            [STORAGE_PROFILE_METADATA_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let (evaluated_at, applied_cutoff, age_limits, revision) = match profile_metadata {
+        Some(metadata) => {
+            let effective =
+                StorageProfile::resolve_metadata(Some(&metadata), StoreLifecycle::ExistingHistory)
+                    .map_err(|_| StoreError::Invalid("storage profile metadata is invalid"))?;
+            let mut limits = BTreeMap::new();
+            for category in StorageCategory::ALL {
+                limits.insert(category, effective.age_limit_ns(category));
+            }
+            (
+                now_unix_ns,
+                state.cutoff_unix_ns.max(0) as u64,
+                limits,
+                effective.version,
+            )
+        }
+        None => {
+            // Legacy age policies remain bounded by their explicit maintenance
+            // job cutoff until a storage profile is selected.
+            let mut limits = BTreeMap::new();
+            for category in StorageCategory::ALL {
+                limits.insert(category, (!category.is_protected()).then_some(0u64));
+            }
+            (job_cutoff_unix_ns, job_cutoff_unix_ns, limits, JOB_VERSION)
+        }
+    };
+    RetentionPlanContext::new(
+        evaluated_at,
+        revision,
+        applied_cutoff,
+        read_watermark,
+        age_limits,
+    )
+    .map_err(|_| StoreError::Invalid("retention plan context is outside the supported clock range"))
+}
+
+fn writer_protection(
+    transaction: &Transaction<'_>,
+    database: &Path,
+) -> Result<RetentionProtectionSnapshot> {
+    let history_identity = crate::read_history_identity(transaction)?;
+    let (saved_anchors, pins) = crate::cleanup_preview::load_writer_protection(
+        database,
+        &history_identity,
+    )
+    .map_err(|_| {
+        StoreError::Invalid("saved-task or pinned-evidence protection could not be verified")
+    })?;
+    let pending_sessions = load_writer_pending_sessions(transaction)?;
+    Ok(RetentionProtectionSnapshot {
+        saved_anchors,
+        pending_sessions,
+        pins,
+        verified: true,
+    })
+}
+
 fn apply_batch(
     transaction: &Transaction<'_>,
     job: &mut RetentionMaintenanceJob,
+    now_unix_ns: u64,
+    database: &Path,
 ) -> Result<RetentionMaintenanceStep> {
     let cutoff = i64::try_from(job.cutoff_unix_ns)
         .map_err(|_| StoreError::Invalid("retention maintenance cutoff exceeds SQLite INTEGER"))?;
@@ -286,9 +369,14 @@ fn apply_batch(
         event_id: cursor.event_id,
         revision: cursor.revision,
     });
-    let batch = retention::prune_bounded_in(
+    let plan_context = writer_plan_context(transaction, job.cutoff_unix_ns, now_unix_ns)?;
+    let facts: RetentionFactSnapshot = read_retention_fact_snapshot(transaction)?;
+    let protection = writer_protection(transaction, database)?;
+    let batch = retention::prune_bounded_classified_in(
         transaction,
-        job.cutoff_unix_ns,
+        &plan_context,
+        &facts,
+        &protection,
         cursor,
         retention::MAX_RETENTION_BATCH_RECORDS,
     )?;
@@ -336,11 +424,8 @@ fn apply_batch(
             status,
         })
     } else {
-        if removed == 0 {
-            return Err(StoreError::Invalid(
-                "retention maintenance batch made no progress",
-            ));
-        }
+        // Protected or deferred candidates consume cursor progress without
+        // deletion; the caller commits a visibility barrier for this batch.
         let barrier = retention::advance_retention_state(transaction, None)?;
         job.batches_committed = job
             .batches_committed
@@ -371,7 +456,11 @@ fn apply_batch(
     }
 }
 
-fn process_opportunity(transaction: &Transaction<'_>, now_unix_ns: u64) -> Result<Applied> {
+fn process_opportunity(
+    transaction: &Transaction<'_>,
+    now_unix_ns: u64,
+    database: &Path,
+) -> Result<Applied> {
     match classify_opportunity(transaction, now_unix_ns)? {
         Opportunity::Idle => {
             let job = read_job(transaction)?;
@@ -422,7 +511,7 @@ fn process_opportunity(transaction: &Transaction<'_>, now_unix_ns: u64) -> Resul
         Opportunity::Active => {
             let mut job = read_job(transaction)?
                 .ok_or(StoreError::Invalid("retention maintenance job is missing"))?;
-            let step = apply_batch(transaction, &mut job)?;
+            let step = apply_batch(transaction, &mut job, now_unix_ns, database)?;
             Ok(Applied::Write(step))
         }
         Opportunity::Start { cutoff_unix_ns } => {
@@ -444,7 +533,7 @@ fn process_opportunity(transaction: &Transaction<'_>, now_unix_ns: u64) -> Resul
                 removed_observations: 0,
                 snapshot_barrier: state.minimum_snapshot_id.max(0) as u64,
             };
-            let step = apply_batch(transaction, &mut job)?;
+            let step = apply_batch(transaction, &mut job, now_unix_ns, database)?;
             Ok(Applied::Write(step))
         }
     }
@@ -510,7 +599,19 @@ impl Store {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let applied = process_opportunity(&transaction, now_unix_ns)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let database = self
+            .writer_lease
+            .as_ref()
+            .map(|lease| lease.database_path().to_path_buf())
+            .ok_or_else(|| {
+                StoreError::WriterLease(std::io::Error::other(
+                    "retention maintenance requires a writer lease",
+                ))
+            })?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let database = std::path::PathBuf::new();
+        let applied = process_opportunity(&transaction, now_unix_ns, &database)?;
         match applied {
             Applied::NoWrite(step) => {
                 drop(transaction);
@@ -1497,5 +1598,81 @@ mod tests {
                 "completed retention must clear all old native-attention metadata"
             );
         }
+    }
+
+    #[test]
+    fn v2_f01_writer_classifier_protects_old_rows_and_clamps_rollback() {
+        let scratch = Scratch::new("v2-f01-writer");
+        let db = scratch.db();
+        let mut store = Store::open_collector(&db).unwrap();
+        seed_observations(&mut store, 6, |index| match index {
+            3 => observation("writer-saved", "session-saved", 60_000),
+            4 => {
+                let mut row = observation("writer-active", "session-active", 70_000);
+                row.kind = ObservationKind::Lifecycle {
+                    state: "running".into(),
+                    reason_code: None,
+                };
+                row
+            }
+            5 => observation("writer-boundary", "session-boundary", TARGET_CUTOFF),
+            _ => observation(
+                &format!("writer-old-{index}"),
+                &format!("session-{index}"),
+                10_000 + index as u64,
+            ),
+        });
+        enable_age_policy(&mut store);
+        crate::WorkspaceLedger::open(&db)
+            .unwrap()
+            .create_task(
+                Some(&crate::WorkspaceAnchor {
+                    harness_id: agenturm_kernel::ExtensionId::parse(SOURCE).unwrap(),
+                    session_id: "session-saved".into(),
+                    worker_id: None,
+                    turn_id: None,
+                }),
+                "Synthetic saved task",
+                "Synthetic saved note",
+            )
+            .unwrap();
+
+        let step = store.advance_retention_maintenance(POLICY_NOW).unwrap();
+        assert!(step.processed_batch && step.completed);
+        assert_eq!(step.removed_observations, 3);
+        assert_eq!(observation_count(&store), 3);
+        assert_eq!(retired_count(&store), 3);
+        assert_eq!(
+            store.automatic_retention_status().unwrap().cutoff_unix_ns,
+            TARGET_CUTOFF
+        );
+        let remaining = store
+            .connection
+            .prepare("SELECT event_id FROM agenturm_observations ORDER BY event_id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            remaining,
+            vec![
+                "writer-active".to_owned(),
+                "writer-boundary".to_owned(),
+                "writer-saved".to_owned()
+            ]
+        );
+
+        // A rolled-back clock cannot move the applied cutoff or remove more rows.
+        let rollback = store
+            .advance_retention_maintenance(POLICY_NOW - POLICY_AGE)
+            .unwrap();
+        assert!(!rollback.processed_batch);
+        assert_eq!(rollback.removed_observations, 0);
+        assert_eq!(observation_count(&store), 3);
+        assert_eq!(
+            store.automatic_retention_status().unwrap().cutoff_unix_ns,
+            TARGET_CUTOFF
+        );
     }
 }

@@ -642,7 +642,8 @@ fn v2_b07_compact() {
             }
         }
     }
-    assert_eq!(removed_total, 1200);
+    // The saved task protects compact-session-0, so its 172 old rows stay.
+    assert_eq!(removed_total, 1028);
     assert_eq!(batches, 3);
 
     // Negative control: an active writer lease is refused without mutation.

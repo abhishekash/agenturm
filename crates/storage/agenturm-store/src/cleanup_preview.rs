@@ -6,14 +6,18 @@
 //! caller files, changes policy or retention state, acquires a writer lease,
 //! runs discovery, or reports exact physical savings from logical row counts.
 //!
-//! Saved-task and unresolved-request protection are checked from read-only
-//! snapshots of the protected workspace ledger and pending request projection.
-//! Pinned-evidence protection is not tracked by the current schema, so it is
-//! reported as unknown and ineligible. When saved-task or unresolved
-//! protection cannot be verified, scanned candidate records are marked
-//! unknown and ineligible instead of being assumed unprotected.
+//! Saved-task, pending-request, and pinned-evidence protection are checked from
+//! read-only snapshots of the protected workspace ledger, its E07 protection
+//! sidecar, and the pending request projection. When any protection dimension
+//! cannot be verified, scanned candidate records are marked unknown and
+//! ineligible instead of being assumed unprotected.
 
+use crate::evidence_protection::PinnedEvidence;
 use crate::request_index_page::RequestQuery;
+use crate::retention_plan::{
+    ProtectionKind, RetentionAge, RetentionCandidate, RetentionDisposition, RetentionPlanContext,
+    RetentionProtection, classify_bounded, read_retention_fact_snapshot,
+};
 use crate::storage_profile::{
     LimitOrigin, STORAGE_PROFILE_METADATA_KEY, StorageCategory, StorageProfile, StorageProfileKind,
     StoreLifecycle,
@@ -55,7 +59,9 @@ const WORKSPACE_SCHEMA_VERSION: i64 = 5;
 const MAX_IDENTIFIER_BYTES: usize = 512;
 
 const PHYSICAL_SAVINGS_REASON: &str = "dry-run uses a private read-only snapshot and never deletes, checkpoints or compacts SQLite; physical savings are unknown and may be zero, partial, or offset by replay overhead";
-const PINNED_EVIDENCE_REASON: &str = "explicit pinned-evidence storage is not tracked by the current schema; pinned-evidence protection is unknown and ineligible";
+const PINNED_EVIDENCE_REASON: &str = "pinned-evidence protection could not be verified; candidate records are unknown and ineligible";
+const PINNED_EVIDENCE_PROTECTED_REASON: &str =
+    "pinned-evidence storage is protected and never age-eligible";
 const LOGICAL_NOTE: &str = "counts and row-payload bytes cover only scanned bounded pages; they are lower bounds when partial and are not SQLite page or filesystem savings";
 const REPLAY_NOTE: &str = "materializing cleanup retains receipts, history batches, source cursors and one retired identity per removed observation, so logical removal can add replay metadata and does not guarantee disk reclamation";
 const REQUEST_RECEIPTS_NOTE: &str = "ingest receipts and history batches are retained in full";
@@ -352,7 +358,8 @@ struct SnapshotMetadata {
 
 struct PolicyPreview {
     status: CleanupPolicyStatus,
-    cutoffs: BTreeMap<StorageCategory, Option<i64>>,
+    age_limits: BTreeMap<StorageCategory, Option<u64>>,
+    policy_revision: u32,
 }
 
 struct ScannedRow {
@@ -379,7 +386,7 @@ struct ProtectionAnchor {
 }
 
 impl ProtectionAnchor {
-    fn matches(&self, row: &ScannedRow) -> bool {
+    fn matches_scope(&self, row: &ScannedRow) -> bool {
         self.source_id == row.source_id
             && self.session_id == row.session_id.as_deref().unwrap_or_default()
             && if self.worker_id.is_none() && self.turn_id.is_none() {
@@ -388,11 +395,29 @@ impl ProtectionAnchor {
                 row.worker_id == self.worker_id && row.turn_id == self.turn_id
             }
     }
+
+    fn matches(&self, row: &ScannedRow) -> bool {
+        self.matches_scope(row)
+    }
+}
+
+fn pin_matches(pin: &PinnedEvidence, row: &ScannedRow) -> bool {
+    let anchor = ProtectionAnchor {
+        source_id: pin.anchor.harness_id.as_str().to_owned(),
+        session_id: pin.anchor.session_id.clone(),
+        worker_id: pin.anchor.worker_id.clone(),
+        turn_id: pin.anchor.turn_id.clone(),
+    };
+    anchor.matches_scope(row)
+        && pin.event_id == row.event_id
+        && i64::from(pin.revision) == row.revision
 }
 
 struct SavedTaskLoad {
     dimension: ProtectionDimensionStatus,
     anchors: Vec<ProtectionAnchor>,
+    pinned_dimension: ProtectionDimensionStatus,
+    pins: Vec<PinnedEvidence>,
 }
 
 struct PendingLoad {
@@ -418,24 +443,57 @@ fn read_preview(
             );
         }
     };
-    let policy = build_policy(metadata.profile_metadata.as_deref(), evaluated_at_unix_ns);
+    let policy = build_policy(
+        metadata.profile_metadata.as_deref(),
+        evaluated_at_unix_ns,
+        metadata.retention_cutoff_unix_ns,
+    );
+    let Ok(plan_context) = RetentionPlanContext::new(
+        evaluated_at_unix_ns,
+        policy.policy_revision,
+        metadata.retention_cutoff_unix_ns,
+        metadata.history_snapshot_id,
+        policy.age_limits.clone(),
+    ) else {
+        return unavailable_report(
+            CleanupPreviewStatus::Error,
+            "retention eligibility context is outside the supported clock range",
+            Some(evaluated_at_unix_ns),
+            Some(true),
+        );
+    };
+    let Ok(fact_snapshot) = read_retention_fact_snapshot(&store.connection) else {
+        return unavailable_report(
+            CleanupPreviewStatus::Error,
+            "retention protection and aggregation facts could not be verified",
+            Some(evaluated_at_unix_ns),
+            Some(true),
+        );
+    };
     let mut categories = initial_categories(&policy);
     let pending = load_pending_protection(store, metadata.history_snapshot_id);
+    let expected_history_identity = store.history_identity().ok();
     let saved_tasks = load_saved_task_protection(
         &suffixed(source_db, ".workspace.sqlite"),
         temp,
         workspace_binding,
+        expected_history_identity.as_deref(),
     );
     let mut saved_dimension = saved_tasks.dimension;
+    let mut pinned_dimension = saved_tasks.pinned_dimension;
+    let pins = saved_tasks.pins;
     let mut unresolved_dimension = pending.dimension;
-    let record_protection_verified = saved_dimension.verified && unresolved_dimension.verified;
-    let protection_complete = false;
+    let record_protection_verified =
+        saved_dimension.verified && unresolved_dimension.verified && pinned_dimension.verified;
+    let protection_complete = record_protection_verified;
     let protection_reason = if !saved_dimension.verified {
         SAVED_TASK_UNKNOWN_REASON.to_owned()
     } else if !unresolved_dimension.verified {
         PENDING_UNKNOWN_REASON.to_owned()
+    } else if !pinned_dimension.verified {
+        PINNED_EVIDENCE_REASON.to_owned()
     } else {
-        "saved-task and unresolved protection were verified; pinned-evidence protection is not tracked by the current schema".to_owned()
+        "saved-task, unresolved-request, and pinned-evidence protection were verified".to_owned()
     };
 
     let scan_result = match scan_observations(store) {
@@ -490,52 +548,103 @@ fn read_preview(
             observed_at_unix_ns: observed_at_u64,
             kind,
         };
-        let effective_time = crate::retention::observation_age_time(
-            &observation,
-            row.observed_at_unix_ns,
-            row.admitted_at_unix_ns,
-        );
+        let matched_saved = saved_tasks
+            .anchors
+            .iter()
+            .any(|anchor| anchor.matches(&row));
+        let matched_pending = row.session_id.as_ref().is_some_and(|session| {
+            pending_sessions.contains(&(row.source_id.clone(), session.clone()))
+        });
+        let matched_pin = pins.iter().any(|pin| pin_matches(pin, &row));
+        let protection = if matched_saved {
+            RetentionProtection::Protected(ProtectionKind::SavedTask)
+        } else if matched_pending {
+            RetentionProtection::Protected(ProtectionKind::PendingRequest)
+        } else if matched_pin {
+            RetentionProtection::Protected(ProtectionKind::PinnedEvidence)
+        } else if record_protection_verified {
+            RetentionProtection::Clear
+        } else {
+            RetentionProtection::Unresolved
+        };
+        let active_turn = row
+            .session_id
+            .as_deref()
+            .is_some_and(|session| fact_snapshot.active_session(&row.source_id, session));
+        let aggregate_complete =
+            fact_snapshot.aggregate_complete(&row.source_id, row.session_id.as_deref());
+        let summary_coverage_complete =
+            fact_snapshot.summary_coverage_complete(&row.source_id, row.session_id.as_deref());
+        let candidate = RetentionCandidate {
+            category,
+            age: RetentionAge::from_observation(
+                &observation,
+                row.observed_at_unix_ns,
+                row.admitted_at_unix_ns,
+            ),
+            estimated_bytes: row_bytes,
+            protection,
+            active_turn,
+            mandatory_replay_key: false,
+            aggregate_complete,
+            summary_coverage_complete,
+            compression_eligible: false,
+        };
+        let Ok(plan) = classify_bounded(&plan_context, std::slice::from_ref(&candidate), 1) else {
+            totals.unknown_category_records += 1;
+            continue;
+        };
+        let Some(decision) = plan.decisions.first() else {
+            totals.unknown_category_records += 1;
+            continue;
+        };
         let Some(category_preview) = categories.get_mut(category.as_str()) else {
             totals.unknown_category_records += 1;
             continue;
         };
         totals.scanned_records += 1;
         category_preview.scanned_records += 1;
-        if !record_protection_verified {
-            category_preview.unknown_protection_records += 1;
-            totals.unknown_protection_records += 1;
-            continue;
+        if record_protection_verified {
+            if matched_saved {
+                saved_dimension.matched_records += 1;
+            }
+            if matched_pending {
+                unresolved_dimension.matched_records += 1;
+            }
+            if matched_pin {
+                pinned_dimension.matched_records += 1;
+            }
         }
-        let matched_saved = saved_tasks
-            .anchors
-            .iter()
-            .any(|anchor| anchor.matches(&row));
-        if matched_saved {
-            saved_dimension.matched_records += 1;
-        }
-        let matched_pending = row.session_id.as_ref().is_some_and(|session| {
-            pending_sessions.contains(&(row.source_id.clone(), session.clone()))
-        });
-        if matched_pending {
-            unresolved_dimension.matched_records += 1;
-        }
-        if matched_saved || matched_pending {
-            category_preview.protected_records += 1;
-            totals.protected_records += 1;
-            continue;
-        }
-        let cutoff = policy.cutoffs.get(&category).copied().flatten();
-        if cutoff.is_some_and(|cutoff| effective_time < cutoff) {
-            category_preview.eligible_records += 1;
-            category_preview.eligible_row_bytes_estimate = category_preview
-                .eligible_row_bytes_estimate
-                .saturating_add(row_bytes);
-            totals.eligible_records += 1;
-            totals.eligible_row_bytes_estimate =
-                totals.eligible_row_bytes_estimate.saturating_add(row_bytes);
-        } else {
-            category_preview.retained_records += 1;
-            totals.retained_records += 1;
+        match decision.disposition {
+            RetentionDisposition::Protected(
+                ProtectionKind::SavedTask
+                | ProtectionKind::PendingRequest
+                | ProtectionKind::PinnedEvidence,
+            ) => {
+                category_preview.protected_records += 1;
+                totals.protected_records += 1;
+            }
+            RetentionDisposition::UnresolvedProtection => {
+                category_preview.unknown_protection_records += 1;
+                totals.unknown_protection_records += 1;
+            }
+            RetentionDisposition::EligibleExpiration => {
+                category_preview.eligible_records += 1;
+                category_preview.eligible_row_bytes_estimate = category_preview
+                    .eligible_row_bytes_estimate
+                    .saturating_add(row_bytes);
+                totals.eligible_records += 1;
+                totals.eligible_row_bytes_estimate =
+                    totals.eligible_row_bytes_estimate.saturating_add(row_bytes);
+            }
+            RetentionDisposition::Active
+            | RetentionDisposition::MandatoryReplay
+            | RetentionDisposition::NeedsVerifiedAggregation
+            | RetentionDisposition::EligibleCompression
+            | RetentionDisposition::Retain => {
+                category_preview.retained_records += 1;
+                totals.retained_records += 1;
+            }
         }
     }
     for category in categories.values_mut() {
@@ -550,18 +659,11 @@ fn read_preview(
     };
     let protection = CleanupProtectionStatus {
         saved_tasks: saved_dimension,
-        pinned_evidence: ProtectionDimensionStatus {
-            state: ProtectionState::Unknown,
-            verified: false,
-            eligible: false,
-            matched_records: 0,
-            observed_objects: None,
-            reason: Some(PINNED_EVIDENCE_REASON.to_owned()),
-        },
+        pinned_evidence: pinned_dimension,
         unresolved: unresolved_dimension,
         complete: protection_complete,
         record_protection_verified,
-        coverage_reason: Some(protection_reason),
+        coverage_reason: (!protection_complete).then(|| protection_reason.clone()),
     };
     let coverage = CleanupCoverageStatus {
         complete: !partial && protection_complete,
@@ -733,38 +835,7 @@ fn encoded_row_bytes(row: &ScannedRow) -> u64 {
 }
 
 fn category_for_kind(kind: &ObservationKind) -> Option<StorageCategory> {
-    Some(match kind {
-        ObservationKind::SessionStarted
-        | ObservationKind::SessionEnded
-        | ObservationKind::Activity { .. }
-        | ObservationKind::Tool { .. }
-        | ObservationKind::FileEdit(_)
-        | ObservationKind::FileChange(_)
-        | ObservationKind::McpCall { .. }
-        | ObservationKind::PermissionDecision(_)
-        | ObservationKind::Lifecycle { .. }
-        | ObservationKind::Check { .. }
-        | ObservationKind::PullRequestRaised { .. }
-        | ObservationKind::Relationship { .. }
-        | ObservationKind::WorkerSpawn(_)
-        | ObservationKind::WorkerLaunch(_)
-        | ObservationKind::Message { .. }
-        | ObservationKind::Diagnostic { .. }
-        | ObservationKind::NativeRequest(_)
-        | ObservationKind::InternalReview(_) => StorageCategory::Operations,
-        ObservationKind::TraceSpan(_)
-        | ObservationKind::TraceProgress(_)
-        | ObservationKind::OtlpActivityLog(_)
-        | ObservationKind::OtlpErrorLog(_)
-        | ObservationKind::MetricPoint(_)
-        | ObservationKind::MetricDescriptor(_) => StorageCategory::Telemetry,
-        ObservationKind::HostSample(_) => StorageCategory::HostDetail,
-        ObservationKind::TraceSpanSummary(_) => StorageCategory::Summaries,
-        ObservationKind::Usage { .. }
-        | ObservationKind::CreditUsage { .. }
-        | ObservationKind::ReportedCost(_)
-        | ObservationKind::SpanTokenUsage(_) => StorageCategory::DailyTotals,
-    })
+    crate::retention_plan::retention_category_for_kind(kind)
 }
 
 fn load_snapshot_metadata(store: &Store) -> Result<SnapshotMetadata, ()> {
@@ -800,9 +871,13 @@ fn load_snapshot_metadata(store: &Store) -> Result<SnapshotMetadata, ()> {
     })
 }
 
-fn build_policy(metadata: Option<&str>, evaluated_at_unix_ns: u64) -> PolicyPreview {
+fn build_policy(
+    metadata: Option<&str>,
+    evaluated_at_unix_ns: u64,
+    applied_cutoff_unix_ns: u64,
+) -> PolicyPreview {
     let mut limits = BTreeMap::new();
-    let mut cutoffs = BTreeMap::new();
+    let mut age_limits = BTreeMap::new();
     match StorageProfile::resolve_metadata(metadata, StoreLifecycle::ExistingHistory) {
         Ok(effective) => {
             let (profile_state, managed, reason) = if metadata.is_none() {
@@ -820,7 +895,7 @@ fn build_policy(metadata: Option<&str>, evaluated_at_unix_ns: u64) -> PolicyPrev
                 let limit = effective.limit_for(category);
                 if category.is_protected() {
                     let reason = if category == StorageCategory::PinnedEvidence {
-                        PINNED_EVIDENCE_REASON.to_owned()
+                        PINNED_EVIDENCE_PROTECTED_REASON.to_owned()
                     } else {
                         SAVED_TASK_UNTRACKED_REASON.to_owned()
                     };
@@ -835,9 +910,11 @@ fn build_policy(metadata: Option<&str>, evaluated_at_unix_ns: u64) -> PolicyPrev
                             reason: Some(reason),
                         },
                     );
-                    cutoffs.insert(category, None);
+                    age_limits.insert(category, None);
                 } else if let Some(age_limit_ns) = limit.value {
-                    let cutoff_unix_ns = evaluated_at_unix_ns.saturating_sub(age_limit_ns);
+                    let cutoff_unix_ns = evaluated_at_unix_ns
+                        .saturating_sub(age_limit_ns)
+                        .max(applied_cutoff_unix_ns);
                     limits.insert(
                         category.as_str().to_owned(),
                         PolicyCategoryStatus {
@@ -849,7 +926,7 @@ fn build_policy(metadata: Option<&str>, evaluated_at_unix_ns: u64) -> PolicyPrev
                             reason: None,
                         },
                     );
-                    cutoffs.insert(category, i64::try_from(cutoff_unix_ns).ok());
+                    age_limits.insert(category, Some(age_limit_ns));
                 } else {
                     limits.insert(
                         category.as_str().to_owned(),
@@ -862,7 +939,7 @@ fn build_policy(metadata: Option<&str>, evaluated_at_unix_ns: u64) -> PolicyPrev
                             reason: Some(limit_none_reason(limit.origin)),
                         },
                     );
-                    cutoffs.insert(category, None);
+                    age_limits.insert(category, None);
                 }
             }
             PolicyPreview {
@@ -876,7 +953,8 @@ fn build_policy(metadata: Option<&str>, evaluated_at_unix_ns: u64) -> PolicyPrev
                     max_bytes_origin: Some(effective.max_bytes.origin),
                     limits,
                 },
-                cutoffs,
+                age_limits,
+                policy_revision: effective.version,
             }
         }
         Err(_) => {
@@ -893,7 +971,7 @@ fn build_policy(metadata: Option<&str>, evaluated_at_unix_ns: u64) -> PolicyPrev
                         reason: Some(reason.clone()),
                     },
                 );
-                cutoffs.insert(category, None);
+                age_limits.insert(category, None);
             }
             PolicyPreview {
                 status: CleanupPolicyStatus {
@@ -906,7 +984,8 @@ fn build_policy(metadata: Option<&str>, evaluated_at_unix_ns: u64) -> PolicyPrev
                     max_bytes_origin: None,
                     limits,
                 },
-                cutoffs,
+                age_limits,
+                policy_revision: 0,
             }
         }
     }
@@ -929,7 +1008,7 @@ fn initial_categories(policy: &PolicyPreview) -> BTreeMap<String, CategoryCleanu
         let reason = if category == StorageCategory::SavedTasks {
             Some(SAVED_TASK_UNTRACKED_REASON.to_owned())
         } else if category == StorageCategory::PinnedEvidence {
-            Some(PINNED_EVIDENCE_REASON.to_owned())
+            Some(PINNED_EVIDENCE_PROTECTED_REASON.to_owned())
         } else {
             limit.reason.clone()
         };
@@ -1019,7 +1098,16 @@ fn load_saved_task_protection(
     source_sidecar: &Path,
     temp: &PrivateSnapshotDir,
     binding: [u8; 32],
+    expected_history_identity: Option<&str>,
 ) -> SavedTaskLoad {
+    let clear_pinned = ProtectionDimensionStatus {
+        state: ProtectionState::VerifiedClear,
+        verified: true,
+        eligible: true,
+        matched_records: 0,
+        observed_objects: Some(0),
+        reason: None,
+    };
     let mut snapshot_path = None;
     for attempt in 0..SNAPSHOT_ATTEMPTS {
         let inspected = inspect_source(source_sidecar);
@@ -1035,12 +1123,16 @@ fn load_saved_task_protection(
                         reason: None,
                     },
                     anchors: Vec::new(),
+                    pinned_dimension: clear_pinned,
+                    pins: Vec::new(),
                 };
             }
             SourceState::Error(_) => {
                 return SavedTaskLoad {
                     dimension: unknown_dimension(SAVED_TASK_UNKNOWN_REASON),
                     anchors: Vec::new(),
+                    pinned_dimension: unknown_dimension(PINNED_EVIDENCE_REASON),
+                    pins: Vec::new(),
                 };
             }
             SourceState::Regular => {}
@@ -1055,14 +1147,37 @@ fn load_saved_task_protection(
         return SavedTaskLoad {
             dimension: unknown_dimension(SAVED_TASK_UNKNOWN_REASON),
             anchors: Vec::new(),
+            pinned_dimension: unknown_dimension(PINNED_EVIDENCE_REASON),
+            pins: Vec::new(),
         };
     };
-    match read_workspace_snapshot(&snapshot_path, binding) {
-        Ok((task_count, anchors)) => {
+    match read_workspace_snapshot(&snapshot_path, binding, expected_history_identity) {
+        Ok((task_count, anchors, pinned)) => {
             let state = if task_count == 0 {
                 ProtectionState::VerifiedClear
             } else {
                 ProtectionState::VerifiedPresent
+            };
+            let (pinned_dimension, pins) = match pinned {
+                Ok(pins) => {
+                    let state = if pins.is_empty() {
+                        ProtectionState::VerifiedClear
+                    } else {
+                        ProtectionState::VerifiedPresent
+                    };
+                    (
+                        ProtectionDimensionStatus {
+                            state,
+                            verified: true,
+                            eligible: true,
+                            matched_records: 0,
+                            observed_objects: Some(pins.len() as u64),
+                            reason: None,
+                        },
+                        pins,
+                    )
+                }
+                Err(()) => (unknown_dimension(PINNED_EVIDENCE_REASON), Vec::new()),
             };
             SavedTaskLoad {
                 dimension: ProtectionDimensionStatus {
@@ -1074,19 +1189,67 @@ fn load_saved_task_protection(
                     reason: None,
                 },
                 anchors,
+                pinned_dimension,
+                pins,
             }
         }
         Err(()) => SavedTaskLoad {
             dimension: unknown_dimension(SAVED_TASK_UNKNOWN_REASON),
             anchors: Vec::new(),
+            pinned_dimension: unknown_dimension(PINNED_EVIDENCE_REASON),
+            pins: Vec::new(),
         },
     }
 }
 
+/// Loads sidecar saved-task and pinned-evidence protection for the writer.
+/// Fails closed when the sidecar cannot be verified or its identity mismatches.
+pub(crate) fn load_writer_protection(
+    database: &Path,
+    expected_history_identity: &str,
+) -> Result<
+    (
+        Vec<crate::retention_plan::RetentionAnchor>,
+        Vec<PinnedEvidence>,
+    ),
+    (),
+> {
+    let inspected = inspect_source(database);
+    if !matches!(inspected.state, SourceState::Regular) {
+        return Err(());
+    }
+    let identity = inspected.main_identity().ok_or(())?;
+    let binding = workspace_history_binding(identity);
+    let temp = PrivateSnapshotDir::create().ok_or(())?;
+    let loaded = load_saved_task_protection(
+        &suffixed(database, ".workspace.sqlite"),
+        &temp,
+        binding,
+        Some(expected_history_identity),
+    );
+    if !loaded.dimension.verified || !loaded.pinned_dimension.verified {
+        return Err(());
+    }
+    let anchors = loaded
+        .anchors
+        .into_iter()
+        .map(|anchor| crate::retention_plan::RetentionAnchor {
+            source_id: anchor.source_id,
+            session_id: anchor.session_id,
+            worker_id: anchor.worker_id,
+            turn_id: anchor.turn_id,
+        })
+        .collect();
+    Ok((anchors, loaded.pins))
+}
+
+type WorkspaceSnapshotRead = (u64, Vec<ProtectionAnchor>, Result<Vec<PinnedEvidence>, ()>);
+
 fn read_workspace_snapshot(
     path: &Path,
     binding: [u8; 32],
-) -> Result<(u64, Vec<ProtectionAnchor>), ()> {
+    expected_history_identity: Option<&str>,
+) -> Result<WorkspaceSnapshotRead, ()> {
     let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -1246,7 +1409,14 @@ fn read_workspace_snapshot(
             }
         }
     }
-    Ok((task_count, anchors))
+    let pins = match expected_history_identity {
+        Some(identity) => {
+            crate::evidence_protection::read_snapshot_evidence_pins(&connection, identity)
+                .map_err(|_| ())
+        }
+        None => Err(()),
+    };
+    Ok((task_count, anchors, pins))
 }
 
 fn build_anchor(

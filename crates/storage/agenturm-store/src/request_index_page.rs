@@ -90,118 +90,129 @@ impl Store {
         query: &RequestQuery,
         allowed_sources: Option<&BTreeSet<ExtensionId>>,
     ) -> Result<Option<RequestPage>> {
-        if !(1..=MAX_LIMIT).contains(&query.limit)
-            || query.session_id.as_ref().is_some_and(|id| {
-                query.source_id.is_none()
-                    || id.is_empty()
-                    || id.len() > 512
-                    || id.chars().any(char::is_control)
-            })
-            || query.source_id.as_ref().is_some_and(|source| {
-                allowed_sources.is_some_and(|sources| !sources.contains(source))
-            })
-        {
-            return Err(StoreError::Invalid(
-                "invalid request read scope or page limit",
-            ));
-        }
         let transaction = self.connection.unchecked_transaction()?;
-        let version: i64 =
-            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version < 32 {
-            return Ok(None);
-        }
-        let cursor = query.after.as_ref();
-        if cursor.is_some_and(|after| query.snapshot_id.is_some_and(|id| id != after.snapshot_id)) {
-            return Err(StoreError::Invalid("request cursor snapshot mismatch"));
-        }
-        let (snapshot_id, watermark) = retention::resolve_read_snapshot(
-            &transaction,
-            query
-                .snapshot_id
-                .or_else(|| cursor.map(|after| after.snapshot_id)),
-        )?;
-        let (ready, ready_from): (bool, i64) = transaction.query_row(
-            "SELECT ready, ready_from FROM agenturm_request_index_state WHERE singleton=1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        if !ready || watermark < ready_from {
-            return Ok(None);
-        }
-        // Bind the whole allowlist: even with a fixed target, changing the
-        // permitted collectors changes the bridge results.
-        let scope_digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&(
-            "agenturm.pending-requests/1",
-            read_history_identity(&transaction)?,
-            &query.source_id,
-            &query.session_id,
-            allowed_sources,
-        ))?)
-        .into();
-        if cursor.is_some_and(|after| after.scope_digest != scope_digest) {
-            return Err(StoreError::Invalid("request cursor scope mismatch"));
-        }
-        let mut pending = index_rows(&transaction, watermark, query, allowed_sources)?;
-        let (bridge, partial) = native_attention::pending_oldest_in(
-            &transaction,
-            watermark,
-            &NativeAttentionQuery {
-                source_id: query.source_id.clone(),
-                session_id: query.session_id.clone(),
-                snapshot_id: Some(snapshot_id),
-                limit: query.limit,
-                include_receiver_clock: false,
-            },
-            allowed_sources,
-        )?;
-        for row in bridge {
-            let (kind, reason) = match row.kind {
-                NativeAttentionKind::ApprovalRequested => {
-                    (NativeRequestKind::Approval, "native_approval_request")
-                }
-                NativeAttentionKind::ReplyRequested => {
-                    (NativeRequestKind::UserInput, "native_user_input_request")
-                }
-                _ => {
-                    return Err(StoreError::Invalid(
-                        "unexpected pending bridge request kind",
-                    ));
-                }
-            };
-            pending.push(RequestPageRow {
-                owner: WorkspaceAnchor {
-                    harness_id: parse_source(&row.scope.source_id)?,
-                    session_id: row.scope.session_id,
-                    turn_id: Some(row.scope.turn_id),
-                    worker_id: row.scope.worker_id,
-                },
-                event_id: row.event_id,
-                revision: 0,
-                timestamp: row.receipt_time_unix_ns,
-                kind,
-                reason: reason.into(),
-            });
-        }
-        if let Some(after) = cursor {
-            pending.retain(|row| row.order_key() > after.last.order_key());
-        }
-        pending.sort_unstable_by(|a, b| a.order_key().cmp(&b.order_key()));
-        pending.dedup();
-        let has_more = pending.len() > query.limit;
-        pending.truncate(query.limit);
-        let next = has_more.then(|| RequestCursor {
-            snapshot_id,
-            scope_digest,
-            last: pending[pending.len() - 1].clone(),
-        });
-        Ok(Some(RequestPage {
-            pending,
-            snapshot_id,
-            next,
-            partial,
-        }))
+        let page = query_pending_requests_in(&transaction, query, allowed_sources)?;
+        transaction.commit()?;
+        Ok(page)
     }
+}
+
+/// Pending-request projection over an existing connection or transaction.
+pub(crate) fn query_pending_requests_in(
+    connection: &Connection,
+    query: &RequestQuery,
+    allowed_sources: Option<&BTreeSet<ExtensionId>>,
+) -> Result<Option<RequestPage>> {
+    if !(1..=MAX_LIMIT).contains(&query.limit)
+        || query.session_id.as_ref().is_some_and(|id| {
+            query.source_id.is_none()
+                || id.is_empty()
+                || id.len() > 512
+                || id.chars().any(char::is_control)
+        })
+        || query
+            .source_id
+            .as_ref()
+            .is_some_and(|source| allowed_sources.is_some_and(|sources| !sources.contains(source)))
+    {
+        return Err(StoreError::Invalid(
+            "invalid request read scope or page limit",
+        ));
+    }
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version < 32 {
+        return Ok(None);
+    }
+    let cursor = query.after.as_ref();
+    if cursor.is_some_and(|after| query.snapshot_id.is_some_and(|id| id != after.snapshot_id)) {
+        return Err(StoreError::Invalid("request cursor snapshot mismatch"));
+    }
+    let (snapshot_id, watermark) = retention::resolve_read_snapshot(
+        connection,
+        query
+            .snapshot_id
+            .or_else(|| cursor.map(|after| after.snapshot_id)),
+    )?;
+    let (ready, ready_from): (bool, i64) = connection.query_row(
+        "SELECT ready, ready_from FROM agenturm_request_index_state WHERE singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if !ready || watermark < ready_from {
+        return Ok(None);
+    }
+    // Bind the whole allowlist: even with a fixed target, changing the
+    // permitted collectors changes the bridge results.
+    let scope_digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&(
+        "agenturm.pending-requests/1",
+        read_history_identity(connection)?,
+        &query.source_id,
+        &query.session_id,
+        allowed_sources,
+    ))?)
+    .into();
+    if cursor.is_some_and(|after| after.scope_digest != scope_digest) {
+        return Err(StoreError::Invalid("request cursor scope mismatch"));
+    }
+    let mut pending = index_rows(connection, watermark, query, allowed_sources)?;
+    let (bridge, partial) = native_attention::pending_oldest_in(
+        connection,
+        watermark,
+        &NativeAttentionQuery {
+            source_id: query.source_id.clone(),
+            session_id: query.session_id.clone(),
+            snapshot_id: Some(snapshot_id),
+            limit: query.limit,
+            include_receiver_clock: false,
+        },
+        allowed_sources,
+    )?;
+    for row in bridge {
+        let (kind, reason) = match row.kind {
+            NativeAttentionKind::ApprovalRequested => {
+                (NativeRequestKind::Approval, "native_approval_request")
+            }
+            NativeAttentionKind::ReplyRequested => {
+                (NativeRequestKind::UserInput, "native_user_input_request")
+            }
+            _ => {
+                return Err(StoreError::Invalid(
+                    "unexpected pending bridge request kind",
+                ));
+            }
+        };
+        pending.push(RequestPageRow {
+            owner: WorkspaceAnchor {
+                harness_id: parse_source(&row.scope.source_id)?,
+                session_id: row.scope.session_id,
+                turn_id: Some(row.scope.turn_id),
+                worker_id: row.scope.worker_id,
+            },
+            event_id: row.event_id,
+            revision: 0,
+            timestamp: row.receipt_time_unix_ns,
+            kind,
+            reason: reason.into(),
+        });
+    }
+    if let Some(after) = cursor {
+        pending.retain(|row| row.order_key() > after.last.order_key());
+    }
+    pending.sort_unstable_by(|a, b| a.order_key().cmp(&b.order_key()));
+    pending.dedup();
+    let has_more = pending.len() > query.limit;
+    pending.truncate(query.limit);
+    let next = has_more.then(|| RequestCursor {
+        snapshot_id,
+        scope_digest,
+        last: pending[pending.len() - 1].clone(),
+    });
+    Ok(Some(RequestPage {
+        pending,
+        snapshot_id,
+        next,
+        partial,
+    }))
 }
 
 fn parse_source(source: &str) -> Result<ExtensionId> {
