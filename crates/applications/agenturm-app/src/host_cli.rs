@@ -367,8 +367,11 @@ fn commit_host_sample(
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
-    use agenturm_kernel::{HostCpu, HostPlatform, Observation, ObservationKind};
+    use agenturm_kernel::{
+        HostCpu, HostPlatform, HostProcess, HostRuntime, Observation, ObservationKind,
+    };
     use std::cell::Cell;
+    use std::collections::BTreeSet;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -955,6 +958,73 @@ mod tests {
                     .unwrap()
             ),
             vec![100, 200, 300, 400, 500, 600]
+        );
+    }
+
+    #[test]
+    fn host_samples_require_explicit_host_history_and_stay_out_of_ordinary_queries() {
+        let mut store = Store::open(":memory:").unwrap();
+        let host = ExtensionId::parse("host.privacy").unwrap();
+        let mut sample = synthetic_sample("privacy-host");
+        sample.processes.push(HostProcess {
+            pid: 42,
+            parent_pid: Some(1),
+            start_ticks: 10,
+            runtime: HostRuntime::Codex,
+            state: None,
+            resident_bytes: Some(4096),
+            user_ticks: None,
+            system_ticks: None,
+            working_directory_name: Some("privacy-project".into()),
+        });
+        assert!(sample.is_valid());
+        let cursor = validate_host_capture_target(&store, &host).unwrap();
+        commit_host_sample(
+            &mut store,
+            &host,
+            cursor.as_deref(),
+            "host-sample-v1:00000000000000000000000000000001".into(),
+            100,
+            sample,
+        )
+        .unwrap();
+
+        let query = ObservationQuery::latest(10);
+        assert!(
+            store
+                .query_observations(&query)
+                .unwrap()
+                .observations
+                .is_empty()
+        );
+        assert!(store.observation_page(10).unwrap().observations.is_empty());
+        assert!(
+            store
+                .query_observations_from_sources(&query, &BTreeSet::from([host.clone()]))
+                .unwrap()
+                .observations
+                .is_empty()
+        );
+        let other_allowed = BTreeSet::from([ExtensionId::parse("harness.codex").unwrap()]);
+        assert!(
+            store
+                .query_host_history(&query, Some(&other_allowed))
+                .unwrap()
+                .observations
+                .is_empty()
+        );
+
+        let explicit = store
+            .query_host_history(&query, Some(&BTreeSet::from([host])))
+            .unwrap();
+        assert_eq!(explicit.observations.len(), 1);
+        let ObservationKind::HostSample(recorded) = &explicit.observations[0].kind else {
+            panic!("expected host sample");
+        };
+        assert_eq!(recorded.hostname.as_deref(), Some("privacy-host"));
+        assert_eq!(
+            recorded.processes[0].working_directory_name.as_deref(),
+            Some("privacy-project")
         );
     }
 

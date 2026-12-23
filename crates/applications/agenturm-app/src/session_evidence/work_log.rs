@@ -1315,6 +1315,55 @@ mod tests {
     }
 
     #[test]
+    fn host_samples_never_appear_in_work_log_or_page_debug() {
+        use agenturm_kernel::{HostProcess, HostRuntime, HostSample};
+        const BOOT_ID: &str = "12345678-1234-1234-1234-123456789abc";
+        const HOSTNAME: &str = "privacy-host";
+        const CWD_BASENAME: &str = "privacy-project";
+        let sample = HostSample {
+            boot_id: BOOT_ID.into(),
+            hostname: Some(HOSTNAME.into()),
+            platform: None,
+            clock_ticks_per_second: None,
+            cpu: None,
+            load_1m_milli: None,
+            load_5m_milli: None,
+            load_15m_milli: None,
+            memory_total_bytes: None,
+            memory_available_bytes: None,
+            processes: vec![HostProcess {
+                pid: 42,
+                parent_pid: Some(1),
+                start_ticks: 10,
+                runtime: HostRuntime::Codex,
+                state: None,
+                resident_bytes: Some(4096),
+                user_ticks: None,
+                system_ticks: None,
+                working_directory_name: Some(CWD_BASENAME.into()),
+            }],
+            processes_partial: false,
+        };
+        assert!(sample.is_valid());
+        let mut host_row = row(
+            1,
+            ObservationKind::HostSample(sample),
+            Some("worker-a"),
+            Some("turn-1"),
+            None,
+        );
+        host_row.harness_id = ExtensionId::parse("host.privacy").unwrap();
+        host_row.identity = ObservationIdentity::source();
+
+        let page = page(&[host_row]);
+        assert!(page.entries.is_empty());
+        let debug = format!("{page:?}");
+        for sensitive in [BOOT_ID, HOSTNAME, CWD_BASENAME] {
+            assert!(!debug.contains(sensitive), "work log leaked {sensitive}");
+        }
+    }
+
+    #[test]
     fn unfinished_shell_stays_started_and_failed_exit_is_honest() {
         let started = page(&[row(
             1,

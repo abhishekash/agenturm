@@ -4815,7 +4815,7 @@ mod tests {
                 operation_id: None,
             };
             row.kind = ObservationKind::HostSample(agenturm_kernel::HostSample {
-                hostname: None,
+                hostname: Some("privacy-host".into()),
                 platform: None,
                 boot_id: "12345678-1234-1234-1234-123456789abc".into(),
                 clock_ticks_per_second: Some(100),
@@ -4825,7 +4825,17 @@ mod tests {
                 load_15m_milli: None,
                 memory_total_bytes: Some(1024),
                 memory_available_bytes: None,
-                processes: Vec::new(),
+                processes: vec![agenturm_kernel::HostProcess {
+                    pid: 42,
+                    parent_pid: Some(1),
+                    start_ticks: 10,
+                    runtime: agenturm_kernel::HostRuntime::Codex,
+                    state: None,
+                    resident_bytes: Some(4096),
+                    user_ticks: None,
+                    system_ticks: None,
+                    working_directory_name: Some("privacy-project".into()),
+                }],
                 processes_partial: false,
             });
             ObservationBatch {
@@ -4855,6 +4865,50 @@ mod tests {
             .commit_batch(&make_batch(host, "second", 2, Some("first")))
             .unwrap();
         assert!(store.observation_page(20).unwrap().observations.is_empty());
+        let ordinary = ObservationQuery::latest(10);
+        assert!(
+            store
+                .query_observations(&ordinary)
+                .unwrap()
+                .observations
+                .is_empty()
+        );
+        let mixed_allowed = BTreeSet::from([
+            ExtensionId::parse(host).unwrap(),
+            ExtensionId::parse("harness.codex").unwrap(),
+        ]);
+        assert!(
+            store
+                .query_observations_from_sources(&ordinary, &mixed_allowed)
+                .unwrap()
+                .observations
+                .is_empty()
+        );
+        assert!(
+            store
+                .query_host_history(
+                    &ordinary,
+                    Some(&BTreeSet::from([
+                        ExtensionId::parse("harness.codex").unwrap(),
+                    ]))
+                )
+                .unwrap()
+                .observations
+                .is_empty()
+        );
+        let granted = store
+            .query_host_history(&ObservationQuery::latest(1), Some(&mixed_allowed))
+            .unwrap();
+        assert_eq!(granted.observations[0].event_id, "second");
+        let agenturm_kernel::ObservationKind::HostSample(recorded) = &granted.observations[0].kind
+        else {
+            panic!("expected host sample");
+        };
+        assert_eq!(recorded.hostname.as_deref(), Some("privacy-host"));
+        assert_eq!(
+            recorded.processes[0].working_directory_name.as_deref(),
+            Some("privacy-project")
+        );
         let page = store
             .query_host_history(&ObservationQuery::latest(1), None)
             .unwrap();
