@@ -1348,12 +1348,70 @@ def evaluate_d14_evidence(evidence, artifact_root=None):
             _d14_fail(failures, f"{label}: status FAIL without failed ratio or blocker")
         if name == "payload-heavy":
             table = workload.get("payload_table")
-            if not isinstance(table, dict) or not _is_int(table.get("rows")) or table.get("rows", 0) <= 0 or not _is_int(table.get("raw_bytes")) or table.get("raw_bytes", 0) <= 0:
-                _d14_fail(failures, f"{label}: omits retained attached payload rows/bytes")
-            if not isinstance(blocker, str) or not blocker.strip():
-                _d14_fail(failures, f"{label}: omits unsupported hot payload blocker")
-            if status != "FAIL" or computed_passes:
-                _d14_fail(failures, f"{label}: must report unsuccessful unsupported payload failure")
+            if not isinstance(table, dict):
+                _d14_fail(failures, f"{label}: payload table accounting missing")
+            else:
+                payload_rows = _d14_int(table, "rows", label, failures, positive=True)
+                payload_raw_bytes = _d14_int(table, "raw_bytes", label, failures, positive=True)
+                archived_rows = _d14_int(table, "archived_rows", label, failures, positive=True)
+                hot_rows = _d14_int(table, "unsupported_hot_rows", label, failures)
+                hot_raw_bytes = _d14_int(table, "unsupported_hot_raw_bytes", label, failures)
+                frame_bytes = _d14_int(table, "compressed_frame_bytes", label, failures, positive=True)
+                uncompressed_bytes = _d14_int(table, "uncompressed_json_bytes", label, failures, positive=True)
+                table_bytes = _d14_int(table, "table_allocated_bytes", label, failures, positive=True)
+                index_bytes = _d14_int(table, "supporting_index_allocated_bytes", label, failures, positive=True)
+                table_and_index_bytes = _d14_int(table, "table_and_index_allocated_bytes", label, failures, positive=True)
+                if payload_rows is not None and archived_rows is not None and archived_rows != payload_rows:
+                    _d14_fail(failures, f"{label}: attached payload rows were dropped before archival")
+                if payload_raw_bytes is not None and uncompressed_bytes is not None and payload_raw_bytes != uncompressed_bytes:
+                    _d14_fail(failures, f"{label}: uncompressed payload byte accounting disagrees")
+                if frame_bytes is not None and table_bytes is not None and frame_bytes > table_bytes:
+                    _d14_fail(failures, f"{label}: compressed payload frames exceed table allocation")
+                if table_bytes is not None and index_bytes is not None and table_and_index_bytes is not None:
+                    expected_total = table_bytes + index_bytes
+                    if table_and_index_bytes != expected_total:
+                        _d14_fail(failures, f"{label}: payload table/index allocation total disagrees")
+                    if archive_allocated is not None and table_and_index_bytes > archive_allocated:
+                        _d14_fail(failures, f"{label}: payload table/index allocation exceeds full archive")
+
+                unsupported_hot = (
+                    hot_rows is not None
+                    and hot_raw_bytes is not None
+                    and (hot_rows > 0 or hot_raw_bytes > 0)
+                )
+                if unsupported_hot and (not isinstance(blocker, str) or not blocker.strip()):
+                    _d14_fail(failures, f"{label}: unsupported hot payload requires an explicit blocker")
+                if not unsupported_hot and blocker is not None:
+                    _d14_fail(failures, f"{label}: payload blocker claims unsupported hot bytes that are absent")
+
+            storage = workload.get("payload_storage")
+            if not isinstance(storage, dict):
+                _d14_fail(failures, f"{label}: full-footprint payload storage accounting missing")
+            else:
+                full_bytes = _d14_int(storage, "full_archive_allocated_bytes", label, failures, positive=True)
+                metadata_only_bytes = _d14_int(storage, "metadata_only_allocated_bytes", label, failures, positive=True)
+                storage_table_bytes = _d14_int(storage, "payload_table_and_index_allocated_bytes", label, failures, positive=True)
+                if full_bytes is not None and archive_allocated is not None and full_bytes != archive_allocated:
+                    _d14_fail(failures, f"{label}: payload full-footprint bytes disagree with size gate")
+                if full_bytes is not None and metadata_only_bytes is not None and metadata_only_bytes > full_bytes:
+                    _d14_fail(failures, f"{label}: metadata-only footprint exceeds full archive")
+                if table is not None and isinstance(table, dict) and storage_table_bytes is not None:
+                    table_and_index_bytes = table.get("table_and_index_allocated_bytes")
+                    if _is_int(table_and_index_bytes) and storage_table_bytes != table_and_index_bytes:
+                        _d14_fail(failures, f"{label}: payload storage and table/index totals disagree")
+                permitted = storage.get("permitted_lossless_high_entropy_overhead")
+                if not isinstance(permitted, dict):
+                    _d14_fail(failures, f"{label}: lossless high-entropy payload exception is undocumented")
+                elif (
+                    permitted.get("counts_toward_unchanged_size_gate") is not True
+                    or permitted.get("cross_source_or_cross_grant_sharing") is not False
+                    or permitted.get("pruning_or_silent_drop") is not False
+                    or not isinstance(permitted.get("classification"), str)
+                    or not permitted["classification"].strip()
+                    or not isinstance(permitted.get("note"), str)
+                    or not permitted["note"].strip()
+                ):
+                    _d14_fail(failures, f"{label}: payload exception weakens accounting or source isolation")
         _d14_reclamation(workload.get("reclamation"), candidate_sha, f"{label} reclamation", failures)
         workload_statuses[name] = status
     computed_overall = "PASS" if len(workload_statuses) == 7 and all(value == "PASS" for value in workload_statuses.values()) else "FAIL"

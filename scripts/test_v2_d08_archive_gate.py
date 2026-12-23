@@ -478,9 +478,9 @@ class D14ArchiveGateTests(unittest.TestCase):
         candidate_sha = "b" * 40
         workloads = []
         for name in gate.D14_WORKLOAD_ORDER:
-            baseline_size = 12000
-            sealed_size = 9000
-            archive_size = 8800 if name == "payload-heavy" else 2500
+            baseline_size = 40_000 if name == "payload-heavy" else 12_000
+            sealed_size = 13_000 if name == "payload-heavy" else 9_000
+            archive_size = 12_800 if name == "payload-heavy" else 2_500
             baseline_layout, baseline_sha = self._layout(
                 f"work/work-{name}/sealed-baseline", baseline_size, f"{name}-baseline"
             )
@@ -488,11 +488,7 @@ class D14ArchiveGateTests(unittest.TestCase):
                 f"work/work-{name}/sealed-archive", sealed_size, f"{name}-archive"
             )
             passes = archive_size * gate.D14_RATIO_DENOMINATOR <= baseline_size * gate.D14_RATIO_NUMERATOR
-            blocker = (
-                "attached telemetry payload bytes are not archived by D04 metadata compaction"
-                if name == "payload-heavy"
-                else None
-            )
+            blocker = None
             status = "PASS" if passes and blocker is None else "FAIL"
             pages = []
             for read_workload in ("sparse", "continuous"):
@@ -579,8 +575,32 @@ class D14ArchiveGateTests(unittest.TestCase):
                     "payload_blocker": blocker,
                     "payload_table": {
                         "rows": 4000 if name == "payload-heavy" else 0,
-                        "raw_bytes": 16384000 if name == "payload-heavy" else 0,
+                        "raw_bytes": 16_384 if name == "payload-heavy" else 0,
+                        "archived_rows": 4000 if name == "payload-heavy" else 0,
+                        "unsupported_hot_rows": 0,
+                        "unsupported_hot_raw_bytes": 0,
+                        "compressed_frame_bytes": 8_300 if name == "payload-heavy" else 0,
+                        "uncompressed_json_bytes": 16_384 if name == "payload-heavy" else 0,
+                        "table_allocated_bytes": 8_900 if name == "payload-heavy" else 0,
+                        "supporting_index_allocated_bytes": 128 if name == "payload-heavy" else 0,
+                        "table_and_index_allocated_bytes": 9_028 if name == "payload-heavy" else 0,
                     },
+                    "payload_storage": (
+                        {
+                            "full_archive_allocated_bytes": archive_size,
+                            "metadata_only_allocated_bytes": 2_000,
+                            "payload_table_and_index_allocated_bytes": 9_028,
+                            "permitted_lossless_high_entropy_overhead": {
+                                "classification": "independently compressed attached telemetry may be high entropy",
+                                "counts_toward_unchanged_size_gate": True,
+                                "cross_source_or_cross_grant_sharing": False,
+                                "pruning_or_silent_drop": False,
+                                "note": "lossless frames and mappings remain included in the full-footprint gate",
+                            },
+                        }
+                        if name == "payload-heavy"
+                        else None
+                    ),
                     "reclamation": self._reclamation(
                         name, candidate_sha, sealed_size, archive_size
                     ),
@@ -609,7 +629,7 @@ class D14ArchiveGateTests(unittest.TestCase):
             "approved_read_limits": copy.deepcopy(gate.D14_APPROVED_READ_LIMITS),
             "workloads": workloads,
             "overall_size_gate_status": "FAIL",
-            "blockers": ["payload-heavy: attached telemetry payload bytes remain hot"],
+            "blockers": ["payload-heavy: size gate FAIL; retained per-source payloads exceed unchanged 30% limit"],
             "bounds_support": {
                 "measured_pager_ceiling_is_hard_bound": False,
                 "strict_pager_runtime_bound_status": "BLOCKED",
@@ -674,6 +694,14 @@ class D14ArchiveGateTests(unittest.TestCase):
         self.assertEqual(report["checks"]["v2_d14_size"]["status"], "FAIL")
         self.assertEqual(report["status"], "FAIL")
         self.assertEqual(report["workloads"]["payload-heavy"], "FAIL")
+        payload = self.evidence["workloads"][5]
+        self.assertIsNone(payload["payload_blocker"])
+        self.assertEqual(payload["payload_table"]["unsupported_hot_rows"], 0)
+        self.assertTrue(
+            payload["payload_storage"]["permitted_lossless_high_entropy_overhead"][
+                "counts_toward_unchanged_size_gate"
+            ]
+        )
         self.assertIn(
             "D14 size gate failed: per-workload ratio failures or unsupported payload blockers remain",
             report["failures"],
@@ -716,20 +744,42 @@ class D14ArchiveGateTests(unittest.TestCase):
                 report["failures"],
             )
 
-    def test_d14_gate_rejects_omitted_payload_failure_and_overclaims(self):
+    def test_d14_gate_rejects_unsupported_payload_without_blocker_and_overclaims(self):
         evidence = copy.deepcopy(self.evidence)
-        payload = evidence["workloads"][5]
-        payload["payload_blocker"] = None
-        payload["status"] = "PASS"
+        evidence["workloads"][5]["status"] = "PASS"
         report = self._evaluate(evidence)
         self.assertTrue(
-            any("unsupported hot payload blocker" in item for item in report["failures"])
+            any("status PASS contradicts computed size/blocker facts" in item for item in report["failures"])
+        )
+        evidence = copy.deepcopy(self.evidence)
+        payload = evidence["workloads"][5]
+        payload["payload_table"]["unsupported_hot_rows"] = 1
+        payload["payload_table"]["unsupported_hot_raw_bytes"] = 1024
+        report = self._evaluate(evidence)
+        self.assertTrue(
+            any("unsupported hot payload requires an explicit blocker" in item for item in report["failures"])
         )
         evidence = copy.deepcopy(self.evidence)
         evidence["workloads"][5]["payload_table"]["rows"] = 0
         report = self._evaluate(evidence)
         self.assertTrue(
-            any("retained attached payload rows/bytes" in item for item in report["failures"])
+            any("rows must be a valid nonnegative integer" in item for item in report["failures"])
+        )
+        evidence = copy.deepcopy(self.evidence)
+        evidence["workloads"][5]["payload_storage"]["permitted_lossless_high_entropy_overhead"][
+            "counts_toward_unchanged_size_gate"
+        ] = False
+        report = self._evaluate(evidence)
+        self.assertTrue(
+            any("payload exception weakens accounting or source isolation" in item for item in report["failures"])
+        )
+        evidence = copy.deepcopy(self.evidence)
+        evidence["workloads"][5]["payload_storage"]["permitted_lossless_high_entropy_overhead"][
+            "cross_source_or_cross_grant_sharing"
+        ] = True
+        report = self._evaluate(evidence)
+        self.assertTrue(
+            any("payload exception weakens accounting or source isolation" in item for item in report["failures"])
         )
         evidence = copy.deepcopy(self.evidence)
         evidence["bounds_support"]["measured_pager_ceiling_is_hard_bound"] = True

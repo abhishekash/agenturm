@@ -2946,7 +2946,7 @@ pub(crate) fn candidate_qualification_evidence(work_root: &Path) -> Result<Value
     Ok(evidence)
 }
 
-const D08R_PROOF_TESTS: [&str; 16] = [
+const D08R_PROOF_TESTS: [&str; 21] = [
     "v2_d08r_a03_candidate_scope_workerless_and_missing_rows_never_leak",
     "v2_d08r_a03_candidate_unknown_incomplete_usage_and_batch_boundary_parity",
     "v2_d08r_a04_candidate_disk_full_rolls_back_and_rejected_checkpoints_hold",
@@ -2963,6 +2963,11 @@ const D08R_PROOF_TESTS: [&str; 16] = [
     "v2_d08r_decode_memory_proof_on_candidate",
     "v2_d08r_empty_owner_pager_accounting_fails_closed",
     "v2_d08r_strict_pager_runtime_proof_on_candidate",
+    "v2_d08r_telemetry_payload_decode_limit_is_inclusive_and_bounded",
+    "v2_d08r_telemetry_payload_grants_are_explicit_and_source_isolated",
+    "v2_d08r_telemetry_payload_rejects_same_source_event_and_request_reassociation",
+    "v2_d08r_telemetry_payload_replay_correction_tamper_and_restore",
+    "v2_d14_candidate_counts_report_uncompressed_telemetry_payload_bytes",
 ];
 
 const D08R_IGNORED_CHILD_PROBES: [&str; 3] = [
@@ -2972,16 +2977,33 @@ const D08R_IGNORED_CHILD_PROBES: [&str; 3] = [
 ];
 
 fn parse_d08r_test_statuses(stdout: &str) -> BTreeMap<String, String> {
-    stdout
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("test "))
-        .filter_map(|line| line.rsplit_once(" ... "))
-        .filter_map(|(qualified_name, status)| {
-            let name = qualified_name.rsplit("::").next()?;
-            matches!(status, "ok" | "FAILED" | "ignored")
-                .then(|| (name.to_owned(), status.to_owned()))
-        })
-        .collect()
+    let mut statuses = BTreeMap::new();
+    let mut pending = None;
+    for line in stdout.lines().map(str::trim) {
+        if let Some(test_line) = line.strip_prefix("test ") {
+            pending = None;
+            let Some((qualified_name, status)) = test_line.rsplit_once(" ... ") else {
+                continue;
+            };
+            let Some(name) = qualified_name.rsplit("::").next() else {
+                continue;
+            };
+            if matches!(status, "ok" | "FAILED" | "ignored") {
+                statuses.insert(name.to_owned(), status.to_owned());
+            } else {
+                // With --nocapture, a test's stdout can appear between its
+                // `test … ...` prefix and the harness's terminal result.
+                pending = Some(name.to_owned());
+            }
+        } else if let Some(name) = pending.take() {
+            if matches!(line, "ok" | "FAILED" | "ignored") {
+                statuses.insert(name, line.to_owned());
+            } else {
+                pending = Some(name);
+            }
+        }
+    }
+    statuses
 }
 
 fn d08r_marker_fields(stdout: &str, marker: &str) -> Option<(String, BTreeMap<String, String>)> {
@@ -3005,6 +3027,16 @@ fn d08r_test_group_status(statuses: &BTreeMap<String, String>, tests: &[&str]) -
     } else {
         "BLOCKED"
     }
+}
+
+#[test]
+fn d08r_test_status_parser_handles_nocapture_markers() {
+    let stdout = "test archive::v2_d08r_decode_memory_proof_on_candidate ... D08R_DECODE_MEMORY sample=1\nmarker details\nok\ntest archive::v2_d08r_child_probe ... ignored\ntest archive::v2_d08r_regular ... ok\n";
+    let statuses = parse_d08r_test_statuses(stdout);
+    assert_eq!(statuses.len(), 3);
+    assert_eq!(statuses["v2_d08r_decode_memory_proof_on_candidate"], "ok");
+    assert_eq!(statuses["v2_d08r_child_probe"], "ignored");
+    assert_eq!(statuses["v2_d08r_regular"], "ok");
 }
 
 fn candidate_bound_d08r_evidence(candidate_sha: &str, d14_evidence: &Value) -> Value {
@@ -3134,9 +3166,37 @@ fn candidate_bound_d08r_evidence(candidate_sha: &str, d14_evidence: &Value) -> V
         },
         "blockers": [
             "D08R proofs qualify the isolated test-only candidate only; production safety and runtime enforcement remain BLOCKED",
-            "the attached telemetry payload ownership/retention path remains unresolved and no payload grant behavior is implemented"
+            "per-source telemetry payload grants and lossless frames are candidate-bound test-only; production payload enforcement/retention is unqualified and the payload-heavy size gate still fails"
         ]
     })
+}
+
+#[test]
+fn d08r_candidate_bound_evidence_reports_complete_suite_without_promoting() {
+    let candidate_sha = "a".repeat(40);
+    let evidence = candidate_bound_d08r_evidence(&candidate_sha, &json!({"workloads": []}));
+    let proof_suite = &evidence["proof_suite"];
+    assert_eq!(proof_suite["status"], "PASS");
+    assert_eq!(proof_suite["passed"], 21);
+    assert_eq!(proof_suite["failed"], 0);
+    assert_eq!(proof_suite["ignored_child_probes"], 3);
+    assert_eq!(proof_suite["all_expected_tests_present"], true);
+    assert_eq!(
+        evidence["candidate_bound_proofs"]["overall_test_suite"],
+        "PASS"
+    );
+    assert_eq!(
+        evidence["candidate_bound_proofs"]["production_safety"],
+        false
+    );
+    assert_eq!(
+        evidence["d14_gate_status"]["strict_pager_runtime_bound"],
+        "BLOCKED"
+    );
+    assert_eq!(
+        evidence["d14_gate_status"]["decode_memory_bound"],
+        "BLOCKED"
+    );
 }
 
 pub(crate) fn write_d14_runner_output(output_root: &Path) -> Result<(), String> {
