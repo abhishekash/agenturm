@@ -321,9 +321,9 @@ V5 or any candidate format.
 - Follow-up ticket: `agenturm-acy.4.9.2.1` (D08R-safety-followup), branch
   `v2/d08r-pager` in `/tmp/opencode/wt-v2-d08r-pager`, base
   `f47b9879cd6b1155128406de2932ed7291b27d79`. It changes only test-only candidate
-  query measurement scopes and the isolated pager proof; no threshold, schema,
-  production wiring, public API, decode-memory approval, or promotion change
-  was made.
+  query measurement/accounting scopes, the fail-closed cursor guard, and the
+  isolated pager proof; no threshold, schema, production wiring, public API,
+  decode-memory approval, or promotion change was made.
 - Added test-only code: `archive_lab/v2_d08r_safety.rs` (candidate-bound
   proofs), `archive_lab/v2_d08r_pcache.rs` (isolated-child SQLite PCache
   wrapper copied from D13), `archive_lab/v2_d08r_alloc.rs` (tracking allocator
@@ -400,11 +400,18 @@ V5 or any candidate format.
   (`fresh_pager=25 fresh_engine_grants=28`), keeps the same traced completed
   statements (`15`) and VM steps (`385`), matches DBSTATUS pager acquisitions
   to PCache attached grants, and remains `fresh_exact_verdict=Blocked` because
-  schema was not prewarmed. Sampled budget `1` returns
-  `sampled_outcome=incomplete` (`sampled_pager=2 sampled_engine_grants=2
-  sampled_overshoot=1 sampled_hard_verdict=Blocked
-  sampled_runtime_verdict=Blocked`), matching D13's Incomplete coverage path
-  rather than an interrupted error. The parent asserts
+  schema was not prewarmed. Sampled budget `1` fails closed with
+  `D11Error::UnsafeResume` when no cursor advances
+  (`sampled_outcome=unsafe_resume` with `sampled_pager=2
+  sampled_engine_grants=2 sampled_overshoot=1 sampled_hard_verdict=Blocked
+  sampled_runtime_verdict=Blocked`), matching D13's non-advancing cursor guard
+  rather than returning `Incomplete { before: None }`. The restored guard in
+  `query_candidate` returns `UnsafeResume` whenever an incomplete read has no
+  observed or last-processed cursor. Empty-owner reads now run through the same
+  measured accounting: `v2_d08r_empty_owner_pager_accounting_fails_closed`
+  verifies the Complete path reports measured SQL, pager, and progress work
+  with zero overshoot, and a budget-1 empty-owner read fails closed instead of
+  returning `Complete` with default work. The parent asserts
   `baseline_exact_verdict=Pass`, `exact_hard_bound_verdict=Pass`,
   `exact_runtime_verdict=Pass`, `fresh_exact_verdict=Blocked`, and both sampled
   verdicts as `Blocked`, then recomputes the status from the parsed verdicts.
@@ -456,9 +463,9 @@ Follow-up (`agenturm-acy.4.9.2.1`) validation in
 
 | Command | Result | Captured summary |
 |---|---|---|
-| `cargo test --locked -p agenturm-store --lib v2_d08r_ -- --test-threads=1` | PASS | 11 passed, 0 failed, 3 ignored (14 total; 529 filtered). |
-| `cargo test --locked -p agenturm-store --lib v2_d14_ -- --nocapture` | PASS | 23 passed, 0 failed, 2 ignored (25 total; 518 filtered). |
-| `cargo test --locked -p agenturm-store` | PASS | 873 passed, 0 failed, 14 ignored across 23 test binaries and 0 doc-tests (log `/tmp/opencode/d08r-pager-full-store-test.log`). |
+| `cargo test --locked -p agenturm-store --lib v2_d08r_ -- --test-threads=1` | PASS | 12 passed, 0 failed, 3 ignored (15 total; 529 filtered). |
+| `cargo test --locked -p agenturm-store --lib v2_d14_ -- --nocapture` | PASS | 23 passed, 0 failed, 2 ignored (25 total; 519 filtered). |
+| `cargo test --locked -p agenturm-store` | PASS | 874 passed, 0 failed, 14 ignored across 23 test binaries and 0 doc-tests (log `/tmp/opencode/d08r-pager-full-store-test.log`). |
 | `cargo fmt --all -- --check` | PASS | Formatting clean. |
 | `cargo clippy --locked -p agenturm-store --all-targets -- -D warnings` | PASS | Strict Clippy clean. |
 | `git diff --check` | PASS | No whitespace errors. |

@@ -2572,10 +2572,24 @@ fn v2_d08r_strict_pager_child_probe() {
         sampled_vm_steps,
         sampled_callbacks,
     ) = match &sampled_run.outcome {
+        Err(D11Error::UnsafeResume(message)) => {
+            assert_eq!(
+                *message, "candidate bounded read stopped before advancing a cursor",
+                "sampled budget 1 without an advanced cursor must fail closed"
+            );
+            let pager = sampled_run.pager.page_acquisitions();
+            ("unsafe_resume", pager, pager.saturating_sub(1), 0, 0, 0)
+        }
         Ok(result) => {
             assert!(
-                matches!(result.coverage, RangeCoverage::Incomplete { .. }),
-                "sampled pager budget must return incomplete coverage"
+                matches!(
+                    result.coverage,
+                    RangeCoverage::Incomplete {
+                        before: Some(_),
+                        ..
+                    }
+                ),
+                "sampled pager budget may only return Incomplete with an advanced cursor"
             );
             assert!(
                 result.work.pager_page_acquisitions > 1,
@@ -2591,8 +2605,18 @@ fn v2_d08r_strict_pager_child_probe() {
                 result.work.progress_callbacks,
             )
         }
-        Err(error) => panic!("sampled pager budget must return Incomplete coverage: {error:?}"),
+        Err(error) => {
+            panic!("sampled pager budget must fail closed with UnsafeResume: {error:?}")
+        }
     };
+    assert!(
+        sampled_pager > 1,
+        "sampled pager budget must acquire beyond budget 1: {sampled_pager}"
+    );
+    assert!(
+        sampled_overshoot >= 1,
+        "sampled pager accounting must report overshoot beyond budget 1: {sampled_overshoot}"
+    );
     let sampled_hard_verdict = hard_pager_bound_verdict(
         PagerEnforcement::SampledSqliteProgress,
         1,
@@ -2734,6 +2758,53 @@ fn v2_d08r_strict_pager_runtime_proof_on_candidate() {
         "strict pager runtime bound must close with both negative controls blocked: {evidence}"
     );
     println!("{evidence}");
+}
+
+#[test]
+fn v2_d08r_empty_owner_pager_accounting_fails_closed() {
+    let scratch = Scratch::new("d08r-empty-owner");
+    let path = scratch.root.join("pager.sqlite");
+    let _grant = seed_pager_candidate(&path).expect("seed pager candidate");
+    let archive = CandidateStore::open_existing(&path).expect("open pager candidate");
+    let snapshot = archive.snapshot().expect("pager snapshot");
+    let complete_query = RangeHistoryQuery {
+        limit: 64,
+        snapshot_id: Some(snapshot.snapshot_id),
+        source_id: Some(D08R_SOURCE_A),
+        session_id: None,
+        turn_id: None,
+        worker_filter: None,
+        before: None,
+        authorized_owners: &[],
+        latest_revision_only: false,
+        budgets: pager_budgets(10_000_000),
+    };
+    let complete = archive
+        .query_candidate_in(&complete_query, snapshot.clone(), |_| true)
+        .expect("empty-owner query");
+    assert!(matches!(complete.coverage, RangeCoverage::Complete));
+    assert!(complete.page.observations.is_empty());
+    assert!(
+        complete.work.pager_page_acquisitions > 0
+            && complete.work.completed_sql_statements > 0
+            && complete.work.sqlite_vm_steps > 0
+            && complete.work.progress_callbacks > 0,
+        "empty-owner read must report measured SQL/pager work, got {:?}",
+        complete.work
+    );
+    assert_eq!(complete.work.pager_page_acquisition_overshoot, 0);
+
+    let tight_query = RangeHistoryQuery {
+        budgets: pager_budgets(1),
+        ..complete_query
+    };
+    let error = archive
+        .query_candidate_in(&tight_query, snapshot, |_| true)
+        .expect_err("empty-owner overshoot must fail closed instead of Complete");
+    assert!(
+        matches!(error, D11Error::UnsafeResume(_)),
+        "empty-owner overshoot must fail closed with UnsafeResume, got {error:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

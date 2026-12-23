@@ -2913,7 +2913,6 @@ where
         latest_cache: BTreeMap::new(),
         has_hot: false,
     };
-    let mut owners_empty = false;
     let run_result: Result<(), D11Error> = (|| {
         let coverage_watermark: Option<i64> = connection
             .query_row(
@@ -2956,7 +2955,6 @@ where
             owners.insert(owner.clone());
         }
         if owners.is_empty() {
-            owners_empty = true;
             return Ok(());
         }
         let mut streams = Vec::new();
@@ -2997,17 +2995,6 @@ where
         .snapshot()
         .map_err(|error| D11Error::Metrics(error.to_string()))?;
     drop(progress_guard);
-    if owners_empty {
-        return Ok(RangeHistoryResult {
-            page: ObservationPage {
-                observations: Vec::new(),
-                has_more: false,
-                snapshot_id: snapshot.snapshot_id,
-            },
-            coverage: RangeCoverage::Complete,
-            work: RangeWork::default(),
-        });
-    }
     match run_result {
         Ok(()) => {}
         Err(D11Error::BudgetIncomplete) => {
@@ -3060,11 +3047,15 @@ where
                 revision: observation.revision,
                 snapshot_id: snapshot.snapshot_id,
             })
-            .or(engine.last_processed)
-            .or_else(|| query.before.cloned());
+            .or(engine.last_processed);
+        let Some(before) = before else {
+            return Err(D11Error::UnsafeResume(
+                "candidate bounded read stopped before advancing a cursor",
+            ));
+        };
         RangeCoverage::Incomplete {
             snapshot_id: snapshot.snapshot_id,
-            before,
+            before: Some(before),
         }
     } else {
         RangeCoverage::Complete
