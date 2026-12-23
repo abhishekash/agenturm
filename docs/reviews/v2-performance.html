@@ -101,7 +101,27 @@ The evidence document contains <code>platforms.linux-x86_64</code> and
 <code>storage</code> record, and a <code>recovery</code> record.
 <code>scripts/benchmark-macos-cockpit.py</code> now emits p50 and p99 alongside
 median and p95; p95 and p99 remain <code>null</code> for fewer than five
-samples. No existing budget or tolerance was changed.
+samples. The harness now defaults to at least 12 warm launch samples, at least
+200 post-warmup interactions per measured interaction type, a 60-second idle CPU
+sampling window, peak RSS and logical/physical I/O, WAL state and maintenance
+stalls, recovery checks, whole-store bytes, 1, 7, 30, and 90 simulated retention
+days, and a million-event scenario with 1,000,000 observations across at least
+201 sessions reporting <code>million_event_roster_refresh_ms</code>. Synthetic
+unit tests build a generated report with synthetic storage and recovery evidence
+to prove it passes the validator, and prove that missing samples, idle evidence,
+or million-event evidence fails. No existing budget or tolerance was changed.
+</p>
+
+<p>
+The <code>million_event_roster_refresh_ms</code> workload opens the cockpit on
+the seeded million-observation fixture and waits for the initial 200-session
+page (the 201 synthetic source sessions plus a Pi source session). For each
+launch it appends one event through the normal watcher/collector ingestion path
+to the oldest synthetic session below the page boundary, using a timestamp that
+moves that session to the top, and times until the same open cockpit renders
+the refreshed page. Initial launch and roster loading, selection redraw, and
+the plan's SQLite summary/cursor/query-plan comparisons are outside this
+harness metric.
 </p>
 
 <h2>Named cases</h2>
@@ -140,7 +160,8 @@ samples. No existing budget or tolerance was changed.
 <h2>Current blockers and honest status</h2>
 <ul>
 <li>No native Linux plus Apple Silicon H02 evidence bundle is attached here. The tests use synthetic records only to exercise the validator and cannot qualify a release. Existing Linux PTY and four-repeat store measurements in <code>docs/cockpit-performance-results.md</code> and <code>docs/reviews/v2-compact.md</code> are not a substitute for the required paired native runners.</li>
-<li>The default D-035 <code>prompt-rename</code> scenario records 72 selection samples over 12 launches and a 5-second default duration, and the default harness does not emit the required million-event scenario or 1,000,000-observation manifest, so its current output does not satisfy H02's 200-interaction-per-type, 60-second idle, or million-event requirements. The validator intentionally rejects such a report as H02 evidence; no sample count or threshold was lowered to admit it.</li>
+<li>The prior D-035 harness default recorded 72 selection samples over 12 launches and a 5-second default duration, and did not emit the required million-event scenario or 1,000,000-observation manifest. The validator intentionally rejected such a report as H02 evidence; no sample count or threshold was lowered to admit it. The harness now defaults to 12 warm launches, 200 post-warmup interactions per measured interaction type, a 60-second idle window, simulated retention days, whole-store and recovery accounting, and the million-event scenario, but no native paired evidence bundle has yet been generated with those defaults, so H02 qualification is still not claimed.</li>
+<li>The <code>million_event_roster_refresh_ms</code> harness workload measures the open cockpit's 200-session roster refresh after one event is appended through the watcher/collector path. It excludes initial launch/roster loading and selection redraw, and does not assert the per-source summary, cursor, or query-plan comparisons in the plan's acceptance workload.</li>
 <li>The compact roster-refresh p95 regression against the indexed legacy arm recorded in the C10 review remains an open measured blocker, and no native Apple Silicon H02 evidence exists for that path.</li>
 <li>C10/D08 storage savings remain owned by their separate gates; this validator requires equivalent accounting and complete long-running storage evidence but does not invent missing savings numbers or claim production acceptance.</li>
 </ul>
