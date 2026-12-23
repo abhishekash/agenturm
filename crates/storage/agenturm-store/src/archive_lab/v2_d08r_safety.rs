@@ -12,7 +12,7 @@ use super::v2_d14_parity::{
 use super::*;
 use crate::archive_lab_ranges::{D11Error, RangeHistoryResult};
 use crate::evidence_codec::{
-    DECOMPRESS_STACK_SCRATCH_BYTES, HEADER_BYTES, MAX_BLOCK_FRAME_BYTES, MAX_BLOCK_RECORDS,
+    DECOMPRESS_STACK_SCRATCH_BYTES, MAX_BLOCK_COMPRESSED_BYTES, MAX_BLOCK_RECORDS,
     MAX_BLOCK_UNCOMPRESSED_BYTES,
 };
 use crate::v2_d08r_alloc as alloc;
@@ -25,6 +25,7 @@ use rusqlite::types::Value;
 use std::collections::BTreeSet;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
+use std::sync::Barrier;
 use std::time::Instant;
 
 const D08R_SOURCE_A: &str = SOURCE_IDS[0];
@@ -39,6 +40,22 @@ const MEMORY_CHILD_ENV: &str = "AGENTURM_V2_D08R_MEMORY_CHILD";
 const MEMORY_CHILD_FILTER: &str = "v2_d08r_decode_memory_child_probe";
 const MEMORY_CHILD_MARKER: &str = "D08R_MEMORY_CHILD_PEAK ";
 const MEMORY_EVIDENCE_MARKER: &str = "D08R_DECODE_MEMORY_VERDICT ";
+const DECODE_SESSION: &str = "session-decode";
+const DECODE_MEMORY_REPEAT_READS: usize = 16;
+const DECODE_MEMORY_CONCURRENT_READERS: usize = 4;
+const DECODE_IDENTIFIER_FIELD_MAX_BYTES: usize = 512;
+const DECODE_MIN_IDENTITY_FIELD_BYTES: usize = 2;
+const DECODE_EVENT_ID_MAX_BYTES: usize = 256;
+const DECODE_PREDECODE_REJECTION_MAX_BYTES: u64 = 128 * 1024;
+const OWNER_DECODE_MEMORY_DECISION: &str = "2026-12-23";
+// D10 compact header is 88 fixed bytes plus at most 1024 variable bytes.
+const D10_MAX_HEADER_BYTES: usize = 88 + 1024;
+const D10_MAX_FRAME_BYTES: usize = D10_MAX_HEADER_BYTES + MAX_BLOCK_COMPRESSED_BYTES;
+const D10_METADATA_VERSION_OFFSET: usize = 12;
+const D10_RECORD_COUNT_OFFSET: usize = 14;
+const D10_UNCOMPRESSED_LEN_OFFSET: usize = 16;
+const D10_COMPRESSED_LEN_OFFSET: usize = 20;
+const D10_METADATA_VERSION: u16 = 1;
 
 fn usage_row(
     event_id: &str,
@@ -75,7 +92,7 @@ fn tool_row(
     revision: u32,
     session: &str,
     observed_at_unix_ns: u64,
-    _result: &str,
+    result: &str,
 ) -> StoredObservation {
     StoredObservation {
         event_id: event_id.to_owned(),
@@ -90,7 +107,7 @@ fn tool_row(
         observed_at_unix_ns,
         kind: ObservationKind::Tool {
             category: "other".into(),
-            result: "succeeded".into(),
+            result: result.to_owned(),
         },
     }
 }
@@ -2877,8 +2894,17 @@ enum DecodeMemoryApproval {
     },
 }
 
-const DECODE_MEMORY_APPROVAL: DecodeMemoryApproval = DecodeMemoryApproval::Missing;
-const DECODE_MEMORY_OWNER_DECISION_REQUIRED: &str = "owner approval of numeric limits for four decoder units: max_peak_requested_bytes, max_retained_requested_bytes, max_stack_scratch_bytes, max_process_peak_kib";
+// Owner decision 2026-12-23 approves these inclusive initial ceilings for
+// the isolated candidate-bound decoder probe only; they are not production
+// safety bounds.
+const OWNER_APPROVED_DECODE_MEMORY_APPROVAL: DecodeMemoryApproval =
+    DecodeMemoryApproval::Approved {
+        max_peak_requested_bytes: 1_048_576,
+        max_retained_requested_bytes: 524_288,
+        max_stack_scratch_bytes: 32_768,
+        max_process_peak_kib: 65_536,
+    };
+const DECODE_MEMORY_APPROVAL: DecodeMemoryApproval = OWNER_APPROVED_DECODE_MEMORY_APPROVAL;
 
 fn decode_memory_verdict(
     approval: DecodeMemoryApproval,
@@ -3510,34 +3536,241 @@ fn v2_d08r_empty_owner_pager_accounting_fails_closed() {
 // Strict decode-memory evidence on the candidate SHA
 // ---------------------------------------------------------------------------
 
-fn seed_decode_candidate(path: &Path) -> Result<(GrantHandle, String), String> {
+fn decode_random_text(index: usize, salt: u64, len: usize) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut state = (index as u64 + 1)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(salt.wrapping_mul(0xD1B5_4A32_D192_ED03));
+    let mut text = String::with_capacity(len);
+    for _ in 0..len {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = state;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^= mixed >> 31;
+        text.push(ALPHABET[(mixed % ALPHABET.len() as u64) as usize] as char);
+    }
+    text
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DecodeRowPad {
+    identity_extra: usize,
+    event_extra: usize,
+}
+
+fn decode_identity_text(index: usize, salt: u64, len: usize) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    assert!(len >= DECODE_MIN_IDENTITY_FIELD_BYTES);
+    let mut text = String::with_capacity(len);
+    text.push(ALPHABET[index % ALPHABET.len()] as char);
+    text.push(ALPHABET[(index / ALPHABET.len()) % ALPHABET.len()] as char);
+    text.push_str(&decode_random_text(index, salt, len - 2));
+    text
+}
+
+fn decode_tool_row(index: usize, pad: DecodeRowPad) -> StoredObservation {
+    let prefix = format!("decode-event-{index:03}-");
+    let event_capacity = DECODE_EVENT_ID_MAX_BYTES - prefix.len();
+    let identity_capacity =
+        3 * (DECODE_IDENTIFIER_FIELD_MAX_BYTES - DECODE_MIN_IDENTITY_FIELD_BYTES);
+    assert!(pad.identity_extra <= identity_capacity);
+    assert!(pad.event_extra < event_capacity);
+    let mut remaining = pad.identity_extra;
+    let mut take = |max: usize| {
+        let extra = remaining.min(max - DECODE_MIN_IDENTITY_FIELD_BYTES);
+        remaining -= extra;
+        DECODE_MIN_IDENTITY_FIELD_BYTES + extra
+    };
+    let worker_len = take(DECODE_IDENTIFIER_FIELD_MAX_BYTES);
+    let turn_len = take(DECODE_IDENTIFIER_FIELD_MAX_BYTES);
+    let operation_len = take(DECODE_IDENTIFIER_FIELD_MAX_BYTES);
+    assert_eq!(remaining, 0);
+    let event_id = format!(
+        "{prefix}{}",
+        decode_random_text(index, 4, 1 + pad.event_extra)
+    );
+    let mut row = tool_row(
+        &event_id,
+        0,
+        DECODE_SESSION,
+        BASE_TIME_NS + 110_000 + index as u64,
+        "succeeded",
+    );
+    row.identity.worker_id = Some(decode_identity_text(index, 1, worker_len));
+    row.identity.turn_id = Some(decode_identity_text(index, 2, turn_len));
+    row.identity.operation_id = Some(decode_identity_text(index, 3, operation_len));
+    row
+}
+
+fn seed_decode_candidate_rows(
+    path: &Path,
+    pads: &[DecodeRowPad],
+) -> Result<(GrantHandle, String), String> {
+    assert_eq!(pads.len(), MAX_BLOCK_RECORDS);
     let mut archive = CandidateStore::create_fresh(path)?;
     let grant = persist_tool_grant(
         &mut archive,
         D08R_SOURCE_A,
         "d08r:decode-memory",
-        &["session-decode"],
+        &[DECODE_SESSION],
     )?;
-    let rows: Vec<StoredObservation> = (0..64)
-        .map(|index| {
-            tool_row(
-                &format!("decode-event-{index:03}"),
-                0,
-                "session-decode",
-                BASE_TIME_NS + 110_000 + index as u64,
-                &"d".repeat(1024),
-            )
-        })
+    let rows: Vec<StoredObservation> = pads
+        .iter()
+        .enumerate()
+        .map(|(index, &pad)| decode_tool_row(index, pad))
         .collect();
     let batch = make_batch(D08R_SOURCE_A, None, "decode-1", rows);
     admit_committed(&mut archive, &batch)?;
-    archive.compact_grant(&grant.handle, &[Some("session-decode".to_owned())])?;
+    archive.compact_grant(&grant.handle, &[Some(DECODE_SESSION.to_owned())])?;
     checkpoint_truncate(archive.diagnostic_connection(), "decode seed")?;
     archive.check_integrity()?;
-    Ok((grant.handle, "session-decode".to_owned()))
+    Ok((grant.handle, DECODE_SESSION.to_owned()))
 }
 
-fn decode_read_measurement(
+#[derive(Debug, Clone, Copy)]
+struct DecodeBlockStats {
+    blocks: u64,
+    records: u64,
+    uncompressed_bytes: u64,
+    compressed_bytes: u64,
+    frame_bytes: u64,
+    header_len: u64,
+}
+
+fn decode_block_stats(archive: &CandidateStore) -> Result<DecodeBlockStats, String> {
+    let (blocks, records, uncompressed, compressed, frame_bytes, header_len): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = archive
+        .diagnostic_connection()
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(record_count), 0),
+                    COALESCE(SUM(uncompressed_len), 0),
+                    COALESCE(SUM(compressed_len), 0),
+                    COALESCE(SUM(length(frame)), 0),
+                    COALESCE(MIN(header_len), 0)
+             FROM d10_compact_blocks",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .map_err(|error| format!("decode block stats: {error}"))?;
+    Ok(DecodeBlockStats {
+        blocks: blocks as u64,
+        records: records as u64,
+        uncompressed_bytes: uncompressed as u64,
+        compressed_bytes: compressed as u64,
+        frame_bytes: frame_bytes as u64,
+        header_len: header_len as u64,
+    })
+}
+
+struct DecodeMaxCandidateSeed {
+    grant: GrantHandle,
+    session: String,
+    stats: DecodeBlockStats,
+}
+
+fn seed_decode_max_candidate(path: &Path) -> Result<DecodeMaxCandidateSeed, String> {
+    let baseline_path = path.with_file_name("decode-baseline.sqlite");
+    let baseline_pads = vec![DecodeRowPad::default(); MAX_BLOCK_RECORDS];
+    let _ = seed_decode_candidate_rows(&baseline_path, &baseline_pads)?;
+    let baseline_archive = CandidateStore::open_existing(&baseline_path)?;
+    let baseline = decode_block_stats(&baseline_archive)?;
+    assert_eq!(baseline.blocks, 1, "baseline decode seed must be one block");
+    assert_eq!(
+        baseline.records, MAX_BLOCK_RECORDS as u64,
+        "baseline decode seed must hold 128 records"
+    );
+    assert!(
+        baseline.uncompressed_bytes < MAX_BLOCK_UNCOMPRESSED_BYTES as u64,
+        "baseline decode block must fit under the 256 KiB limit: {baseline:?}"
+    );
+    drop(baseline_archive);
+
+    let extra = MAX_BLOCK_UNCOMPRESSED_BYTES as u64 - baseline.uncompressed_bytes;
+    // Identity bytes occur three times in envelope/payload/metadata; event bytes
+    // occur four times. Solve the exact encoded size with both bounded fields.
+    let identity_capacity = MAX_BLOCK_RECORDS
+        * 3
+        * (DECODE_IDENTIFIER_FIELD_MAX_BYTES - DECODE_MIN_IDENTITY_FIELD_BYTES);
+    let event_capacity = MAX_BLOCK_RECORDS * (DECODE_EVENT_ID_MAX_BYTES - 1 - 17);
+    let mut event_extra = 0_usize;
+    while 4 * event_extra as u64 > extra || !(extra - 4 * event_extra as u64).is_multiple_of(3) {
+        event_extra += 1;
+    }
+    let identity_extra = ((extra - 4 * event_extra as u64) / 3) as usize;
+    assert!(
+        identity_extra <= identity_capacity,
+        "identity padding exceeds valid identifier limits"
+    );
+    assert!(
+        event_extra <= event_capacity,
+        "event padding exceeds valid event-id limits"
+    );
+    let identity_each = identity_extra / MAX_BLOCK_RECORDS;
+    let identity_remainder = identity_extra % MAX_BLOCK_RECORDS;
+    let event_each = event_extra / MAX_BLOCK_RECORDS;
+    let event_remainder = event_extra % MAX_BLOCK_RECORDS;
+    let pads: Vec<DecodeRowPad> = (0..MAX_BLOCK_RECORDS)
+        .map(|index| DecodeRowPad {
+            identity_extra: identity_each + usize::from(index < identity_remainder),
+            event_extra: event_each + usize::from(index < event_remainder),
+        })
+        .collect();
+    let (grant, session) = seed_decode_candidate_rows(path, &pads)?;
+    let archive = CandidateStore::open_existing(path)?;
+    let stats = decode_block_stats(&archive)?;
+    assert_eq!(
+        stats.blocks, 1,
+        "max decode seed must be one block: {stats:?}"
+    );
+    assert_eq!(
+        stats.records, MAX_BLOCK_RECORDS as u64,
+        "max decode seed must hold 128 records: {stats:?}"
+    );
+    assert_eq!(
+        stats.uncompressed_bytes, MAX_BLOCK_UNCOMPRESSED_BYTES as u64,
+        "max decode seed must hit the exact 256 KiB uncompressed limit: {stats:?}"
+    );
+    assert_eq!(
+        stats.frame_bytes,
+        stats.header_len + stats.compressed_bytes,
+        "max decode frame length must match header plus compressed length: {stats:?}"
+    );
+    assert!(
+        stats.header_len <= D10_MAX_HEADER_BYTES as u64,
+        "max decode header exceeds the 1112-byte bound: {stats:?}"
+    );
+    assert!(
+        stats.compressed_bytes <= MAX_BLOCK_COMPRESSED_BYTES as u64,
+        "max decode compressed block exceeds the 512 KiB bound: {stats:?}"
+    );
+    assert!(
+        stats.frame_bytes <= D10_MAX_FRAME_BYTES as u64,
+        "max decode frame exceeds the D10 frame bound: {stats:?}"
+    );
+    Ok(DecodeMaxCandidateSeed {
+        grant,
+        session,
+        stats,
+    })
+}
+
+fn decode_max_read_measurement(
     archive: &CandidateStore,
     grant: &GrantHandle,
     session: &str,
@@ -3547,17 +3780,139 @@ fn decode_read_measurement(
         .expect("decode owner")
         .owner;
     let (result, measurement) = alloc::measure(|| {
-        query_candidate_rows(archive, D08R_SOURCE_A, Some(session), &[owner], false, 128)
+        query_candidate_rows(
+            archive,
+            D08R_SOURCE_A,
+            Some(session),
+            &[owner],
+            false,
+            MAX_BLOCK_RECORDS,
+        )
     });
     let (rows, work) = result.expect("decode candidate query");
-    assert_eq!(rows.len(), 64, "decode query must return all archived rows");
+    assert_eq!(
+        rows.len(),
+        MAX_BLOCK_RECORDS,
+        "decode query must return all 128 archived rows"
+    );
     assert!(
         work.block_reads >= 1,
         "decode query must read archived block"
     );
-    assert!(work.decoded_records >= 64);
-    assert!(work.decoded_bytes > 0);
+    assert_eq!(
+        work.decoded_records, MAX_BLOCK_RECORDS,
+        "decode query must decode exactly 128 records"
+    );
+    assert_eq!(
+        work.decoded_bytes, MAX_BLOCK_UNCOMPRESSED_BYTES,
+        "decode query must decode the exact 256 KiB block"
+    );
     (work.decoded_bytes as u64, measurement, work)
+}
+
+fn measure_rejected_query(
+    path: &Path,
+    grant: &GrantHandle,
+    session: &str,
+) -> (String, alloc::AllocationMeasurement) {
+    let archive = CandidateStore::open_existing(path).expect("open rejected-declaration candidate");
+    let owner = archive
+        .authenticate_session(grant, Some(session.to_owned()))
+        .expect("rejected-declaration owner")
+        .owner;
+    let (result, measurement) =
+        alloc::measure(|| run_query_against(&archive, D08R_SOURCE_A, Some(session), &[owner]));
+    let error = result.expect_err("oversized or corrupt declaration must be rejected");
+    (error, measurement)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ConcurrentDecodeMeasurement {
+    readers: u64,
+    max_heap_peak_bytes: u64,
+    max_heap_retained_bytes: u64,
+    max_alloc_calls: u64,
+    decoded_records: u64,
+    decoded_bytes: u64,
+}
+
+fn concurrent_decode_max_reads(
+    path: &Path,
+    grant: &GrantHandle,
+    session: &str,
+) -> Result<ConcurrentDecodeMeasurement, String> {
+    let barrier = Barrier::new(DECODE_MEMORY_CONCURRENT_READERS);
+    let outcomes = std::thread::scope(|scope| -> Result<Vec<_>, String> {
+        let mut handles = Vec::with_capacity(DECODE_MEMORY_CONCURRENT_READERS);
+        for reader in 0..DECODE_MEMORY_CONCURRENT_READERS {
+            let barrier = &barrier;
+            let grant = grant.clone();
+            let session = session.to_owned();
+            let path = path.to_path_buf();
+            handles.push(scope.spawn(
+                move || -> Result<(alloc::AllocationMeasurement, WorkTotals), String> {
+                    let archive = CandidateStore::open_existing(&path)
+                        .map_err(|error| format!("concurrent reader {reader} open: {error}"))?;
+                    let owner = archive
+                        .authenticate_session(&grant, Some(session.clone()))
+                        .map_err(|error| format!("concurrent reader {reader} auth: {error:?}"))?
+                        .owner;
+                    barrier.wait();
+                    let (result, measurement) = alloc::measure(|| {
+                        query_candidate_rows(
+                            &archive,
+                            D08R_SOURCE_A,
+                            Some(&session),
+                            &[owner],
+                            false,
+                            MAX_BLOCK_RECORDS,
+                        )
+                    });
+                    let (rows, work) = result
+                        .map_err(|error| format!("concurrent reader {reader} query: {error}"))?;
+                    if rows.len() != MAX_BLOCK_RECORDS
+                        || work.decoded_records != MAX_BLOCK_RECORDS
+                        || work.decoded_bytes != MAX_BLOCK_UNCOMPRESSED_BYTES
+                    {
+                        return Err(format!(
+                            "concurrent reader {reader} produced unexpected rows/work: rows={} work={work:?}",
+                            rows.len()
+                        ));
+                    }
+                    Ok((measurement, work))
+                },
+            ));
+        }
+        let mut outcomes = Vec::with_capacity(DECODE_MEMORY_CONCURRENT_READERS);
+        for handle in handles {
+            outcomes.push(
+                handle
+                    .join()
+                    .map_err(|_| "concurrent decode reader panicked".to_owned())??,
+            );
+        }
+        Ok(outcomes)
+    })?;
+    let mut max_heap_peak_bytes = 0_u64;
+    let mut max_heap_retained_bytes = 0_u64;
+    let mut max_alloc_calls = 0_u64;
+    let mut decoded_records = 0_u64;
+    let mut decoded_bytes = 0_u64;
+    for (measurement, work) in &outcomes {
+        max_heap_peak_bytes = max_heap_peak_bytes.max(measurement.peak_delta_bytes);
+        max_heap_retained_bytes = max_heap_retained_bytes.max(measurement.retained_delta_bytes);
+        max_alloc_calls = max_alloc_calls.max(measurement.alloc_calls);
+        decoded_records += work.decoded_records as u64;
+        decoded_bytes += work.decoded_bytes as u64;
+    }
+    Ok(ConcurrentDecodeMeasurement {
+        readers: outcomes.len() as u64,
+        max_heap_peak_bytes,
+        max_heap_retained_bytes,
+        max_alloc_calls,
+        decoded_records,
+        decoded_bytes,
+    })
 }
 
 #[test]
@@ -3568,32 +3923,85 @@ fn v2_d08r_decode_memory_child_probe() {
     }
     let scratch = Scratch::new("d08r-memory-child");
     let path = scratch.root.join("decode.sqlite");
-    let (grant, session) = seed_decode_candidate(&path).expect("seed decode child");
+    let seed = seed_decode_max_candidate(&path).expect("seed max decode child");
     let archive = CandidateStore::open_existing(&path).expect("reopen decode child");
-    // Warm one read before measuring process peak.
-    let (_, warm, _) = decode_read_measurement(&archive, &grant, &session);
-    let (_, hwm_before) = alloc::process_memory_kib();
-    let mut max_peak = 0_u64;
-    let mut max_retained = 0_u64;
-    let mut max_alloc_calls = 0_u64;
+    let (warm_decoded_bytes, _, _) =
+        decode_max_read_measurement(&archive, &seed.grant, &seed.session);
+    assert_eq!(warm_decoded_bytes, MAX_BLOCK_UNCOMPRESSED_BYTES as u64);
+    let (_, pre_repeat_process_peak_kib) = alloc::process_memory_kib();
+
+    let mut sequential_heap_peak_bytes = 0_u64;
+    let mut sequential_heap_retained_bytes = 0_u64;
+    let mut sequential_alloc_calls = 0_u64;
     let mut decoded_records = 0_u64;
-    for _ in 0..32 {
+    for _ in 0..DECODE_MEMORY_REPEAT_READS {
         let (decoded_bytes, measurement, work) =
-            decode_read_measurement(&archive, &grant, &session);
-        max_peak = max_peak.max(measurement.peak_delta_bytes.max(decoded_bytes));
-        max_retained = max_retained.max(measurement.retained_delta_bytes);
-        max_alloc_calls = max_alloc_calls.max(measurement.alloc_calls);
+            decode_max_read_measurement(&archive, &seed.grant, &seed.session);
+        assert_eq!(decoded_bytes, MAX_BLOCK_UNCOMPRESSED_BYTES as u64);
+        sequential_heap_peak_bytes =
+            sequential_heap_peak_bytes.max(measurement.peak_delta_bytes.max(decoded_bytes));
+        sequential_heap_retained_bytes =
+            sequential_heap_retained_bytes.max(measurement.retained_delta_bytes);
+        sequential_alloc_calls = sequential_alloc_calls.max(measurement.alloc_calls);
         decoded_records += work.decoded_records as u64;
     }
-    let (_, hwm_after) = alloc::process_memory_kib();
-    let process_peak = hwm_before.max(hwm_after);
-    let _ = warm;
+    let (_, sequential_process_peak_kib) = alloc::process_memory_kib();
+    let concurrent = concurrent_decode_max_reads(&path, &seed.grant, &seed.session)
+        .expect("concurrent decode max reads");
+    let (_, concurrent_process_peak_kib) = alloc::process_memory_kib();
+    let (rss_after_kib, post_peak_kib) = alloc::process_memory_kib();
+    let process_peak_kib = pre_repeat_process_peak_kib
+        .max(sequential_process_peak_kib)
+        .max(concurrent_process_peak_kib)
+        .max(post_peak_kib);
+    let child_heap_peak_bytes = sequential_heap_peak_bytes.max(concurrent.max_heap_peak_bytes);
+    let child_heap_retained_bytes =
+        sequential_heap_retained_bytes.max(concurrent.max_heap_retained_bytes);
+    let child_alloc_calls = sequential_alloc_calls.max(concurrent.max_alloc_calls);
     println!(
-        "{MEMORY_CHILD_MARKER}process_peak_kib={process_peak} child_heap_peak_bytes={max_peak} child_heap_retained_bytes={max_retained} child_alloc_calls={max_alloc_calls} decoded_records={decoded_records} iterations=32"
+        "{MEMORY_CHILD_MARKER}process_peak_kib={process_peak_kib} pre_repeat_process_peak_kib={pre_repeat_process_peak_kib} sequential_process_peak_kib={sequential_process_peak_kib} concurrent_process_peak_kib={concurrent_process_peak_kib} rss_after_kib={rss_after_kib} child_heap_peak_bytes={child_heap_peak_bytes} child_heap_retained_bytes={child_heap_retained_bytes} child_alloc_calls={child_alloc_calls} sequential_heap_peak_bytes={sequential_heap_peak_bytes} sequential_heap_retained_bytes={sequential_heap_retained_bytes} sequential_alloc_calls={sequential_alloc_calls} concurrent_heap_peak_bytes={} concurrent_heap_retained_bytes={} concurrent_alloc_calls={} iterations={DECODE_MEMORY_REPEAT_READS} decoded_records={decoded_records} decoded_bytes={} concurrent_readers={} concurrent_decoded_records={} concurrent_decoded_bytes={} uncompressed_bytes={} compressed_bytes={} frame_bytes={} block_header_bytes={}",
+        concurrent.max_heap_peak_bytes,
+        concurrent.max_heap_retained_bytes,
+        concurrent.max_alloc_calls,
+        warm_decoded_bytes * DECODE_MEMORY_REPEAT_READS as u64,
+        concurrent.readers,
+        concurrent.decoded_records,
+        concurrent.decoded_bytes,
+        seed.stats.uncompressed_bytes,
+        seed.stats.compressed_bytes,
+        seed.stats.frame_bytes,
+        seed.stats.header_len,
     );
 }
 
-fn parse_memory_child_peak(stdout: &str) -> (u64, u64, u64, u64, u64) {
+#[derive(Debug, Clone, Copy)]
+struct MemoryChildEvidence {
+    process_peak_kib: u64,
+    pre_repeat_process_peak_kib: u64,
+    sequential_process_peak_kib: u64,
+    concurrent_process_peak_kib: u64,
+    child_heap_peak_bytes: u64,
+    child_heap_retained_bytes: u64,
+    child_alloc_calls: u64,
+    sequential_heap_peak_bytes: u64,
+    sequential_heap_retained_bytes: u64,
+    sequential_alloc_calls: u64,
+    concurrent_heap_peak_bytes: u64,
+    concurrent_heap_retained_bytes: u64,
+    concurrent_alloc_calls: u64,
+    iterations: u64,
+    decoded_records: u64,
+    decoded_bytes: u64,
+    concurrent_readers: u64,
+    concurrent_decoded_records: u64,
+    concurrent_decoded_bytes: u64,
+    uncompressed_bytes: u64,
+    compressed_bytes: u64,
+    frame_bytes: u64,
+    block_header_bytes: u64,
+}
+
+fn parse_memory_child_peak(stdout: &str) -> MemoryChildEvidence {
     let marker_line = stdout
         .lines()
         .find_map(|line| line.find(MEMORY_CHILD_MARKER).map(|offset| &line[offset..]))
@@ -3608,16 +4016,39 @@ fn parse_memory_child_peak(stdout: &str) -> (u64, u64, u64, u64, u64) {
             )
         })
         .collect();
-    (
-        fields["process_peak_kib"],
-        fields["child_heap_peak_bytes"],
-        fields["child_heap_retained_bytes"],
-        fields["child_alloc_calls"],
-        fields["decoded_records"],
-    )
+    let field = |name: &str| {
+        *fields
+            .get(name)
+            .unwrap_or_else(|| panic!("missing memory child field {name}"))
+    };
+    MemoryChildEvidence {
+        process_peak_kib: field("process_peak_kib"),
+        pre_repeat_process_peak_kib: field("pre_repeat_process_peak_kib"),
+        sequential_process_peak_kib: field("sequential_process_peak_kib"),
+        concurrent_process_peak_kib: field("concurrent_process_peak_kib"),
+        child_heap_peak_bytes: field("child_heap_peak_bytes"),
+        child_heap_retained_bytes: field("child_heap_retained_bytes"),
+        child_alloc_calls: field("child_alloc_calls"),
+        sequential_heap_peak_bytes: field("sequential_heap_peak_bytes"),
+        sequential_heap_retained_bytes: field("sequential_heap_retained_bytes"),
+        sequential_alloc_calls: field("sequential_alloc_calls"),
+        concurrent_heap_peak_bytes: field("concurrent_heap_peak_bytes"),
+        concurrent_heap_retained_bytes: field("concurrent_heap_retained_bytes"),
+        concurrent_alloc_calls: field("concurrent_alloc_calls"),
+        iterations: field("iterations"),
+        decoded_records: field("decoded_records"),
+        decoded_bytes: field("decoded_bytes"),
+        concurrent_readers: field("concurrent_readers"),
+        concurrent_decoded_records: field("concurrent_decoded_records"),
+        concurrent_decoded_bytes: field("concurrent_decoded_bytes"),
+        uncompressed_bytes: field("uncompressed_bytes"),
+        compressed_bytes: field("compressed_bytes"),
+        frame_bytes: field("frame_bytes"),
+        block_header_bytes: field("block_header_bytes"),
+    }
 }
 
-fn run_memory_child() -> (u64, u64, u64, u64, u64) {
+fn run_memory_child() -> MemoryChildEvidence {
     let executable = std::env::current_exe().expect("current test executable");
     let output = Command::new(executable)
         .args([
@@ -3642,19 +4073,38 @@ fn run_memory_child() -> (u64, u64, u64, u64, u64) {
 fn v2_d08r_decode_memory_proof_on_candidate() {
     let scratch = Scratch::new("d08r-memory");
     let path = scratch.root.join("decode.sqlite");
-    let (grant, session) = seed_decode_candidate(&path).expect("seed decode candidate");
-    let archive = CandidateStore::open_existing(&path).expect("reopen decode candidate");
-    let (decoded_bytes, measurement, work) = decode_read_measurement(&archive, &grant, &session);
+    let seed = seed_decode_max_candidate(&path).expect("seed max decode candidate");
+    let archive = CandidateStore::open_existing(&path).expect("reopen max decode candidate");
+    let (decoded_bytes, measurement, work) =
+        decode_max_read_measurement(&archive, &seed.grant, &seed.session);
     let declared_stack_scratch = DECOMPRESS_STACK_SCRATCH_BYTES as u64;
     assert!(declared_stack_scratch > 0);
+    assert_eq!(decoded_bytes, MAX_BLOCK_UNCOMPRESSED_BYTES as u64);
+    assert_eq!(work.decoded_records, MAX_BLOCK_RECORDS);
+    assert_eq!(
+        seed.stats.uncompressed_bytes,
+        MAX_BLOCK_UNCOMPRESSED_BYTES as u64
+    );
+    assert_eq!(seed.stats.records, MAX_BLOCK_RECORDS as u64);
     assert!(
         measurement.peak_delta_bytes >= decoded_bytes,
         "decode peak must cover decoded block bytes: {measurement:?} decoded={decoded_bytes}"
     );
     assert!(measurement.retained_delta_bytes > 0);
     assert!(measurement.alloc_calls > 0);
+    assert!(seed.stats.compressed_bytes > 16_000);
+    // D10 repeats identity fields across envelope, metadata, and replay. Even
+    // pseudorandom valid identifiers therefore compress strongly; this is a
+    // maximum decoded-size block, not a claim of a near-incompressible frame.
+    assert!(
+        seed.stats.frame_bytes >= seed.stats.compressed_bytes
+            && seed.stats.frame_bytes <= D10_MAX_FRAME_BYTES as u64
+    );
     println!(
-        "D08R_DECODE_MEMORY case=candidate_block frame_limit_bytes={MAX_BLOCK_FRAME_BYTES} max_records={MAX_BLOCK_RECORDS} max_uncompressed_bytes={MAX_BLOCK_UNCOMPRESSED_BYTES} header_bytes={HEADER_BYTES} block_reads={} decoded_records={} decoded_bytes={decoded_bytes} peak_requested_bytes={} retained_requested_bytes={} bytes_allocated={} alloc_calls={} dealloc_calls={} realloc_calls={} declared_stack_scratch_bytes={declared_stack_scratch}",
+        "D08R_DECODE_MEMORY case=max_candidate_block frame_limit_bytes={D10_MAX_FRAME_BYTES} max_header_bytes={D10_MAX_HEADER_BYTES} max_records={MAX_BLOCK_RECORDS} max_uncompressed_bytes={MAX_BLOCK_UNCOMPRESSED_BYTES} max_compressed_bytes={MAX_BLOCK_COMPRESSED_BYTES} block_header_bytes={} compressed_bytes={} frame_bytes={} block_reads={} decoded_records={} decoded_bytes={decoded_bytes} peak_requested_bytes={} retained_requested_bytes={} bytes_allocated={} alloc_calls={} dealloc_calls={} realloc_calls={} declared_stack_scratch_bytes={declared_stack_scratch} input=distinct_pseudorandom_valid_identifiers_repeated_by_d10",
+        seed.stats.header_len,
+        seed.stats.compressed_bytes,
+        seed.stats.frame_bytes,
         work.block_reads,
         work.decoded_records,
         measurement.peak_delta_bytes,
@@ -3665,68 +4115,287 @@ fn v2_d08r_decode_memory_proof_on_candidate() {
         measurement.realloc_calls,
     );
 
-    // Oversize stored frame negative control: SQLite frame length precheck must
-    // reject before loading the oversized BLOB into Rust memory.
-    let oversize_path = scratch.root.join("decode-oversize.sqlite");
-    checkpoint_truncate(archive.diagnostic_connection(), "oversize setup").expect("checkpoint");
+    checkpoint_truncate(archive.diagnostic_connection(), "decode corruption setup")
+        .expect("checkpoint decode candidate");
     drop(archive);
-    copy_family(&path, &oversize_path).expect("copy oversize candidate");
-    let oversize_len = MAX_BLOCK_FRAME_BYTES + 1;
-    {
-        let connection = Connection::open(&oversize_path).expect("open oversize db");
-        connection
-            .execute_batch("PRAGMA ignore_check_constraints = ON;")
-            .expect("allow oversize synthetic row");
-        let changed = connection
-            .execute(
-                "UPDATE d10_compact_blocks
-                 SET header_len = 1112, compressed_len = 524288, frame = zeroblob(?1)
-                 WHERE block_id = (SELECT MIN(block_id) FROM d10_compact_blocks)",
-                [oversize_len as i64],
-            )
-            .expect("store oversize frame");
-        assert_eq!(changed, 1);
-        connection
-            .execute_batch("PRAGMA ignore_check_constraints = OFF;")
-            .expect("restore constraints");
-        checkpoint_truncate(&connection, "oversize corruption").expect("checkpoint oversize");
-    }
-    let oversize_archive = CandidateStore::open_existing(&oversize_path)
-        .expect("open oversize candidate for direct read");
-    let owner = oversize_archive
-        .authenticate_session(&grant, Some(session.clone()))
-        .expect("oversize owner")
-        .owner;
-    let (oversize_result, oversize_measurement) = alloc::measure(|| {
-        run_query_against(&oversize_archive, D08R_SOURCE_A, Some(&session), &[owner])
-    });
-    let oversize_error = oversize_result.expect_err("oversize stored frame must be rejected");
-    assert!(
-        oversize_error.contains("frame length") || oversize_error.contains("frame BLOB"),
-        "unexpected oversize error: {oversize_error}"
-    );
-    assert!(
-        oversize_measurement.bytes_allocated < oversize_len as u64,
-        "oversized BLOB must not be loaded: {oversize_measurement:?}"
-    );
-    assert!(
-        oversize_measurement.peak_delta_bytes < oversize_len as u64,
-        "oversized BLOB must not contribute to peak allocation: {oversize_measurement:?}"
-    );
-    println!(
-        "D08R_DECODE_MEMORY case=oversize_frame frame_len={oversize_len} limit={MAX_BLOCK_FRAME_BYTES} error={oversize_error} bytes_allocated={} peak_delta_bytes={} alloc_calls={}",
-        oversize_measurement.bytes_allocated,
-        oversize_measurement.peak_delta_bytes,
-        oversize_measurement.alloc_calls,
-    );
 
-    let (process_peak_kib, child_peak, child_retained, child_alloc_calls, child_decoded_records) =
-        run_memory_child();
-    assert!(process_peak_kib > 0);
-    assert!(child_peak > 0);
-    assert!(child_decoded_records >= 64 * 32);
-    let measured_peak = measurement.peak_delta_bytes.max(child_peak);
-    let measured_retained = measurement.retained_delta_bytes.max(child_retained);
+    // Stored header declarations one over each D10 limit must fail closed
+    // before fetching the frame BLOB.
+    for (name, assignment) in [
+        ("record_count_over", "record_count = 129"),
+        ("uncompressed_len_over", "uncompressed_len = 262145"),
+        ("compressed_len_over", "compressed_len = 524289"),
+        ("header_len_over", "header_len = 1113"),
+    ] {
+        let variant_path = scratch.root.join(format!("decode-header-{name}.sqlite"));
+        copy_family(&path, &variant_path).expect("copy header bounds candidate");
+        {
+            let connection = Connection::open(&variant_path).expect("open header bounds case");
+            connection
+                .execute_batch("PRAGMA ignore_check_constraints = ON;")
+                .expect("allow one-over stored header");
+            let changed = connection
+                .execute(
+                    &format!(
+                        "UPDATE d10_compact_blocks SET {assignment} WHERE block_id = (SELECT MIN(block_id) FROM d10_compact_blocks)"
+                    ),
+                    [],
+                )
+                .expect("store one-over header declaration");
+            assert_eq!(changed, 1);
+            connection
+                .execute_batch("PRAGMA ignore_check_constraints = OFF;")
+                .expect("restore constraints");
+            checkpoint_truncate(&connection, "header bounds corruption")
+                .expect("checkpoint header bounds case");
+        }
+        let (error, rejected_measurement) =
+            measure_rejected_query(&variant_path, &seed.grant, &seed.session);
+        assert!(
+            error.contains("stored compact header bounds"),
+            "unexpected {name} error: {error}"
+        );
+        assert!(
+            rejected_measurement.bytes_allocated < DECODE_PREDECODE_REJECTION_MAX_BYTES,
+            "{name} must reject before loading/decoding: {rejected_measurement:?}"
+        );
+        assert!(
+            rejected_measurement.peak_delta_bytes < DECODE_PREDECODE_REJECTION_MAX_BYTES,
+            "{name} must not contribute a large peak allocation: {rejected_measurement:?}"
+        );
+        println!(
+            "D08R_DECODE_MEMORY case=stored_header_bounds name={name} error={error} bytes_allocated={} peak_delta_bytes={} alloc_calls={} predecode_rejection_limit_bytes={DECODE_PREDECODE_REJECTION_MAX_BYTES}",
+            rejected_measurement.bytes_allocated,
+            rejected_measurement.peak_delta_bytes,
+            rejected_measurement.alloc_calls,
+        );
+    }
+
+    // Frame length one over the D10 maximum must be rejected from SQLite
+    // metadata before selecting the frame BLOB.
+    let oversize_len = D10_MAX_FRAME_BYTES + 1;
+    {
+        let oversize_path = scratch.root.join("decode-oversize-frame.sqlite");
+        copy_family(&path, &oversize_path).expect("copy oversize frame candidate");
+        {
+            let connection = Connection::open(&oversize_path).expect("open oversize frame case");
+            connection
+                .execute_batch("PRAGMA ignore_check_constraints = ON;")
+                .expect("allow oversize frame");
+            let changed = connection
+                .execute(
+                    "UPDATE d10_compact_blocks
+                     SET header_len = ?1, compressed_len = ?2, frame = zeroblob(?3)
+                     WHERE block_id = (SELECT MIN(block_id) FROM d10_compact_blocks)",
+                    [
+                        D10_MAX_HEADER_BYTES as i64,
+                        MAX_BLOCK_COMPRESSED_BYTES as i64,
+                        oversize_len as i64,
+                    ],
+                )
+                .expect("store oversize frame");
+            assert_eq!(changed, 1);
+            connection
+                .execute_batch("PRAGMA ignore_check_constraints = OFF;")
+                .expect("restore constraints");
+            checkpoint_truncate(&connection, "oversize frame corruption")
+                .expect("checkpoint oversize frame case");
+        }
+        let (oversize_error, oversize_measurement) =
+            measure_rejected_query(&oversize_path, &seed.grant, &seed.session);
+        assert!(
+            oversize_error.contains("frame length") || oversize_error.contains("frame BLOB"),
+            "unexpected oversize frame error: {oversize_error}"
+        );
+        assert!(
+            oversize_measurement.bytes_allocated < DECODE_PREDECODE_REJECTION_MAX_BYTES,
+            "oversized frame BLOB must not be loaded: {oversize_measurement:?}"
+        );
+        assert!(
+            oversize_measurement.peak_delta_bytes < DECODE_PREDECODE_REJECTION_MAX_BYTES,
+            "oversized frame BLOB must not contribute to peak allocation: {oversize_measurement:?}"
+        );
+        println!(
+            "D08R_DECODE_MEMORY case=oversize_frame frame_len={oversize_len} limit={D10_MAX_FRAME_BYTES} error={oversize_error} bytes_allocated={} peak_delta_bytes={} alloc_calls={} predecode_rejection_limit_bytes={DECODE_PREDECODE_REJECTION_MAX_BYTES}",
+            oversize_measurement.bytes_allocated,
+            oversize_measurement.peak_delta_bytes,
+            oversize_measurement.alloc_calls,
+        );
+    }
+
+    // Corrupt in-frame declarations must fail in header parsing before the
+    // bounded decompressor allocates its declared payload length.
+    let frame_cases: [(&str, usize, Vec<u8>, &str); 4] = [
+        ("frame_magic", 0, vec![0; 8], "compact magic"),
+        (
+            "frame_record_count_over",
+            D10_RECORD_COUNT_OFFSET,
+            (MAX_BLOCK_RECORDS as u16 + 1).to_le_bytes().to_vec(),
+            "record count exceeds",
+        ),
+        (
+            "frame_uncompressed_len_over",
+            D10_UNCOMPRESSED_LEN_OFFSET,
+            (MAX_BLOCK_UNCOMPRESSED_BYTES as u32 + 1)
+                .to_le_bytes()
+                .to_vec(),
+            "uncompressed length exceeds",
+        ),
+        (
+            "frame_compressed_len_over",
+            D10_COMPRESSED_LEN_OFFSET,
+            (MAX_BLOCK_COMPRESSED_BYTES as u32 + 1)
+                .to_le_bytes()
+                .to_vec(),
+            "compressed length exceeds",
+        ),
+    ];
+    for (name, offset, replacement, expected_error) in frame_cases {
+        let variant_path = scratch.root.join(format!("decode-{name}.sqlite"));
+        copy_family(&path, &variant_path).expect("copy corrupt frame candidate");
+        let mut frame: Vec<u8>;
+        {
+            let connection = Connection::open(&variant_path).expect("open corrupt frame case");
+            frame = connection
+                .query_row(
+                    "SELECT frame FROM d10_compact_blocks WHERE block_id = (SELECT MIN(block_id) FROM d10_compact_blocks)",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("load valid frame for corruption");
+            let end = offset + replacement.len();
+            frame[offset..end].copy_from_slice(&replacement);
+            if name == "frame_record_count_over" {
+                // D10 fixed header: metadata_version u16 at bytes 12..14 and
+                // record_count u16 at bytes 14..16 (different from evidence_codec).
+                assert_eq!(
+                    u16::from_le_bytes([
+                        frame[D10_METADATA_VERSION_OFFSET],
+                        frame[D10_METADATA_VERSION_OFFSET + 1],
+                    ]),
+                    D10_METADATA_VERSION,
+                    "record-count one-over must preserve the valid metadata version"
+                );
+                assert_eq!(
+                    u16::from_le_bytes([
+                        frame[D10_RECORD_COUNT_OFFSET],
+                        frame[D10_RECORD_COUNT_OFFSET + 1],
+                    ]),
+                    MAX_BLOCK_RECORDS as u16 + 1,
+                    "record-count one-over must decode to 129 in the D10 u16 field"
+                );
+            }
+            let changed = connection
+                .execute(
+                    "UPDATE d10_compact_blocks SET frame = ?1 WHERE block_id = (SELECT MIN(block_id) FROM d10_compact_blocks)",
+                    [frame.as_slice()],
+                )
+                .expect("store corrupt frame declaration");
+            assert_eq!(changed, 1);
+            checkpoint_truncate(&connection, "corrupt frame declaration")
+                .expect("checkpoint corrupt frame case");
+        }
+        let frame_len = frame.len() as u64;
+        let allocation_bound = frame_len + MAX_BLOCK_UNCOMPRESSED_BYTES as u64;
+        let (error, rejected_measurement) =
+            measure_rejected_query(&variant_path, &seed.grant, &seed.session);
+        assert!(
+            error.contains(expected_error),
+            "unexpected {name} error: {error}"
+        );
+        assert!(
+            rejected_measurement.bytes_allocated < allocation_bound,
+            "{name} must reject before bounded decompression allocation: {rejected_measurement:?} bound={allocation_bound}"
+        );
+        assert!(
+            rejected_measurement.peak_delta_bytes < allocation_bound,
+            "{name} must not add declared decompression allocation to peak: {rejected_measurement:?} bound={allocation_bound}"
+        );
+        println!(
+            "D08R_DECODE_MEMORY case=corrupt_frame_declaration name={name} frame_len={frame_len} error={error} bytes_allocated={} peak_delta_bytes={} alloc_calls={} predecompress_allocation_bound={allocation_bound}",
+            rejected_measurement.bytes_allocated,
+            rejected_measurement.peak_delta_bytes,
+            rejected_measurement.alloc_calls,
+        );
+    }
+
+    let child = run_memory_child();
+    assert!(child.process_peak_kib > 0);
+    assert_eq!(child.iterations, DECODE_MEMORY_REPEAT_READS as u64);
+    assert_eq!(
+        child.concurrent_readers,
+        DECODE_MEMORY_CONCURRENT_READERS as u64
+    );
+    assert_eq!(
+        child.decoded_records,
+        DECODE_MEMORY_REPEAT_READS as u64 * MAX_BLOCK_RECORDS as u64
+    );
+    assert_eq!(
+        child.concurrent_decoded_records,
+        DECODE_MEMORY_CONCURRENT_READERS as u64 * MAX_BLOCK_RECORDS as u64
+    );
+    assert_eq!(
+        child.concurrent_decoded_bytes,
+        DECODE_MEMORY_CONCURRENT_READERS as u64 * MAX_BLOCK_UNCOMPRESSED_BYTES as u64
+    );
+    assert_eq!(
+        child.decoded_bytes,
+        DECODE_MEMORY_REPEAT_READS as u64 * MAX_BLOCK_UNCOMPRESSED_BYTES as u64
+    );
+    assert_eq!(
+        child.uncompressed_bytes,
+        MAX_BLOCK_UNCOMPRESSED_BYTES as u64
+    );
+    assert_eq!(child.compressed_bytes, seed.stats.compressed_bytes);
+    assert_eq!(child.frame_bytes, seed.stats.frame_bytes);
+    assert_eq!(child.block_header_bytes, seed.stats.header_len);
+    assert!(child.child_alloc_calls > 0);
+    assert_eq!(
+        child.child_alloc_calls,
+        child
+            .sequential_alloc_calls
+            .max(child.concurrent_alloc_calls)
+    );
+    assert_eq!(
+        child.child_heap_peak_bytes,
+        child
+            .sequential_heap_peak_bytes
+            .max(child.concurrent_heap_peak_bytes)
+    );
+    assert_eq!(
+        child.child_heap_retained_bytes,
+        child
+            .sequential_heap_retained_bytes
+            .max(child.concurrent_heap_retained_bytes)
+    );
+    assert!(child.process_peak_kib >= child.pre_repeat_process_peak_kib);
+
+    let measured_peak = measurement
+        .peak_delta_bytes
+        .max(child.sequential_heap_peak_bytes)
+        .max(child.concurrent_heap_peak_bytes);
+    let measured_retained = measurement
+        .retained_delta_bytes
+        .max(child.sequential_heap_retained_bytes)
+        .max(child.concurrent_heap_retained_bytes);
+    let process_peak_kib = child
+        .process_peak_kib
+        .max(child.sequential_process_peak_kib)
+        .max(child.concurrent_process_peak_kib);
+    let (limit_peak, limit_retained, limit_stack, limit_process) = match DECODE_MEMORY_APPROVAL {
+        DecodeMemoryApproval::Approved {
+            max_peak_requested_bytes,
+            max_retained_requested_bytes,
+            max_stack_scratch_bytes,
+            max_process_peak_kib,
+        } => (
+            max_peak_requested_bytes,
+            max_retained_requested_bytes,
+            max_stack_scratch_bytes,
+            max_process_peak_kib,
+        ),
+        DecodeMemoryApproval::Missing => panic!("owner decode-memory approval is not configured"),
+    };
     let verdict = decode_memory_verdict(
         DECODE_MEMORY_APPROVAL,
         measured_peak,
@@ -3735,65 +4404,122 @@ fn v2_d08r_decode_memory_proof_on_candidate() {
         process_peak_kib,
     );
     assert!(
-        !verdict.is_pass(),
-        "missing decode-memory approval must remain BLOCKED"
+        verdict.is_pass(),
+        "owner-approved decode-memory qualification must pass: verdict={verdict:?} measured_peak={measured_peak} measured_retained={measured_retained} stack={declared_stack_scratch} process_peek={process_peak_kib} limits=({limit_peak},{limit_retained},{limit_stack},{limit_process})"
     );
     println!(
-        "{MEMORY_EVIDENCE_MARKER}strict_decode_memory_bound_status=BLOCKED approval=Missing approval_status={DECODE_MEMORY_APPROVAL:?} status={} measured_peak_requested_bytes={measured_peak} measured_retained_requested_bytes={measured_retained} declared_stack_scratch_bytes={declared_stack_scratch} measured_process_peak_kib={process_peak_kib} child_heap_peak_bytes={child_peak} child_heap_retained_bytes={child_retained} child_alloc_calls={child_alloc_calls} child_decoded_records={child_decoded_records} measured_is_approved_ceiling=false owner_decision_needed={DECODE_MEMORY_OWNER_DECISION_REQUIRED}",
+        "{MEMORY_EVIDENCE_MARKER}strict_decode_memory_bound_status=PASS approval=Approved approval_status={DECODE_MEMORY_APPROVAL:?} status={} owner_decision={OWNER_DECODE_MEMORY_DECISION} approval_scope=isolated_candidate_bound_decoder_probe production_safety=false limits_inclusive=true max_peak_requested_bytes={limit_peak} max_retained_requested_bytes={limit_retained} max_stack_scratch_bytes={limit_stack} max_process_peak_kib={limit_process} measured_peak_requested_bytes={measured_peak} measured_retained_requested_bytes={measured_retained} declared_stack_scratch_bytes={declared_stack_scratch} measured_process_peak_kib={process_peak_kib} per_decoder_single_peak_requested_bytes={} per_decoder_single_retained_requested_bytes={} per_decoder_sequential_peak_requested_bytes={} per_decoder_sequential_retained_requested_bytes={} per_decoder_sequential_alloc_calls={} per_decoder_concurrent_peak_requested_bytes={} per_decoder_concurrent_retained_requested_bytes={} per_decoder_concurrent_alloc_calls={} concurrent_readers={} concurrent_decoded_records={} concurrent_decoded_bytes={} whole_process_pre_repeat_peak_kib={} whole_process_sequential_peak_kib={} whole_process_concurrent_peak_kib={} whole_process_peak_kib={} uncompressed_bytes={} compressed_bytes={} frame_bytes={} block_header_bytes={} blocks=1 decoded_records={} measured_is_approved_ceiling=false",
         verdict.label(),
+        measurement.peak_delta_bytes,
+        measurement.retained_delta_bytes,
+        child.sequential_heap_peak_bytes,
+        child.sequential_heap_retained_bytes,
+        child.sequential_alloc_calls,
+        child.concurrent_heap_peak_bytes,
+        child.concurrent_heap_retained_bytes,
+        child.concurrent_alloc_calls,
+        child.concurrent_readers,
+        child.concurrent_decoded_records,
+        child.concurrent_decoded_bytes,
+        child.pre_repeat_process_peak_kib,
+        child.sequential_process_peak_kib,
+        child.concurrent_process_peak_kib,
+        child.process_peak_kib,
+        seed.stats.uncompressed_bytes,
+        seed.stats.compressed_bytes,
+        seed.stats.frame_bytes,
+        seed.stats.header_len,
+        work.decoded_records,
     );
 }
 
 #[test]
 fn v2_d08r_decode_memory_approval_controls() {
-    let measured_peak = 512 * 1024;
-    let measured_retained = 384 * 1024;
-    let declared_stack_scratch = DECOMPRESS_STACK_SCRATCH_BYTES as u64;
-    let measured_process_peak_kib = 8 * 1024;
-    let approval = DecodeMemoryApproval::Approved {
-        max_peak_requested_bytes: measured_peak,
-        max_retained_requested_bytes: measured_retained,
-        max_stack_scratch_bytes: declared_stack_scratch,
-        max_process_peak_kib: measured_process_peak_kib,
+    // Owner decision 2026-12-23 ceilings are inclusive: each exact limit
+    // passes and each one-over value blocks independently.
+    let approval = OWNER_APPROVED_DECODE_MEMORY_APPROVAL;
+    let DecodeMemoryApproval::Approved {
+        max_peak_requested_bytes,
+        max_retained_requested_bytes,
+        max_stack_scratch_bytes,
+        max_process_peak_kib,
+    } = approval
+    else {
+        panic!("owner decode-memory approval must be configured");
     };
-    assert!(
+    assert_eq!(max_peak_requested_bytes, 1_048_576);
+    assert_eq!(max_retained_requested_bytes, 524_288);
+    assert_eq!(max_stack_scratch_bytes, 32_768);
+    assert_eq!(max_process_peak_kib, 65_536);
+    assert_eq!(
         decode_memory_verdict(
             approval,
-            measured_peak,
-            measured_retained,
-            declared_stack_scratch,
-            measured_process_peak_kib,
-        )
-        .is_pass()
+            max_peak_requested_bytes,
+            max_retained_requested_bytes,
+            max_stack_scratch_bytes,
+            max_process_peak_kib,
+        ),
+        ProofVerdict::Pass
     );
-    for over in [
+    let over_cases = [
         (
-            measured_peak + 1,
-            measured_retained,
-            declared_stack_scratch,
-            measured_process_peak_kib,
+            "peak_requested_bytes",
+            (
+                max_peak_requested_bytes + 1,
+                max_retained_requested_bytes,
+                max_stack_scratch_bytes,
+                max_process_peak_kib,
+            ),
         ),
         (
-            measured_peak,
-            measured_retained + 1,
-            declared_stack_scratch,
-            measured_process_peak_kib,
+            "retained_requested_bytes",
+            (
+                max_peak_requested_bytes,
+                max_retained_requested_bytes + 1,
+                max_stack_scratch_bytes,
+                max_process_peak_kib,
+            ),
         ),
         (
-            measured_peak,
-            measured_retained,
-            declared_stack_scratch + 1,
-            measured_process_peak_kib,
+            "stack_scratch_bytes",
+            (
+                max_peak_requested_bytes,
+                max_retained_requested_bytes,
+                max_stack_scratch_bytes + 1,
+                max_process_peak_kib,
+            ),
         ),
         (
-            measured_peak,
-            measured_retained,
-            declared_stack_scratch,
-            measured_process_peak_kib + 1,
+            "process_peak_kib",
+            (
+                max_peak_requested_bytes,
+                max_retained_requested_bytes,
+                max_stack_scratch_bytes,
+                max_process_peak_kib + 1,
+            ),
         ),
-    ] {
-        assert!(!decode_memory_verdict(approval, over.0, over.1, over.2, over.3).is_pass());
+    ];
+    for (name, (peak, retained, stack, process)) in over_cases {
+        assert_eq!(
+            decode_memory_verdict(approval, peak, retained, stack, process),
+            ProofVerdict::Blocked(
+                "decoder allocation, stack scratch, or process peak exceeded the approved numeric limit"
+            ),
+            "one-over {name} must block"
+        );
     }
+    assert_eq!(
+        decode_memory_verdict(
+            DecodeMemoryApproval::Missing,
+            max_peak_requested_bytes,
+            max_retained_requested_bytes,
+            max_stack_scratch_bytes,
+            max_process_peak_kib,
+        ),
+        ProofVerdict::Blocked(
+            "no independently reviewed numeric decode-memory limit; measured allocation is not an approved ceiling"
+        )
+    );
 }
 
 #[test]
@@ -3801,7 +4527,7 @@ fn v2_d08r_decode_memory_negative_verdict_blocks_candidate_number() {
     // Record explicitly that raw measured candidate numbers without owner
     // approval cannot become a PASS.
     let verdict = decode_memory_verdict(
-        DECODE_MEMORY_APPROVAL,
+        DecodeMemoryApproval::Missing,
         512 * 1024,
         384 * 1024,
         DECOMPRESS_STACK_SCRATCH_BYTES as u64,

@@ -42,6 +42,8 @@ mod v2_fixture;
 mod v2_g02_tests;
 #[cfg(test)]
 mod v2_g03_tests;
+#[cfg(test)]
+mod v2_g06_tests;
 mod view_io;
 
 use command_center::{HomeRow, HomeSections};
@@ -5449,6 +5451,17 @@ impl Workspace {
             keymap::id::WORKFLOW_RESUME => return self.send_key(sender, plain_key('c')),
             keymap::id::WORKFLOW_RETRY => return self.send_key(sender, plain_key('T')),
             keymap::id::WORKFLOW_SETTINGS => return self.send_key(sender, plain_key('S')),
+            keymap::id::STORAGE_SETTINGS => {
+                self.request(
+                    sender,
+                    WorkspaceRequest::Work(WorkCommand::StorageSettings(StorageSettingsQuery {
+                        scope: None,
+                        expected_policy: None,
+                    })),
+                    Change::Work(None),
+                );
+                return false;
+            }
             keymap::id::TASK_SEARCH => {
                 if self.work.is_some() {
                     return self.send_key(sender, plain_key('/'));

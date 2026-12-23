@@ -442,6 +442,7 @@ impl io::Write for PromptDelivery {
 pub(crate) mod evaluation;
 mod host;
 pub(crate) mod investigation;
+pub(crate) mod storage_settings;
 mod workflow_alerts;
 pub(crate) mod workflow_resume;
 mod workflow_settings;
@@ -545,6 +546,13 @@ pub enum WorkCommand {
         authority: WorkflowNotificationAuthority,
         expected_revision: u64,
         change: WorkflowPolicyChange,
+    },
+    StorageSettings(storage_settings::StorageSettingsQuery),
+    PreviewStorageCleanup(storage_settings::StorageCleanupQuery),
+    ChangeStorageProfile {
+        scope: String,
+        expected_policy: storage_settings::StoragePolicyStamp,
+        profile: storage_settings::StorageProfileKind,
     },
     RetryWorkflow {
         authority: WorkflowNotificationAuthority,
@@ -703,6 +711,20 @@ pub enum WorkResult {
     WorkflowSettings {
         policy: Box<WorkflowNotificationPolicy>,
         authority: WorkflowNotificationAuthority,
+    },
+    StorageSettings {
+        view: Box<storage_settings::StorageSettingsView>,
+        expected_policy: Option<storage_settings::StoragePolicyStamp>,
+    },
+    StorageCleanupPreview {
+        scope: String,
+        expected_policy: Option<storage_settings::StoragePolicyStamp>,
+        result: Result<Box<storage_settings::StorageCleanupPreview>, String>,
+    },
+    StorageProfileChanged {
+        scope: String,
+        expected_policy: storage_settings::StoragePolicyStamp,
+        result: Result<Box<storage_settings::StorageSettingsView>, String>,
     },
     RequestActions {
         request: Box<RequestEntry>,
@@ -886,6 +908,7 @@ pub(super) struct Workbench {
     host_inspection_bounds: (usize, usize),
     evaluation_return: Option<EvaluationReturn>,
     resume_preview: Option<(Box<WorkflowResume>, String)>,
+    storage_settings: Option<storage_settings::Settings>,
     workflow_settings: Option<workflow_settings::Settings>,
     workflow_alerts: Option<workflow_alerts::Alerts>,
     show_workflow_alerts: bool,
@@ -916,6 +939,7 @@ impl Workbench {
             host_inspection_bounds: (1, 0),
             evaluation_return: None,
             resume_preview: None,
+            storage_settings: None,
             workflow_settings: None,
             workflow_alerts: None,
             show_workflow_alerts: false,
@@ -929,7 +953,10 @@ impl Workbench {
             handoff_export: None,
         };
         work.reset_cursor();
-        if matches!(
+        if let WorkResult::StorageSettings { view, .. } = work.data {
+            work.data = WorkResult::Status(String::new());
+            work.storage_settings = Some(storage_settings::Settings::new(*view, true));
+        } else if matches!(
             work.data,
             WorkResult::TaskDraft { .. }
                 | WorkResult::TaskBrief { .. }
@@ -1029,6 +1056,48 @@ impl Workbench {
                 } else {
                     self.workflow_settings =
                         Some(workflow_settings::Settings::new(policy, authority));
+                }
+                return;
+            }
+            WorkResult::StorageSettings {
+                view,
+                expected_policy,
+            } => {
+                if let Some(settings) = &mut self.storage_settings {
+                    settings.apply_status(*view, expected_policy.as_ref());
+                } else {
+                    self.storage_settings = Some(storage_settings::Settings::new(*view, false));
+                }
+                return;
+            }
+            WorkResult::StorageCleanupPreview {
+                scope,
+                expected_policy,
+                result,
+            } => {
+                if let Some(settings) = &mut self.storage_settings {
+                    match result {
+                        Ok(preview) => {
+                            settings.apply_preview(&scope, expected_policy.as_ref(), *preview);
+                        }
+                        Err(reason) => {
+                            settings.apply_preview_failed(&scope, expected_policy.as_ref(), reason);
+                        }
+                    }
+                }
+                return;
+            }
+            WorkResult::StorageProfileChanged {
+                scope,
+                expected_policy,
+                result,
+            } => {
+                if let Some(settings) = &mut self.storage_settings {
+                    settings.apply_profile_changed(
+                        &scope,
+                        Some(&expected_policy),
+                        result.map(|view| *view),
+                    );
                 }
                 return;
             }
@@ -1226,6 +1295,7 @@ impl Workbench {
             && !self.help
             && self.resume_preview.is_none()
             && self.workflow_settings.is_none()
+            && self.storage_settings.is_none()
         {
             Some(if self.show_workflow_alerts {
                 WorkCommand::WorkflowAlerts
@@ -1289,6 +1359,7 @@ impl Workbench {
         if self.help
             || self.show_workflow_alerts
             || self.workflow_settings.is_some()
+            || self.storage_settings.is_some()
             || self.resume_preview.is_some()
         {
             return false;
@@ -1348,6 +1419,9 @@ impl Workbench {
             | WorkResult::HandoffPreview { .. }
             | WorkResult::WorkflowAlerts(_)
             | WorkResult::WorkflowSettings { .. }
+            | WorkResult::StorageSettings { .. }
+            | WorkResult::StorageCleanupPreview { .. }
+            | WorkResult::StorageProfileChanged { .. }
             | WorkResult::WorkflowResume(_)
             | WorkResult::WorkflowDeliveryUpdated(_)
             | WorkResult::Seen(_)
@@ -1499,6 +1573,13 @@ impl Workbench {
             } else {
                 WorkInput::None
             };
+        }
+        if let Some(settings) = &mut self.storage_settings {
+            let input = settings.key(key);
+            if matches!(input, WorkInput::Back | WorkInput::Close) {
+                self.storage_settings = None;
+            }
+            return input;
         }
         if let Some(settings) = &mut self.workflow_settings {
             let input = settings.key(key);
@@ -2241,6 +2322,7 @@ impl Workbench {
 
     pub(super) fn editing(&self) -> bool {
         self.draft.is_some()
+            || self.storage_settings.is_some()
             || self.workflow_settings.is_some()
             || self.task_brief.is_some()
             || self.decision_draft.is_some()
@@ -2276,6 +2358,10 @@ impl Workbench {
                 Paragraph::new("Terminal too small · widen the window"),
                 area,
             );
+            return;
+        }
+        if let Some(settings) = &mut self.storage_settings {
+            settings.draw(frame, pending, status);
             return;
         }
         if let Some(settings) = &self.workflow_settings {
@@ -2924,6 +3010,9 @@ impl Workbench {
             | WorkResult::HandoffPreview { .. }
             | WorkResult::WorkflowAlerts(_)
             | WorkResult::WorkflowSettings { .. }
+            | WorkResult::StorageSettings { .. }
+            | WorkResult::StorageCleanupPreview { .. }
+            | WorkResult::StorageProfileChanged { .. }
             | WorkResult::WorkflowResume(_)
             | WorkResult::WorkflowDeliveryUpdated(_)
             | WorkResult::Seen(_)

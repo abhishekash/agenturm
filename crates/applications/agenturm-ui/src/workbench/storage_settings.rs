@@ -1,0 +1,1331 @@
+//! Operator-owned storage settings with explicit policy identity and dry-run cleanup preview.
+//! This surface never deletes data, activates a store format, or shells out to the storage CLI.
+
+use super::*;
+use std::collections::BTreeMap;
+
+pub const STORAGE_PROFILES: [StorageProfileKind; 3] = [
+    StorageProfileKind::Lightweight,
+    StorageProfileKind::Balanced,
+    StorageProfileKind::Observatory,
+];
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum StorageProfileKind {
+    Lightweight,
+    Balanced,
+    Observatory,
+}
+
+impl StorageProfileKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lightweight => "lightweight",
+            Self::Balanced => "balanced",
+            Self::Observatory => "observatory",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum StorageProfileState {
+    LegacyUnmanaged,
+    ProfileSelected,
+    Invalid,
+    Unavailable,
+}
+
+impl StorageProfileState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::LegacyUnmanaged => "legacy_unmanaged",
+            Self::ProfileSelected => "profile_selected",
+            Self::Invalid => "invalid",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageLimitOrigin {
+    Profile,
+    Override,
+    Legacy,
+    Default,
+    Protected,
+}
+
+impl StorageLimitOrigin {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Profile => "profile",
+            Self::Override => "override",
+            Self::Legacy => "legacy",
+            Self::Default => "default",
+            Self::Protected => "protected",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageStatusKind {
+    Ok,
+    Missing,
+    Error,
+}
+
+impl StorageStatusKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Missing => "missing",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageAccess {
+    Ready,
+    ReadOnly,
+    Busy,
+    Unsupported,
+    Missing,
+    Unavailable,
+}
+
+impl StorageAccess {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::ReadOnly => "read_only",
+            Self::Busy => "busy",
+            Self::Unsupported => "unsupported",
+            Self::Missing => "missing",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoragePressure {
+    WithinBudget,
+    AtLimit,
+    OverBudget,
+    Unlimited,
+    Unknown,
+}
+
+impl StoragePressure {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WithinBudget => "within_budget",
+            Self::AtLimit => "at_limit",
+            Self::OverBudget => "over_budget",
+            Self::Unlimited => "unlimited",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageByteLimit {
+    pub bytes: Option<u64>,
+    pub mib: Option<String>,
+    pub unlimited: Option<bool>,
+    pub origin: Option<StorageLimitOrigin>,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageAgeLimit {
+    pub age_ns: Option<u64>,
+    pub human: Option<String>,
+    pub unlimited: Option<bool>,
+    pub origin: Option<StorageLimitOrigin>,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageLimits {
+    pub max_bytes: StorageByteLimit,
+    pub operations: StorageAgeLimit,
+    pub telemetry: StorageAgeLimit,
+    pub host_detail: StorageAgeLimit,
+    pub summaries: StorageAgeLimit,
+    pub daily_totals: StorageAgeLimit,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoragePolicy {
+    pub state: StorageProfileState,
+    pub managed: Option<bool>,
+    pub profile: Option<StorageProfileKind>,
+    pub version: Option<u32>,
+    pub reason: Option<String>,
+    pub limits: StorageLimits,
+    pub protected_categories: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct StoragePolicyStamp {
+    pub state: StorageProfileState,
+    pub profile: Option<StorageProfileKind>,
+    pub version: Option<u32>,
+    pub max_bytes: Option<u64>,
+    pub max_bytes_unlimited: Option<bool>,
+    pub operations_age_ns: Option<u64>,
+    pub telemetry_age_ns: Option<u64>,
+    pub host_detail_age_ns: Option<u64>,
+    pub summaries_age_ns: Option<u64>,
+    pub daily_totals_age_ns: Option<u64>,
+}
+
+impl StoragePolicy {
+    pub fn stamp(&self) -> StoragePolicyStamp {
+        StoragePolicyStamp {
+            state: self.state,
+            profile: self.profile,
+            version: self.version,
+            max_bytes: self.limits.max_bytes.bytes,
+            max_bytes_unlimited: self.limits.max_bytes.unlimited,
+            operations_age_ns: self.limits.operations.age_ns,
+            telemetry_age_ns: self.limits.telemetry.age_ns,
+            host_detail_age_ns: self.limits.host_detail.age_ns,
+            summaries_age_ns: self.limits.summaries.age_ns,
+            daily_totals_age_ns: self.limits.daily_totals.age_ns,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageFileView {
+    pub present: Option<bool>,
+    pub bytes: Option<u64>,
+    pub allocated_bytes: Option<u64>,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageFiles {
+    pub main: StorageFileView,
+    pub wal: StorageFileView,
+    pub shm: StorageFileView,
+    pub sidecars: BTreeMap<String, StorageFileView>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageUsage {
+    pub raw_allocation_bytes: Option<u64>,
+    pub raw_allocation_reason: Option<String>,
+    pub disk_allocated_bytes: Option<u64>,
+    pub disk_allocated_reason: Option<String>,
+    pub main_file_bytes: Option<u64>,
+    pub wal_file_bytes: Option<u64>,
+    pub shm_file_bytes: Option<u64>,
+    pub sidecar_bytes: Option<u64>,
+    pub sqlite_page_bytes: Option<u64>,
+    pub used_page_bytes: Option<u64>,
+    pub free_page_bytes: Option<u64>,
+    pub page_reason: Option<String>,
+    pub physical_savings_bytes: Option<u64>,
+    pub physical_savings_reason: Option<String>,
+    pub active_sqlite_page_bytes: Option<u64>,
+    pub active_used_page_bytes: Option<u64>,
+    pub reusable_pages: Option<u64>,
+    pub reusable_page_bytes: Option<u64>,
+    pub includes_wal_frames: Option<bool>,
+    pub active_reason: Option<String>,
+    pub active_note: String,
+    pub human: StorageHumanBytes,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageHumanBytes {
+    pub raw_allocation: Option<String>,
+    pub disk_allocated: Option<String>,
+    pub main_file: Option<String>,
+    pub wal_file: Option<String>,
+    pub shm_file: Option<String>,
+    pub known_sidecars: Option<String>,
+    pub sqlite_pages: Option<String>,
+    pub used_pages: Option<String>,
+    pub reusable_pages: Option<String>,
+    pub known_protected: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageProtectedComponent {
+    pub bytes: Option<u64>,
+    pub mib: Option<String>,
+    pub present: Option<bool>,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageProtected {
+    pub known_protected_bytes: Option<u64>,
+    pub reason: Option<String>,
+    pub complete: bool,
+    pub coverage_reason: Option<String>,
+    pub subset_of_physical_total: bool,
+    pub saved_tasks: StorageProtectedComponent,
+    pub review_state: StorageProtectedComponent,
+    pub desktop_attention_state: StorageProtectedComponent,
+    pub pinned_evidence: StorageProtectedComponent,
+    pub physical_complete: bool,
+    pub physical_reason: Option<String>,
+    pub logical_complete: bool,
+    pub logical_reason: Option<String>,
+    pub protected_complete: bool,
+    pub protected_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageMaintenance {
+    pub active: bool,
+    pub state: Option<&'static str>,
+    pub cutoff_unix_ns: Option<u64>,
+    pub batches_committed: Option<u64>,
+    pub removed_observations: Option<u64>,
+    pub reason: Option<String>,
+}
+
+impl StorageMaintenance {
+    fn label(&self) -> &'static str {
+        match self.state {
+            Some("active") => "active",
+            Some("completed") => "completed",
+            Some("cancelled") => "cancelled",
+            Some(other) => other,
+            None => "idle",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageSettingsView {
+    pub scope: String,
+    pub status: StorageStatusKind,
+    pub status_reason: Option<String>,
+    pub user_version: Option<u64>,
+    pub journal_mode: Option<String>,
+    pub sqlite_page_bytes: Option<u64>,
+    pub page_size: Option<u64>,
+    pub page_count: Option<u64>,
+    pub free_pages: Option<u64>,
+    pub used_pages: Option<u64>,
+    pub database_read_only: Option<bool>,
+    pub access: StorageAccess,
+    pub access_reason: Option<String>,
+    pub maintenance: StorageMaintenance,
+    pub policy: StoragePolicy,
+    pub files: StorageFiles,
+    pub usage: StorageUsage,
+    pub protected: StorageProtected,
+    pub cleanup_preview: Option<StorageCleanupPreview>,
+}
+
+impl StorageSettingsView {
+    pub fn pressure(&self) -> StoragePressure {
+        let max = &self.policy.limits.max_bytes;
+        if max.unlimited == Some(true) {
+            return StoragePressure::Unlimited;
+        }
+        match (max.bytes, self.usage.raw_allocation_bytes) {
+            (Some(limit), Some(used)) if used > limit => StoragePressure::OverBudget,
+            (Some(limit), Some(used)) if used == limit => StoragePressure::AtLimit,
+            (Some(_), Some(_)) => StoragePressure::WithinBudget,
+            _ => StoragePressure::Unknown,
+        }
+    }
+
+    pub fn profile_change_refusal(&self) -> Option<&'static str> {
+        match self.access {
+            StorageAccess::ReadOnly => Some("Storage is read-only · profile changes are disabled"),
+            StorageAccess::Busy => {
+                Some("Storage is busy · finish active maintenance or the current writer first")
+            }
+            StorageAccess::Unsupported => {
+                Some("Storage profile changes are unsupported for this database")
+            }
+            StorageAccess::Missing => Some("Storage database is missing · no profile to change"),
+            StorageAccess::Unavailable => {
+                Some("Storage is unavailable · profile changes are disabled")
+            }
+            StorageAccess::Ready if self.maintenance.active => {
+                Some("Retention maintenance is active · change the profile after it finishes")
+            }
+            StorageAccess::Ready => None,
+        }
+    }
+
+    pub fn cleanup_preview_refusal(&self) -> Option<&'static str> {
+        match self.access {
+            StorageAccess::Missing => {
+                Some("Storage database is missing · cleanup preview is unavailable")
+            }
+            StorageAccess::Unavailable => {
+                Some("Storage is unavailable · cleanup preview is disabled")
+            }
+            StorageAccess::Unsupported => Some(
+                "Storage status is unsupported for this database · cleanup preview is unavailable",
+            ),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageProtectionState {
+    VerifiedClear,
+    VerifiedPresent,
+    Unknown,
+}
+
+impl StorageProtectionState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::VerifiedClear => "verified_clear",
+            Self::VerifiedPresent => "verified_present",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageProtectionDimension {
+    pub state: StorageProtectionState,
+    pub verified: bool,
+    pub eligible: bool,
+    pub matched_records: u64,
+    pub observed_objects: Option<u64>,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageCleanupProtection {
+    pub saved_tasks: StorageProtectionDimension,
+    pub pinned_evidence: StorageProtectionDimension,
+    pub unresolved: StorageProtectionDimension,
+    pub complete: bool,
+    pub record_protection_verified: bool,
+    pub coverage_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageCleanupCoverage {
+    pub complete: bool,
+    pub scan_complete: bool,
+    pub counts_partial: bool,
+    pub protection_complete: bool,
+    pub reason: Option<String>,
+    pub pages_scanned: u64,
+    pub records_scanned: u64,
+    pub page_size: u64,
+    pub max_pages: u64,
+    pub max_records: u64,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageCleanupCategory {
+    pub policy_applies: bool,
+    pub age_limit_ns: Option<u64>,
+    pub cutoff_unix_ns: Option<u64>,
+    pub origin: Option<StorageLimitOrigin>,
+    pub scanned_records: u64,
+    pub eligible_records: u64,
+    pub protected_records: u64,
+    pub unknown_protection_records: u64,
+    pub retained_records: u64,
+    pub eligible_row_bytes_estimate: u64,
+    pub partial: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageLogicalEstimate {
+    pub scanned_records: u64,
+    pub eligible_records: u64,
+    pub protected_records: u64,
+    pub unknown_protection_records: u64,
+    pub retained_records: u64,
+    pub unknown_category_records: u64,
+    pub eligible_row_bytes_estimate: u64,
+    pub partial: bool,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageReplayOverhead {
+    pub receipts_retained: bool,
+    pub request_receipts_note: String,
+    pub retired_identity_rows_per_eligible_record: u64,
+    pub estimated_retired_identity_rows_added: u64,
+    pub partial: bool,
+    pub telemetry_payload_note: String,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageCleanupPreview {
+    pub scope: String,
+    pub status: StorageStatusKind,
+    pub reason: Option<String>,
+    pub dry_run: bool,
+    pub read_only: bool,
+    pub evaluated_at_unix_ns: Option<u64>,
+    pub snapshot_present: Option<bool>,
+    pub snapshot_read_only: Option<bool>,
+    pub snapshot_user_version: Option<u64>,
+    pub snapshot_journal_mode: Option<String>,
+    pub history_snapshot_id: Option<String>,
+    pub receipt_watermark: Option<u64>,
+    pub existing_retention_cutoff_unix_ns: Option<u64>,
+    pub minimum_snapshot_id: Option<String>,
+    pub snapshot_reason: Option<String>,
+    pub profile_state: StorageProfileState,
+    pub managed: Option<bool>,
+    pub profile: Option<StorageProfileKind>,
+    pub version: Option<u32>,
+    pub policy_reason: Option<String>,
+    pub max_bytes: Option<u64>,
+    pub max_bytes_origin: Option<StorageLimitOrigin>,
+    pub limits: BTreeMap<String, StorageCleanupPolicyCategory>,
+    pub protection: StorageCleanupProtection,
+    pub coverage: StorageCleanupCoverage,
+    pub categories: BTreeMap<String, StorageCleanupCategory>,
+    pub logical_estimate: StorageLogicalEstimate,
+    pub physical_savings_bytes: Option<u64>,
+    pub physical_savings_reason: Option<String>,
+    pub replay_overhead: StorageReplayOverhead,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageCleanupPolicyCategory {
+    pub age_limit_ns: Option<u64>,
+    pub cutoff_unix_ns: Option<u64>,
+    pub unlimited: Option<bool>,
+    pub origin: Option<StorageLimitOrigin>,
+    pub policy_applies: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageSettingsQuery {
+    pub scope: Option<String>,
+    pub expected_policy: Option<StoragePolicyStamp>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageCleanupQuery {
+    pub scope: String,
+    pub expected_policy: Option<StoragePolicyStamp>,
+}
+
+fn option_value<T: std::fmt::Display>(value: Option<T>) -> String {
+    value.map_or_else(|| "unknown".into(), |value| value.to_string())
+}
+
+fn bool_value(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    }
+}
+
+fn present_value(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "present",
+        Some(false) => "missing",
+        None => "unknown",
+    }
+}
+
+fn bytes_text(bytes: Option<u64>, human: Option<&str>, reason: Option<&str>) -> String {
+    match bytes {
+        Some(bytes) => format!("{bytes} bytes ({})", human.unwrap_or("unknown MiB")),
+        None => format!("unknown ({})", reason.unwrap_or("unavailable")),
+    }
+}
+
+fn file_bytes_text(file: &StorageFileView, human: Option<&str>) -> String {
+    bytes_text(file.bytes, human, file.reason.as_deref())
+}
+
+fn byte_limit_text(limit: &StorageByteLimit) -> String {
+    match (limit.bytes, limit.unlimited, limit.origin) {
+        (Some(bytes), Some(false), Some(origin)) => format!(
+            "{bytes} bytes ({}) · origin {}",
+            limit.mib.as_deref().unwrap_or("unknown MiB"),
+            origin.label()
+        ),
+        (None, Some(true), Some(origin)) => {
+            let mut text = format!("unlimited · origin {}", origin.label());
+            if let Some(reason) = &limit.reason {
+                text.push_str(" · ");
+                text.push_str(reason);
+            }
+            text
+        }
+        _ => format!(
+            "unknown ({})",
+            limit.reason.as_deref().unwrap_or("unavailable")
+        ),
+    }
+}
+
+fn age_limit_text(limit: &StorageAgeLimit) -> String {
+    match (limit.age_ns, limit.unlimited, limit.origin) {
+        (Some(age_ns), Some(false), Some(origin)) => format!(
+            "{age_ns} ns ({}) · origin {}",
+            limit.human.as_deref().unwrap_or("unknown"),
+            origin.label()
+        ),
+        (None, Some(true), Some(origin)) => {
+            let mut text = format!("unlimited · origin {}", origin.label());
+            if let Some(reason) = &limit.reason {
+                text.push_str(" · ");
+                text.push_str(reason);
+            }
+            text
+        }
+        _ => format!(
+            "unknown ({})",
+            limit.reason.as_deref().unwrap_or("unavailable")
+        ),
+    }
+}
+
+fn protection_dimension_text(label: &str, dimension: &StorageProtectionDimension) -> String {
+    let mut text = format!(
+        "{label} {} · verified {} · eligible {} · matched {} records · observed objects {}",
+        dimension.state.label(),
+        dimension.verified,
+        dimension.eligible,
+        dimension.matched_records,
+        option_value(dimension.observed_objects)
+    );
+    if let Some(reason) = &dimension.reason {
+        text.push_str(" · ");
+        text.push_str(reason);
+    }
+    text
+}
+
+fn policy_category_text(
+    name: &str,
+    policy: &StorageCleanupPolicyCategory,
+    category: Option<&StorageCleanupCategory>,
+) -> Vec<String> {
+    let mut lines = vec![format!(
+        "  {name}: policy applies {} · age limit {} · cutoff {} · unlimited {} · origin {}",
+        policy.policy_applies,
+        option_value(policy.age_limit_ns),
+        option_value(policy.cutoff_unix_ns),
+        bool_value(policy.unlimited),
+        policy.origin.map_or("unknown", StorageLimitOrigin::label)
+    )];
+    if let Some(reason) = &policy.reason {
+        lines.push(format!("    policy reason: {reason}"));
+    }
+    if let Some(category) = category {
+        let mut text = format!(
+            "    scanned {} · eligible {} · protected {} · unknown protection {} · retained {} · eligible row bytes estimate {} bytes · partial {}",
+            category.scanned_records,
+            category.eligible_records,
+            category.protected_records,
+            category.unknown_protection_records,
+            category.retained_records,
+            category.eligible_row_bytes_estimate,
+            category.partial
+        );
+        if let Some(reason) = &category.reason {
+            text.push_str(" · ");
+            text.push_str(reason);
+        }
+        lines.push(text);
+    }
+    lines
+}
+
+pub(super) struct Settings {
+    view: StorageSettingsView,
+    cursor: usize,
+    staged_profile: Option<StorageProfileKind>,
+    notice: Option<String>,
+    scroll: u16,
+    standalone: bool,
+}
+
+impl Settings {
+    pub(super) fn new(view: StorageSettingsView, standalone: bool) -> Self {
+        Self {
+            view,
+            cursor: 0,
+            staged_profile: None,
+            notice: None,
+            scroll: 0,
+            standalone,
+        }
+    }
+
+    pub(super) fn apply_status(
+        &mut self,
+        view: StorageSettingsView,
+        expected_policy: Option<&StoragePolicyStamp>,
+    ) {
+        if expected_policy != Some(&self.view.policy.stamp()) || view.scope != self.view.scope {
+            self.notice = Some(if view.scope != self.view.scope {
+                "Discarded a storage status response for another scope".into()
+            } else {
+                "Discarded a stale storage status response".into()
+            });
+            return;
+        }
+        let policy_changed = view.policy.stamp() != self.view.policy.stamp();
+        self.view = view;
+        if policy_changed {
+            self.staged_profile = None;
+            self.view.cleanup_preview = None;
+            self.notice = Some("Storage policy changed · review the refreshed status".into());
+        } else {
+            self.notice = Some("Storage status refreshed".into());
+        }
+    }
+
+    pub(super) fn apply_preview(
+        &mut self,
+        scope: &str,
+        expected_policy: Option<&StoragePolicyStamp>,
+        preview: StorageCleanupPreview,
+    ) {
+        if scope != self.view.scope
+            || preview.scope != self.view.scope
+            || expected_policy != Some(&self.view.policy.stamp())
+        {
+            self.notice = Some("Discarded a stale cleanup preview".into());
+            return;
+        }
+        self.view.cleanup_preview = Some(preview);
+        self.notice = Some("Cleanup preview refreshed · dry run only, no deletion".into());
+    }
+
+    pub(super) fn apply_preview_failed(
+        &mut self,
+        scope: &str,
+        expected_policy: Option<&StoragePolicyStamp>,
+        reason: String,
+    ) {
+        if scope != self.view.scope || expected_policy != Some(&self.view.policy.stamp()) {
+            self.notice = Some("Discarded a stale cleanup preview result".into());
+            return;
+        }
+        self.notice = Some(format!("Cleanup preview not loaded: {reason}"));
+    }
+
+    pub(super) fn apply_profile_changed(
+        &mut self,
+        scope: &str,
+        expected_policy: Option<&StoragePolicyStamp>,
+        result: Result<StorageSettingsView, String>,
+    ) {
+        if scope != self.view.scope || expected_policy != Some(&self.view.policy.stamp()) {
+            self.notice = Some("Discarded a stale profile change result".into());
+            return;
+        }
+        self.staged_profile = None;
+        match result {
+            Ok(view) if view.scope == self.view.scope => {
+                let selected = view.policy.profile.map(StorageProfileKind::label);
+                let changed = view.policy.stamp() != self.view.policy.stamp();
+                self.view = view;
+                self.view.cleanup_preview = None;
+                self.notice = Some(match (changed, selected) {
+                    (true, Some(profile)) => format!("Storage profile saved: {profile}"),
+                    (true, None) => "Storage profile saved".into(),
+                    (false, _) => "Storage profile unchanged".into(),
+                });
+            }
+            Ok(_) => {
+                self.notice = Some("Discarded a profile response for another scope".into());
+            }
+            Err(reason) => {
+                self.notice = Some(format!("Profile change not applied: {reason}"));
+            }
+        }
+    }
+
+    fn refresh(&mut self) -> WorkInput {
+        self.notice = None;
+        WorkInput::Command(WorkCommand::StorageSettings(StorageSettingsQuery {
+            scope: Some(self.view.scope.clone()),
+            expected_policy: Some(self.view.policy.stamp()),
+        }))
+    }
+
+    fn preview(&mut self) -> WorkInput {
+        if let Some(reason) = self.view.cleanup_preview_refusal() {
+            self.notice = Some(reason.into());
+            return WorkInput::None;
+        }
+        self.notice = None;
+        WorkInput::Command(WorkCommand::PreviewStorageCleanup(StorageCleanupQuery {
+            scope: self.view.scope.clone(),
+            expected_policy: Some(self.view.policy.stamp()),
+        }))
+    }
+
+    fn apply_staged(&mut self) -> WorkInput {
+        let Some(profile) = self.staged_profile else {
+            self.notice =
+                Some("Choose a profile with Enter first · a second Enter applies it".into());
+            return WorkInput::None;
+        };
+        if let Some(reason) = self.view.profile_change_refusal() {
+            self.notice = Some(reason.into());
+            return WorkInput::None;
+        }
+        self.notice = None;
+        WorkInput::Command(WorkCommand::ChangeStorageProfile {
+            scope: self.view.scope.clone(),
+            expected_policy: self.view.policy.stamp(),
+            profile,
+        })
+    }
+
+    fn select_profile(&mut self, profile: StorageProfileKind) {
+        if let Some(reason) = self.view.profile_change_refusal() {
+            self.notice = Some(reason.into());
+            return;
+        }
+        if self.staged_profile == Some(profile) {
+            return;
+        }
+        if self.staged_profile.is_none() && self.view.policy.profile == Some(profile) {
+            self.notice = Some(format!(
+                "Storage profile already selected: {}",
+                profile.label()
+            ));
+            return;
+        }
+        self.staged_profile = Some(profile);
+        self.notice = Some(format!(
+            "Staged {} · Enter again or Ctrl+S applies · Esc cancels",
+            profile.label()
+        ));
+    }
+
+    pub(super) fn key(&mut self, key: event::KeyEvent) -> WorkInput {
+        let control = key.modifiers.contains(event::KeyModifiers::CONTROL);
+        match key.code {
+            event::KeyCode::Esc => {
+                if self.staged_profile.take().is_some() {
+                    self.notice = Some("Profile change cancelled · no changes applied".into());
+                    return WorkInput::None;
+                }
+                self.notice = None;
+                return if self.standalone {
+                    WorkInput::Close
+                } else {
+                    WorkInput::Back
+                };
+            }
+            event::KeyCode::Char('p') | event::KeyCode::Char('P') if !control => {
+                return self.preview();
+            }
+            event::KeyCode::Char('r') | event::KeyCode::Char('R') if !control => {
+                return self.refresh();
+            }
+            event::KeyCode::Char('s') | event::KeyCode::Char('S') if control => {
+                return self.apply_staged();
+            }
+            event::KeyCode::Up | event::KeyCode::BackTab => {
+                self.cursor = (self.cursor + 3) % 4;
+                self.notice = None;
+                return WorkInput::None;
+            }
+            event::KeyCode::Down | event::KeyCode::Tab => {
+                self.cursor = (self.cursor + 1) % 4;
+                self.notice = None;
+                return WorkInput::None;
+            }
+            event::KeyCode::PageUp => {
+                self.scroll = self.scroll.saturating_sub(6);
+                return WorkInput::None;
+            }
+            event::KeyCode::PageDown => {
+                self.scroll = self.scroll.saturating_add(6);
+                return WorkInput::None;
+            }
+            event::KeyCode::Enter | event::KeyCode::Char(' ') => {
+                if self.cursor < STORAGE_PROFILES.len() {
+                    let profile = STORAGE_PROFILES[self.cursor];
+                    if self.staged_profile == Some(profile) {
+                        return self.apply_staged();
+                    }
+                    self.select_profile(profile);
+                } else {
+                    return self.preview();
+                }
+            }
+            _ => {}
+        }
+        WorkInput::None
+    }
+
+    pub(super) fn draw(&mut self, frame: &mut Frame, pending: bool, status: Option<&str>) {
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(3),
+        ])
+        .split(frame.area());
+        frame.render_widget(
+            Paragraph::new(" Agenturm / Storage settings").style(heading_style()),
+            chunks[0],
+        );
+
+        let view = &self.view;
+        let policy = &view.policy;
+        let usage = &view.usage;
+        let human = &usage.human;
+        let mut lines: Vec<Line<'static>> = Vec::new();
+
+        lines.push(Line::from(format!(
+            " Storage: status {} · access {} ({}) · read-only {}",
+            view.status.label(),
+            view.access.label(),
+            view.access_reason.as_deref().unwrap_or("no restriction"),
+            bool_value(view.database_read_only)
+        )));
+        if let Some(reason) = &view.status_reason {
+            lines.push(Line::from(format!(" Status reason: {reason}")));
+        }
+        lines.push(Line::from(format!(
+            " Maintenance: state {} · cutoff {} ns · batches {} · removed observations {}",
+            view.maintenance.label(),
+            option_value(view.maintenance.cutoff_unix_ns),
+            option_value(view.maintenance.batches_committed),
+            option_value(view.maintenance.removed_observations)
+        )));
+        if let Some(reason) = &view.maintenance.reason {
+            lines.push(Line::from(format!(" Maintenance reason: {reason}")));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(format!(
+            " Profile: state {} · selected {} · managed {} · version {}",
+            policy.state.label(),
+            policy.profile.map_or("unknown", StorageProfileKind::label),
+            bool_value(policy.managed),
+            option_value(policy.version)
+        )));
+        if let Some(reason) = &policy.reason {
+            lines.push(Line::from(format!(" Profile reason: {reason}")));
+        }
+        lines.push(Line::from(format!(
+            " Max bytes: {} · pressure: {} · usage window: {}/{} pages · journal {}",
+            byte_limit_text(&policy.limits.max_bytes),
+            view.pressure().label(),
+            option_value(view.used_pages),
+            option_value(view.page_count),
+            option_value(view.journal_mode.as_deref())
+        )));
+        lines.push(Line::from(format!(
+            " Retention limits: operations {} · telemetry {} · host detail {} · summaries {} · daily totals {}",
+            age_limit_text(&policy.limits.operations),
+            age_limit_text(&policy.limits.telemetry),
+            age_limit_text(&policy.limits.host_detail),
+            age_limit_text(&policy.limits.summaries),
+            age_limit_text(&policy.limits.daily_totals)
+        )));
+        lines.push(Line::from(format!(
+            " Protected categories: {} · data: {} · coverage {} ({}) · subset of physical total {}",
+            if policy.protected_categories.is_empty() {
+                "unknown".to_string()
+            } else {
+                policy.protected_categories.join(", ")
+            },
+            bytes_text(
+                view.protected.known_protected_bytes,
+                human.known_protected.as_deref(),
+                view.protected.reason.as_deref()
+            ),
+            if view.protected.complete {
+                "complete"
+            } else {
+                "incomplete"
+            },
+            view.protected
+                .coverage_reason
+                .as_deref()
+                .unwrap_or("no reason"),
+            view.protected.subset_of_physical_total
+        )));
+        lines.push(Line::from(format!(
+            " Protected components: saved tasks {} · review state {} · desktop attention {} · pinned evidence {}",
+            bytes_text(
+                view.protected.saved_tasks.bytes,
+                view.protected.saved_tasks.mib.as_deref(),
+                view.protected.saved_tasks.reason.as_deref()
+            ),
+            bytes_text(
+                view.protected.review_state.bytes,
+                view.protected.review_state.mib.as_deref(),
+                view.protected.review_state.reason.as_deref()
+            ),
+            bytes_text(
+                view.protected.desktop_attention_state.bytes,
+                view.protected.desktop_attention_state.mib.as_deref(),
+                view.protected.desktop_attention_state.reason.as_deref()
+            ),
+            bytes_text(
+                view.protected.pinned_evidence.bytes,
+                view.protected.pinned_evidence.mib.as_deref(),
+                view.protected.pinned_evidence.reason.as_deref()
+            )
+        )));
+        lines.push(Line::from(format!(
+            " Usage (measured): raw allocation {} · disk allocated {}",
+            bytes_text(
+                usage.raw_allocation_bytes,
+                human.raw_allocation.as_deref(),
+                usage.raw_allocation_reason.as_deref()
+            ),
+            bytes_text(
+                usage.disk_allocated_bytes,
+                human.disk_allocated.as_deref(),
+                usage.disk_allocated_reason.as_deref()
+            )
+        )));
+        lines.push(Line::from(format!(
+            " Files: main {} · WAL {} · SHM {} · known sidecars {}",
+            file_bytes_text(&view.files.main, human.main_file.as_deref()),
+            file_bytes_text(&view.files.wal, human.wal_file.as_deref()),
+            file_bytes_text(&view.files.shm, human.shm_file.as_deref()),
+            human.known_sidecars.as_deref().unwrap_or("unknown")
+        )));
+        for (name, file) in &view.files.sidecars {
+            lines.push(Line::from(format!(
+                " Sidecar {name}: {} · present {} · allocated {}",
+                file_bytes_text(file, None),
+                present_value(file.present),
+                bytes_text(file.allocated_bytes, None, file.reason.as_deref())
+            )));
+        }
+        lines.push(Line::from(format!(
+            " Active logical: SQLite pages {} · used pages {} · reusable pages {}",
+            bytes_text(
+                usage.active_sqlite_page_bytes,
+                human.sqlite_pages.as_deref(),
+                usage.active_reason.as_deref()
+            ),
+            bytes_text(
+                usage.active_used_page_bytes,
+                human.used_pages.as_deref(),
+                usage.active_reason.as_deref()
+            ),
+            match (usage.reusable_pages, usage.reusable_page_bytes) {
+                (Some(pages), bytes) => format!(
+                    "{pages} pages / {}",
+                    bytes_text(
+                        bytes,
+                        human.reusable_pages.as_deref(),
+                        usage.active_reason.as_deref()
+                    )
+                ),
+                (None, _) => format!(
+                    "unknown ({})",
+                    usage.active_reason.as_deref().unwrap_or("unavailable")
+                ),
+            }
+        )));
+        lines.push(Line::from(format!(
+            " Usage details: SQLite page bytes {} · used page bytes {} · free page bytes {} · includes WAL frames {} · savings {}",
+            bytes_text(
+                usage.sqlite_page_bytes,
+                human.sqlite_pages.as_deref(),
+                usage.page_reason.as_deref()
+            ),
+            bytes_text(
+                usage.used_page_bytes,
+                human.used_pages.as_deref(),
+                usage.page_reason.as_deref()
+            ),
+            bytes_text(
+                usage.free_page_bytes,
+                None,
+                usage.page_reason.as_deref()
+            ),
+            bool_value(usage.includes_wal_frames),
+            bytes_text(
+                usage.physical_savings_bytes,
+                None,
+                usage.physical_savings_reason.as_deref()
+            )
+        )));
+        lines.push(Line::from(format!(" Logical note: {}", usage.active_note)));
+        lines.push(Line::from(format!(
+            " Coverage: physical {} ({}) · logical {} ({}) · protected {} ({}) · page size {} · page count {}",
+            if view.protected.physical_complete {
+                "complete"
+            } else {
+                "incomplete"
+            },
+            view.protected
+                .physical_reason
+                .as_deref()
+                .unwrap_or("no reason"),
+            if view.protected.logical_complete {
+                "complete"
+            } else {
+                "incomplete"
+            },
+            view.protected
+                .logical_reason
+                .as_deref()
+                .unwrap_or("no reason"),
+            if view.protected.protected_complete {
+                "complete"
+            } else {
+                "incomplete"
+            },
+            view.protected
+                .protected_reason
+                .as_deref()
+                .unwrap_or("no reason"),
+            option_value(view.page_size),
+            option_value(view.page_count)
+        )));
+        lines.push(Line::from(format!(
+            " Database: user_version {} · read_only {} · SQLite page bytes {}",
+            option_value(view.user_version),
+            bool_value(view.database_read_only),
+            option_value(view.sqlite_page_bytes)
+        )));
+        lines.push(Line::from(""));
+
+        if let Some(preview) = &view.cleanup_preview {
+            lines.push(Line::from(format!(
+                " Cleanup preview: status {} · dry run {} · read-only {} · evaluated {} ns",
+                preview.status.label(),
+                preview.dry_run,
+                preview.read_only,
+                option_value(preview.evaluated_at_unix_ns)
+            )));
+            if let Some(reason) = &preview.reason {
+                lines.push(Line::from(format!(" Preview reason: {reason}")));
+            }
+            lines.push(Line::from(format!(
+                " Preview snapshot: present {} · read-only {} · user_version {} · journal {} · history snapshot {} · receipt watermark {} · existing retention cutoff {} ns · minimum snapshot {}",
+                present_value(preview.snapshot_present),
+                bool_value(preview.snapshot_read_only),
+                option_value(preview.snapshot_user_version),
+                option_value(preview.snapshot_journal_mode.as_deref()),
+                option_value(preview.history_snapshot_id.as_deref()),
+                option_value(preview.receipt_watermark),
+                option_value(preview.existing_retention_cutoff_unix_ns),
+                option_value(preview.minimum_snapshot_id.as_deref())
+            )));
+            if let Some(reason) = &preview.snapshot_reason {
+                lines.push(Line::from(format!(" Snapshot reason: {reason}")));
+            }
+            lines.push(Line::from(format!(
+                " Preview policy: state {} · selected {} · managed {} · version {} · max bytes {} · origin {}",
+                preview.profile_state.label(),
+                preview.profile.map_or("unknown", StorageProfileKind::label),
+                bool_value(preview.managed),
+                option_value(preview.version),
+                option_value(preview.max_bytes),
+                preview
+                    .max_bytes_origin
+                    .map_or("unknown", StorageLimitOrigin::label)
+            )));
+            if let Some(reason) = &preview.policy_reason {
+                lines.push(Line::from(format!(" Preview policy reason: {reason}")));
+            }
+            for (name, policy) in &preview.limits {
+                lines.extend(
+                    policy_category_text(name, policy, preview.categories.get(name))
+                        .into_iter()
+                        .map(Line::from),
+                );
+            }
+            for (name, category) in &preview.categories {
+                if !preview.limits.contains_key(name) {
+                    lines.extend(
+                        policy_category_text(
+                            name,
+                            &StorageCleanupPolicyCategory {
+                                age_limit_ns: category.age_limit_ns,
+                                cutoff_unix_ns: category.cutoff_unix_ns,
+                                unlimited: None,
+                                origin: category.origin,
+                                policy_applies: category.policy_applies,
+                                reason: category.reason.clone(),
+                            },
+                            Some(category),
+                        )
+                        .into_iter()
+                        .map(Line::from),
+                    );
+                }
+            }
+            lines.push(Line::from(format!(
+                " Cleanup protection: {} · {} · {} · complete {} · record protection verified {}",
+                protection_dimension_text("saved tasks", &preview.protection.saved_tasks),
+                protection_dimension_text("pinned evidence", &preview.protection.pinned_evidence),
+                protection_dimension_text("unresolved", &preview.protection.unresolved),
+                preview.protection.complete,
+                preview.protection.record_protection_verified
+            )));
+            if let Some(reason) = &preview.protection.coverage_reason {
+                lines.push(Line::from(format!(" Protection reason: {reason}")));
+            }
+            lines.push(Line::from(format!(
+                " Logical estimate: scanned {} · eligible {} · protected {} · unknown protection {} · retained {} · unknown category {} · eligible row bytes estimate {} bytes · partial {}",
+                preview.logical_estimate.scanned_records,
+                preview.logical_estimate.eligible_records,
+                preview.logical_estimate.protected_records,
+                preview.logical_estimate.unknown_protection_records,
+                preview.logical_estimate.retained_records,
+                preview.logical_estimate.unknown_category_records,
+                preview.logical_estimate.eligible_row_bytes_estimate,
+                preview.logical_estimate.partial
+            )));
+            lines.push(Line::from(format!(
+                " Estimate note: {}",
+                preview.logical_estimate.note
+            )));
+            lines.push(Line::from(format!(
+                " Cleanup coverage: complete {} · scan complete {} · counts partial {} · protection complete {} · pages {} · records {} · bounded page size {} / max pages {} / max records {} · truncated {}",
+                preview.coverage.complete,
+                preview.coverage.scan_complete,
+                preview.coverage.counts_partial,
+                preview.coverage.protection_complete,
+                preview.coverage.pages_scanned,
+                preview.coverage.records_scanned,
+                preview.coverage.page_size,
+                preview.coverage.max_pages,
+                preview.coverage.max_records,
+                preview.coverage.truncated
+            )));
+            if let Some(reason) = &preview.coverage.reason {
+                lines.push(Line::from(format!(" Coverage reason: {reason}")));
+            }
+            lines.push(Line::from(format!(
+                " Physical savings: {}",
+                bytes_text(
+                    preview.physical_savings_bytes,
+                    None,
+                    preview.physical_savings_reason.as_deref()
+                )
+            )));
+            let replay = &preview.replay_overhead;
+            lines.push(Line::from(format!(
+                " Replay overhead: receipts retained {} · retired identities per eligible record {} · estimated retired identities added {} · partial {}",
+                replay.receipts_retained,
+                replay.retired_identity_rows_per_eligible_record,
+                replay.estimated_retired_identity_rows_added,
+                replay.partial
+            )));
+            lines.push(Line::from(format!(
+                " Replay notes: {} · {} · {}",
+                replay.request_receipts_note, replay.telemetry_payload_note, replay.note
+            )));
+        } else {
+            let preview_label = match view.cleanup_preview_refusal() {
+                Some(reason) => format!("Cleanup preview unavailable: {reason}"),
+                None => "Cleanup preview not loaded · dry run only, no deletion".into(),
+            };
+            lines.push(Line::from(format!(" {preview_label}")));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(format!(
+            " Profile change: {}",
+            view.profile_change_refusal()
+                .unwrap_or("ready · deliberate action required")
+        )));
+        let staged = self
+            .staged_profile
+            .map_or("none", StorageProfileKind::label);
+        lines.push(Line::from(format!(" Staged profile: {staged}")));
+        lines.push(Line::from(""));
+        for (index, profile) in STORAGE_PROFILES.iter().enumerate() {
+            let selected = self.cursor == index;
+            let marker = if selected { "›" } else { " " };
+            let current = if view.policy.profile == Some(*profile) {
+                " · current"
+            } else {
+                ""
+            };
+            let staged = if self.staged_profile == Some(*profile) {
+                " · staged"
+            } else {
+                ""
+            };
+            let text = format!(
+                "{marker} Change profile: {}{current}{staged}",
+                profile.label()
+            );
+            lines.push(if selected {
+                Line::from(text).style(selection_style())
+            } else {
+                Line::from(text)
+            });
+        }
+        let preview_selected = self.cursor == STORAGE_PROFILES.len();
+        let preview_text = format!(
+            "{} Preview cleanup (dry run): read-only preview; no deletion or policy change",
+            if preview_selected { "›" } else { " " }
+        );
+        lines.push(if preview_selected {
+            Line::from(preview_text).style(selection_style())
+        } else {
+            Line::from(preview_text)
+        });
+
+        let body_height = usize::from(chunks[1].height);
+        let scroll_limit = lines.len().saturating_sub(body_height) as u16;
+        self.scroll = self.scroll.min(scroll_limit);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .scroll((self.scroll, 0))
+                .block(panel(
+                    " storage profile, measured usage and dry-run cleanup preview ",
+                )),
+            chunks[1],
+        );
+
+        let footer = [
+            components::legend(
+                if self.staged_profile.is_some() {
+                    "Down/Up choose · Enter/Ctrl+S apply staged · Esc cancel · P preview · R refresh"
+                } else {
+                    "Down/Up choose · Enter stage profile · Esc back · P preview · R refresh"
+                },
+                chunks[2],
+            ),
+            components::legend(
+                "Enter twice applies a profile change · Esc closes without applying",
+                chunks[2],
+            ),
+            Line::from(
+                self.notice
+                    .clone()
+                    .or_else(|| status.map(str::to_owned))
+                    .or_else(|| pending.then(|| "Reading storage status…".into()))
+                    .unwrap_or_default(),
+            ),
+        ];
+        frame.render_widget(
+            Paragraph::new(footer.to_vec())
+                .wrap(Wrap { trim: false })
+                .style(theme::footer()),
+            chunks[2],
+        );
+    }
+}

@@ -59,7 +59,7 @@ Base `6eaa1505`; implementation head `4d80c6a5` (`v2/D13`, PR #649).
 | Measured V5 sparse/continuous work inside `owner-approval-2026-12-22` | PASS (measured) | Sparse 273 locator units / 21,561 VM steps / 1,703 pager acquisitions against ceilings 536 / 65,536 / 4,096; continuous 85 / 26,847 / 893 against 136 / 65,536 / 2,048; zero overshoot, complete coverage; 256 owners accepted and 257 rejected. |
 | Strict runtime pager hard bound | BLOCKED | Prepared-statement and fresh-schema sampling observe up to 1–2 page overshoot beyond the ceiling; progress callbacks sample after acquisition and cannot cap a VM opcode. |
 | Exact SQL statement/runtime accounting at a boundary | BLOCKED | Fresh connection schema preparation acquires 2 pager pages with 0 completed statements and 0 VM steps; no exact in-engine cap or preflight bound exists. |
-| Decode-memory proof including scratch, metadata, native workspace, and process peak | BLOCKED | Exact Rust heap (max-block peak 526,848 B / retained 264,704 B), codec stack scratch (16,384 B), isolated child process peak (7,712 KiB in one run), pre-decode rejection of malformed/oversize frames; no independently reviewed numeric decode-memory ceiling exists (`DecodeMemoryApproval::Missing`). |
+| Decode-memory proof including scratch, metadata, native workspace, and process peak | PASS (isolated candidate probe only; not production safety) | Owner-approved 2026-12-23 inclusive limits: requested heap peak 1,048,576 B, retained 524,288 B, declared stack scratch 32,768 B, child process peak 65,536 KiB. Current run: 692,555 B heap peak, 137,442 B retained, 16,384 B declared scratch, 33,956 KiB process peak. Valid block is exactly 128 records / 262,144 decoded bytes; frame 18,273 B = 238 B header + 18,035 B compressed. D10 repeats identity fields across envelope, metadata, and replay, so this valid pseudorandom-identifier fixture is not near-incompressible. Exact/one-over count and declarations reject before declared-size allocation; oversized frame 525,401 B rejects against 525,400 B. See D08R section below. Production safety remains false. |
 
 Validation on `4d80c6a5`: `agenturm-sqlite-metrics` 6 passed; focused
 `agenturm-store v2_d13_` 10 passed / 1 ignored (child probe); full
@@ -67,6 +67,23 @@ Validation on `4d80c6a5`: `agenturm-sqlite-metrics` 6 passed; focused
 --check` passed. D08R (`agenturm-acy.4.9`) and D14 (`agenturm-acy.4.18`) must
 carry the measured PASS and the three BLOCKED outcomes separately; measured
 pager ceilings are not hard bounds.
+
+## D08R decode-memory qualification (2026-12-23)
+
+The D08R isolated candidate decoder probe uses only admitted `Tool` observations and the matching `PiMcpDetail` grant. A prior seed used `PermissionDecision` rows with that tool grant: admission succeeded, but D14 compaction selected zero rows because the grant's admitted observation kind is `tool`, not `permission_decision`. Tool results are restricted to `started`, `succeeded`, `failed`, or `denied`; putting large entropy in `result` is rejected. The corrected synthetic records vary only valid worker/turn/operation identifiers and event IDs. Their pseudorandom field bytes are repeated by D10's envelope/metadata/replay representation, so the exact-maximum decoded block is strongly compressible; no near-incompressible frame or impossible advertised compressed-size bound is claimed.
+
+| Measurement | Result |
+|---|---:|
+| Blocks / records / uncompressed decoded bytes | 1 / 128 / 262,144 B (exact block cap) |
+| Metadata header / compressed payload / full valid frame | 238 B / 18,035 B / 18,273 B |
+| D10 maximum header / compressed payload / frame declarations | 1,112 B / 524,288 B / 525,400 B |
+| Single decoder requested heap peak / retained | 692,555 B / 137,442 B |
+| Declared stack scratch / process high-water peak | 16,384 B / 33,956 KiB |
+| 16 sequential reads peak / retained / allocator calls | 692,503 B / 137,390 B / 9,049 |
+| 4 concurrent readers; aggregate decoded records / bytes | 512 / 1,048,576 B |
+| Concurrent per-decoder peak / retained / allocator calls | 692,539 B / 137,426 B / 9,050 |
+
+Negative controls: stored `record_count=129`, `uncompressed_len=262145`, `compressed_len=524289`, and `header_len=1113` each reject as stored-header bounds; a `525401`-byte frame rejects against the `525400` limit. In-frame corruption controls reject bad magic, 129 records, 262145 uncompressed declaration, and 524289 compressed declaration. The count mutation uses metadata version at bytes `12..14` and record count at bytes `14..16`; the valid metadata version remains intact. These are pre-decompression declaration checks, not evidence that a legal compressed frame reaches the declaration limits. This is a test-only probe with `production_safety=false`; the prior blocked production/overall safety gates remain blocked.
 
 ## Method
 

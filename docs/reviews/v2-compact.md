@@ -12,6 +12,19 @@ candidate-bound A03/A04 evidence and four-repeat million-row performance, and
 records the exact remaining live-dispatch requirements. The threshold was not
 lowered and the waiver is not claimed as a pass.
 
+On 2026-12-23 the owner approved development and isolated opt-in evaluation of
+a hybrid session index without unconditional promotion, waiver of C10, or a
+default durable schema change. The test-only four-engine evaluation measures
+fresh hybrid admission as clearing the strict >40% raw and allocated gates on
+both profiles (53.67% Standard, 56.35%/56.34% Tool-heavy) with exact parity,
+while post-admission conversion of sealed default compact storage fails >40%
+(35.47%/35.46% Standard, 36.35%/36.34% Tool-heavy) because inherited
+full-order WAL frames remain. Direct roster tracing attributes the p95 gap to
+the shared compact per-session fact-loading query pattern (805 queries per
+200-row roster), not to the hybrid index specifically. The measured promotion
+recommendation is **DO_NOT_PROMOTE_YET**; no production schema, `Store::open`
+dispatch, migration, or collector switch was activated.
+
 An explicit production-code `CompactStore` API for fresh compact stores is
 available, and C25 adds compact telemetry/push-export admission. This is a
 library opt-in only: legacy `Store::open` paths, application startup and
@@ -237,6 +250,196 @@ production Store dispatch, migration, writer leases, or operator databases.
 The historical `TraceScopeTooLarge` result remains rejected as a passing
 substitute; the accepted trace result is the `partial` V1/compact parity above.
 
+## Owner-scoped hybrid evaluation (2026-12-23)
+
+Owner decision recorded verbatim:
+
+> Approve development and isolated opt-in evaluation of hybrid session index; do NOT promote unconditionally, waive C10 or change default durable schema. Measure actual hybrid candidate against indexed legacy and default compact on identical fixtures. Investigate 36.17ms vs 4.16ms roster p95 directly; do not attribute to hybrid without measurement. Require strictly >40% savings in both raw and filesystem-allocated bytes on standard and tool-heavy individually, exact parity, fault recovery, migration and rollback evidence, applicable performance gates. Record unmet gates explicitly. Return measured promotion recommendation before durable production switch.
+
+No production schema, `Store::open` dispatch, migration, writer lease, or
+collector wiring was changed. The evaluation harness is a `#[cfg(test)]` child
+module (`v2_c10_hybrid.rs`) with the ignored runner
+`c10_hybrid_evaluation_runner`, writing schema
+`agenturm-storage-v2-c10-hybrid-evaluation/1`. For each profile it builds four
+stores from the same deterministic A01 producer batches: indexed legacy
+schema-35 V1, default schema-36 compact, a fresh compact store configured with
+the test-only hybrid session index before admission, and a post-admission copy
+of the sealed default compact store converted to hybrid in place. The hybrid
+schema, trigger, and thread-local reader guard remain test-only and
+deliberately fail normal `CompactStore` shape validation; the hybrid store
+cannot reopen through the production lifecycle. The default durable schema and
+default reader are unchanged.
+
+Command:
+
+```sh
+AGENTURM_C10_OUTPUT_DIR=/tmp/c10-hybrid-eval-2026-12-23-v2 \
+AGENTURM_C10_STANDARD_USAGE_DIAGNOSTIC=1 \
+cargo test --locked -p agenturm-store --lib \
+  c10_hybrid_evaluation_runner -- --ignored --nocapture
+```
+
+Result: `1 passed; 0 failed; 545 filtered out` in 515.49s; report at
+`/tmp/c10-hybrid-eval-2026-12-23-v2/report.json`. This was a debug test-binary
+measurement with the same baseline/candidate test binary SHA-256
+`0fa55a57fcd0811159b917ced6dde56fd00fb0edf01124058a4393465f480dae` and null
+source-SHA fields; it is not a distinct-release-binary qualification bundle
+and does not pass the gate. Fixture logical digests matched A01 `standard`
+`6dff434cc11573f83ac8b471ac42819eb0ce3b147f250eba45a96b6703be29e5` and
+`tool-heavy` `dcc4c3f5c2007dc2bcb97f2fcc932023d751c0092ddbf691a64cc09df58c1f37`.
+All four stores admitted identical producer batches (20,000 observations,
+80/82 receipts and history batches, 2 sources, 200 session summaries,
+retention state `[[1,0,0,0]]`, zero retention actions).
+
+### Raw and filesystem-allocated storage
+
+| Profile / engine | Raw bytes | Raw savings vs V1 | Allocated bytes | Allocated savings vs V1 | Strict >40% result |
+| --- | --- | --- | --- | --- | --- |
+| `standard` / indexed V1 | 65,555,312 | baseline | 65,560,576 | baseline | reference |
+| `standard` / default compact | 41,301,160 | 3,699 bp (36.99%) | 41,308,160 | 3,699 bp (36.99%) | fail raw and allocated |
+| `standard` / fresh hybrid compact | 30,366,872 | 5,367 bp (53.67%) | 30,367,744 | 5,367 bp (53.67%) | pass both |
+| `standard` / post-admission hybrid conversion | 42,302,320 | 3,547 bp (35.47%) | 42,307,584 | 3,546 bp (35.46%) | fail raw and allocated |
+| `tool-heavy` / indexed V1 | 61,130,432 | baseline | 61,132,800 | baseline | reference |
+| `tool-heavy` / default compact | 37,906,280 | 3,799 bp (37.99%) | 37,912,576 | 3,798 bp (37.98%) | fail raw and allocated |
+| `tool-heavy` / fresh hybrid compact | 26,679,472 | 5,635 bp (56.35%) | 26,685,440 | 5,634 bp (56.34%) | pass both |
+| `tool-heavy` / post-admission hybrid conversion | 38,907,440 | 3,635 bp (36.35%) | 38,912,000 | 3,634 bp (36.34%) | fail raw and allocated |
+
+The fresh hybrid candidate clears the strict >40% raw and allocated gates
+independently on both profiles, confirming the earlier diagnostic. Its
+unpruned WAL shrank to 7,301 frames (`standard`) and 6,406 frames
+(`tool-heavy`) from V1's 15,822 and 14,748 frames. Fresh hybrid index
+accounting (`dbstat`) is identical on both profiles: narrow session/time index
+405,504 bytes, promoted dense index 4,096 bytes, dense group sidecar table
+4,096 bytes, hybrid order sidecar 8,192 bytes, session index plus sidecar
+413,696 bytes (default full-order index 974,848 bytes), and no session group
+reached the 32-row promotion threshold (`0` promoted groups/rows); total dbstat
+is 10,526,720 bytes (`standard`) and 8,032,256 bytes (`tool-heavy`).
+
+The post-admission conversion fails the storage gate on both profiles. It
+restores the sealed default compact DB/WAL/SHM snapshot (9,947 WAL frames
+`standard`, 9,123 `tool-heavy`) and installs the hybrid index/trigger in place
+without a checkpoint. Conversion appends frames (to 10,190 and 9,366) and
+cannot erase WAL history already written for the default full-order index, so
+the converted history retains 42,302,320 raw bytes (`standard`) and
+38,907,440 raw bytes (`tool-heavy`). This makes migration/checkpoint behavior a
+measured open gate for F04: a production migration must define and prove a safe
+checkpoint, rebuild, or cutover strategy rather than claiming that an in-place
+index swap retroactively shrinks WAL allocation. The failed conversion
+evidence is preserved and no threshold was relaxed.
+
+### Exact parity, migration, rollback and fault recovery
+
+All four engines matched every compared read surface on both profiles: C07
+observation history, C07 session-scoped observation history, C08 session
+roster, and C09 usage projection returned equal logical digests and pages.
+The default bounded unscoped C09 query on `standard` remains scan-limited on
+V1 and compact (the default reader is unchanged); the opt-in diagnostic with
+budget 65,536 and page rows 64 matched all `19,924` native reports across
+default, fresh hybrid, and converted hybrid, while the 64-report boundary
+control was scan-limited on both stores. Compact counted `1,085,169` VM steps
+against V1's `19,531,563`, identical across the three compact variants.
+`tool-heavy` C09 was complete and matched.
+
+Migration and rollback checks use disposable copies: pre-migration default
+compact opened through validated `CompactStore` lifecycle and its roster digest
+matched the sealed default; rollback restored the sealed pre-migration default
+DB/WAL/SHM files, reopened through the validated default lifecycle with hybrid
+objects absent, and matched the original roster digest (observations 20,000;
+receipts 80 `standard` / 82 `tool-heavy`). The converted hybrid store
+intentionally does not reopen through validated production shape validation,
+which is recorded as an unmet production-migration gate. The new focused test
+`c10_hybrid_admission_failure_rolls_back_and_replay_survives_raw_reopen`
+injects an admission failure and verifies row, receipt, and cursor rollback;
+retry commits once; after dropping the store and reopening the database as a
+raw WAL/FULL/foreign-keys connection, compact batch replay finds the committed
+receipt and preserves counts and cursor. Candidate-bound A03/A04 evidence from
+run `51150339327` remains bound to the default compact candidate only; no
+candidate-bound hybrid A04 archive exists, so
+`hybrid_candidate_bound_a04_fault_recovery` is recorded false despite the
+local injected-fault test.
+
+### Roster p95 investigation
+
+`benchmark_million_observation_roster` was extended to four alternating arms
+(legacy aggregate, legacy indexed, default compact, and fresh hybrid compact
+configured on a copy of the checked-in compact base before timing) plus an
+opt-in round-0 query trace in `v2_roster::roster_work` that is disabled unless
+a test guard explicitly enables it. Command:
+
+```sh
+AGENTURM_CATALOG_BENCH_REPEATS=4 \
+cargo test --release --locked -p agenturm-store \
+  benchmark_million_observation_roster -- --ignored --nocapture
+```
+
+Result: `1 passed; 0 failed; 545 filtered out` in 470.20s;
+`compact_seed_ms=270600.306`; four matched samples per arm (shared host load
+produced timing spikes, including an indexed commit outlier, so these are
+diagnostic timings and not gate- or H02-qualified performance evidence):
+
+| Arm | Commit p50 / p95 ms | Roster refresh p50 / p95 ms |
+| --- | --- | --- |
+| aggregate (legacy) | 224.6325 / 264.9746 | 7017.8393 / 7542.1780 |
+| indexed (legacy) | 208.8160 / 1389.0643 | 8.6720 / 11.9400 |
+| compact (schema 36) | 17.4490 / 64.9930 | 37.0634 / 48.9992 |
+| hybrid (test-only) | 9.8991 / 12.1177 | 29.1921 / 45.8173 |
+
+Direct trace attribution on round 0 (the indexed trace used the non-cacheable
+`query_sessions_from_sources` path with all four fixture sources so it measured
+an actual query rather than a cached page):
+
+- Indexed legacy: `elapsed_ms=3.3065`, `used_catalog=true`; catalog list
+  statement `fullscan=200`, `vm=3654`; per-row fact statement `fullscan=0`,
+  `sorts=0`, `vm=8500`.
+- Default compact: `elapsed_ms=49.0916`, `total_queries=805`,
+  `total_query_nanos=47444849`; the 805 calls are `current_rows` 1,
+  `gap_floor` 4, `max_sequence` 200, `relationship` 200, `worker` 200, and
+  `candidates` 200. `relationship` consumed 23.80 ms and `max_sequence`
+  17.57 ms of the 47.44 ms query total.
+- Test-only hybrid: `elapsed_ms=26.1866`, `total_queries=805`,
+  `total_query_nanos=25265290`; the same call counts (`current_rows` 1,
+  `gap_floor` 4, `max_sequence` 200, `relationship` 200, `worker` 200,
+  `candidates` 200), with `relationship` at 12.69 ms and `max_sequence` at
+  9.31 ms.
+
+The earlier `36.17 ms` versus `4.16 ms` roster p95 gap is therefore not a
+hybrid-specific regression: both default compact and hybrid share the
+`v2_roster::load_facts` per-session query pattern, issuing four
+prepared lookups per returned session (800 queries for 200 rows) plus the
+roster query and four cached gap-floor lookups (805 total). Hybrid reduced
+query time relative to default compact on this trace, but it still executed
+805 queries and its roster-refresh p95 (45.82 ms, p50 29.19 ms) remains above
+the indexed legacy p95 (11.94 ms; observed p95 also varied upward under host
+load). The no-p95-regression gate against the matched indexed reference is
+unmet for both compact and hybrid. The 2,000 ms interaction budget remains
+met and no threshold or budget was lowered. The direct attribution belongs to
+the compact roster's per-session fact-loading query pattern, not to the hybrid
+index itself.
+
+### Promotion recommendation and unmet gates
+
+Measured recommendation before any durable production switch:
+`DO_NOT_PROMOTE_YET`. Fresh hybrid admission clears the measured >40% raw and
+allocated storage gate and exact parity on both profiles, but the
+post-admission conversion fails >40% because it retains full-order WAL frames;
+production migration/checkpoint behavior, F04/H01/H02 integration, C09
+resolution, applicable performance qualification, and an explicit owner
+promotion decision remain outstanding. Both profiles record
+`qualified: false` and `status: hybrid_evaluation_measurement_only`.
+
+Unmet gates recorded explicitly: default compact raw/allocated storage fails
+on both profiles (36.99%/36.99% `standard`, 37.99%/37.98% `tool-heavy`);
+post-admission hybrid conversion fails raw/allocated storage on both; the
+`standard` default C09 unscoped query remains scan-limited; production
+`Store::open`, migration, admission, reader, and collector dispatch are not
+implemented (F04/H01); H02 distinct release builds, native arm64 evidence,
+opt-in collector switch, and production rollback procedure are pending;
+candidate-bound hybrid A04 fault evidence is absent; and
+`scripts/storage_v2_compact_gate.py` remains fail-closed without a complete
+bundle of all seven full A01 fixtures, independent allocation scans,
+gate-format performance evidence, integration requirements, and A03/A04
+artifact descriptors.
+
 ## Live compact storage dispatch and opt-in collector switch requirements
 
 The following requirements are not implemented by this ticket (no production
@@ -302,20 +505,33 @@ C10 blocked and not technically qualified:
 
 C10 remains blocked and not technically qualified. The default full-order
 candidate fails both raw and allocated strict >40% reduction on both required
-profiles (36.99%/36.99% Standard and 37.99%/37.98% Tool-heavy); only the
-test-only hybrid diagnostic exceeds both targets (53.67%/56.35%), and it is
-not default reader or production Store dispatch. The normal Standard C09 query
-remains partial at 16,384 reports; the opt-in 19,924-report usage diagnostic
-does not change the default reader. Compact roster refresh p95 regressed
-against the indexed legacy arm; no native Apple Silicon H02 evidence exists.
-The candidate-bound A03/A04 run and four-repeat million-row samples are
-recorded above, but a complete evidence bundle with all seven full A01 fixture
-layouts, independent allocation scans, four-repeat gate-format performance
-evidence, integration requirements, and the A03/A04 artifact descriptors still
-does not pass the gate. The gate therefore remains fail-closed and exits 2
-until those items are implemented and attached. Passing synthetic unit
-controls and these diagnostic measurements do not qualify the integrated
-store or authorize production readiness.
+profiles (36.99%/36.99% Standard and 37.99%/37.98% Tool-heavy). The 2026-12-23
+test-only evaluation shows the fresh hybrid candidate clears both gates
+independently on both profiles (53.67% Standard; 56.35% raw / 56.34% allocated
+Tool-heavy) with exact read parity, but post-admission conversion of the sealed
+default compact snapshot fails both gates (35.47%/35.46% Standard and
+36.35%/36.34% Tool-heavy) because the inherited 9,947/9,123 WAL frames from
+full-order admission are retained. Migration/checkpoint behavior therefore
+remains unqualified, no candidate-bound hybrid A04 fault archive exists, and
+the test-only hybrid schema deliberately fails normal shape validation and is
+not default reader or production `Store::open` dispatch. The normal Standard
+C09 query remains partial at 16,384 reports (the opt-in 19,924-report
+diagnostic matches); the bounded unscoped query remains scan-limited. Direct
+tracing attributes the compact roster p95 regression to `v2_roster::load_facts`
+issuing 805 queries for a 200-row roster (four lookups per session plus the
+roster and gap-floor queries) for both default compact and hybrid; hybrid
+reduced query time versus default compact but its p95 (45.82 ms) still exceeds
+the indexed legacy p95 (11.94 ms) in the final run, so the no-p95-regression
+gate is unmet. No native Apple Silicon H02 evidence exists, and fresh
+four-engine pre/post-migration parity, rollback, and injected-fault evidence
+are recorded above. The candidate-bound A03/A04 run and four-repeat million-row
+samples remain recorded, but a complete evidence bundle with all seven full
+A01 fixture layouts, independent allocation scans, four-repeat gate-format
+performance evidence, integration requirements, and the A03/A04 artifact
+descriptors still does not pass the gate. The gate therefore remains
+fail-closed and exits 2 until those items are implemented and attached.
+Passing synthetic unit controls and these diagnostic measurements do not
+qualify the integrated store or authorize production readiness.
 
 ## Validation
 
@@ -326,6 +542,8 @@ and synthetic digest-bound CI artifacts only:
 cargo test --release --locked -p agenturm-store --lib v2_compact_qualification::v2_a03_ -- --nocapture
 cargo test --release --locked -p agenturm-store --lib v2_compact_qualification::v2_a04_ -- --nocapture
 AGENTURM_CATALOG_BENCH_REPEATS=4 cargo test --release --locked -p agenturm-store --lib benchmark_million_observation_roster -- --ignored --nocapture
+cargo test --locked -p agenturm-store --lib c10_hybrid_admission_failure_rolls_back_and_replay_survives_raw_reopen -- --nocapture
+AGENTURM_C10_OUTPUT_DIR=/tmp/c10-hybrid-eval-2026-12-23-v2 AGENTURM_C10_STANDARD_USAGE_DIAGNOSTIC=1 cargo test --locked -p agenturm-store --lib c10_hybrid_evaluation_runner -- --ignored --nocapture
 cargo test --locked --color never -p agenturm-store --lib v2_compact_qualification::v2_a03_ -- --nocapture
 cargo test --locked --color never -p agenturm-store --lib v2_compact_qualification::v2_a04_ -- --nocapture
 cargo test --locked -p agenturm-store

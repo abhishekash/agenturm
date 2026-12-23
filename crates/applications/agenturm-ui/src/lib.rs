@@ -51,6 +51,16 @@ pub use workbench::evaluation::{
 pub use workbench::investigation::{
     InvestigationKind, InvestigationMatch, InvestigationPage, InvestigationRead,
 };
+pub use workbench::storage_settings::{
+    STORAGE_PROFILES, StorageAccess, StorageAgeLimit, StorageByteLimit, StorageCleanupCategory,
+    StorageCleanupCoverage, StorageCleanupPolicyCategory, StorageCleanupPreview,
+    StorageCleanupProtection, StorageCleanupQuery, StorageFileView, StorageFiles,
+    StorageHumanBytes, StorageLimitOrigin, StorageLimits, StorageLogicalEstimate,
+    StorageMaintenance, StoragePolicy, StoragePolicyStamp, StoragePressure, StorageProfileKind,
+    StorageProfileState, StorageProtected, StorageProtectedComponent, StorageProtectionDimension,
+    StorageProtectionState, StorageReplayOverhead, StorageSettingsQuery, StorageSettingsView,
+    StorageStatusKind, StorageUsage,
+};
 pub use workbench::workflow_resume::{ResumeRuntime, WorkflowResume};
 
 pub use agenturm_kernel::workflow_notifications::WorkflowDelivery;

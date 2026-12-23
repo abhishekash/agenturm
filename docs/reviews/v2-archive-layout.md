@@ -5,9 +5,13 @@ reclamation size gate, payload-heavy fails honestly with an owner/architecture
 decision blocker for attached telemetry payload ownership, and format promotion
 is DO_NOT_PROMOTE.** The D14 evidence gate records strict pager runtime
 bounds, decode-memory proof, and the separately blocked D08 safety proof suite
-as **BLOCKED**; the isolated D08R follow-up below closes the test-only
-candidate-bound pager runtime accounting proof, while decode-memory proof and
-the D08 safety proof suite remain **BLOCKED**. The frozen V5
+as **BLOCKED**; the isolated D08R follow-ups below close the test-only
+candidate-bound pager runtime accounting proof and add an owner-approved,
+test-only isolated candidate-bound decode-memory qualification **PASS** under
+owner decision 2026-12-23. That qualification does not change the D14 gate
+status, approve production decode-memory bounds, or infer production safety
+from the small probe sample; the D14 gate's `decode_memory_bound` and
+`safety_proof_status` remain **BLOCKED**. The frozen V5
 `CompactStore` comparison arm is preserved, but V5 is not the archive candidate.
 This work is test-only/prototype; it adds no production schema, migration,
 format allocation, public API, or permission change and does not promote V5.
@@ -18,10 +22,14 @@ composed D14 candidate base `cba82457b1782ebf7124de620917e136e08c332b`, the
 test-only candidate-bound A03 parity, A04 kill/disk-full/interruption/recovery,
 D07 access/mixed/corruption, grant-revocation, and backup/restore proofs pass;
 follow-up `agenturm-acy.4.9.2.1` closes the candidate-bound strict pager
-runtime accounting and exact hard-cap proof, while the decode-memory bound and
-the D08 safety proof remain **BLOCKED** for the reasons recorded below. No
-threshold, schema, production wiring, decode-memory approval, or promotion
-change was made.
+runtime accounting and exact hard-cap proof, and follow-up `agenturm-acy.4.9.2`
+(branch `v2/d08r-decode`, base `f55d7f03f31f839311129a05fca40001daaa7a2b`)
+records an isolated candidate-bound decoder memory qualification **PASS**
+against owner-approved initial ceilings (owner decision 2026-12-23). That PASS
+is test-only qualification scope, not production safety evidence; the D08
+safety proof, production decode-memory enforcement, and D14 gate fields remain
+**BLOCKED** for the reasons recorded below. No threshold, schema, production
+wiring, public API, gate field, or promotion change was made.
 
 ## Candidate and scope
 
@@ -307,9 +315,12 @@ iteration; none of it was substituted for the current SHA-bound evidence.
 
 **Status: candidate-bound A03/A04/D07/grant-revocation/backup-restore proofs
 pass; the candidate-bound strict pager runtime accounting proof closes in the
-4.9.2.1 follow-up; decode-memory bound and D08 safety proof remain BLOCKED.**
-This is test-only evidence on the composed D14 candidate; it does not promote
-V5 or any candidate format.
+4.9.2.1 follow-up; the isolated candidate-bound decoder memory qualification
+records PASS under owner decision 2026-12-23 for test-only probe scope, while
+the D14 gate's decode-memory bound field, production decode-memory approval,
+and D08 safety proof remain BLOCKED.** This is test-only evidence on the
+composed D14 candidate; it does not promote V5 or any candidate format and does
+not infer production safety from the small probe sample.
 
 ### Candidate and scope
 
@@ -327,6 +338,18 @@ V5 or any candidate format.
   query measurement/accounting scopes, the fail-closed cursor guard, and the
   isolated pager proof; no threshold, schema, production wiring, public API,
   decode-memory approval, or promotion change was made.
+- Decode-memory qualification follow-up: `agenturm-acy.4.9.2` on branch
+  `v2/d08r-decode` in `/tmp/opencode/wt-v2-d08r-decode`, base
+  `f55d7f03f31f839311129a05fca40001daaa7a2b`. Owner decision **2026-12-23**
+  approves inclusive initial qualification ceilings for the isolated decoder
+  probe only: `max_peak_requested_bytes=1048576`,
+  `max_retained_requested_bytes=524288`, `max_stack_scratch_bytes=32768`, and
+  `max_process_peak_kib=65536`. The test-only change is confined to
+  `archive_lab/v2_d08r_safety.rs` measurement, controls, and proof assertions;
+  no production schema, migration, wiring, public API, gate threshold,
+  approval gate field, or promotion change was made. Existing 128-record and
+  262,144-byte uncompressed block limits and the strict pager proof remain
+  intact.
 - Added test-only code: `archive_lab/v2_d08r_safety.rs` (candidate-bound
   proofs), `archive_lab/v2_d08r_pcache.rs` (isolated-child SQLite PCache
   wrapper copied from D13), `archive_lab/v2_d08r_alloc.rs` (tracking allocator
@@ -421,28 +444,79 @@ V5 or any candidate format.
   The exact cap is a test proof mechanism, not a product threshold; D13
   measured pager ceilings (4096/2048) are not hard runtime bounds, and no
   production enforcement or promotion is claimed.
-- **Strict decode-memory evidence** (isolated child
+- **Strict decode-memory qualification evidence** (isolated child
   `v2_d08r_decode_memory_child_probe`, parents
   `v2_d08r_decode_memory_proof_on_candidate`,
   `v2_d08r_decode_memory_approval_controls`,
   `v2_d08r_decode_memory_negative_verdict_blocks_candidate_number`):
-  `strict_decode_memory_bound_status=BLOCKED approval=Missing
-  approval_status=Missing status=Blocked measured_is_approved_ceiling=false`.
-  Candidate block read/decoding measured
-  `frame_limit_bytes=524344 header_bytes=56 block_reads=1 decoded_records=64
-  decoded_bytes=34455 peak_requested_bytes=114303 retained_requested_bytes=36577
-  bytes_allocated=395217 alloc_calls=3062 dealloc_calls=2744 realloc_calls=14
-  declared_stack_scratch_bytes=16384` (the stack scratch value is the declared
-  source constant `DECOMPRESS_STACK_SCRATCH_BYTES`, not a runtime stack
-  measurement); process peak `measured_process_peak_kib` was observed in the
-  range 26,456–27,328 KiB across runs (varies by run). An oversize frame (`frame_len=524345
-  limit=524344`) is rejected as corrupt before decoding (`bytes_allocated=7447
-  peak_delta_bytes=3504 alloc_calls=124`). Controls prove `Missing` approval
-  yields `Blocked`, compare only approved numeric limits, and reject the
-  measured candidate number as an approved ceiling. Owner approval of numeric
-  limits for `max_peak_requested_bytes`, `max_retained_requested_bytes`,
-  `max_stack_scratch_bytes`, and `max_process_peak_kib` is required; measured
-  allocation is not claimed as a hard bound.
+  `strict_decode_memory_bound_status=PASS approval=Approved status=Pass
+  owner_decision=2026-12-23
+  approval_scope=isolated_candidate_bound_decoder_probe
+  production_safety=false limits_inclusive=true
+  measured_is_approved_ceiling=false`. The test-only approval binds the
+  owner-approved inclusive ceilings `max_peak_requested_bytes=1048576`,
+  `max_retained_requested_bytes=524288`, `max_stack_scratch_bytes=32768`,
+  `max_process_peak_kib=65536`; this is probe qualification scope only, not a
+  production safety or hard-bound claim, and the D14 gate's decode-memory
+  field remains `BLOCKED`.
+  Maximum-valid-frame seed: 128 records in one D10 block, exact
+  `uncompressed_bytes=262144`, `max_records=128`,
+  `max_uncompressed_bytes=262144`, `max_compressed_bytes=524288`,
+  `max_header_bytes=1112`, `frame_limit_bytes=525400`, with deterministic
+  high-entropy alphanumeric identity/event padding (`input=incompressible_alnum`);
+  the padding fields are high entropy per row, but because D10 metadata,
+  locators, and envelopes repeat identity/event strings, the composite block
+  still compresses to 67,520 bytes rather than being a worst-case
+  incompressible-frame claim. Observed `block_header_bytes=238`, `compressed_bytes=67520`,
+  `frame_bytes=67758`, and `decoded_records=128`, `decoded_bytes=262144`,
+  `block_reads=1` per maximum read. Repeated decoding ran 16 sequential
+  maximum reads in the isolated child; concurrent decoding ran 4 independent
+  reader threads with separate candidate connections/authentication and
+  per-thread allocation counters, each reading 128 records / 262,144 bytes.
+  Captured latest-run allocations (bytes; process memory in KiB):
+  `per_decoder_single_peak_requested_bytes=742040`,
+  `per_decoder_single_retained_requested_bytes=137442`,
+  `bytes_allocated=1939679`, `alloc_calls=9050`, `dealloc_calls=8027`,
+  `realloc_calls=15`, `declared_stack_scratch_bytes=16384` (the declared source
+  constant `DECOMPRESS_STACK_SCRATCH_BYTES`, not a runtime stack measurement);
+  `per_decoder_sequential_peak_requested_bytes=741988`,
+  `per_decoder_sequential_retained_requested_bytes=137390`,
+  `per_decoder_sequential_alloc_calls=9049`,
+  `per_decoder_concurrent_peak_requested_bytes=742024`,
+  `per_decoder_concurrent_retained_requested_bytes=137426`,
+  `per_decoder_concurrent_alloc_calls=9050`, `concurrent_readers=4`,
+  `concurrent_decoded_records=512`, `concurrent_decoded_bytes=1048576`.
+  Whole-process scope is reported separately from per-decoder allocations:
+  `whole_process_pre_repeat_peak_kib=29720`,
+  `whole_process_sequential_peak_kib=29720`,
+  `whole_process_concurrent_peak_kib=34424`,
+  `measured_process_peak_kib=34424` (process HWM varies by run; observed
+  34,228–34,424 KiB across final runs). Combined measured envelope is
+  `measured_peak_requested_bytes=742040`,
+  `measured_retained_requested_bytes=137442`,
+  `measured_process_peak_kib=34424`. The probe PASS bounds only this isolated
+  candidate-bound sample and concurrency; it does not prove production safety
+  or turn measured numbers into approved ceilings.
+  Corruption/oversize controls reject before expensive decode allocation:
+  one-over stored header declarations (`record_count=129`,
+  `uncompressed_len=262145`, `compressed_len=524289`, `header_len=1113`) all
+  fail with `stored compact header bounds` at `bytes_allocated=7417
+  peak_delta_bytes=3511 alloc_calls=124` (limit `<131072`); stored frame
+  one-over `frame_len=525401` against `limit=525400` fails with `stored frame
+  length does not match header` at `bytes_allocated=7456 peak_delta_bytes=3511
+  alloc_calls=124`; in-frame corrupt magic and one-over declarations
+  (`record_count=129`, `uncompressed_len=262145`, `compressed_len=524289` on
+  the 67,758-byte frame) fail with `compact magic`, `record count exceeds the
+  128-record cap`, `uncompressed length exceeds the 256 KiB cap`, and
+  `compressed length exceeds the codec cap` at `peak_delta_bytes=70696
+  alloc_calls=125` (allocated `75130`/`75208`/`75220`/`75208`), each below the
+  `329902` pre-decompress bound (`frame_len + 262144`) and therefore rejecting
+  before a declared decompression allocation. Approval controls assert the
+  exact owner ceilings pass and each one-over value is `Blocked`; explicit
+  `Missing` approval yields `Blocked`, and the negative verdict control proves
+  a measured candidate number is not accepted as an approved ceiling.
+  The production D14 gate and missing safety evidence remain blocked; no
+  production safety inference is made from this small probe sample.
 
 ### Validation commands and captured counts
 
@@ -473,6 +547,19 @@ Follow-up (`agenturm-acy.4.9.2.1`) validation in
 | `cargo clippy --locked -p agenturm-store --all-targets -- -D warnings` | PASS | Strict Clippy clean. |
 | `git diff --check` | PASS | No whitespace errors. |
 
+Decode-memory qualification follow-up (`agenturm-acy.4.9.2`, branch
+`v2/d08r-decode`, base `f55d7f03f31f839311129a05fca40001daaa7a2b`) validation
+on the final code head:
+
+| Command | Result | Captured summary |
+|---|---|---|
+| `cargo test --locked -p agenturm-store --lib v2_d08r_ -- --test-threads=1` | PASS | 12 passed, 0 failed, 3 ignored (15 total; 529 filtered), including the preserved strict pager proof and decode-memory controls. |
+| `cargo test --locked -p agenturm-store --lib v2_d14_ -- --nocapture` | PASS | 23 passed, 0 failed, 2 ignored (25 total; 519 filtered). |
+| `cargo test --locked -p agenturm-store` | PASS | 874 passed, 0 failed, 14 ignored across 23 test binaries and 0 doc-tests (log `/tmp/opencode/decode-memory-full-store-tests.log`). |
+| `cargo fmt --all -- --check` | PASS | Formatting clean. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS | Strict workspace Clippy clean. |
+| `git diff --check` | PASS | No whitespace errors. |
+
 ### Blockers and residual risks
 
 - **Strict pager runtime bound: candidate-bound proof PASS; no production
@@ -481,10 +568,16 @@ Follow-up (`agenturm-acy.4.9.2.1`) validation in
   grants 19) and the exact cap completes at 22 grants and fails closed below
   it. The fresh unpreamed and sampled negative controls remain Blocked as
   expected; the exact cap is a test proof mechanism, not a product threshold.
-- **Decode-memory bound: BLOCKED.** Approval is `Missing`; no independent
-  numeric limits are approved for the four decoder units, and the measured
-  candidate number is not an approved ceiling.
-- **D08 safety proof: BLOCKED.** Candidate-bound D07 tests pass, but the D08
+- **D14 gate decode-memory bound: BLOCKED; isolated D08R qualification
+  PASS is test-only.** Owner decision 2026-12-23 supplies inclusive initial
+  ceilings for the isolated candidate-bound decoder probe, and that probe
+  records `strict_decode_memory_bound_status=PASS` with
+  `production_safety=false` and `measured_is_approved_ceiling=false`. This is
+  not production decode-memory approval, no production gate/threshold/schema/
+  API change was made, and the preserved D14 evidence/gate fields remain
+  `decode_memory_bound = BLOCKED`.
+- **D08 safety proof: BLOCKED (missing safety evidence remains blocked).**
+  Candidate-bound A03/A04/D07 tests and pager/decode probes pass, but the D08
   gate safety evidence path is not satisfied/promoted; no production gate or
   threshold was changed, and D14 `payload-heavy` still fails the 30% size gate
   at 75.28% (unsupported attached telemetry payload bytes remain in
@@ -564,13 +657,12 @@ Validation in `/tmp/opencode/wt-v2-revocation` on the final code head:
 
 ### Handoff
 
-Accept the D08R test-only candidate-bound safety evidence and the 4.9.2.1
-pager runtime accounting closure without promotion; keep promotion, decode
-memory, and D08 safety claims BLOCKED until owner decisions on numeric decode
-limits, production pager enforcement, payload archival ownership, and
-independent hard-bound review are recorded. The 2026-12-23 owner decision on
-inline-replay revocation semantics is implemented in test-only candidate
-4.9.2.2 and does not change promotion status.
+Accept the D08R test-only candidate-bound safety evidence, the 4.9.2.1
+pager runtime accounting closure, the 4.9.2 owner-approved isolated
+decode-memory qualification PASS, and the 4.9.2.2 InlineReplay revocation
+rework without promotion or production-safety inference. Keep D14 promotion,
+production pager/decode enforcement, and D08 safety evidence BLOCKED; the
+payload-heavy size gate and independent hard-bound review remain unresolved.
 
 ## Decision and handoff
 
@@ -601,8 +693,9 @@ Limitations and unresolved risks:
   unrelated-owner compaction therefore require an intact candidate key index.
 - Pager/D13 ceilings and decode-memory bounds are measured, not hard runtime
   bounds; the isolated D08R candidate-bound exact-pager proof closes runtime
-  SQL accounting, while D08 named safety proofs and decode-memory approval
-  remain separately blocked.
+  SQL accounting and the owner-approved isolated decoder probe qualifies test
+  probe ceilings, while production runtime enforcement, the D14 gate fields,
+  and D08 named safety proofs remain separately blocked.
 - Candidate work-summary tables are omitted from the research schema; the V5
   comparison arm retains its historical work-summary separation behavior.
 - Reclamation helper is in the test-only `archive_lab` composition; the existing

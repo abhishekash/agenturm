@@ -115,6 +115,7 @@ pub(crate) mod id {
     pub(crate) const WORKFLOW_RESUME: &str = "workflow.resume";
     pub(crate) const WORKFLOW_RETRY: &str = "workflow.retry";
     pub(crate) const WORKFLOW_SETTINGS: &str = "workflow.settings";
+    pub(crate) const STORAGE_SETTINGS: &str = "settings.storage";
     pub(crate) const TASKS: &str = "view.tasks";
     pub(crate) const TASK_SEARCH: &str = "task.search";
     pub(crate) const TASK_BRIEF: &str = "task.brief";
@@ -170,6 +171,7 @@ pub(crate) enum Group {
     Page,
     Review,
     Workflow,
+    Settings,
     System,
 }
 
@@ -184,6 +186,7 @@ impl Group {
             Self::Page => "PAGES AND SELECTION",
             Self::Review => "REVIEW AND PROMPTS",
             Self::Workflow => "WORKFLOW AND SAVED WORK",
+            Self::Settings => "SETTINGS",
             Self::System => "SYSTEM",
         }
     }
@@ -1063,6 +1066,14 @@ pub(crate) const ACTIONS: &[Action] = &[
             Context::Workbench,
             Context::Investigation,
         ],
+    ),
+    action(
+        id::STORAGE_SETTINGS,
+        "",
+        "Storage settings",
+        "Review storage profile, measured usage and a dry-run cleanup preview",
+        Group::Settings,
+        Context::every(),
     ),
     action(
         id::BACK,

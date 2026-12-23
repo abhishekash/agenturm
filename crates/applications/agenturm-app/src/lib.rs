@@ -53,6 +53,7 @@ mod session_titles;
 mod span_jsonl_follow;
 mod span_jsonl_import;
 mod storage_cli;
+mod storage_workflows;
 mod summary_cli;
 mod task_cli;
 mod task_git;
