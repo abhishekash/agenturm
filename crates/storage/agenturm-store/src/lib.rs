@@ -1976,10 +1976,20 @@ impl Store {
         Ok(())
     }
 
+    fn require_legacy_write_format(&self) -> Result<()> {
+        if self.format == StoreFormat::Compact {
+            return Err(StoreError::CompactStore(
+                "compact stores must be written through CompactStore".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Atomically records one source batch and its replay receipt. Repeating
     /// the same request returns `Replay`; changing content under a request or
     /// existing source/event identity fails without partial writes.
     pub fn commit_batch(&mut self, batch: &ObservationBatch) -> Result<CommitOutcome> {
+        self.require_legacy_write_format()?;
         self.commit_batch_inner(
             batch,
             None,
@@ -1994,6 +2004,7 @@ impl Store {
     /// event was already admitted, keep the latest cursor and receipt instead
     /// of moving them back when an older export is retried.
     pub fn commit_push_export(&mut self, batch: &ObservationBatch) -> Result<CommitOutcome> {
+        self.require_legacy_write_format()?;
         self.commit_batch_inner(
             batch,
             None,
@@ -2010,6 +2021,7 @@ impl Store {
         binding: &TelemetryBinding,
         payloads: &[TelemetryPayloadRecord],
     ) -> Result<CommitOutcome> {
+        self.require_legacy_write_format()?;
         self.verify_telemetry_storage()?;
         self.commit_batch_inner(
             batch,
@@ -2027,6 +2039,7 @@ impl Store {
         binding: &TelemetryLogTextBinding,
         records: &[TelemetryPayloadRecord],
     ) -> Result<CommitOutcome> {
+        self.require_legacy_write_format()?;
         self.verify_telemetry_storage()?;
         self.commit_batch_inner(
             batch,
@@ -2479,6 +2492,32 @@ impl Store {
         turn: Option<(&str, Option<&str>)>,
         allowed_sources: Option<&BTreeSet<ExtensionId>>,
     ) -> Result<ObservationPage> {
+        if self.format == StoreFormat::Compact {
+            return match (turn, allowed_sources) {
+                (Some((turn_id, worker_id)), None) => v2_projections::query_linked_turn_traces(
+                    &self.connection,
+                    query,
+                    turn_id,
+                    worker_id,
+                    None,
+                ),
+                (Some((turn_id, worker_id)), Some(allowed_sources)) => {
+                    v2_projections::query_linked_turn_traces_from_sources(
+                        &self.connection,
+                        query,
+                        turn_id,
+                        worker_id,
+                        allowed_sources,
+                    )
+                }
+                (None, None) => v2_projections::query_linked_traces(&self.connection, query, None),
+                (None, Some(allowed_sources)) => v2_projections::query_linked_traces_from_sources(
+                    &self.connection,
+                    query,
+                    allowed_sources,
+                ),
+            };
+        }
         if query
             .harness_id
             .as_deref()
