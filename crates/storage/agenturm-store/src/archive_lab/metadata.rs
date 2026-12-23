@@ -375,6 +375,8 @@ fn validate_locator(locator: &ObservationLocator) -> Result<(), D10Error> {
 /// Persist a grant scope through the existing typed `ContentGrantScope`
 /// contract. Rotation disables older rows only when the caller revokes them;
 /// `authenticate_grant` always requires an exact enabled persisted row.
+/// Re-persisting the same revoked access domain never re-enables it; callers
+/// must rotate to a fresh epoch/nonce after revocation.
 pub(crate) fn persist_grant(
     connection: &Connection,
     scope: &ContentGrantScope,
@@ -404,12 +406,12 @@ pub(crate) fn persist_grant(
         )
         .optional()?
         .ok_or(D10Error::InvalidInput("grant source is not registered"))?;
-    connection.execute(
+    let inserted = connection.execute(
         "INSERT INTO d10_grants
          (access_domain, source_key, source_id, kind, source_fingerprint, epoch, nonce,
           grant_binding, enabled)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)
-         ON CONFLICT(access_domain) DO UPDATE SET enabled = 1",
+         ON CONFLICT(access_domain) DO NOTHING",
         params![
             access_domain,
             source_key,
@@ -421,6 +423,16 @@ pub(crate) fn persist_grant(
             grant_binding.as_slice(),
         ],
     )?;
+    if inserted == 0 {
+        let enabled: i64 = connection.query_row(
+            "SELECT enabled FROM d10_grants WHERE access_domain = ?1",
+            [&access_domain],
+            |row| row.get(0),
+        )?;
+        if enabled != 1 {
+            return Err(D10Error::GrantChanged);
+        }
+    }
     Ok(GrantHandle {
         source_id,
         session_id,
@@ -465,12 +477,12 @@ pub(crate) fn persist_metadata_grant(
         )
         .optional()?
         .ok_or(D10Error::InvalidInput("grant source is not registered"))?;
-    connection.execute(
+    let inserted = connection.execute(
         "INSERT INTO d10_grants
          (access_domain, source_key, source_id, kind, source_fingerprint, epoch, nonce,
           grant_binding, enabled)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)
-         ON CONFLICT(access_domain) DO UPDATE SET enabled = 1",
+         ON CONFLICT(access_domain) DO NOTHING",
         params![
             access_domain,
             source_key,
@@ -482,6 +494,16 @@ pub(crate) fn persist_metadata_grant(
             grant_binding.as_slice(),
         ],
     )?;
+    if inserted == 0 {
+        let enabled: i64 = connection.query_row(
+            "SELECT enabled FROM d10_grants WHERE access_domain = ?1",
+            [&access_domain],
+            |row| row.get(0),
+        )?;
+        if enabled != 1 {
+            return Err(D10Error::GrantChanged);
+        }
+    }
     Ok(GrantHandle {
         source_id,
         session_id,
@@ -2997,9 +3019,148 @@ type ExistingKeyIndex = (
     BTreeMap<(i64, [u8; 32], u32), Vec<u8>>,
 );
 
+fn inline_key_index_present(connection: &Connection) -> Result<bool, D10Error> {
+    let present: i64 = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                       WHERE type = 'table' AND name = 'd14_inline_keys')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(present != 0)
+}
+
+/// Load candidate inline replay conflict keys from the persisted candidate key
+/// index without decoding existing blocks. The index is metadata only: it
+/// allows unrelated authorized owners to compact, conflict-check, and replay
+/// without touching revoked block content. Structural completeness is checked
+/// fail-closed against the persisted block headers.
+fn load_inline_key_index(connection: &Connection) -> Result<ExistingKeyIndex, D10Error> {
+    let mut block_info: BTreeMap<i64, (i64, i64, i64, i64)> = BTreeMap::new();
+    {
+        let mut statement = connection.prepare(
+            "SELECT block_id, source_key, record_count, first_observed_at_unix_ns,
+                    last_observed_at_unix_ns
+             FROM d10_compact_blocks ORDER BY block_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (block_id, source_key, record_count, first_observed, last_observed) = row?;
+            if !(1..=128).contains(&record_count)
+                || last_observed < first_observed
+                || block_info
+                    .insert(
+                        block_id,
+                        (source_key, record_count, first_observed, last_observed),
+                    )
+                    .is_some()
+            {
+                return Err(D10Error::Corrupt("inline key index block header"));
+            }
+        }
+    }
+    let mut keys = BTreeMap::new();
+    let mut digests = BTreeMap::new();
+    let mut block_counts: BTreeMap<i64, i64> = BTreeMap::new();
+    {
+        let mut statement = connection.prepare(
+            "SELECT source_key, event_id, revision, event_digest, record_digest, block_id,
+                    record_ordinal, observed_at_unix_ns, history_sequence
+             FROM d14_inline_keys
+             ORDER BY block_id, record_ordinal",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+            ))
+        })?;
+        for row in rows {
+            let (
+                source_key,
+                event_id,
+                revision,
+                event_digest,
+                record_digest,
+                block_id,
+                record_ordinal,
+                observed_at_unix_ns,
+                history_sequence,
+            ) = row?;
+            let (block_source_key, record_count, first_observed, last_observed) = block_info
+                .get(&block_id)
+                .copied()
+                .ok_or(D10Error::Corrupt("inline key index orphan block"))?;
+            let prior = block_counts.get(&block_id).copied().unwrap_or(0);
+            if source_key != block_source_key
+                || event_id.is_empty()
+                || !(0..=127).contains(&record_ordinal)
+                || record_ordinal != prior
+                || record_ordinal >= record_count
+                || observed_at_unix_ns < first_observed
+                || observed_at_unix_ns > last_observed
+                || history_sequence <= 0
+            {
+                return Err(D10Error::Corrupt("inline key index row bounds"));
+            }
+            let revision =
+                u32::try_from(revision).map_err(|_| D10Error::Corrupt("inline key revision"))?;
+            let event_digest: [u8; 32] = event_digest
+                .try_into()
+                .map_err(|_| D10Error::Corrupt("inline key event digest length"))?;
+            let record_digest: [u8; 32] = record_digest
+                .try_into()
+                .map_err(|_| D10Error::Corrupt("inline key record digest length"))?;
+            let event_bytes = event_id.as_bytes().to_vec();
+            let key = (source_key, event_bytes.clone(), revision);
+            if keys
+                .insert(
+                    key,
+                    ExistingKey {
+                        event_digest,
+                        record_digest: Some(record_digest),
+                        state: ExistingLookupState::Archive,
+                    },
+                )
+                .is_some()
+            {
+                return Err(D10Error::Corrupt("inline key index duplicate key"));
+            }
+            let digest_key = (source_key, event_digest, revision);
+            if let Some(existing_event) = digests.insert(digest_key, event_bytes.clone())
+                && existing_event != event_bytes
+            {
+                return Err(D10Error::Corrupt("inline key index digest conflict"));
+            }
+            block_counts.insert(block_id, prior + 1);
+        }
+    }
+    for (block_id, (_, record_count, _, _)) in &block_info {
+        if block_counts.get(block_id).copied().unwrap_or(0) != *record_count {
+            return Err(D10Error::Corrupt("inline key index incomplete block"));
+        }
+    }
+    Ok((keys, digests))
+}
+
 fn load_existing_key_index(
     connection: &Connection,
     arm: Arm,
+    inline_key_index: bool,
 ) -> Result<ExistingKeyIndex, D10Error> {
     let mut keys = BTreeMap::new();
     let mut digests = BTreeMap::new();
@@ -3064,6 +3225,8 @@ fn load_existing_key_index(
                 event_id.as_bytes().to_vec(),
             );
         }
+    } else if inline_key_index {
+        return load_inline_key_index(connection);
     } else {
         let mut statement =
             connection.prepare("SELECT block_id FROM d10_compact_blocks ORDER BY block_id")?;
@@ -3101,6 +3264,45 @@ fn load_existing_key_index(
         }
     }
     Ok((keys, digests))
+}
+
+fn insert_inline_key_rows(
+    connection: &Connection,
+    block: &EncodedCompactBlock,
+) -> Result<(), D10Error> {
+    for entry in &block.entries {
+        let locator = &entry.locator;
+        let LocatorState::Archive {
+            record_ordinal,
+            record_digest,
+            ..
+        } = locator.state
+        else {
+            return Err(D10Error::InvalidInput("inline key entry is not archive"));
+        };
+        let observed_at_unix_ns = i64::try_from(locator.observed_at_unix_ns)
+            .map_err(|_| D10Error::InvalidInput("inline key observation timestamp overflow"))?;
+        let history_sequence = i64::try_from(locator.history_sequence)
+            .map_err(|_| D10Error::InvalidInput("inline key history sequence overflow"))?;
+        connection.execute(
+            "INSERT INTO d14_inline_keys
+             (source_key, event_id, revision, event_digest, record_digest, block_id,
+              record_ordinal, observed_at_unix_ns, history_sequence)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                locator.source_key,
+                locator.event_id,
+                i64::from(locator.revision),
+                locator.event_digest.as_slice(),
+                record_digest.as_slice(),
+                block.block_id,
+                i64::from(record_ordinal),
+                observed_at_unix_ns,
+                history_sequence,
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn write_compact_blocks(
@@ -3156,7 +3358,21 @@ pub(crate) fn write_compact_blocks(
         }
     }
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (existing_keys, existing_digests) = load_existing_key_index(&transaction, arm)?;
+    // Revocation can race between the preflight authentication and the writer
+    // transaction. Re-authenticate after taking the write lock so revocation
+    // committed before this transaction is linearized before any block write.
+    let tx_auth = authenticate_grant(&transaction, grant)?;
+    if tx_auth.source_key != base_auth.source_key
+        || tx_auth.owner.source_id() != base_auth.owner.source_id()
+        || tx_auth.owner.access_domain() != base_auth.owner.access_domain()
+        || tx_auth.grant_binding != base_auth.grant_binding
+        || tx_auth.owner.session_id() != base_auth.owner.session_id()
+    {
+        return Err(D10Error::GrantChanged);
+    }
+    let inline_key_index = arm.has_inline_replay() && inline_key_index_present(&transaction)?;
+    let (existing_keys, existing_digests) =
+        load_existing_key_index(&transaction, arm, inline_key_index)?;
     let mut incoming_keys: BTreeMap<(i64, Vec<u8>, u32), KeyDigests> = BTreeMap::new();
     let mut incoming_digests: BTreeMap<(i64, [u8; 32], u32), Vec<u8>> = BTreeMap::new();
     let mut hot_transitions: BTreeSet<(i64, Vec<u8>, u32)> = BTreeSet::new();
@@ -3263,6 +3479,9 @@ pub(crate) fn write_compact_blocks(
                 block.frame,
             ],
         )?;
+        if inline_key_index {
+            insert_inline_key_rows(&transaction, block)?;
+        }
         for entry in &block.entries {
             let locator = &entry.locator;
             let LocatorState::Archive {
