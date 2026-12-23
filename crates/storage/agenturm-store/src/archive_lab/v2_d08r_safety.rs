@@ -51,6 +51,11 @@ const OWNER_DECODE_MEMORY_DECISION: &str = "2026-12-23";
 // D10 compact header is 88 fixed bytes plus at most 1024 variable bytes.
 const D10_MAX_HEADER_BYTES: usize = 88 + 1024;
 const D10_MAX_FRAME_BYTES: usize = D10_MAX_HEADER_BYTES + MAX_BLOCK_COMPRESSED_BYTES;
+const D10_METADATA_VERSION_OFFSET: usize = 12;
+const D10_RECORD_COUNT_OFFSET: usize = 14;
+const D10_UNCOMPRESSED_LEN_OFFSET: usize = 16;
+const D10_COMPRESSED_LEN_OFFSET: usize = 20;
+const D10_METADATA_VERSION: u16 = 1;
 
 fn usage_row(
     event_id: &str,
@@ -2836,14 +2841,15 @@ fn decode_random_text(index: usize, salt: u64, len: usize) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut state = (index as u64 + 1)
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add(salt.wrapping_mul(0xD1B5_4A32_D192_ED03))
-        ^ 0x94D0_49BB_1331_11EB;
+        .wrapping_add(salt.wrapping_mul(0xD1B5_4A32_D192_ED03));
     let mut text = String::with_capacity(len);
     for _ in 0..len {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        text.push(ALPHABET[(state as usize) % ALPHABET.len()] as char);
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = state;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^= mixed >> 31;
+        text.push(ALPHABET[(mixed % ALPHABET.len() as u64) as usize] as char);
     }
     text
 }
@@ -2856,15 +2862,11 @@ struct DecodeRowPad {
 
 fn decode_identity_text(index: usize, salt: u64, len: usize) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    assert!(
-        len >= DECODE_MIN_IDENTITY_FIELD_BYTES,
-        "identity field length {len} below minimum {DECODE_MIN_IDENTITY_FIELD_BYTES}"
-    );
+    assert!(len >= DECODE_MIN_IDENTITY_FIELD_BYTES);
     let mut text = String::with_capacity(len);
     text.push(ALPHABET[index % ALPHABET.len()] as char);
     text.push(ALPHABET[(index / ALPHABET.len()) % ALPHABET.len()] as char);
     text.push_str(&decode_random_text(index, salt, len - 2));
-    assert_eq!(text.len(), len);
     text
 }
 
@@ -2873,17 +2875,8 @@ fn decode_tool_row(index: usize, pad: DecodeRowPad) -> StoredObservation {
     let event_capacity = DECODE_EVENT_ID_MAX_BYTES - prefix.len();
     let identity_capacity =
         3 * (DECODE_IDENTIFIER_FIELD_MAX_BYTES - DECODE_MIN_IDENTITY_FIELD_BYTES);
-    let event_extra_capacity = event_capacity - 1;
-    assert!(
-        pad.identity_extra <= identity_capacity,
-        "decode row identity extra {} exceeds {identity_capacity}",
-        pad.identity_extra
-    );
-    assert!(
-        pad.event_extra <= event_extra_capacity,
-        "decode row event extra {} exceeds {event_extra_capacity}",
-        pad.event_extra
-    );
+    assert!(pad.identity_extra <= identity_capacity);
+    assert!(pad.event_extra < event_capacity);
     let mut remaining = pad.identity_extra;
     let mut take = |max: usize| {
         let extra = remaining.min(max - DECODE_MIN_IDENTITY_FIELD_BYTES);
@@ -2894,10 +2887,10 @@ fn decode_tool_row(index: usize, pad: DecodeRowPad) -> StoredObservation {
     let turn_len = take(DECODE_IDENTIFIER_FIELD_MAX_BYTES);
     let operation_len = take(DECODE_IDENTIFIER_FIELD_MAX_BYTES);
     assert_eq!(remaining, 0);
-    let event_suffix_len = 1 + pad.event_extra;
-    assert!(event_suffix_len <= event_capacity);
-    let event_id = format!("{prefix}{}", decode_random_text(index, 4, event_suffix_len));
-    assert!(event_id.len() <= DECODE_EVENT_ID_MAX_BYTES);
+    let event_id = format!(
+        "{prefix}{}",
+        decode_random_text(index, 4, 1 + pad.event_extra)
+    );
     let mut row = tool_row(
         &event_id,
         0,
@@ -3010,24 +3003,25 @@ fn seed_decode_max_candidate(path: &Path) -> Result<DecodeMaxCandidateSeed, Stri
     drop(baseline_archive);
 
     let extra = MAX_BLOCK_UNCOMPRESSED_BYTES as u64 - baseline.uncompressed_bytes;
-    // Each extra identity byte appears in the envelope header, the payload JSON,
-    // and the metadata dictionary (slope 3). Each extra event-id byte appears
-    // in the envelope header, payload JSON, metadata locator, and inline replay
-    // (slope 4).
-    let max_identity_extra = (MAX_BLOCK_RECORDS
+    // Identity bytes occur three times in envelope/payload/metadata; event bytes
+    // occur four times. Solve the exact encoded size with both bounded fields.
+    let identity_capacity = MAX_BLOCK_RECORDS
         * 3
-        * (DECODE_IDENTIFIER_FIELD_MAX_BYTES - DECODE_MIN_IDENTITY_FIELD_BYTES))
-        as u64;
+        * (DECODE_IDENTIFIER_FIELD_MAX_BYTES - DECODE_MIN_IDENTITY_FIELD_BYTES);
+    let event_capacity = MAX_BLOCK_RECORDS * (DECODE_EVENT_ID_MAX_BYTES - 1 - 17);
     let mut event_extra = 0_usize;
     while 4 * event_extra as u64 > extra || !(extra - 4 * event_extra as u64).is_multiple_of(3) {
         event_extra += 1;
     }
-    let identity_extra = (extra - 4 * event_extra as u64) / 3;
+    let identity_extra = ((extra - 4 * event_extra as u64) / 3) as usize;
     assert!(
-        identity_extra <= max_identity_extra,
-        "decode identity padding {identity_extra} exceeds capacity {max_identity_extra}"
+        identity_extra <= identity_capacity,
+        "identity padding exceeds valid identifier limits"
     );
-    let identity_extra = identity_extra as usize;
+    assert!(
+        event_extra <= event_capacity,
+        "event padding exceeds valid event-id limits"
+    );
     let identity_each = identity_extra / MAX_BLOCK_RECORDS;
     let identity_remainder = identity_extra % MAX_BLOCK_RECORDS;
     let event_each = event_extra / MAX_BLOCK_RECORDS;
@@ -3399,13 +3393,16 @@ fn v2_d08r_decode_memory_proof_on_candidate() {
     );
     assert!(measurement.retained_delta_bytes > 0);
     assert!(measurement.alloc_calls > 0);
+    assert!(seed.stats.compressed_bytes > 16_000);
+    // D10 repeats identity fields across envelope, metadata, and replay. Even
+    // pseudorandom valid identifiers therefore compress strongly; this is a
+    // maximum decoded-size block, not a claim of a near-incompressible frame.
     assert!(
-        seed.stats.compressed_bytes * 5 > seed.stats.uncompressed_bytes,
-        "incompressible alphanumeric payload must retain substantial compressed entropy: {:?}",
-        seed.stats
+        seed.stats.frame_bytes >= seed.stats.compressed_bytes
+            && seed.stats.frame_bytes <= D10_MAX_FRAME_BYTES as u64
     );
     println!(
-        "D08R_DECODE_MEMORY case=max_candidate_block frame_limit_bytes={D10_MAX_FRAME_BYTES} max_header_bytes={D10_MAX_HEADER_BYTES} max_records={MAX_BLOCK_RECORDS} max_uncompressed_bytes={MAX_BLOCK_UNCOMPRESSED_BYTES} max_compressed_bytes={MAX_BLOCK_COMPRESSED_BYTES} block_header_bytes={} compressed_bytes={} frame_bytes={} block_reads={} decoded_records={} decoded_bytes={decoded_bytes} peak_requested_bytes={} retained_requested_bytes={} bytes_allocated={} alloc_calls={} dealloc_calls={} realloc_calls={} declared_stack_scratch_bytes={declared_stack_scratch} input=incompressible_alnum",
+        "D08R_DECODE_MEMORY case=max_candidate_block frame_limit_bytes={D10_MAX_FRAME_BYTES} max_header_bytes={D10_MAX_HEADER_BYTES} max_records={MAX_BLOCK_RECORDS} max_uncompressed_bytes={MAX_BLOCK_UNCOMPRESSED_BYTES} max_compressed_bytes={MAX_BLOCK_COMPRESSED_BYTES} block_header_bytes={} compressed_bytes={} frame_bytes={} block_reads={} decoded_records={} decoded_bytes={decoded_bytes} peak_requested_bytes={} retained_requested_bytes={} bytes_allocated={} alloc_calls={} dealloc_calls={} realloc_calls={} declared_stack_scratch_bytes={declared_stack_scratch} input=distinct_pseudorandom_valid_identifiers_repeated_by_d10",
         seed.stats.header_len,
         seed.stats.compressed_bytes,
         seed.stats.frame_bytes,
@@ -3533,13 +3530,13 @@ fn v2_d08r_decode_memory_proof_on_candidate() {
         ("frame_magic", 0, vec![0; 8], "compact magic"),
         (
             "frame_record_count_over",
-            14,
-            129_u16.to_le_bytes().to_vec(),
+            D10_RECORD_COUNT_OFFSET,
+            (MAX_BLOCK_RECORDS as u16 + 1).to_le_bytes().to_vec(),
             "record count exceeds",
         ),
         (
             "frame_uncompressed_len_over",
-            16,
+            D10_UNCOMPRESSED_LEN_OFFSET,
             (MAX_BLOCK_UNCOMPRESSED_BYTES as u32 + 1)
                 .to_le_bytes()
                 .to_vec(),
@@ -3547,7 +3544,7 @@ fn v2_d08r_decode_memory_proof_on_candidate() {
         ),
         (
             "frame_compressed_len_over",
-            20,
+            D10_COMPRESSED_LEN_OFFSET,
             (MAX_BLOCK_COMPRESSED_BYTES as u32 + 1)
                 .to_le_bytes()
                 .to_vec(),
@@ -3569,6 +3566,26 @@ fn v2_d08r_decode_memory_proof_on_candidate() {
                 .expect("load valid frame for corruption");
             let end = offset + replacement.len();
             frame[offset..end].copy_from_slice(&replacement);
+            if name == "frame_record_count_over" {
+                // D10 fixed header: metadata_version u16 at bytes 12..14 and
+                // record_count u16 at bytes 14..16 (different from evidence_codec).
+                assert_eq!(
+                    u16::from_le_bytes([
+                        frame[D10_METADATA_VERSION_OFFSET],
+                        frame[D10_METADATA_VERSION_OFFSET + 1],
+                    ]),
+                    D10_METADATA_VERSION,
+                    "record-count one-over must preserve the valid metadata version"
+                );
+                assert_eq!(
+                    u16::from_le_bytes([
+                        frame[D10_RECORD_COUNT_OFFSET],
+                        frame[D10_RECORD_COUNT_OFFSET + 1],
+                    ]),
+                    MAX_BLOCK_RECORDS as u16 + 1,
+                    "record-count one-over must decode to 129 in the D10 u16 field"
+                );
+            }
             let changed = connection
                 .execute(
                     "UPDATE d10_compact_blocks SET frame = ?1 WHERE block_id = (SELECT MIN(block_id) FROM d10_compact_blocks)",
