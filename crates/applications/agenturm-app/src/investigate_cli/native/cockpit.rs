@@ -227,7 +227,13 @@ pub(crate) fn local(
     };
     store.verify_content_writer().map_err(|_| HISTORY_CHANGED)?;
     let identity = store.history_identity().map_err(|_| HISTORY_CHANGED)?;
-    private_command(command, &Authority::Local(store, &resolver), db, &identity)
+    let registry = config.content_provider_registry();
+    private_command(
+        command,
+        &Authority::Local(store, &resolver, &registry),
+        db,
+        &identity,
+    )
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

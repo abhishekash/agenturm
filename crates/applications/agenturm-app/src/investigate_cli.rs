@@ -332,7 +332,10 @@ mod native {
     pub(crate) mod cockpit;
 
     use super::*;
-    use agenturm_content::{SourceResolver, VerifiedCommand, VerifiedEdit, VerifiedPrompt};
+    use crate::content_preview::ContentSourceConfig as _;
+    use agenturm_content::{
+        ContentProviderRegistry, SourceResolver, VerifiedCommand, VerifiedEdit, VerifiedPrompt,
+    };
     use agenturm_kernel::{
         Observation, ObservationKind, ObservationPage, ObservationQuery, ObservationScope,
         ObservationStore,
@@ -352,7 +355,11 @@ mod native {
         "Current approved source evidence is unavailable for the selected occurrence";
 
     enum Authority<'a> {
-        Local(&'a Store, &'a SourceResolver<'a>),
+        Local(
+            &'a Store,
+            &'a SourceResolver<'a>,
+            &'a ContentProviderRegistry,
+        ),
         Broker(&'a NativeStore),
     }
 
@@ -429,7 +436,7 @@ mod native {
     impl Authority<'_> {
         fn history(&self) -> &dyn ObservationStore {
             match self {
-                Self::Local(store, _) => *store,
+                Self::Local(store, _, _) => *store,
                 Self::Broker(store) => *store,
             }
         }
@@ -449,20 +456,23 @@ mod native {
             let revision = position.revision;
             match selected.kind {
                 EvidenceKind::Instruction => match self {
-                    Self::Local(store, resolver) => agenturm_content::with_verified_prompt(
-                        store,
-                        *resolver,
-                        source,
-                        Some(session),
-                        event,
-                        revision,
-                        |prompt| {
-                            with_retained_occurrence(store, selected, || {
-                                consume(Proven::Prompt(prompt))
-                            })
-                        },
-                    )
-                    .map_err(|_| ProofError::Unavailable)?,
+                    Self::Local(store, resolver, registry) => {
+                        agenturm_content::with_verified_prompt_with_registry(
+                            registry,
+                            store,
+                            *resolver,
+                            source,
+                            Some(session),
+                            event,
+                            revision,
+                            |prompt| {
+                                with_retained_occurrence(store, selected, || {
+                                    consume(Proven::Prompt(prompt))
+                                })
+                            },
+                        )
+                        .map_err(|_| ProofError::Unavailable)?
+                    }
                     Self::Broker(store) => store
                         .with_verified_prompt_at_snapshot(
                             source,
@@ -497,7 +507,7 @@ mod native {
                     };
                     let snapshot = position.snapshot_id;
                     match (self, selected.kind) {
-                        (Self::Local(store, resolver), EvidenceKind::Path) => {
+                        (Self::Local(store, resolver, _), EvidenceKind::Path) => {
                             agenturm_content::with_verified_edit(
                                 store,
                                 *resolver,
@@ -511,7 +521,7 @@ mod native {
                             )
                             .map_err(|_| ProofError::Unavailable)?
                         }
-                        (Self::Local(store, resolver), EvidenceKind::Command) => {
+                        (Self::Local(store, resolver, _), EvidenceKind::Command) => {
                             let verify = if failed {
                                 agenturm_content::with_verified_failed_command
                             } else {
@@ -600,9 +610,10 @@ mod native {
         }
         let config = options.config.as_deref().ok_or(USAGE)?;
         let (store, resolver) = crate::content_preview::open_source_authority(db, config)?;
+        let registry = config.content_provider_registry();
         execute(
             &options.action,
-            Authority::Local(&store, resolver.as_ref()),
+            Authority::Local(&store, resolver.as_ref(), &registry),
             &local_history(db)?,
             output,
         )

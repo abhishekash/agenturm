@@ -552,6 +552,27 @@ pub(super) fn migrate_grant_schema(connection: &Connection, version: i64) -> Res
     Ok(())
 }
 
+/// Pre-release schema-35 databases kept the schema version but were created
+/// before `generic.user_text` was admitted by the grant CHECK constraint.
+pub(super) fn legacy_grant_schema_needs_rebuild(connection: &Connection) -> Result<bool> {
+    let sql: Option<String> = connection
+        .query_row(
+            "SELECT sql FROM sqlite_schema
+             WHERE type = 'table' AND name = 'agenturm_content_grants'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(sql.is_some_and(|sql| !sql.contains("generic.user_text")))
+}
+
+pub(super) fn ensure_generic_grant_schema(connection: &Connection) -> Result<()> {
+    if legacy_grant_schema_needs_rebuild(connection)? {
+        migrate_grant_schema(connection, SCHEMA_VERSION)?;
+    }
+    Ok(())
+}
+
 pub(super) fn disable_backup_grants(connection: &Connection) -> Result<()> {
     // Backups from read-only v8 databases have no grant state. A detached
     // snapshot keeps prior epochs but must require fresh authorization.

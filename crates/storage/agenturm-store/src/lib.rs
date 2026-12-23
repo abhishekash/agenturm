@@ -1919,6 +1919,13 @@ impl Store {
             validate_marked_shape(&transaction, SCHEMA_VERSION)?;
             transaction.commit()?;
         }
+        if content_grant::legacy_grant_schema_needs_rebuild(&connection)? {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            content_grant::ensure_generic_grant_schema(&transaction)?;
+            validate_marked_shape(&transaction, SCHEMA_VERSION)?;
+            transaction.commit()?;
+        }
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
@@ -3745,6 +3752,69 @@ mod tests {
                 .epoch(),
             grant.epoch()
         );
+    }
+
+    #[test]
+    fn pre_generic_schema35_grants_upgrade_in_place_and_keep_prior_approvals() {
+        let db = TempDb::new();
+        let native = ContentGrantScope::new(
+            ExtensionId::parse("harness.codex").unwrap(),
+            ContentKind::CodexUserText,
+            [1; 32],
+        );
+        let generic = ContentGrantScope::new(
+            ExtensionId::parse("example.sixth-harness").unwrap(),
+            ContentKind::GenericUserText,
+            [2; 32],
+        );
+        let mut store = Store::open(&db.0).unwrap();
+        let grant = store.grant_content(&native).unwrap();
+        // Rebuild the exact pre-generic schema-35 grant table without
+        // changing the schema version or marker.
+        store
+            .connection
+            .execute_batch(
+                "ALTER TABLE agenturm_content_grants RENAME TO agenturm_prior_content_grants;
+                 CREATE TABLE agenturm_content_grants (
+                    source_id TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('pi.user_text', 'pi.edit_detail', 'pi.mcp_payload', 'codex.user_text', 'claude.user_text', 'kiro.user_text', 'opencode.user_text', 'codex.mcp_payload', 'claude.mcp_payload', 'codex.edit_detail', 'claude.edit_detail', 'opencode.edit_detail', 'codex.command_detail', 'telemetry.span_payload', 'eval.result_detail', 'telemetry.log_text')),
+                    source_fingerprint BLOB NOT NULL CHECK (length(source_fingerprint) = 32),
+                    epoch INTEGER NOT NULL CHECK (typeof(epoch) = 'integer' AND epoch > 0),
+                    nonce BLOB NOT NULL CHECK (length(nonce) = 16),
+                    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                    PRIMARY KEY (source_id, kind)
+                 );
+                 INSERT INTO agenturm_content_grants
+                    SELECT * FROM agenturm_prior_content_grants;
+                 DROP TABLE agenturm_prior_content_grants;",
+            )
+            .unwrap();
+        assert!(store.grant_content(&generic).is_err());
+        drop(store);
+
+        let mut upgraded = Store::open(&db.0).unwrap();
+        validate_marked_shape(&upgraded.connection, SCHEMA_VERSION).unwrap();
+        upgraded.verify_content_grant(&native, &grant).unwrap();
+        let granted = upgraded.grant_content(&generic).unwrap();
+        upgraded.verify_content_grant(&generic, &granted).unwrap();
+        assert!(
+            upgraded
+                .revoke_content(&generic.source_id().clone(), ContentKind::GenericUserText)
+                .unwrap()
+        );
+        assert!(upgraded.current_content_grant(&generic).unwrap().is_none());
+        drop(upgraded);
+
+        let reopened = Store::open(&db.0).unwrap();
+        assert_eq!(
+            reopened
+                .current_content_grant(&native)
+                .unwrap()
+                .unwrap()
+                .epoch(),
+            grant.epoch()
+        );
+        assert!(reopened.current_content_grant(&generic).unwrap().is_none());
     }
 
     #[test]

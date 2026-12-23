@@ -45,6 +45,6 @@ On Linux and macOS, open an agent and choose Prompts (or press P from the agent 
 
 ## Upgrading to 0.3.30
 
-Quit older cockpits and stop older collectors before replacing the executable. Existing 0.3.29 histories use schema 35; this release keeps schema 35, so no history migration is required. Older binaries that predate schema 35 cannot open that store; keep a backup if you need to roll back across that boundary.
+Quit older cockpits and stop older collectors before replacing the executable. Existing 0.3.29 histories use schema 35; this release keeps schema 35. On first writable open, a history created before generic configured-provider content support has its content-grant table constraint rebuilt in place to admit `generic.user_text`, preserving existing grant rows; no history rows are migrated and read-only opens never rewrite the file. Older binaries that predate schema 35 cannot open that store, and binaries predating this constraint rebuild cannot grant generic content on the upgraded store; keep a backup if you need to roll back across that boundary. See the [H01 compatibility notes](reviews/v2-h01-compatibility.html).
 
 Confirm `agenturm --version` reports `agenturm 0.3.30`, then start a new cockpit. See the [0.3.30 release notes](releases/rust-0.3.30.html) for the native macOS qualification, cockpit responsiveness and release-automation changes.

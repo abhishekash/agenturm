@@ -4729,6 +4729,176 @@ mod portable_prompt_proof_tests {
         assert!(!error.contains(sentinel));
     }
 
+    struct GenericSourceFixture {
+        fixture: PromptFixture,
+        registry: ContentProviderRegistry,
+        source: ExtensionId,
+        source_root: PathBuf,
+        events: Vec<String>,
+    }
+
+    impl GenericSourceFixture {
+        fn new(source_bytes: &[u8], messages: usize) -> Self {
+            let mut fixture = PromptFixture::build();
+            let plugin_id = "fixture.v2-h01-sixth";
+            let source_id = "harness.v2-h01-sixth";
+            let session_id = "sixth-session-003";
+            let source_root = fixture.root.root().join("sixth-source");
+            fs::create_dir_all(&source_root).unwrap();
+            fs::write(source_root.join("source.txt"), source_bytes).unwrap();
+            let source = ExtensionId::parse(source_id).unwrap();
+            let events = (1..=messages)
+                .map(|index| format!("sixth-event-{index}"))
+                .collect::<Vec<_>>();
+            if !events.is_empty() {
+                let rows = events
+                    .iter()
+                    .map(|event_id| Observation {
+                        harness_id: source.clone(),
+                        event_id: event_id.clone(),
+                        revision: 0,
+                        identity: ObservationIdentity::session(session_id),
+                        observed_at_unix_ns: BASE_NS,
+                        kind: ObservationKind::Message {
+                            role: "user".into(),
+                        },
+                    })
+                    .collect::<Vec<_>>();
+                ObservationStore::commit(
+                    &mut fixture.store,
+                    source_id,
+                    None,
+                    "sixth-cursor-1",
+                    &rows,
+                )
+                .unwrap();
+            }
+            let plugin = ExtensionId::parse(plugin_id).unwrap();
+            let mut registry = ContentProviderRegistry::new();
+            registry
+                .register(ContentProviderDescriptor::new(
+                    plugin,
+                    ContentProviderContract::Generic,
+                ))
+                .unwrap();
+            Self {
+                fixture,
+                registry,
+                source,
+                source_root,
+                events,
+            }
+        }
+
+        fn resolver(&self) -> impl Fn(&ExtensionId) -> Result<ResolvedSource, String> + '_ {
+            let source_root = &self.source_root;
+            move |id| {
+                if id != &self.source {
+                    return Err("source is not configured".into());
+                }
+                Ok(ResolvedSource {
+                    source_id: "harness.v2-h01-sixth".into(),
+                    plugin_id: "fixture.v2-h01-sixth".into(),
+                    plugin_host: self.fixture.root.root().join("plugin-host"),
+                    adapter: self.fixture.root.root().join("adapter"),
+                    artifact_sha256: Some("a".repeat(64)),
+                    features: Some(FEATURES.iter().map(|feature| (*feature).into()).collect()),
+                    source_root: source_root.clone(),
+                })
+            }
+        }
+
+        fn list(&self) -> Result<Vec<PromptReference>, String> {
+            list_with_registry(
+                &self.registry,
+                &self.fixture.store,
+                &self.resolver(),
+                &self.source,
+                "sixth-session-003",
+            )
+        }
+
+        fn reveal(&self, event_id: &str) -> Result<String, String> {
+            let mut output = Vec::new();
+            reveal_selected_prompt_with_registry(
+                &self.registry,
+                &self.fixture.store,
+                &self.resolver(),
+                &self.source,
+                PromptSelection {
+                    session_id: Some("sixth-session-003"),
+                    worker_id: None,
+                    event_id,
+                    revision: 0,
+                    snapshot_id: None,
+                    history_identity: None,
+                },
+                &mut output,
+            )?;
+            Ok(serde_json::from_slice(&output).unwrap())
+        }
+    }
+
+    #[test]
+    fn generic_prompt_bounds_encoding_evidence_and_prior_commit_changes_are_explicit() {
+        let oversized = vec![b'a'; MAX_TEXT_BYTES + 1];
+        let case = GenericSourceFixture::new(&oversized, 1);
+        assert_eq!(
+            case.list().unwrap_err(),
+            "Content is unavailable within the preview text limit"
+        );
+        assert_eq!(
+            case.reveal(&case.events[0]).unwrap_err(),
+            "Content is unavailable within the preview text limit"
+        );
+
+        let exact = vec![b'a'; MAX_TEXT_BYTES];
+        let case = GenericSourceFixture::new(&exact, 1);
+        assert_eq!(case.list().unwrap().len(), 1);
+        assert_eq!(
+            case.reveal(&case.events[0]).unwrap(),
+            String::from_utf8(exact).unwrap()
+        );
+
+        for bytes in [b"".as_slice(), b"\x07\xe2\x80\xae".as_slice(), b"a\xff"] {
+            let case = GenericSourceFixture::new(bytes, 1);
+            assert_eq!(
+                case.list().unwrap_err(),
+                "Content is unavailable within the preview text limit"
+            );
+            assert_eq!(
+                case.reveal(&case.events[0]).unwrap_err(),
+                "Content is unavailable within the preview text limit"
+            );
+        }
+
+        let case = GenericSourceFixture::new(b"unused prompt\n", 0);
+        assert!(case.list().unwrap().is_empty());
+        assert_eq!(case.reveal("sixth-event-1").unwrap_err(), NO_EVIDENCE);
+
+        let case = GenericSourceFixture::new(b"two message prompt\n", 2);
+        assert_eq!(
+            case.list().unwrap_err(),
+            "Generic prompt preview requires one committed user message"
+        );
+        assert_eq!(
+            case.reveal(&case.events[0]).unwrap(),
+            "two message prompt\n"
+        );
+
+        let case = GenericSourceFixture::new(b"committed prompt\n", 1);
+        assert_eq!(case.reveal(&case.events[0]).unwrap(), "committed prompt\n");
+        fs::write(
+            case.source_root.join("source.txt"),
+            b"changed after commit without observation\n",
+        )
+        .unwrap();
+        assert_eq!(
+            case.reveal(&case.events[0]).unwrap(),
+            "changed after commit without observation\n"
+        );
+    }
+
     #[test]
     fn fixture_invalid_utf8_and_101_prompt_sequence_stay_exact() {
         // Invalid UTF-8 appended after a valid committed prompt refuses proof.
