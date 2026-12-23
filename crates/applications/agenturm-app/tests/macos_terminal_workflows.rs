@@ -1130,6 +1130,147 @@ fn tmux_new_window_opens_exactly_one_named_cockpit_window() {
 }
 
 #[test]
+fn v2_g07_terminal_restores_pty_for_q_ctrl_c_and_external_signals() {
+    let history = NamedHistory::new();
+    let started = now_ns();
+    let mut seeder = Seeder::new(&history);
+    seeder.request(
+        "g07-terminal",
+        "turn-g07",
+        "g07-terminal",
+        "running",
+        started,
+    );
+    label_session(&history, "g07-terminal", TITLE_A, started);
+    drop(seeder);
+
+    let launch = || {
+        prompt_pty::Pty::launch(
+            env!("CARGO_BIN_EXE_agenturm"),
+            &history.home,
+            &["cockpit", "--db", history.database.to_str().unwrap()],
+            &[
+                (
+                    "XDG_STATE_HOME",
+                    history.home.join("state").to_str().unwrap(),
+                ),
+                (
+                    "XDG_CONFIG_HOME",
+                    history.home.join("config").to_str().unwrap(),
+                ),
+                ("TMPDIR", history.root.to_str().unwrap()),
+            ],
+            100,
+            28,
+        )
+    };
+
+    let mut pty = launch();
+    pty.wait(&["command center", COPY_MARKER], &[]);
+    assert!(pty.termios_is_raw(), "q: application entered raw mode");
+    pty.key("q");
+    let status = pty
+        .wait_exit(Duration::from_secs(8))
+        .expect("q: cockpit exits after the input key");
+    assert!(status.success(), "q: unexpected exit status: {status:?}");
+    assert!(
+        pty.termios_matches_baseline(),
+        "q: terminal settings restored"
+    );
+    assert!(
+        !pty.process_group_exists(),
+        "q: no child process group remains"
+    );
+    let transcript = pty.transcript();
+    let enter = transcript
+        .windows(b"\x1b[?1049h".len())
+        .rposition(|window| window == b"\x1b[?1049h");
+    let leave = transcript
+        .windows(b"\x1b[?1049l".len())
+        .rposition(|window| window == b"\x1b[?1049l");
+    assert!(
+        leave.is_some_and(|leave| enter.is_some_and(|enter| enter < leave)),
+        "q: alternate screen is left after entry"
+    );
+    drop(pty);
+
+    // Search is text-entry focus, where Ctrl-C means interrupt rather than
+    // copying the selected public evidence row.
+    let mut pty = launch();
+    pty.wait(&["command center", COPY_MARKER], &[]);
+    assert!(pty.termios_is_raw(), "Ctrl-C: application entered raw mode");
+    pty.key("/");
+    pty.wait_for(&["Search sessions"], &[], Duration::from_secs(5));
+    pty.key("\x03");
+    let status = pty
+        .wait_exit(Duration::from_secs(8))
+        .expect("Ctrl-C: cockpit exits after the PTY interrupt");
+    assert!(
+        status.success(),
+        "Ctrl-C: unexpected exit status: {status:?}"
+    );
+    assert!(
+        pty.termios_matches_baseline(),
+        "Ctrl-C: terminal settings restored"
+    );
+    assert!(
+        !pty.process_group_exists(),
+        "Ctrl-C: no child process group remains"
+    );
+    let transcript = pty.transcript();
+    let enter = transcript
+        .windows(b"\x1b[?1049h".len())
+        .rposition(|window| window == b"\x1b[?1049h");
+    let leave = transcript
+        .windows(b"\x1b[?1049l".len())
+        .rposition(|window| window == b"\x1b[?1049l");
+    assert!(
+        leave.is_some_and(|leave| enter.is_some_and(|enter| enter < leave)),
+        "Ctrl-C: alternate screen is left after entry"
+    );
+    drop(pty);
+
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let mut pty = launch();
+        pty.wait(&["command center", COPY_MARKER], &[]);
+        assert!(
+            pty.termios_is_raw(),
+            "signal {signal}: application entered raw mode"
+        );
+        assert!(
+            pty.signal(signal),
+            "signal {signal} reaches cockpit process group"
+        );
+        let status = pty
+            .wait_exit(Duration::from_secs(8))
+            .unwrap_or_else(|| panic!("signal {signal}: cockpit exits"));
+        assert!(
+            status.code().is_none() || status.code() == Some(128 + signal),
+            "signal {signal}: unexpected exit status: {status:?}"
+        );
+        assert!(
+            pty.termios_matches_baseline(),
+            "signal {signal}: terminal settings restored"
+        );
+        assert!(
+            !pty.process_group_exists(),
+            "signal {signal}: no child process group remains"
+        );
+        let transcript = pty.transcript();
+        let enter = transcript
+            .windows(b"\x1b[?1049h".len())
+            .rposition(|window| window == b"\x1b[?1049h");
+        let leave = transcript
+            .windows(b"\x1b[?1049l".len())
+            .rposition(|window| window == b"\x1b[?1049l");
+        assert!(
+            leave.is_some_and(|leave| enter.is_some_and(|enter| enter < leave)),
+            "signal {signal}: alternate screen is left after entry"
+        );
+    }
+}
+
+#[test]
 fn pty_interrupt_during_launch_restores_terminal_and_reaps_child() {
     let history = NamedHistory::new();
     let started = now_ns();
