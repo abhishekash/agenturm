@@ -44,6 +44,9 @@ mod v2_g02_tests;
 mod v2_g03_tests;
 #[cfg(test)]
 mod v2_g06_tests;
+#[cfg(test)]
+#[path = "workspace/v2_g07_tests.rs"]
+mod v2_g07_tests;
 mod view_io;
 
 use command_center::{HomeRow, HomeSections};
