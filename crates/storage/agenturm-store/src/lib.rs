@@ -36,6 +36,10 @@ mod v2_d08_disk;
 mod archive_lab_composition;
 
 #[cfg(test)]
+#[path = "v2_d14_candidate.rs"]
+mod v2_d14_candidate;
+
+#[cfg(test)]
 #[path = "archive_lab/usage_fixtures.rs"]
 mod archive_lab_usage_fixtures;
 

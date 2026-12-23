@@ -2364,9 +2364,25 @@ fn attribute_database(inspection: &DatabaseInspection, main_digest: &str) -> Dat
                 items
                     .iter()
                     .filter(|(name, _)| match component {
-                        "locator" => name.starts_with("agenturm_v4_observation_locators"),
-                        "replay" => name.starts_with("agenturm_v3_replay_"),
-                        "blob" => name.starts_with("agenturm_evidence_blocks"),
+                        "locator" => {
+                            name.starts_with("agenturm_v4_observation_locators")
+                                || name.starts_with("d10_sources")
+                                || name.starts_with("d10_batches")
+                                || name.starts_with("d10_grants")
+                                || name.starts_with("d14_meta")
+                                || name.starts_with("d14_admitted_batches")
+                                || name.starts_with("d14_hot_rows")
+                                || name.starts_with("d14_directory")
+                        }
+                        "replay" => {
+                            name.starts_with("agenturm_v3_replay_")
+                                || name.starts_with("d14_compaction_journal")
+                        }
+                        "blob" => {
+                            name.starts_with("agenturm_evidence_blocks")
+                                || name.starts_with("d10_compact_blocks")
+                                || name.starts_with("d14_payloads")
+                        }
                         _ => false,
                     })
                     .map(|(_, bytes)| *bytes)

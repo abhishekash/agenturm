@@ -418,12 +418,12 @@ class D14ArchiveGateTests(unittest.TestCase):
             "components": components,
         }
 
-    def _reclamation(self, name, candidate_sha):
+    def _reclamation(self, name, candidate_sha, sealed_size, reclaimed_size):
         before_layout, before_sha = self._layout(
-            f"work/work-{name}/unused-before", 13000, f"{name}-before"
+            f"work/work-{name}/unused-before", sealed_size, f"{name}-before"
         )
         after_layout, after_sha = self._layout(
-            f"work/work-{name}/reclaim", 3000, f"{name}-after"
+            f"work/work-{name}/reclaim", reclaimed_size, f"{name}-after"
         )
         before_attr = self._attribution(before_sha, before_layout["raw_bytes"])
         after_attr = self._attribution(after_sha, after_layout["raw_bytes"])
@@ -479,12 +479,13 @@ class D14ArchiveGateTests(unittest.TestCase):
         workloads = []
         for name in gate.D14_WORKLOAD_ORDER:
             baseline_size = 12000
-            archive_size = 9000 if name == "payload-heavy" else 2500
+            sealed_size = 9000
+            archive_size = 8800 if name == "payload-heavy" else 2500
             baseline_layout, baseline_sha = self._layout(
                 f"work/work-{name}/sealed-baseline", baseline_size, f"{name}-baseline"
             )
             archive_layout, archive_sha = self._layout(
-                f"work/work-{name}/sealed-archive", archive_size, f"{name}-archive"
+                f"work/work-{name}/sealed-archive", sealed_size, f"{name}-archive"
             )
             passes = archive_size * gate.D14_RATIO_DENOMINATOR <= baseline_size * gate.D14_RATIO_NUMERATOR
             blocker = (
@@ -521,15 +522,19 @@ class D14ArchiveGateTests(unittest.TestCase):
                     "fixture_digest": self._sha(name.encode("utf-8")),
                     "admission": {"admitted": True},
                     "compaction": {
-                        "api": "history_compactor::compact_one_batch",
+                        "api": gate.D14_CANDIDATE_COMPACTION_API,
                         "archived_records": 100,
-                        "max_records_per_batch": 128,
+                        "max_records_per_block": 128,
+                        "max_block_uncompressed_bytes": 262144,
                     },
                     "grants": {
                         "grant_count": 1,
                         "revocation_denied_grant_changed": True,
+                        "revocation_denied_exact_replay": True,
                     },
                     "replay": {
+                        "api": gate.D14_CANDIDATE_REPLAY_API,
+                        "exact_lookup_archived": True,
                         "probe_replayed": True,
                         "fixture_last_batch": "replayed",
                         "inventory": {"batches": 1, "receipts": 1},
@@ -541,13 +546,14 @@ class D14ArchiveGateTests(unittest.TestCase):
                     "reads": {
                         "workload": name,
                         "candidate_sha": candidate_sha,
-                        "api": "tiered_history::query_v5_in",
+                        "api": gate.D14_CANDIDATE_READ_API,
                         "pages": pages,
                         "max_authorized_owners": 256,
                     },
                     "layout": {
                         "baseline": baseline_layout,
                         "archive": archive_layout,
+                        "sealed_archive_allocated_bytes": archive_layout["allocated_bytes"],
                         "baseline_attribution": self._attribution(
                             baseline_sha, baseline_layout["raw_bytes"]
                         ),
@@ -556,16 +562,16 @@ class D14ArchiveGateTests(unittest.TestCase):
                         ),
                     },
                     "work_summary_separation": {
-                        "excluded_before_admission": True,
-                        "schema_objects_removed": 2,
-                        "rows_before_drop": 0,
+                        "candidate_schema_omits_work_summary_tables": True,
+                        "v5_comparison_arm_preserved": True,
                         "included_in_historical_size_gate": False,
                         "bytes_in_historical_size_gate": 0,
-                        "schema_restored_before_integrity": True,
                     },
                     "size_gate": {
+                        "basis": "physically_reclaimed_after",
                         "baseline_allocated_bytes": baseline_layout["allocated_bytes"],
-                        "archive_allocated_bytes": archive_layout["allocated_bytes"],
+                        "sealed_before_archive_allocated_bytes": archive_layout["allocated_bytes"],
+                        "archive_allocated_bytes": archive_size,
                         "rule": "archive_allocated_bytes * 100 <= baseline_allocated_bytes * 30",
                         "status": "PASS" if passes else "FAIL",
                     },
@@ -574,14 +580,24 @@ class D14ArchiveGateTests(unittest.TestCase):
                         "rows": 4000 if name == "payload-heavy" else 0,
                         "raw_bytes": 16384000 if name == "payload-heavy" else 0,
                     },
-                    "reclamation": self._reclamation(name, candidate_sha),
+                    "reclamation": self._reclamation(
+                        name, candidate_sha, sealed_size, archive_size
+                    ),
                 }
             )
         evidence = {
             "schema": gate.D14_SCHEMA,
             "seed": gate.D14_SEED,
             "candidate_sha": candidate_sha,
-            "binding": {"candidate_sha": candidate_sha, "seed": gate.D14_SEED},
+            "binding": {
+                "candidate_sha": candidate_sha,
+                "seed": gate.D14_SEED,
+                "format_under_test": gate.D14_CANDIDATE_FORMAT_UNDER_TEST,
+                "candidate_archive_arm": gate.D14_CANDIDATE_READ_API,
+                "candidate_compaction_api": gate.D14_CANDIDATE_COMPACTION_API,
+                "comparison_arm_preserved": True,
+                "size_gate_basis": "physically_reclaimed_after_layout",
+            },
             "ratio_policy": {
                 "numerator": gate.D14_RATIO_NUMERATOR,
                 "denominator": gate.D14_RATIO_DENOMINATOR,
@@ -730,7 +746,13 @@ class D14ArchiveGateTests(unittest.TestCase):
         evidence["workloads"][0]["work_summary_separation"]["included_in_historical_size_gate"] = True
         report = self._evaluate(evidence)
         self.assertTrue(
-            any("work-summary memory separation evidence" in item for item in report["failures"])
+            any("work-summary separation evidence incomplete" in item for item in report["failures"])
+        )
+        evidence = copy.deepcopy(self.evidence)
+        evidence["workloads"][0]["size_gate"]["basis"] = "sealed_archive_before_reclamation"
+        report = self._evaluate(evidence)
+        self.assertTrue(
+            any("physically reclaimed layout" in item for item in report["failures"])
         )
 
     def test_d14_gate_rejects_tampered_or_missing_artifacts(self):

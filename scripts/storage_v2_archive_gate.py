@@ -764,14 +764,31 @@ D14_APPROVED_READ_LIMITS = {
         "max_locator_work_units": 536,
         "max_sqlite_vm_steps": 65536,
         "max_pager_page_acquisitions": 4096,
+        "max_decoded_records": 512,
+        "max_decoded_bytes": 4194304,
+        "max_block_reads": 32,
+        "max_candidate_keys": 4096,
     },
     "continuous": {
         "max_locator_work_units": 136,
         "max_sqlite_vm_steps": 65536,
         "max_pager_page_acquisitions": 2048,
+        "max_decoded_records": 512,
+        "max_decoded_bytes": 4194304,
+        "max_block_reads": 16,
+        "max_candidate_keys": 4096,
     },
     "max_authorized_owners": 256,
 }
+D14_CANDIDATE_READ_API = "v2_d14_candidate::CandidateStore::query_candidate_in"
+D14_CANDIDATE_COMPACTION_API = (
+    "archive_lab::encode_or_keep_hot+write_compact_blocks::InlineReplay"
+)
+D14_CANDIDATE_REPLAY_API = "archive_lab::exact_lookup::InlineReplay"
+D14_CANDIDATE_FORMAT_UNDER_TEST = (
+    "D10/D11-composed block-index research candidate (archive arm); "
+    "frozen V5 comparison arm preserved"
+)
 D14_LAYOUT_ROLES = (
     "main",
     "wal",
@@ -917,8 +934,8 @@ def _d14_read_pages(value, label, failures):
         return
     if value.get("candidate_sha") is None or not HEX40.fullmatch(str(value.get("candidate_sha", ""))):
         _d14_fail(failures, f"{label}: read evidence candidate_sha invalid")
-    if value.get("api") != "tiered_history::query_v5_in":
-        _d14_fail(failures, f"{label}: read evidence must come from tiered_history::query_v5_in")
+    if value.get("api") != D14_CANDIDATE_READ_API:
+        _d14_fail(failures, f"{label}: read evidence must come from {D14_CANDIDATE_READ_API}")
     pages = value.get("pages")
     if not isinstance(pages, list) or len(pages) < 2:
         _d14_fail(failures, f"{label}: expected sparse and continuous bounded reads")
@@ -1158,8 +1175,20 @@ def evaluate_d14_evidence(evidence, artifact_root=None):
     if not isinstance(candidate_sha, str) or not HEX40.fullmatch(candidate_sha):
         _d14_fail(failures, "D14 candidate_sha is not a 40-hex commit")
     binding = evidence.get("binding")
-    if not isinstance(binding, dict) or binding.get("candidate_sha") != candidate_sha or binding.get("seed") != D14_SEED:
-        _d14_fail(failures, "D14 binding disagrees with candidate_sha or seed")
+    if (
+        not isinstance(binding, dict)
+        or binding.get("candidate_sha") != candidate_sha
+        or binding.get("seed") != D14_SEED
+        or binding.get("format_under_test") != D14_CANDIDATE_FORMAT_UNDER_TEST
+        or binding.get("candidate_archive_arm") != D14_CANDIDATE_READ_API
+        or binding.get("candidate_compaction_api") != D14_CANDIDATE_COMPACTION_API
+        or binding.get("comparison_arm_preserved") is not True
+        or binding.get("size_gate_basis") != "physically_reclaimed_after_layout"
+    ):
+        _d14_fail(
+            failures,
+            "D14 binding does not identify the composed research candidate with preserved V5 comparison arm",
+        )
     expected_ratio = {
         "numerator": D14_RATIO_NUMERATOR,
         "denominator": D14_RATIO_DENOMINATOR,
@@ -1193,29 +1222,32 @@ def evaluate_d14_evidence(evidence, artifact_root=None):
         compaction = workload.get("compaction")
         if (
             not isinstance(compaction, dict)
-            or compaction.get("api") != "history_compactor::compact_one_batch"
+            or compaction.get("api") != D14_CANDIDATE_COMPACTION_API
             or not _is_int(compaction.get("archived_records"))
             or compaction.get("archived_records") <= 0
-            or compaction.get("max_records_per_batch") != 128
+            or compaction.get("max_records_per_block") != 128
+            or compaction.get("max_block_uncompressed_bytes") != 262144
         ):
-            _d14_fail(failures, f"{label}: real D04 compaction evidence missing")
+            _d14_fail(failures, f"{label}: research candidate D10 block compaction evidence incomplete")
         grants = workload.get("grants")
         if (
             not isinstance(grants, dict)
             or not _is_int(grants.get("grant_count"))
             or grants.get("grant_count") <= 0
             or grants.get("revocation_denied_grant_changed") is not True
+            or grants.get("revocation_denied_exact_replay") is not True
         ):
-            _d14_fail(failures, f"{label}: grant and revocation evidence missing")
+            _d14_fail(failures, f"{label}: typed grant and revocation evidence missing")
         replay = workload.get("replay")
         if (
             not isinstance(replay, dict)
             or replay.get("probe_replayed") is not True
+            or replay.get("exact_lookup_archived") is not True
             or replay.get("fixture_last_batch") != "replayed"
             or not isinstance(replay.get("inventory"), dict)
             or not replay["inventory"]
         ):
-            _d14_fail(failures, f"{label}: D06 replay evidence missing or skipped")
+            _d14_fail(failures, f"{label}: D06 exact replay evidence missing or skipped")
         integrity = workload.get("integrity")
         if (
             not isinstance(integrity, dict)
@@ -1245,17 +1277,20 @@ def evaluate_d14_evidence(evidence, artifact_root=None):
                 main = archive_layout["files"].get("history.sqlite")
                 if main is None or main.get("sha256") != archive_attr:
                     _d14_fail(failures, f"{label}: archive layout main digest disagrees with attribution")
+            if (
+                archive_layout
+                and layout.get("sealed_archive_allocated_bytes") != archive_layout["allocated_bytes"]
+            ):
+                _d14_fail(failures, f"{label}: sealed archive layout bytes disagree with size gate")
         separation = workload.get("work_summary_separation")
         if (
             not isinstance(separation, dict)
-            or separation.get("excluded_before_admission") is not True
-            or separation.get("schema_objects_removed") != 2
-            or separation.get("rows_before_drop") != 0
+            or separation.get("candidate_schema_omits_work_summary_tables") is not True
+            or separation.get("v5_comparison_arm_preserved") is not True
             or separation.get("included_in_historical_size_gate") is not False
             or separation.get("bytes_in_historical_size_gate") != 0
-            or separation.get("schema_restored_before_integrity") is not True
         ):
-            _d14_fail(failures, f"{label}: work-summary memory separation evidence missing or invalid")
+            _d14_fail(failures, f"{label}: work-summary separation evidence incomplete")
         gate = workload.get("size_gate")
         baseline_allocated = archive_allocated = None
         computed_passes = False
@@ -1263,13 +1298,29 @@ def evaluate_d14_evidence(evidence, artifact_root=None):
             _d14_fail(failures, f"{label}: size gate missing")
         else:
             baseline_allocated = _d14_int(gate, "baseline_allocated_bytes", f"{label} size gate", failures, positive=True)
-            archive_allocated = _d14_int(gate, "archive_allocated_bytes", f"{label} size gate", failures)
+            archive_allocated = _d14_int(gate, "archive_allocated_bytes", f"{label} size gate", failures, positive=True)
+            sealed_before = _d14_int(
+                gate, "sealed_before_archive_allocated_bytes", f"{label} size gate", failures, positive=True
+            )
             if gate.get("rule") != "archive_allocated_bytes * 100 <= baseline_allocated_bytes * 30":
                 _d14_fail(failures, f"{label}: size gate threshold/rule changed")
+            if gate.get("basis") != "physically_reclaimed_after":
+                _d14_fail(failures, f"{label}: size gate does not gate on physically reclaimed layout")
             if baseline_layout and baseline_allocated is not None and baseline_allocated != baseline_layout["allocated_bytes"]:
                 _d14_fail(failures, f"{label}: baseline allocated bytes differ from layout")
-            if archive_layout and archive_allocated is not None and archive_allocated != archive_layout["allocated_bytes"]:
-                _d14_fail(failures, f"{label}: archive allocated bytes differ from layout")
+            if archive_layout and sealed_before is not None and sealed_before != archive_layout["allocated_bytes"]:
+                _d14_fail(failures, f"{label}: size gate sealed bytes disagree with layout")
+            reclamation = workload.get("reclamation")
+            if (
+                isinstance(reclamation, dict)
+                and isinstance(reclamation.get("after"), dict)
+                and archive_allocated is not None
+                and reclamation["after"].get("allocated_bytes") != archive_allocated
+            ):
+                _d14_fail(
+                    failures,
+                    f"{label}: size gate archive allocated bytes disagree with reclaimed layout",
+                )
             if baseline_allocated is not None and archive_allocated is not None:
                 computed_passes = archive_allocated * D14_RATIO_DENOMINATOR <= baseline_allocated * D14_RATIO_NUMERATOR
                 expected_status = "PASS" if computed_passes else "FAIL"

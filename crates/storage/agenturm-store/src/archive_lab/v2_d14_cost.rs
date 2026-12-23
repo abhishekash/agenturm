@@ -197,7 +197,7 @@ fn v2_d14_cost_rejects_missing_work_summary_separation_evidence() {
     let error = validate_d14_evidence_structure(&overclaim)
         .expect_err("including work summaries in the historical size gate must fail");
     assert!(
-        error.contains("work-summary memory separation evidence incomplete"),
+        error.contains("work-summary separation evidence incomplete"),
         "unexpected error: {error}"
     );
 }

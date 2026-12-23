@@ -721,6 +721,7 @@ fn stream_usage_fixture_oracle(profile: UsageFixtureProfile) -> UsageFixtureOrac
 pub(crate) enum UsageFixtureStoreKind {
     LegacyV1,
     CandidateV5,
+    CandidateD14,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -756,6 +757,15 @@ pub(crate) fn store_projection_receipt(
              LEFT JOIN agenturm_v2_session_keys AS k
                ON k.session_key = o.session_key AND k.source_key = o.source_key
              ORDER BY s.source_id, o.event_id, o.revision"
+        }
+        UsageFixtureStoreKind::CandidateD14 => {
+            "SELECT s.source_id, h.event_id, h.revision,
+                    h.observed_at_unix_ns, h.scope,
+                    h.session_id, h.worker_id, h.turn_id,
+                    h.operation_id, h.kind_json
+             FROM d14_hot_rows AS h
+             JOIN d10_sources AS s ON s.source_key = h.source_key
+             ORDER BY s.source_id, h.event_id, h.revision"
         }
     };
     let mut statement = connection.prepare(sql)?;

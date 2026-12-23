@@ -6,9 +6,12 @@
 //! and every run uses isolated synthetic directories below an explicit output
 //! root. The frozen V5 result is comparison evidence, not a rollout target.
 
+use crate::archive_lab::{GrantHandle, GrantKind as D10GrantKind};
+use crate::archive_lab_ranges::{RangeCoverage, RangeHistoryQuery, RangeReadBudgets, RangeWork};
 use crate::archive_lab_telemetry_fixtures::{
     PAYLOAD_HEAVY_PROFILE, TELEMETRY_HEAVY_PROFILE, TelemetryFixtureProfile,
-    populate_candidate_profile, populate_legacy_profile, verify_matched_profile,
+    canonical_fixture_oracle, populate_candidate_profile, populate_legacy_profile,
+    populate_writer_profile, verify_matched_profile,
 };
 use crate::archive_lab_usage_fixtures::{
     USAGE_FIXTURE_PROFILES, UsageFixtureLimits, UsageFixtureProfile, UsageFixtureStoreKind,
@@ -23,6 +26,7 @@ use crate::tiered_history::{
     self, Coverage, ReadBudgets, ReadWork, ResolvedCompactSnapshot, TieredHistoryQuery,
 };
 use crate::v2_d08_disk as d08;
+use crate::v2_d14_candidate::{CandidateError, CandidateReplay, CandidateStore};
 use crate::v2_receipts::AdmissionOutcome;
 use crate::{
     CommitOutcome, CompactContentGrant, CompactStore, ContentGrantScope, ContentKind,
@@ -46,6 +50,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const D14_EVIDENCE_SCHEMA: &str = "agenturm-storage-v2-d14-evidence/1";
 pub(crate) const D14_ATTESTATION_SCHEMA: &str = "agenturm-storage-v2-d14-attestation/1";
+pub(crate) const D14_CANDIDATE_COMPACTION_API: &str =
+    "archive_lab::encode_or_keep_hot+write_compact_blocks::InlineReplay";
+pub(crate) const D14_CANDIDATE_READ_API: &str =
+    "v2_d14_candidate::CandidateStore::query_candidate_in";
+pub(crate) const D14_CANDIDATE_REPLAY_API: &str = "archive_lab::exact_lookup::InlineReplay";
+pub(crate) const D14_CANDIDATE_MAX_RECORDS_PER_BLOCK: usize = 128;
 pub(crate) const D14_SEED: u64 = 35_035;
 pub(crate) const D14_WORKLOAD_ORDER: [&str; 7] = [
     "tool-heavy",
@@ -104,7 +114,7 @@ fn usage_profile(name: &str) -> Result<UsageFixtureProfile, String> {
         .ok_or_else(|| format!("missing usage fixture profile {name}"))
 }
 
-pub(crate) fn qualification_evidence(work_root: &Path) -> Result<Value, String> {
+pub(crate) fn v5_comparison_evidence(work_root: &Path) -> Result<Value, String> {
     let candidate_sha = d08::current_candidate_sha().ok_or_else(|| {
         "D14 qualification requires a clean committed candidate worktree".to_owned()
     })?;
@@ -115,7 +125,7 @@ pub(crate) fn qualification_evidence(work_root: &Path) -> Result<Value, String> 
         let started = Instant::now();
         let archive_dir = work_root.join(format!("work-{name}"));
         create_private_dir(&archive_dir)?;
-        let mut evidence = qualify_workload(&archive_dir, name, &candidate_sha)?;
+        let mut evidence = qualify_v5_workload(&archive_dir, name, &candidate_sha)?;
         let status = evidence["size_gate"]["status"]
             .as_str()
             .unwrap_or("FAIL")
@@ -276,7 +286,7 @@ fn restore_empty_work_summary_schema(
     Ok(())
 }
 
-fn qualify_workload(work_root: &Path, name: &str, candidate_sha: &str) -> Result<Value, String> {
+fn qualify_v5_workload(work_root: &Path, name: &str, candidate_sha: &str) -> Result<Value, String> {
     let baseline_dir = work_root.join("baseline");
     let archive_dir = work_root.join("archive");
     create_private_dir(&baseline_dir)?;
@@ -2483,12 +2493,12 @@ pub(crate) fn reserve_d14_output_root() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub(crate) fn write_d14_runner_output(output_root: &Path) -> Result<(), String> {
+pub(crate) fn write_v5_comparison_runner_output(output_root: &Path) -> Result<(), String> {
     let candidate_sha = d08::current_candidate_sha()
         .ok_or_else(|| "runner output requires a clean committed candidate worktree".to_owned())?;
     let work_root = output_root.join("work");
     create_private_dir(&work_root)?;
-    let evidence = qualification_evidence(&work_root)?;
+    let evidence = v5_comparison_evidence(&work_root)?;
     let evidence_path = output_root.join("d14-evidence.json");
     d08::write_json(&evidence_path, &evidence);
     let attestation = json!({
@@ -2516,6 +2526,441 @@ pub(crate) fn write_d14_runner_output(output_root: &Path) -> Result<(), String> 
     Ok(())
 }
 
+fn qualify_candidate_workload(
+    work_root: &Path,
+    name: &str,
+    candidate_sha: &str,
+) -> Result<Value, String> {
+    let baseline_dir = work_root.join("baseline");
+    let archive_dir = work_root.join("archive");
+    create_private_dir(&baseline_dir)?;
+    create_private_dir(&archive_dir)?;
+    let baseline_db = baseline_dir.join("history.sqlite");
+    let archive_db = archive_dir.join("history.sqlite");
+    let mut baseline = Store::open_fresh_with_page_size(&baseline_db, 4096)
+        .map_err(|e| format!("open V1 fixture: {e:?}"))?;
+    let mut archive = CandidateStore::create_fresh(&archive_db)?;
+    let profile = workload_profile(name)?;
+    let admitted = admit_candidate_fixture(&profile, name, &mut baseline, &mut archive)?;
+    let fixture_digest = admitted.fixture_digest.clone();
+
+    let (replay_batch, probe_observation) = replay_probe_batch();
+    let probe_event_id = replay_batch
+        .observations
+        .first()
+        .map(|row| row.event_id.clone())
+        .unwrap_or_else(|| probe_observation.event_id.clone());
+    ensure_committed_v1(
+        baseline
+            .commit_batch(&replay_batch)
+            .map_err(|e| format!("admit replay probe baseline: {e:?}"))?,
+        "baseline replay probe",
+    )?;
+    let archive_replay = archive
+        .admit_batch(&replay_batch)
+        .map_err(|e| format!("admit replay probe candidate: {e}"))?;
+    if !matches!(archive_replay, AdmissionOutcome::Committed { .. }) {
+        return Err("fresh candidate replay probe unexpectedly replayed".to_owned());
+    }
+
+    let grants = issue_candidate_grants(&profile, name, &mut archive)?;
+    let replay_grant = issue_candidate_replay_grant(&mut archive)?;
+
+    let mut compacted_blocks = 0usize;
+    let mut compacted_records = 0usize;
+    let mut stayed_hot = 0usize;
+    let mut replayed_blocks = 0usize;
+    let mut hot_envelope_bytes = 0usize;
+    for grant in grants.iter().chain(std::iter::once(&replay_grant)) {
+        let compaction = archive
+            .compact_grant(&grant.handle, &grant.sessions)
+            .map_err(|e| format!("candidate compaction for {name}: {e}"))?;
+        compacted_blocks = compacted_blocks.saturating_add(compaction.blocks_written);
+        compacted_records = compacted_records.saturating_add(compaction.records_archived);
+        stayed_hot = stayed_hot.saturating_add(compaction.records_stayed_hot);
+        replayed_blocks = replayed_blocks.saturating_add(compaction.replayed_blocks);
+        hot_envelope_bytes = hot_envelope_bytes.saturating_add(compaction.hot_envelope_bytes);
+    }
+
+    let replay_auth = archive
+        .authenticate_session(&replay_grant.handle, None)
+        .map_err(|e| format!("authenticate replay grant: {e}"))?;
+    let replay_session_handle = replay_grant.session_handle(Some(REPLAY_PROBE_SESSION.to_owned()));
+    let exact_probe = archive
+        .exact_replay(
+            &replay_session_handle,
+            replay_auth.source_key,
+            &probe_event_id,
+            0,
+        )
+        .map_err(|e| format!("D06 exact replay lookup: {e}"))?;
+    let exact_probe_archived = match exact_probe {
+        Some(CandidateReplay::Archived { observation, .. }) => {
+            observation.event_id == probe_event_id
+        }
+        _ => false,
+    };
+    if !exact_probe_archived {
+        return Err("candidate exact replay lookup did not resolve archived probe".to_owned());
+    }
+
+    let replay_outcome = archive
+        .admit_batch(&replay_batch)
+        .map_err(|e| format!("replay compacted candidate probe batch: {e}"))?;
+    if !matches!(replay_outcome, AdmissionOutcome::Replay { .. }) {
+        return Err("compacted candidate replay probe batch was admitted twice".to_owned());
+    }
+    let mut fixture_replay = "not-exposed-by-fixture".to_owned();
+    if let Some(batch) = admitted.last_batch.as_ref() {
+        let outcome = archive
+            .admit_batch(batch)
+            .map_err(|e| format!("replay compacted candidate fixture batch: {e}"))?;
+        if !matches!(outcome, AdmissionOutcome::Replay { .. }) {
+            return Err("compacted candidate fixture batch was admitted twice".to_owned());
+        }
+        fixture_replay = "replayed".to_owned();
+    }
+
+    let revoked = replay_grant
+        .revoke(&mut archive)
+        .map_err(|e| format!("revoke replay probe grant: {e}"))?;
+    if !revoked {
+        return Err("revocation did not remove the replay probe grant".to_owned());
+    }
+    let denied_compact = archive.compact_grant(&replay_grant.handle, &replay_grant.sessions);
+    let revocation_denied = match denied_compact {
+        Err(error) => error.contains("grant changed") || error.contains("revoked"),
+        Ok(_) => false,
+    };
+    if !revocation_denied {
+        return Err("revoked replay grant was not denied by candidate compaction".to_owned());
+    }
+    let denied_exact = archive.exact_replay(
+        &replay_session_handle,
+        replay_auth.source_key,
+        &probe_event_id,
+        0,
+    );
+    if !matches!(denied_exact, Err(CandidateError::GrantChanged)) {
+        return Err("revoked replay grant was not denied by exact replay".to_owned());
+    }
+
+    archive
+        .check_integrity()
+        .map_err(|e| format!("D07 candidate archive integrity: {e}"))?;
+    let read_evidence =
+        collect_candidate_read_evidence(&profile, name, &archive, &grants, candidate_sha)?;
+    let counts = collect_candidate_counts(&archive)?;
+    let replay_counts = candidate_replay_inventory(&archive);
+
+    checkpoint_truncate(&baseline.connection, "baseline final")?;
+    d08::checkpoint_and_close(archive.diagnostic_connection());
+    d08::checkpoint_and_close(&baseline.connection);
+    drop(archive);
+    drop(baseline);
+    let sealed_baseline = work_root.join("sealed-baseline");
+    let sealed_archive = work_root.join("sealed-archive");
+    create_private_dir(&sealed_baseline)?;
+    create_private_dir(&sealed_archive)?;
+    let baseline_main = sealed_baseline.join("history.sqlite");
+    let archive_main = sealed_archive.join("history.sqlite");
+    d08::copy_sqlite_family(&baseline_db, &baseline_main);
+    d08::copy_sqlite_family(&archive_db, &archive_main);
+    d08::assert_quiescent_sqlite_copy(&baseline_main);
+    d08::assert_quiescent_sqlite_copy(&archive_main);
+    let baseline_layout = d08::d14_layout_json(&sealed_baseline);
+    let sealed_archive_layout = d08::d14_layout_json(&sealed_archive);
+    let inspection_dir = work_root.join("inspection");
+    create_private_dir(&inspection_dir)?;
+    let baseline_attribution = d08::d14_attribution_json(
+        &baseline_main,
+        &inspection_dir.join("baseline-inspect.sqlite"),
+    );
+    let sealed_archive_attribution = d08::d14_attribution_json(
+        &archive_main,
+        &inspection_dir.join("archive-inspect.sqlite"),
+    );
+    let baseline_allocated = d08::d14_u64_allocated(&baseline_layout)
+        .ok_or_else(|| "baseline allocated bytes unavailable".to_owned())?;
+    let sealed_archive_allocated = d08::d14_u64_allocated(&sealed_archive_layout)
+        .ok_or_else(|| "sealed archive allocated bytes unavailable".to_owned())?;
+
+    let corrupt_probe_path = work_root.join("corrupt-probe.sqlite");
+    let corruption_rejected =
+        corrupt_candidate_block_is_rejected(&archive_main, &corrupt_probe_path);
+    let _ = fs::remove_file(&corrupt_probe_path);
+    let _ = fs::remove_file(work_root.join("corrupt-probe.sqlite-wal"));
+    let _ = fs::remove_file(work_root.join("corrupt-probe.sqlite-shm"));
+    if !corruption_rejected {
+        return Err("D07 candidate corrupted block probe was accepted".to_owned());
+    }
+
+    let reclamation = reclaim_and_measure(
+        &work_root.join("reclaim"),
+        &archive_main,
+        &sealed_archive_attribution,
+        candidate_sha,
+    )?;
+    let reclaimed_archive_allocated = reclamation["after"]["allocated_bytes"]
+        .as_u64()
+        .ok_or_else(|| "reclaimed archive allocated bytes unavailable".to_owned())?;
+    let reclaimed_layout = require_object(&reclamation, "after", "candidate reclamation")?;
+    let reclaimed_layout =
+        require_object(reclaimed_layout, "layout", "candidate reclamation after")?;
+    if d08::d14_u64_allocated(reclaimed_layout) != Some(reclaimed_archive_allocated) {
+        return Err("reclaimed archive layout and allocated bytes disagree".to_owned());
+    }
+    let archive_allocated = reclaimed_archive_allocated;
+    let ratio_basis_points = if baseline_allocated == 0 {
+        None
+    } else {
+        Some((archive_allocated as u128 * 10_000 / baseline_allocated as u128) as u64)
+    };
+    let size_passes = archive_allocated.saturating_mul(D14_ARCHIVE_FRACTION_DENOMINATOR)
+        <= baseline_allocated.saturating_mul(D14_ARCHIVE_FRACTION_NUMERATOR);
+    let size_status = if size_passes { "PASS" } else { "FAIL" };
+
+    let payload_blocker = if matches!(profile, WorkloadProfile::Telemetry(_))
+        && admitted.payload_table["rows"].as_u64().unwrap_or(0) > 0
+    {
+        let rows = admitted.payload_table["rows"].as_u64().unwrap_or(0);
+        let raw_bytes = admitted.payload_table["raw_bytes"].as_u64().unwrap_or(0);
+        let budget = baseline_allocated.saturating_mul(D14_ARCHIVE_FRACTION_NUMERATOR)
+            / D14_ARCHIVE_FRACTION_DENOMINATOR;
+        Some(format!(
+            "unsupported attached telemetry payload rows remain hot in candidate d14_payloads: {rows} rows / {raw_bytes} stored raw bytes (baseline allocated {baseline_allocated} bytes; 30% budget {budget} bytes; exceeds proxy budget: {})",
+            raw_bytes > budget
+        ))
+    } else {
+        None
+    };
+    let status = if size_passes && payload_blocker.is_none() {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+
+    Ok(json!({
+        "workload": name,
+        "seed": D14_SEED,
+        "candidate_sha": candidate_sha,
+        "status": status,
+        "fixture_digest": fixture_digest,
+        "admission": admitted.evidence,
+        "compaction": {
+            "candidate_kind": "D10/D11 block-index research candidate",
+            "api": D14_CANDIDATE_COMPACTION_API,
+            "archived_records": compacted_records,
+            "latest_archived_locators": counts["archived_locators"],
+            "hot_locators_remaining": counts["hot_locators"],
+            "archived_blocks": counts["archived_blocks"],
+            "directory_rows": counts["directory_rows"],
+            "archived_block_bytes": counts["archived_block_bytes"],
+            "records_stayed_hot": stayed_hot,
+            "replayed_blocks": replayed_blocks,
+            "hot_envelope_bytes": hot_envelope_bytes,
+            "max_records_per_block": D14_CANDIDATE_MAX_RECORDS_PER_BLOCK,
+            "max_block_uncompressed_bytes": 262_144,
+            "blocks_written": compacted_blocks,
+            "wal_checkpoint_hygiene": "periodic TRUNCATE during admission and post-compaction TRUNCATE"
+        },
+        "grants": {
+            "grant_count": grants.len() + 1,
+            "active_grants_after_revocation": counts["enabled_grants"],
+            "revocation_denied_grant_changed": revocation_denied,
+            "revocation_denied_exact_replay": true
+        },
+        "replay": {
+            "api": D14_CANDIDATE_REPLAY_API,
+            "exact_lookup_archived": exact_probe_archived,
+            "probe_replayed": true,
+            "fixture_last_batch": fixture_replay,
+            "inventory": replay_counts
+        },
+        "integrity": {
+            "check_integrity": true,
+            "corrupt_block_rejected": corruption_rejected,
+            "corrupt_probe_removed": true
+        },
+        "reads": read_evidence,
+        "layout": {
+            "baseline": baseline_layout,
+            "archive": sealed_archive_layout,
+            "sealed_archive_allocated_bytes": sealed_archive_allocated,
+            "baseline_attribution": baseline_attribution,
+            "archive_attribution": sealed_archive_attribution,
+            "reclaimed_after_attribution": reclamation["after"]["attribution"],
+        },
+        "work_summary_separation": {
+            "candidate_schema_omits_work_summary_tables": true,
+            "v5_comparison_arm_preserved": true,
+            "included_in_historical_size_gate": false,
+            "bytes_in_historical_size_gate": 0
+        },
+        "size_gate": {
+            "status": size_status,
+            "basis": "physically_reclaimed_after",
+            "baseline_allocated_bytes": baseline_allocated,
+            "sealed_before_archive_allocated_bytes": sealed_archive_allocated,
+            "archive_allocated_bytes": archive_allocated,
+            "archive_fraction_of_baseline_basis_points": ratio_basis_points,
+            "reclaimed_allocated_bytes": sealed_archive_allocated.saturating_sub(archive_allocated),
+            "rule": "archive_allocated_bytes * 100 <= baseline_allocated_bytes * 30",
+            "sealed_before_size_gate": format!(
+                "{} bytes / {} baseline bytes (diagnostic only; gate uses reclaimed after layout)",
+                sealed_archive_allocated, baseline_allocated
+            )
+        },
+        "payload_blocker": payload_blocker,
+        "payload_table": admitted.payload_table,
+        "reclamation": reclamation,
+        "limitations": [
+            "strict runtime pager hard bound remains BLOCKED; measured ceilings are not hard bounds",
+            "decode-memory bounded runtime proof remains BLOCKED",
+            "free pages are not treated as disk savings; allocated bytes include database and sidecars",
+            "D10 inline replay exact lookup scans at most 256 owner blocks; this is a candidate bound, not a production rollout"
+        ]
+    }))
+}
+
+pub(crate) fn candidate_qualification_evidence(work_root: &Path) -> Result<Value, String> {
+    let candidate_sha = d08::current_candidate_sha().ok_or_else(|| {
+        "D14 qualification requires a clean committed candidate worktree".to_owned()
+    })?;
+    let mut workloads = Vec::new();
+    let mut blockers = Vec::new();
+    for name in D14_WORKLOAD_ORDER {
+        eprintln!("v2_d14_progress start workload={name}");
+        let started = Instant::now();
+        let work_dir = work_root.join(format!("work-{name}"));
+        create_private_dir(&work_dir)?;
+        let mut evidence = qualify_candidate_workload(&work_dir, name, &candidate_sha)?;
+        let status = evidence["size_gate"]["status"]
+            .as_str()
+            .unwrap_or("FAIL")
+            .to_owned();
+        if status != "PASS" {
+            blockers.push(format!("{name}: size gate {status}"));
+        }
+        if let Some(blocker) = evidence["payload_blocker"].as_str() {
+            blockers.push(format!("{name}: {blocker}"));
+        }
+        evidence["elapsed_ms"] = json!(started.elapsed().as_millis());
+        eprintln!(
+            "v2_d14_progress done workload={name} status={} elapsed_ms={}",
+            status,
+            started.elapsed().as_millis()
+        );
+        workloads.push(evidence);
+    }
+    let overall_status = if blockers.is_empty() { "PASS" } else { "FAIL" };
+    let evidence = json!({
+        "schema": D14_EVIDENCE_SCHEMA,
+        "seed": D14_SEED,
+        "candidate_sha": candidate_sha,
+        "binding": {
+            "candidate_sha": candidate_sha,
+            "seed": D14_SEED,
+            "format_under_test": "D10/D11-composed block-index research candidate (archive arm); frozen V5 comparison arm preserved",
+            "workload_order": D14_WORKLOAD_ORDER,
+            "candidate_archive_arm": D14_CANDIDATE_READ_API,
+            "candidate_compaction_api": D14_CANDIDATE_COMPACTION_API,
+            "comparison_arm_preserved": true,
+            "comparison_arm": "V5-composed CompactStore evidence retained via v2_d14_v5_comparison_runner",
+            "size_gate_basis": "physically_reclaimed_after_layout",
+            "withheld_safety_proofs": [
+                "strict pager runtime hard bound: BLOCKED (measured ceilings are not a hard bound)",
+                "decode memory bounded runtime proof: BLOCKED",
+                "D08 named safety proof suite separately blocked by D13 handoff"
+            ]
+        },
+        "ratio_policy": {
+            "numerator": D14_ARCHIVE_FRACTION_NUMERATOR,
+            "denominator": D14_ARCHIVE_FRACTION_DENOMINATOR,
+            "average_used": false,
+            "pruning_used": false,
+            "free_pages_are_savings": false
+        },
+        "approved_read_limits": {
+            "approval_ref": "owner-approval-2026-12-22",
+            "sparse": {
+                "max_locator_work_units": SPARSE_LOCATOR_LIMIT,
+                "max_sqlite_vm_steps": VM_STEP_LIMIT,
+                "max_pager_page_acquisitions": SPARSE_PAGER_LIMIT,
+                "max_decoded_records": 512,
+                "max_decoded_bytes": 4 * 1024 * 1024,
+                "max_block_reads": 32,
+                "max_candidate_keys": 4096
+            },
+            "continuous": {
+                "max_locator_work_units": CONTINUOUS_LOCATOR_LIMIT,
+                "max_sqlite_vm_steps": VM_STEP_LIMIT,
+                "max_pager_page_acquisitions": CONTINUOUS_PAGER_LIMIT,
+                "max_decoded_records": 512,
+                "max_decoded_bytes": 4 * 1024 * 1024,
+                "max_block_reads": 16,
+                "max_candidate_keys": 4096
+            },
+            "max_authorized_owners": D14_MAX_AUTHORIZED_OWNERS
+        },
+        "workloads": workloads,
+        "overall_size_gate_status": overall_status,
+        "blockers": blockers,
+        "bounds_support": {
+            "measured_pager_ceiling_is_hard_bound": false,
+            "strict_pager_runtime_bound_status": "BLOCKED",
+            "decode_memory_bound_status": "BLOCKED",
+            "safety_proof_status": "BLOCKED",
+            "supported_bounds_complete": false
+        },
+        "format_decision": {
+            "decision": "DO_NOT_PROMOTE",
+            "safety_proof_status": "BLOCKED",
+            "strict_pager_runtime_bound": "BLOCKED",
+            "decode_memory_bound": "BLOCKED",
+            "size_gate_status": overall_status,
+            "reason": "missing safety proofs and unsupported strict bounds; research candidate only"
+        }
+    });
+    validate_d14_evidence_structure(&evidence)?;
+    Ok(evidence)
+}
+
+pub(crate) fn write_d14_runner_output(output_root: &Path) -> Result<(), String> {
+    let candidate_sha = d08::current_candidate_sha()
+        .ok_or_else(|| "runner output requires a clean committed candidate worktree".to_owned())?;
+    let work_root = output_root.join("work");
+    create_private_dir(&work_root)?;
+    let evidence = candidate_qualification_evidence(&work_root)?;
+    let evidence_path = output_root.join("d14-evidence.json");
+    d08::write_json(&evidence_path, &evidence);
+    let attestation = json!({
+        "schema": D14_ATTESTATION_SCHEMA,
+        "candidate_sha": candidate_sha,
+        "seed": D14_SEED,
+        "status": evidence["overall_size_gate_status"],
+        "format_decision": evidence["format_decision"],
+        "qualification_scope": {
+            "archive_format": "D10/D11-composed block-index research candidate",
+            "comparison_arm": "V5-composed CompactStore preserved separately",
+            "candidate_sha": candidate_sha,
+            "seven_unpruned_workloads_attempted": true,
+            "payload_heavy_failure_preserved": true,
+            "size_gate_basis": "physically_reclaimed_after_layout",
+            "strict_pager_runtime_bound": "BLOCKED",
+            "decode_memory_bound": "BLOCKED",
+            "safety_proofs": "BLOCKED"
+        },
+        "evidence_path": "d14-evidence.json",
+        "checksums_path": "checksums.json"
+    });
+    d08::write_json(&output_root.join("d14-attestation.json"), &attestation);
+    let mut checksums = d08::checksum_manifest(output_root);
+    checksums["schema"] = json!("agenturm-storage-v2-d14-checksums/1");
+    d08::write_json(&output_root.join("checksums.json"), &checksums);
+    Ok(())
+}
+
 const D14_LAYOUT_ROLES: [&str; 9] = [
     "main",
     "wal",
@@ -2527,6 +2972,861 @@ const D14_LAYOUT_ROLES: [&str; 9] = [
     "blocks",
     "other",
 ];
+
+struct CandidateGrant {
+    handle: GrantHandle,
+    sessions: Vec<Option<String>>,
+}
+
+impl CandidateGrant {
+    fn session_handle(&self, session: Option<String>) -> GrantHandle {
+        let mut handle = self.handle.clone();
+        handle.session_id = session;
+        handle
+    }
+    fn owner(
+        &self,
+        archive: &CandidateStore,
+        session: Option<String>,
+    ) -> Result<EvidenceOwner, String> {
+        archive
+            .authenticate_session(&self.handle, session)
+            .map(|auth| auth.owner)
+            .map_err(|e| e.to_string())
+    }
+    fn revoke(&self, archive: &mut CandidateStore) -> Result<bool, String> {
+        archive.revoke_grant_handle(&self.handle)?;
+        match archive.authenticate_session(&self.handle, None) {
+            Err(CandidateError::GrantChanged) => Ok(true),
+            Err(error) => Err(error.to_string()),
+            Ok(_) => Ok(false),
+        }
+    }
+}
+
+fn candidate_grant_nonce(label: &str) -> [u8; 16] {
+    Sha256::digest(label.as_bytes())[..16]
+        .try_into()
+        .expect("sha256 prefix")
+}
+
+fn issue_candidate_grants(
+    profile: &WorkloadProfile,
+    name: &str,
+    archive: &mut CandidateStore,
+) -> Result<Vec<CandidateGrant>, String> {
+    let mut grants = Vec::new();
+    match profile {
+        WorkloadProfile::ToolHeavy => {
+            for source in SOURCE_IDS {
+                let label = format!("d08:a06:tool-heavy:{source}");
+                let scope = ContentGrantScope::new(
+                    ExtensionId::parse(source).map_err(|e| format!("{source}: {e}"))?,
+                    ContentKind::PiMcpDetail,
+                    fingerprint(&label),
+                );
+                let handle =
+                    archive.persist_content_grant(&scope, 1, candidate_grant_nonce(&label))?;
+                grants.push(CandidateGrant {
+                    handle,
+                    sessions: (0..TOOL_SESSIONS_PER_SOURCE)
+                        .map(|index| Some(format!("session-{index:04}")))
+                        .collect(),
+                });
+            }
+        }
+        WorkloadProfile::Usage(profile) => {
+            for source in SOURCE_IDS {
+                let label = format!("d14:usage:{name}:{source}");
+                let scope = MetadataGrantScope::new(
+                    ExtensionId::parse(source).map_err(|e| format!("{source}: {e}"))?,
+                    MetadataGrantKind::Usage,
+                    fingerprint(&label),
+                );
+                let handle =
+                    archive.persist_metadata_grant(&scope, 1, candidate_grant_nonce(&label))?;
+                grants.push(CandidateGrant {
+                    handle,
+                    sessions: (0..profile.per_source_sessions())
+                        .map(|index| Some(profile.session_id(index)))
+                        .collect(),
+                });
+            }
+        }
+        WorkloadProfile::Telemetry(_) => {
+            for source in TELEMETRY_SOURCES {
+                for (kind, sessions) in [
+                    (MetadataGrantKind::MetricPoint, vec![None]),
+                    (
+                        MetadataGrantKind::TraceSpan,
+                        (0..TELEMETRY_SESSIONS_PER_SOURCE)
+                            .map(|index| Some(format!("session-{index:04}")))
+                            .collect(),
+                    ),
+                    (
+                        MetadataGrantKind::TraceSpanSummary,
+                        (0..TELEMETRY_SESSIONS_PER_SOURCE)
+                            .map(|index| Some(format!("session-{index:04}")))
+                            .collect(),
+                    ),
+                ] {
+                    let label = format!("d14:{name}:{kind:?}:{source}");
+                    let scope = MetadataGrantScope::new(
+                        ExtensionId::parse(source).map_err(|e| format!("{source}: {e}"))?,
+                        kind,
+                        fingerprint(&label),
+                    );
+                    let handle =
+                        archive.persist_metadata_grant(&scope, 1, candidate_grant_nonce(&label))?;
+                    grants.push(CandidateGrant { handle, sessions });
+                }
+            }
+        }
+    }
+    Ok(grants)
+}
+
+fn issue_candidate_replay_grant(archive: &mut CandidateStore) -> Result<CandidateGrant, String> {
+    let scope = MetadataGrantScope::new(
+        ExtensionId::parse(REPLAY_PROBE_SOURCE).map_err(|e| format!("probe source: {e}"))?,
+        MetadataGrantKind::Usage,
+        fingerprint("d14:replay-probe"),
+    );
+    let handle =
+        archive.persist_metadata_grant(&scope, 1, candidate_grant_nonce("d14:replay-probe"))?;
+    Ok(CandidateGrant {
+        handle,
+        sessions: vec![Some(REPLAY_PROBE_SESSION.to_owned())],
+    })
+}
+
+fn checkpoint_truncate(connection: &Connection, context: &str) -> Result<(), String> {
+    connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .map_err(|e| format!("WAL checkpoint {context}: {e}"))
+}
+
+fn admit_candidate_tool_heavy(
+    baseline: &mut Store,
+    archive: &mut CandidateStore,
+) -> Result<(Vec<d08::LogicalRecord>, ObservationBatch), String> {
+    let mut expected = Vec::with_capacity(TOOL_RECORDS_PER_SOURCE * SOURCE_IDS.len());
+    let mut last_batch = None;
+    let salt = {
+        let digest = Sha256::digest(D14_SEED.to_string().as_bytes());
+        u64::from_be_bytes(digest[..8].try_into().expect("sha256 prefix"))
+    };
+    let mut batch_count = 0usize;
+    for source_id in SOURCE_IDS {
+        let mut cursor: Option<String> = None;
+        let mut start = 0usize;
+        while start < TOOL_RECORDS_PER_SOURCE {
+            let end = (start + TOOL_BATCH).min(TOOL_RECORDS_PER_SOURCE);
+            let observations = (start..end)
+                .map(|number| tool_observation(number, salt))
+                .collect::<Vec<_>>();
+            expected.extend(
+                observations
+                    .iter()
+                    .map(|row| d08::logical_record_from_stored(source_id, row)),
+            );
+            let batch = ObservationBatch::new_deterministic(
+                source_id,
+                cursor.clone(),
+                end.to_string(),
+                observations,
+            )
+            .map_err(|e| format!("tool batch construction: {e:?}"))?;
+            ensure_committed_v1(
+                baseline
+                    .commit_batch(&batch)
+                    .map_err(|e| format!("tool baseline admission: {e:?}"))?,
+                "tool-heavy",
+            )?;
+            let outcome = archive.admit_batch(&batch)?;
+            if !matches!(outcome, AdmissionOutcome::Committed { .. }) {
+                return Err("fresh tool candidate batch unexpectedly replayed".to_owned());
+            }
+            batch_count += 1;
+            if batch_count % 16 == 0 {
+                checkpoint_truncate(archive.diagnostic_connection(), "tool admission")?;
+            }
+            cursor = Some(end.to_string());
+            start = end;
+            last_batch = Some(batch);
+        }
+    }
+    checkpoint_truncate(archive.diagnostic_connection(), "tool admission final")?;
+    Ok((
+        expected,
+        last_batch.ok_or_else(|| "tool fixture had no batch".to_owned())?,
+    ))
+}
+
+fn verify_candidate_telemetry_rows(
+    connection: &Connection,
+    oracle: &crate::archive_lab_telemetry_fixtures::TelemetryFixtureOracle,
+) -> Result<(), String> {
+    let observations: i64 = connection
+        .query_row("SELECT COUNT(*) FROM d14_hot_rows", [], |row| row.get(0))
+        .map_err(|e| format!("candidate telemetry observation count: {e}"))?;
+    if observations.max(0) as u64 != oracle.facts.observations {
+        return Err(format!(
+            "candidate telemetry observation count {observations} != oracle {}",
+            oracle.facts.observations
+        ));
+    }
+    let distinct: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT source_key, event_id FROM d14_hot_rows)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("candidate telemetry distinct count: {e}"))?;
+    if distinct.max(0) as u64 != oracle.facts.distinct_scoped_events {
+        return Err(format!(
+            "candidate telemetry distinct events {distinct} != oracle {}",
+            oracle.facts.distinct_scoped_events
+        ));
+    }
+    let corrections: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM d14_hot_rows WHERE revision > 0",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("candidate telemetry corrections: {e}"))?;
+    if corrections.max(0) as u64 != oracle.facts.corrections {
+        return Err(format!(
+            "candidate telemetry corrections {corrections} != oracle {}",
+            oracle.facts.corrections
+        ));
+    }
+    let mut by_kind = BTreeMap::new();
+    {
+        let mut statement = connection
+            .prepare("SELECT kind_name, COUNT(*) FROM d14_hot_rows GROUP BY kind_name")
+            .map_err(|e| format!("candidate telemetry kind query: {e}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|e| format!("candidate telemetry kind rows: {e}"))?;
+        for row in rows {
+            let (kind, count) = row.map_err(|e| format!("candidate telemetry kind row: {e}"))?;
+            by_kind.insert(kind, count.max(0) as u64);
+        }
+    }
+    if by_kind != oracle.facts.by_kind {
+        return Err("candidate telemetry kind counts differ from oracle".to_owned());
+    }
+    let payload_rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM d14_payloads", [], |row| row.get(0))
+        .map_err(|e| format!("candidate telemetry payload rows: {e}"))?;
+    if payload_rows.max(0) as u64 != oracle.facts.payload_rows {
+        return Err(format!(
+            "candidate telemetry payload rows {payload_rows} != oracle {}",
+            oracle.facts.payload_rows
+        ));
+    }
+    let payloads = {
+        let mut statement = connection
+            .prepare("SELECT payload_digest, payload_json FROM d14_payloads ORDER BY source_id, event_id, revision")
+            .map_err(|e| format!("candidate telemetry payload query: {e}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("candidate telemetry payload rows: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("candidate telemetry payload collect: {e}"))?
+    };
+    let mut text_bytes = 0u64;
+    for (digest, payload_json) in payloads {
+        let expected: [u8; 32] = Sha256::digest(payload_json.as_bytes()).into();
+        if digest.as_slice() != expected.as_slice() {
+            return Err("candidate telemetry payload digest mismatch".to_owned());
+        }
+        let payload: crate::TelemetryPayload =
+            serde_json::from_str(&payload_json).map_err(|e| format!("decode payload row: {e}"))?;
+        text_bytes = text_bytes
+            .saturating_add(payload.input.as_deref().map(str::len).unwrap_or(0) as u64)
+            .saturating_add(payload.output.as_deref().map(str::len).unwrap_or(0) as u64);
+    }
+    if text_bytes != oracle.facts.payload_bytes {
+        return Err(format!(
+            "candidate telemetry payload text bytes {text_bytes} != oracle {}",
+            oracle.facts.payload_bytes
+        ));
+    }
+    Ok(())
+}
+
+fn candidate_payload_table(connection: &Connection) -> Result<Value, String> {
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM d14_payloads", [], |row| row.get(0))
+        .map_err(|e| format!("count candidate payload rows: {e}"))?;
+    let raw_bytes: i64 = connection
+        .query_row(
+            "SELECT COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) FROM d14_payloads",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("measure candidate payload bytes: {e}"))?;
+    Ok(json!({
+        "table": "d14_payloads",
+        "rows": rows,
+        "raw_bytes": raw_bytes,
+        "archived_rows": 0,
+        "unsupported_hot_rows": rows.max(0),
+        "unsupported_hot_raw_bytes": raw_bytes.max(0)
+    }))
+}
+
+fn reconstruct_candidate_last_batch(
+    connection: &Connection,
+) -> Result<Option<ObservationBatch>, String> {
+    let latest: Option<(i64, i64, String, Option<String>, String, String)> = connection
+        .query_row(
+            "SELECT b.sequence, b.source_key, b.request_id, b.expected_cursor, b.next_cursor, s.source_id
+             FROM d14_admitted_batches AS b
+             JOIN d10_sources AS s ON s.source_key = b.source_key
+             ORDER BY b.sequence DESC LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| format!("read candidate last batch: {e}"))?;
+    let Some((sequence, source_key, request_id, expected_cursor, next_cursor, source_id)) = latest
+    else {
+        return Ok(None);
+    };
+    let mut statement = connection
+        .prepare(
+            "SELECT event_id, revision, scope, session_id, worker_id, turn_id, operation_id,
+                    observed_at_unix_ns, kind_json
+             FROM d14_hot_rows
+             WHERE source_key = ?1 AND history_sequence = ?2
+             ORDER BY event_id, revision",
+        )
+        .map_err(|e| format!("prepare candidate last batch rows: {e}"))?;
+    let mapped = statement
+        .query_map(rusqlite::params![source_key, sequence], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, String>(8)?,
+            ))
+        })
+        .map_err(|e| format!("query candidate last batch rows: {e}"))?;
+    let mut observations = Vec::new();
+    for row in mapped {
+        let (
+            event_id,
+            revision,
+            scope,
+            session_id,
+            worker_id,
+            turn_id,
+            operation_id,
+            observed_at,
+            kind_json,
+        ) = row.map_err(|e| format!("candidate last batch row: {e}"))?;
+        let kind: ObservationKind = serde_json::from_str(&kind_json)
+            .map_err(|e| format!("decode candidate kind json: {e}"))?;
+        let scope = match scope.as_str() {
+            "source" => StoredScope::Source,
+            "session" => StoredScope::Session,
+            other => return Err(format!("unknown candidate stored scope {other}")),
+        };
+        observations.push(StoredObservation {
+            event_id,
+            revision: u32::try_from(revision).map_err(|_| "revision out of range".to_owned())?,
+            identity: ObservationIdentity {
+                scope,
+                session_id,
+                worker_id,
+                turn_id,
+                operation_id,
+            },
+            observed_at_unix_ns: u64::try_from(observed_at)
+                .map_err(|_| "observed_at out of range".to_owned())?,
+            kind,
+        });
+    }
+    Ok(Some(ObservationBatch {
+        request_id,
+        source_id,
+        expected_cursor,
+        next_cursor,
+        observations,
+    }))
+}
+
+fn admit_candidate_fixture(
+    profile: &WorkloadProfile,
+    name: &str,
+    baseline: &mut Store,
+    archive: &mut CandidateStore,
+) -> Result<AdmittedFixture, String> {
+    match profile {
+        WorkloadProfile::ToolHeavy => {
+            let (records, last_batch) = admit_candidate_tool_heavy(baseline, archive)?;
+            let digest = a01_projection_digest(&records);
+            if digest != TOOL_HEAVY_A01_SHA256 {
+                return Err(format!(
+                    "tool-heavy A01 digest mismatch: {digest} != {TOOL_HEAVY_A01_SHA256}"
+                ));
+            }
+            Ok(AdmittedFixture {
+                fixture_digest: digest.clone(),
+                last_batch: Some(last_batch),
+                evidence: json!({
+                    "fixture": "tool-heavy",
+                    "a01_projection_sha256": digest,
+                    "observations": records.len(),
+                    "batches": 2 * (TOOL_RECORDS_PER_SOURCE / TOOL_BATCH)
+                }),
+                payload_blocker: None,
+                payload_table: json!({"table": "d14_payloads", "rows": 0, "raw_bytes": 0}),
+            })
+        }
+        WorkloadProfile::Usage(profile) => {
+            let limits = UsageFixtureLimits {
+                batch_rows: 2048,
+                page_rows: 128,
+            };
+            let oracle = profile.stream_oracle();
+            let mut baseline_batches = 0usize;
+            let mut archive_batches = 0usize;
+            let mut last_batch = None;
+            for fixture in profile.batches(limits) {
+                let batch = fixture.batch;
+                ensure_committed_v1(
+                    baseline
+                        .commit_batch(&batch)
+                        .map_err(|e| format!("{name} baseline admission: {e:?}"))?,
+                    name,
+                )?;
+                let outcome = archive
+                    .admit_batch(&batch)
+                    .map_err(|e| format!("{name} candidate admission: {e}"))?;
+                if !matches!(outcome, AdmissionOutcome::Committed { .. }) {
+                    return Err(format!(
+                        "{name} fresh candidate batch unexpectedly replayed"
+                    ));
+                }
+                baseline_batches += 1;
+                archive_batches += 1;
+                if archive_batches % 32 == 0 {
+                    checkpoint_truncate(archive.diagnostic_connection(), name)?;
+                }
+                last_batch = Some(batch);
+            }
+            checkpoint_truncate(archive.diagnostic_connection(), name)?;
+            let baseline_receipt =
+                store_projection_receipt(&baseline.connection, UsageFixtureStoreKind::LegacyV1)
+                    .map_err(|e| format!("{name} baseline projection receipt: {e:?}"))?;
+            let archive_receipt = store_projection_receipt(
+                archive.diagnostic_connection(),
+                UsageFixtureStoreKind::CandidateD14,
+            )
+            .map_err(|e| format!("{name} candidate projection receipt: {e:?}"))?;
+            if !baseline_receipt.matches(&oracle) || !archive_receipt.matches(&oracle) {
+                return Err(format!("{name} usage fixture projection oracle mismatch"));
+            }
+            if baseline_receipt.logical_sha256 != profile.expected_digest
+                || archive_receipt.logical_sha256 != profile.expected_digest
+            {
+                return Err(format!("{name} usage fixture digest mismatch"));
+            }
+            Ok(AdmittedFixture {
+                fixture_digest: profile.expected_digest.to_owned(),
+                last_batch,
+                evidence: json!({
+                    "fixture": profile.name,
+                    "mode": profile.mode,
+                    "observations": profile.observations,
+                    "distinct_events": profile.expected_distinct_events,
+                    "corrections": profile.expected_corrections,
+                    "baseline_batches": baseline_batches,
+                    "archive_batches": archive_batches,
+                    "baseline_digest": baseline_receipt.logical_sha256,
+                    "archive_digest": archive_receipt.logical_sha256,
+                    "oracle_matched": true
+                }),
+                payload_blocker: None,
+                payload_table: json!({"table": "d14_payloads", "rows": 0, "raw_bytes": 0}),
+            })
+        }
+        WorkloadProfile::Telemetry(profile) => {
+            let legacy_oracle = populate_legacy_profile(profile, baseline)
+                .map_err(|e| format!("{name} baseline telemetry: {e}"))?;
+            let archive_oracle = populate_writer_profile(profile, archive)
+                .map_err(|e| format!("{name} candidate telemetry: {e}"))?;
+            checkpoint_truncate(archive.diagnostic_connection(), name)?;
+            let canonical = canonical_fixture_oracle(profile)
+                .map_err(|e| format!("{name} canonical telemetry oracle: {e}"))?;
+            if archive_oracle.facts != canonical.facts
+                || legacy_oracle.facts != archive_oracle.facts
+            {
+                return Err(format!("{name} telemetry canonical oracle mismatch"));
+            }
+            verify_candidate_telemetry_rows(archive.diagnostic_connection(), &archive_oracle)?;
+            let payload_table = candidate_payload_table(archive.diagnostic_connection())?;
+            let last_batch = reconstruct_candidate_last_batch(archive.diagnostic_connection())?;
+            Ok(AdmittedFixture {
+                fixture_digest: archive_oracle.facts.fixture_digest.clone(),
+                last_batch,
+                evidence: json!({
+                    "fixture": profile.name,
+                    "mode": format!("{:?}", profile.mode),
+                    "observations": archive_oracle.facts.observations,
+                    "distinct_scoped_events": archive_oracle.facts.distinct_scoped_events,
+                    "corrections": archive_oracle.facts.corrections,
+                    "payload_rows": archive_oracle.facts.payload_rows,
+                    "payload_bytes": archive_oracle.facts.payload_bytes,
+                    "candidate_oracle_matches": legacy_oracle.facts == archive_oracle.facts,
+                    "canonical_oracle_matches": canonical.facts == archive_oracle.facts,
+                    "matched_profile": {
+                        "status": "matched",
+                        "candidate_sql_projection_verified": true
+                    }
+                }),
+                payload_blocker: None,
+                payload_table,
+            })
+        }
+    }
+}
+
+fn candidate_owner_for(
+    archive: &CandidateStore,
+    grants: &[CandidateGrant],
+    source: &str,
+    kind: D10GrantKind,
+    session: Option<String>,
+) -> Result<EvidenceOwner, String> {
+    for grant in grants {
+        if grant.handle.source_id == source && grant.handle.kind == kind {
+            return grant.owner(archive, session);
+        }
+    }
+    Err(format!("missing candidate grant for {source}"))
+}
+
+fn candidate_range_work_json(work: &RangeWork) -> Value {
+    let locator_visits = work
+        .directory_probes
+        .saturating_add(work.directory_entries)
+        .saturating_add(work.overlap_probes)
+        .saturating_add(work.overlap_entries)
+        .saturating_add(work.hot_probes)
+        .saturating_add(work.hot_rows)
+        .saturating_add(work.block_metadata_probes)
+        .saturating_add(work.block_head_entries)
+        .saturating_add(work.latest_revision_probes)
+        .saturating_add(work.latest_revision_rows)
+        .saturating_add(work.revalidation_probes);
+    json!({
+        "candidate_keys": work.candidate_keys,
+        "directory_probes": work.directory_probes,
+        "directory_entries": work.directory_entries,
+        "overlap_probes": work.overlap_probes,
+        "overlap_entries": work.overlap_entries,
+        "hot_probes": work.hot_probes,
+        "hot_rows": work.hot_rows,
+        "block_metadata_probes": work.block_metadata_probes,
+        "block_head_entries": work.block_head_entries,
+        "latest_revision_probes": work.latest_revision_probes,
+        "latest_revision_rows": work.latest_revision_rows,
+        "revalidation_probes": work.revalidation_probes,
+        "locator_visits": locator_visits,
+        "locator_work_units": work.locator_work_units,
+        "sqlite_vm_steps": work.sqlite_vm_steps,
+        "completed_sql_statements": work.completed_sql_statements,
+        "progress_callbacks": work.progress_callbacks,
+        "pager_page_acquisitions": work.pager_page_acquisitions,
+        "pager_cache_misses": work.pager_cache_misses,
+        "pager_page_acquisition_overshoot": work.pager_page_acquisition_overshoot,
+        "decoded_records": work.decoded_records,
+        "decoded_bytes": work.decoded_bytes,
+        "block_reads": work.block_reads,
+        "max_decoded_block_frame_bytes": work.max_decoded_block_frame_bytes,
+        "max_decoded_block_uncompressed_bytes": work.max_decoded_block_uncompressed_bytes
+    })
+}
+
+fn read_candidate_one_page(
+    archive: &CandidateStore,
+    source_id: &str,
+    session_id: Option<&str>,
+    owners: &[EvidenceOwner],
+    latest_revision_only: bool,
+    workload: &str,
+    limit: usize,
+) -> Result<Value, String> {
+    let snapshot = archive.snapshot().map_err(|e| e.to_string())?;
+    let budgets = match workload {
+        "sparse" => RangeReadBudgets::sparse(),
+        "continuous" => RangeReadBudgets::continuous(),
+        "parity" | "probe" => {
+            let mut budgets = RangeReadBudgets::sparse();
+            budgets.max_locator_work_units = 100_000;
+            budgets.max_vm_steps = 1_000_000;
+            budgets.max_pager_page_acquisitions = 1_000_000;
+            budgets
+        }
+        other => return Err(format!("unknown D14 candidate read workload {other}")),
+    };
+    let query = RangeHistoryQuery {
+        limit,
+        snapshot_id: Some(snapshot.snapshot_id),
+        source_id: Some(source_id),
+        session_id,
+        turn_id: None,
+        worker_filter: None,
+        before: None,
+        authorized_owners: owners,
+        latest_revision_only,
+        budgets: budgets.clone(),
+    };
+    let result = archive
+        .query_candidate_in(&query, snapshot, |_| true)
+        .map_err(|e| format!("D14 candidate read {workload}: {e:?}"))?;
+    let (coverage, coverage_snapshot, coverage_before) = match result.coverage {
+        RangeCoverage::Complete => ("complete", None, None),
+        RangeCoverage::Incomplete {
+            snapshot_id,
+            before,
+        } => (
+            "incomplete",
+            Some(snapshot_id.watermark()),
+            before.map(|position| json!(position.observed_at_unix_ns)),
+        ),
+    };
+    Ok(json!({
+        "workload": workload,
+        "api": D14_CANDIDATE_READ_API,
+        "source_id": source_id,
+        "session_id": session_id,
+        "limit": limit,
+        "latest_revision_only": latest_revision_only,
+        "result_count": result.page.observations.len(),
+        "has_more": result.page.has_more,
+        "coverage": coverage,
+        "coverage_snapshot_id": coverage_snapshot,
+        "coverage_before_observed_at_unix_ns": coverage_before,
+        "first_event_id": result.page.observations.first().map(|row| row.event_id.clone()),
+        "last_event_id": result.page.observations.last().map(|row| row.event_id.clone()),
+        "work": candidate_range_work_json(&result.work),
+        "budgets": {
+            "max_locator_work_units": budgets.max_locator_work_units,
+            "max_sqlite_vm_steps": budgets.max_vm_steps,
+            "max_pager_page_acquisitions": budgets.max_pager_page_acquisitions,
+            "max_decoded_records": budgets.max_decoded_records,
+            "max_decoded_bytes": budgets.max_decoded_bytes,
+            "max_block_reads": budgets.max_block_reads,
+            "max_candidate_keys": budgets.max_candidate_keys,
+            "max_directory_page": budgets.max_directory_page,
+            "max_directory_entries": budgets.max_directory_entries,
+            "max_overlap_blocks": budgets.max_overlap_blocks,
+            "max_latest_revision_rows": budgets.max_latest_revision_rows
+        }
+    }))
+}
+
+fn collect_candidate_read_evidence(
+    profile: &WorkloadProfile,
+    name: &str,
+    archive: &CandidateStore,
+    grants: &[CandidateGrant],
+    candidate_sha: &str,
+) -> Result<Value, String> {
+    let mut reads = Vec::new();
+    match profile {
+        WorkloadProfile::ToolHeavy => {
+            let session = "session-0000".to_owned();
+            let owner = candidate_owner_for(
+                archive,
+                grants,
+                SOURCE_IDS[0],
+                D10GrantKind::Content(ContentKind::PiMcpDetail),
+                Some(session.clone()),
+            )?;
+            for budget in ["sparse", "continuous"] {
+                reads.push(read_candidate_one_page(
+                    archive,
+                    SOURCE_IDS[0],
+                    Some(&session),
+                    std::slice::from_ref(&owner),
+                    true,
+                    budget,
+                    128,
+                )?);
+            }
+        }
+        WorkloadProfile::Usage(profile) => {
+            let session = profile.session_id(0);
+            let owner = candidate_owner_for(
+                archive,
+                grants,
+                SOURCE_IDS[0],
+                D10GrantKind::Metadata(MetadataGrantKind::Usage),
+                Some(session.clone()),
+            )?;
+            for budget in ["sparse", "continuous"] {
+                reads.push(read_candidate_one_page(
+                    archive,
+                    SOURCE_IDS[0],
+                    Some(&session),
+                    std::slice::from_ref(&owner),
+                    true,
+                    budget,
+                    128,
+                )?);
+            }
+        }
+        WorkloadProfile::Telemetry(_) => {
+            let metric_owner = candidate_owner_for(
+                archive,
+                grants,
+                TELEMETRY_SOURCES[0],
+                D10GrantKind::Metadata(MetadataGrantKind::MetricPoint),
+                None,
+            )?;
+            let span_session = "session-0000".to_owned();
+            let span_owner = candidate_owner_for(
+                archive,
+                grants,
+                TELEMETRY_SOURCES[0],
+                D10GrantKind::Metadata(MetadataGrantKind::TraceSpan),
+                Some(span_session.clone()),
+            )?;
+            let summary_owner = candidate_owner_for(
+                archive,
+                grants,
+                TELEMETRY_SOURCES[0],
+                D10GrantKind::Metadata(MetadataGrantKind::TraceSpanSummary),
+                Some(span_session.clone()),
+            )?;
+            for budget in ["sparse", "continuous"] {
+                reads.push(read_candidate_one_page(
+                    archive,
+                    TELEMETRY_SOURCES[0],
+                    None,
+                    std::slice::from_ref(&metric_owner),
+                    true,
+                    budget,
+                    128,
+                )?);
+                reads.push(read_candidate_one_page(
+                    archive,
+                    TELEMETRY_SOURCES[0],
+                    Some(&span_session),
+                    &[span_owner.clone(), summary_owner.clone()],
+                    true,
+                    budget,
+                    128,
+                )?);
+            }
+        }
+    }
+    Ok(json!({
+        "workload": name,
+        "candidate_sha": candidate_sha,
+        "api": D14_CANDIDATE_READ_API,
+        "pages": reads,
+        "max_authorized_owners": D14_MAX_AUTHORIZED_OWNERS
+    }))
+}
+
+fn collect_candidate_counts(archive: &CandidateStore) -> Result<Value, String> {
+    let connection = archive.diagnostic_connection();
+    let scalar = |sql: &str| -> Result<i64, String> {
+        connection
+            .query_row(sql, [], |row| row.get(0))
+            .map_err(|e| format!("candidate count query {sql}: {e}"))
+    };
+    let blocks = scalar("SELECT COUNT(*) FROM d10_compact_blocks")?;
+    let archived_records = scalar("SELECT COALESCE(SUM(record_count),0) FROM d10_compact_blocks")?;
+    let block_bytes =
+        scalar("SELECT COALESCE(SUM(length(CAST(frame AS BLOB))),0) FROM d10_compact_blocks")?;
+    let directory_rows = scalar("SELECT COUNT(*) FROM d14_directory")?;
+    let hot_rows = scalar("SELECT COUNT(*) FROM d14_hot_rows")?;
+    let payload_rows = scalar("SELECT COUNT(*) FROM d14_payloads")?;
+    let payload_bytes =
+        scalar("SELECT COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) FROM d14_payloads")?;
+    let grants = scalar("SELECT COUNT(*) FROM d10_grants WHERE enabled = 1")?;
+    let journal = scalar("SELECT COUNT(*) FROM d14_compaction_journal")?;
+    Ok(json!({
+        "archived_locators": archived_records,
+        "hot_locators": hot_rows,
+        "archived_blocks": blocks,
+        "directory_rows": directory_rows,
+        "archived_block_bytes": block_bytes,
+        "payload_rows": payload_rows,
+        "payload_raw_bytes": payload_bytes,
+        "enabled_grants": grants,
+        "pending_journals": journal
+    }))
+}
+
+fn candidate_replay_inventory(archive: &CandidateStore) -> Value {
+    let connection = archive.diagnostic_connection();
+    let scalar = |sql: &str| -> i64 {
+        connection
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap_or(-1)
+    };
+    json!({
+        "d10_compact_blocks": scalar("SELECT COUNT(*) FROM d10_compact_blocks"),
+        "d14_directory": scalar("SELECT COUNT(*) FROM d14_directory"),
+        "d14_hot_rows": scalar("SELECT COUNT(*) FROM d14_hot_rows"),
+        "d14_admitted_batches": scalar("SELECT COUNT(*) FROM d14_admitted_batches"),
+        "d10_batches": scalar("SELECT COUNT(*) FROM d10_batches"),
+        "d14_compaction_journal": scalar("SELECT COUNT(*) FROM d14_compaction_journal")
+    })
+}
+
+fn corrupt_candidate_block_is_rejected(archive: &Path, corrupt_path: &Path) -> bool {
+    d08::copy_sqlite_family(archive, corrupt_path);
+    let Ok(connection) = Connection::open(corrupt_path) else {
+        return false;
+    };
+    let changed = connection
+        .execute(
+            "UPDATE d10_compact_blocks
+             SET frame=zeroblob(length(frame))
+             WHERE block_id=(SELECT MIN(block_id) FROM d10_compact_blocks)",
+            [],
+        )
+        .unwrap_or(0);
+    if changed != 1 {
+        return false;
+    }
+    let _ = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    drop(connection);
+    let Ok(probe) = CandidateStore::open_existing(corrupt_path) else {
+        return true;
+    };
+    probe.check_integrity().is_err()
+}
 
 fn require_object<'a>(value: &'a Value, key: &str, context: &str) -> Result<&'a Value, String> {
     value
@@ -2686,15 +3986,19 @@ fn validate_read_pages(value: &Value, context: &str) -> Result<(), String> {
             return Err(format!("{context}: unexpected read workload {workload}"));
         }
         workloads.insert(workload);
-        let (expected_locator, expected_pager) = if workload == "sparse" {
-            (SPARSE_LOCATOR_LIMIT, SPARSE_PAGER_LIMIT)
+        let (expected_locator, expected_pager, expected_block_reads) = if workload == "sparse" {
+            (SPARSE_LOCATOR_LIMIT, SPARSE_PAGER_LIMIT, 32u64)
         } else {
-            (CONTINUOUS_LOCATOR_LIMIT, CONTINUOUS_PAGER_LIMIT)
+            (CONTINUOUS_LOCATOR_LIMIT, CONTINUOUS_PAGER_LIMIT, 16u64)
         };
         let budgets = require_object(page, "budgets", context)?;
         if require_u64(budgets, "max_locator_work_units", context)? != expected_locator as u64
             || require_u64(budgets, "max_sqlite_vm_steps", context)? != VM_STEP_LIMIT
             || require_u64(budgets, "max_pager_page_acquisitions", context)? != expected_pager
+            || require_u64(budgets, "max_decoded_records", context)? != 512
+            || require_u64(budgets, "max_decoded_bytes", context)? != 4 * 1024 * 1024
+            || require_u64(budgets, "max_block_reads", context)? != expected_block_reads
+            || require_u64(budgets, "max_candidate_keys", context)? != 4096
         {
             return Err(format!(
                 "{context}: read budgets differ from pinned approval limits"
@@ -2895,6 +4199,25 @@ pub(crate) fn validate_d14_evidence_structure(evidence: &Value) -> Result<(), St
     {
         return Err("D14 binding candidate_sha/seed mismatch".to_owned());
     }
+    if binding.get("format_under_test").and_then(Value::as_str)
+        != Some(
+            "D10/D11-composed block-index research candidate (archive arm); frozen V5 comparison arm preserved",
+        )
+        || binding.get("candidate_archive_arm").and_then(Value::as_str)
+            != Some(D14_CANDIDATE_READ_API)
+        || binding
+            .get("candidate_compaction_api")
+            .and_then(Value::as_str)
+            != Some(D14_CANDIDATE_COMPACTION_API)
+        || binding
+            .get("comparison_arm_preserved")
+            .and_then(Value::as_bool)
+            != Some(true)
+        || binding.get("size_gate_basis").and_then(Value::as_str)
+            != Some("physically_reclaimed_after_layout")
+    {
+        return Err("D14 binding does not identify the composed research candidate with preserved V5 comparison arm".to_owned());
+    }
     let ratio_policy = require_object(evidence, "ratio_policy", "D14 evidence")?;
     if require_u64(ratio_policy, "numerator", "D14 ratio policy")? != D14_ARCHIVE_FRACTION_NUMERATOR
         || require_u64(ratio_policy, "denominator", "D14 ratio policy")?
@@ -2927,6 +4250,14 @@ pub(crate) fn validate_d14_evidence_structure(evidence: &Value) -> Result<(), St
             "max_pager_page_acquisitions",
             "continuous limits",
         )? != CONTINUOUS_PAGER_LIMIT
+        || require_u64(sparse, "max_decoded_records", "sparse limits")? != 512
+        || require_u64(sparse, "max_decoded_bytes", "sparse limits")? != 4 * 1024 * 1024
+        || require_u64(sparse, "max_block_reads", "sparse limits")? != 32
+        || require_u64(sparse, "max_candidate_keys", "sparse limits")? != 4096
+        || require_u64(continuous, "max_decoded_records", "continuous limits")? != 512
+        || require_u64(continuous, "max_decoded_bytes", "continuous limits")? != 4 * 1024 * 1024
+        || require_u64(continuous, "max_block_reads", "continuous limits")? != 16
+        || require_u64(continuous, "max_candidate_keys", "continuous limits")? != 4096
     {
         return Err("D14 pinned read limits mismatch".to_owned());
     }
@@ -2972,18 +4303,24 @@ pub(crate) fn validate_d14_evidence_structure(evidence: &Value) -> Result<(), St
         }
         require_object(workload, "admission", &context)?;
         let compaction = require_object(workload, "compaction", &context)?;
-        if compaction.get("api").and_then(Value::as_str)
-            != Some("history_compactor::compact_one_batch")
+        if compaction.get("api").and_then(Value::as_str) != Some(D14_CANDIDATE_COMPACTION_API)
             || require_u64(compaction, "archived_records", &context)? == 0
-            || require_u64(compaction, "max_records_per_batch", &context)?
-                != history_compactor::MAX_COMPACTION_BATCH_RECORDS as u64
+            || require_u64(compaction, "max_records_per_block", &context)?
+                != D14_CANDIDATE_MAX_RECORDS_PER_BLOCK as u64
+            || require_u64(compaction, "max_block_uncompressed_bytes", &context)? != 262_144
         {
-            return Err(format!("{context}: D04 compaction evidence incomplete"));
+            return Err(format!(
+                "{context}: research candidate D10 block compaction evidence incomplete"
+            ));
         }
         let grants = require_object(workload, "grants", &context)?;
         if require_u64(grants, "grant_count", &context)? == 0
             || grants
                 .get("revocation_denied_grant_changed")
+                .and_then(Value::as_bool)
+                != Some(true)
+            || grants
+                .get("revocation_denied_exact_replay")
                 .and_then(Value::as_bool)
                 != Some(true)
         {
@@ -2993,6 +4330,7 @@ pub(crate) fn validate_d14_evidence_structure(evidence: &Value) -> Result<(), St
         }
         let replay = require_object(workload, "replay", &context)?;
         if replay.get("probe_replayed").and_then(Value::as_bool) != Some(true)
+            || replay.get("exact_lookup_archived").and_then(Value::as_bool) != Some(true)
             || replay.get("fixture_last_batch").and_then(Value::as_str) != Some("replayed")
             || require_object(replay, "inventory", &context)?
                 .as_object()
@@ -3013,7 +4351,7 @@ pub(crate) fn validate_d14_evidence_structure(evidence: &Value) -> Result<(), St
         }
         let reads = require_object(workload, "reads", &context)?;
         if reads.get("candidate_sha").and_then(Value::as_str) != Some(candidate_sha)
-            || reads.get("api").and_then(Value::as_str) != Some("tiered_history::query_v5_in")
+            || reads.get("api").and_then(Value::as_str) != Some(D14_CANDIDATE_READ_API)
         {
             return Err(format!("{context}: D05 read evidence binding mismatch"));
         }
@@ -3052,36 +4390,61 @@ pub(crate) fn validate_d14_evidence_structure(evidence: &Value) -> Result<(), St
         }
         let work_summary = require_object(workload, "work_summary_separation", &context)?;
         if work_summary
-            .get("excluded_before_admission")
+            .get("candidate_schema_omits_work_summary_tables")
             .and_then(Value::as_bool)
             != Some(true)
-            || require_u64(work_summary, "schema_objects_removed", &context)? != 2
-            || require_u64(work_summary, "rows_before_drop", &context)? != 0
+            || work_summary
+                .get("v5_comparison_arm_preserved")
+                .and_then(Value::as_bool)
+                != Some(true)
             || work_summary
                 .get("included_in_historical_size_gate")
                 .and_then(Value::as_bool)
                 != Some(false)
             || require_u64(work_summary, "bytes_in_historical_size_gate", &context)? != 0
-            || work_summary
-                .get("schema_restored_before_integrity")
-                .and_then(Value::as_bool)
-                != Some(true)
         {
             return Err(format!(
-                "{context}: work-summary memory separation evidence incomplete"
+                "{context}: work-summary separation evidence incomplete"
             ));
         }
         let size_gate = require_object(workload, "size_gate", &context)?;
         let baseline_allocated = require_u64(size_gate, "baseline_allocated_bytes", &context)?;
         let archive_allocated = require_u64(size_gate, "archive_allocated_bytes", &context)?;
-        if baseline_allocated == 0 || archive_allocated == 0 {
+        let sealed_before_allocated =
+            require_u64(size_gate, "sealed_before_archive_allocated_bytes", &context)?;
+        if baseline_allocated == 0 || archive_allocated == 0 || sealed_before_allocated == 0 {
             return Err(format!("{context}: zero allocated bytes in size gate"));
         }
         if baseline_allocated != d08_u64(&layout["baseline"], "allocated_bytes")?
-            || archive_allocated != d08_u64(&layout["archive"], "allocated_bytes")?
+            || sealed_before_allocated != d08_u64(&layout["archive"], "allocated_bytes")?
         {
             return Err(format!(
-                "{context}: size gate allocated bytes disagree with layouts"
+                "{context}: size gate baseline/sealed bytes disagree with layouts"
+            ));
+        }
+        if layout
+            .get("sealed_archive_allocated_bytes")
+            .and_then(Value::as_u64)
+            != Some(sealed_before_allocated)
+        {
+            return Err(format!(
+                "{context}: sealed archive layout bytes disagree with size gate"
+            ));
+        }
+        if size_gate.get("basis").and_then(Value::as_str) != Some("physically_reclaimed_after") {
+            return Err(format!(
+                "{context}: size gate does not gate on physically reclaimed layout"
+            ));
+        }
+        let reclamation = require_object(workload, "reclamation", &context)?;
+        if require_u64(
+            require_object(reclamation, "after", &context)?,
+            "allocated_bytes",
+            &context,
+        )? != archive_allocated
+        {
+            return Err(format!(
+                "{context}: size gate archive allocated bytes disagree with reclaimed layout"
             ));
         }
         if size_gate.get("rule").and_then(Value::as_str)
@@ -3319,10 +4682,10 @@ fn synthetic_attribution(allocated: u64, sha: &str) -> Value {
 }
 
 fn synthetic_read_page(workload: &str, candidate_sha: &str) -> Value {
-    let (locator, pager) = if workload == "sparse" {
-        (SPARSE_LOCATOR_LIMIT, SPARSE_PAGER_LIMIT)
+    let (locator, pager, block_reads) = if workload == "sparse" {
+        (SPARSE_LOCATOR_LIMIT, SPARSE_PAGER_LIMIT, 32)
     } else {
-        (CONTINUOUS_LOCATOR_LIMIT, CONTINUOUS_PAGER_LIMIT)
+        (CONTINUOUS_LOCATOR_LIMIT, CONTINUOUS_PAGER_LIMIT, 16)
     };
     json!({
         "workload": workload,
@@ -3330,7 +4693,11 @@ fn synthetic_read_page(workload: &str, candidate_sha: &str) -> Value {
         "budgets": {
             "max_locator_work_units": locator,
             "max_sqlite_vm_steps": VM_STEP_LIMIT,
-            "max_pager_page_acquisitions": pager
+            "max_pager_page_acquisitions": pager,
+            "max_decoded_records": 512,
+            "max_decoded_bytes": 4 * 1024 * 1024,
+            "max_block_reads": block_reads,
+            "max_candidate_keys": 4096
         },
         "coverage": "complete",
         "work": {"statement_steps": 12, "block_reads": 1},
@@ -3345,7 +4712,7 @@ fn synthetic_reclamation(candidate_sha: &str, before: u64, after: u64) -> Value 
     let after_layout = synthetic_layout(after, &after_sha);
     json!({
         "candidate_sha": candidate_sha,
-        "api": "physical_compaction::compact_database",
+        "api": "archive_lab_composition::d14_supported_reclamation",
         "supported_lifecycle": true,
         "offline_vacuum_into_substitute": false,
         "staging_policy": "owner-only staging directory with free-space preflight",
@@ -3418,24 +4785,31 @@ fn d14_synthetic_evidence(payload_failure: bool) -> Value {
             (250u64, "PASS", None, None)
         };
         let passes = archive.saturating_mul(100) <= baseline.saturating_mul(30);
+        let sealed_archive = archive.saturating_add(10);
         let baseline_sha = "3".repeat(64);
         let archive_sha = "4".repeat(64);
-        let reclamation =
-            synthetic_reclamation(&candidate_sha, archive, archive.saturating_sub(10));
+        let reclamation = synthetic_reclamation(&candidate_sha, sealed_archive, archive);
         let mut entry = json!({
             "workload": name,
             "seed": D14_SEED,
             "candidate_sha": candidate_sha,
             "status": status,
             "fixture_digest": fixture_digest,
-            "admission": {"baseline": "V1", "candidate": "V5"},
+            "admission": {"baseline": "V1", "candidate": "D10/D11 research candidate"},
             "compaction": {
-                "api": "history_compactor::compact_one_batch",
+                "api": D14_CANDIDATE_COMPACTION_API,
                 "archived_records": 1,
-                "max_records_per_batch": history_compactor::MAX_COMPACTION_BATCH_RECORDS
+                "max_records_per_block": D14_CANDIDATE_MAX_RECORDS_PER_BLOCK,
+                "max_block_uncompressed_bytes": 262_144
             },
-            "grants": {"grant_count": 1, "revocation_denied_grant_changed": true},
+            "grants": {
+                "grant_count": 1,
+                "revocation_denied_grant_changed": true,
+                "revocation_denied_exact_replay": true
+            },
             "replay": {
+                "api": D14_CANDIDATE_REPLAY_API,
+                "exact_lookup_archived": true,
                 "probe_replayed": true,
                 "fixture_last_batch": "replayed",
                 "inventory": {"receipts": 1, "batches": 1}
@@ -3443,7 +4817,7 @@ fn d14_synthetic_evidence(payload_failure: bool) -> Value {
             "integrity": {"check_integrity": true, "corrupt_block_rejected": true},
             "reads": {
                 "candidate_sha": candidate_sha,
-                "api": "tiered_history::query_v5_in",
+                "api": D14_CANDIDATE_READ_API,
                 "max_authorized_owners": D14_MAX_AUTHORIZED_OWNERS,
                 "pages": [
                     synthetic_read_page("sparse", &candidate_sha),
@@ -3452,20 +4826,21 @@ fn d14_synthetic_evidence(payload_failure: bool) -> Value {
             },
             "layout": {
                 "baseline": synthetic_layout(baseline, &baseline_sha),
-                "archive": synthetic_layout(archive, &archive_sha),
+                "archive": synthetic_layout(sealed_archive, &archive_sha),
+                "sealed_archive_allocated_bytes": sealed_archive,
                 "baseline_attribution": synthetic_attribution(baseline, &baseline_sha),
-                "archive_attribution": synthetic_attribution(archive, &archive_sha)
+                "archive_attribution": synthetic_attribution(sealed_archive, &archive_sha)
             },
             "work_summary_separation": {
-                "excluded_before_admission": true,
-                "schema_objects_removed": 2,
-                "rows_before_drop": 0,
+                "candidate_schema_omits_work_summary_tables": true,
+                "v5_comparison_arm_preserved": true,
                 "included_in_historical_size_gate": false,
-                "bytes_in_historical_size_gate": 0,
-                "schema_restored_before_integrity": true
+                "bytes_in_historical_size_gate": 0
             },
             "size_gate": {
+                "basis": "physically_reclaimed_after",
                 "baseline_allocated_bytes": baseline,
+                "sealed_before_archive_allocated_bytes": sealed_archive,
                 "archive_allocated_bytes": archive,
                 "rule": "archive_allocated_bytes * 100 <= baseline_allocated_bytes * 30",
                 "status": if passes { "PASS" } else { "FAIL" }
@@ -3485,7 +4860,15 @@ fn d14_synthetic_evidence(payload_failure: bool) -> Value {
         "schema": D14_EVIDENCE_SCHEMA,
         "seed": D14_SEED,
         "candidate_sha": candidate_sha,
-        "binding": {"candidate_sha": candidate_sha, "seed": D14_SEED},
+        "binding": {
+            "candidate_sha": candidate_sha,
+            "seed": D14_SEED,
+            "format_under_test": "D10/D11-composed block-index research candidate (archive arm); frozen V5 comparison arm preserved",
+            "candidate_archive_arm": D14_CANDIDATE_READ_API,
+            "candidate_compaction_api": D14_CANDIDATE_COMPACTION_API,
+            "comparison_arm_preserved": true,
+            "size_gate_basis": "physically_reclaimed_after_layout"
+        },
         "ratio_policy": {
             "numerator": D14_ARCHIVE_FRACTION_NUMERATOR,
             "denominator": D14_ARCHIVE_FRACTION_DENOMINATOR,
@@ -3499,12 +4882,20 @@ fn d14_synthetic_evidence(payload_failure: bool) -> Value {
             "sparse": {
                 "max_locator_work_units": SPARSE_LOCATOR_LIMIT,
                 "max_sqlite_vm_steps": VM_STEP_LIMIT,
-                "max_pager_page_acquisitions": SPARSE_PAGER_LIMIT
+                "max_pager_page_acquisitions": SPARSE_PAGER_LIMIT,
+                "max_decoded_records": 512,
+                "max_decoded_bytes": 4 * 1024 * 1024,
+                "max_block_reads": 32,
+                "max_candidate_keys": 4096
             },
             "continuous": {
                 "max_locator_work_units": CONTINUOUS_LOCATOR_LIMIT,
                 "max_sqlite_vm_steps": VM_STEP_LIMIT,
-                "max_pager_page_acquisitions": CONTINUOUS_PAGER_LIMIT
+                "max_pager_page_acquisitions": CONTINUOUS_PAGER_LIMIT,
+                "max_decoded_records": 512,
+                "max_decoded_bytes": 4 * 1024 * 1024,
+                "max_block_reads": 16,
+                "max_candidate_keys": 4096
             }
         },
         "workloads": workloads,
@@ -3534,7 +4925,18 @@ fn d14_synthetic_evidence(payload_failure: bool) -> Value {
 }
 
 #[test]
-#[ignore = "full D14 qualification runs all seven unpruned A01 workloads and supported reclamation; set AGENTURM_D14_OUTPUT_DIR to a new directory outside HOME"]
+#[ignore = "preserved V5 comparison arm: runs the frozen V5 comparison runner; set AGENTURM_D14_OUTPUT_DIR to a new directory outside HOME"]
+fn v2_d14_v5_comparison_runner() {
+    let output_root = reserve_d14_output_root().expect("reserve isolated D14 comparison output");
+    write_v5_comparison_runner_output(&output_root).expect("D14 V5 comparison");
+    eprintln!(
+        "v2_d14_v5_comparison_written root={}",
+        output_root.display()
+    );
+}
+
+#[test]
+#[ignore = "full D14 research-candidate qualification runs all seven unpruned A01 workloads and supported reclamation; set AGENTURM_D14_OUTPUT_DIR to a new directory outside HOME"]
 fn v2_d14_full_qualification_runner() {
     let output_root = reserve_d14_output_root().expect("reserve isolated D14 qualification output");
     write_d14_runner_output(&output_root).expect("D14 full qualification");

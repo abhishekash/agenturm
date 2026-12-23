@@ -28,7 +28,7 @@ impl Drop for Scratch {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct WorkTotals {
     block_reads: usize,
     decoded_records: usize,
@@ -448,4 +448,268 @@ fn v2_d14_parity_matches_v1_mixed_tiers_restored_and_denies_wrong_scope() {
     assert!(restored_denied.is_empty());
     assert_eq!(restored_denied_work.block_reads, 0);
     assert_eq!(restored_denied_work.decoded_records, 0);
+}
+
+fn collect_candidate(
+    archive: &CandidateStore,
+    source: &str,
+    session: Option<&str>,
+    owners: &[EvidenceOwner],
+    latest_revision_only: bool,
+    limit: usize,
+) -> Result<(Vec<Observation>, WorkTotals), String> {
+    let snapshot = archive.snapshot().map_err(|error| error.to_string())?;
+    let mut pages = Vec::new();
+    let mut before: Option<ObservationPosition> = None;
+    let mut totals = WorkTotals::default();
+    loop {
+        let query = RangeHistoryQuery {
+            limit,
+            snapshot_id: Some(snapshot.snapshot_id),
+            source_id: Some(source),
+            session_id: session,
+            turn_id: None,
+            worker_filter: None,
+            before: before.as_ref(),
+            authorized_owners: owners,
+            latest_revision_only,
+            budgets: RangeReadBudgets::sparse(),
+        };
+        let result = archive
+            .query_candidate_in(&query, snapshot.clone(), |_| true)
+            .map_err(|error| format!("candidate parity query {source}/{session:?}: {error:?}"))?;
+        if !matches!(result.coverage, RangeCoverage::Complete) {
+            return Err(format!(
+                "candidate parity query {source}/{session:?} returned incomplete coverage"
+            ));
+        }
+        totals.block_reads += result.work.block_reads;
+        totals.decoded_records += result.work.decoded_records;
+        totals.decoded_bytes += result.work.decoded_bytes;
+        let page = result.page;
+        let older = page.older_position();
+        let has_more = page.has_more;
+        pages.push(page.observations);
+        if !has_more {
+            break;
+        }
+        before = Some(older.ok_or_else(|| "candidate page lacks older cursor".to_owned())?);
+    }
+    pages.reverse();
+    Ok((pages.into_iter().flatten().collect(), totals))
+}
+
+#[test]
+fn v2_d14_parity_candidate_matches_v1_mixed_tiers_restored_and_denies_wrong_scope() {
+    let scratch = Scratch::new("candidate-parity");
+    let baseline_dir = scratch.root.join("baseline");
+    let archive_dir = scratch.root.join("archive");
+    let restored_dir = scratch.root.join("restored");
+    create_private_dir(&baseline_dir).expect("baseline dir");
+    create_private_dir(&archive_dir).expect("archive dir");
+    create_private_dir(&restored_dir).expect("restored dir");
+    let baseline_db = baseline_dir.join("history.sqlite");
+    let archive_db = archive_dir.join("history.sqlite");
+    let restored_db = restored_dir.join("history.sqlite");
+    let mut baseline = Store::open_fresh_with_page_size(&baseline_db, 4096)
+        .expect("open fresh V1 baseline for candidate parity");
+    let mut archive =
+        CandidateStore::create_fresh(&archive_db).expect("create fresh candidate for parity");
+
+    let workload = workload_profile("tiny").expect("tiny usage workload profile");
+    let WorkloadProfile::Usage(profile) = &workload else {
+        panic!("tiny must be a usage workload profile");
+    };
+    let admitted = admit_candidate_fixture(&workload, "tiny", &mut baseline, &mut archive)
+        .expect("admit tiny candidate parity fixture");
+    assert_eq!(admitted.fixture_digest, profile.expected_digest);
+    let grants = issue_candidate_grants(&workload, "tiny", &mut archive)
+        .expect("issue tiny candidate grants for parity");
+    let per_source_sessions = profile.per_source_sessions();
+    assert!(per_source_sessions >= 3);
+
+    // Archive every session except the last one of each source so reads traverse
+    // archived blocks, hot rows, and mixed tiers while corrections preserve all
+    // revisions.
+    let mut archived_records = 0usize;
+    for grant in &grants {
+        let archived_sessions = &grant.sessions[..per_source_sessions - 1];
+        let report = archive
+            .compact_grant(&grant.handle, archived_sessions)
+            .expect("compact candidate parity sessions");
+        assert!(report.records_archived > 0);
+        archived_records += report.records_archived;
+    }
+    assert!(archived_records > 0, "candidate parity archives records");
+    archive
+        .check_integrity()
+        .expect("candidate parity archive passes integrity");
+
+    let source_a_grant = grants
+        .iter()
+        .find(|grant| grant.handle.source_id == SOURCE_IDS[0])
+        .expect("source-a candidate grant");
+    let mut owners = Vec::new();
+    for index in 0..per_source_sessions {
+        let session = profile.session_id(index);
+        owners.push(
+            source_a_grant
+                .owner(&archive, Some(session))
+                .expect("derive source-a candidate owner"),
+        );
+    }
+
+    let pagination_limit = 37usize;
+    let v1_all_root = collect_v1(&baseline, SOURCE_IDS[0], None, pagination_limit)
+        .expect("V1 all rows for candidate parity");
+    let v1_latest_root = latest_only(v1_all_root.clone());
+    assert!(
+        v1_all_root.len() > v1_latest_root.len(),
+        "baseline retains superseded revisions for candidate parity"
+    );
+    let (candidate_all_root, _) = collect_candidate(
+        &archive,
+        SOURCE_IDS[0],
+        None,
+        &owners,
+        false,
+        pagination_limit,
+    )
+    .expect("candidate all mixed-tier rows");
+    assert_pages_equal(
+        "candidate source-wide all revisions",
+        &v1_all_root,
+        &candidate_all_root,
+    )
+    .expect("candidate mixed-tier full history matches V1");
+    let (candidate_latest_root, _) = collect_candidate(
+        &archive,
+        SOURCE_IDS[0],
+        None,
+        &owners,
+        true,
+        pagination_limit,
+    )
+    .expect("candidate latest rows");
+    assert_pages_equal(
+        "candidate source-wide latest revision",
+        &v1_latest_root,
+        &candidate_latest_root,
+    )
+    .expect("candidate mixed-tier latest revision matches V1 projection");
+
+    let archived_session = profile.session_id(1);
+    let v1_archived_session = collect_v1(&baseline, SOURCE_IDS[0], Some(&archived_session), 29)
+        .expect("V1 archived session rows for candidate parity");
+    let archived_owner = source_a_grant
+        .owner(&archive, Some(archived_session.clone()))
+        .expect("derive archived candidate session owner");
+    let (candidate_archived_session, _) = collect_candidate(
+        &archive,
+        SOURCE_IDS[0],
+        Some(&archived_session),
+        std::slice::from_ref(&archived_owner),
+        true,
+        29,
+    )
+    .expect("candidate archived session rows");
+    assert_pages_equal(
+        "candidate archived session latest",
+        &latest_only(v1_archived_session),
+        &candidate_archived_session,
+    )
+    .expect("candidate archived session matches V1 latest projection");
+
+    let denied_owner = EvidenceOwner::new(
+        SOURCE_IDS[0],
+        Some(archived_session.clone()),
+        "synthetic-wrong-access-domain",
+    )
+    .expect("construct candidate denied owner");
+    for latest in [false, true] {
+        let denied_error = collect_candidate(
+            &archive,
+            SOURCE_IDS[0],
+            Some(&archived_session),
+            std::slice::from_ref(&denied_owner),
+            latest,
+            29,
+        )
+        .expect_err("denied candidate scope must be rejected before block reads");
+        assert!(
+            denied_error.contains("no persisted grant")
+                || denied_error.contains("authorization denied"),
+            "unexpected denied candidate error: {denied_error}"
+        );
+    }
+
+    checkpoint_truncate(archive.diagnostic_connection(), "candidate parity sealed")
+        .expect("checkpoint candidate parity archive");
+    drop(archive);
+    d08::copy_sqlite_family(&archive_db, &restored_db);
+    d08::assert_quiescent_sqlite_copy(&restored_db);
+    let restored = CandidateStore::open_existing(&restored_db)
+        .expect("reopen restored candidate parity archive");
+    restored
+        .check_integrity()
+        .expect("restored candidate archive passes integrity");
+    let (restored_all_root, _) = collect_candidate(
+        &restored,
+        SOURCE_IDS[0],
+        None,
+        &owners,
+        false,
+        pagination_limit,
+    )
+    .expect("restored candidate all mixed-tier rows");
+    assert_pages_equal(
+        "candidate restored all revisions",
+        &candidate_all_root,
+        &restored_all_root,
+    )
+    .expect("restored candidate full history matches live archive");
+    let (restored_latest_root, _) = collect_candidate(
+        &restored,
+        SOURCE_IDS[0],
+        None,
+        &owners,
+        true,
+        pagination_limit,
+    )
+    .expect("restored candidate latest rows");
+    assert_pages_equal(
+        "candidate restored latest revision",
+        &candidate_latest_root,
+        &restored_latest_root,
+    )
+    .expect("restored candidate latest revision matches live archive");
+    let (restored_archived_session, _) = collect_candidate(
+        &restored,
+        SOURCE_IDS[0],
+        Some(&archived_session),
+        std::slice::from_ref(&archived_owner),
+        true,
+        29,
+    )
+    .expect("restored candidate archived session rows");
+    assert_pages_equal(
+        "candidate restored archived session latest",
+        &candidate_archived_session,
+        &restored_archived_session,
+    )
+    .expect("restored candidate archived session matches live archive");
+    let restored_denied_error = collect_candidate(
+        &restored,
+        SOURCE_IDS[0],
+        Some(&archived_session),
+        &[denied_owner],
+        true,
+        29,
+    )
+    .expect_err("restored denied candidate scope must be rejected");
+    assert!(
+        restored_denied_error.contains("no persisted grant")
+            || restored_denied_error.contains("authorization denied"),
+        "unexpected restored denied candidate error: {restored_denied_error}"
+    );
 }
