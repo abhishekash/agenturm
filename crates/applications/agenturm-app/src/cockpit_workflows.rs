@@ -451,7 +451,10 @@ pub(super) fn execute(
         WorkCommand::Locate(item) => verified_route(store, db, &item, sources)?
             .locate()
             .map(WorkResult::Status),
-        command => execute_prompt(db, None, command),
+        command => match crate::storage_workflows::execute(db, &command) {
+            Some(result) => Ok(result),
+            None => execute_prompt(db, None, command),
+        },
     }
 }
 
