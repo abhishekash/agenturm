@@ -1,4 +1,4 @@
-//! D08R safety proofs bound to the D14 candidate schema (1401).
+//! D08R safety proofs bound to the D14 candidate schema (1402).
 //!
 //! Test-only code: candidate-bound A03 parity, A04 fault/recovery races,
 //! D07 access/mixed/corruption, grant revocation, backup/restore, strict
@@ -836,18 +836,36 @@ fn v2_d08r_fault_child_action() {
             let result = archive.compact_grant(&grant.handle, &[Some("session-fault".to_owned())]);
             panic!("compact fault point did not pause: {result:?}");
         }
+        "compact-before-transaction" => {
+            let grant = persist_usage_grant(
+                &mut archive,
+                D08R_SOURCE_A,
+                "d08r:fault:compact",
+                &["session-fault"],
+            )
+            .expect("fault compact transaction race grant");
+            let error = archive
+                .compact_grant(&grant.handle, &[Some("session-fault".to_owned())])
+                .expect_err("resumed revoked compaction must fail");
+            assert!(
+                error.contains("D10 persisted grant changed"),
+                "unexpected resumed revoked compaction error: {error}"
+            );
+        }
         other => panic!("unknown fault action {other}"),
     }
 }
 
-fn spawn_fault_child(
+fn spawn_fault_child_paused(
     point: &str,
     action: &str,
     db: &Path,
     marker_base: &Path,
-) -> Result<std::process::ExitStatus, String> {
-    let _ = fs::remove_file(format!("{}.{point}", marker_base.display()));
-    let child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+) -> Result<std::process::Child, String> {
+    let marker = format!("{}.{point}", marker_base.display());
+    let _ = fs::remove_file(&marker);
+    let _ = fs::remove_file(format!("{marker}.release"));
+    let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
         .args([
             "--ignored",
             FAULT_CHILD_FILTER,
@@ -858,12 +876,11 @@ fn spawn_fault_child(
         .env(FAULT_DB_ENV, db)
         .env("AGENTURM_V2_D08R_FAULT_POINT", point)
         .env("AGENTURM_V2_D08R_FAULT_MARKER", marker_base)
+        .env("AGENTURM_V2_D08R_FAULT_RELEASE", marker_base)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
         .map_err(|e| format!("spawn fault child {point}: {e}"))?;
-    let mut child = child;
-    let marker = format!("{}.{point}", marker_base.display());
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if Path::new(&marker).exists() {
@@ -884,6 +901,16 @@ fn spawn_fault_child(
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+    Ok(child)
+}
+
+fn spawn_fault_child(
+    point: &str,
+    action: &str,
+    db: &Path,
+    marker_base: &Path,
+) -> Result<std::process::ExitStatus, String> {
+    let mut child = spawn_fault_child_paused(point, action, db, marker_base)?;
     child
         .kill()
         .map_err(|e| format!("kill fault child {point}: {e}"))?;
@@ -891,6 +918,32 @@ fn spawn_fault_child(
         .wait()
         .map_err(|e| format!("wait killed fault child {point}: {e}"))?;
     Ok(status)
+}
+
+fn release_fault_child(point: &str, marker_base: &Path) -> Result<(), String> {
+    let release = format!("{}.{point}.release", marker_base.display());
+    fs::write(&release, b"release").map_err(|e| format!("write fault release {point}: {e}"))
+}
+
+fn wait_fault_child(
+    mut child: std::process::Child,
+    point: &str,
+) -> Result<std::process::ExitStatus, String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("wait fault child {point}: {e}"))?
+        {
+            return Ok(status);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("timed out waiting for fault child {point}"));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn assert_killed_after_marker(
@@ -1481,11 +1534,11 @@ fn v2_d08r_d07_access_candidate_grant_revocation_backup_restore() {
     let restored_db = scratch.root.join("access-restored.sqlite");
     let mut archive = CandidateStore::open_existing(&db).expect("open access archive");
 
-    // Fresh distinct grant B archives its own evidence before grant A is
-    // revoked. Candidate InlineReplay compaction reads every existing block to
-    // build its key index, so revoking a prior block's grant blocks later
-    // compaction writes (fail-closed). Grant B therefore archives while A is
-    // active, and its archived evidence must remain readable after restore.
+    // Two independent owners: setup archived grant A's block. Persist a fresh
+    // distinct grant B and capture its owner/session handles, then revoke A
+    // before B admits or compacts anything. Candidate InlineReplay keeps its
+    // key index without decoding revoked blocks, so B can still archive, read,
+    // and replay its own evidence after A is revoked.
     let grant_b = persist_usage_grant(
         &mut archive,
         D08R_SOURCE_A,
@@ -1498,37 +1551,10 @@ fn v2_d08r_d07_access_candidate_grant_revocation_backup_restore() {
         .map_err(|e| e.to_string())
         .expect("domain B");
     assert_ne!(domain_a, domain_b);
-    let batch_b = make_batch(
-        D08R_SOURCE_A,
-        Some("mixed-2"),
-        "mixed-3",
-        vec![usage_row(
-            "fresh-b-1",
-            0,
-            "session-3",
-            None,
-            BASE_TIME_NS + 91_000,
-            Some(9),
-            Some(10),
-        )],
-    );
-    admit_committed(&mut archive, &batch_b).expect("admit fresh B evidence");
-    archive
-        .compact_grant(&grant_b.handle, &[Some("session-3".to_owned())])
-        .expect("compact fresh B evidence");
     let owner_b = grant_b
         .owner(&archive, Some("session-3".into()))
         .expect("owner B");
     let replay_handle_b = grant_b.session_handle(Some("session-3".to_owned()));
-    assert!(
-        matches!(
-            archive
-                .exact_replay(&replay_handle_b, source_key, "fresh-b-1", 0)
-                .expect("pre-revoke B replay"),
-            Some(CandidateReplay::Archived { .. })
-        ),
-        "B archived replay must work once archived"
-    );
 
     let owner_a1 = grant_a
         .owner(&archive, Some("session-1".into()))
@@ -1584,10 +1610,78 @@ fn v2_d08r_d07_access_candidate_grant_revocation_backup_restore() {
         compact_error.contains("grant changed") || compact_error.contains("revoked"),
         "unexpected revoked compaction error: {compact_error}"
     );
-    assert!(matches!(
-        archive.exact_replay(&replay_handle_a1, source_key, "mixed-a-1", 0),
-        Err(CandidateError::GrantChanged)
-    ));
+    let denied_replay = archive
+        .exact_replay(&replay_handle_a1, source_key, "mixed-a-1", 0)
+        .expect_err("revoked exact replay must fail");
+    assert!(matches!(denied_replay, CandidateError::GrantChanged));
+    let denied_replay_text = denied_replay.to_string();
+    assert!(
+        !denied_replay_text.contains("mixed-a-1") && !denied_replay_text.contains("mixed-a-2"),
+        "revoked replay error must not reveal revoked content: {denied_replay_text}"
+    );
+    let revoked_scope = MetadataGrantScope::new(
+        ExtensionId::parse(D08R_SOURCE_A).expect("source id"),
+        MetadataGrantKind::Usage,
+        fingerprint("d08r:d07:access"),
+    );
+    let repersist_error = archive
+        .persist_metadata_grant(&revoked_scope, 1, candidate_grant_nonce("d08r:d07:access"))
+        .expect_err("re-persisting a revoked grant must fail closed");
+    assert!(
+        repersist_error.contains("grant changed") || repersist_error.contains("revoked"),
+        "unexpected revoked re-persist error: {repersist_error}"
+    );
+    let grant_a_enabled: i64 = archive
+        .diagnostic_connection()
+        .query_row(
+            "SELECT enabled FROM d10_grants WHERE access_domain = ?1",
+            [&domain_a],
+            |row| row.get(0),
+        )
+        .expect("revoked A enabled flag");
+    assert_eq!(grant_a_enabled, 0, "re-persist must not re-enable grant A");
+
+    // Grant B still archives, reads, and replays its own scope without
+    // decoding A's revoked block.
+    let batch_b = make_batch(
+        D08R_SOURCE_A,
+        Some("mixed-2"),
+        "mixed-3",
+        vec![usage_row(
+            "fresh-b-1",
+            0,
+            "session-3",
+            None,
+            BASE_TIME_NS + 91_000,
+            Some(9),
+            Some(10),
+        )],
+    );
+    admit_committed(&mut archive, &batch_b).expect("admit fresh B evidence after A revocation");
+    archive
+        .compact_grant(&grant_b.handle, &[Some("session-3".to_owned())])
+        .expect("compact fresh B evidence after A revocation");
+    assert!(
+        matches!(
+            archive
+                .exact_replay(&replay_handle_b, source_key, "fresh-b-1", 0)
+                .expect("post-revoke B replay"),
+            Some(CandidateReplay::Archived { .. })
+        ),
+        "B archived replay must work after A revocation"
+    );
+    let active_b = query_candidate_rows(
+        &archive,
+        D08R_SOURCE_A,
+        Some("session-3"),
+        std::slice::from_ref(&owner_b),
+        false,
+        64,
+    )
+    .expect("post-revoke B read")
+    .0;
+    assert_eq!(active_b.len(), 1);
+    assert_eq!(active_b[0].event_id, "fresh-b-1");
     archive
         .check_integrity()
         .expect("revoked archive integrity");
@@ -1632,6 +1726,17 @@ fn v2_d08r_d07_access_candidate_grant_revocation_backup_restore() {
             || restored_compact_error.contains("revoked"),
         "unexpected restored revoked compaction error: {restored_compact_error}"
     );
+    let restored_repersist_error = restored
+        .persist_metadata_grant(&revoked_scope, 1, candidate_grant_nonce("d08r:d07:access"))
+        .expect_err("restored revoked re-persist must fail closed");
+    assert!(
+        restored_repersist_error.contains("grant changed")
+            || restored_repersist_error.contains("revoked"),
+        "unexpected restored revoked re-persist error: {restored_repersist_error}"
+    );
+    restored
+        .check_integrity()
+        .expect("restored archive integrity after rejected re-persist");
 
     // Fresh grant B remains active across backup/restore and authorizes only
     // its own domain/session; old granted rows and archived block A stay
@@ -1662,16 +1767,56 @@ fn v2_d08r_d07_access_candidate_grant_revocation_backup_restore() {
         ),
         "grant B archived replay must survive restore"
     );
-    let old_visibility = query_candidate_rows(
+    // A fresh active grant on the restored store with the same source and
+    // revoked A's session must not see A's archived directory row or block:
+    // directory filtering is by access domain, not merely source/session.
+    let grant_c = persist_usage_grant(
+        &mut restored,
+        D08R_SOURCE_A,
+        "d08r:d07:access-restored-c",
+        &["session-1"],
+    )
+    .expect("fresh restored grant C");
+    let domain_c = restored
+        .access_domain_for(&grant_c.handle)
+        .expect("restored domain C");
+    assert_ne!(domain_a, domain_c);
+    let owner_c = grant_c
+        .owner(&restored, Some("session-1".into()))
+        .expect("restored owner C");
+    let handle_c = grant_c.session_handle(Some("session-1".to_owned()));
+    let visible_to_c = query_candidate_rows(
         &restored,
         D08R_SOURCE_A,
         Some("session-1"),
-        std::slice::from_ref(&owner_b),
+        std::slice::from_ref(&owner_c),
         false,
         64,
     )
-    .expect("wrong session B query");
-    assert!(old_visibility.0.is_empty());
+    .expect("fresh same-session C query")
+    .0;
+    assert!(
+        visible_to_c.is_empty(),
+        "fresh same-session grant must not see revoked A archived rows: {visible_to_c:?}"
+    );
+    assert!(
+        restored
+            .exact_replay(&handle_c, source_key, "mixed-a-1", 0)
+            .expect("fresh same-session C replay")
+            .is_none(),
+        "fresh same-session grant must not replay revoked A block"
+    );
+    let archived_domain: String = restored
+        .diagnostic_connection()
+        .query_row(
+            "SELECT access_domain FROM d14_directory
+             WHERE source_key = ?1 AND session_id = 'session-1'",
+            [source_key],
+            |row| row.get(0),
+        )
+        .expect("revoked A directory row present");
+    assert_eq!(archived_domain, domain_a);
+    assert_ne!(archived_domain, domain_c);
 
     let after_restore = make_batch(
         D08R_SOURCE_A,
@@ -1722,6 +1867,560 @@ fn v2_d08r_d07_access_candidate_grant_revocation_backup_restore() {
     assert!(domains.contains(&domain_a), "old archived domain retained");
     assert!(domains.contains(&domain_b), "fresh archived domain present");
     restored.check_integrity().expect("final access integrity");
+}
+
+#[test]
+fn v2_d08r_d07_revoked_grant_conflict_and_cross_source_isolation() {
+    let scratch = Scratch::new("d08r-d07-isolation");
+    let db = scratch.root.join("isolation.sqlite");
+    let mut archive = CandidateStore::create_fresh(&db).expect("create isolation candidate");
+
+    // Owner A archives on source A, then is revoked. Its event key and digests
+    // stay in the candidate inline key index so conflict detection remains
+    // mandatory without decoding revoked content.
+    let grant_a = persist_usage_grant(
+        &mut archive,
+        D08R_SOURCE_A,
+        "d08r:isolation:a",
+        &["session-a"],
+    )
+    .expect("grant A");
+    let domain_a = archive
+        .access_domain_for(&grant_a.handle)
+        .expect("domain A");
+    let source_key_a = candidate_source_key(&archive, D08R_SOURCE_A).expect("source A key");
+    let batch_a = make_batch(
+        D08R_SOURCE_A,
+        None,
+        "a-1",
+        vec![usage_row(
+            "archived-a-1",
+            0,
+            "session-a",
+            None,
+            BASE_TIME_NS + 100_000,
+            Some(424242),
+            Some(434343),
+        )],
+    );
+    admit_committed(&mut archive, &batch_a).expect("admit A");
+    archive
+        .compact_grant(&grant_a.handle, &[Some("session-a".to_owned())])
+        .expect("compact A");
+    let owner_a = grant_a
+        .owner(&archive, Some("session-a".into()))
+        .expect("owner A");
+    let handle_a = grant_a.session_handle(Some("session-a".to_owned()));
+    assert!(matches!(
+        archive
+            .exact_replay(&handle_a, source_key_a, "archived-a-1", 0)
+            .expect("pre-revoke A replay"),
+        Some(CandidateReplay::Archived { .. })
+    ));
+
+    // Owner B is an independent source B. Its handles and owner are captured
+    // before A revocation, then it admits, compacts, reads, and replays after.
+    let grant_b = persist_usage_grant(
+        &mut archive,
+        D08R_SOURCE_B,
+        "d08r:isolation:b",
+        &["session-b"],
+    )
+    .expect("grant B");
+    let source_key_b = candidate_source_key(&archive, D08R_SOURCE_B).expect("source B key");
+    let domain_b = archive
+        .access_domain_for(&grant_b.handle)
+        .expect("domain B");
+    let owner_b = grant_b
+        .owner(&archive, Some("session-b".into()))
+        .expect("owner B");
+    let handle_b = grant_b.session_handle(Some("session-b".to_owned()));
+
+    assert!(grant_a.revoke(&mut archive).expect("revoke A"));
+    let denied_query = query_candidate_rows(
+        &archive,
+        D08R_SOURCE_A,
+        Some("session-a"),
+        std::slice::from_ref(&owner_a),
+        false,
+        64,
+    )
+    .expect_err("revoked A query must fail");
+    assert!(
+        denied_query.contains("GrantChanged")
+            || denied_query.contains("grant changed")
+            || denied_query.contains("revoked"),
+        "unexpected revoked A query error: {denied_query}"
+    );
+    assert!(!denied_query.contains("424242") && !denied_query.contains("archived-a-1"));
+    let denied_replay = archive
+        .exact_replay(&handle_a, source_key_a, "archived-a-1", 0)
+        .expect_err("revoked A replay must fail");
+    assert!(matches!(denied_replay, CandidateError::GrantChanged));
+    assert!(!denied_replay.to_string().contains("archived-a-1"));
+
+    let batch_b = make_batch(
+        D08R_SOURCE_B,
+        None,
+        "b-1",
+        vec![usage_row(
+            "archived-b-1",
+            0,
+            "session-b",
+            None,
+            BASE_TIME_NS + 100_100,
+            Some(51),
+            Some(52),
+        )],
+    );
+    admit_committed(&mut archive, &batch_b).expect("admit B after A revocation");
+    archive
+        .compact_grant(&grant_b.handle, &[Some("session-b".to_owned())])
+        .expect("compact B after A revocation");
+    let rows_b = query_candidate_rows(
+        &archive,
+        D08R_SOURCE_B,
+        Some("session-b"),
+        std::slice::from_ref(&owner_b),
+        false,
+        64,
+    )
+    .expect("read B after A revocation")
+    .0;
+    assert_eq!(rows_b.len(), 1);
+    assert_eq!(rows_b[0].event_id, "archived-b-1");
+    match archive
+        .exact_replay(&handle_b, source_key_b, "archived-b-1", 0)
+        .expect("replay B after A revocation")
+    {
+        Some(CandidateReplay::Archived { observation, .. }) => {
+            assert_eq!(observation.event_id, "archived-b-1");
+        }
+        other => panic!("unexpected B replay after A revocation: {other:?}"),
+    }
+
+    // Owner C on revoked A's source attempts to archive a conflicting record
+    // with the same event key but different content. Conflict detection must
+    // consult the inline key index, fail closed, and not reveal A's content.
+    let grant_c = persist_usage_grant(
+        &mut archive,
+        D08R_SOURCE_A,
+        "d08r:isolation:c",
+        &["session-c"],
+    )
+    .expect("grant C");
+    let batch_c = make_batch(
+        D08R_SOURCE_A,
+        Some("a-1"),
+        "a-2",
+        vec![usage_row(
+            "archived-a-1",
+            0,
+            "session-c",
+            None,
+            BASE_TIME_NS + 100_200,
+            Some(777),
+            Some(888),
+        )],
+    );
+    admit_committed(&mut archive, &batch_c).expect("admit conflicting C row");
+    let conflict_error = archive
+        .compact_grant(&grant_c.handle, &[Some("session-c".to_owned())])
+        .expect_err("conflicting archive after A revocation must fail");
+    assert!(
+        conflict_error.to_ascii_lowercase().contains("conflict"),
+        "unexpected conflict error: {conflict_error}"
+    );
+    assert!(
+        !conflict_error.contains("archived-a-1")
+            && !conflict_error.contains("424242")
+            && !conflict_error.contains("434343"),
+        "conflict error must not reveal revoked content: {conflict_error}"
+    );
+    let journal_count: i64 = archive
+        .diagnostic_connection()
+        .query_row("SELECT COUNT(*) FROM d14_compaction_journal", [], |row| {
+            row.get(0)
+        })
+        .expect("journal count");
+    assert_eq!(
+        journal_count, 0,
+        "failed conflict compaction clears journal"
+    );
+    assert_eq!(
+        candidate_counts(&archive).expect("counts"),
+        (3, 1, 0, 2, 2),
+        "A and B blocks remain, C conflicting hot row remains unarchived"
+    );
+    assert_ne!(domain_a, domain_b);
+    archive
+        .check_integrity()
+        .expect("isolation final integrity");
+}
+
+#[test]
+fn v2_d08r_d07_concurrent_revocation_compaction_recovery() {
+    for point in ["compact-after-journal", "compact-after-blocks"] {
+        let scratch = Scratch::new("d08r-d07-concurrent");
+        let db = scratch.root.join("concurrent.sqlite");
+        let marker = scratch.root.join("marker");
+        let mut archive = CandidateStore::create_fresh(&db).expect("create concurrent candidate");
+        let grant = persist_usage_grant(
+            &mut archive,
+            D08R_SOURCE_A,
+            "d08r:fault:compact",
+            &["session-fault"],
+        )
+        .expect("concurrent grant A");
+        let domain_a = archive
+            .access_domain_for(&grant.handle)
+            .expect("concurrent domain A");
+        let owner_a = grant
+            .owner(&archive, Some("session-fault".into()))
+            .expect("concurrent owner A");
+        let handle_a = grant.session_handle(Some("session-fault".to_owned()));
+        let batch = make_batch(D08R_SOURCE_A, None, "compact-cursor", fault_compact_rows());
+        admit_committed(&mut archive, &batch).expect("admit concurrent rows");
+        checkpoint_truncate(archive.diagnostic_connection(), "concurrent setup")
+            .expect("concurrent checkpoint");
+        drop(archive);
+
+        // Pause a separate process after the journal (before blocks) or after
+        // blocks commit (before recovery), then revoke A from another
+        // connection before killing the writer.
+        let mut child = spawn_fault_child_paused(point, "compact", &db, &marker)
+            .expect("spawn concurrent compaction child");
+        let revoke_connection =
+            rusqlite::Connection::open(&db).expect("open raw revocation connection");
+        revoke_connection
+            .busy_timeout(Duration::from_secs(30))
+            .expect("raw busy timeout");
+        let updated = revoke_connection
+            .execute(
+                "UPDATE d10_grants SET enabled = 0 WHERE access_domain = ?1",
+                [&domain_a],
+            )
+            .expect("revoke A concurrently");
+        assert_eq!(updated, 1, "concurrent revocation must disable A");
+        drop(revoke_connection);
+        child.kill().expect("kill concurrent child");
+        let status = child.wait().expect("wait concurrent child");
+        assert_eq!(
+            status.signal(),
+            Some(9),
+            "concurrent child must be SIGKILLed at {point}"
+        );
+
+        let mut reopened = CandidateStore::open_existing(&db).expect("reopen concurrent archive");
+        reopened
+            .check_integrity()
+            .expect("concurrent recovery integrity");
+        let expected_counts = if point == "compact-after-journal" {
+            (1, 4, 0, 0, 0)
+        } else {
+            (1, 0, 0, 1, 1)
+        };
+        assert_eq!(
+            candidate_counts(&reopened).expect("concurrent counts"),
+            expected_counts,
+            "unexpected recovered counts after concurrent revocation at {point}"
+        );
+        let journal_count: i64 = reopened
+            .diagnostic_connection()
+            .query_row("SELECT COUNT(*) FROM d14_compaction_journal", [], |row| {
+                row.get(0)
+            })
+            .expect("concurrent journal count");
+        assert_eq!(journal_count, 0);
+
+        assert!(matches!(
+            reopened.authenticate_session(&grant.handle, None),
+            Err(CandidateError::GrantChanged)
+        ));
+        let query_error = query_candidate_rows(
+            &reopened,
+            D08R_SOURCE_A,
+            Some("session-fault"),
+            std::slice::from_ref(&owner_a),
+            false,
+            64,
+        )
+        .expect_err("revoked concurrent query must fail");
+        assert!(query_error.contains("GrantChanged") || query_error.contains("revoked"));
+        assert!(matches!(
+            reopened.exact_replay(&handle_a, 1, "fault-compact-1", 0),
+            Err(CandidateError::GrantChanged)
+        ));
+        assert!(
+            reopened
+                .compact_grant(&grant.handle, &[Some("session-fault".to_owned())])
+                .expect_err("revoked concurrent compaction must fail")
+                .contains("grant changed")
+        );
+
+        // An unrelated owner B still compacts after A's concurrent revocation
+        // and recovery, without decoding A's revoked block.
+        let grant_b = persist_usage_grant(
+            &mut reopened,
+            D08R_SOURCE_A,
+            "d08r:d07:concurrent-b",
+            &["session-b"],
+        )
+        .expect("concurrent grant B");
+        let owner_b = grant_b
+            .owner(&reopened, Some("session-b".into()))
+            .expect("concurrent owner B");
+        let handle_b = grant_b.session_handle(Some("session-b".to_owned()));
+        let batch_b = make_batch(
+            D08R_SOURCE_A,
+            Some("compact-cursor"),
+            "concurrent-b",
+            vec![usage_row(
+                "concurrent-b-1",
+                0,
+                "session-b",
+                None,
+                BASE_TIME_NS + 70_400,
+                Some(21),
+                Some(22),
+            )],
+        );
+        admit_committed(&mut reopened, &batch_b).expect("admit concurrent B");
+        reopened
+            .compact_grant(&grant_b.handle, &[Some("session-b".to_owned())])
+            .expect("compact concurrent B after A revocation");
+        let rows_b = query_candidate_rows(
+            &reopened,
+            D08R_SOURCE_A,
+            Some("session-b"),
+            std::slice::from_ref(&owner_b),
+            false,
+            64,
+        )
+        .expect("read concurrent B")
+        .0;
+        assert_eq!(rows_b.len(), 1);
+        assert_eq!(rows_b[0].event_id, "concurrent-b-1");
+        assert!(matches!(
+            reopened
+                .exact_replay(&handle_b, 1, "concurrent-b-1", 0)
+                .expect("replay concurrent B"),
+            Some(CandidateReplay::Archived { .. })
+        ));
+        reopened
+            .check_integrity()
+            .expect("concurrent final integrity");
+    }
+}
+
+#[test]
+fn v2_d08r_d07_concurrent_revocation_before_write_transaction() {
+    let scratch = Scratch::new("d08r-d07-write-race");
+    let db = scratch.root.join("write-race.sqlite");
+    let marker = scratch.root.join("marker");
+    let mut archive = CandidateStore::create_fresh(&db).expect("create write race candidate");
+    let grant = persist_usage_grant(
+        &mut archive,
+        D08R_SOURCE_A,
+        "d08r:fault:compact",
+        &["session-fault"],
+    )
+    .expect("write race grant");
+    let domain_a = archive
+        .access_domain_for(&grant.handle)
+        .expect("write race domain");
+    let source_key = candidate_source_key(&archive, D08R_SOURCE_A).expect("write race source key");
+    let owner_a = grant
+        .owner(&archive, Some("session-fault".into()))
+        .expect("write race owner");
+    let handle_a = grant.session_handle(Some("session-fault".to_owned()));
+    let batch = make_batch(D08R_SOURCE_A, None, "compact-cursor", fault_compact_rows());
+    admit_committed(&mut archive, &batch).expect("admit write race rows");
+    checkpoint_truncate(archive.diagnostic_connection(), "write race setup").expect("checkpoint");
+    drop(archive);
+
+    // Pause a separate writer after preflight authentication and journal
+    // publication, immediately before the Immediate block-write transaction.
+    // Revoke A from another connection, then release the writer: the in-tx
+    // re-authentication must fail GrantChanged and commit nothing.
+    let child = spawn_fault_child_paused(
+        "compact-before-transaction",
+        "compact-before-transaction",
+        &db,
+        &marker,
+    )
+    .expect("spawn write race child");
+    let revoke_connection =
+        rusqlite::Connection::open(&db).expect("open write race revocation connection");
+    revoke_connection
+        .busy_timeout(Duration::from_secs(30))
+        .expect("write race busy timeout");
+    let updated = revoke_connection
+        .execute(
+            "UPDATE d10_grants SET enabled = 0 WHERE access_domain = ?1",
+            [&domain_a],
+        )
+        .expect("revoke A before block transaction");
+    assert_eq!(updated, 1, "write race revocation must disable A");
+    drop(revoke_connection);
+    release_fault_child("compact-before-transaction", &marker).expect("release write race child");
+    let status = wait_fault_child(child, "compact-before-transaction")
+        .expect("wait released write race child");
+    assert!(
+        status.success(),
+        "resumed writer must observe GrantChanged and exit cleanly: {status:?}"
+    );
+
+    let mut reopened = CandidateStore::open_existing(&db).expect("reopen write race archive");
+    reopened.check_integrity().expect("write race integrity");
+    assert_eq!(
+        candidate_counts(&reopened).expect("write race counts"),
+        (1, 4, 0, 0, 0),
+        "revoked writer must commit zero blocks and retain all hot rows"
+    );
+    let journal_count: i64 = reopened
+        .diagnostic_connection()
+        .query_row("SELECT COUNT(*) FROM d14_compaction_journal", [], |row| {
+            row.get(0)
+        })
+        .expect("write race journal count");
+    assert_eq!(
+        journal_count, 0,
+        "revoked writer must not leave a journal row"
+    );
+    let enabled: i64 = reopened
+        .diagnostic_connection()
+        .query_row(
+            "SELECT enabled FROM d10_grants WHERE access_domain = ?1",
+            [&domain_a],
+            |row| row.get(0),
+        )
+        .expect("write race revoked enabled flag");
+    assert_eq!(enabled, 0);
+    let denied = query_candidate_rows(
+        &reopened,
+        D08R_SOURCE_A,
+        Some("session-fault"),
+        std::slice::from_ref(&owner_a),
+        false,
+        64,
+    )
+    .expect_err("revoked owner after write race must fail");
+    assert!(
+        denied.contains("GrantChanged") || denied.contains("revoked"),
+        "unexpected write race revoked error: {denied}"
+    );
+    assert!(matches!(
+        reopened.exact_replay(&handle_a, source_key, "fault-compact-1", 0),
+        Err(CandidateError::GrantChanged)
+    ));
+    assert!(
+        reopened
+            .compact_grant(&grant.handle, &[Some("session-fault".to_owned())])
+            .expect_err("revoked compaction after write race must fail")
+            .contains("grant changed")
+    );
+}
+
+#[test]
+fn v2_d08r_d07_inline_key_index_corruption_fails_closed() {
+    let scratch = Scratch::new("d08r-d07-index-corrupt");
+    let db = scratch.root.join("index-corrupt.sqlite");
+    let mut archive = CandidateStore::create_fresh(&db).expect("create index-corrupt candidate");
+    let grant_a = persist_usage_grant(&mut archive, D08R_SOURCE_A, "d08r:index:a", &["session-a"])
+        .expect("index grant A");
+    let source_key = candidate_source_key(&archive, D08R_SOURCE_A).expect("source key");
+    let batch_a = make_batch(
+        D08R_SOURCE_A,
+        None,
+        "index-a-1",
+        vec![usage_row(
+            "index-a-1",
+            0,
+            "session-a",
+            None,
+            BASE_TIME_NS + 110_000,
+            Some(61),
+            Some(62),
+        )],
+    );
+    admit_committed(&mut archive, &batch_a).expect("admit index A");
+    archive
+        .compact_grant(&grant_a.handle, &[Some("session-a".to_owned())])
+        .expect("compact index A");
+    assert!(grant_a.revoke(&mut archive).expect("revoke index A"));
+
+    let grant_b = persist_usage_grant(&mut archive, D08R_SOURCE_A, "d08r:index:b", &["session-b"])
+        .expect("index grant B");
+    let batch_b = make_batch(
+        D08R_SOURCE_A,
+        Some("index-a-1"),
+        "index-b-1",
+        vec![usage_row(
+            "index-b-1",
+            0,
+            "session-b",
+            None,
+            BASE_TIME_NS + 110_100,
+            Some(63),
+            Some(64),
+        )],
+    );
+    admit_committed(&mut archive, &batch_b).expect("admit index B");
+
+    let deleted = archive
+        .diagnostic_connection()
+        .execute("DELETE FROM d14_inline_keys", [])
+        .expect("delete inline key index rows");
+    assert_eq!(deleted, 1);
+    let integrity_error = archive
+        .check_integrity()
+        .expect_err("missing inline key index must fail integrity");
+    assert!(
+        integrity_error.to_string().contains("inline key index"),
+        "unexpected integrity error: {integrity_error}"
+    );
+    let compact_error = archive
+        .compact_grant(&grant_b.handle, &[Some("session-b".to_owned())])
+        .expect_err("incomplete inline key index must fail closed");
+    assert!(
+        compact_error.contains("inline key index"),
+        "unexpected incomplete index error: {compact_error}"
+    );
+    assert!(!compact_error.contains("61") && !compact_error.contains("index-a-1"));
+    let journal_count: i64 = archive
+        .diagnostic_connection()
+        .query_row("SELECT COUNT(*) FROM d14_compaction_journal", [], |row| {
+            row.get(0)
+        })
+        .expect("journal count");
+    assert_eq!(journal_count, 0);
+
+    // If the key index table is missing entirely, candidate compaction falls
+    // back to the legacy persisted-block authentication path and still fails
+    // closed on revoked grant A rather than silently skipping it.
+    archive
+        .diagnostic_connection()
+        .execute("DROP TABLE d14_inline_keys", [])
+        .expect("drop inline key table");
+    let fallback_error = archive
+        .compact_grant(&grant_b.handle, &[Some("session-b".to_owned())])
+        .expect_err("missing key index table must not bypass revocation");
+    assert!(
+        fallback_error.contains("grant changed") || fallback_error.contains("revoked"),
+        "unexpected missing-index fallback error: {fallback_error}"
+    );
+    assert_eq!(
+        candidate_counts(&archive).expect("counts after corruption"),
+        (2, 1, 0, 1, 1)
+    );
+    let handle_b = grant_b.session_handle(Some("session-b".to_owned()));
+    assert!(
+        archive
+            .exact_replay(&handle_b, source_key, "index-b-1", 0)
+            .expect("hot B replay still authorized")
+            .is_some()
+    );
 }
 
 #[test]

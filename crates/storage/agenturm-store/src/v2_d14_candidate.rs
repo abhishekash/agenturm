@@ -43,16 +43,18 @@ use crate::telemetry_payload::{TelemetryBinding, TelemetryPayloadRecord};
 use crate::v2_receipts::{AdmissionOutcome, HistorySequence};
 use crate::{ObservationBatch, ObservationKind, StoredObservation, StoredScope};
 
-const CANDIDATE_SCHEMA_VERSION: i64 = 1401;
+const CANDIDATE_SCHEMA_VERSION: i64 = 1402;
 const COMPACT_ARCHIVED_AT_UNIX_NS: u64 = 1_700_000_001_000_000_000;
 const DIR_CURSOR_PAGE: i64 = 1;
 const HOT_QUERY_PAGE: i64 = 8;
 
-/// Test-only process-kill checkpoint used by D08R A04 proofs. The hook is
+/// Test-only process-kill or pause checkpoint used by D08R proofs. The hook is
 /// inert unless the test process sets AGENTURM_V2_D08R_FAULT_POINT and
 /// AGENTURM_V2_D08R_FAULT_MARKER; when active it writes the marker and pauses
-/// so the parent test can SIGKILL the process at the exact boundary.
-fn d08r_fault_point(point: &str) {
+/// so the parent test can SIGKILL the process, or resume it by creating
+/// `{AGENTURM_V2_D08R_FAULT_RELEASE}.{point}.release` when the release env var
+/// is set.
+pub(crate) fn d08r_fault_point(point: &str) {
     let Ok(expected) = std::env::var("AGENTURM_V2_D08R_FAULT_POINT") else {
         return;
     };
@@ -62,6 +64,13 @@ fn d08r_fault_point(point: &str) {
     let marker = std::env::var("AGENTURM_V2_D08R_FAULT_MARKER")
         .expect("AGENTURM_V2_D08R_FAULT_MARKER is required for a fault point");
     std::fs::write(format!("{marker}.{point}"), b"paused").expect("write D08R fault marker");
+    if let Ok(release_base) = std::env::var("AGENTURM_V2_D08R_FAULT_RELEASE") {
+        let release = format!("{release_base}.{point}.release");
+        while !std::path::Path::new(&release).exists() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        return;
+    }
     loop {
         std::thread::sleep(Duration::from_secs(60));
     }
@@ -222,6 +231,27 @@ CREATE INDEX d14_directory_by_owner_high ON d14_directory(
     high_observed_at_unix_ns DESC, high_event_id COLLATE BINARY DESC,
     high_revision DESC, block_id DESC
 );
+
+CREATE TABLE d14_inline_keys (
+    source_key INTEGER NOT NULL CHECK(typeof(source_key) = 'integer' AND source_key > 0)
+        REFERENCES d10_sources(source_key),
+    event_id TEXT NOT NULL COLLATE BINARY
+        CHECK(length(CAST(event_id AS BLOB)) BETWEEN 1 AND 256),
+    revision INTEGER NOT NULL CHECK(revision BETWEEN 0 AND 4294967295),
+    event_digest BLOB NOT NULL
+        CHECK(typeof(event_digest) = 'blob' AND length(event_digest) = 32),
+    record_digest BLOB NOT NULL
+        CHECK(typeof(record_digest) = 'blob' AND length(record_digest) = 32),
+    block_id INTEGER NOT NULL REFERENCES d10_compact_blocks(block_id)
+        CHECK(block_id > 0),
+    record_ordinal INTEGER NOT NULL CHECK(record_ordinal BETWEEN 0 AND 127),
+    observed_at_unix_ns INTEGER NOT NULL CHECK(observed_at_unix_ns >= 0),
+    history_sequence INTEGER NOT NULL CHECK(history_sequence > 0),
+    PRIMARY KEY(source_key, event_id, revision)
+) WITHOUT ROWID;
+
+CREATE UNIQUE INDEX d14_inline_keys_by_block
+    ON d14_inline_keys(block_id, record_ordinal);
 
 CREATE TABLE d14_compaction_journal (
     journal_id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
@@ -1148,8 +1178,14 @@ impl CandidateStore {
                     },
                 )
                 .optional()?;
-            let Some((journal_id, _source_key, _source_id, access_domain, _binding, ids_json)) =
-                row
+            let Some((
+                journal_id,
+                journal_source_key,
+                journal_source_id,
+                journal_access_domain,
+                journal_binding,
+                ids_json,
+            )) = row
             else {
                 return Ok(());
             };
@@ -1158,40 +1194,74 @@ impl CandidateStore {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             for block_id in block_ids {
-                let existing: Option<Option<String>> = transaction
+                type BlockRow = (i64, String, Option<String>, String, Vec<u8>, i64, i64, i64);
+                let block_row: Option<BlockRow> = transaction
                     .query_row(
-                        "SELECT session_id FROM d10_compact_blocks WHERE block_id = ?1",
+                        "SELECT source_key, source_id, session_id, access_domain, grant_binding,
+                                record_count, first_observed_at_unix_ns, last_observed_at_unix_ns
+                         FROM d10_compact_blocks WHERE block_id = ?1",
                         [block_id],
-                        |row| row.get(0),
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                                row.get(6)?,
+                                row.get(7)?,
+                            ))
+                        },
                     )
                     .optional()?;
-                let Some(session_id) = existing else {
+                let Some((
+                    block_source_key,
+                    block_source_id,
+                    session_id,
+                    block_domain,
+                    block_binding,
+                    record_count,
+                    first_observed,
+                    last_observed,
+                )) = block_row
+                else {
                     continue;
                 };
-                let handle = Self::grant_handle_from_access_domain(
+                if block_source_key != journal_source_key
+                    || block_source_id != journal_source_id
+                    || block_domain != journal_access_domain
+                    || block_binding.as_slice() != journal_binding.as_slice()
+                {
+                    return Err(CandidateError::Corrupt(format!(
+                        "journal block {block_id} ownership metadata mismatch"
+                    )));
+                }
+                let block_binding: [u8; 32] = block_binding.try_into().map_err(|_| {
+                    CandidateError::Corrupt(format!(
+                        "journal block {block_id} grant binding length"
+                    ))
+                })?;
+                // Directory recovery uses persisted metadata and the persisted
+                // inline key index; it never decodes block content and does
+                // not require the block grant to still be active.
+                let keys = load_block_inline_keys(
                     &transaction,
-                    &access_domain,
-                    session_id.clone(),
+                    block_id,
+                    block_source_key,
+                    record_count,
+                    first_observed,
+                    last_observed,
                 )?;
-                let after = if block_id > 1 {
-                    Some(block_id - 1)
-                } else {
-                    None
-                };
-                let page = archive_lab::bounded_block_iterator(&transaction, &handle, after, 1)?;
-                let block = page
-                    .blocks
-                    .into_iter()
-                    .find(|block| {
-                        block.block_id == block_id
-                            && block.owner.session_id() == session_id.as_deref()
-                    })
-                    .ok_or_else(|| {
-                        CandidateError::Corrupt(format!(
-                            "journal block {block_id} missing from D10 owner iterator"
-                        ))
-                    })?;
-                let directory = directory_row_from_decoded(&block)?;
+                let directory = directory_row_from_keys(
+                    block_id,
+                    block_source_key,
+                    session_id.as_deref(),
+                    &block_domain,
+                    block_binding,
+                    record_count,
+                    &keys,
+                )?;
                 transaction.execute(
                     "INSERT OR IGNORE INTO d14_directory
                      (block_id, source_key, session_id, access_domain, grant_binding,
@@ -1216,15 +1286,15 @@ impl CandidateStore {
                         directory.record_count,
                     ],
                 )?;
-                for entry in &block.entries {
+                for key in &keys {
                     let changed = transaction.execute(
                         "DELETE FROM d14_hot_rows
                          WHERE source_key = ?1 AND event_id = ?2 AND revision = ?3
                            AND session_id IS ?4",
                         params![
-                            entry.locator.source_key,
-                            entry.locator.event_id,
-                            i64::from(entry.locator.revision),
+                            key.source_key,
+                            key.event_id,
+                            key.revision,
                             session_id.as_deref(),
                         ],
                     )?;
@@ -1411,6 +1481,54 @@ impl CandidateStore {
                     "block {block_id} directory metadata mismatch"
                 )));
             }
+            let block_first = i64::try_from(block.first_observed_at_unix_ns)
+                .map_err(|_| CandidateError::Corrupt("block observed bounds overflow".into()))?;
+            let block_last = i64::try_from(block.last_observed_at_unix_ns)
+                .map_err(|_| CandidateError::Corrupt("block observed bounds overflow".into()))?;
+            let actual_keys = load_block_inline_keys(
+                &self.connection,
+                block_id,
+                block.source_key,
+                block.record_count as i64,
+                block_first,
+                block_last,
+            )?;
+            let mut expected_keys = Vec::with_capacity(block.entries.len());
+            for (index, entry) in block.entries.iter().enumerate() {
+                let locator = &entry.locator;
+                let LocatorState::Archive {
+                    record_ordinal,
+                    record_digest,
+                    ..
+                } = locator.state
+                else {
+                    return Err(CandidateError::Corrupt(format!(
+                        "block {block_id} inline entry is not archive"
+                    )));
+                };
+                if usize::from(record_ordinal) != index {
+                    return Err(CandidateError::Corrupt(format!(
+                        "block {block_id} inline ordinal order mismatch"
+                    )));
+                }
+                expected_keys.push(CandidateInlineKeyRow {
+                    source_key: locator.source_key,
+                    event_id: locator.event_id.clone(),
+                    revision: i64::from(locator.revision),
+                    event_digest: locator.event_digest,
+                    record_digest,
+                    record_ordinal,
+                    observed_at_unix_ns: i64::try_from(locator.observed_at_unix_ns)
+                        .map_err(|_| CandidateError::Corrupt("entry timestamp overflow".into()))?,
+                    history_sequence: i64::try_from(locator.history_sequence)
+                        .map_err(|_| CandidateError::Corrupt("entry sequence overflow".into()))?,
+                });
+            }
+            if actual_keys != expected_keys {
+                return Err(CandidateError::Corrupt(format!(
+                    "block {block_id} inline key index mismatch"
+                )));
+            }
             for entry in &block.entries {
                 if entry.locator.revision > 0 {
                     expected_revisions.insert((
@@ -1434,6 +1552,18 @@ impl CandidateStore {
         if directory_orphans != 0 {
             return Err(CandidateError::Corrupt(
                 "directory has orphan block rows".into(),
+            ));
+        }
+        let inline_key_orphans: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM d14_inline_keys AS k
+             LEFT JOIN d10_compact_blocks AS b ON b.block_id = k.block_id
+             WHERE b.block_id IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        if inline_key_orphans != 0 {
+            return Err(CandidateError::Corrupt(
+                "inline key index has orphan block rows".into(),
             ));
         }
         let missing_directory: i64 = self.connection.query_row(
@@ -1663,6 +1793,171 @@ fn key_cmp(left: &(i64, &str, i64), right: &(i64, &str, i64)) -> Ordering {
         .cmp(&right.0)
         .then_with(|| left.1.as_bytes().cmp(right.1.as_bytes()))
         .then_with(|| left.2.cmp(&right.2))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CandidateInlineKeyRow {
+    source_key: i64,
+    event_id: String,
+    revision: i64,
+    event_digest: [u8; 32],
+    record_digest: [u8; 32],
+    record_ordinal: u8,
+    observed_at_unix_ns: i64,
+    history_sequence: i64,
+}
+
+fn load_block_inline_keys(
+    connection: &rusqlite::Connection,
+    block_id: i64,
+    source_key: i64,
+    record_count: i64,
+    first_observed_at_unix_ns: i64,
+    last_observed_at_unix_ns: i64,
+) -> Result<Vec<CandidateInlineKeyRow>, CandidateError> {
+    if !(1..=128).contains(&record_count) || last_observed_at_unix_ns < first_observed_at_unix_ns {
+        return Err(CandidateError::Corrupt(format!(
+            "block {block_id} has invalid inline key bounds"
+        )));
+    }
+    let mut statement = connection.prepare(
+        "SELECT source_key, event_id, revision, event_digest, record_digest,
+                record_ordinal, observed_at_unix_ns, history_sequence
+         FROM d14_inline_keys WHERE block_id = ?1 ORDER BY record_ordinal",
+    )?;
+    let rows = statement.query_map([block_id], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, Vec<u8>>(3)?,
+            row.get::<_, Vec<u8>>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, i64>(6)?,
+            row.get::<_, i64>(7)?,
+        ))
+    })?;
+    let mut keys = Vec::new();
+    for row in rows {
+        let (
+            key_source_key,
+            event_id,
+            revision,
+            event_digest,
+            record_digest,
+            record_ordinal,
+            observed_at_unix_ns,
+            history_sequence,
+        ) = row?;
+        let record_ordinal: u8 = record_ordinal.try_into().map_err(|_| {
+            CandidateError::Corrupt(format!("block {block_id} inline key ordinal overflow"))
+        })?;
+        let expected_ordinal: u8 = keys.len().try_into().map_err(|_| {
+            CandidateError::Corrupt(format!("block {block_id} inline key count overflow"))
+        })?;
+        if key_source_key != source_key
+            || event_id.is_empty()
+            || u32::try_from(revision).is_err()
+            || record_ordinal != expected_ordinal
+            || observed_at_unix_ns < first_observed_at_unix_ns
+            || observed_at_unix_ns > last_observed_at_unix_ns
+            || history_sequence <= 0
+        {
+            return Err(CandidateError::Corrupt(format!(
+                "block {block_id} inline key index row mismatch"
+            )));
+        }
+        let event_digest: [u8; 32] = event_digest.try_into().map_err(|_| {
+            CandidateError::Corrupt(format!("block {block_id} inline event digest length"))
+        })?;
+        let record_digest: [u8; 32] = record_digest.try_into().map_err(|_| {
+            CandidateError::Corrupt(format!("block {block_id} inline record digest length"))
+        })?;
+        keys.push(CandidateInlineKeyRow {
+            source_key: key_source_key,
+            event_id,
+            revision,
+            event_digest,
+            record_digest,
+            record_ordinal,
+            observed_at_unix_ns,
+            history_sequence,
+        });
+    }
+    if keys.len() as i64 != record_count {
+        return Err(CandidateError::Corrupt(format!(
+            "block {block_id} inline key index is incomplete"
+        )));
+    }
+    Ok(keys)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn directory_row_from_keys(
+    block_id: i64,
+    source_key: i64,
+    session_id: Option<&str>,
+    access_domain: &str,
+    grant_binding: [u8; 32],
+    record_count: i64,
+    keys: &[CandidateInlineKeyRow],
+) -> Result<DirectoryRow, CandidateError> {
+    if !(1..=128).contains(&record_count) || keys.len() as i64 != record_count {
+        return Err(CandidateError::Corrupt(
+            "inline key directory row is incomplete".into(),
+        ));
+    }
+    let mut low: Option<(i64, String, i64)> = None;
+    let mut high: Option<(i64, String, i64)> = None;
+    let mut min_sequence = i64::MAX;
+    let mut max_sequence = 0i64;
+    for key in keys {
+        let bounds_key = (key.observed_at_unix_ns, key.event_id.clone(), key.revision);
+        if low
+            .as_ref()
+            .map(|existing| {
+                key_cmp(
+                    &(bounds_key.0, &bounds_key.1, bounds_key.2),
+                    &(existing.0, &existing.1, existing.2),
+                ) == Ordering::Less
+            })
+            .unwrap_or(true)
+        {
+            low = Some(bounds_key.clone());
+        }
+        if high
+            .as_ref()
+            .map(|existing| {
+                key_cmp(
+                    &(bounds_key.0, &bounds_key.1, bounds_key.2),
+                    &(existing.0, &existing.1, existing.2),
+                ) == Ordering::Greater
+            })
+            .unwrap_or(true)
+        {
+            high = Some(bounds_key);
+        }
+        min_sequence = min_sequence.min(key.history_sequence);
+        max_sequence = max_sequence.max(key.history_sequence);
+    }
+    let low = low.ok_or_else(|| CandidateError::Corrupt("empty block bounds".into()))?;
+    let high = high.ok_or_else(|| CandidateError::Corrupt("empty block bounds".into()))?;
+    Ok(DirectoryRow {
+        block_id,
+        source_key,
+        session_id: session_id.map(str::to_owned),
+        access_domain: access_domain.to_owned(),
+        grant_binding,
+        low_observed: low.0,
+        low_event_id: low.1,
+        low_revision: low.2,
+        high_observed: high.0,
+        high_event_id: high.1,
+        high_revision: high.2,
+        min_sequence,
+        max_sequence,
+        record_count,
+    })
 }
 
 fn directory_row_from_decoded(block: &DecodedCompactBlock) -> Result<DirectoryRow, CandidateError> {

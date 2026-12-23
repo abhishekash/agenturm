@@ -44,8 +44,10 @@ wiring, public API, gate field, or promotion change was made.
   protection composed with the D11 sparse owner-time directory, hot rows,
   metadata/content grant adapters, transactional admission, D06 exact replay,
   D07 integrity checks, and supported bounded restartable reclamation.
-- Candidate schema version: test-only `1401` in `v2_d14_candidate.rs`; no
-  production migration or format version was added.
+- Candidate schema version: test-only `1402` in `v2_d14_candidate.rs` after
+  the 4.9.2.2 revocation rework; the D14 qualification evidence at
+  `eb92b056` was captured at test-only `1401`; no production migration or
+  format version was added.
 - Largest frame/codec block: 128 records and 262,144 uncompressed bytes.
 - Comparison arm: the V5-composed runner/evidence path remains in
   `composition.rs` as `v2_d14_v5_comparison_runner`; it is not the candidate
@@ -327,8 +329,9 @@ not infer production safety from the small probe sample.
   `cba82457b1782ebf7124de620917e136e08c332b`
   (`test(storage): compose D14 D10/D11 research candidate and supported reclamation (#668)`).
 - Branch/worktree: `v2/d08r-safety` in `/tmp/opencode/wt-v2-d08r-safety`.
-  Candidate schema remains test-only `1401`; seed `35035` and pinned D13 limits
-  are unchanged.
+  Candidate schema was test-only `1401` at this base (raised to `1402` by the
+  4.9.2.2 revocation rework below); seed `35035` and pinned D13 limits are
+  unchanged.
 - Follow-up ticket: `agenturm-acy.4.9.2.1` (D08R-safety-followup), branch
   `v2/d08r-pager` in `/tmp/opencode/wt-v2-d08r-pager`, base
   `f47b9879cd6b1155128406de2932ed7291b27d79`. It changes only test-only candidate
@@ -579,23 +582,87 @@ on the final code head:
   threshold was changed, and D14 `payload-heavy` still fails the 30% size gate
   at 75.28% (unsupported attached telemetry payload bytes remain in
   `d14_payloads`).
-- **Candidate revocation/compaction limitation observed:** under test-only
-  `InlineReplay`, revoking a grant attached to an already archived block makes
-  later `compact_grant` fail closed with
+- **Candidate revocation/compaction limitation (resolved by 4.9.2.2):**
+  previously, under test-only `InlineReplay`, revoking a grant attached to an
+  already archived block made later `compact_grant` fail closed with
   `D10 write_compact_blocks: D10 persisted grant changed or is not enabled`
-  because existing block discovery authenticates persisted grants. The D07
-  access proof therefore compacts distinct grant B before revoking A; this
-  behavior and its future ownership decision remain a residual risk.
+  because existing block discovery authenticated persisted grants. The
+  4.9.2.2 rework below removes that cross-owner failure while keeping revoked
+  grants denied.
+
+### InlineReplay revocation rework (`agenturm-acy.4.9.2.2`)
+
+**Status: implemented and validated as test-only candidate evidence under the
+owner decision recorded 2026-12-23; no promotion, production schema, wiring,
+migration, format allocation, or public API change.**
+
+- Ticket: `agenturm-acy.4.9.2.2`; branch/worktree:
+  `v2/d08r-revocation` in `/tmp/opencode/wt-v2-revocation`; base
+  `f55d7f03f31f839311129a05fca40001daaa7a2b`.
+- Owner decision: revocation immediately denies access within the revoked
+  scope, including stale handles, cached reads, and restored copies. Mandatory
+  exact replay and conflict detection remain without revealing revoked content.
+  Unrelated authorized sources continue admission, reading, and compaction
+  without decoding revoked blocks. Restored copies never regain revoked
+  permissions, and every path fails closed when authorization cannot be
+  established.
+- Candidate-only change: schema `1402` adds `d14_inline_keys`, keyed by
+  `(source_key, event_id, revision)` and carrying the event/record digests,
+  owning block and ordinal, observed time, and history sequence. Candidate
+  `InlineReplay` writes insert these rows in the same Immediate transaction as
+  the compact block. `write_compact_blocks` re-authenticates the grant inside
+  that transaction (closing the revocation race) and loads the existing key
+  index from `d14_inline_keys` with structural completeness validation instead
+  of decoding every existing block. The non-candidate InlineReplay path still
+  decodes and therefore still fails closed on a revoked grant; a candidate
+  archive without the key index falls back to that fail-closed path.
+- Recovery and integrity: `recover_compaction_journals` rebuilds directory rows
+  and removes archived hot rows from block header metadata plus the persisted
+  inline key index without authenticating or decoding revoked blocks.
+  `persist_grant` and `persist_metadata_grant` never re-enable an already
+  revoked access domain; re-approval requires a rotated epoch/nonce. Integrity
+  checks validate `d14_inline_keys` against decoded block entries using the
+  integrity-only `enabled=false` verification path.
+- New and updated safety proofs in `archive_lab/v2_d08r_safety.rs`:
+  `v2_d08r_d07_access_candidate_grant_revocation_backup_restore` (A revoked
+  after archival; stale handles and restored A denied; a fresh same-source,
+  same-session active grant on the restored copy sees no revoked A directory
+  row or block; B still compacts, reads, replays, accepts post-restore hot
+  rows; re-persisting revoked scope denied), `v2_d08r_d07_revoked_grant_conflict_and_cross_source_isolation`
+  (unrelated source B compacts after A revocation; same-key different-content
+  archival on A is rejected as a conflict without leaking event content;
+  persisted A and B access domains are asserted distinct),
+  `v2_d08r_d07_concurrent_revocation_compaction_recovery` (SIGKILL at
+  `compact-after-journal` and `compact-after-blocks` followed by revocation
+  during the pause; recovery completes and B compacts/reads/replays),
+  `v2_d08r_d07_concurrent_revocation_before_write_transaction` (test-only
+  pause seam immediately before `transaction_with_behavior`; a second
+  connection revokes A while the writer is paused, the resumed writer fails
+  with `GrantChanged` and commits zero new blocks or journal rows),
+  and `v2_d08r_d07_inline_key_index_corruption_fails_closed` (missing key-index
+  row fails integrity and compaction as corrupt; absent table falls back to
+  fail-closed grant validation).
+
+Validation in `/tmp/opencode/wt-v2-revocation` on the final code head:
+
+| Command | Result | Captured summary |
+|---|---|---|
+| `cargo test --locked -p agenturm-store --lib v2_d08r_ -- --nocapture --test-threads=1` | PASS | 16 passed, 0 failed, 3 ignored (529 filtered). |
+| `cargo test --locked -p agenturm-store --lib v2_d14_ -- --nocapture --test-threads=1` | PASS | 23 passed, 0 failed, 2 ignored. |
+| `cargo test --locked -p agenturm-store --lib v2_d10_ -- --nocapture --test-threads=1` | PASS | 10 passed, 0 failed, 0 ignored. |
+| `cargo test --locked -p agenturm-store` | PASS | 878 passed, 0 failed, 14 ignored across 24 test binaries and 0 doc-tests (log `/tmp/opencode/revocation-full-store-test.log`). |
+| `cargo fmt --all -- --check` | PASS | Formatting clean. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS | Strict workspace Clippy clean (log `/tmp/opencode/revocation-clippy.log`). |
+| `git diff --check` | PASS | No whitespace errors. |
 
 ### Handoff
 
 Accept the D08R test-only candidate-bound safety evidence, the 4.9.2.1
-pager runtime accounting closure, and the 4.9.2 owner-approved isolated
-decode-memory qualification PASS without promotion or production-safety
-inference; keep D14 promotion, production decode-memory enforcement, and D08
-safety evidence BLOCKED until production pager/decode enforcement, payload
-archival ownership, inline-replay revocation semantics, and independent
-hard-bound review decisions are recorded.
+pager runtime accounting closure, the 4.9.2 owner-approved isolated
+decode-memory qualification PASS, and the 4.9.2.2 InlineReplay revocation
+rework without promotion or production-safety inference. Keep D14 promotion,
+production pager/decode enforcement, and D08 safety evidence BLOCKED; the
+payload-heavy size gate and independent hard-bound review remain unresolved.
 
 ## Decision and handoff
 
@@ -620,6 +687,10 @@ Limitations and unresolved risks:
   candidate bound, not a production format guarantee. Large currently has
   8,001 owner blocks across sessions, and the exact replay probe only targets
   its owner's block.
+- Candidate 1402 inline key discovery fails closed when `d14_inline_keys` is
+  absent or incomplete: absent falls back to legacy full-block decoding, which
+  rejects any archive containing a revoked grant. Conflict detection and
+  unrelated-owner compaction therefore require an intact candidate key index.
 - Pager/D13 ceilings and decode-memory bounds are measured, not hard runtime
   bounds; the isolated D08R candidate-bound exact-pager proof closes runtime
   SQL accounting and the owner-approved isolated decoder probe qualifies test
