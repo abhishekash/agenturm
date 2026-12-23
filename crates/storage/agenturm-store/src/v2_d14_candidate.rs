@@ -13,6 +13,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{self, Display, Formatter};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -39,7 +40,9 @@ use crate::content_grant::{ContentGrantScope, ContentKind, MetadataGrantKind, Me
 use crate::evidence_blocks::EvidenceOwner;
 use crate::evidence_envelope::EvidenceEnvelopeV4;
 use crate::evidence_locator::{LocatorState, ObservationLocator};
-use crate::telemetry_payload::{TelemetryBinding, TelemetryPayloadRecord};
+use crate::telemetry_payload::{
+    Admission as TelemetryAdmission, TelemetryBinding, TelemetryPayload, TelemetryPayloadRecord,
+};
 use crate::v2_receipts::{AdmissionOutcome, HistorySequence};
 use crate::{ObservationBatch, ObservationKind, StoredObservation, StoredScope};
 
@@ -47,6 +50,9 @@ const CANDIDATE_SCHEMA_VERSION: i64 = 1402;
 const COMPACT_ARCHIVED_AT_UNIX_NS: u64 = 1_700_000_001_000_000_000;
 const DIR_CURSOR_PAGE: i64 = 1;
 const HOT_QUERY_PAGE: i64 = 8;
+pub(crate) const MAX_TELEMETRY_PAYLOAD_FRAME_BYTES: usize = 32_768;
+pub(crate) const MAX_TELEMETRY_PAYLOAD_UNCOMPRESSED_BYTES: usize = 24_576;
+const TELEMETRY_PAYLOAD_FRAME_DIGEST_DOMAIN: &[u8] = b"agenturm-telemetry-payload-frame/1\0";
 
 /// Test-only process-kill or pause checkpoint used by D08R proofs. The hook is
 /// inert unless the test process sets AGENTURM_V2_D08R_FAULT_POINT and
@@ -264,13 +270,19 @@ CREATE TABLE d14_compaction_journal (
 );
 
 CREATE TABLE d14_payloads (
-    source_id TEXT NOT NULL COLLATE BINARY,
+    source_key INTEGER NOT NULL REFERENCES d10_sources(source_key),
     event_id TEXT NOT NULL COLLATE BINARY,
     revision INTEGER NOT NULL CHECK(revision = 0),
-    payload_digest BLOB NOT NULL CHECK(length(payload_digest) = 32),
-    payload_json TEXT NOT NULL,
-    PRIMARY KEY(source_id, event_id, revision)
+    request_id TEXT NOT NULL REFERENCES d14_admitted_batches(request_id),
+    grant_access_domain TEXT NOT NULL COLLATE BINARY REFERENCES d10_grants(access_domain),
+    grant_binding BLOB NOT NULL CHECK(typeof(grant_binding) = 'blob' AND length(grant_binding) = 32),
+    payload_digest BLOB NOT NULL CHECK(typeof(payload_digest) = 'blob' AND length(payload_digest) = 32),
+    frame_digest BLOB NOT NULL CHECK(typeof(frame_digest) = 'blob' AND length(frame_digest) = 32),
+    uncompressed_len INTEGER NOT NULL CHECK(typeof(uncompressed_len) = 'integer' AND uncompressed_len BETWEEN 1 AND 24576),
+    payload_frame BLOB NOT NULL CHECK(typeof(payload_frame) = 'blob' AND length(payload_frame) BETWEEN 1 AND 32768),
+    PRIMARY KEY(source_key, event_id, revision)
 ) WITHOUT ROWID;
+CREATE INDEX d14_payloads_by_request ON d14_payloads(request_id, source_key, event_id);
 "#;
 
 #[derive(Debug)]
@@ -850,37 +862,87 @@ impl CandidateStore {
         batch: &ObservationBatch,
         binding: &TelemetryBinding,
         payloads: &[TelemetryPayloadRecord],
+        payload_grant: Option<&GrantHandle>,
     ) -> Result<AdmissionOutcome, String> {
-        let source_id = binding.source_id.as_str().to_owned();
-        if source_id != batch.source_id {
-            return Err("telemetry payload binding source differs from batch source".into());
+        TelemetryAdmission::Spans(binding, payloads)
+            .encode(batch)
+            .map_err(|error| format!("validate telemetry payload admission: {error}"))?;
+        let mut prepared = Vec::with_capacity(payloads.len());
+        for record in payloads {
+            let payload_json = serde_json::to_string(&record.payload)
+                .map_err(|error| format!("serialize validated telemetry payload: {error}"))?;
+            let payload_bytes = payload_json.as_bytes();
+            let frame = encode_telemetry_payload_frame(payload_bytes)?;
+            let frame_digest = telemetry_frame_digest(&frame);
+            prepared.push(PreparedTelemetryPayload {
+                event_id: record.event_id.clone(),
+                payload_digest: telemetry_payload_digest(payload_bytes),
+                frame_digest,
+                uncompressed_len: payload_bytes.len(),
+                frame,
+            });
         }
+
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("start telemetry candidate tx: {e}"))?;
+        let authenticated_grant = if prepared.is_empty() {
+            None
+        } else {
+            let grant = payload_grant.ok_or_else(|| {
+                "telemetry payload archive requires an explicit content grant".to_owned()
+            })?;
+            Some(
+                authenticate_telemetry_payload_grant(&transaction, binding, grant)
+                    .map_err(|error| format!("authenticate telemetry payload grant: {error}"))?,
+            )
+        };
         let outcome = Self::admit_batch_in(&transaction, batch).map_err(|e| e.to_string())?;
-        if !matches!(outcome, AdmissionOutcome::Replay { .. }) {
-            for record in payloads {
-                if record.event_id.is_empty()
-                    || record.payload.input.is_none() && record.payload.output.is_none()
-                {
-                    return Err("telemetry payload record is empty".into());
-                }
-                let encoded = serde_json::to_string(&record.payload)
-                    .map_err(|e| format!("serialize telemetry payload: {e}"))?;
-                if encoded.len() > 32_768 {
-                    return Err("telemetry payload row exceeds bound".into());
-                }
-                let digest = sha256(encoded.as_bytes());
+        let source_key: i64 = transaction
+            .query_row(
+                "SELECT source_key FROM d10_sources WHERE source_id = ?1",
+                [&batch.source_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("resolve telemetry payload source key: {error}"))?;
+        if authenticated_grant
+            .as_ref()
+            .is_some_and(|auth| auth.source_key != source_key)
+        {
+            return Err("telemetry payload grant resolved to a different source".into());
+        }
+
+        if matches!(outcome, AdmissionOutcome::Replay { .. }) {
+            verify_telemetry_payload_replay(
+                &transaction,
+                batch,
+                source_key,
+                authenticated_grant.as_ref(),
+                &prepared,
+            )
+            .map_err(|error| format!("verify telemetry payload replay: {error}"))?;
+        } else if let Some(auth) = authenticated_grant.as_ref() {
+            for payload in &prepared {
                 transaction
                     .execute(
                         "INSERT INTO d14_payloads
-                         (source_id, event_id, revision, payload_digest, payload_json)
-                         VALUES (?1, ?2, 0, ?3, ?4)",
-                        params![source_id, record.event_id, digest.as_slice(), encoded],
+                         (source_key, event_id, revision, request_id, grant_access_domain,
+                          grant_binding, payload_digest, frame_digest, uncompressed_len, payload_frame)
+                         VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            source_key,
+                            payload.event_id,
+                            batch.request_id,
+                            auth.owner.access_domain(),
+                            auth.grant_binding.as_slice(),
+                            payload.payload_digest.as_slice(),
+                            payload.frame_digest.as_slice(),
+                            payload.uncompressed_len as i64,
+                            payload.frame,
+                        ],
                     )
-                    .map_err(|e| format!("insert telemetry payload row: {e}"))?;
+                    .map_err(|error| format!("insert telemetry payload frame: {error}"))?;
             }
         }
         d08r_fault_point("telemetry-before-commit");
@@ -889,6 +951,89 @@ impl CandidateStore {
             .map_err(|e| format!("commit telemetry candidate tx: {e}"))?;
         d08r_fault_point("telemetry-after-commit");
         Ok(outcome)
+    }
+
+    pub(crate) fn read_telemetry_payload(
+        &self,
+        binding: &TelemetryBinding,
+        event_id: &str,
+        grant: &GrantHandle,
+    ) -> Result<Option<TelemetryPayload>, String> {
+        let auth = authenticate_telemetry_payload_grant(&self.connection, binding, grant)
+            .map_err(|error| format!("authenticate telemetry payload read: {error}"))?;
+        let stored: Option<StoredTelemetryPayloadRead> = self
+            .connection
+            .query_row(
+                "SELECT grant_access_domain, grant_binding, payload_digest, frame_digest,
+                        uncompressed_len, payload_frame, request_id
+                 FROM d14_payloads
+                 WHERE source_key = ?1 AND event_id = ?2 AND revision = 0",
+                params![auth.source_key, event_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|error| format!("read telemetry payload row: {error}"))?;
+        let Some((
+            access_domain,
+            binding_bytes,
+            payload_digest,
+            frame_digest,
+            uncompressed_len,
+            frame,
+            request_id,
+        )) = stored
+        else {
+            return Ok(None);
+        };
+        if !telemetry_payload_matches_admitted_observation(
+            &self.connection,
+            auth.source_key,
+            event_id,
+            0,
+            &request_id,
+        )
+        .map_err(|error| error.to_string())?
+        {
+            return Err("telemetry payload request/event mapping is inconsistent".into());
+        }
+        if access_domain != auth.owner.access_domain()
+            || binding_bytes.as_slice() != auth.grant_binding.as_slice()
+        {
+            return Err("telemetry payload grant does not own the archived row".into());
+        }
+        let payload_digest: [u8; 32] = payload_digest
+            .try_into()
+            .map_err(|_| "telemetry payload digest has invalid length".to_owned())?;
+        let frame_digest: [u8; 32] = frame_digest
+            .try_into()
+            .map_err(|_| "telemetry payload frame digest has invalid length".to_owned())?;
+        let uncompressed_len = usize::try_from(uncompressed_len)
+            .map_err(|_| "telemetry payload declared length is invalid".to_owned())?;
+        let bytes = decode_telemetry_payload_frame(
+            &frame,
+            uncompressed_len,
+            &payload_digest,
+            &frame_digest,
+        )?;
+        let payload: TelemetryPayload = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("decode typed telemetry payload: {error}"))?;
+        payload
+            .validate()
+            .map_err(|error| format!("validate decoded telemetry payload: {error}"))?;
+        if serde_json::to_vec(&payload).map_err(|error| error.to_string())? != bytes {
+            return Err("telemetry payload JSON is not canonical".into());
+        }
+        Ok(Some(payload))
     }
 
     pub(crate) fn fixture_cursor(&self, source_id: &str) -> Result<Option<String>, String> {
@@ -1652,6 +1797,7 @@ impl CandidateStore {
                 "unrecovered candidate compaction journal".into(),
             ));
         }
+        verify_telemetry_payload_storage(&self.connection)?;
         Ok(())
     }
 
@@ -1687,6 +1833,422 @@ impl CandidateStore {
         transaction.commit().map_err(D11Error::Sqlite)?;
         Ok(result)
     }
+}
+
+type StoredTelemetryPayloadRead = (String, Vec<u8>, Vec<u8>, Vec<u8>, i64, Vec<u8>, String);
+type StoredTelemetryPayloadReplay = (String, Vec<u8>, Vec<u8>, Vec<u8>, i64, Vec<u8>, String);
+type TelemetryPayloadIntegrityRow = (
+    i64,
+    String,
+    i64,
+    String,
+    String,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+    i64,
+    Vec<u8>,
+    Option<i64>,
+    Option<String>,
+    Option<Vec<u8>>,
+);
+
+#[derive(Clone, Debug)]
+struct PreparedTelemetryPayload {
+    event_id: String,
+    payload_digest: [u8; 32],
+    frame_digest: [u8; 32],
+    uncompressed_len: usize,
+    frame: Vec<u8>,
+}
+
+fn authenticate_telemetry_payload_grant(
+    connection: &Connection,
+    binding: &TelemetryBinding,
+    grant: &GrantHandle,
+) -> Result<AuthenticatedGrant, CandidateError> {
+    let scope = binding.grant_scope().map_err(|error| {
+        CandidateError::Invalid(format!("invalid telemetry payload scope: {error}"))
+    })?;
+    if grant.kind != GrantKind::Content(ContentKind::TelemetrySpanPayload)
+        || grant.source_id != scope.source_id().as_str()
+        || grant.source_fingerprint != scope.source_fingerprint()
+        || grant.session_id.is_some()
+    {
+        return Err(CandidateError::Denied(
+            "telemetry payload grant does not match the binding".into(),
+        ));
+    }
+    let authenticated = archive_lab::authenticate_grant(connection, grant)?;
+    if authenticated.source_id != scope.source_id().as_str()
+        || authenticated.session_id.is_some()
+        || authenticated.owner.access_domain() != authenticated.access_domain
+    {
+        return Err(CandidateError::Denied(
+            "authenticated telemetry payload grant has a different owner".into(),
+        ));
+    }
+    Ok(authenticated)
+}
+
+fn verify_telemetry_payload_replay(
+    connection: &Connection,
+    batch: &ObservationBatch,
+    source_key: i64,
+    grant: Option<&AuthenticatedGrant>,
+    expected: &[PreparedTelemetryPayload],
+) -> Result<(), CandidateError> {
+    let existing_count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM d14_payloads WHERE request_id = ?1",
+        [&batch.request_id],
+        |row| row.get(0),
+    )?;
+    if usize::try_from(existing_count).ok() != Some(expected.len()) {
+        return Err(CandidateError::Invalid(
+            "replayed telemetry payload set differs from admitted payload rows".into(),
+        ));
+    }
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let grant = grant.ok_or_else(|| {
+        CandidateError::Denied(
+            "replayed telemetry payloads require an active matching grant".into(),
+        )
+    })?;
+    if grant.source_key != source_key {
+        return Err(CandidateError::Denied(
+            "replayed telemetry payload grant has a different source".into(),
+        ));
+    }
+    for payload in expected {
+        let stored: Option<StoredTelemetryPayloadReplay> = connection
+            .query_row(
+                "SELECT grant_access_domain, grant_binding, payload_digest, frame_digest,
+                        uncompressed_len, payload_frame, request_id
+                 FROM d14_payloads
+                 WHERE source_key = ?1 AND event_id = ?2 AND revision = 0",
+                params![source_key, payload.event_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((access_domain, binding, digest, frame_digest, declared_len, frame, request_id)) =
+            stored
+        else {
+            return Err(CandidateError::Invalid(
+                "replayed telemetry payload row is missing".into(),
+            ));
+        };
+        if request_id != batch.request_id
+            || access_domain != grant.access_domain
+            || binding.as_slice() != grant.grant_binding.as_slice()
+            || digest.as_slice() != payload.payload_digest.as_slice()
+            || frame_digest.as_slice() != payload.frame_digest.as_slice()
+            || usize::try_from(declared_len).ok() != Some(payload.uncompressed_len)
+            || frame.as_slice() != payload.frame.as_slice()
+        {
+            return Err(CandidateError::Invalid(
+                "replayed telemetry payload differs from its admitted frame or owner".into(),
+            ));
+        }
+        verify_stored_telemetry_payload(&frame, declared_len, &digest, &frame_digest)?;
+    }
+    Ok(())
+}
+
+fn verify_telemetry_payload_storage(connection: &Connection) -> Result<(), CandidateError> {
+    let rows: Vec<TelemetryPayloadIntegrityRow> = {
+        let mut statement = connection.prepare(
+            "SELECT p.source_key, p.event_id, p.revision, p.request_id,
+                    p.grant_access_domain, p.grant_binding, p.payload_digest, p.frame_digest,
+                    p.uncompressed_len, p.payload_frame,
+                    (SELECT g.source_key FROM d10_grants g WHERE g.access_domain = p.grant_access_domain),
+                    (SELECT g.kind FROM d10_grants g WHERE g.access_domain = p.grant_access_domain),
+                    (SELECT g.grant_binding FROM d10_grants g WHERE g.access_domain = p.grant_access_domain)
+             FROM d14_payloads p ORDER BY p.source_key, p.event_id, p.revision",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+                row.get(10)?,
+                row.get(11)?,
+                row.get(12)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for (
+        source_key,
+        event_id,
+        revision,
+        request_id,
+        _access_domain,
+        binding,
+        digest,
+        frame_digest,
+        declared_len,
+        frame,
+        grant_source_key,
+        grant_kind,
+        stored_grant_binding,
+    ) in rows
+    {
+        if grant_source_key != Some(source_key)
+            || grant_kind.as_deref() != Some("telemetry.span_payload")
+            || stored_grant_binding.as_deref() != Some(binding.as_slice())
+            || !telemetry_payload_matches_admitted_observation(
+                connection,
+                source_key,
+                &event_id,
+                revision,
+                &request_id,
+            )?
+        {
+            return Err(CandidateError::Corrupt(
+                "telemetry payload owner/event mapping is inconsistent".into(),
+            ));
+        }
+        let bytes = verify_stored_telemetry_payload(&frame, declared_len, &digest, &frame_digest)?;
+        let payload: TelemetryPayload = serde_json::from_slice(&bytes).map_err(|error| {
+            CandidateError::Corrupt(format!("telemetry payload JSON is invalid: {error}"))
+        })?;
+        payload.validate().map_err(|error| {
+            CandidateError::Corrupt(format!("telemetry payload fields are invalid: {error}"))
+        })?;
+        if serde_json::to_vec(&payload)? != bytes {
+            return Err(CandidateError::Corrupt(
+                "telemetry payload JSON is not canonical".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn telemetry_payload_matches_admitted_observation(
+    connection: &Connection,
+    source_key: i64,
+    event_id: &str,
+    revision: i64,
+    request_id: &str,
+) -> Result<bool, CandidateError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM d14_admitted_batches AS batch
+                 WHERE batch.request_id = ?1 AND batch.source_key = ?2
+                   AND (
+                       EXISTS(
+                           SELECT 1 FROM d14_hot_rows AS hot
+                           WHERE hot.source_key = ?2 AND hot.event_id = ?3
+                             AND hot.revision = ?4 AND hot.history_sequence = batch.sequence
+                       )
+                       OR EXISTS(
+                           SELECT 1 FROM d14_inline_keys AS archived
+                           WHERE archived.source_key = ?2 AND archived.event_id = ?3
+                             AND archived.revision = ?4
+                             AND archived.history_sequence = batch.sequence
+                       )
+                   )
+             )",
+            params![request_id, source_key, event_id, revision],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+}
+
+fn verify_stored_telemetry_payload(
+    frame: &[u8],
+    declared_len: i64,
+    payload_digest: &[u8],
+    frame_digest: &[u8],
+) -> Result<Vec<u8>, CandidateError> {
+    let payload_digest: [u8; 32] = payload_digest.try_into().map_err(|_| {
+        CandidateError::Corrupt("telemetry payload digest has invalid length".into())
+    })?;
+    let frame_digest = if frame_digest.is_empty() {
+        telemetry_frame_digest(frame)
+    } else {
+        frame_digest.try_into().map_err(|_| {
+            CandidateError::Corrupt("telemetry payload frame digest has invalid length".into())
+        })?
+    };
+    let declared_len = usize::try_from(declared_len)
+        .map_err(|_| CandidateError::Corrupt("telemetry payload length is invalid".into()))?;
+    decode_telemetry_payload_frame(frame, declared_len, &payload_digest, &frame_digest)
+        .map_err(CandidateError::Corrupt)
+}
+
+pub(crate) fn encode_telemetry_payload_frame(payload: &[u8]) -> Result<Vec<u8>, String> {
+    if payload.is_empty() || payload.len() > MAX_TELEMETRY_PAYLOAD_UNCOMPRESSED_BYTES {
+        return Err("telemetry payload exceeds the bounded archive decode size".into());
+    }
+    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 3)
+        .map_err(|error| format!("initialize telemetry payload compressor: {error}"))?;
+    encoder
+        .window_log(15)
+        .map_err(|error| format!("bound telemetry payload compressor window: {error}"))?;
+    encoder
+        .include_checksum(true)
+        .map_err(|error| format!("enable telemetry payload checksum: {error}"))?;
+    encoder
+        .set_pledged_src_size(Some(payload.len() as u64))
+        .map_err(|error| format!("set telemetry payload frame size: {error}"))?;
+    encoder
+        .write_all(payload)
+        .map_err(|error| format!("compress telemetry payload: {error}"))?;
+    let frame = encoder
+        .finish()
+        .map_err(|error| format!("finish telemetry payload frame: {error}"))?;
+    if frame.is_empty() || frame.len() > MAX_TELEMETRY_PAYLOAD_FRAME_BYTES {
+        return Err("compressed telemetry payload frame exceeds its bound".into());
+    }
+    Ok(frame)
+}
+
+pub(crate) fn telemetry_payload_digest(payload: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"agenturm-telemetry-payload/1\0");
+    hash.update(payload);
+    hash.finalize().into()
+}
+
+pub(crate) fn telemetry_frame_digest(frame: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(TELEMETRY_PAYLOAD_FRAME_DIGEST_DOMAIN);
+    hash.update(frame);
+    hash.finalize().into()
+}
+
+pub(crate) fn decode_telemetry_payload_frame(
+    frame: &[u8],
+    declared_len: usize,
+    payload_digest: &[u8; 32],
+    frame_digest: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    if declared_len == 0 || declared_len > MAX_TELEMETRY_PAYLOAD_UNCOMPRESSED_BYTES {
+        return Err("telemetry payload declared length exceeds decode bound".into());
+    }
+    if frame.is_empty() || frame.len() > MAX_TELEMETRY_PAYLOAD_FRAME_BYTES {
+        return Err("telemetry payload frame exceeds compressed decode bound".into());
+    }
+    if telemetry_frame_digest(frame) != *frame_digest {
+        return Err("telemetry payload frame integrity check failed".into());
+    }
+    validate_telemetry_zstd_header(frame, declared_len)?;
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(frame)
+        .map_err(|error| format!("initialize telemetry payload decoder: {error}"))?
+        .single_frame();
+    decoder
+        .window_log_max(15)
+        .map_err(|error| format!("set telemetry payload decoder window: {error}"))?;
+    let mut output = Vec::with_capacity(declared_len);
+    let mut chunk = [0u8; 8192];
+    loop {
+        match decoder.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if output.len().saturating_add(read) > declared_len {
+                    return Err("telemetry payload expansion exceeds declared length".into());
+                }
+                output.extend_from_slice(&chunk[..read]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(format!("telemetry payload frame is corrupt: {error}")),
+        }
+    }
+    decoder
+        .finish_frame()
+        .map_err(|error| format!("telemetry payload frame did not finish: {error}"))?;
+    if !decoder.into_inner().is_empty() {
+        return Err("telemetry payload frame has trailing bytes".into());
+    }
+    if output.len() != declared_len {
+        return Err("telemetry payload decoded length differs from declaration".into());
+    }
+    if telemetry_payload_digest(&output) != *payload_digest {
+        return Err("telemetry payload content integrity check failed".into());
+    }
+    Ok(output)
+}
+
+fn validate_telemetry_zstd_header(frame: &[u8], declared_len: usize) -> Result<(), String> {
+    if frame.len() < 5 || frame[..4] != [0x28, 0xb5, 0x2f, 0xfd] {
+        return Err("telemetry payload Zstd header is invalid".into());
+    }
+    let descriptor = frame[4];
+    if descriptor & 0x08 != 0 || descriptor & 0x03 != 0 {
+        return Err("telemetry payload Zstd frame uses reserved bits or dictionary".into());
+    }
+    let single_segment = descriptor & 0x20 != 0;
+    let content_size_flag = descriptor >> 6;
+    let mut offset = 5usize;
+    if !single_segment {
+        let window_descriptor = *frame
+            .get(offset)
+            .ok_or_else(|| "telemetry payload Zstd window is missing".to_owned())?;
+        offset += 1;
+        let exponent = u32::from(window_descriptor >> 3) + 10;
+        let base = 1u64
+            .checked_shl(exponent)
+            .ok_or_else(|| "telemetry payload Zstd window overflows".to_owned())?;
+        let window_size = base + (base >> 3) * u64::from(window_descriptor & 7);
+        if window_size > 32_768 {
+            return Err("telemetry payload Zstd window exceeds 32 KiB".into());
+        }
+    }
+    let content_size_bytes = match content_size_flag {
+        0 => usize::from(single_segment),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let header_end = offset
+        .checked_add(content_size_bytes)
+        .ok_or_else(|| "telemetry payload Zstd header overflows".to_owned())?;
+    if header_end > frame.len() {
+        return Err("telemetry payload Zstd header is truncated".into());
+    }
+    if content_size_bytes != 0 {
+        let content_size = match content_size_bytes {
+            1 => u64::from(frame[offset]),
+            2 => u64::from(u16::from_le_bytes([frame[offset], frame[offset + 1]])) + 256,
+            4 => u64::from(u32::from_le_bytes([
+                frame[offset],
+                frame[offset + 1],
+                frame[offset + 2],
+                frame[offset + 3],
+            ])),
+            8 => u64::from_le_bytes(
+                frame[offset..offset + 8]
+                    .try_into()
+                    .map_err(|_| "telemetry payload Zstd size is invalid".to_owned())?,
+            ),
+            _ => return Err("telemetry payload Zstd size is invalid".into()),
+        };
+        if content_size != declared_len as u64 {
+            return Err("telemetry payload Zstd size differs from declaration".into());
+        }
+    }
+    Ok(())
 }
 
 fn enforce_owner_only_database_files(path: &Path) -> Result<(), String> {
@@ -2037,8 +2599,9 @@ impl crate::archive_lab_telemetry_fixtures::TelemetryFixtureWriter for Candidate
         batch: &ObservationBatch,
         binding: &TelemetryBinding,
         payloads: &[TelemetryPayloadRecord],
+        payload_grant: Option<&GrantHandle>,
     ) -> Result<(), String> {
-        self.admit_telemetry_batch(batch, binding, payloads)
+        self.admit_telemetry_batch(batch, binding, payloads, payload_grant)
             .map(|_| ())
     }
 }

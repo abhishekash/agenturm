@@ -31,7 +31,8 @@ use crate::v2_receipts::AdmissionOutcome;
 use crate::{
     CommitOutcome, CompactContentGrant, CompactStore, ContentGrantScope, ContentKind,
     EvidenceOwner, MetadataGrant, MetadataGrantKind, MetadataGrantScope, ObservationBatch,
-    ObservationIdentity, ObservationKind, Store, StoredObservation, StoredScope,
+    ObservationIdentity, ObservationKind, Store, StoredObservation, StoredScope, TelemetryBinding,
+    TelemetryPayload,
 };
 use agenturm_kernel::ExtensionId;
 use rusqlite::backup::{Backup, StepResult};
@@ -2739,25 +2740,12 @@ fn qualify_candidate_workload(
         <= baseline_allocated.saturating_mul(D14_ARCHIVE_FRACTION_NUMERATOR);
     let size_status = if size_passes { "PASS" } else { "FAIL" };
 
-    let payload_blocker = if matches!(profile, WorkloadProfile::Telemetry(_))
-        && admitted.payload_table["rows"].as_u64().unwrap_or(0) > 0
-    {
-        let rows = admitted.payload_table["rows"].as_u64().unwrap_or(0);
-        let raw_bytes = admitted.payload_table["raw_bytes"].as_u64().unwrap_or(0);
-        let budget = baseline_allocated.saturating_mul(D14_ARCHIVE_FRACTION_NUMERATOR)
-            / D14_ARCHIVE_FRACTION_DENOMINATOR;
-        Some(format!(
-            "unsupported attached telemetry payload rows remain hot in candidate d14_payloads: {rows} rows / {raw_bytes} stored raw bytes (baseline allocated {baseline_allocated} bytes; 30% budget {budget} bytes; exceeds proxy budget: {})",
-            raw_bytes > budget
-        ))
-    } else {
-        None
-    };
-    let status = if size_passes && payload_blocker.is_none() {
-        "PASS"
-    } else {
-        "FAIL"
-    };
+    let payload_blocker = None::<String>;
+    let status = if size_passes { "PASS" } else { "FAIL" };
+    let metadata_only_layout =
+        candidate_metadata_only_layout(&work_root.join("metadata-only"), &archive_main)?;
+    let metadata_only_allocated = d08::d14_u64_allocated(&metadata_only_layout)
+        .ok_or_else(|| "metadata-only candidate allocated bytes unavailable".to_owned())?;
 
     Ok(json!({
         "workload": name,
@@ -2809,6 +2797,7 @@ fn qualify_candidate_workload(
             "baseline_attribution": baseline_attribution,
             "archive_attribution": sealed_archive_attribution,
             "reclaimed_after_attribution": reclamation["after"]["attribution"],
+            "metadata_only_archive": metadata_only_layout,
         },
         "work_summary_separation": {
             "candidate_schema_omits_work_summary_tables": true,
@@ -2832,6 +2821,18 @@ fn qualify_candidate_workload(
         },
         "payload_blocker": payload_blocker,
         "payload_table": admitted.payload_table,
+        "payload_storage": {
+            "metadata_only_allocated_bytes": metadata_only_allocated,
+            "full_archive_allocated_bytes": archive_allocated,
+            "payload_table_and_index_allocated_bytes": admitted.payload_table["table_and_index_allocated_bytes"],
+            "permitted_lossless_high_entropy_overhead": {
+                "classification": "independently compressed attached telemetry may be high entropy",
+                "cross_source_or_cross_grant_sharing": false,
+                "pruning_or_silent_drop": false,
+                "counts_toward_unchanged_size_gate": true,
+                "note": "lossless frames and grant/request/event mappings remain fully included in the allocated-byte gate"
+            }
+        },
         "reclamation": reclamation,
         "limitations": [
             "strict runtime pager hard bound remains BLOCKED; measured ceilings are not hard bounds",
@@ -3306,6 +3307,30 @@ fn issue_candidate_grants(
     Ok(grants)
 }
 
+fn issue_candidate_payload_grants(
+    profile: &TelemetryFixtureProfile,
+    name: &str,
+    archive: &mut CandidateStore,
+) -> Result<BTreeMap<String, GrantHandle>, String> {
+    let mut grants = BTreeMap::new();
+    if !profile.payloads_attached {
+        return Ok(grants);
+    }
+    for source in profile.otlp_sources {
+        let label = format!("d14:payload:{name}:{source}");
+        let binding = TelemetryBinding {
+            source_id: ExtensionId::parse(source).map_err(|error| format!("{source}: {error}"))?,
+            native_source_id: None,
+        };
+        let scope = binding
+            .grant_scope()
+            .map_err(|error| format!("{source} telemetry payload scope: {error}"))?;
+        let handle = archive.persist_content_grant(&scope, 1, candidate_grant_nonce(&label))?;
+        grants.insert(source.to_owned(), handle);
+    }
+    Ok(grants)
+}
+
 fn issue_candidate_replay_grant(archive: &mut CandidateStore) -> Result<CandidateGrant, String> {
     let scope = MetadataGrantScope::new(
         ExtensionId::parse(REPLAY_PROBE_SOURCE).map_err(|e| format!("probe source: {e}"))?,
@@ -3404,9 +3429,11 @@ fn admit_candidate_tool_heavy(
 }
 
 fn verify_candidate_telemetry_rows(
-    connection: &Connection,
+    archive: &CandidateStore,
+    grants: &BTreeMap<String, GrantHandle>,
     oracle: &crate::archive_lab_telemetry_fixtures::TelemetryFixtureOracle,
 ) -> Result<(), String> {
+    let connection = archive.diagnostic_connection();
     let observations: i64 = connection
         .query_row("SELECT COUNT(*) FROM d14_hot_rows", [], |row| row.get(0))
         .map_err(|e| format!("candidate telemetry observation count: {e}"))?;
@@ -3469,26 +3496,40 @@ fn verify_candidate_telemetry_rows(
             oracle.facts.payload_rows
         ));
     }
+    archive
+        .check_integrity()
+        .map_err(|error| format!("candidate telemetry payload integrity: {error}"))?;
     let payloads = {
         let mut statement = connection
-            .prepare("SELECT payload_digest, payload_json FROM d14_payloads ORDER BY source_id, event_id, revision")
-            .map_err(|e| format!("candidate telemetry payload query: {e}"))?;
+            .prepare(
+                "SELECT s.source_id, p.event_id
+                 FROM d14_payloads p JOIN d10_sources s ON s.source_key = p.source_key
+                 ORDER BY s.source_id, p.event_id, p.revision",
+            )
+            .map_err(|error| format!("candidate telemetry payload query: {error}"))?;
         let rows = statement
             .query_map([], |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
-            .map_err(|e| format!("candidate telemetry payload rows: {e}"))?;
+            .map_err(|error| format!("candidate telemetry payload rows: {error}"))?;
         rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("candidate telemetry payload collect: {e}"))?
+            .map_err(|error| format!("candidate telemetry payload collect: {error}"))?
     };
     let mut text_bytes = 0u64;
-    for (digest, payload_json) in payloads {
-        let expected: [u8; 32] = Sha256::digest(payload_json.as_bytes()).into();
-        if digest.as_slice() != expected.as_slice() {
-            return Err("candidate telemetry payload digest mismatch".to_owned());
-        }
-        let payload: crate::TelemetryPayload =
-            serde_json::from_str(&payload_json).map_err(|e| format!("decode payload row: {e}"))?;
+    for (source, event_id) in payloads {
+        let grant = grants
+            .get(&source)
+            .ok_or_else(|| format!("candidate telemetry payload grant missing for {source}"))?;
+        let binding = TelemetryBinding {
+            source_id: ExtensionId::parse(&source).map_err(|error| error.to_string())?,
+            native_source_id: None,
+        };
+        let payload: TelemetryPayload = archive
+            .read_telemetry_payload(&binding, &event_id, grant)
+            .map_err(|error| format!("authorized candidate telemetry payload read: {error}"))?
+            .ok_or_else(|| {
+                format!("candidate telemetry payload missing for {source}/{event_id}")
+            })?;
         text_bytes = text_bytes
             .saturating_add(payload.input.as_deref().map(str::len).unwrap_or(0) as u64)
             .saturating_add(payload.output.as_deref().map(str::len).unwrap_or(0) as u64);
@@ -3503,24 +3544,103 @@ fn verify_candidate_telemetry_rows(
 }
 
 fn candidate_payload_table(connection: &Connection) -> Result<Value, String> {
-    let rows: i64 = connection
-        .query_row("SELECT COUNT(*) FROM d14_payloads", [], |row| row.get(0))
-        .map_err(|e| format!("count candidate payload rows: {e}"))?;
-    let raw_bytes: i64 = connection
+    let (
+        rows,
+        raw_bytes,
+        compressed_frame_bytes,
+        payload_digest_bytes,
+        frame_digest_bytes,
+        grant_binding_bytes,
+        grant_access_domain_bytes,
+        event_mapping_bytes,
+        request_mapping_bytes,
+    ): (i64, i64, i64, i64, i64, i64, i64, i64, i64) = connection
         .query_row(
-            "SELECT COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) FROM d14_payloads",
+            "SELECT COUNT(*), COALESCE(SUM(uncompressed_len), 0),
+                    COALESCE(SUM(length(payload_frame)), 0),
+                    COALESCE(SUM(length(payload_digest)), 0),
+                    COALESCE(SUM(length(frame_digest)), 0),
+                    COALESCE(SUM(length(grant_binding)), 0),
+                    COALESCE(SUM(length(CAST(grant_access_domain AS BLOB))), 0),
+                    COALESCE(SUM(length(CAST(event_id AS BLOB))), 0),
+                    COALESCE(SUM(length(CAST(request_id AS BLOB))), 0)
+             FROM d14_payloads",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            },
+        )
+        .map_err(|error| format!("measure candidate telemetry payload components: {error}"))?;
+    let payload_grant_rows: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM d10_grants WHERE kind = 'telemetry.span_payload'",
             [],
             |row| row.get(0),
         )
-        .map_err(|e| format!("measure candidate payload bytes: {e}"))?;
+        .map_err(|error| format!("count telemetry payload grants: {error}"))?;
+    let (table_allocated_bytes, index_allocated_bytes): (i64, i64) = connection
+        .query_row(
+            "SELECT COALESCE(SUM(CASE WHEN name = 'd14_payloads' THEN pgsize ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN name = 'd14_payloads_by_request' THEN pgsize ELSE 0 END), 0)
+             FROM dbstat WHERE name IN ('d14_payloads', 'd14_payloads_by_request')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|error| format!("measure candidate telemetry table/index pages: {error}"))?;
     Ok(json!({
         "table": "d14_payloads",
         "rows": rows,
         "raw_bytes": raw_bytes,
-        "archived_rows": 0,
-        "unsupported_hot_rows": rows.max(0),
-        "unsupported_hot_raw_bytes": raw_bytes.max(0)
+        "uncompressed_json_bytes": raw_bytes,
+        "compressed_frame_bytes": compressed_frame_bytes,
+        "payload_digest_bytes": payload_digest_bytes,
+        "frame_digest_bytes": frame_digest_bytes,
+        "grant_binding_bytes": grant_binding_bytes,
+        "grant_access_domain_bytes": grant_access_domain_bytes,
+        "event_mapping_bytes": event_mapping_bytes,
+        "request_mapping_bytes": request_mapping_bytes,
+        "payload_grant_rows": payload_grant_rows,
+        "table_allocated_bytes": table_allocated_bytes,
+        "supporting_index_allocated_bytes": index_allocated_bytes,
+        "table_and_index_allocated_bytes": table_allocated_bytes.saturating_add(index_allocated_bytes),
+        "archived_rows": rows,
+        "unsupported_hot_rows": 0,
+        "unsupported_hot_raw_bytes": 0
     }))
+}
+
+fn candidate_metadata_only_layout(destination: &Path, source_main: &Path) -> Result<Value, String> {
+    create_private_dir(destination)?;
+    let metadata_main = destination.join("history.sqlite");
+    d08::copy_sqlite_family(source_main, &metadata_main);
+    d08::assert_quiescent_sqlite_copy(&metadata_main);
+    let connection = Connection::open(&metadata_main)
+        .map_err(|error| format!("open metadata-only candidate copy: {error}"))?;
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             BEGIN IMMEDIATE;
+             DELETE FROM d14_payloads;
+             DELETE FROM d10_grants WHERE kind = 'telemetry.span_payload';
+             DROP TABLE d14_payloads;
+             COMMIT;
+             VACUUM;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .map_err(|error| format!("remove payload rows from measurement copy: {error}"))?;
+    drop(connection);
+    d08::assert_quiescent_sqlite_copy(&metadata_main);
+    Ok(d08::d14_layout_json(destination))
 }
 
 fn reconstruct_candidate_last_batch(
@@ -3717,7 +3837,8 @@ fn admit_candidate_fixture(
         WorkloadProfile::Telemetry(profile) => {
             let legacy_oracle = populate_legacy_profile(profile, baseline)
                 .map_err(|e| format!("{name} baseline telemetry: {e}"))?;
-            let archive_oracle = populate_writer_profile(profile, archive)
+            let payload_grants = issue_candidate_payload_grants(profile, name, archive)?;
+            let archive_oracle = populate_writer_profile(profile, archive, &payload_grants)
                 .map_err(|e| format!("{name} candidate telemetry: {e}"))?;
             checkpoint_truncate(archive.diagnostic_connection(), name)?;
             let canonical = canonical_fixture_oracle(profile)
@@ -3727,7 +3848,7 @@ fn admit_candidate_fixture(
             {
                 return Err(format!("{name} telemetry canonical oracle mismatch"));
             }
-            verify_candidate_telemetry_rows(archive.diagnostic_connection(), &archive_oracle)?;
+            verify_candidate_telemetry_rows(archive, &payload_grants, &archive_oracle)?;
             let payload_table = candidate_payload_table(archive.diagnostic_connection())?;
             let last_batch = reconstruct_candidate_last_batch(archive.diagnostic_connection())?;
             Ok(AdmittedFixture {
@@ -4755,14 +4876,45 @@ pub(crate) fn validate_d14_evidence_structure(evidence: &Value) -> Result<(), St
                     "{context}: payload-heavy omits retained attached payload rows/bytes"
                 ));
             }
-            if blocker.is_none() {
+            let archived_rows = require_u64(payload_table, "archived_rows", &context)?;
+            let hot_rows = require_u64(payload_table, "unsupported_hot_rows", &context)?;
+            let frame_bytes = require_u64(payload_table, "compressed_frame_bytes", &context)?;
+            let table_bytes = require_u64(payload_table, "table_allocated_bytes", &context)?;
+            let index_bytes =
+                require_u64(payload_table, "supporting_index_allocated_bytes", &context)?;
+            if archived_rows != payload_rows || hot_rows != 0 {
                 return Err(format!(
-                    "{context}: payload-heavy omits unsupported hot payload blocker"
+                    "{context}: attached payload rows were dropped or remain unsupported hot"
                 ));
             }
-            if status != "FAIL" || computed_passes {
+            if frame_bytes == 0 || table_bytes == 0 || index_bytes == 0 {
                 return Err(format!(
-                    "{context}: payload-heavy must report honest unsupported payload failure"
+                    "{context}: attached payload frame, table, or index storage is not accounted"
+                ));
+            }
+            if frame_bytes > table_bytes {
+                return Err(format!(
+                    "{context}: attached payload frame bytes exceed payload table allocation"
+                ));
+            }
+            let table_and_index_bytes = table_bytes
+                .checked_add(index_bytes)
+                .ok_or_else(|| format!("{context}: payload table/index allocation overflow"))?;
+            if require_u64(payload_table, "table_and_index_allocated_bytes", &context)?
+                != table_and_index_bytes
+            {
+                return Err(format!(
+                    "{context}: attached payload table/index allocation total is inconsistent"
+                ));
+            }
+            if table_and_index_bytes > archive_allocated {
+                return Err(format!(
+                    "{context}: attached payload table/index allocation exceeds full archive allocation"
+                ));
+            }
+            if (status == "PASS") != computed_passes {
+                return Err(format!(
+                    "{context}: payload-heavy status must report the actual unchanged size gate"
                 ));
             }
         }
@@ -5032,20 +5184,34 @@ fn d14_synthetic_evidence(payload_failure: bool) -> Value {
     let fixture_digest = "b".repeat(64);
     let mut workloads = Vec::new();
     for name in D14_WORKLOAD_ORDER {
-        let baseline = 1000u64;
-        let (archive, status, blocker, payload_table) = if name == "payload-heavy" {
-            if payload_failure {
-                (
-                    800u64,
-                    "FAIL",
-                    Some("attached telemetry payload bytes exceed the supported archiving bound"),
-                    Some(json!({"rows": 4000, "raw_bytes": 16_384_000})),
-                )
-            } else {
-                (250u64, "PASS", None, None)
-            }
+        let baseline = if name == "payload-heavy" {
+            40_000_000u64
         } else {
-            (250u64, "PASS", None, None)
+            1000u64
+        };
+        let (archive, status, payload_table) = if name == "payload-heavy" {
+            let archive = if payload_failure {
+                12_800_000u64
+            } else {
+                10_000_000u64
+            };
+            let payload_table = json!({
+                "rows": 4000,
+                "raw_bytes": 16_384_000,
+                "archived_rows": 4000,
+                "unsupported_hot_rows": 0,
+                "compressed_frame_bytes": 8_300_000,
+                "table_allocated_bytes": 8_900_000,
+                "supporting_index_allocated_bytes": 128_000,
+                "table_and_index_allocated_bytes": 9_028_000
+            });
+            (
+                archive,
+                if payload_failure { "FAIL" } else { "PASS" },
+                Some(payload_table),
+            )
+        } else {
+            (250u64, "PASS", None)
         };
         let passes = archive.saturating_mul(100) <= baseline.saturating_mul(30);
         let sealed_archive = archive.saturating_add(10);
@@ -5110,9 +5276,6 @@ fn d14_synthetic_evidence(payload_failure: bool) -> Value {
             },
             "reclamation": reclamation
         });
-        if let Some(blocker) = blocker {
-            entry["payload_blocker"] = json!(blocker);
-        }
         if let Some(payload_table) = payload_table {
             entry["payload_table"] = payload_table;
         }
@@ -5164,7 +5327,7 @@ fn d14_synthetic_evidence(payload_failure: bool) -> Value {
         "workloads": workloads,
         "overall_size_gate_status": overall,
         "blockers": if payload_failure {
-            json!(["payload-heavy: unsupported attached hot payload bytes"])
+            json!(["payload-heavy: size gate FAIL"])
         } else {
             json!([])
         },
