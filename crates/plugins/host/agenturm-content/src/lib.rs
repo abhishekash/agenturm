@@ -190,6 +190,7 @@ pub enum ContentProviderContract {
     Claude,
     Kiro,
     OpenCode,
+    Generic,
 }
 
 type Harness = ContentProviderContract;
@@ -202,6 +203,7 @@ impl ContentProviderContract {
             Self::Claude => ContentKind::ClaudeUserText,
             Self::Kiro => ContentKind::KiroUserText,
             Self::OpenCode => ContentKind::OpenCodeUserText,
+            Self::Generic => ContentKind::GenericUserText,
         }
     }
 
@@ -212,6 +214,7 @@ impl ContentProviderContract {
             Self::Claude => "Claude Code",
             Self::Kiro => "Kiro",
             Self::OpenCode => "OpenCode",
+            Self::Generic => "Configured source",
         }
     }
 
@@ -222,6 +225,7 @@ impl ContentProviderContract {
             Self::Claude => b"agenturm.claude-user-text-preview/1",
             Self::Kiro => b"agenturm.kiro-user-text-preview/1",
             Self::OpenCode => b"agenturm.opencode-user-text-preview/1",
+            Self::Generic => b"agenturm.generic-user-text-preview/1",
         }
     }
 }
@@ -1161,7 +1165,8 @@ impl BoundSource {
                 "Prompt preview requires a SHA-256-pinned adapter in catalog configuration".into(),
             );
         }
-        let (file, stamp) = open_member(&source.source_root, harness)?;
+        let member = source_member_path(&source.source_root, harness);
+        let (file, stamp) = open_member(&member, harness)?;
         let scope = source_scope(
             source_id,
             &source,
@@ -1174,7 +1179,7 @@ impl BoundSource {
             stamp,
             scope,
             harness,
-            source_path: source.source_root,
+            source_path: member,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             operation_kind: None,
             opencode_stamp: None,
@@ -1205,7 +1210,8 @@ impl BoundSource {
                 "Prompt preview requires a SHA-256-pinned adapter in catalog configuration".into(),
             );
         }
-        let (file, stamp) = open_member(&source.source_root, harness)?;
+        let member = source_member_path(&source.source_root, harness);
+        let (file, stamp) = open_member(&member, harness)?;
         let operation = operation_kind
             .map(|kind| operation_definition(harness, kind))
             .transpose()?;
@@ -1222,7 +1228,7 @@ impl BoundSource {
             stamp,
             scope,
             harness,
-            source_path: source.source_root,
+            source_path: member,
             operation_kind,
             opencode_stamp: None,
         })
@@ -1241,6 +1247,26 @@ impl BoundSource {
             .any(|(_, row)| row.cursor != first.cursor || row.session_id != first.session_id)
         {
             return Err(SOURCE_CHANGED.into());
+        }
+        if self.harness == Harness::Generic {
+            if evidence.len() != 1 {
+                return Err("Generic prompt preview requires one committed user message".into());
+            }
+            if !self.stamp.matches(&self.file) {
+                return Err(SOURCE_CHANGED.into());
+            }
+            let mut bytes = Vec::new();
+            (&mut self.file)
+                .take((MAX_TEXT_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|_| SOURCE_CHANGED)?;
+            if bytes.len() > MAX_TEXT_BYTES || !self.stamp.matches(&self.file) {
+                return Err("Content is unavailable within the preview text limit".into());
+            }
+            let text = String::from_utf8(bytes)
+                .map_err(|_| "Content is unavailable within the preview text limit")?;
+            let preview = bounded_local_prompt(text, MAX_TEXT_BYTES)?;
+            return Ok(BTreeMap::from([(evidence[0].0.clone(), preview)]));
         }
         if self.harness == Harness::OpenCode {
             let candidates = evidence
@@ -1507,7 +1533,7 @@ impl BoundSource {
                 }
                 Header::Claude(header.session_id)
             }
-            Harness::OpenCode => return Err(SOURCE_CHANGED.into()),
+            Harness::OpenCode | Harness::Generic => return Err(SOURCE_CHANGED.into()),
             Harness::Kiro => {
                 let session = self
                     .source_path
@@ -2972,16 +2998,30 @@ fn text_preview(content: UserContent) -> Result<String, String> {
     bounded_local_prompt(text, MAX_TEXT_BYTES)
 }
 
+fn source_member_path(root: &Path, harness: Harness) -> PathBuf {
+    if harness == Harness::Generic {
+        root.join("source.txt")
+    } else {
+        root.to_path_buf()
+    }
+}
+
 fn open_member(path: &Path, harness: Harness) -> Result<(File, FileIdentity), String> {
     let unavailable = "cannot open the configured source member without following links";
+    let plain = harness == Harness::Generic;
     if !path.is_absolute()
         || path
             .components()
             .any(|component| !matches!(component, Component::RootDir | Component::Normal(_)))
-        || (harness != Harness::OpenCode
+        || (!plain
+            && harness != Harness::OpenCode
             && path.extension().and_then(|extension| extension.to_str()) != Some("jsonl"))
     {
-        return Err("Content preview requires one configured JSONL file".into());
+        return Err(if plain {
+            "Content preview requires one configured source.txt file".into()
+        } else {
+            "Content preview requires one configured JSONL file".into()
+        });
     }
     RegularFile::open_no_follow(path)
         .map(RegularFile::into_parts)
@@ -4555,6 +4595,138 @@ mod portable_prompt_proof_tests {
             duplicate,
             format!("Content provider plugin ID is already registered: {plugin_id}")
         );
+    }
+
+    #[test]
+    fn registered_generic_provider_lists_reveals_and_revokes_through_registry() {
+        let mut fixture = PromptFixture::build();
+        let plugin_id = "fixture.v2-h01-sixth";
+        let source_id = "harness.v2-h01-sixth";
+        let source = ExtensionId::parse(source_id).unwrap();
+        let session_id = "sixth-session-003";
+        let event_id = "sixth-event-1";
+        let sentinel = "SIXTH_PRIVATE_SENTINEL_4d2b";
+        let prompt = format!("synthetic sixth private prompt {sentinel}\n");
+        let source_root = fixture.root.root().join("sixth-source");
+        fs::create_dir_all(&source_root).unwrap();
+        fs::write(
+            source_root.join("source.txt"),
+            format!("{prompt}\u{0007}\u{202e}"),
+        )
+        .unwrap();
+        ObservationStore::commit(
+            &mut fixture.store,
+            source_id,
+            None,
+            "sixth-cursor-1",
+            &[Observation {
+                harness_id: source.clone(),
+                event_id: event_id.into(),
+                revision: 0,
+                identity: ObservationIdentity::session(session_id),
+                observed_at_unix_ns: BASE_NS,
+                kind: ObservationKind::Message {
+                    role: "user".into(),
+                },
+            }],
+        )
+        .unwrap();
+
+        let plugin = ExtensionId::parse(plugin_id).unwrap();
+        let mut registry = ContentProviderRegistry::new();
+        registry
+            .register(ContentProviderDescriptor::new(
+                plugin,
+                ContentProviderContract::Generic,
+            ))
+            .unwrap();
+        let resolver = |id: &ExtensionId| -> Result<ResolvedSource, String> {
+            if id != &source {
+                return Err("source is not configured".into());
+            }
+            Ok(ResolvedSource {
+                source_id: source_id.into(),
+                plugin_id: plugin_id.into(),
+                plugin_host: fixture.root.root().join("plugin-host"),
+                adapter: fixture.root.root().join("adapter"),
+                artifact_sha256: Some("a".repeat(64)),
+                features: Some(FEATURES.iter().map(|feature| (*feature).into()).collect()),
+                source_root: source_root.clone(),
+            })
+        };
+
+        let references =
+            list_with_registry(&registry, &fixture.store, &resolver, &source, session_id).unwrap();
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0].event_id, event_id);
+        assert_eq!(references[0].turn_id, "");
+        assert_eq!(references[0].observed_at_unix_ns, BASE_NS);
+        assert!(
+            !serde_json::to_string(&references)
+                .unwrap()
+                .contains(sentinel)
+        );
+
+        let reference = &references[0];
+        let mut output = Vec::new();
+        reveal_selected_prompt_with_registry(
+            &registry,
+            &fixture.store,
+            &resolver,
+            &source,
+            PromptSelection {
+                session_id: Some(session_id),
+                worker_id: None,
+                event_id: &reference.event_id,
+                revision: reference.revision,
+                snapshot_id: reference.snapshot_id,
+                history_identity: reference.history_identity.as_deref(),
+            },
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(serde_json::from_slice::<String>(&output).unwrap(), prompt);
+
+        let denied =
+            list_for_worker(&fixture.store, &resolver, &source, session_id, None).unwrap_err();
+        assert_eq!(denied, "Prompt preview requires a supported pinned source");
+        assert!(!denied.contains(sentinel));
+
+        let scope = bind_with_registry(&registry, &resolver, &source, None)
+            .unwrap()
+            .scope()
+            .clone();
+        assert_eq!(scope.kind(), ContentKind::GenericUserText);
+        let grant = fixture.store.grant_content(&scope).unwrap();
+        fixture.store.verify_content_grant(&scope, &grant).unwrap();
+        assert!(
+            fixture
+                .store
+                .revoke_content(&source, ContentKind::GenericUserText)
+                .unwrap()
+        );
+        assert!(
+            fixture
+                .store
+                .current_content_grant(&scope)
+                .unwrap()
+                .is_none()
+        );
+        let error = bind_with_registry(
+            &registry,
+            &resolver,
+            &source,
+            Some(OperationDetailKind::Edit),
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("Operation details require"), "{error}");
+        assert!(!error.contains(sentinel));
+
+        fs::remove_file(source_root.join("source.txt")).unwrap();
+        let error = list_with_registry(&registry, &fixture.store, &resolver, &source, session_id)
+            .unwrap_err();
+        assert!(!error.contains(sentinel));
     }
 
     #[test]

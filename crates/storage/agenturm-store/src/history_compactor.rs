@@ -48,6 +48,7 @@ pub(crate) enum ArchiveGrantTarget {
     ClaudeUserText,
     KiroUserText,
     OpenCodeUserText,
+    GenericUserText,
     CodexMcpPayload,
     ClaudeMcpPayload,
     CodexEditDetail,
@@ -70,6 +71,7 @@ impl ArchiveGrantTarget {
             ContentKind::ClaudeUserText => Some(Self::ClaudeUserText),
             ContentKind::KiroUserText => Some(Self::KiroUserText),
             ContentKind::OpenCodeUserText => Some(Self::OpenCodeUserText),
+            ContentKind::GenericUserText => Some(Self::GenericUserText),
             ContentKind::CodexMcpPayload => Some(Self::CodexMcpPayload),
             ContentKind::ClaudeMcpPayload => Some(Self::ClaudeMcpPayload),
             ContentKind::CodexEditDetail => Some(Self::CodexEditDetail),
@@ -100,6 +102,7 @@ impl ArchiveGrantTarget {
             Self::ClaudeUserText => "claude.user_text",
             Self::KiroUserText => "kiro.user_text",
             Self::OpenCodeUserText => "opencode.user_text",
+            Self::GenericUserText => "generic.user_text",
             Self::CodexMcpPayload => "codex.mcp_payload",
             Self::ClaudeMcpPayload => "claude.mcp_payload",
             Self::CodexEditDetail => "codex.edit_detail",
@@ -121,7 +124,8 @@ impl ArchiveGrantTarget {
             | Self::CodexUserText
             | Self::ClaudeUserText
             | Self::KiroUserText
-            | Self::OpenCodeUserText => crate::v2_kind::KIND_CODE_MESSAGE,
+            | Self::OpenCodeUserText
+            | Self::GenericUserText => crate::v2_kind::KIND_CODE_MESSAGE,
             Self::CodexMcpPayload | Self::ClaudeMcpPayload => crate::v2_kind::KIND_CODE_MCP_CALL,
             Self::CodexEditDetail | Self::ClaudeEditDetail => crate::v2_kind::KIND_CODE_FILE_EDIT,
             Self::PiEditDetail | Self::OpenCodeEditDetail => crate::v2_kind::KIND_CODE_FILE_CHANGE,

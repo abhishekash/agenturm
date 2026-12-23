@@ -89,6 +89,11 @@ impl super::content_preview::ContentSourceConfig for CachedPromptContent {
     ) -> Result<agenturm_content::ResolvedSource, String> {
         self.config.content_source(id)
     }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn content_provider_registry(&self) -> agenturm_content::ContentProviderRegistry {
+        self.config.content_provider_registry()
+    }
 }
 
 #[derive(Default)]
@@ -203,6 +208,22 @@ impl super::content_preview::ContentSourceConfig for LiveStartup {
             Some(Ok(config)) => config.content_source(id),
             Some(Err(error)) => Err(error),
             None => path.resolve_content_source(id),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn content_provider_registry(&self) -> agenturm_content::ContentProviderRegistry {
+        let Ok(status) = self.status.lock() else {
+            return agenturm_content::ContentProviderRegistry::bundled();
+        };
+        let Ok(status) = self.config_ready.wait_while(status, |status| {
+            status.config.is_none() && status.startup_error.is_none()
+        }) else {
+            return agenturm_content::ContentProviderRegistry::bundled();
+        };
+        match &status.content {
+            Some(Ok(config)) => config.content_provider_registry(),
+            _ => agenturm_content::ContentProviderRegistry::bundled(),
         }
     }
 }

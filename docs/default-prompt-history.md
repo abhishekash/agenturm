@@ -9,7 +9,8 @@ reading is available on Linux and macOS.
 
 The prompt reader stays open until you close it or choose another prompt. There
 is no display timeout or acknowledgement step. Prompt text is read from the
-existing native source and is not copied elsewhere or sent off the machine.
+existing native source or the configured third-party provider's pinned source
+file and is not copied elsewhere or sent off the machine.
 Exact source, session/worker, event, revision and retained-history checks still
 apply so the selected prompt cannot silently become a different one. The reader
 sanitizes terminal control characters and enforces a size limit, but does not

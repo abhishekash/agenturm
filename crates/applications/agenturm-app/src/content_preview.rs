@@ -21,6 +21,10 @@ pub trait ContentSourceConfig {
         &self,
         id: &ExtensionId,
     ) -> Result<agenturm_content::ResolvedSource, String>;
+
+    fn content_provider_registry(&self) -> agenturm_content::ContentProviderRegistry {
+        agenturm_content::ContentProviderRegistry::bundled()
+    }
 }
 
 /// On platforms without portable prompt proofs the trait carries no reads.
@@ -35,6 +39,13 @@ impl ContentSourceConfig for Path {
     ) -> Result<agenturm_content::ResolvedSource, String> {
         crate::load_collection_config_mode(self, false)?.content_source(id)
     }
+
+    fn content_provider_registry(&self) -> agenturm_content::ContentProviderRegistry {
+        crate::load_collection_config_mode(self, false).map_or_else(
+            |_| agenturm_content::ContentProviderRegistry::bundled(),
+            |config| config.content_provider_registry(),
+        )
+    }
 }
 
 impl ContentSourceConfig for PathBuf {
@@ -44,6 +55,10 @@ impl ContentSourceConfig for PathBuf {
         id: &ExtensionId,
     ) -> Result<agenturm_content::ResolvedSource, String> {
         self.as_path().resolve_content_source(id)
+    }
+
+    fn content_provider_registry(&self) -> agenturm_content::ContentProviderRegistry {
+        self.as_path().content_provider_registry()
     }
 }
 
@@ -246,7 +261,15 @@ pub(crate) fn list_user_prompts(
         opened = Store::open_read_only(db).map_err(|error| error.to_string())?;
         &opened
     };
-    agenturm_content::list_for_worker(store, &source_resolver(config), source, session, worker)
+    let registry = config.content_provider_registry();
+    agenturm_content::list_for_worker_with_registry(
+        &registry,
+        store,
+        &source_resolver(config),
+        source,
+        session,
+        worker,
+    )
 }
 
 /// Sends an exact locally selected prompt after proving its source bytes.
@@ -278,7 +301,9 @@ pub(super) fn with_verified_prompt<T>(
     consume: impl FnOnce(&agenturm_content::VerifiedPrompt) -> T,
 ) -> Result<T, String> {
     let store = open_store(db)?;
-    agenturm_content::with_selected_prompt(
+    let registry = config.content_provider_registry();
+    agenturm_content::with_selected_prompt_with_registry(
+        &registry,
         &store,
         &source_resolver(config),
         source_id,
@@ -303,7 +328,9 @@ fn reveal_prompt_selection(
     selection: agenturm_content::PromptSelection<'_>,
     output: &mut dyn Write,
 ) -> Result<(), String> {
-    agenturm_content::reveal_selected_prompt(
+    let registry = config.content_provider_registry();
+    agenturm_content::reveal_selected_prompt_with_registry(
+        &registry,
         writer,
         &source_resolver(config),
         source_id,
@@ -406,7 +433,9 @@ pub(super) fn reveal_review_edit(
             opened = open_store(db)?;
             &opened
         };
-        agenturm_content::with_verified_edit(
+        let registry = config.content_provider_registry();
+        agenturm_content::with_verified_edit_with_registry(
+            &registry,
             store,
             &source_resolver(config),
             &source,
@@ -617,7 +646,9 @@ mod operations {
     pub(super) fn execute(options: &ContentOptions, output: &mut dyn Write) -> Result<(), String> {
         match &options.action {
             Action::Binding { config, kind } => {
-                let source = agenturm_content::bind(
+                let registry = config.content_provider_registry();
+                let source = agenturm_content::bind_with_registry(
+                    &registry,
                     &source_resolver(config),
                     &options.source_id,
                     kind.map(content_kind),
@@ -645,7 +676,9 @@ mod operations {
             }
             Action::Grant { config, kind } => {
                 let mut store = open_store(&options.db)?;
-                let source = agenturm_content::bind(
+                let registry = config.content_provider_registry();
+                let source = agenturm_content::bind_with_registry(
+                    &registry,
                     &source_resolver(config),
                     &options.source_id,
                     kind.map(content_kind),
@@ -676,22 +709,26 @@ mod operations {
                 operation_id,
                 event_id,
                 revision,
-            } => agenturm_content::reveal_operation_fenced(
-                &open_store(&options.db)?,
-                &source_resolver(config),
-                &options.source_id,
-                content_kind(*kind),
-                &CodexOperationSelection {
-                    session_id,
-                    worker_id: None,
-                    turn_id: turn_id.as_deref(),
-                    operation_id,
-                    event_id,
-                    revision: *revision,
-                },
-                output,
-                false,
-            ),
+            } => {
+                let registry = config.content_provider_registry();
+                agenturm_content::reveal_operation_fenced_with_registry(
+                    &registry,
+                    &open_store(&options.db)?,
+                    &source_resolver(config),
+                    &options.source_id,
+                    content_kind(*kind),
+                    &CodexOperationSelection {
+                        session_id,
+                        worker_id: None,
+                        turn_id: turn_id.as_deref(),
+                        operation_id,
+                        event_id,
+                        revision: *revision,
+                    },
+                    output,
+                    false,
+                )
+            }
         }
     }
 
@@ -755,7 +792,9 @@ mod operations {
         } else {
             shared_kind(kind)
         };
-        agenturm_content::reveal_operation_fenced(
+        let registry = config.content_provider_registry();
+        agenturm_content::reveal_operation_fenced_with_registry(
+            &registry,
             store,
             &source_resolver(config),
             source,
