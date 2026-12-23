@@ -3321,9 +3321,29 @@ fn issue_candidate_replay_grant(archive: &mut CandidateStore) -> Result<Candidat
 }
 
 fn checkpoint_truncate(connection: &Connection, context: &str) -> Result<(), String> {
-    connection
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-        .map_err(|e| format!("WAL checkpoint {context}: {e}"))
+    let status: (i64, i64, i64) = connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| format!("WAL checkpoint {context}: {e}"))?;
+    validate_checkpoint_truncate_status(context, status)
+}
+
+fn validate_checkpoint_truncate_status(
+    context: &str,
+    (busy, log_frames, checkpointed_frames): (i64, i64, i64),
+) -> Result<(), String> {
+    if busy != 0 {
+        return Err(format!(
+            "WAL checkpoint {context} was busy (busy={busy}, log_frames={log_frames}, checkpointed_frames={checkpointed_frames})"
+        ));
+    }
+    if log_frames != 0 || checkpointed_frames != 0 {
+        return Err(format!(
+            "WAL checkpoint {context} was incomplete (busy={busy}, log_frames={log_frames}, checkpointed_frames={checkpointed_frames})"
+        ));
+    }
+    Ok(())
 }
 
 fn admit_candidate_tool_heavy(
@@ -5195,6 +5215,9 @@ mod v2_d08r_safety;
 #[cfg(test)]
 #[path = "v2_d14_atomic.rs"]
 mod v2_d14_atomic;
+#[cfg(test)]
+#[path = "v2_d14_checkpoint.rs"]
+mod v2_d14_checkpoint;
 #[cfg(test)]
 #[path = "v2_d14_cost.rs"]
 mod v2_d14_cost;
