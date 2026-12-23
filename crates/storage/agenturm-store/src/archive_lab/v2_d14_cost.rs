@@ -282,3 +282,26 @@ fn v2_d14_cost_compaction_query_work_stays_linear_in_owner_rows() {
     drop(baseline);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn v2_d14_cost_rejects_unapproved_read_page_shape() {
+    let evidence = d14_synthetic_evidence(true);
+
+    let mut oversized_page = evidence.clone();
+    oversized_page["workloads"][0]["reads"]["pages"][0]["limit"] = json!(128);
+    let error = validate_d14_evidence_structure(&oversized_page)
+        .expect_err("page limit outside the approved measured shape must not pass");
+    assert!(
+        error.contains("approved page shape"),
+        "unexpected error: {error}"
+    );
+
+    let mut stale_revisions = evidence;
+    stale_revisions["workloads"][0]["reads"]["pages"][1]["latest_revision_only"] = json!(false);
+    let error = validate_d14_evidence_structure(&stale_revisions)
+        .expect_err("read page without latest revision selection must not pass");
+    assert!(
+        error.contains("approved page shape"),
+        "unexpected error: {error}"
+    );
+}

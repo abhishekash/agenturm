@@ -70,6 +70,7 @@ pub(crate) const D14_ARCHIVE_FRACTION_NUMERATOR: u64 = 30;
 pub(crate) const D14_ARCHIVE_FRACTION_DENOMINATOR: u64 = 100;
 pub(crate) const SPARSE_LOCATOR_LIMIT: usize = 536;
 pub(crate) const CONTINUOUS_LOCATOR_LIMIT: usize = 136;
+pub(crate) const D14_BOUNDED_READ_LIMIT: usize = 16;
 pub(crate) const VM_STEP_LIMIT: u64 = 65_536;
 pub(crate) const SPARSE_PAGER_LIMIT: u64 = 4_096;
 pub(crate) const CONTINUOUS_PAGER_LIMIT: u64 = 2_048;
@@ -1709,8 +1710,24 @@ fn cleanup_reclaim_staging(parent: &Path, euid: u32) -> Result<(), String> {
             return Err("unrecognized reclamation staging directory blocks recovery".to_owned());
         }
         let marker = path.join("owner");
-        let marker_metadata = fs::symlink_metadata(&marker)
-            .map_err(|_| "stale reclamation staging lacks private owner marker".to_owned())?;
+        let marker_metadata = match fs::symlink_metadata(&marker) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut entries = fs::read_dir(&path).map_err(|_| {
+                    "stale reclamation staging lacks private owner marker".to_owned()
+                })?;
+                if entries.next().is_some() {
+                    return Err("stale reclamation staging lacks private owner marker".to_owned());
+                }
+                fs::remove_dir(&path).map_err(|_| {
+                    "remove empty interrupted reclamation staging after restart".to_owned()
+                })?;
+                continue;
+            }
+            Err(_) => {
+                return Err("stale reclamation staging lacks private owner marker".to_owned());
+            }
+        };
         if !is_owner_only_file(&marker_metadata, euid) {
             return Err("stale reclamation staging marker is not owner-only".to_owned());
         }
@@ -3677,7 +3694,7 @@ fn collect_candidate_read_evidence(
                     std::slice::from_ref(&owner),
                     true,
                     budget,
-                    128,
+                    D14_BOUNDED_READ_LIMIT,
                 )?);
             }
         }
@@ -3698,7 +3715,7 @@ fn collect_candidate_read_evidence(
                     std::slice::from_ref(&owner),
                     true,
                     budget,
-                    128,
+                    D14_BOUNDED_READ_LIMIT,
                 )?);
             }
         }
@@ -3733,7 +3750,7 @@ fn collect_candidate_read_evidence(
                     std::slice::from_ref(&metric_owner),
                     true,
                     budget,
-                    128,
+                    D14_BOUNDED_READ_LIMIT,
                 )?);
                 reads.push(read_candidate_one_page(
                     archive,
@@ -3742,7 +3759,7 @@ fn collect_candidate_read_evidence(
                     &[span_owner.clone(), summary_owner.clone()],
                     true,
                     budget,
-                    128,
+                    D14_BOUNDED_READ_LIMIT,
                 )?);
             }
         }
@@ -4002,6 +4019,13 @@ fn validate_read_pages(value: &Value, context: &str) -> Result<(), String> {
         {
             return Err(format!(
                 "{context}: read budgets differ from pinned approval limits"
+            ));
+        }
+        if require_u64(page, "limit", context)? != D14_BOUNDED_READ_LIMIT as u64
+            || page.get("latest_revision_only").and_then(Value::as_bool) != Some(true)
+        {
+            return Err(format!(
+                "{context}: bounded read does not use the approved page shape"
             ));
         }
         if page.get("coverage").and_then(Value::as_str) != Some("complete") {
@@ -4699,6 +4723,8 @@ fn synthetic_read_page(workload: &str, candidate_sha: &str) -> Value {
             "max_block_reads": block_reads,
             "max_candidate_keys": 4096
         },
+        "limit": D14_BOUNDED_READ_LIMIT,
+        "latest_revision_only": true,
         "coverage": "complete",
         "work": {"statement_steps": 12, "block_reads": 1},
         "result_count": 1

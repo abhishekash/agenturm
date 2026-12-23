@@ -747,6 +747,7 @@ D14_SCHEMA = "agenturm-storage-v2-d14-evidence/1"
 D14_CHECKSUM_SCHEMA = "agenturm-storage-v2-d14-checksums/1"
 D14_ATTESTATION_SCHEMA = "agenturm-storage-v2-d14-attestation/1"
 D14_SEED = 35035
+D14_BOUNDED_READ_LIMIT = 16
 D14_WORKLOAD_ORDER = (
     "tool-heavy",
     "tiny",
@@ -958,6 +959,8 @@ def _d14_read_pages(value, label, failures):
             for key, value_limit in expected.items():
                 if budgets.get(key) != value_limit:
                     _d14_fail(failures, f"{label}: {workload} read budget {key} differs from pinned approval")
+        if page.get("limit") != D14_BOUNDED_READ_LIMIT or page.get("latest_revision_only") is not True:
+            _d14_fail(failures, f"{label}: {workload} bounded read does not use the approved page shape")
         if page.get("coverage") != "complete":
             _d14_fail(failures, f"{label}: {workload} bounded read did not complete")
         work = page.get("work")

@@ -502,7 +502,7 @@ class D14ArchiveGateTests(unittest.TestCase):
                         "workload": read_workload,
                         "source_id": "fixture.storage-a",
                         "session_id": "session-0000",
-                        "limit": 128,
+                        "limit": gate.D14_BOUNDED_READ_LIMIT,
                         "latest_revision_only": True,
                         "result_count": 1,
                         "has_more": False,
