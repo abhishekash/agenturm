@@ -268,9 +268,14 @@ does not promote V5 or any candidate format.
   (`admit-before-commit`, `admit-after-commit`, `telemetry-before-commit`,
   `telemetry-after-commit`, `compact-after-journal`, `compact-after-blocks`,
   `recovery-before-commit`); retry/reopen recovers without missed events,
-  duplicated actions, or accepted rejected checkpoints. Disk-full via
-  `PRAGMA max_page_count` returns `SQLITE_FULL`, leaves candidate state
-  byte-for-byte unchanged and cursor unchanged, reopens with integrity intact,
+  duplicated actions, or accepted rejected checkpoints; compact-kill reopens
+  also assert `candidate_counts`: `compact-after-journal` retains four hot rows
+  with zero blocks/directory rows, while `compact-after-blocks` and
+  `recovery-before-commit` publish one directory row, one archived block, and
+  zero hot rows, with retry outcome asserted as first archive or no-op.
+  Disk-full via `PRAGMA max_page_count` returns `SQLITE_FULL`, leaves logical
+  table contents unchanged (row-value table fingerprint; not raw SQLite/WAL/
+  schema/file metadata) and cursor unchanged, reopens with integrity intact,
   and retry commits once (`D08R_DISK_FULL_EVIDENCE page_rows=64 hot_count=2049
   cursor=Some("disk-cursor")`).
 - **D07 access, mixed, corruption, grant revocation, backup/restore**
@@ -281,14 +286,18 @@ does not promote V5 or any candidate format.
   compaction, and exact replay fail/deny; checkpoint/copy/restore preserves
   revocation, leaves a distinct active grant B able to read its archived/hot
   evidence, and rejects old grant A; mixed hot/archived and restored rows match
-  V1 row-for-row; corrupt block frames, directory rows, hot payloads, missing
-  directory rows, and revision-index tampering are rejected by integrity,
-  reads, exact replay, and backup preflight while an uncorrupted source still
-  passes preflight.
+  V1 row-for-row; corrupt block frames, directory rows, and hot payloads are
+  rejected by integrity, reads, and backup preflight, with corrupt hot payloads
+  also rejected by exact replay; missing directory rows and revision-index
+  tampering are rejected by integrity and backup preflight (`open_existing`
+  alone does not certify integrity); an uncorrupted source still passes
+  preflight.
 - **Strict pager runtime evidence** (isolated child
   `v2_d08r_strict_pager_child_probe`, parent
   `v2_d08r_strict_pager_runtime_proof_on_candidate`):
-  `strict_pager_runtime_bound_status=BLOCKED`. Raw marker:
+  `strict_pager_runtime_bound_status=BLOCKED` (computed by the child from the
+  six verdicts; both child and parent assert the computed verdicts). Raw
+  marker:
   `baseline_pager=16 baseline_engine_grants=22 attached_grants=19
   attached_lookup_grants=0 detached_grants=3 detached_caches=1
   baseline_work_pager=16 baseline_statements=13 baseline_vm_steps=366
@@ -306,10 +315,14 @@ does not promote V5 or any candidate format.
   is also Blocked (`fresh_pager=16 fresh_engine_grants=22
   fresh_exact_verdict=Blocked`) because candidate `open_existing` performs
   version/journal recovery before the measurement reset window; sampled budget
-  `1` yields `sampled_outcome=interrupted_fail_closed` (`sampled_pager=2
-  sampled_work_pager=2 sampled_engine_grants=5 sampled_overshoot=1
+  `1` yields `sampled_outcome=interrupted_fail_closed` (`sampled_pager=2`
+  outer pager acquisitions; `sampled_engine_grants=5 sampled_overshoot=1
   sampled_hard_verdict=Blocked sampled_runtime_verdict=Blocked`) rather than
-  `Incomplete`. The exact cap is a test proof mechanism, not a product
+  `Incomplete`. The parent asserts `baseline_exact_verdict=Blocked`,
+  `exact_hard_bound_verdict=Pass`, `exact_runtime_verdict=Blocked`,
+  `fresh_exact_verdict=Blocked`, and both sampled verdicts as `Blocked`, then
+  recomputes the status from the parsed verdicts. The exact cap is a test proof
+  mechanism, not a product
   threshold; D13 measured pager ceilings (4096/2048) are not hard runtime
   bounds.
 - **Strict decode-memory evidence** (isolated child
@@ -323,8 +336,10 @@ does not promote V5 or any candidate format.
   `frame_limit_bytes=524344 header_bytes=56 block_reads=1 decoded_records=64
   decoded_bytes=34455 peak_requested_bytes=114303 retained_requested_bytes=36577
   bytes_allocated=395217 alloc_calls=3062 dealloc_calls=2744 realloc_calls=14
-  stack_scratch_bytes=16384`; process peak was `measured_process_peak_kib=26456`
-  in the final run (varies by run). An oversize frame (`frame_len=524345
+  declared_stack_scratch_bytes=16384` (the stack scratch value is the declared
+  source constant `DECOMPRESS_STACK_SCRATCH_BYTES`, not a runtime stack
+  measurement); process peak `measured_process_peak_kib` was observed in the
+  range 26,456–27,328 KiB across runs (varies by run). An oversize frame (`frame_len=524345
   limit=524344`) is rejected as corrupt before decoding (`bytes_allocated=7447
   peak_delta_bytes=3504 alloc_calls=124`). Controls prove `Missing` approval
   yields `Blocked`, compare only approved numeric limits, and reject the

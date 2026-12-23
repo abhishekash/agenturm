@@ -173,7 +173,7 @@ fn candidate_source_key(archive: &CandidateStore, source: &str) -> Result<i64, S
         .map_err(|e| format!("candidate source key {source}: {e}"))
 }
 
-fn candidate_counts(archive: &CandidateStore) -> Result<(i64, i64, i64, i64), String> {
+fn candidate_counts(archive: &CandidateStore) -> Result<(i64, i64, i64, i64, i64), String> {
     let connection = archive.diagnostic_connection();
     let admitted: i64 = connection
         .query_row("SELECT COUNT(*) FROM d14_admitted_batches", [], |row| {
@@ -191,7 +191,10 @@ fn candidate_counts(archive: &CandidateStore) -> Result<(i64, i64, i64, i64), St
             row.get(0)
         })
         .map_err(|e| format!("block count: {e}"))?;
-    Ok((admitted, hot, payloads, blocks))
+    let directory: i64 = connection
+        .query_row("SELECT COUNT(*) FROM d14_directory", [], |row| row.get(0))
+        .map_err(|e| format!("directory count: {e}"))?;
+    Ok((admitted, hot, payloads, blocks, directory))
 }
 
 fn table_fingerprint(connection: &Connection) -> Result<Vec<String>, String> {
@@ -946,7 +949,7 @@ fn v2_d08r_a04_candidate_kill_interruption_and_recovery_races() {
             );
             assert_eq!(
                 candidate_counts(&reopened).expect("counts"),
-                (0, 0, 0, 0),
+                (0, 0, 0, 0, 0),
                 "pre-commit kill must not persist batches or rows"
             );
             admit_committed(&mut reopened, &batch).expect("retry commit once");
@@ -958,7 +961,7 @@ fn v2_d08r_a04_candidate_kill_interruption_and_recovery_races() {
             );
             assert_eq!(
                 candidate_counts(&reopened).expect("counts"),
-                (1, 1, 0, 0),
+                (1, 1, 0, 0, 0),
                 "post-commit kill must preserve exactly one admitted batch"
             );
             assert!(matches!(
@@ -1016,7 +1019,7 @@ fn v2_d08r_a04_candidate_kill_interruption_and_recovery_races() {
         let payloads = fault_telemetry_payloads();
         let counts_before_retry = candidate_counts(&reopened).expect("telemetry counts");
         if point == "telemetry-before-commit" {
-            assert_eq!(counts_before_retry, (0, 0, 0, 0));
+            assert_eq!(counts_before_retry, (0, 0, 0, 0, 0));
             assert!(
                 matches!(
                     reopened
@@ -1027,7 +1030,7 @@ fn v2_d08r_a04_candidate_kill_interruption_and_recovery_races() {
                 "retry must commit telemetry batch once"
             );
         } else {
-            assert_eq!(counts_before_retry, (1, 1, 1, 0));
+            assert_eq!(counts_before_retry, (1, 1, 1, 0, 0));
             assert!(
                 matches!(
                     reopened
@@ -1039,7 +1042,7 @@ fn v2_d08r_a04_candidate_kill_interruption_and_recovery_races() {
             );
         }
         let counts_after = candidate_counts(&reopened).expect("telemetry counts after");
-        assert_eq!(counts_after, (1, 1, 1, 0));
+        assert_eq!(counts_after, (1, 1, 1, 0, 0));
         assert!(matches!(
             reopened
                 .admit_telemetry_batch(&batch, &binding, &payloads)
@@ -1080,6 +1083,20 @@ fn v2_d08r_a04_candidate_kill_interruption_and_recovery_races() {
 
         let mut reopened = CandidateStore::open_existing(&db).expect("reopen compact kill");
         reopened.check_integrity().expect("compact kill integrity");
+        let expected_counts = if point == "compact-after-journal" {
+            // No block was written before the kill: recovery must retain the
+            // four hot rows and create no archive block/directory row.
+            (1, 4, 0, 0, 0)
+        } else {
+            // Blocks were committed before the kill: reopen recovery must
+            // publish the directory row and delete the hot rows exactly once.
+            (1, 0, 0, 1, 1)
+        };
+        assert_eq!(
+            candidate_counts(&reopened).expect("compact kill counts"),
+            expected_counts,
+            "unexpected counts after reopen for {point}"
+        );
         let owner = grant
             .owner(&reopened, Some("session-fault".into()))
             .expect("compact owner");
@@ -1105,8 +1122,30 @@ fn v2_d08r_a04_candidate_kill_interruption_and_recovery_races() {
         let retry = reopened
             .compact_grant(&grant_on_reopen.handle, &[Some("session-fault".to_owned())])
             .expect("retry compaction after recovery");
-        let _ = retry;
+        let expected_retry = if point == "compact-after-journal" {
+            // Recovery consumed the empty journal; retry performs the first
+            // actual archive of the four retained hot rows.
+            (1, 4, 0, 0)
+        } else {
+            // Blocks were already committed; retry must be a no-op.
+            (0, 0, 0, 0)
+        };
+        assert_eq!(
+            (
+                retry.blocks_written,
+                retry.records_archived,
+                retry.records_stayed_hot,
+                retry.replayed_blocks,
+            ),
+            expected_retry,
+            "retry after recovery must not duplicate archived blocks"
+        );
         reopened.check_integrity().expect("retry compact integrity");
+        assert_eq!(
+            candidate_counts(&reopened).expect("retry compact counts"),
+            (1, 0, 0, 1, 1),
+            "retry must leave one archived block and no hot rows"
+        );
         assert_compacted_rows_once(&reopened, std::slice::from_ref(&owner))
             .expect("rows exactly once after retry compact");
         drop(reopened);
@@ -1114,6 +1153,11 @@ fn v2_d08r_a04_candidate_kill_interruption_and_recovery_races() {
         reopened_again
             .check_integrity()
             .expect("second reopen integrity");
+        assert_eq!(
+            candidate_counts(&reopened_again).expect("second reopen counts"),
+            (1, 0, 0, 1, 1),
+            "second reopen must preserve archived counts"
+        );
         let owner_again = grant
             .owner(&reopened_again, Some("session-fault".into()))
             .expect("owner second reopen");
@@ -1152,7 +1196,8 @@ fn v2_d08r_a04_candidate_disk_full_rolls_back_and_rejected_checkpoints_hold() {
     checkpoint_truncate(archive.diagnostic_connection(), "disk-full seed").expect("checkpoint");
 
     // Rejected checkpoints: wrong cursor and duplicate key leave persisted
-    // state byte-for-byte unchanged and do not advance cursor or receipts.
+    // logical table contents unchanged (row-value fingerprint; not SQLite/WAL
+    // file metadata) and do not advance cursor or receipts.
     let baseline_fingerprint = candidate_state(&archive).expect("baseline state");
     let cursor_batch = make_batch(
         D08R_SOURCE_A,
@@ -2140,7 +2185,7 @@ fn decode_memory_verdict(
     approval: DecodeMemoryApproval,
     measured_peak_requested_bytes: u64,
     measured_retained_requested_bytes: u64,
-    measured_stack_scratch_bytes: u64,
+    stack_scratch_bytes: u64,
     measured_process_peak_kib: u64,
 ) -> ProofVerdict {
     match approval {
@@ -2155,7 +2200,7 @@ fn decode_memory_verdict(
         } => {
             if measured_peak_requested_bytes <= max_peak_requested_bytes
                 && measured_retained_requested_bytes <= max_retained_requested_bytes
-                && measured_stack_scratch_bytes <= max_stack_scratch_bytes
+                && stack_scratch_bytes <= max_stack_scratch_bytes
                 && measured_process_peak_kib <= max_process_peak_kib
             {
                 ProofVerdict::Pass
@@ -2534,9 +2579,38 @@ fn v2_d08r_strict_pager_child_probe() {
     );
     assert!(!sampled_hard_verdict.is_pass());
     assert!(!sampled_runtime_verdict.is_pass());
+    assert!(
+        !baseline_exact_verdict.is_pass(),
+        "baseline exact runtime accounting must remain BLOCKED"
+    );
+    assert!(
+        exact_hard_verdict.is_pass(),
+        "exact PCache cap mechanism must close at the measured grant count"
+    );
+    assert!(
+        !exact_verdict.is_pass(),
+        "exact runtime accounting must remain BLOCKED"
+    );
+    let verdicts = [
+        baseline_exact_verdict,
+        exact_hard_verdict,
+        exact_verdict,
+        fresh_verdict,
+        sampled_hard_verdict,
+        sampled_runtime_verdict,
+    ];
+    let strict_pager_runtime_bound_status = if verdicts.iter().all(|verdict| verdict.is_pass()) {
+        "PASS"
+    } else {
+        "BLOCKED"
+    };
+    assert_eq!(
+        strict_pager_runtime_bound_status, "BLOCKED",
+        "strict pager runtime bound must remain BLOCKED"
+    );
 
     println!(
-        "{PAGER_EVIDENCE_MARKER}strict_pager_runtime_bound_status=BLOCKED baseline_pager={baseline_pager} baseline_engine_grants={} attached_grants={} attached_lookup_grants={} detached_grants={} detached_caches={} baseline_work_pager={} baseline_statements={} baseline_vm_steps={} baseline_callbacks={} baseline_overshoot={} baseline_exact_verdict={} exact_cap={exact_cap} exact_cap_completed=1 exact_denied={} exact_pager={} exact_work_pager={} exact_work_statements={} exact_work_vm_steps={} exact_work_callbacks={} exact_work_overshoot={} exact_hard_bound_verdict={} exact_runtime_verdict={} under_cap_granted={} under_cap_denied={} under_cap_pager={} tiny_cap_granted={} tiny_cap_denied={} tiny_cap_pager={} fresh_pager={} fresh_engine_grants={} fresh_exact_verdict={} sampled_outcome={} sampled_pager={} sampled_work_pager={} sampled_engine_grants={} sampled_overshoot={} sampled_hard_verdict={} sampled_runtime_verdict={}",
+        "{PAGER_EVIDENCE_MARKER}strict_pager_runtime_bound_status={strict_pager_runtime_bound_status} baseline_pager={baseline_pager} baseline_engine_grants={} attached_grants={} attached_lookup_grants={} detached_grants={} detached_caches={} baseline_work_pager={} baseline_statements={} baseline_vm_steps={} baseline_callbacks={} baseline_overshoot={} baseline_exact_verdict={} exact_cap={exact_cap} exact_cap_completed=1 exact_denied={} exact_pager={} exact_work_pager={} exact_work_statements={} exact_work_vm_steps={} exact_work_callbacks={} exact_work_overshoot={} exact_hard_bound_verdict={} exact_runtime_verdict={} under_cap_granted={} under_cap_denied={} under_cap_pager={} tiny_cap_granted={} tiny_cap_denied={} tiny_cap_pager={} fresh_pager={} fresh_engine_grants={} fresh_exact_verdict={} sampled_outcome={} sampled_pager={} sampled_engine_grants={} sampled_overshoot={} sampled_hard_verdict={} sampled_runtime_verdict={}",
         baseline_engine.granted,
         baseline_engine.attached_page_grants,
         baseline_engine.attached_lookup_grants,
@@ -2568,7 +2642,6 @@ fn v2_d08r_strict_pager_child_probe() {
         fresh_verdict.label(),
         sampled_outcome,
         sampled_pager,
-        sampled_pager,
         sampled_run.engine.granted,
         sampled_overshoot,
         sampled_hard_verdict.label(),
@@ -2599,17 +2672,37 @@ fn v2_d08r_strict_pager_runtime_proof_on_candidate() {
         .lines()
         .find_map(|line| line.find(PAGER_EVIDENCE_MARKER).map(|index| &line[index..]))
         .unwrap_or_else(|| panic!("missing {PAGER_EVIDENCE_MARKER} in child output:\n{stdout}"));
-    assert!(
-        evidence.contains("strict_pager_runtime_bound_status=BLOCKED"),
-        "strict pager runtime bound must stay BLOCKED: {evidence}"
+    let fields: BTreeMap<&str, &str> = evidence[PAGER_EVIDENCE_MARKER.len()..]
+        .split_whitespace()
+        .filter_map(|part| part.split_once('='))
+        .collect();
+    let expected_verdicts = [
+        ("baseline_exact_verdict", "Blocked"),
+        ("exact_hard_bound_verdict", "Pass"),
+        ("exact_runtime_verdict", "Blocked"),
+        ("fresh_exact_verdict", "Blocked"),
+        ("sampled_hard_verdict", "Blocked"),
+        ("sampled_runtime_verdict", "Blocked"),
+    ];
+    for (key, expected) in expected_verdicts {
+        let actual = fields
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| panic!("missing {key} in child evidence: {evidence}"));
+        assert_eq!(actual, expected, "unexpected {key}: {evidence}");
+    }
+    let all_verdicts_pass = expected_verdicts
+        .iter()
+        .all(|(key, _)| fields.get(key).copied() == Some("Pass"));
+    let computed_status = if all_verdicts_pass { "PASS" } else { "BLOCKED" };
+    assert_eq!(
+        fields.get("strict_pager_runtime_bound_status").copied(),
+        Some(computed_status),
+        "printed status must equal the status computed from verdicts: {evidence}"
     );
-    assert!(
-        evidence.contains("fresh_exact_verdict=Blocked"),
-        "fresh unpreamed exact accounting must remain BLOCKED: {evidence}"
-    );
-    assert!(
-        evidence.contains("sampled_hard_verdict=Blocked"),
-        "sampled pager evidence must remain BLOCKED: {evidence}"
+    assert_eq!(
+        computed_status, "BLOCKED",
+        "strict pager runtime bound must remain BLOCKED: {evidence}"
     );
     println!("{evidence}");
 }
@@ -2753,8 +2846,8 @@ fn v2_d08r_decode_memory_proof_on_candidate() {
     let (grant, session) = seed_decode_candidate(&path).expect("seed decode candidate");
     let archive = CandidateStore::open_existing(&path).expect("reopen decode candidate");
     let (decoded_bytes, measurement, work) = decode_read_measurement(&archive, &grant, &session);
-    let stack_scratch = DECOMPRESS_STACK_SCRATCH_BYTES as u64;
-    assert!(stack_scratch > 0);
+    let declared_stack_scratch = DECOMPRESS_STACK_SCRATCH_BYTES as u64;
+    assert!(declared_stack_scratch > 0);
     assert!(
         measurement.peak_delta_bytes >= decoded_bytes,
         "decode peak must cover decoded block bytes: {measurement:?} decoded={decoded_bytes}"
@@ -2762,7 +2855,7 @@ fn v2_d08r_decode_memory_proof_on_candidate() {
     assert!(measurement.retained_delta_bytes > 0);
     assert!(measurement.alloc_calls > 0);
     println!(
-        "D08R_DECODE_MEMORY case=candidate_block frame_limit_bytes={MAX_BLOCK_FRAME_BYTES} max_records={MAX_BLOCK_RECORDS} max_uncompressed_bytes={MAX_BLOCK_UNCOMPRESSED_BYTES} header_bytes={HEADER_BYTES} block_reads={} decoded_records={} decoded_bytes={decoded_bytes} peak_requested_bytes={} retained_requested_bytes={} bytes_allocated={} alloc_calls={} dealloc_calls={} realloc_calls={} stack_scratch_bytes={stack_scratch}",
+        "D08R_DECODE_MEMORY case=candidate_block frame_limit_bytes={MAX_BLOCK_FRAME_BYTES} max_records={MAX_BLOCK_RECORDS} max_uncompressed_bytes={MAX_BLOCK_UNCOMPRESSED_BYTES} header_bytes={HEADER_BYTES} block_reads={} decoded_records={} decoded_bytes={decoded_bytes} peak_requested_bytes={} retained_requested_bytes={} bytes_allocated={} alloc_calls={} dealloc_calls={} realloc_calls={} declared_stack_scratch_bytes={declared_stack_scratch}",
         work.block_reads,
         work.decoded_records,
         measurement.peak_delta_bytes,
@@ -2839,7 +2932,7 @@ fn v2_d08r_decode_memory_proof_on_candidate() {
         DECODE_MEMORY_APPROVAL,
         measured_peak,
         measured_retained,
-        stack_scratch,
+        declared_stack_scratch,
         process_peak_kib,
     );
     assert!(
@@ -2847,7 +2940,7 @@ fn v2_d08r_decode_memory_proof_on_candidate() {
         "missing decode-memory approval must remain BLOCKED"
     );
     println!(
-        "{MEMORY_EVIDENCE_MARKER}strict_decode_memory_bound_status=BLOCKED approval=Missing approval_status={DECODE_MEMORY_APPROVAL:?} status={} measured_peak_requested_bytes={measured_peak} measured_retained_requested_bytes={measured_retained} measured_stack_scratch_bytes={stack_scratch} measured_process_peak_kib={process_peak_kib} child_heap_peak_bytes={child_peak} child_heap_retained_bytes={child_retained} child_alloc_calls={child_alloc_calls} child_decoded_records={child_decoded_records} measured_is_approved_ceiling=false owner_decision_needed={DECODE_MEMORY_OWNER_DECISION_REQUIRED}",
+        "{MEMORY_EVIDENCE_MARKER}strict_decode_memory_bound_status=BLOCKED approval=Missing approval_status={DECODE_MEMORY_APPROVAL:?} status={} measured_peak_requested_bytes={measured_peak} measured_retained_requested_bytes={measured_retained} declared_stack_scratch_bytes={declared_stack_scratch} measured_process_peak_kib={process_peak_kib} child_heap_peak_bytes={child_peak} child_heap_retained_bytes={child_retained} child_alloc_calls={child_alloc_calls} child_decoded_records={child_decoded_records} measured_is_approved_ceiling=false owner_decision_needed={DECODE_MEMORY_OWNER_DECISION_REQUIRED}",
         verdict.label(),
     );
 }
@@ -2856,12 +2949,12 @@ fn v2_d08r_decode_memory_proof_on_candidate() {
 fn v2_d08r_decode_memory_approval_controls() {
     let measured_peak = 512 * 1024;
     let measured_retained = 384 * 1024;
-    let measured_stack_scratch = DECOMPRESS_STACK_SCRATCH_BYTES as u64;
+    let declared_stack_scratch = DECOMPRESS_STACK_SCRATCH_BYTES as u64;
     let measured_process_peak_kib = 8 * 1024;
     let approval = DecodeMemoryApproval::Approved {
         max_peak_requested_bytes: measured_peak,
         max_retained_requested_bytes: measured_retained,
-        max_stack_scratch_bytes: measured_stack_scratch,
+        max_stack_scratch_bytes: declared_stack_scratch,
         max_process_peak_kib: measured_process_peak_kib,
     };
     assert!(
@@ -2869,7 +2962,7 @@ fn v2_d08r_decode_memory_approval_controls() {
             approval,
             measured_peak,
             measured_retained,
-            measured_stack_scratch,
+            declared_stack_scratch,
             measured_process_peak_kib,
         )
         .is_pass()
@@ -2878,25 +2971,25 @@ fn v2_d08r_decode_memory_approval_controls() {
         (
             measured_peak + 1,
             measured_retained,
-            measured_stack_scratch,
+            declared_stack_scratch,
             measured_process_peak_kib,
         ),
         (
             measured_peak,
             measured_retained + 1,
-            measured_stack_scratch,
+            declared_stack_scratch,
             measured_process_peak_kib,
         ),
         (
             measured_peak,
             measured_retained,
-            measured_stack_scratch + 1,
+            declared_stack_scratch + 1,
             measured_process_peak_kib,
         ),
         (
             measured_peak,
             measured_retained,
-            measured_stack_scratch,
+            declared_stack_scratch,
             measured_process_peak_kib + 1,
         ),
     ] {
