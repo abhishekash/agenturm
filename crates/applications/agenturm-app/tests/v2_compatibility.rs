@@ -4,10 +4,13 @@
 //! Every fixture uses an isolated synthetic home under the temporary
 //! directory. These tests never discover or modify real agent histories.
 
+#[allow(dead_code)]
 #[path = "support/macos_fixtures.rs"]
 mod macos_fixtures;
+#[allow(dead_code)]
 #[path = "support/prompt_fixtures.rs"]
 mod prompt_fixtures;
+#[allow(dead_code)]
 #[path = "support/prompt_pty.rs"]
 mod prompt_pty;
 
@@ -25,7 +28,7 @@ use agenturm_store::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -345,6 +348,63 @@ fn install_script(from: &Path, to: &Path) {
         .expect("mark synthetic fixture script executable");
 }
 
+fn discovered_runtime_binaries() -> Option<prompt_fixtures::RuntimeBinaries> {
+    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target"),
+    };
+    let debug = fs::canonicalize(target_dir.join("debug")).ok()?;
+    let plugin_host = debug.join("agenturm-plugin-host");
+    if !plugin_host.is_file() {
+        return None;
+    }
+    let mut adapters = BTreeMap::new();
+    for provider in prompt_fixtures::PROVIDERS {
+        let adapter = debug.join(format!("agenturm-{provider}-harness"));
+        if !adapter.is_file() {
+            return None;
+        }
+        adapters.insert(provider, adapter);
+    }
+    Some(prompt_fixtures::RuntimeBinaries {
+        plugin_host,
+        adapters,
+    })
+}
+
+fn configured_runtime_binaries() -> Option<prompt_fixtures::RuntimeBinaries> {
+    let keys = [
+        "AGENTURM_RUNTIME_PLUGIN_HOST",
+        "AGENTURM_RUNTIME_CODEX_ADAPTER",
+        "AGENTURM_RUNTIME_CLAUDE_ADAPTER",
+        "AGENTURM_RUNTIME_PI_ADAPTER",
+        "AGENTURM_RUNTIME_OPENCODE_ADAPTER",
+        "AGENTURM_RUNTIME_KIRO_ADAPTER",
+    ];
+    let any_configured = keys
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+    if !any_configured {
+        return None;
+    }
+    Some(prompt_fixtures::runtime_binaries().unwrap_or_else(|| {
+        panic!(
+            "H01 runtime qualification env is incomplete: set AGENTURM_RUNTIME_PLUGIN_HOST and all five AGENTURM_RUNTIME_*_ADAPTER paths"
+        )
+    }))
+}
+
+fn h01_runtime_binaries() -> prompt_fixtures::RuntimeBinaries {
+    if let Some(binaries) = configured_runtime_binaries() {
+        return binaries;
+    }
+    discovered_runtime_binaries().unwrap_or_else(|| {
+        panic!(
+            "H01 runtime five-provider qualification requires AGENTURM_RUNTIME_PLUGIN_HOST and all five AGENTURM_RUNTIME_*_ADAPTER paths, or built target/debug/agenturm-plugin-host and agenturm-{{codex,claude,pi,opencode,kiro}}-harness binaries"
+        )
+    })
+}
+
 fn write_sixth_config(scratch: &Scratch) -> (PathBuf, PathBuf, PathBuf) {
     let state = scratch.path().join("sixth-state");
     fs::create_dir_all(&state).expect("create sixth configured state");
@@ -358,11 +418,21 @@ fn write_sixth_config(scratch: &Scratch) -> (PathBuf, PathBuf, PathBuf) {
             install_script(&absolute_existing(Path::new(&value)), &pinned);
             pinned
         }
-        _ => {
-            let pinned = state.join("h01_sixth_mock_host.py");
-            install_script(&assets.join("h01_sixth_mock_host.py"), &pinned);
-            pinned
-        }
+        _ => match discovered_runtime_binaries() {
+            Some(binaries) => {
+                let pinned = state.join("agenturm-plugin-host");
+                install_script(&binaries.plugin_host, &pinned);
+                pinned
+            }
+            None => {
+                eprintln!(
+                    "H01 FALLBACK NOTE: no AGENTURM_RUNTIME_PLUGIN_HOST or built agenturm-plugin-host found; synthetic sixth fixture uses h01_sixth_mock_host.py"
+                );
+                let pinned = state.join("h01_sixth_mock_host.py");
+                install_script(&assets.join("h01_sixth_mock_host.py"), &pinned);
+                pinned
+            }
+        },
     };
 
     let source_root = scratch.path().join("sixth-source");
@@ -565,13 +635,7 @@ fn v2_h01_sixth_synthetic_sixth_provider_uses_ordinary_registration() {
 
 #[test]
 fn v2_h01_leak_private_sentinels_stay_out_of_cli_and_tui() {
-    let Some(binaries) = prompt_fixtures::runtime_binaries() else {
-        eprintln!(
-            "H01 runtime five-provider qualification skipped: set AGENTURM_RUNTIME_PLUGIN_HOST \
-             and all five AGENTURM_RUNTIME_*_ADAPTER paths"
-        );
-        return;
-    };
+    let binaries = h01_runtime_binaries();
     let fixture = macos_fixtures::FixtureRoot::build();
     prompt_fixtures::add_assistant_tool_sentinels(&fixture);
     let (config, database) = prompt_fixtures::write_all_provider_collection(&fixture, &binaries);
@@ -1269,7 +1333,7 @@ fn v2_h01_scope_source_and_worker_scope_are_exact() {
 }
 
 #[test]
-fn v2_h01_corrupt_corrupt_evidence_blocks_and_missing_source_fail_closed() {
+fn v2_h01_corrupt_corrupt_evidence_blocks_fail_closed_read_fence() {
     let scratch = Scratch::new("corrupt");
     let database = scratch.path().join("compact-v3.sqlite");
     let source = ExtensionId::parse("fixture.corrupt").expect("valid synthetic source");
@@ -1541,7 +1605,7 @@ fn v2_h01_legacy_preserves_supported_history_leases_and_backup_restore() {
     if dispatched == 0 {
         eprintln!(
             "H01 BLOCKER: ordinary Store::open/open_collector/open_read_only do not dispatch \
-             schema-36 compact stores on base 3210add0 and fail closed with UnsupportedSchema(36)."
+             schema-36 compact stores on base fabdab7c and fail closed with UnsupportedSchema(36)."
         );
     } else {
         assert_eq!(
