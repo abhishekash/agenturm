@@ -77,6 +77,43 @@ fn v2_d14_cost_rejects_skipped_fixtures_and_incomplete_accounting() {
 }
 
 #[test]
+fn v2_d14_cost_rejects_impossible_payload_allocation_accounting() {
+    let evidence = d14_synthetic_evidence(false);
+
+    let mut frame_exceeds_table = evidence.clone();
+    frame_exceeds_table["workloads"][5]["payload_table"]["compressed_frame_bytes"] =
+        json!(8_900_001);
+    let error = validate_d14_evidence_structure(&frame_exceeds_table)
+        .expect_err("frame bytes cannot exceed the allocated payload table");
+    assert!(
+        error.contains("attached payload frame bytes exceed payload table allocation"),
+        "unexpected error: {error}"
+    );
+
+    let mut payload_tables_exceed_archive = evidence.clone();
+    payload_tables_exceed_archive["workloads"][5]["payload_table"]["supporting_index_allocated_bytes"] =
+        json!(2_000_001);
+    payload_tables_exceed_archive["workloads"][5]["payload_table"]["table_and_index_allocated_bytes"] =
+        json!(10_900_001);
+    let error = validate_d14_evidence_structure(&payload_tables_exceed_archive)
+        .expect_err("table and index allocation cannot exceed the full archive");
+    assert!(
+        error.contains("attached payload table/index allocation exceeds full archive allocation"),
+        "unexpected error: {error}"
+    );
+
+    let mut inconsistent_total = evidence;
+    inconsistent_total["workloads"][5]["payload_table"]["table_and_index_allocated_bytes"] =
+        json!(9_028_001);
+    let error = validate_d14_evidence_structure(&inconsistent_total)
+        .expect_err("reported table/index total must not double-count frame bytes");
+    assert!(
+        error.contains("attached payload table/index allocation total is inconsistent"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn v2_d14_cost_rejects_mixed_candidate_sha_bindings() {
     let evidence = d14_synthetic_evidence(true);
     let other = "c".repeat(40);
@@ -119,18 +156,32 @@ fn v2_d14_cost_rejects_mixed_candidate_sha_bindings() {
 }
 
 #[test]
-fn v2_d14_cost_rejects_omitted_payload_failure_and_skipped_reclamation_fields() {
+fn v2_d14_cost_rejects_dropped_payload_storage_and_skipped_reclamation_fields() {
+    let mut passing_size_gate = d14_synthetic_evidence(false);
+    passing_size_gate["bounds_support"] = json!({
+        "measured_pager_ceiling_is_hard_bound": false,
+        "strict_pager_runtime_bound_status": "BLOCKED",
+        "decode_memory_bound_status": "BLOCKED",
+        "safety_proof_status": "BLOCKED",
+        "supported_bounds_complete": false
+    });
+    passing_size_gate["format_decision"] = json!({
+        "decision": "DO_NOT_PROMOTE",
+        "safety_proof_status": "BLOCKED",
+        "strict_pager_runtime_bound": "BLOCKED",
+        "decode_memory_bound": "BLOCKED",
+        "size_gate_status": "PASS"
+    });
+    validate_d14_evidence_structure(&passing_size_gate)
+        .expect("payload-heavy may pass only when the unchanged physical gate passes");
     let evidence = d14_synthetic_evidence(true);
 
-    let mut missing_blocker = evidence.clone();
-    missing_blocker["workloads"][5]
-        .as_object_mut()
-        .expect("payload-heavy object")
-        .remove("payload_blocker");
-    let error = validate_d14_evidence_structure(&missing_blocker)
-        .expect_err("payload-heavy without blocker must fail");
+    let mut missing_frame_storage = evidence.clone();
+    missing_frame_storage["workloads"][5]["payload_table"]["compressed_frame_bytes"] = json!(0);
+    let error = validate_d14_evidence_structure(&missing_frame_storage)
+        .expect_err("payload-heavy without stored frames must fail");
     assert!(
-        error.contains("payload-heavy omits unsupported hot payload blocker"),
+        error.contains("payload frame, table, or index storage is not accounted"),
         "unexpected error: {error}"
     );
 

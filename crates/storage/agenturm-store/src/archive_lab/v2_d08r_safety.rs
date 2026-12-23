@@ -17,9 +17,15 @@ use crate::evidence_codec::{
 };
 use crate::v2_d08r_alloc as alloc;
 use crate::v2_d08r_pcache as pcache;
-use crate::v2_d14_candidate::{CandidateError, CandidateStore, query_candidate};
+use crate::v2_d14_candidate::{
+    CandidateError, CandidateStore, MAX_TELEMETRY_PAYLOAD_UNCOMPRESSED_BYTES,
+    decode_telemetry_payload_frame, encode_telemetry_payload_frame, query_candidate,
+    telemetry_frame_digest, telemetry_payload_digest,
+};
 use crate::{TelemetryBinding, TelemetryPayload, TelemetryPayloadRecord};
-use agenturm_kernel::{Observation, ObservationKind as KernelObservationKind};
+use agenturm_kernel::{
+    Observation, ObservationKind as KernelObservationKind, TraceSpan, TraceStatus,
+};
 use agenturm_sqlite_metrics::PagerPageScope;
 use rusqlite::types::Value;
 use std::collections::BTreeSet;
@@ -729,20 +735,36 @@ fn fault_admit_batch() -> ObservationBatch {
     )
 }
 
+fn fault_telemetry_observation(revision: u32) -> StoredObservation {
+    StoredObservation {
+        event_id: "otlp:0123456789abcdef0123456789abcdef:0123456789abcdef".into(),
+        revision,
+        identity: ObservationIdentity {
+            scope: StoredScope::Session,
+            session_id: Some("session-telemetry".into()),
+            worker_id: None,
+            turn_id: None,
+            operation_id: None,
+        },
+        observed_at_unix_ns: BASE_TIME_NS + 60_000 + u64::from(revision),
+        kind: ObservationKind::TraceSpan(TraceSpan {
+            trace_id: "0123456789abcdef0123456789abcdef".into(),
+            span_id: "0123456789abcdef".into(),
+            parent_span_id: None,
+            target_source_id: None,
+            target_operation_id: None,
+            started_at_unix_ns: BASE_TIME_NS + 59_000,
+            status: TraceStatus::Ok,
+        }),
+    }
+}
+
 fn fault_telemetry_batch() -> ObservationBatch {
     make_batch(
         "otlp.fixture-d08r",
         None,
         "telemetry-cursor",
-        vec![usage_row(
-            "fault-telemetry-event",
-            0,
-            "session-telemetry",
-            None,
-            BASE_TIME_NS + 60_000,
-            Some(17),
-            Some(19),
-        )],
+        vec![fault_telemetry_observation(0)],
     )
 }
 
@@ -753,14 +775,473 @@ fn fault_telemetry_binding() -> TelemetryBinding {
     }
 }
 
+fn fault_telemetry_grant(archive: &mut CandidateStore) -> GrantHandle {
+    let binding = fault_telemetry_binding();
+    let scope = binding.grant_scope().expect("telemetry payload scope");
+    let nonce: [u8; 16] = Sha256::digest(b"d08r:fault:telemetry:payload")[..16]
+        .try_into()
+        .expect("sha256 prefix");
+    archive
+        .persist_content_grant(&scope, 1, nonce)
+        .expect("telemetry payload content grant")
+}
+
 fn fault_telemetry_payloads() -> Vec<TelemetryPayloadRecord> {
     vec![TelemetryPayloadRecord {
-        event_id: "fault-telemetry-event".into(),
+        event_id: "otlp:0123456789abcdef0123456789abcdef:0123456789abcdef".into(),
         payload: TelemetryPayload {
             input: Some("fault-telemetry-input".into()),
             output: Some("fault-telemetry-output".into()),
         },
     }]
+}
+
+fn candidate_payload_binding(source: &str) -> TelemetryBinding {
+    TelemetryBinding {
+        source_id: ExtensionId::parse(source).expect("telemetry source id"),
+        native_source_id: None,
+    }
+}
+
+fn candidate_payload_grant(
+    archive: &mut CandidateStore,
+    binding: &TelemetryBinding,
+    label: &str,
+) -> GrantHandle {
+    let scope = binding
+        .grant_scope()
+        .expect("telemetry payload grant scope");
+    let nonce: [u8; 16] =
+        Sha256::digest(format!("{label}:{}", binding.source_id.as_str()).as_bytes())[..16]
+            .try_into()
+            .expect("sha256 prefix");
+    archive
+        .persist_content_grant(&scope, 1, nonce)
+        .expect("explicit telemetry payload grant")
+}
+
+fn candidate_payload_batch(
+    source: &str,
+    expected_cursor: Option<&str>,
+    next_cursor: &str,
+    revision: u32,
+) -> ObservationBatch {
+    make_batch(
+        source,
+        expected_cursor,
+        next_cursor,
+        vec![fault_telemetry_observation(revision)],
+    )
+}
+
+fn source_distinct_payload(seed: u8) -> TelemetryPayloadRecord {
+    let text = |offset: u8| {
+        let mut state = u64::from(seed.wrapping_add(offset)) + 1;
+        (0..2048)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                char::from(b'!' + ((state >> 32) % 94) as u8)
+            })
+            .collect::<String>()
+    };
+    TelemetryPayloadRecord {
+        event_id: "otlp:0123456789abcdef0123456789abcdef:0123456789abcdef".into(),
+        payload: TelemetryPayload {
+            input: Some(text(0)),
+            output: Some(text(17)),
+        },
+    }
+}
+
+#[test]
+fn v2_d08r_telemetry_payload_grants_are_explicit_and_source_isolated() {
+    let scratch = Scratch::new("d08r-payload-owner-isolation");
+    let db = scratch.root.join("candidate.sqlite");
+    let mut archive = CandidateStore::create_fresh(&db).expect("create payload candidate");
+    let source_a = "otlp.fixture-d08r";
+    let source_b = "otlp.fixture-d08r-b";
+    let binding_a = candidate_payload_binding(source_a);
+    let binding_b = candidate_payload_binding(source_b);
+    let batch_a = candidate_payload_batch(source_a, None, "payload-cursor-a", 0);
+    let batch_b = candidate_payload_batch(source_b, None, "payload-cursor-b", 0);
+    let payload_a = source_distinct_payload(3);
+    let payload_b = source_distinct_payload(19);
+
+    assert!(
+        archive
+            .admit_telemetry_batch(&batch_a, &binding_a, std::slice::from_ref(&payload_a), None)
+            .is_err(),
+        "payload admission without an explicit grant must fail"
+    );
+
+    let metadata_scope = MetadataGrantScope::new(
+        binding_a.source_id.clone(),
+        MetadataGrantKind::Usage,
+        fingerprint("d08r:payload:wrong-kind"),
+    );
+    let wrong_kind = archive
+        .persist_metadata_grant(
+            &metadata_scope,
+            1,
+            candidate_grant_nonce("d08r:payload:wrong-kind"),
+        )
+        .expect("wrong-kind grant");
+    assert!(
+        archive
+            .admit_telemetry_batch(
+                &batch_a,
+                &binding_a,
+                std::slice::from_ref(&payload_a),
+                Some(&wrong_kind)
+            )
+            .is_err(),
+        "metadata grant must not authorize telemetry payloads"
+    );
+
+    let grant_a = candidate_payload_grant(&mut archive, &binding_a, "d08r:payload:source-a");
+    let grant_b = candidate_payload_grant(&mut archive, &binding_b, "d08r:payload:source-b");
+    assert!(
+        archive
+            .admit_telemetry_batch(
+                &batch_a,
+                &binding_a,
+                std::slice::from_ref(&payload_a),
+                Some(&grant_b)
+            )
+            .is_err(),
+        "grant for another source must not authorize this payload"
+    );
+    let mut mismatched_fingerprint = grant_a.clone();
+    mismatched_fingerprint.source_fingerprint = [0xA5; 32];
+    assert!(
+        archive
+            .admit_telemetry_batch(
+                &batch_a,
+                &binding_a,
+                std::slice::from_ref(&payload_a),
+                Some(&mismatched_fingerprint),
+            )
+            .is_err(),
+        "grant with a mismatched source binding must fail"
+    );
+    let empty_rows: i64 = archive
+        .diagnostic_connection()
+        .query_row("SELECT COUNT(*) FROM d14_payloads", [], |row| row.get(0))
+        .expect("count rejected payload rows");
+    assert_eq!(
+        empty_rows, 0,
+        "rejected authorization must not persist frames"
+    );
+
+    assert!(matches!(
+        archive
+            .admit_telemetry_batch(
+                &batch_a,
+                &binding_a,
+                std::slice::from_ref(&payload_a),
+                Some(&grant_a)
+            )
+            .expect("source A payload commit"),
+        AdmissionOutcome::Committed { .. }
+    ));
+    assert!(matches!(
+        archive
+            .admit_telemetry_batch(
+                &batch_b,
+                &binding_b,
+                std::slice::from_ref(&payload_b),
+                Some(&grant_b)
+            )
+            .expect("source B payload commit"),
+        AdmissionOutcome::Committed { .. }
+    ));
+    let stored: (i64, i64, i64, i64) = archive
+        .diagnostic_connection()
+        .query_row(
+            "SELECT COUNT(*), COUNT(DISTINCT source_key), COUNT(DISTINCT grant_access_domain),
+                    COUNT(DISTINCT frame_digest) FROM d14_payloads",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("source-distinct payload inventory");
+    assert_eq!(
+        stored,
+        (2, 2, 2, 2),
+        "each source/grant must own a distinct frame row"
+    );
+    assert_eq!(
+        archive
+            .read_telemetry_payload(&binding_a, &payload_a.event_id, &grant_a)
+            .expect("read source A"),
+        Some(payload_a.payload.clone())
+    );
+    assert_eq!(
+        archive
+            .read_telemetry_payload(&binding_b, &payload_b.event_id, &grant_b)
+            .expect("read source B"),
+        Some(payload_b.payload.clone())
+    );
+    assert!(
+        archive
+            .read_telemetry_payload(&binding_a, &payload_a.event_id, &grant_b)
+            .is_err(),
+        "cross-source grant must not read another source payload"
+    );
+
+    archive
+        .revoke_grant_handle(&grant_a)
+        .expect("revoke source A payload grant");
+    assert!(
+        archive
+            .read_telemetry_payload(&binding_a, &payload_a.event_id, &grant_a)
+            .is_err(),
+        "revocation must deny payload reads"
+    );
+    let retained_rows: i64 = archive
+        .diagnostic_connection()
+        .query_row("SELECT COUNT(*) FROM d14_payloads", [], |row| row.get(0))
+        .expect("count revoked rows");
+    assert_eq!(
+        retained_rows, 2,
+        "revocation must not implicitly delete payloads"
+    );
+    archive.check_integrity().expect("revoked row integrity");
+}
+
+#[test]
+fn v2_d08r_telemetry_payload_rejects_same_source_event_and_request_reassociation() {
+    let scratch = Scratch::new("d08r-payload-event-request-association");
+    let db = scratch.root.join("candidate.sqlite");
+    let source = "otlp.fixture-d08r";
+    let binding = candidate_payload_binding(source);
+    let batch_a = candidate_payload_batch(source, None, "payload-cursor-a", 0);
+    let payload_a = source_distinct_payload(29);
+    let mut observation_b = fault_telemetry_observation(0);
+    let event_b = "otlp:0123456789abcdef0123456789abcdef:fedcba9876543210";
+    observation_b.event_id = event_b.into();
+    if let ObservationKind::TraceSpan(span) = &mut observation_b.kind {
+        span.span_id = "fedcba9876543210".into();
+    }
+    let batch_b = make_batch(
+        source,
+        Some("payload-cursor-a"),
+        "payload-cursor-b",
+        vec![observation_b],
+    );
+    let mut archive = CandidateStore::create_fresh(&db).expect("create mapping candidate");
+    let grant = candidate_payload_grant(&mut archive, &binding, "d08r:payload:mapping");
+    archive
+        .admit_telemetry_batch(
+            &batch_a,
+            &binding,
+            std::slice::from_ref(&payload_a),
+            Some(&grant),
+        )
+        .expect("admit first source batch and payload");
+    archive
+        .admit_telemetry_batch(&batch_b, &binding, &[], None)
+        .expect("admit second same-source batch");
+
+    let changed = archive
+        .diagnostic_connection()
+        .execute(
+            "UPDATE d14_payloads SET event_id = ?1 WHERE event_id = ?2",
+            rusqlite::params![event_b, payload_a.event_id],
+        )
+        .expect("reassociate payload to other same-source event");
+    assert_eq!(changed, 1);
+    assert!(
+        archive.check_integrity().is_err(),
+        "integrity must reject payload reassociation to another same-source event"
+    );
+    assert!(
+        archive
+            .read_telemetry_payload(&binding, event_b, &grant)
+            .is_err(),
+        "authorized read must reject payload reassociation to another same-source event"
+    );
+
+    archive
+        .diagnostic_connection()
+        .execute(
+            "UPDATE d14_payloads SET event_id = ?1 WHERE event_id = ?2",
+            rusqlite::params![payload_a.event_id, event_b],
+        )
+        .expect("restore payload event association");
+    archive
+        .diagnostic_connection()
+        .execute(
+            "UPDATE d14_payloads SET request_id = ?1 WHERE event_id = ?2",
+            rusqlite::params![batch_b.request_id, payload_a.event_id],
+        )
+        .expect("reassociate payload to another same-source request");
+    assert!(
+        archive.check_integrity().is_err(),
+        "integrity must reject payload reassociation to another same-source request"
+    );
+    assert!(
+        archive
+            .read_telemetry_payload(&binding, &payload_a.event_id, &grant)
+            .is_err(),
+        "authorized read must reject payload reassociation to another same-source request"
+    );
+}
+
+#[test]
+fn v2_d08r_telemetry_payload_replay_correction_tamper_and_restore() {
+    let scratch = Scratch::new("d08r-payload-replay-restore");
+    let db = scratch.root.join("candidate.sqlite");
+    let backup = scratch.root.join("payload-backup.sqlite");
+    let tampered = scratch.root.join("payload-tampered.sqlite");
+    let source = "otlp.fixture-d08r";
+    let binding = candidate_payload_binding(source);
+    let batch = candidate_payload_batch(source, None, "payload-cursor-original", 0);
+    let payload = source_distinct_payload(31);
+    let mut archive = CandidateStore::create_fresh(&db).expect("create payload replay candidate");
+    let grant = candidate_payload_grant(&mut archive, &binding, "d08r:payload:replay");
+
+    assert!(matches!(
+        archive
+            .admit_telemetry_batch(
+                &batch,
+                &binding,
+                std::slice::from_ref(&payload),
+                Some(&grant)
+            )
+            .expect("initial payload commit"),
+        AdmissionOutcome::Committed { .. }
+    ));
+    let counts_after_commit = archive
+        .diagnostic_connection()
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM d14_admitted_batches), (SELECT COUNT(*) FROM d14_payloads)",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .expect("initial payload counts");
+    assert!(matches!(
+        archive
+            .admit_telemetry_batch(
+                &batch,
+                &binding,
+                std::slice::from_ref(&payload),
+                Some(&grant)
+            )
+            .expect("exact payload replay"),
+        AdmissionOutcome::Replay { .. }
+    ));
+    assert_eq!(
+        archive
+            .diagnostic_connection()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM d14_admitted_batches), (SELECT COUNT(*) FROM d14_payloads)",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .expect("replay counts"),
+        counts_after_commit,
+        "exact replay must not duplicate frame rows"
+    );
+
+    let correction = candidate_payload_batch(
+        source,
+        Some("payload-cursor-original"),
+        "payload-cursor-corrected",
+        1,
+    );
+    assert!(matches!(
+        archive
+            .admit_telemetry_batch(&correction, &binding, &[], None)
+            .expect("metadata correction without changing payload grant"),
+        AdmissionOutcome::Committed { .. }
+    ));
+    assert_eq!(
+        archive
+            .read_telemetry_payload(&binding, &payload.event_id, &grant)
+            .expect("read original attached payload"),
+        Some(payload.payload.clone()),
+        "correction must retain the original attached payload revision"
+    );
+    archive
+        .check_integrity()
+        .expect("payload integrity before backup");
+    checkpoint_truncate(archive.diagnostic_connection(), "payload restore setup")
+        .expect("checkpoint payload db");
+    drop(archive);
+
+    candidate_backup_preflight(&db, &backup).expect("payload backup/restore preflight");
+    let restored = CandidateStore::open_existing(&backup).expect("open restored payload candidate");
+    assert_eq!(
+        restored
+            .read_telemetry_payload(&binding, &payload.event_id, &grant)
+            .expect("restored payload read"),
+        Some(payload.payload.clone()),
+        "backup/restore must preserve the attached payload frame"
+    );
+    restored
+        .check_integrity()
+        .expect("restored payload integrity");
+    drop(restored);
+
+    copy_family(&backup, &tampered).expect("copy payload tamper target");
+    let connection = Connection::open(&tampered).expect("open tampered payload copy");
+    let changed = connection
+        .execute(
+            "UPDATE d14_payloads SET payload_frame = zeroblob(length(payload_frame)) WHERE event_id = ?1",
+            [&payload.event_id],
+        )
+        .expect("tamper payload frame");
+    assert_eq!(changed, 1, "tamper must target exactly one frame");
+    drop(connection);
+    let tampered_store = CandidateStore::open_existing(&tampered).expect("open tampered candidate");
+    assert!(
+        tampered_store.check_integrity().is_err(),
+        "integrity must reject frame tampering"
+    );
+    assert!(
+        tampered_store
+            .read_telemetry_payload(&binding, &payload.event_id, &grant)
+            .is_err(),
+        "authorized read must reject frame tampering"
+    );
+    assert!(
+        candidate_backup_preflight(&tampered, &scratch.root.join("tampered-backup.sqlite"))
+            .is_err()
+    );
+}
+
+#[test]
+fn v2_d08r_telemetry_payload_decode_limit_is_inclusive_and_bounded() {
+    let exact = vec![b'x'; MAX_TELEMETRY_PAYLOAD_UNCOMPRESSED_BYTES];
+    let frame = encode_telemetry_payload_frame(&exact).expect("encode exact decode limit");
+    assert!(
+        frame.len() <= 32_768,
+        "exact-limit frame must remain compressed-bound safe"
+    );
+    let bytes = decode_telemetry_payload_frame(
+        &frame,
+        exact.len(),
+        &telemetry_payload_digest(&exact),
+        &telemetry_frame_digest(&frame),
+    )
+    .expect("decode exact payload limit");
+    assert_eq!(bytes, exact, "exact limit must round-trip losslessly");
+
+    let one_over = vec![b'x'; MAX_TELEMETRY_PAYLOAD_UNCOMPRESSED_BYTES + 1];
+    let one_over_frame =
+        zstd::stream::encode_all(one_over.as_slice(), 3).expect("encode one-over fixture");
+    assert!(
+        decode_telemetry_payload_frame(
+            &one_over_frame,
+            one_over.len(),
+            &telemetry_payload_digest(&one_over),
+            &telemetry_frame_digest(&one_over_frame),
+        )
+        .expect_err("one byte over decode limit must fail")
+        .contains("decode bound")
+    );
 }
 
 fn fault_compact_rows() -> Vec<StoredObservation> {
@@ -822,7 +1303,8 @@ fn v2_d08r_fault_child_action() {
             let batch = fault_telemetry_batch();
             let binding = fault_telemetry_binding();
             let payloads = fault_telemetry_payloads();
-            let _ = archive.admit_telemetry_batch(&batch, &binding, &payloads);
+            let grant = fault_telemetry_grant(&mut archive);
+            let _ = archive.admit_telemetry_batch(&batch, &binding, &payloads, Some(&grant));
             panic!("telemetry fault point did not pause");
         }
         "compact" => {
@@ -1087,13 +1569,14 @@ fn v2_d08r_a04_candidate_kill_interruption_and_recovery_races() {
         let batch = fault_telemetry_batch();
         let binding = fault_telemetry_binding();
         let payloads = fault_telemetry_payloads();
+        let grant = fault_telemetry_grant(&mut reopened);
         let counts_before_retry = candidate_counts(&reopened).expect("telemetry counts");
         if point == "telemetry-before-commit" {
             assert_eq!(counts_before_retry, (0, 0, 0, 0, 0));
             assert!(
                 matches!(
                     reopened
-                        .admit_telemetry_batch(&batch, &binding, &payloads)
+                        .admit_telemetry_batch(&batch, &binding, &payloads, Some(&grant))
                         .expect("retry telemetry commit"),
                     AdmissionOutcome::Committed { inserted: 1, .. }
                 ),
@@ -1104,7 +1587,7 @@ fn v2_d08r_a04_candidate_kill_interruption_and_recovery_races() {
             assert!(
                 matches!(
                     reopened
-                        .admit_telemetry_batch(&batch, &binding, &payloads)
+                        .admit_telemetry_batch(&batch, &binding, &payloads, Some(&grant))
                         .expect("replay telemetry after commit"),
                     AdmissionOutcome::Replay { .. }
                 ),
@@ -1115,7 +1598,7 @@ fn v2_d08r_a04_candidate_kill_interruption_and_recovery_races() {
         assert_eq!(counts_after, (1, 1, 1, 0, 0));
         assert!(matches!(
             reopened
-                .admit_telemetry_batch(&batch, &binding, &payloads)
+                .admit_telemetry_batch(&batch, &binding, &payloads, Some(&grant))
                 .expect("second telemetry replay"),
             AdmissionOutcome::Replay { .. }
         ));

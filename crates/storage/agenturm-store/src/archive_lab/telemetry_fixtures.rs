@@ -3,6 +3,7 @@
 //! normal Store and CompactStore admission paths, typed content grants and
 //! bounded public pages without adding production wiring or a format change.
 
+use crate::archive_lab::GrantHandle;
 use crate::{
     CompactContentGrant, CompactStore, ExtensionId, MAX_TELEMETRY_PAYLOAD_BATCH_BYTES,
     MetadataGrantKind, MetadataGrantScope, ObservationBatch, ObservationIdentity, ObservationKind,
@@ -1022,6 +1023,7 @@ pub(crate) trait TelemetryFixtureWriter {
         batch: &ObservationBatch,
         binding: &TelemetryBinding,
         payloads: &[TelemetryPayloadRecord],
+        payload_grant: Option<&GrantHandle>,
     ) -> Result<(), String>;
 }
 
@@ -1036,6 +1038,7 @@ impl TelemetryFixtureWriter for Store {
         batch: &ObservationBatch,
         binding: &TelemetryBinding,
         payloads: &[TelemetryPayloadRecord],
+        _payload_grant: Option<&GrantHandle>,
     ) -> Result<(), String> {
         self.commit_telemetry_batch(batch, binding, payloads)
             .map_err(|error| format!("legacy telemetry admission: {error}"))?;
@@ -1054,6 +1057,7 @@ impl TelemetryFixtureWriter for CompactStore {
         batch: &ObservationBatch,
         binding: &TelemetryBinding,
         payloads: &[TelemetryPayloadRecord],
+        _payload_grant: Option<&GrantHandle>,
     ) -> Result<(), String> {
         self.commit_telemetry_batch(batch, binding, payloads)
             .map_err(|error| format!("candidate telemetry admission: {error}"))?;
@@ -1071,6 +1075,7 @@ fn flush_writer_batch<W: TelemetryFixtureWriter>(
     rows: &mut Vec<StoredObservation>,
     payloads: &mut Vec<TelemetryPayloadRecord>,
     payload_bytes: &mut usize,
+    payload_grant: Option<&GrantHandle>,
     plan: &FixturePlan,
 ) -> Result<(), String> {
     if rows.is_empty() {
@@ -1087,7 +1092,7 @@ fn flush_writer_batch<W: TelemetryFixtureWriter>(
         std::mem::take(rows),
     )
     .map_err(|error| format!("build deterministic batch for {source}: {error}"))?;
-    writer.admit_fixture_batch(&batch, binding, payloads)?;
+    writer.admit_fixture_batch(&batch, binding, payloads, payload_grant)?;
     *expected_cursor = Some(next_cursor);
     *batch_number += 1;
     payloads.clear();
@@ -1098,6 +1103,14 @@ fn flush_writer_batch<W: TelemetryFixtureWriter>(
 fn populate_plan<W: TelemetryFixtureWriter>(
     writer: &mut W,
     plan: &FixturePlan,
+) -> Result<(), String> {
+    populate_plan_with_grants(writer, plan, &BTreeMap::new())
+}
+
+fn populate_plan_with_grants<W: TelemetryFixtureWriter>(
+    writer: &mut W,
+    plan: &FixturePlan,
+    payload_grants: &BTreeMap<String, GrantHandle>,
 ) -> Result<(), String> {
     for source in &plan.sources {
         let binding = telemetry_binding(&source.name)?;
@@ -1122,6 +1135,7 @@ fn populate_plan<W: TelemetryFixtureWriter>(
                     &mut rows,
                     &mut payloads,
                     &mut payload_bytes,
+                    payload_grants.get(&source.name),
                     plan,
                 )?;
             }
@@ -1140,6 +1154,7 @@ fn populate_plan<W: TelemetryFixtureWriter>(
             &mut rows,
             &mut payloads,
             &mut payload_bytes,
+            payload_grants.get(&source.name),
             plan,
         )?;
     }
@@ -1169,9 +1184,10 @@ pub(crate) fn populate_candidate_profile(
 pub(crate) fn populate_writer_profile<W: TelemetryFixtureWriter>(
     profile: &TelemetryFixtureProfile,
     writer: &mut W,
+    payload_grants: &BTreeMap<String, GrantHandle>,
 ) -> Result<TelemetryFixtureOracle, String> {
     let plan = canonical_fixture_plan(profile)?;
-    populate_plan(writer, &plan)?;
+    populate_plan_with_grants(writer, &plan, payload_grants)?;
     oracle_for_plan(&plan)
 }
 
