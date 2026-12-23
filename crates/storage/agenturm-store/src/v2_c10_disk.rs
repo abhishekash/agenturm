@@ -8,6 +8,8 @@
 //! that the compact candidate does not yet support.
 
 use super::{CandidateError, InitializationStage, SyntheticCandidateFixture};
+#[path = "v2_c10_hybrid.rs"]
+mod hybrid_evaluation;
 use crate::replay_index;
 use crate::v2_indexes;
 use crate::v2_receipts::AdmissionOutcome;

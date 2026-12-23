@@ -48,6 +48,124 @@ use agenturm_kernel::{ExtensionId, ObservationKind as KernelObservationKind, Rel
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+pub(crate) mod roster_work {
+    use std::cell::{Cell, RefCell};
+    use std::time::Instant;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum QueryPoint {
+        CurrentRows,
+        HistoricalRows,
+        GapFloor,
+        MaxSequence,
+        TopRows,
+        Runner,
+        Candidates,
+        Worker,
+        Relationship,
+    }
+
+    impl QueryPoint {
+        const ALL: [Self; 9] = [
+            Self::CurrentRows,
+            Self::HistoricalRows,
+            Self::GapFloor,
+            Self::MaxSequence,
+            Self::TopRows,
+            Self::Runner,
+            Self::Candidates,
+            Self::Worker,
+            Self::Relationship,
+        ];
+
+        fn index(self) -> usize {
+            Self::ALL
+                .iter()
+                .position(|point| std::mem::discriminant(point) == std::mem::discriminant(&self))
+                .expect("roster query point")
+        }
+
+        fn label(self) -> &'static str {
+            match self {
+                Self::CurrentRows => "current_rows",
+                Self::HistoricalRows => "historical_rows",
+                Self::GapFloor => "gap_floor",
+                Self::MaxSequence => "max_sequence",
+                Self::TopRows => "top_rows",
+                Self::Runner => "runner",
+                Self::Candidates => "candidates",
+                Self::Worker => "worker",
+                Self::Relationship => "relationship",
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct RosterWorkTrace {
+        calls: [u64; 9],
+        nanos: [u64; 9],
+    }
+
+    impl RosterWorkTrace {
+        pub(crate) fn to_json(&self) -> serde_json::Value {
+            let mut points = serde_json::Map::new();
+            for point in QueryPoint::ALL {
+                let index = point.index();
+                points.insert(
+                    point.label().to_owned(),
+                    serde_json::json!({"calls": self.calls[index], "nanos": self.nanos[index]}),
+                );
+            }
+            serde_json::json!({
+                "points": points,
+                "total_queries": self.calls.iter().sum::<u64>(),
+                "total_query_nanos": self.nanos.iter().sum::<u64>(),
+            })
+        }
+    }
+
+    thread_local! {
+        static ENABLED: Cell<bool> = const { Cell::new(false) };
+        static TRACE: RefCell<RosterWorkTrace> = RefCell::new(RosterWorkTrace::default());
+    }
+
+    pub(crate) struct TraceGuard;
+
+    impl Drop for TraceGuard {
+        fn drop(&mut self) {
+            ENABLED.set(false);
+        }
+    }
+
+    pub(crate) fn trace_guard() -> TraceGuard {
+        TRACE.with(|trace| *trace.borrow_mut() = RosterWorkTrace::default());
+        ENABLED.set(true);
+        TraceGuard
+    }
+
+    pub(crate) fn snapshot() -> RosterWorkTrace {
+        TRACE.with(|trace| trace.borrow().clone())
+    }
+
+    pub(crate) fn begin_query() -> Option<Instant> {
+        ENABLED.get().then(Instant::now)
+    }
+
+    pub(crate) fn finish_query(point: QueryPoint, start: Option<Instant>) {
+        let Some(start) = start else {
+            return;
+        };
+        let nanos = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let index = point.index();
+        TRACE.with(|trace| {
+            let mut trace = trace.borrow_mut();
+            trace.calls[index] += 1;
+            trace.nanos[index] += nanos;
+        });
+    }
+}
+
 /// Current-snapshot roster page through the summary activity index. Parameters:
 /// harness_id, allowed_sources_json, before_time, before_source, before_session,
 /// limit. The dictionary joins provide the compact keys needed by fact lookups
@@ -475,7 +593,11 @@ fn query_sessions_impl(
         let mut next_before = None;
         let mut gaps = GapCache::default();
         if at_head {
+            #[cfg(test)]
+            let trace_current = roster_work::begin_query();
             let rows = query_current_rows(connection, query, allowed_sources, read_limit)?;
+            #[cfg(test)]
+            roster_work::finish_query(roster_work::QueryPoint::CurrentRows, trace_current);
             let has_more = !preview && rows.len() > query.limit;
             for row in rows.into_iter().take(query.limit) {
                 let source_id = parse_harness_id(&row.source_id)?;
@@ -527,8 +649,12 @@ fn query_sessions_impl(
                 });
             }
         } else {
+            #[cfg(test)]
+            let trace_historical = roster_work::begin_query();
             let rows =
                 query_historical_rows(connection, query, allowed_sources, watermark, read_limit)?;
+            #[cfg(test)]
+            roster_work::finish_query(roster_work::QueryPoint::HistoricalRows, trace_historical);
             let pinned = query.session_keys.is_some();
             let has_more = !pinned && !preview && rows.len() > query.limit;
             for row in rows.into_iter().take(query.limit) {
@@ -1005,11 +1131,15 @@ fn gap_floor(
     if let Some(gap) = cache.gaps.get(&source_key) {
         return Ok(*gap);
     }
+    #[cfg(test)]
+    let trace_gap = roster_work::begin_query();
     let gap: i64 = connection.query_row(
         v2_indexes::SOURCE_GAP_SQL,
         params![source_key, watermark],
         |row| row.get(0),
     )?;
+    #[cfg(test)]
+    roster_work::finish_query(roster_work::QueryPoint::GapFloor, trace_gap);
     cache.gaps.insert(source_key, gap);
     Ok(gap)
 }
@@ -1021,6 +1151,8 @@ fn load_facts(
     gaps: &mut GapCache,
 ) -> Result<SessionFacts> {
     let gap = gap_floor(connection, gaps, keys.source_key, watermark)?;
+    #[cfg(test)]
+    let trace_max_sequence = roster_work::begin_query();
     let max_sequence: Option<i64> = connection.query_row(
         MAIN_LIFECYCLE_MAX_SEQUENCE_SQL,
         params![
@@ -1032,8 +1164,12 @@ fn load_facts(
         ],
         |row| row.get(0),
     )?;
+    #[cfg(test)]
+    roster_work::finish_query(roster_work::QueryPoint::MaxSequence, trace_max_sequence);
     let (top_turn, top_sequence, runner_sequence) = if let Some(top_sequence) = max_sequence {
         let mut top_statement = connection.prepare_cached(MAIN_LIFECYCLE_TOP_ROWS_SQL)?;
+        #[cfg(test)]
+        let trace_top_rows = roster_work::begin_query();
         let top_rows = top_statement
             .query_map(
                 params![
@@ -1047,30 +1183,41 @@ fn load_facts(
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        #[cfg(test)]
+        roster_work::finish_query(roster_work::QueryPoint::TopRows, trace_top_rows);
         let top_turn = top_rows
             .first()
             .map(|(turn, _)| turn.clone())
             .ok_or(StoreError::Invalid("stored session lifecycle is invalid"))?;
         let runner_sequence = match top_rows.get(1) {
             Some((_, sequence)) => Some(*sequence),
-            None => connection.query_row(
-                MAIN_LIFECYCLE_RUNNER_SQL,
-                params![
-                    keys.session_key,
-                    keys.source_key,
-                    watermark,
-                    gap,
-                    keys.source_id,
-                    top_sequence
-                ],
-                |row| row.get(0),
-            )?,
+            None => {
+                #[cfg(test)]
+                let trace_runner = roster_work::begin_query();
+                let runner = connection.query_row(
+                    MAIN_LIFECYCLE_RUNNER_SQL,
+                    params![
+                        keys.session_key,
+                        keys.source_key,
+                        watermark,
+                        gap,
+                        keys.source_id,
+                        top_sequence
+                    ],
+                    |row| row.get(0),
+                )?;
+                #[cfg(test)]
+                roster_work::finish_query(roster_work::QueryPoint::Runner, trace_runner);
+                runner
+            }
         };
         (Some(top_turn), Some(top_sequence), runner_sequence)
     } else {
         (None, None, None)
     };
     let mut candidate_statement = connection.prepare_cached(MAIN_LIFECYCLE_CANDIDATES_SQL)?;
+    #[cfg(test)]
+    let trace_candidates = roster_work::begin_query();
     let candidates = candidate_statement
         .query_map(
             params![
@@ -1096,6 +1243,8 @@ fn load_facts(
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    #[cfg(test)]
+    roster_work::finish_query(roster_work::QueryPoint::Candidates, trace_candidates);
     let mut decoded_candidates = Vec::with_capacity(candidates.len());
     for (kind_json, kind_code, state_code, observed_at, worker_id, turn_id, sequence) in candidates
     {
@@ -1129,6 +1278,8 @@ fn load_facts(
     };
 
     let mut worker_statement = connection.prepare_cached(WORKER_LIFECYCLE_SQL)?;
+    #[cfg(test)]
+    let trace_worker = roster_work::begin_query();
     let worker_rows = worker_statement
         .query_map(
             params![
@@ -1150,6 +1301,8 @@ fn load_facts(
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    #[cfg(test)]
+    roster_work::finish_query(roster_work::QueryPoint::Worker, trace_worker);
     let mut worker_lifecycles = Vec::new();
     let mut worker_lifecycles_truncated = false;
     let mut seen_workers = BTreeSet::new();
@@ -1176,6 +1329,8 @@ fn load_facts(
         worker_lifecycles.push(lifecycle);
     }
 
+    #[cfg(test)]
+    let trace_relationship = roster_work::begin_query();
     let relationship: Option<(String, i64, Option<i64>)> = connection
         .query_row(
             RELATIONSHIP_SQL,
@@ -1191,6 +1346,8 @@ fn load_facts(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
+    #[cfg(test)]
+    roster_work::finish_query(roster_work::QueryPoint::Relationship, trace_relationship);
     let (parent_session_id, relationship_kind) = match relationship {
         Some((kind_json, kind_code, state_code)) => {
             let kind = v2_kind::decode_kind_fields(kind_code, state_code, &kind_json)
