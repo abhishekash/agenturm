@@ -1,10 +1,11 @@
 //! Isolated opt-in evaluation of the test-only hybrid session index.
 //!
-//! This runner creates four stores from the same deterministic A01 producer
+//! This runner creates five stores from the same deterministic A01 producer
 //! fixture per profile: the indexed legacy schema-35 V1 store, the default
 //! schema-36 compact candidate, a compact candidate configured with the
-//! test-only hybrid session index before identical admission, and a copy of
-//! the sealed default candidate converted to hybrid in place after admission.
+//! test-only hybrid session index before identical admission, and separate
+//! copies of the sealed default candidate converted to hybrid after admission
+//! (one uncheckpointed control and one checked WAL-checkpoint experiment).
 //! It never enables a production schema, migration, or Store dispatch path.
 
 use super::SyntheticCandidateFixture;
