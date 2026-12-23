@@ -14,6 +14,7 @@ from contextlib import closing
 from pathlib import Path
 import ctypes
 import ctypes.util
+from datetime import datetime, timedelta
 import hashlib
 import importlib.util
 import json
@@ -45,6 +46,7 @@ DEFAULT_SEED = 35035
 DEFAULT_OBSERVATIONS = 20_000
 FIXTURE_SESSIONS = 199
 FIXED_PI_TIME = "2026-11-20T12:00:00Z"
+MILLION_EVENT_PI_TIME = "2022-01-01T00:00:00Z"
 MIN_WARM_LAUNCHES = 12
 MIN_POST_WARMUP_INTERACTIONS = 200
 MIN_IDLE_DURATION_S = 60.0
@@ -198,32 +200,37 @@ def append_line(path, value):
         os.fsync(handle.fileno())
 
 
-def write_pi_fixture(path, seed):
+def write_pi_fixture(path, seed, timestamp=FIXED_PI_TIME):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    base = datetime.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ")
+
+    def stamp(seconds):
+        return (base + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
     rows = [
         {
             "type": "session",
             "id": PI_SESSION_ID,
-            "timestamp": FIXED_PI_TIME,
+            "timestamp": timestamp,
             "cwd": "/work/synthetic-benchmark",
         },
         {
             "type": "session_info",
             "sessionId": PI_SESSION_ID,
-            "timestamp": FIXED_PI_TIME,
+            "timestamp": timestamp,
             "name": f"Bench task {seed % 10000}",
         },
         {
             "type": "message",
             "id": "benchmark-prompt-1",
-            "timestamp": "2026-11-20T12:00:01Z",
+            "timestamp": stamp(1),
             "message": {"role": "user", "content": f"Prompt alpha {seed % 10000}"},
         },
         {
             "type": "message",
             "id": "benchmark-prompt-2",
-            "timestamp": "2026-11-20T12:00:02Z",
+            "timestamp": stamp(2),
             "message": {"role": "user", "content": f"Prompt beta {seed % 10000}"},
         },
     ]
@@ -635,7 +642,15 @@ def read_protocol_io(source_root):
     return result
 
 
-def create_fixture(args, work, *, name="fixture", observations=None, source_sessions=None):
+def create_fixture(
+    args,
+    work,
+    *,
+    name="fixture",
+    observations=None,
+    source_sessions=None,
+    pi_timestamp=FIXED_PI_TIME,
+):
     observations = args.observations if observations is None else int(observations)
     source_sessions = (
         min(FIXTURE_SESSIONS, max(1, observations))
@@ -651,7 +666,9 @@ def create_fixture(args, work, *, name="fixture", observations=None, source_sess
     implementation = write_instrumented_adapter(fixture_root, adapter)
     home = fixture_root / "home"
     pi_path = write_pi_fixture(
-        home / ".pi/agent/sessions/benchmark/benchmark-prompt.jsonl", args.seed
+        home / ".pi/agent/sessions/benchmark/benchmark-prompt.jsonl",
+        args.seed,
+        timestamp=pi_timestamp,
     )
     source_root = fixture_root / "collector-source"
     write_source_state(source_root, observations, source_sessions)
@@ -1229,35 +1246,69 @@ def run_large_history(args, fixture, results):
     )
 
 
+def visible_roster_rows(cockpit):
+    selected = cockpit.selected_roster_row()
+    if selected is None:
+        return None
+    rows = []
+    for line in cockpit.screen.display[selected:]:
+        text = line.strip(" │")
+        if not text:
+            continue
+        if "shown" in text and "recorded states" in text:
+            break
+        rows.append(text)
+    return tuple(rows)
+
+
 def run_million_event(args, fixture, million_fixture, results):
     require_pyte()
+    collector = start_collector(
+        args,
+        million_fixture,
+        million_fixture,
+        args.collector_interval_ms,
+        watch_mode="event",
+    )
+    count_path = million_fixture["source_root"] / "count"
+    next_count = int(count_path.read_text(encoding="utf-8").strip())
 
     def launch_and_refresh():
+        nonlocal next_count
         cockpit = open_cockpit(args, million_fixture, million_fixture["db"])
         try:
-            wait_for_screen(
-                cockpit,
-                lambda: cockpit.selected_roster_row() is not None,
-                cockpit.started,
-                args.timeout,
-                "million-event roster",
-            )
+            expect_roster(cockpit, args.roster_token)
             cockpit.drain()
-            previous = cockpit.selected_roster_row()
-            elapsed, _ = cockpit.expect(
-                "million-event roster refresh",
-                lambda: (current := cockpit.selected_roster_row()) is not None
+            previous = visible_roster_rows(cockpit)
+            if previous is None:
+                raise RuntimeError("million-event roster has no selectable rows")
+            # Advancing the synthetic source cursor appends one admissible event
+            # through the watcher/collector path. The next event address maps to
+            # the oldest synthetic session, which is below the first 200-session
+            # page, and its new timestamp moves it to the top of that page.
+            next_count += 1
+            started = time.monotonic_ns()
+            atomic_write(count_path, f"{next_count}\n")
+            elapsed = wait_for_screen(
+                cockpit,
+                lambda: (current := visible_roster_rows(cockpit)) is not None
                 and current != previous,
-                cockpit.send(b"\x1b[B"),
+                started,
+                args.timeout,
+                "million-event roster refresh",
             )
             quit_cockpit(cockpit, args.timeout)
             return elapsed
         finally:
             quit_or_close(cockpit, args.timeout)
 
-    # One unmeasured warm-up launch, then repeated measured refreshes.
-    launch_and_refresh()
-    samples = [launch_and_refresh() for _ in range(args.runs)]
+    try:
+        # One unmeasured warm-up launch and append, then repeated measured
+        # refreshes on the same seeded million-observation fixture.
+        launch_and_refresh()
+        samples = [launch_and_refresh() for _ in range(args.runs)]
+    finally:
+        collector.terminate()
     add_measurement(
         results["measurements"],
         MILLION_EVENT_SCENARIO,
@@ -2757,6 +2808,7 @@ def main(argv=None):
                 name="million-event-fixture",
                 observations=MILLION_EVENT_OBSERVATIONS,
                 source_sessions=MILLION_EVENT_MIN_SESSIONS,
+                pi_timestamp=MILLION_EVENT_PI_TIME,
             )
             run_million_event(args, fixture, million_fixture, results)
         storage = build_storage_section(args, fixture, work)

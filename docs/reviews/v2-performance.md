@@ -38,6 +38,15 @@ with synthetic storage and recovery evidence to prove it passes the validator,
 and prove that missing samples, idle evidence, or million-event evidence fails.
 No existing budget or tolerance was changed.
 
+The `million_event_roster_refresh_ms` workload opens the cockpit on the seeded
+million-observation fixture and waits for the initial 200-session page (the 201
+synthetic source sessions plus a Pi source session). For each launch it appends
+one event through the normal watcher/collector ingestion path to the oldest
+synthetic session below the page boundary, using a timestamp that moves that
+session to the top, and times until the same open cockpit renders the refreshed
+page. Initial launch and roster loading, selection redraw, and the plan's
+SQLite summary/cursor/query-plan comparisons are outside this harness metric.
+
 | Named case | Rejection and acceptance rules |
 | --- | --- |
 | `v2_h02_identity` | Baseline and candidate must be clean, release-profile builds with distinct source SHAs and distinct executable SHA-256 digests on each platform. The validator records and checks binary version/size, plugin host and Pi adapter digests, compiler version, `RUSTFLAGS`, Cargo release profile flags, and dirty state. An explicit `null` `rustflags` is accepted as an unset value, while a missing `rustflags` key, missing or non-object `cargo_profile_release`, or empty profile map without `build_flags_note` fails. Same executable digest, debug/custom profile, dirty tree, or missing compiler fails. |
@@ -62,6 +71,11 @@ No existing budget or tolerance was changed.
   window, simulated retention days, whole-store and recovery accounting, and the
   million-event scenario, but no native paired evidence bundle has yet been
   generated with those defaults, so H02 qualification is still not claimed.
+- The `million_event_roster_refresh_ms` harness workload measures the open
+  cockpit's 200-session roster refresh after one event is appended through the
+  watcher/collector path. It excludes initial launch/roster loading and
+  selection redraw, and does not assert the per-source summary, cursor, or
+  query-plan comparisons in the plan's acceptance workload.
 - The compact roster-refresh p95 regression against the indexed legacy arm
   recorded in the C10 review remains an open measured blocker, and no native
   Apple Silicon H02 evidence exists for that path.

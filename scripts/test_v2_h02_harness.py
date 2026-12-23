@@ -8,7 +8,9 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
@@ -240,6 +242,152 @@ class H02HarnessReportTests(unittest.TestCase):
         self.assertTrue(
             any("million" in failure for failure in result["failures"]), result
         )
+
+
+class FakeMillionCockpit:
+    def __init__(self, source_root, state):
+        self.source_root = Path(source_root)
+        self.state = state
+        self.started = state["clock"]
+        self.screen = SimpleNamespace(
+            display=[
+                "│ › Agenturm session 0 · prompt",
+                "│   Agenturm session 1 · prompt",
+                "│ 200 shown · 2 folded · recorded states",
+            ]
+        )
+        self.stream = mock.Mock()
+        self.process = mock.Mock()
+        self.process.poll.return_value = None
+        self.process.wait.return_value = 0
+        self._d035_closed = False
+
+    def selected_roster_row(self):
+        for index, row in enumerate(self.screen.display):
+            if row.lstrip(" │").startswith("› "):
+                return index
+        return None
+
+    def expect(self, name, token, started):
+        deadline = started + 1_000_000_000
+        while not token():
+            if self.state["clock"] >= deadline:
+                raise TimeoutError(name)
+            chunk = self.read(0.05)
+            if chunk:
+                self.stream.feed(chunk)
+        return (self.state["clock"] - started) / 1_000_000, self.state["clock"]
+
+    def drain(self):
+        pass
+
+    def read(self, timeout):
+        count = int((self.source_root / "count").read_text(encoding="utf-8").strip())
+        if count > self.state["seen"]:
+            self.state["seen"] = count
+            self.screen.display[0] = f"│ › Agenturm session {count} · prompt"
+            self.state["clock"] += 42_000_000
+            self.state["events"].append(("refresh", count))
+            return b"refresh"
+        self.state["clock"] += 1_000_000
+        return b"idle"
+
+    def send(self, key):
+        self.state["keys"].append(key)
+        self.state["events"].append(("send", key))
+        return self.state["clock"]
+
+    def close(self):
+        self.state["closed"] += 1
+
+
+class FakeMillionCollector:
+    def __init__(self, state):
+        self.state = state
+
+    def terminate(self):
+        self.state["collector_terminated"] += 1
+        self.state["events"].append(("collector_terminate",))
+
+
+class H02HarnessMillionEventTests(unittest.TestCase):
+    def test_million_event_times_append_and_roster_refresh(self):
+        args = bench.build_parser().parse_args([])
+        args.runs = 2
+        args.timeout = 0.5
+        with tempfile.TemporaryDirectory(prefix="agenturm-h02-million-") as directory:
+            root = Path(directory)
+            source_root = root / "collector-source"
+            bench.write_source_state(source_root, bench.MILLION_EVENT_OBSERVATIONS, 201)
+            fixture = {
+                "source_root": source_root,
+                "db": root / "history.sqlite",
+                "work": root,
+                "home": root,
+            }
+            state = {
+                "clock": 0,
+                "seen": bench.MILLION_EVENT_OBSERVATIONS,
+                "events": [],
+                "keys": [],
+                "collector_terminated": 0,
+                "closed": 0,
+            }
+
+            def start_collector(*call_args, **kwargs):
+                self.assertEqual(kwargs.get("watch_mode"), "event")
+                state["events"].append(("collector_start",))
+                return FakeMillionCollector(state)
+
+            def open_cockpit(*call_args):
+                count = int(
+                    (source_root / "count").read_text(encoding="utf-8").strip()
+                )
+                state["events"].append(("open", count))
+                return FakeMillionCockpit(source_root, state)
+
+            clock = SimpleNamespace(monotonic_ns=lambda: state["clock"])
+            results = {"measurements": []}
+            with (
+                mock.patch.object(bench, "require_pyte", lambda: None),
+                mock.patch.object(bench, "start_collector", side_effect=start_collector),
+                mock.patch.object(bench, "open_cockpit", side_effect=open_cockpit),
+                mock.patch.object(bench, "time", clock),
+            ):
+                bench.run_million_event(args, fixture, fixture, results)
+
+            final_count = int(
+                (source_root / "count").read_text(encoding="utf-8").strip()
+            )
+            self.assertEqual(
+                final_count, bench.MILLION_EVENT_OBSERVATIONS + 1 + args.runs
+            )
+            self.assertEqual(state["collector_terminated"], 1)
+            self.assertEqual(state["closed"], args.runs + 1)
+            self.assertEqual(state["keys"], [b"q"] * (args.runs + 1))
+            self.assertEqual(
+                state["events"],
+                [
+                    ("collector_start",),
+                    ("open", bench.MILLION_EVENT_OBSERVATIONS),
+                    ("refresh", bench.MILLION_EVENT_OBSERVATIONS + 1),
+                    ("send", b"q"),
+                    ("open", bench.MILLION_EVENT_OBSERVATIONS + 1),
+                    ("refresh", bench.MILLION_EVENT_OBSERVATIONS + 2),
+                    ("send", b"q"),
+                    ("open", bench.MILLION_EVENT_OBSERVATIONS + 2),
+                    ("refresh", bench.MILLION_EVENT_OBSERVATIONS + 3),
+                    ("send", b"q"),
+                    ("collector_terminate",),
+                ],
+            )
+            self.assertEqual(len(results["measurements"]), 1)
+            measurement = results["measurements"][0]
+            self.assertEqual(measurement["scenario"], bench.MILLION_EVENT_SCENARIO)
+            self.assertEqual(measurement["metric"], bench.MILLION_EVENT_METRIC)
+            self.assertEqual(measurement["samples"], args.runs)
+            self.assertEqual(measurement["median"], 42.0)
+            self.assertEqual(measurement["min"], 42.0)
 
 
 class H02HarnessHelperTests(unittest.TestCase):
