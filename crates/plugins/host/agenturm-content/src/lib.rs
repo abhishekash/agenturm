@@ -182,8 +182,9 @@ impl VerifiedEdit {
         write_output(output, text.as_bytes())
     }
 }
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Harness {
+/// Typed prompt-source contract implemented by a registered content provider.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContentProviderContract {
     Pi,
     Codex,
     Claude,
@@ -191,7 +192,9 @@ enum Harness {
     OpenCode,
 }
 
-impl Harness {
+type Harness = ContentProviderContract;
+
+impl ContentProviderContract {
     fn content_kind(self) -> ContentKind {
         match self {
             Self::Pi => ContentKind::PiUserText,
@@ -222,6 +225,88 @@ impl Harness {
         }
     }
 }
+
+/// One provider plugin ID bound to an explicit prompt-content contract.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContentProviderDescriptor {
+    plugin_id: ExtensionId,
+    contract: ContentProviderContract,
+}
+
+impl ContentProviderDescriptor {
+    pub fn new(plugin_id: ExtensionId, contract: ContentProviderContract) -> Self {
+        Self {
+            plugin_id,
+            contract,
+        }
+    }
+
+    pub fn plugin_id(&self) -> &ExtensionId {
+        &self.plugin_id
+    }
+
+    pub fn contract(&self) -> ContentProviderContract {
+        self.contract
+    }
+}
+
+/// Typed lookup of configured provider plugin IDs to their content contracts.
+#[derive(Clone, Debug)]
+pub struct ContentProviderRegistry {
+    providers: BTreeMap<ExtensionId, ContentProviderContract>,
+}
+
+impl Default for ContentProviderRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ContentProviderRegistry {
+    pub fn new() -> Self {
+        Self {
+            providers: BTreeMap::new(),
+        }
+    }
+
+    pub fn bundled() -> Self {
+        let mut registry = Self::new();
+        for (plugin_id, contract) in [
+            (PI_PLUGIN_ID, ContentProviderContract::Pi),
+            (CODEX_PLUGIN_ID, ContentProviderContract::Codex),
+            (CLAUDE_PLUGIN_ID, ContentProviderContract::Claude),
+            (KIRO_PLUGIN_ID, ContentProviderContract::Kiro),
+            (OPENCODE_PLUGIN_ID, ContentProviderContract::OpenCode),
+        ] {
+            let plugin_id =
+                ExtensionId::parse(plugin_id).expect("bundled content provider ID is valid");
+            registry
+                .register(ContentProviderDescriptor::new(plugin_id, contract))
+                .expect("bundled content provider IDs are unique");
+        }
+        registry
+    }
+
+    pub fn register(&mut self, descriptor: ContentProviderDescriptor) -> Result<(), String> {
+        if self.providers.contains_key(descriptor.plugin_id()) {
+            return Err(format!(
+                "Content provider plugin ID is already registered: {}",
+                descriptor.plugin_id().as_str()
+            ));
+        }
+        self.providers
+            .insert(descriptor.plugin_id().clone(), descriptor.contract());
+        Ok(())
+    }
+
+    pub fn provider(&self, plugin_id: &str) -> Option<ContentProviderDescriptor> {
+        let plugin_id = ExtensionId::parse(plugin_id).ok()?;
+        self.providers
+            .get(&plugin_id)
+            .map(|contract| ContentProviderDescriptor::new(plugin_id, *contract))
+    }
+}
+
 const MAX_PREFIX: u64 = 64 * 1024 * 1024;
 // Codex session metadata carries base instructions and is often larger than
 // an individual revealable row. Match the bounded native metadata reader.
@@ -355,10 +440,33 @@ pub fn list(
     source_id: &ExtensionId,
     session_id: &str,
 ) -> Result<Vec<PromptReference>, String> {
-    list_for_worker(store, resolver, source_id, session_id, None)
+    let registry = ContentProviderRegistry::bundled();
+    list_with_registry(&registry, store, resolver, source_id, session_id)
+}
+
+pub fn list_with_registry(
+    registry: &ContentProviderRegistry,
+    store: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    session_id: &str,
+) -> Result<Vec<PromptReference>, String> {
+    list_for_worker_with_registry(registry, store, resolver, source_id, session_id, None)
 }
 
 pub fn list_for_worker(
+    store: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    session_id: &str,
+    worker_id: Option<&str>,
+) -> Result<Vec<PromptReference>, String> {
+    let registry = ContentProviderRegistry::bundled();
+    list_for_worker_with_registry(&registry, store, resolver, source_id, session_id, worker_id)
+}
+
+pub fn list_for_worker_with_registry(
+    registry: &ContentProviderRegistry,
     store: &Store,
     resolver: &SourceResolver<'_>,
     source_id: &ExtensionId,
@@ -373,7 +481,7 @@ pub fn list_for_worker(
     }
     store
         .with_local_prompt_snapshot(|store| {
-            let mut source = BoundSource::open(resolver, source_id)?;
+            let mut source = BoundSource::open(registry, resolver, source_id)?;
             let evidence = store
                 .current_user_text_references(&source.scope, session_id, worker_id)
                 .map_err(|error| error.to_string())?;
@@ -403,7 +511,7 @@ pub fn list_for_worker(
                     });
                 }
             }
-            let fresh = source.recheck(resolver, source_id)?;
+            let fresh = source.recheck(registry, resolver, source_id)?;
             if fresh.scope != source.scope {
                 return Err(SOURCE_CHANGED.into());
             }
@@ -422,7 +530,25 @@ pub fn reveal_fenced(
     revision: u32,
     output: &mut dyn Write,
 ) -> Result<(), String> {
-    reveal_selected_prompt(
+    let registry = ContentProviderRegistry::bundled();
+    reveal_fenced_with_registry(
+        &registry, writer, resolver, source_id, session_id, event_id, revision, output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn reveal_fenced_with_registry(
+    registry: &ContentProviderRegistry,
+    writer: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    session_id: Option<&str>,
+    event_id: &str,
+    revision: u32,
+    output: &mut dyn Write,
+) -> Result<(), String> {
+    reveal_selected_prompt_with_registry(
+        registry,
         writer,
         resolver,
         source_id,
@@ -445,11 +571,24 @@ pub fn reveal_selected_prompt(
     selection: PromptSelection<'_>,
     output: &mut dyn Write,
 ) -> Result<(), String> {
+    let registry = ContentProviderRegistry::bundled();
+    reveal_selected_prompt_with_registry(&registry, writer, resolver, source_id, selection, output)
+}
+
+pub fn reveal_selected_prompt_with_registry(
+    registry: &ContentProviderRegistry,
+    writer: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    selection: PromptSelection<'_>,
+    output: &mut dyn Write,
+) -> Result<(), String> {
     // Prove the exact retained row in one committed snapshot. Release it
     // before invoking a potentially blocking output sink.
     let text = writer
         .with_local_prompt_snapshot(|store| {
-            verified_prompt(store, resolver, source_id, selection).map(|prompt| prompt.text)
+            verified_prompt(registry, store, resolver, source_id, selection)
+                .map(|prompt| prompt.text)
         })
         .map_err(|error| error.to_string())??;
     // JSON escaping keeps controls out of terminal output. The source
@@ -470,7 +609,25 @@ pub fn with_verified_prompt<T>(
     revision: u32,
     consume: impl FnOnce(&VerifiedPrompt) -> T,
 ) -> Result<T, String> {
-    with_selected_prompt(
+    let registry = ContentProviderRegistry::bundled();
+    with_verified_prompt_with_registry(
+        &registry, writer, resolver, source_id, session_id, event_id, revision, consume,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn with_verified_prompt_with_registry<T>(
+    registry: &ContentProviderRegistry,
+    writer: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    session_id: Option<&str>,
+    event_id: &str,
+    revision: u32,
+    consume: impl FnOnce(&VerifiedPrompt) -> T,
+) -> Result<T, String> {
+    with_selected_prompt_with_registry(
+        registry,
         writer,
         resolver,
         source_id,
@@ -493,9 +650,21 @@ pub fn with_selected_prompt<T>(
     selection: PromptSelection<'_>,
     consume: impl FnOnce(&VerifiedPrompt) -> T,
 ) -> Result<T, String> {
+    let registry = ContentProviderRegistry::bundled();
+    with_selected_prompt_with_registry(&registry, writer, resolver, source_id, selection, consume)
+}
+
+pub fn with_selected_prompt_with_registry<T>(
+    registry: &ContentProviderRegistry,
+    writer: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    selection: PromptSelection<'_>,
+    consume: impl FnOnce(&VerifiedPrompt) -> T,
+) -> Result<T, String> {
     writer
         .with_user_content_fence(|store| {
-            let prompt = verified_prompt(store, resolver, source_id, selection)?;
+            let prompt = verified_prompt(registry, store, resolver, source_id, selection)?;
             Ok(consume(&prompt))
         })
         .map_err(|error| error.to_string())?
@@ -511,7 +680,25 @@ pub fn reveal_operation_fenced(
     output: &mut dyn Write,
     terminal: bool,
 ) -> Result<(), String> {
-    with_verified_operation(
+    let registry = ContentProviderRegistry::bundled();
+    reveal_operation_fenced_with_registry(
+        &registry, store, resolver, source_id, kind, selection, output, terminal,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn reveal_operation_fenced_with_registry(
+    registry: &ContentProviderRegistry,
+    store: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    kind: OperationDetailKind,
+    selection: &CodexOperationSelection<'_>,
+    output: &mut dyn Write,
+    terminal: bool,
+) -> Result<(), String> {
+    with_verified_operation_with_registry(
+        registry,
         store,
         resolver,
         source_id,
@@ -538,7 +725,20 @@ pub fn with_verified_edit<T>(
     selection: &CodexOperationSelection<'_>,
     consume: impl FnOnce(&VerifiedEdit) -> T,
 ) -> Result<T, String> {
-    with_verified_operation(
+    let registry = ContentProviderRegistry::bundled();
+    with_verified_edit_with_registry(&registry, store, resolver, source_id, selection, consume)
+}
+
+pub fn with_verified_edit_with_registry<T>(
+    registry: &ContentProviderRegistry,
+    store: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    selection: &CodexOperationSelection<'_>,
+    consume: impl FnOnce(&VerifiedEdit) -> T,
+) -> Result<T, String> {
+    with_verified_operation_with_registry(
+        registry,
         store,
         resolver,
         source_id,
@@ -580,7 +780,20 @@ pub fn with_verified_mcp<T>(
     selection: &CodexOperationSelection<'_>,
     consume: impl FnOnce(&serde_json::Map<String, serde_json::Value>) -> Result<T, String>,
 ) -> Result<T, String> {
-    with_verified_operation(
+    let registry = ContentProviderRegistry::bundled();
+    with_verified_mcp_with_registry(&registry, store, resolver, source_id, selection, consume)
+}
+
+pub fn with_verified_mcp_with_registry<T>(
+    registry: &ContentProviderRegistry,
+    store: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    selection: &CodexOperationSelection<'_>,
+    consume: impl FnOnce(&serde_json::Map<String, serde_json::Value>) -> Result<T, String>,
+) -> Result<T, String> {
+    with_verified_operation_with_registry(
+        registry,
         store,
         resolver,
         source_id,
@@ -604,7 +817,20 @@ pub fn with_verified_pi_mcp<T>(
     selection: &CodexOperationSelection<'_>,
     consume: impl FnOnce(&serde_json::Map<String, serde_json::Value>) -> Result<T, String>,
 ) -> Result<T, String> {
-    with_verified_operation(
+    let registry = ContentProviderRegistry::bundled();
+    with_verified_pi_mcp_with_registry(&registry, store, resolver, source_id, selection, consume)
+}
+
+pub fn with_verified_pi_mcp_with_registry<T>(
+    registry: &ContentProviderRegistry,
+    store: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    selection: &CodexOperationSelection<'_>,
+    consume: impl FnOnce(&serde_json::Map<String, serde_json::Value>) -> Result<T, String>,
+) -> Result<T, String> {
+    with_verified_operation_with_registry(
+        registry,
         store,
         resolver,
         source_id,
@@ -627,7 +853,21 @@ pub fn with_verified_command<T>(
     selection: &CodexOperationSelection<'_>,
     consume: impl FnOnce(&VerifiedCommand) -> T,
 ) -> Result<T, String> {
-    with_verified_command_matching(store, resolver, source_id, selection, false, consume)
+    let registry = ContentProviderRegistry::bundled();
+    with_verified_command_with_registry(&registry, store, resolver, source_id, selection, consume)
+}
+
+pub fn with_verified_command_with_registry<T>(
+    registry: &ContentProviderRegistry,
+    store: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    selection: &CodexOperationSelection<'_>,
+    consume: impl FnOnce(&VerifiedCommand) -> T,
+) -> Result<T, String> {
+    with_verified_command_matching(
+        registry, store, resolver, source_id, selection, false, consume,
+    )
 }
 
 /// Apply terminal-result rules while the exact admitted command record and its
@@ -640,11 +880,29 @@ pub fn with_verified_failed_command<T>(
     selection: &CodexOperationSelection<'_>,
     consume: impl FnOnce(&VerifiedCommand) -> T,
 ) -> Result<T, String> {
-    with_verified_command_matching(store, resolver, source_id, selection, true, consume)
+    let registry = ContentProviderRegistry::bundled();
+    with_verified_failed_command_with_registry(
+        &registry, store, resolver, source_id, selection, consume,
+    )
+}
+
+pub fn with_verified_failed_command_with_registry<T>(
+    registry: &ContentProviderRegistry,
+    store: &Store,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    selection: &CodexOperationSelection<'_>,
+    consume: impl FnOnce(&VerifiedCommand) -> T,
+) -> Result<T, String> {
+    with_verified_command_matching(
+        registry, store, resolver, source_id, selection, true, consume,
+    )
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
 fn with_verified_command_matching<T>(
+    registry: &ContentProviderRegistry,
     store: &Store,
     resolver: &SourceResolver<'_>,
     source_id: &ExtensionId,
@@ -652,7 +910,8 @@ fn with_verified_command_matching<T>(
     failed: bool,
     consume: impl FnOnce(&VerifiedCommand) -> T,
 ) -> Result<T, String> {
-    with_verified_operation(
+    with_verified_operation_with_registry(
+        registry,
         store,
         resolver,
         source_id,
@@ -680,7 +939,9 @@ fn with_verified_command_matching<T>(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn with_verified_operation<T>(
+#[allow(clippy::too_many_arguments)]
+fn with_verified_operation_with_registry<T>(
+    registry: &ContentProviderRegistry,
     store: &Store,
     resolver: &SourceResolver<'_>,
     source_id: &ExtensionId,
@@ -701,7 +962,8 @@ fn with_verified_operation<T>(
     }
     store
         .with_user_content_fence(|store| {
-            let mut source = BoundSource::open_with_kind(resolver, source_id, Some(kind))?;
+            let mut source =
+                BoundSource::open_with_kind(registry, resolver, source_id, Some(kind))?;
             let operation = source.operation_definition(kind)?;
             let grant = store
                 .current_content_grant(&source.scope)
@@ -725,7 +987,7 @@ fn with_verified_operation<T>(
                 let prefix = source.verified_prefix(&evidence.cursor)?;
                 prefix.operation_payload(kind, &operation, selection, &evidence)?
             };
-            let fresh = source.recheck(resolver, source_id)?;
+            let fresh = source.recheck(registry, resolver, source_id)?;
             if select(&fresh.scope)? != evidence {
                 return Err("The selected operation changed".into());
             }
@@ -738,6 +1000,7 @@ fn with_verified_operation<T>(
 }
 
 fn verified_prompt(
+    registry: &ContentProviderRegistry,
     store: &Store,
     resolver: &SourceResolver<'_>,
     source_id: &ExtensionId,
@@ -760,7 +1023,7 @@ fn verified_prompt(
     if worker_id.is_some_and(|id| !valid_id(id)) {
         return Err("invalid selected worker ID".into());
     }
-    let mut source = BoundSource::open(resolver, source_id)?;
+    let mut source = BoundSource::open(registry, resolver, source_id)?;
     match (snapshot_id, history_identity) {
         (None, None) => {}
         (Some(snapshot), Some(identity)) => {
@@ -795,7 +1058,7 @@ fn verified_prompt(
         .prove(&wanted, true)?
         .remove(event_id)
         .ok_or(NO_EVIDENCE)?;
-    let fresh = source.recheck(resolver, source_id)?;
+    let fresh = source.recheck(registry, resolver, source_id)?;
     if store
         .current_user_text_evidence(&fresh.scope, event_id, revision, worker_id)
         .map_err(|error| error.to_string())?
@@ -837,6 +1100,7 @@ pub struct BoundSource {
 }
 
 fn resolve_source(
+    registry: &ContentProviderRegistry,
     resolver: &SourceResolver<'_>,
     source_id: &ExtensionId,
 ) -> Result<(ResolvedSource, Harness), String> {
@@ -844,14 +1108,10 @@ fn resolve_source(
     if source.source_id != source_id.as_str() {
         return Err("Content resolver returned a different source".into());
     }
-    let harness = match source.plugin_id.as_str() {
-        PI_PLUGIN_ID => Harness::Pi,
-        CODEX_PLUGIN_ID => Harness::Codex,
-        CLAUDE_PLUGIN_ID => Harness::Claude,
-        KIRO_PLUGIN_ID => Harness::Kiro,
-        OPENCODE_PLUGIN_ID => Harness::OpenCode,
-        _ => return Err("Prompt preview requires a supported pinned source".into()),
-    };
+    let harness = registry
+        .provider(&source.plugin_id)
+        .map(|provider| provider.contract())
+        .ok_or_else(|| "Prompt preview requires a supported pinned source".to_owned())?;
     Ok((source, harness))
 }
 
@@ -890,8 +1150,12 @@ fn source_scope(
 }
 
 impl BoundSource {
-    fn open(resolver: &SourceResolver<'_>, source_id: &ExtensionId) -> Result<Self, String> {
-        let (source, harness) = resolve_source(resolver, source_id)?;
+    fn open(
+        registry: &ContentProviderRegistry,
+        resolver: &SourceResolver<'_>,
+        source_id: &ExtensionId,
+    ) -> Result<Self, String> {
+        let (source, harness) = resolve_source(registry, resolver, source_id)?;
         if source.artifact_sha256.is_none() {
             return Err(
                 "Prompt preview requires a SHA-256-pinned adapter in catalog configuration".into(),
@@ -919,11 +1183,12 @@ impl BoundSource {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn open_with_kind(
+        registry: &ContentProviderRegistry,
         resolver: &SourceResolver<'_>,
         source_id: &ExtensionId,
         operation_kind: Option<OperationDetailKind>,
     ) -> Result<Self, String> {
-        let (source, harness) = resolve_source(resolver, source_id)?;
+        let (source, harness) = resolve_source(registry, resolver, source_id)?;
         if operation_kind.is_some()
             && !matches!(
                 harness,
@@ -1269,10 +1534,11 @@ impl BoundSource {
 
     fn recheck(
         &self,
+        registry: &ContentProviderRegistry,
         resolver: &SourceResolver<'_>,
         source_id: &ExtensionId,
     ) -> Result<Self, String> {
-        let fresh = Self::open_with_kind(resolver, source_id, self.operation_kind)?;
+        let fresh = Self::open_with_kind(registry, resolver, source_id, self.operation_kind)?;
         if self.stamp != fresh.stamp
             || self.scope != fresh.scope
             || !fresh.stamp.matches(&fresh.file)
@@ -2761,7 +3027,17 @@ pub fn bind(
     source_id: &ExtensionId,
     kind: Option<OperationDetailKind>,
 ) -> Result<BoundSource, String> {
-    BoundSource::open_with_kind(resolver, source_id, kind)
+    let registry = ContentProviderRegistry::bundled();
+    bind_with_registry(&registry, resolver, source_id, kind)
+}
+
+pub fn bind_with_registry(
+    registry: &ContentProviderRegistry,
+    resolver: &SourceResolver<'_>,
+    source_id: &ExtensionId,
+    kind: Option<OperationDetailKind>,
+) -> Result<BoundSource, String> {
+    BoundSource::open_with_kind(registry, resolver, source_id, kind)
 }
 impl BoundSource {
     pub fn scope(&self) -> &ContentGrantScope {
@@ -3812,7 +4088,8 @@ mod portable_prompt_proof_tests {
             assert!(legacy, "{}", case.provider);
 
             // The prompt surface needs no approval and must not create one.
-            let scope = BoundSource::open(&resolver, &source)
+            let registry = ContentProviderRegistry::bundled();
+            let scope = BoundSource::open(&registry, &resolver, &source)
                 .unwrap()
                 .scope()
                 .clone();
@@ -4161,6 +4438,123 @@ mod portable_prompt_proof_tests {
         assert!(error.contains("no longer matches"), "{error}");
         assert!(!error.contains(CODEX_PROMPT));
         assert!(!error.contains("x".repeat(1024).as_str()));
+    }
+
+    #[test]
+    fn registered_synthetic_provider_lists_and_reveals_through_registry() {
+        let mut fixture = PromptFixture::build();
+        let case = fixture.seed("pi");
+        let path = fixture.root.source_root("pi");
+        let plugin_id = "fixture.v2-h01-sixth";
+        let source_id = "harness.v2-h01-sixth";
+        let bytes = fs::read(&path).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let header_end = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |index| index + 1);
+        let header_digest = hash(&bytes[..header_end]);
+        let generation =
+            hash(format!("{}:{}:{header_digest}", metadata.dev(), metadata.ino()).as_bytes());
+        let cursor = format!(
+            "v2:{}:{}:{}:{}:{header_digest}:{generation}:fixture",
+            metadata.dev(),
+            metadata.ino(),
+            bytes.len(),
+            hash(&bytes)
+        );
+        let event_id = format!("pi:{generation}:{PI_TURN}:message");
+        let source = ExtensionId::parse(source_id).unwrap();
+        let mut identity = ObservationIdentity::session(case.session_id);
+        identity.turn_id = Some(PI_TURN.into());
+        ObservationStore::commit(
+            &mut fixture.store,
+            source_id,
+            None,
+            &cursor,
+            &[Observation {
+                harness_id: source.clone(),
+                event_id: event_id.clone(),
+                revision: 0,
+                identity,
+                observed_at_unix_ns: BASE_NS,
+                kind: ObservationKind::Message {
+                    role: "user".into(),
+                },
+            }],
+        )
+        .unwrap();
+
+        let plugin = ExtensionId::parse(plugin_id).unwrap();
+        let mut registry = ContentProviderRegistry::new();
+        registry
+            .register(ContentProviderDescriptor::new(
+                plugin.clone(),
+                ContentProviderContract::Pi,
+            ))
+            .unwrap();
+        let resolver = |id: &ExtensionId| -> Result<ResolvedSource, String> {
+            if id != &source {
+                return Err("source is not configured".into());
+            }
+            Ok(ResolvedSource {
+                source_id: source_id.into(),
+                plugin_id: plugin_id.into(),
+                plugin_host: fixture.root.root().join("plugin-host"),
+                adapter: fixture.root.root().join("adapter"),
+                artifact_sha256: Some("a".repeat(64)),
+                features: Some(FEATURES.iter().map(|feature| (*feature).into()).collect()),
+                source_root: path.clone(),
+            })
+        };
+
+        let references = list_with_registry(
+            &registry,
+            &fixture.store,
+            &resolver,
+            &source,
+            case.session_id,
+        )
+        .unwrap();
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0].event_id, event_id);
+        let reference = &references[0];
+        let mut output = Vec::new();
+        reveal_selected_prompt_with_registry(
+            &registry,
+            &fixture.store,
+            &resolver,
+            &source,
+            PromptSelection {
+                session_id: Some(case.session_id),
+                worker_id: None,
+                event_id: &reference.event_id,
+                revision: reference.revision,
+                snapshot_id: reference.snapshot_id,
+                history_identity: reference.history_identity.as_deref(),
+            },
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<String>(&output).unwrap(),
+            case.prompt
+        );
+
+        let error =
+            list_for_worker(&fixture.store, &resolver, &source, case.session_id, None).unwrap_err();
+        assert_eq!(error, "Prompt preview requires a supported pinned source");
+        assert!(!error.contains(PI_SENTINEL));
+        let duplicate = registry
+            .register(ContentProviderDescriptor::new(
+                plugin,
+                ContentProviderContract::Codex,
+            ))
+            .unwrap_err();
+        assert_eq!(
+            duplicate,
+            format!("Content provider plugin ID is already registered: {plugin_id}")
+        );
     }
 
     #[test]

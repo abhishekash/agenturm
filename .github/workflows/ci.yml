@@ -28,6 +28,12 @@ jobs:
       - run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo build --locked --bin agenturm-pi-harness
+      - run: cargo build --locked --bin agenturm-codex-harness
+      - run: cargo build --locked --bin agenturm-claude-harness
+      - run: cargo build --locked --bin agenturm-kiro-harness
+      - run: cargo build --locked --bin agenturm-opencode-harness
+      - run: cargo build --locked --bin agenturm-plugin-host
       - run: cargo test --workspace --locked
       - name: Verify the cockpit without color in a fresh process
         run: cargo test --locked -p agenturm-ui --lib
@@ -35,12 +41,6 @@ jobs:
           NO_COLOR: '1'
       - run: cargo build --locked --bin agenturm-fixture-plugin
       - run: cargo build --locked --bin agenturm-sample-harness
-      - run: cargo build --locked --bin agenturm-pi-harness
-      - run: cargo build --locked --bin agenturm-codex-harness
-      - run: cargo build --locked --bin agenturm-claude-harness
-      - run: cargo build --locked --bin agenturm-kiro-harness
-      - run: cargo build --locked --bin agenturm-opencode-harness
-      - run: cargo build --locked --bin agenturm-plugin-host
       - run: cargo build --locked --bin agenturm
       - name: Verify deterministic storage V2 fixtures and admission
         run: python3 -B -m unittest discover -s scripts -p 'test_v2_a01_*.py' -v
@@ -82,6 +82,7 @@ jobs:
       - name: Verify configured collection, native content grants, and task continuity
         run: |
           cargo test --locked -p agenturm-app --test configured_collection --test prompt_content --test workspace_backup --test adapter_install --test task_cli
+          cargo test --locked -p agenturm-app --test v2_compatibility -- --nocapture
           cargo test --locked -p agenturm-app --lib standalone_registered_provider_label_reaches_session_catalog
         env:
           AGENTURM_RUNTIME_PLUGIN_HOST: ${{ github.workspace }}/target/debug/agenturm-plugin-host

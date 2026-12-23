@@ -2,12 +2,13 @@
 //!
 //! This backend composes the real C05 admission schema, C06 indexes, C09
 //! auxiliary projections, and C02 history identity with the C07 history, C08
-//! roster, and C09 usage readers. `CompactStore` is a distinct typed API and
-//! is never selected by legacy `Store::open`; existing schema-35 histories
-//! remain on that legacy path. The fresh-create entrypoint reserves a new file
-//! and returns a handle only after every schema/version contract validates;
-//! later opens are explicit and validate the exact compact format without
-//! initializing or migrating the file.
+//! roster, and C09 usage readers. `CompactStore` is the explicit compact API;
+//! ordinary `Store::open`, `Store::open_collector`, and `Store::open_read_only`
+//! also validate and dispatch schema-36 compact files to those readers, while
+//! existing schema-35 histories remain on the legacy path. The fresh-create
+//! entrypoint reserves a new file and returns a handle only after every
+//! schema/version contract validates; later opens validate the exact compact
+//! format without initializing or migrating the file.
 //! The public compact surface includes C05 batch admission, C07 paged
 //! observation reads, C08 session/roster reads, C09 usage reads, C10 telemetry
 //! and push-export admission, source/history identity inspection, plus a fresh-
@@ -277,7 +278,8 @@ impl std::error::Error for CandidateError {}
 ///
 /// Use [`CompactStore::create_fresh`] for a new file and
 /// [`CompactStore::open_existing`] only for an already-initialized compact
-/// file. Neither operation participates in legacy `Store::open` dispatch.
+/// file. Ordinary `Store` open paths dispatch schema-36 compact files through
+/// the same shape validation and read implementation.
 pub struct CompactStore {
     connection: Connection,
     format_contract_version: i64,
@@ -966,10 +968,12 @@ impl CompactStore {
     }
 
     /// Validates the exact compact schema and SQLite structure. Format v3 also
-    /// scans D06 replay frames and their SQL-visible latest-revision projection
-    /// in a stable read transaction. This is not a whole-store logical check:
-    /// D02 blocks and E05/E06 payloads are not covered. Ordinary open and replay
-    /// lookups do not run the source-wide scan.
+    /// scans D06 replay frames, their SQL-visible latest-revision projection,
+    /// and D02 evidence block frames in a stable read transaction. Formats v4
+    /// and v5 verify archived locators and decode every archived evidence frame
+    /// against its locator. This is not a whole-store logical check: E05/E06
+    /// payloads are not covered. Ordinary open and replay lookups do not run
+    /// the source-wide scan.
     pub fn check_integrity(&self) -> Result<()> {
         let transaction = self
             .connection
@@ -992,6 +996,10 @@ impl CompactStore {
         if self.format_contract_version >= FORMAT_V3 {
             v3_integrity::validate_replay_index_in(&transaction)
                 .map_err(|error| StoreError::CompactStore(error.to_string()))?;
+            if self.format_contract_version == FORMAT_V3 {
+                v3_integrity::validate_evidence_blocks_in(&transaction)
+                    .map_err(map_evidence_error)?;
+            }
         }
         if self.format_contract_version >= FORMAT_V4 {
             if self.format_contract_version >= FORMAT_V5 {
@@ -2301,6 +2309,18 @@ fn configure_reopened_candidate_connection(
             .map_err(|error| initialization_error(stage, error))?;
     }
     Ok(())
+}
+
+/// Validates one schema-36 compact file for ordinary `Store` open dispatch.
+pub(crate) fn validate_compact_schema(connection: &Connection) -> Result<()> {
+    validate_candidate_shape(connection)
+        .map(|_| ())
+        .map_err(map_candidate_error)
+}
+
+/// Applies the compact reopen pragmas after ordinary `Store` open validation.
+pub(crate) fn configure_dispatched_compact_connection(connection: &Connection) -> Result<()> {
+    configure_reopened_candidate_connection(connection).map_err(map_candidate_error)
 }
 
 fn initialization_error(stage: &'static str, error: impl Display) -> CandidateError {
