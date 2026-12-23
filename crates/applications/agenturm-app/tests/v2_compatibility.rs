@@ -348,12 +348,21 @@ fn install_script(from: &Path, to: &Path) {
         .expect("mark synthetic fixture script executable");
 }
 
-fn discovered_runtime_binaries() -> Option<prompt_fixtures::RuntimeBinaries> {
+fn target_debug_dir() -> Option<PathBuf> {
     let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
         Some(value) if !value.is_empty() => PathBuf::from(value),
         _ => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target"),
     };
-    let debug = fs::canonicalize(target_dir.join("debug")).ok()?;
+    fs::canonicalize(target_dir.join("debug")).ok()
+}
+
+fn discovered_plugin_host() -> Option<PathBuf> {
+    let plugin_host = target_debug_dir()?.join("agenturm-plugin-host");
+    plugin_host.is_file().then_some(plugin_host)
+}
+
+fn discovered_runtime_binaries() -> Option<prompt_fixtures::RuntimeBinaries> {
+    let debug = target_debug_dir()?;
     let plugin_host = debug.join("agenturm-plugin-host");
     if !plugin_host.is_file() {
         return None;
@@ -418,10 +427,10 @@ fn write_sixth_config(scratch: &Scratch) -> (PathBuf, PathBuf, PathBuf) {
             install_script(&absolute_existing(Path::new(&value)), &pinned);
             pinned
         }
-        _ => match discovered_runtime_binaries() {
-            Some(binaries) => {
+        _ => match discovered_plugin_host() {
+            Some(plugin_host) => {
                 let pinned = state.join("agenturm-plugin-host");
-                install_script(&binaries.plugin_host, &pinned);
+                install_script(&plugin_host, &pinned);
                 pinned
             }
             None => {
@@ -1433,15 +1442,19 @@ fn v2_h01_corrupt_corrupt_evidence_blocks_fail_closed_read_fence() {
     drop(connection);
 
     let compact = CompactStore::open_existing(&database).expect("reopen corrupt v3 file");
-    // The v3 structural/logical integrity path currently validates replay and
-    // index frames but does not decode D02 evidence block frames; the
-    // grant-gated evidence reader is the fail-closed disclosure barrier.
-    compact
+    // Format-v3 integrity validates D02 evidence block frames as well as the
+    // replay index, so a zeroed frame is rejected by check_integrity itself.
+    let integrity_error = compact
         .check_integrity()
-        .expect("v3 integrity is structural while evidence block decode is read-fenced");
-    eprintln!(
-        "H01 NOTE: v3 check_integrity does not decode D02 evidence block frames; \
-         corrupt block bytes are rejected fail-closed by read_evidence_blocks."
+        .expect_err("corrupt v3 evidence frame must fail check_integrity");
+    let integrity_message = integrity_error.to_string();
+    assert!(
+        matches!(integrity_error, StoreError::CompactStore(_)),
+        "unexpected v3 integrity error: {integrity_message}"
+    );
+    assert!(
+        integrity_message.contains("invalid evidence block"),
+        "v3 integrity error should identify the invalid block: {integrity_message}"
     );
     let mut compact = compact;
     let grant = compact
@@ -1605,7 +1618,7 @@ fn v2_h01_legacy_preserves_supported_history_leases_and_backup_restore() {
     if dispatched == 0 {
         eprintln!(
             "H01 BLOCKER: ordinary Store::open/open_collector/open_read_only do not dispatch \
-             schema-36 compact stores on base fabdab7c and fail closed with UnsupportedSchema(36)."
+             schema-36 compact stores on base 19e7dff2 and fail closed with UnsupportedSchema(36)."
         );
     } else {
         assert_eq!(
