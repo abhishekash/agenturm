@@ -335,12 +335,14 @@
           0 completed statements and 0 VM steps; no exact in-engine cap or
           preflight bound exists.</td></tr>
       <tr><td>Decode-memory proof including scratch, metadata, native workspace,
-        and process peak</td><td>BLOCKED</td>
-        <td>Exact Rust heap (max-block peak 526,848 B / retained 264,704 B), codec
-          stack scratch (16,384 B), isolated child process peak (7,712 KiB in one
-          run), pre-decode rejection of malformed/oversize frames; no
-          independently reviewed numeric decode-memory ceiling exists
-          (<code>DecodeMemoryApproval::Missing</code>).</td></tr>
+        and process peak</td><td>PASS (isolated candidate probe only)</td>
+        <td>Owner-approved 2026-12-23 inclusive limits: heap peak 1,048,576 B,
+          retained 524,288 B, declared stack scratch 32,768 B, process peak
+          65,536 KiB. Current run: 692,555 B peak, 137,442 B retained, 16,384 B
+          scratch, 33,956 KiB process peak. Valid block is 128 records / 262,144
+          decoded bytes; frame 18,273 B = 238 B header + 18,035 B compressed.
+          Repeated D10 identity representations make this valid fixture strongly
+          compressible, not near-incompressible. Production safety remains false.</td></tr>
     </tbody>
   </table>
   <p>Validation on <code>4d80c6a5</code>: <code>agenturm-sqlite-metrics</code>
@@ -350,6 +352,40 @@
     (<code>agenturm-acy.4.9</code>) and D14 (<code>agenturm-acy.4.18</code>) must
     carry the measured PASS and the three BLOCKED outcomes separately; measured
     pager ceilings are not hard bounds.</p>
+
+  <h2>D08R decode-memory qualification (2026-12-23)</h2>
+  <p>The isolated probe uses admitted <code>Tool</code> observations with the
+    matching <code>PiMcpDetail</code> grant. A prior seed used
+    <code>PermissionDecision</code> rows: admission succeeded, but D14 compaction
+    selected zero rows because that grant selects <code>tool</code>, not
+    <code>permission_decision</code>. Tool results are restricted to
+    <code>started</code>, <code>succeeded</code>, <code>failed</code>, or
+    <code>denied</code>; large results are invalid. The corrected fixture varies
+    valid worker/turn/operation identifiers and event IDs. D10 repeats identity
+    fields across envelope, metadata, and replay, so the valid max-size decoded
+    block is strongly compressible; no near-incompressible frame or impossible
+    advertised compressed-size bound is claimed.</p>
+  <table>
+    <thead><tr><th>Measurement</th><th>Result</th></tr></thead>
+    <tbody>
+      <tr><td>Blocks / records / uncompressed bytes</td><td>1 / 128 / 262,144 B</td></tr>
+      <tr><td>Header / compressed payload / full valid frame</td><td>238 B / 18,035 B / 18,273 B</td></tr>
+      <tr><td>Max declared header / compressed payload / frame</td><td>1,112 B / 524,288 B / 525,400 B</td></tr>
+      <tr><td>Single heap peak / retained; stack scratch; process peak</td><td>692,555 B / 137,442 B; 16,384 B; 33,956 KiB</td></tr>
+      <tr><td>16 sequential reads peak / retained / allocator calls</td><td>692,503 B / 137,390 B / 9,049</td></tr>
+      <tr><td>4 concurrent readers; aggregate decoded records / bytes</td><td>512 / 1,048,576 B</td></tr>
+      <tr><td>Concurrent per-decoder peak / retained / allocator calls</td><td>692,539 B / 137,426 B / 9,050</td></tr>
+    </tbody>
+  </table>
+  <p>Stored one-over declarations 129 records, 262,145 uncompressed bytes,
+    524,289 compressed bytes, and 1,113 header bytes reject as stored-header
+    bounds. A 525,401-byte frame rejects against 525,400. In-frame corruption
+    controls reject bad magic and those three one-over declarations. Header
+    offsets are metadata version <code>12..14</code>, record count
+    <code>14..16</code> (version preserved in the 129-record control). These
+    pre-decompression checks do not prove a legal frame reaches the declaration
+    limits. This remains a test-only probe (<code>production_safety=false</code>);
+    overall safety gates remain blocked.</p>
 
   <h2>Validation</h2>
   <pre>python3 -m unittest discover -s scripts -p "test_v2_d08_*.py" -v
