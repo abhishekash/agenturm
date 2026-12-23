@@ -2,12 +2,13 @@
 //!
 //! This backend composes the real C05 admission schema, C06 indexes, C09
 //! auxiliary projections, and C02 history identity with the C07 history, C08
-//! roster, and C09 usage readers. `CompactStore` is a distinct typed API and
-//! is never selected by legacy `Store::open`; existing schema-35 histories
-//! remain on that legacy path. The fresh-create entrypoint reserves a new file
-//! and returns a handle only after every schema/version contract validates;
-//! later opens are explicit and validate the exact compact format without
-//! initializing or migrating the file.
+//! roster, and C09 usage readers. `CompactStore` is the explicit compact API;
+//! ordinary `Store::open`, `Store::open_collector`, and `Store::open_read_only`
+//! also validate and dispatch schema-36 compact files to those readers, while
+//! existing schema-35 histories remain on the legacy path. The fresh-create
+//! entrypoint reserves a new file and returns a handle only after every
+//! schema/version contract validates; later opens validate the exact compact
+//! format without initializing or migrating the file.
 //! The public compact surface includes C05 batch admission, C07 paged
 //! observation reads, C08 session/roster reads, C09 usage reads, C10 telemetry
 //! and push-export admission, source/history identity inspection, plus a fresh-
@@ -277,7 +278,8 @@ impl std::error::Error for CandidateError {}
 ///
 /// Use [`CompactStore::create_fresh`] for a new file and
 /// [`CompactStore::open_existing`] only for an already-initialized compact
-/// file. Neither operation participates in legacy `Store::open` dispatch.
+/// file. Ordinary `Store` open paths dispatch schema-36 compact files through
+/// the same shape validation and read implementation.
 pub struct CompactStore {
     connection: Connection,
     format_contract_version: i64,
@@ -2301,6 +2303,18 @@ fn configure_reopened_candidate_connection(
             .map_err(|error| initialization_error(stage, error))?;
     }
     Ok(())
+}
+
+/// Validates one schema-36 compact file for ordinary `Store` open dispatch.
+pub(crate) fn validate_compact_schema(connection: &Connection) -> Result<()> {
+    validate_candidate_shape(connection)
+        .map(|_| ())
+        .map_err(map_candidate_error)
+}
+
+/// Applies the compact reopen pragmas after ordinary `Store` open validation.
+pub(crate) fn configure_dispatched_compact_connection(connection: &Connection) -> Result<()> {
+    configure_reopened_candidate_connection(connection).map_err(map_candidate_error)
 }
 
 fn initialization_error(stage: &'static str, error: impl Display) -> CandidateError {

@@ -1,15 +1,11 @@
 //! Compact core history readers for the opt-in Storage V2 candidate (C07).
 //!
-//! # Candidate-only status and integration obligations
+//! # Dispatch status
 //!
-//! This module is a crate-private candidate implementation. It is not wired
-//! into `Store::open`, schema-36 candidate validation or production history
-//! dispatch in this change, and it never enables V2 automatically. The
-//! orchestrator must register the module as `pub(crate) mod v2_history;`,
-//! finish schema-36 compact shape validation (`v2_admission::validate_schema`
-//! plus `v2_indexes::validate_indexes`) and dispatch the core observation
-//! history methods to the crate-private functions below after explicit
-//! candidate activation.
+//! Ordinary `Store` open paths validate schema-36 compact files through
+//! `v2_candidate` and dispatch the core observation history methods below
+//! once the explicit compact format is established. The functions remain
+//! crate-private and never select the compact format for legacy schema stores.
 //!
 //! Every public-for-the-crate function accepts the same query, cursor, scope
 //! and snapshot contract as the matching V1 `Store` history method. Each read
@@ -55,7 +51,7 @@ use super::v2_indexes;
 use super::v2_kind;
 use super::{
     MAX_EVENT_ID_BYTES, MAX_HOST_HISTORY_PAGE, MAX_SESSION_KEY_BYTES, MAX_SOURCE_ID_BYTES, Result,
-    StoreError, validate_identifier,
+    StoreError, StoredObservation, validate_identifier,
 };
 use crate::CompactContentGrant;
 use crate::content_grant::ContentGrantScope;
@@ -305,6 +301,50 @@ pub(crate) fn query_worker_observations(
         None,
     )
     .map(|(page, _)| page)
+}
+
+/// Compact equivalent of the unbounded `Store::observations` projection.
+/// Pages through the bounded snapshot reader so every individual SQL step
+/// stays bounded, then returns rows in chronological order.
+pub(crate) fn observations(connection: &Connection) -> Result<Vec<(String, StoredObservation)>> {
+    with_read_fence(connection, |connection| {
+        let mut pages = Vec::new();
+        let mut snapshot = None;
+        let mut before = None;
+        loop {
+            let page = v2_admission::query_compact_observations_at_snapshot(
+                connection,
+                snapshot,
+                before.as_ref(),
+                MAX_DURABLE_SNAPSHOT_OBSERVATIONS,
+            )
+            .map_err(map_admission_error)?;
+            let snapshot_id = page.snapshot_id;
+            snapshot = Some(snapshot_id);
+            let Some((source_id, oldest)) = page.observations.first() else {
+                break;
+            };
+            before = Some(ObservationPosition {
+                observed_at_unix_ns: oldest.observed_at_unix_ns,
+                harness_id: source_id.clone(),
+                event_id: oldest.event_id.clone(),
+                revision: oldest.revision,
+                snapshot_id,
+            });
+            let has_more = page.has_more;
+            pages.push(page.observations);
+            if !has_more {
+                break;
+            }
+        }
+        pages.reverse();
+        Ok(pages.into_iter().flatten().collect())
+    })
+}
+
+/// Compact equivalent of `Store::source_cursor` with compact identity checks.
+pub(crate) fn source_cursor(connection: &Connection, source_id: &str) -> Result<Option<String>> {
+    v2_admission::compact_source_cursor(connection, source_id).map_err(map_admission_error)
 }
 
 /// Compact observation equivalent of `Store::query_observations` with an
